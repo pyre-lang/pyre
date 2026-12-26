@@ -27069,7 +27069,8 @@ fn bytearray_descr_init_value(
                 "encoding or errors without sequence argument",
             ));
         }
-        return Ok(pyre_object::bytearrayobject::w_bytearray_new(0));
+        // `descr_init` cleared the receiver, which is the empty value already.
+        return Ok(target);
     };
     let has_codec = w_encoding.is_some() || w_errors.is_some();
     unsafe {

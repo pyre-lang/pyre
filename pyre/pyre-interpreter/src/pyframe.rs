@@ -1733,6 +1733,10 @@ pub unsafe fn alloc_fixed_array_with_header(
 /// fallback. Callers that can raise (`_parse`, `createframe_obj`,
 /// `finish_for_call_with_globals_obj`) propagate `fetch_memory_error`.
 ///
+/// `malloc_varsize` runs `collect_and_reserve` when the nursery is full, so
+/// this is a collection point: the caller keeps its live pointers in its own
+/// `push_roots` bracket and reloads them afterwards.
+///
 /// # Safety
 /// `count` is the frame locals array length. The returned block is unpublished
 /// until the caller roots it. A null return with `gc_alloc_failed_pending` is
@@ -1744,10 +1748,12 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
     let len = count as usize;
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
         + len * std::mem::size_of::<pyre_object::PyObjectRef>();
-    let raw = pyre_object::gc_hook::GcAllocOutcome::from_hook(pyre_object::gc_hook::try_gc_alloc(
-        pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
-        payload,
-    ))
+    let raw = pyre_object::gc_hook::GcAllocOutcome::from_hook(
+        pyre_object::gc_hook::try_gc_alloc_collecting(
+            pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
+            payload,
+        ),
+    )
     .allocated_or_raise()
     .unwrap_or(std::ptr::null_mut());
     if !raw.is_null() {
@@ -3908,9 +3914,9 @@ register_frame_builtin_wrapper!(
 /// marker by hand at the gateway, so each placement owes the question "can the
 /// trace's shadow and the live frame disagree about this field?".
 ///
-/// For `pycode` they cannot.  It is written exactly twice, both at frame
-/// construction (`PyFrame::__init__` and the allocator's field
-/// initialisation), and never again; a trace neither writes it back nor
+/// For `pycode` they cannot.  It is written only at frame
+/// construction (`createframe_obj` and `finish_for_call_with_globals_obj`
+/// field initialisation), and never again; a trace neither writes it back nor
 /// reseeds it.  [`PyFrame::restore_resume_state_from`] states the same thing
 /// from the other side — it restores `last_instr`, `valuestackdepth` and the
 /// locals array, and calls `pycode` frame-invariant.  So the marker cannot
@@ -4656,80 +4662,6 @@ impl PyFrame {
         let debug = frame.getorcreate_debug_data(-1)?;
         debug.w_locals = roots.get(locals_slot);
         Ok(roots.get(locals_slot))
-    }
-
-    /// PyPy-compatible `__init__` hook.
-    #[inline]
-    pub fn __init__(&mut self, code: *const (), mut outer_func: PyObjectRef) {
-        let _ = outer_func;
-        let allocation = self.aux_allocation();
-        self.pycode = code;
-        let raw = unsafe { crate::w_code_get_ptr(code as pyre_object::PyObjectRef) };
-        if !self.locals_cells_stack_w.is_null()
-            && !pyre_object::gc_hook::try_gc_owns_object(
-                self.locals_cells_stack_w as pyre_object::gc_hook::GCREF,
-            )
-        {
-            unsafe { dealloc_array_with_gc_header(self.locals_cells_stack_w) };
-        }
-        let size =
-            unsafe { (&*raw).varnames.len() + ncells(&*raw) + (&*raw).max_stackdepth as usize };
-        let locals_cells_stack_w = unsafe {
-            if allocation == FrameLocalsArrayAllocation::NurseryGc {
-                alloc_frame_locals_array_clear(size as i64)
-            } else {
-                alloc_frame_locals_array(size, PY_NULL, allocation)
-            }
-        };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && locals_cells_stack_w.is_null() {
-            // Storage-only hook has no Result; a refused locals array aborts
-            // (`PyFrame.__init__`).
-            pyre_object::gc_hook::gc_alloc_failed(
-                size * std::mem::size_of::<pyre_object::PyObjectRef>(),
-            );
-        }
-        self.locals_cells_stack_w = locals_cells_stack_w;
-        self.valuestackdepth = unsafe { (&*raw).varnames.len() + ncells(&*raw) };
-        self.last_instr = -1;
-        self.flags = 0;
-        self.f_generator_wref = PY_NULL;
-        self.w_yielding_from = PY_NULL;
-        self.f_backref = std::ptr::null_mut();
-        unsafe {
-            clear_debugdata_ptr(&mut self.debugdata);
-        }
-        // This storage-only hook carries no globals object.
-        let mut w_globals = PY_NULL;
-        // pyframe.py `__init__` assigns `self.builtin` only under
-        // `honor__builtins__`.
-        self.w_builtin = if crate::baseobjspace::HONOR_BUILTINS {
-            pyre_object::with_roots!(outer_func, w_globals =>
-                crate::baseobjspace::frame_builtin_obj(w_globals, crate::call::getexecutioncontext())
-            )
-        } else {
-            PY_NULL
-        };
-        // `pyframe.py PyFrame.__init__`: only a code/globals identity mismatch
-        // creates a per-frame debugdata override.
-        if unsafe { crate::w_code_frame_stores_global(code as PyObjectRef, w_globals) } {
-            self.set_w_globals(w_globals)
-                .expect("PyFrame::__init__: set_w_globals raised — caller should use createframe");
-        }
-        // pyframe.py — final step of __init__.
-        self.initialize_frame_scopes(outer_func, code).expect(
-            "PyFrame::__init__: initialize_frame_scopes raised — caller should use createframe",
-        );
-        remember_frame_locals_array(self.locals_cells_stack_w);
-        // Old-gen frame → nursery locals array is an old-to-young field
-        // store (`incminimark.py write_barrier`). Remembering only the
-        // array leaves the frame off `old_objects_pointing_to_young`.
-        if pyre_object::gc_hook::try_gc_owns_object(
-            self as *mut PyFrame as pyre_object::gc_hook::GCREF,
-        ) {
-            pyre_object::gc_hook::try_gc_write_barrier(
-                self as *mut PyFrame as pyre_object::gc_hook::GCREF,
-            );
-        }
     }
 
     /// PyPy-compatible `__repr__`.
