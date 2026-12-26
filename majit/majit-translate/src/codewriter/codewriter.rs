@@ -4884,6 +4884,7 @@ mod opname_spine_prejit_tests {
     };
     use crate::translator::translator::TranslationContext;
     use majit_ir::descr::{ExtraEffect, OopSpecIndex};
+    use std::rc::Rc;
 
     fn marked_int_graph(name: &str, marked: bool) -> crate::flowspace::model::GraphRef {
         let x = variable_with_lltype("x", LowLevelType::Signed);

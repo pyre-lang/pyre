@@ -918,7 +918,6 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::*;
-    use crate::flowspace::model::Variable;
     use crate::model::{
         BlockId, CallTarget, FunctionGraph, GraphReturnBinding, OpKind, SpaceOperation, ValueType,
     };
