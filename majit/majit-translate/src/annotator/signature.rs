@@ -1037,6 +1037,36 @@ mod tests {
         let s_str = SomeValue::String(SomeString::default());
         assert!(result(&Entry::Float2LongLong, s_str.clone()).is_err());
         assert!(result(&Entry::LongLong2Float, s_str.clone()).is_err());
+        // `ExtRegistryEntry.compute_annotation` is the function itself, and
+        // `SomeBuiltin.call` runs its analyser without a bookkeeper.
+        let longlong2float = HOST_ENV.import_module("longlong2float").unwrap();
+        for (entry, name, s_arg, s_result) in [
+            (
+                Entry::Float2LongLong,
+                "float2longlong",
+                &s_float,
+                &s_longlong,
+            ),
+            (
+                Entry::LongLong2Float,
+                "longlong2float",
+                &s_longlong,
+                &s_float,
+            ),
+        ] {
+            let Ok(SomeValue::Builtin(mut s_func)) = entry.compute_annotation() else {
+                panic!("{name} is a builtin");
+            };
+            assert_eq!(s_func.methodname.as_deref(), Some(name));
+            s_func.base.const_box = Some(crate::flowspace::model::Constant::new(
+                ConstValue::HostObject(longlong2float.module_get(name).unwrap()),
+            ));
+            let args = crate::annotator::argument::simple_args(vec![s_arg.clone()]);
+            assert_eq!(
+                SomeValue::Builtin(s_func).call(&args),
+                Ok(Some(s_result.clone()))
+            );
+        }
         for (entry, name, s_arg) in [
             (Entry::Float2LongLong, "s_float", &s_float),
             (Entry::LongLong2Float, "s_longlong", &s_longlong),
