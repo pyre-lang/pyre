@@ -2072,6 +2072,29 @@ where
     update_object_from_other(dst_slot, src_slot)
 }
 
+/// `_difference_update_unwrapped` when both operands share one storage:
+/// `my_dict.clear()`. The set keeps its strategy.
+unsafe fn clear_own_storage<K, H>(
+    w_set: PyObjectRef,
+    storage: *mut crate::rordereddict::RDict<K, (), H>,
+) -> Result<(), SetUpdateError>
+where
+    (K, ()): crate::rordereddict::GcEntriesType,
+{
+    // `ll_dict_clear` allocates the new index array.
+    let _roots = crate::gc_roots::push_roots();
+    let set_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_set);
+    unsafe { (*storage).clear() };
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return Err(SetUpdateError::Memory);
+    }
+    let set = unsafe { &mut *(crate::gc_roots::shadow_stack_get(set_slot) as *mut W_SetObject) };
+    set.set_len_relaxed(0);
+    set.hash = -1;
+    Ok(())
+}
+
 /// `AbstractUnwrappedSetStrategy.difference_update`.
 unsafe fn unwrapped_difference_update<S>(
     strategy: &S,
@@ -2087,9 +2110,8 @@ where
         return Ok(());
     }
     if same_erased_storage(w_set, w_other) {
-        unsafe { w_set_clear(w_set) };
-        set_write_barrier(w_set);
-        return Ok(());
+        let storage = unsafe { strategy.storage_ptr(&*(w_set as *const W_SetObject)) };
+        return clear_own_storage(w_set, storage);
     }
     let _roots = crate::gc_roots::push_roots();
     let dst_slot = crate::gc_roots::shadow_stack_len();
@@ -4928,9 +4950,8 @@ impl SetStrategy for ObjectSetStrategy {
             return Ok(());
         }
         if same_erased_storage(w_set, w_other) {
-            w_set_clear(w_set);
-            set_write_barrier(w_set);
-            return Ok(());
+            let storage = object_set_storage_ptr(&*(w_set as *const W_SetObject));
+            return clear_own_storage(w_set, storage);
         }
         let _roots = crate::gc_roots::push_roots();
         let dst_slot = crate::gc_roots::shadow_stack_len();
@@ -5972,13 +5993,17 @@ mod tests {
                 SetStrategyKind::Int
             );
             assert!(!(*(other as *const W_SetObject)).sstorage.is_null());
-            // Same storage (`s -= s`) goes through `w_set_clear`.
+            // Same storage (`s -= s`) is `my_dict.clear()`: the strategy and
+            // the dict stay.
+            w_set_add(other, w_int_new(5));
+            let storage = (*(other as *const W_SetObject)).sstorage;
             assert!(w_set_difference_update_from_set(other, other).is_ok());
+            assert_eq!(w_set_len(other), 0);
             assert_eq!(
                 (*(other as *const W_SetObject)).strategy.kind,
-                SetStrategyKind::Empty
+                SetStrategyKind::Int
             );
-            assert!((*(other as *const W_SetObject)).sstorage.is_null());
+            assert_eq!((*(other as *const W_SetObject)).sstorage, storage);
         }
     }
 
