@@ -2379,7 +2379,7 @@ fn float_py_floor_div(x: f64, y: f64) -> f64 {
     }
 }
 
-/// Python-3 `==` semantics over `ConstValue`. Mirrors upstream
+/// Python `==` semantics over `ConstValue`. Mirrors upstream
 /// `PureOperation.constfold` calling `operator.eq(*args)` rather than
 /// the host language's variant equality:
 ///
@@ -2388,10 +2388,12 @@ fn float_py_floor_div(x: f64, y: f64) -> f64 {
 ///   value (`True == 1`, `1 == 1.0`, `True == 1.0`). The naive Rust
 ///   `ConstValue::PartialEq` derives variant-strict equality and
 ///   would say those are unequal.
-/// - **Distinct types stay false** — `"a" == b"a"`, `1 == "1"`,
-///   `None == 0` all return `False` in Python 3 (`BytesWarning` is a
-///   diagnostic, not an exception). For these the strict variant
-///   compare matches semantics, so we fall through to `a == b`.
+/// - **`str` and `unicode`** — the `str` is decoded as ASCII, and one
+///   that does not decode is unequal (`UnicodeWarning` is a diagnostic,
+///   not an exception).
+/// - **Distinct types stay false** — `1 == "1"` and `None == 0` return
+///   `False`. For these the strict variant compare matches semantics,
+///   so we fall through to `a == b`.
 /// - **Containers** — `Tuple` / `List` of equal length compare
 ///   element-wise via `item_eq_const`, so
 ///   `(1, True) == (1, 1)` returns `True` (each numeric element
@@ -2411,11 +2413,14 @@ pub(crate) fn python_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
             .and_then(|n| cmp_rint_float(n, f64::from_bits(*bits)))
             .map(|o| o.is_eq())
             .unwrap_or(false),
+        (C::ByteStr(s), C::UniStr(u)) | (C::UniStr(u), C::ByteStr(s)) => {
+            s.is_ascii() && s.as_slice() == u.as_bytes()
+        }
         // Container deep equality — Python compares
         // `tuple` / `list` element-wise via `==` per element. So
         // `(True,) == (1,)` is True even though Bool/Int are
         // distinct variants. Cross-container types stay distinct
-        // (`(1,) == [1]` is False in Python 3).
+        // (`(1,) == [1]` is False).
         (C::Tuple(xs), C::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| item_eq_const(x, y))
         }
@@ -2464,6 +2469,32 @@ fn dict_eq_const(
 /// What `pyfunc(*args)` does with constants: `Err` is the exception it
 /// raises, `Ok(None)` a result this port does not compute.
 type PyFuncResult = Result<Option<ConstValue>, String>;
+
+/// `type(v).__name__` of a constant of a builtin type whose operators are
+/// all known; `None` for an instance, which may define its own.
+fn builtin_type_name(v: &ConstValue) -> Option<&'static str> {
+    Some(match v {
+        ConstValue::Int(_) => "int",
+        ConstValue::Bool(_) => "bool",
+        ConstValue::Long(_) => "long",
+        ConstValue::Float(_) => "float",
+        ConstValue::None => "NoneType",
+        ConstValue::ByteStr(_) => "str",
+        ConstValue::UniStr(_) => "unicode",
+        ConstValue::Tuple(_) => "tuple",
+        ConstValue::List(_) => "list",
+        ConstValue::Dict(_) | ConstValue::ModuleDict(_) => "dict",
+        _ => return None,
+    })
+}
+
+/// `s.decode('ascii')`.
+fn decode_ascii(s: &[u8]) -> Result<&str, String> {
+    match std::str::from_utf8(s) {
+        Ok(decoded) if s.is_ascii() => Ok(decoded),
+        _ => Err("UnicodeDecodeError: 'ascii' codec can't decode byte".to_string()),
+    }
+}
 
 /// `base ** exp`, or `pow(base, exp, modulus)`, for `exp >= 0`.
 fn bigint_pow(base: &BigInt, exp: &BigInt, modulus: Option<&BigInt>) -> Option<BigInt> {
@@ -2518,7 +2549,12 @@ fn const_pow(args: &[&ConstValue]) -> PyFuncResult {
     let exponents = (integer_numeric(w_base), integer_numeric(w_exponent));
     let (Some(base), Some(exp)) = exponents else {
         let (Some(x), Some(y)) = (const_as_float(w_base), const_as_float(w_exponent)) else {
-            return Ok(None);
+            return match (builtin_type_name(w_base), builtin_type_name(w_exponent)) {
+                (Some(base), Some(exp)) => Err(format!(
+                    "TypeError: unsupported operand type(s) for ** or pow(): '{base}' and '{exp}'"
+                )),
+                _ => Ok(None),
+            };
         };
         if !matches!(w_mod, ConstValue::None) {
             return Err(
@@ -2543,6 +2579,12 @@ fn const_pow(args: &[&ConstValue]) -> PyFuncResult {
     let modulus = match w_mod {
         ConstValue::None => None,
         w_mod if is_int(w_mod) => integer_numeric(w_mod),
+        w_mod if builtin_type_name(w_mod).is_some() => {
+            return Err(
+                "TypeError: pow() 3rd argument not allowed unless all arguments are integers"
+                    .to_string(),
+            );
+        }
         _ => return Ok(None),
     };
     if exp.is_negative() {
@@ -2638,19 +2680,20 @@ fn const_getitem(args: &[&ConstValue]) -> PyFuncResult {
         ConstValue::UniStr(s) => ("string", s.chars().count()),
         ConstValue::Tuple(items) => ("tuple", items.len()),
         ConstValue::List(items) => ("list", items.len()),
-        _ => return Ok(None),
+        _ => {
+            return match builtin_type_name(w_obj) {
+                Some(name) => Err(format!(
+                    "TypeError: '{name}' object has no attribute '__getitem__'"
+                )),
+                None => Ok(None),
+            };
+        }
     };
     let Some(index) = integer_numeric(w_index) else {
-        return match w_index {
-            ConstValue::Float(_)
-            | ConstValue::None
-            | ConstValue::ByteStr(_)
-            | ConstValue::UniStr(_)
-            | ConstValue::Tuple(_)
-            | ConstValue::List(_)
-            | ConstValue::Dict(_) => Err(format!("TypeError: {kind} indices must be integers")),
+        return match builtin_type_name(w_index) {
+            Some(_) => Err(format!("TypeError: {kind} indices must be integers")),
             // `__index__` of an instance, or a slice.
-            _ => Ok(None),
+            None => Ok(None),
         };
     };
     let length_or_zero = if index.is_negative() { length } else { 0 };
@@ -2688,20 +2731,26 @@ fn const_contains(args: &[&ConstValue]) -> PyFuncResult {
             sub.is_empty() || s.windows(sub.len()).any(|window| window == sub.as_slice())
         }
         (ConstValue::UniStr(s), ConstValue::UniStr(sub)) => s.contains(sub.as_str()),
-        (
-            ConstValue::ByteStr(_) | ConstValue::UniStr(_),
-            ConstValue::Int(_)
-            | ConstValue::Bool(_)
-            | ConstValue::Float(_)
-            | ConstValue::None
-            | ConstValue::Tuple(_)
-            | ConstValue::List(_)
-            | ConstValue::Dict(_),
-        ) => {
-            return Err("TypeError: 'in <string>' requires string as left operand".to_string());
+        (ConstValue::ByteStr(s), ConstValue::UniStr(sub)) => {
+            decode_ascii(s)?.contains(sub.as_str())
         }
-        // One operand is decoded as ASCII, or the type has its own method.
-        _ => return Ok(None),
+        (ConstValue::UniStr(s), ConstValue::ByteStr(sub)) => s.contains(decode_ascii(sub)?),
+        (ConstValue::ByteStr(_) | ConstValue::UniStr(_), _) => {
+            return match builtin_type_name(w_elem) {
+                Some(_) => {
+                    Err("TypeError: 'in <string>' requires string as left operand".to_string())
+                }
+                None => Ok(None),
+            };
+        }
+        _ => {
+            return match builtin_type_name(w_seq) {
+                Some(name) => Err(format!(
+                    "TypeError: argument of type '{name}' is not iterable"
+                )),
+                None => Ok(None),
+            };
+        }
     };
     Ok(Some(ConstValue::Bool(found)))
 }
@@ -5823,6 +5872,9 @@ mod tests {
             (vec![ci(2), ci(-1), ci(7)], "TypeError"),
             (vec![ci(2), ci(3), ci(0)], "ValueError"),
             (vec![cf(2.0), ci(3), ci(5)], "TypeError"),
+            (vec![ci(2), ci(3), cf(1.5)], "TypeError"),
+            (vec![ci(2), ci(3), cs("x")], "TypeError"),
+            (vec![cs("x"), ci(3), none()], "TypeError"),
         ] {
             assert_always_raises(OpKind::Pow, args, exception);
         }
@@ -5862,13 +5914,17 @@ mod tests {
             Some(ConstValue::Int(10))
         );
         assert_eq!(getitem(dict(), cs("k")), Some(ConstValue::Int(2)));
-        // `1 == True` with the same hash.
+        // `1 == True` and `'k' == u'k'` with the same hash.
         assert_eq!(getitem(dict(), cb(true)), Some(ConstValue::byte_str("one")));
+        let unicode_k = c(ConstValue::UniStr("k".to_string()));
+        assert_eq!(getitem(dict(), unicode_k), Some(ConstValue::Int(2)));
 
         for (obj, index, exception) in [
             (cs("abc"), ci(3), "IndexError"),
             (cs("abc"), ci(-4), "IndexError"),
             (c(ConstValue::Tuple(items())), cs("x"), "TypeError"),
+            (ci(1), ci(0), "TypeError"),
+            (c(ConstValue::None), ci(0), "TypeError"),
             (dict(), ci(5), "KeyError"),
             (dict(), c(ConstValue::List(Arc::new(items()))), "TypeError"),
         ] {
@@ -5896,6 +5952,29 @@ mod tests {
         assert!(contains(dict(), cb(true)));
         assert!(!contains(dict(), cs("x")));
         assert_always_raises(OpKind::Contains, vec![cs("abc"), ci(1)], "TypeError");
+        assert_always_raises(OpKind::Contains, vec![ci(1), ci(1)], "TypeError");
+
+        // A `str` next to a `unicode` is decoded as ASCII.
+        let cu = |s: &str| c(ConstValue::UniStr(s.to_string()));
+        let latin = || c(ConstValue::ByteStr(vec![0xff]));
+        assert!(contains(cu("abc"), cs("bc")));
+        assert!(contains(cs("abc"), cu("bc")));
+        assert!(contains(c(ConstValue::Tuple(items())), cu("x")));
+        assert!(!contains(c(ConstValue::Tuple(items())), cu("é")));
+        assert!(!contains(
+            c(ConstValue::Tuple(vec![ConstValue::ByteStr(vec![0xff])])),
+            cu("ÿ")
+        ));
+        assert_always_raises(
+            OpKind::Contains,
+            vec![cu("abc"), latin()],
+            "UnicodeDecodeError",
+        );
+        assert_always_raises(
+            OpKind::Contains,
+            vec![latin(), cu("a")],
+            "UnicodeDecodeError",
+        );
         let unhashable = c(ConstValue::List(Arc::new(items())));
         assert_always_raises(OpKind::Contains, vec![dict(), unhashable], "TypeError");
     }
