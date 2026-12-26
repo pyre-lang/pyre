@@ -11,13 +11,18 @@ pub(crate) fn pin_root_slot(value: PyObjectRef) -> usize {
     pyre_object::gc_roots::shadow_stack_len() - 1
 }
 
-fn module_attr(module: &str, name: &str) -> Option<PyObjectRef> {
-    let w_module = crate::importing::get_sys_module(module)?;
-    crate::baseobjspace::getattr_str(w_module, name).ok()
-}
-
-fn warnings_attr(name: &str) -> Option<PyObjectRef> {
-    module_attr("warnings", name)
+/// `interp_warnings.py get_warnings_attr`: `None` when `warnings` is not
+/// imported or lacks `name`.  Only an `AttributeError` means "lacks"; any
+/// other exception raised by the lookup propagates.
+fn get_warnings_attr(name: &str) -> Result<Option<PyObjectRef>, PyError> {
+    let Some(w_module) = crate::importing::get_sys_module("warnings") else {
+        return Ok(None);
+    };
+    match crate::baseobjspace::getattr_str(w_module, name) {
+        Ok(w_value) => Ok(Some(w_value)),
+        Err(e) if matches!(e.kind, crate::PyErrorKind::AttributeError) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn import_module(name: &str) -> Result<PyObjectRef, PyError> {
@@ -111,7 +116,7 @@ fn native_store(name: &str, value: PyObjectRef) -> Result<(), PyError> {
 }
 
 fn get_default_action() -> Result<PyObjectRef, PyError> {
-    if let Some(mut action) = warnings_attr("defaultaction") {
+    if let Some(mut action) = get_warnings_attr("defaultaction")? {
         pyre_object::with_roots!(action => native_store("_defaultaction", action))?;
         Ok(action)
     } else {
@@ -120,7 +125,7 @@ fn get_default_action() -> Result<PyObjectRef, PyError> {
 }
 
 fn get_once_registry() -> Result<PyObjectRef, PyError> {
-    if let Some(mut registry) = warnings_attr("onceregistry") {
+    if let Some(mut registry) = get_warnings_attr("onceregistry")? {
         pyre_object::with_roots!(registry => native_store("_onceregistry", registry))?;
         Ok(registry)
     } else {
@@ -293,13 +298,23 @@ fn setup_context(
         registry
     });
     let registry_slot = pin_root_slot(registry);
-    let module = unsafe {
+    // `setup_context` hands on whatever `__name__` holds.  A value that is
+    // neither a str nor None reads as absent here (`_warnings.c setup_context`
+    // at v3.15.0, measured on 3.15.0t), so it never reaches the type check in
+    // `check_matched`.
+    let module = match unsafe {
         w_dict_getitem_str(
             pyre_object::gc_roots::shadow_stack_get(globals_slot),
             "__name__",
         )
-    }
-    .unwrap_or_else(|| w_str_new_managed("<string>"));
+    } {
+        Some(w_name)
+            if unsafe { is_none(w_name) || crate::baseobjspace::isinstance_str_w(w_name) } =>
+        {
+            w_name
+        }
+        _ => w_str_new_managed("<string>"),
+    };
     let module_slot = pin_root_slot(module);
     (
         pyre_object::gc_roots::shadow_stack_get(filename_slot),
@@ -323,8 +338,17 @@ fn check_matched(
         if value.is_null() {
             return Ok(false);
         }
-        if unsafe { !is_str(value) } {
-            return Ok(false);
+        // `interp_warnings.py check_matched` answers `space.eq_w(w_obj, w_arg)`:
+        // a str subclass's `__eq__` decides the match and a non-str is unequal.
+        // 3.15t compares the text itself and rejects a non-str (`_warnings.c
+        // check_matched` calls `PyUnicode_Compare` at v3.15.0; measured on
+        // 3.15.0t).
+        if unsafe { !crate::baseobjspace::isinstance_str_w(value) } {
+            return Err(PyError::type_error(format!(
+                "Can't compare {} and {}",
+                crate::type_methods::arg_type_name(filter),
+                crate::type_methods::arg_type_name(value),
+            )));
         }
         return Ok(unsafe { w_str_get_wtf8(filter) == w_str_get_wtf8(value) });
     }
@@ -380,7 +404,7 @@ pub fn get_filter(
     let text_slot = pin_root_slot(text);
     let module_slot = pin_root_slot(module);
     let filename_slot = pin_root_slot(filename);
-    let filters_slot = if let Some(filters) = warnings_attr("filters") {
+    let filters_slot = if let Some(filters) = get_warnings_attr("filters")? {
         let filters_slot = pin_root_slot(filters);
         native_store(
             "filters",
@@ -402,6 +426,11 @@ pub fn get_filter(
         let fields_base = pyre_object::gc_roots::pin_roots(&fields);
         let filter_lineno =
             crate::baseobjspace::int_w(pyre_object::gc_roots::shadow_stack_get(fields_base + 4))?;
+        // `interp_warnings.py get_filter` tests the category with
+        // `space.abstract_issubclass_w`, whose `allow_override=False` skips a
+        // metaclass `__subclasscheck__`.  3.15t runs the override and lets it
+        // raise (`_warnings.c filter_search` calls `PyObject_IsSubclass` at
+        // v3.15.0; measured on 3.15.0t), so this is the full `issubclass`.
         if check_matched(
             pyre_object::gc_roots::shadow_stack_get(fields_base + 1),
             pyre_object::gc_roots::shadow_stack_get(text_slot),
@@ -522,14 +551,14 @@ pub(crate) fn show_warning(
     let source_line_slot = pin_root_slot(source_line);
     let source_slot = pin_root_slot(source);
     let module_slot = pin_root_slot(module);
-    if let Some(show) = warnings_attr("_showwarnmsg") {
+    if let Some(show) = get_warnings_attr("_showwarnmsg")? {
         let show_slot = pin_root_slot(show);
         if !crate::baseobjspace::callable_w(pyre_object::gc_roots::shadow_stack_get(show_slot)) {
             return Err(PyError::type_error(
                 "warnings._showwarnmsg() must be set to a callable",
             ));
         }
-        let cls = warnings_attr("WarningMessage")
+        let cls = get_warnings_attr("WarningMessage")?
             .ok_or_else(|| PyError::runtime_error("unable to get warnings.WarningMessage"))?;
         let cls_slot = pin_root_slot(cls);
         let lineno_slot = pin_root_slot(w_int_new(lineno));
