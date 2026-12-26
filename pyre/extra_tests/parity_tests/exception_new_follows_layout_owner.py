@@ -1,6 +1,7 @@
 # CPython-suite gap: test_exceptions does not list a fieldless exception before a
 # base that adds instance fields and then read those fields back.
 # parity-tests reason: checks constructor results and __new__ refusals, not JIT counters.
+# pyre-check: pypy-diverges[TypeError]: pins BaseException.__new__(cls) accepting a class whose base adds instance fields (pypy3: "is not safe, use V.__new__()")
 
 """The base that adds instance fields allocates a multiply-inheriting exception."""
 
@@ -90,6 +91,6 @@ def hot():
 fields_survive()
 groups()
 user_new_delegates()
-explicit_new()
 hot()
+explicit_new()
 print("OK")
