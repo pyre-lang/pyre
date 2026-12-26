@@ -3995,13 +3995,21 @@ fn literal_question_carrier() -> crate::ErrorCarrierSpec<'static> {
 #[test]
 fn literal_result_question_threads_each_arm() {
     use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     let (mut graph, [ok, err, join, cont]) =
         literal_result_question("core::result::Result<i64,PyError>");
     let ok_carried = graph.block(ok).operations[0].result.clone().unwrap();
     let err_shell = graph.block(err).operations[1].result.clone().unwrap();
+    // The `Ok` payload is a constant, so only the `__pos_0` read has a type.
+    let read = graph.block(cont).operations[0].result.clone().unwrap();
+    read.set_concretetype(Some(LowLevelType::Signed));
     let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
     assert_eq!(rewritten, 1, "{}", graph.dump());
+    assert_eq!(
+        graph.block(cont).inputargs[1].concretetype(),
+        Some(LowLevelType::Signed)
+    );
 
     let [ok_link] = graph.block(ok).exits.as_slice() else {
         panic!("Ok arm exits: {}", graph.dump());

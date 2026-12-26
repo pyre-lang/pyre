@@ -5152,7 +5152,12 @@ fn rewire_one_literal_result_question(
                             .expect("ConstNone has a result"),
                     ),
                 };
-                payload_ty = payload_ty.or_else(|| args[slot].as_variable().cloned());
+                payload_ty = payload_ty.or_else(|| {
+                    args[slot]
+                        .as_variable()
+                        .filter(|value| value.concretetype().is_some())
+                        .cloned()
+                });
             }
             (continue_target, args)
         };
@@ -5163,15 +5168,18 @@ fn rewire_one_literal_result_question(
         }
     }
     for slot in payload_slots {
-        collapse_pos0_read(graph, continue_target, slot, &name)?;
-        // The slot held the `ControlFlow`; it now holds the payload.
+        // The slot held the `ControlFlow`; it now holds the payload. The
+        // fresh input has no type, so the collapsed read stamps its own
+        // (`model.py` `Variable.copy` keeps `concretetype`). A typed `Ok`
+        // value is the link argument itself and takes precedence.
         let carrier = graph.blocks[continue_target.0].inputargs[slot].clone();
         let input = graph.alloc_value_var();
+        graph.blocks[continue_target.0].inputargs[slot] = input.clone();
+        remap_var_uses_in_block(graph, continue_target, &carrier, &input);
+        collapse_pos0_read(graph, continue_target, slot, &name)?;
         if let Some(payload) = &payload_ty {
             copy_concretetype(payload, &input);
         }
-        graph.blocks[continue_target.0].inputargs[slot] = input.clone();
-        remap_var_uses_in_block(graph, continue_target, &carrier, &input);
     }
     crate::model::clear_unreachable_blocks(graph);
     Ok(())

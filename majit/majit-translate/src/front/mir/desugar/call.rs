@@ -9723,7 +9723,14 @@ impl<'a> Lowering<'a> {
                     .or_else(|| {
                         self.oparg_arg_get_alias(&reg.kind, &segments, &args, &call.dest.ty)
                     })
-                    .or_else(|| self.oparg_value_alias(&segments, &args))
+                    .or_else(|| {
+                        self.oparg_value_alias(
+                            &segments,
+                            &args,
+                            first_arg_ty.as_ref(),
+                            &call.dest.ty,
+                        )
+                    })
                     .or_else(|| self.identity_passthrough_alias(&segments, &args))
                     .or_else(|| self.nonnull_new_identity_alias(&segments, &args, &call.dest.ty))
                 };

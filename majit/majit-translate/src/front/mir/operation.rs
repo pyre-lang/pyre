@@ -10041,6 +10041,73 @@ impl<'a> Lowering<'a> {
         self.emit_enum_tag_load(mir_bb, base, ty, Some(false))
     }
 
+    /// `&x` of a whole local. The borrow aliases the local's value, while a
+    /// borrowed field or a reference parameter may be an address.
+    pub(in crate::front::mir) fn borrow_names_local_value(&self, local: Option<usize>) -> bool {
+        self.resolved_borrow_place(local)
+            .is_some_and(|place| matches!(place.kind, PlaceKind::Local(_)))
+    }
+
+    /// Tag of a JIT-local `Option<Vec<T>>`. For one-word items the value is
+    /// the word `aggregate_shape` builds, the `RustVec` header address or 0
+    /// for `None`, and the tag is the truth of that word (`rint.py`
+    /// `IntegerRepr.rtype_bool`). Other items keep the tagged shell.
+    ///
+    /// The word tag is a bool, recorded in `niche_disc_vars`. It is also a
+    /// native header tag site: `finish_gc_header_views` rewrites it when the
+    /// value turns out to be a GC parent's inline header.
+    pub(in crate::front::mir) fn emit_local_option_vec_tag(
+        &mut self,
+        mir_bb: usize,
+        base: Variable,
+        ty: &TyRef,
+    ) -> Variable {
+        if tyref_option_of_rust_vec_item_kind(ty, self.llbc).is_none() {
+            return self.emit_explicit_shell_tag(mir_bb, base, ty);
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let none = self
+            .graph
+            .push_op_var(bb_id, OpKind::ConstInt(0), true)
+            .expect("ConstInt");
+        let tag = self
+            .graph
+            .push_op_var(
+                bb_id,
+                OpKind::BinOp {
+                    op: "ne".to_string(),
+                    lhs: base,
+                    rhs: none,
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .expect("BinOp");
+        self.native_header_tag_sites
+            .push((tag.clone(), clone_tyref(ty)));
+        self.niche_disc_vars.insert(tag.id());
+        tag
+    }
+
+    /// `RustVec` header held by the one-word `Option<Vec<T>>` value `word`,
+    /// the inverse of [`option_rust_vec_store_operand`]. `None` when the
+    /// items of `option_ty` are not one word.
+    pub(in crate::front::mir) fn recast_option_vec_word(
+        &mut self,
+        mir_bb: usize,
+        word: Variable,
+        option_ty: &TyRef,
+    ) -> Option<Variable> {
+        let proj = tyref_option_of_rust_vec_projection(option_ty, self.llbc)?;
+        let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
+        let bb_id = self.emit_bb(mir_bb);
+        let ptr = emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, word, ptr_ty.clone());
+        let root = format!("Vec<{}>", proj.annotation_item);
+        let cast = self.cast_ref_word(mir_bb, ptr, &root);
+        cast.set_concretetype(Some(ptr_ty));
+        Some(cast)
+    }
+
     fn emit_enum_tag_load(
         &mut self,
         mir_bb: usize,
@@ -14845,6 +14912,107 @@ impl<'a> Lowering<'a> {
         Ok(Some(res))
     }
 
+    /// `(*p).leaf` where `p` is a container interior: getfield of
+    /// `{field}.{leaf}` on the parent (`rptr.py`
+    /// `InteriorPtrRepr.rtype_getattr`; `nest_inline_leaf`).
+    fn container_interior_leaf_read(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<Variable>, LowerError> {
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return Ok(None);
+        };
+        let Some(payload) = elem.field_payload() else {
+            return Ok(None);
+        };
+        let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(label)) = &inner.kind else {
+            return Ok(None);
+        };
+        let PlaceKind::Local(local) = ptr_place.kind else {
+            return Ok(None);
+        };
+        if label != "Deref" {
+            return Ok(None);
+        }
+        let Some(container) = self
+            .container_interior_key(local as usize)
+            .map(FieldInteriorDictKey::container_field)
+        else {
+            return Ok(None);
+        };
+        let Some(leaf) = self.one_word_struct_leaf(&inner.ty) else {
+            return Ok(None);
+        };
+        let Some((_, name, _, _, _)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(None);
+        };
+        if name != leaf.field.name {
+            return Ok(None);
+        }
+        let base = self.defined_local(mir_bb, local as usize)?;
+        let res = self
+            .graph
+            .alloc_value_var_with_type(concretetype_for_field(&leaf.ty));
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field: container_leaf_descriptor(&container, false, 0, &leaf),
+                ty: leaf.ty,
+                pure: false,
+            },
+        });
+        stamp_raw_u8_ccharp(&res, &place.ty, self.llbc);
+        stamp_fn_ptr(
+            &res,
+            &place.ty,
+            self.llbc,
+            self.static_addrs.error_carrier,
+            self.struct_fields,
+        );
+        Ok(Some(res))
+    }
+
+    /// The address a container interior stands for, at a use that takes the
+    /// pointer itself. `jtransform.py` `rewrite_op_getsubstruct` refuses it
+    /// (`refused_gc_substruct`).
+    fn container_interior_address(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        ref_ty: &TyRef,
+    ) -> Result<Option<Variable>, LowerError> {
+        let Some(field) = self
+            .container_interior_key(local)
+            .map(FieldInteriorDictKey::container_field)
+        else {
+            return Ok(None);
+        };
+        let Some(pointee) = self.shared_ref_pointee(ref_ty) else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: container-interior local {local} is not a shared reference"
+            )));
+        };
+        let ty = self.value_type_of(&pointee);
+        let base = self.defined_local(mir_bb, local)?;
+        let res = self
+            .graph
+            .alloc_value_var_with_type(concretetype_for_field(&ty));
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field: field.with_taken_by_address(true),
+                ty,
+                pure: false,
+            },
+        });
+        Ok(Some(res))
+    }
+
     fn scalar_address_pointee_descr(&self, local: usize) -> Option<(ValueType, usize, bool)> {
         let ty = self.mir_local_ty(local)?;
         if let Some(descr) = function_local_primitive_cell_descr(&ty, self.llbc, self.gc_struct_ids)
@@ -15039,7 +15207,11 @@ impl<'a> Lowering<'a> {
         let Some(repr) = self.field_interior_repr_from_place(&place)? else {
             return Ok(false);
         };
-        let Some((inner, field_payload)) = self.scalar_gc_field_interior_parts(&repr.place)? else {
+        let parts = match &repr.place {
+            Some(place) => self.scalar_gc_field_interior_parts(place)?,
+            None => None,
+        };
+        let Some((inner, field_payload)) = parts else {
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
                  (`rptr.py` `InteriorPtrRepr.__init__`)"
@@ -15051,7 +15223,7 @@ impl<'a> Lowering<'a> {
             owner_var,
             inner,
             field_payload,
-            &repr.place.ty,
+            &place.ty,
             value,
         )?;
         Ok(true)
@@ -15563,6 +15735,14 @@ impl<'a> Lowering<'a> {
         // [`Self::place_is_gcarray_item_inlined_struct`].
         let copy_item_struct =
             copy_inlined_struct && self.place_is_gcarray_item_inlined_struct(&place);
+        if let Some(var) = self.container_interior_leaf_read(mir_bb, &place)? {
+            return Ok(var);
+        }
+        if let PlaceKind::Local(local) = place.kind
+            && let Some(var) = self.container_interior_address(mir_bb, local as usize, &place_ty)?
+        {
+            return Ok(var);
+        }
         // A pair slice's `PtrMetadata` is its length word. A window's is
         // the same length word (`FatLen`). A fat `&dyn Trait` pair's is
         // the vtable word (`FatMeta`). Leftover F1 `&[T]` is `FatLen`
@@ -16268,27 +16448,14 @@ impl<'a> Lowering<'a> {
                             }))
                     {
                         let option_ty = clone_tyref(&inner.ty);
-                        let rust_vec_proj =
-                            tyref_option_of_rust_vec_projection(&option_ty, self.llbc);
                         let option_place = (*inner).clone();
                         let base = self.resolve_place(mir_bb, option_place)?;
                         if let Some(header) = gc_parent_inline_vec_field_var(&self.graph, &base) {
                             return Ok(header);
                         }
-                        if let Some(proj) = rust_vec_proj {
-                            let ptr_ty =
-                                rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
-                            let bb_id = self.emit_bb(mir_bb);
-                            let ptr = emit_dest_typed_cast_int_to_ptr(
-                                &mut self.graph,
-                                bb_id,
-                                base,
-                                ptr_ty.clone(),
-                            );
-                            let root = format!("Vec<{}>", proj.annotation_item);
-                            let cast = self.cast_ref_word(mir_bb, ptr, &root);
-                            cast.set_concretetype(Some(ptr_ty));
-                            return Ok(cast);
+                        if let Some(header) = self.recast_option_vec_word(mir_bb, base, &option_ty)
+                        {
+                            return Ok(header);
                         }
                     }
                     // A one-word niche `Option` is represented by its payload

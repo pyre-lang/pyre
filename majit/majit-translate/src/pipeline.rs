@@ -193,6 +193,11 @@ pub struct SymbolicFnaddrTarget {
     /// `getfunctionptr(graph)` accepts the graph's own inputargs.
     #[serde(default)]
     pub cell_args: Vec<bool>,
+    /// `(parameter, words)` of each parameter that is a parent pointer in
+    /// this graph (`InteriorPtrRepr`), while `decl` takes the address of the
+    /// field after the first `words` pointers of the parent.
+    #[serde(default)]
+    pub interior_args: Vec<(usize, usize)>,
     /// Graph identity attached when the JitCode or residual ConstFnAddr
     /// was minted (`CallControl.get_jitcode` / `getfunctionptr(graph)`).
     #[serde(default)]

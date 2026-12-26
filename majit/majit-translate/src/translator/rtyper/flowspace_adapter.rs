@@ -3661,11 +3661,19 @@ fn rawrefcount_typed_qualname(segments: &[String]) -> Option<&'static str> {
     }
 }
 
+/// A hand-placed `rvirtualizable.py hook_access_field`, which emits the
+/// `jit_force_virtualizable` operation while rtyping. The source names either
+/// the marker or `force_virtualizable_if_necessary`, the helper whose call
+/// `replace_force_virtualizable_with_call` later puts in place of the
+/// operation; it has no other call of that helper.
 fn is_jit_force_virtualizable_segments(segments: &[String]) -> bool {
     segments.len() == 3
         && segments[0] == "pyre_interpreter"
         && segments[1] == "executioncontext"
-        && segments[2] == "jit_force_virtualizable"
+        && matches!(
+            segments[2].as_str(),
+            "jit_force_virtualizable" | "force_virtualizable_if_necessary"
+        )
 }
 
 fn is_len_op_segments(segments: &[String]) -> bool {
@@ -14376,44 +14384,49 @@ mod tests {
 
     #[test]
     fn translate_op_jit_force_virtualizable_bypasses_runtime_helper_graph() {
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_force_virtualizable_fixture");
-        let vars = mint_vars(&mut graph, 3);
-        value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
-        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
-        let op = SpaceOperation {
-            result: Some(vars[2].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path([
-                    "pyre_interpreter",
-                    "executioncontext",
-                    "jit_force_virtualizable",
-                ]),
-                args: crate::model::call_args(vec![vars[1].clone()]),
-                result_ty: ValueType::Void,
-            },
-        };
+        for name in [
+            "jit_force_virtualizable",
+            "force_virtualizable_if_necessary",
+        ] {
+            let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+            let mut graph = LegacyGraph::new("translate_force_virtualizable_fixture");
+            let vars = mint_vars(&mut graph, 3);
+            value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
+            value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
+            let op = SpaceOperation {
+                result: Some(vars[2].clone()),
+                kind: OpKind::Call {
+                    target: crate::model::CallTarget::function_path([
+                        "pyre_interpreter",
+                        "executioncontext",
+                        name,
+                    ]),
+                    args: crate::model::call_args(vec![vars[1].clone()]),
+                    result_ty: ValueType::Void,
+                },
+            };
 
-        // No CallRegistry entry is intentional: upstream rtyping emits this
-        // force as an LLOp and does not annotate its runtime implementation.
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("jit_force_virtualizable must lower through ExtRegistry");
-        assert_eq!(translated.len(), 1);
-        let lowered = &translated[0];
-        assert_eq!(lowered.opname, "simple_call");
-        let Hlvalue::Constant(callable) = &lowered.args[0] else {
-            panic!("marker callable must be constant");
-        };
-        let ConstValue::HostObject(host) = &callable.value else {
-            panic!("marker callable must be a HostObject");
-        };
-        assert_eq!(
-            host.qualname(),
-            "pyre_interpreter.executioncontext.jit_force_virtualizable"
-        );
-        assert!(crate::translator::rtyper::extregistry::is_registered(
-            &callable.value
-        ));
+            // No CallRegistry entry is intentional: upstream rtyping emits this
+            // force as an LLOp and does not annotate its runtime implementation.
+            let translated = translate_op(&op, &value_map, &empty_call_registry())
+                .expect("jit_force_virtualizable must lower through ExtRegistry");
+            assert_eq!(translated.len(), 1);
+            let lowered = &translated[0];
+            assert_eq!(lowered.opname, "simple_call");
+            let Hlvalue::Constant(callable) = &lowered.args[0] else {
+                panic!("marker callable must be constant");
+            };
+            let ConstValue::HostObject(host) = &callable.value else {
+                panic!("marker callable must be a HostObject");
+            };
+            assert_eq!(
+                host.qualname(),
+                "pyre_interpreter.executioncontext.jit_force_virtualizable"
+            );
+            assert!(crate::translator::rtyper::extregistry::is_registered(
+                &callable.value
+            ));
+        }
     }
 
     #[test]

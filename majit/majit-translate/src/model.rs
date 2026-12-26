@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crate::annotator::classdesc::ClassDef;
 use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
-use crate::front::repr_binding::FieldInteriorDictKey;
+use crate::front::repr_binding::{BindingKey, FieldInteriorDictKey};
 
 /// `binding(graph.getreturnvar())` after `recursivecall`, interned as the
 /// Repr `bindingrepr` would have produced. Graph-owned like `return_type`.
@@ -10685,6 +10685,11 @@ pub struct FuncEffects {
     /// host address. Same refusal as `__majit_wrap_*`: leave `fnaddr`
     /// symbolic so blackhole interprets the erased jitcode.
     pub erased_frame_anchor_abi: bool,
+    /// `FunctionDesc.cachedgraph` key of a copy that takes interior pointers.
+    /// The host compiles only the function the copy was made from, so a
+    /// native entry for the copy has to turn each such argument back into
+    /// the address (`residual_shim`).
+    pub(crate) cachedgraph_key: BindingKey,
 }
 
 impl Default for FuncEffects {
@@ -10712,6 +10717,7 @@ impl Default for FuncEffects {
             is_closure_body: false,
             module: None,
             erased_frame_anchor_abi: false,
+            cachedgraph_key: BindingKey::all_one(),
         }
     }
 }
@@ -10831,6 +10837,9 @@ impl FuncEffects {
             self.module = other.module.clone();
         }
         self.erased_frame_anchor_abi |= other.erased_frame_anchor_abi;
+        if !other.cachedgraph_key.is_all_one() {
+            self.cachedgraph_key = other.cachedgraph_key.clone();
+        }
     }
 }
 
@@ -14270,6 +14279,11 @@ mod tests {
             is_closure_body: true,
             module: Some("m".to_string()),
             erased_frame_anchor_abi: true,
+            cachedgraph_key: BindingKey::from_params([
+                crate::front::repr_binding::ParamBinding::ScalarAddress(
+                    crate::front::repr_binding::ScalarAddressKind::Raw,
+                ),
+            ]),
             ..FuncEffects::default()
         };
 

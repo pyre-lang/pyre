@@ -1030,6 +1030,15 @@ fn symbolic_fnaddr_targets_from(
                     (None, None)
                 }
             };
+            // A copy that takes a parent pointer cannot call its declaration
+            // either, unless `interior_args` knows how to reach the field.
+            let interior_args = call_control.interior_args(&call_path);
+            let (decl_path, decl) = if interior_args.is_some() {
+                (decl_path, decl)
+            } else {
+                decl_by_path_fallback = false;
+                (None, None)
+            };
             // The joined FunDecl is the same graph. Path-fallback must
             // still carry its source file / module (`CallControl.get_jitcode`
             // / `lltype.getfunctionptr`).
@@ -1097,6 +1106,7 @@ fn symbolic_fnaddr_targets_from(
                 decl,
                 decl_path,
                 cell_args,
+                interior_args: interior_args.unwrap_or_default(),
                 identity,
                 decl_by_path_fallback,
                 abi_by_path_fallback,

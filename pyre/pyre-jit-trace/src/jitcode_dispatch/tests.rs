@@ -3681,6 +3681,7 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
 /// can still run the wait (`reject_unresolved_call` must not bail).
 #[test]
 fn rlock_acquire_wait_residual_is_callable_fnaddr() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let _ = crate::jitcode_runtime::all_jitcodes();
     crate::jitcode_runtime::install_global_build_descr_pool();
     let acquire = crate::jitcode_runtime::all_jitcodes()
@@ -3695,8 +3696,9 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
         })
         .expect("W_RLock::acquire jitcode");
     let mut wait_paths = 0usize;
+    let mut interior_waits = 0usize;
     for reloc in &acquire.reloc_consts_i {
-        let majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, symbolic } = &reloc.kind else {
+        let majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. } = &reloc.kind else {
             continue;
         };
         if !path.contains("acquire_timed") {
@@ -3707,7 +3709,7 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
             "W_RLock::acquire residual {path} is a closure specialization"
         );
         assert!(
-            !*symbolic,
+            crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(path).is_some(),
             "W_RLock::acquire residual {path} is unpublished"
         );
         let addr = acquire.constants_i[reloc.constants_i_index];
@@ -3715,6 +3717,23 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
             majit_jitcode::codewriter::call::is_callable_fnaddr(addr),
             "W_RLock::acquire residual {path} fnaddr {addr:#x} is not callable"
         );
+        assert_eq!(
+            crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(path),
+            Some(addr),
+            "W_RLock::acquire residual {path} is not the published entry"
+        );
+        // The residual passes what the graph passes: the parent object in a
+        // copy that borrows the inlined `lock`. A poll takes a free lock and
+        // fails on a held one, so the entry must reach that field.
+        if path.contains("__p0_fi_") {
+            let wait: extern "C" fn(i64, i64) -> i64 =
+                unsafe { std::mem::transmute(addr as usize) };
+            let lock = Box::new(pyre_interpreter::module::thread::W_RLock::default());
+            let parent = &*lock as *const _ as i64;
+            assert_eq!(wait(parent, 0), 1, "{path} did not take a free lock");
+            assert_eq!(wait(parent, 0), 0, "{path} took a held lock");
+            interior_waits += 1;
+        }
         if !path.contains("rlock_class") && !path.contains("lock_class") {
             wait_paths += 1;
         }
@@ -3722,6 +3741,10 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
     assert!(
         wait_paths > 0,
         "W_RLock::acquire must residual a published acquire_timed"
+    );
+    assert!(
+        interior_waits > 0,
+        "W_RLock::acquire must pass itself to the wait on its inlined lock"
     );
 }
 

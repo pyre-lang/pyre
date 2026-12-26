@@ -11,14 +11,16 @@ pub(in crate::front::mir) use crate::front::repr_binding::{
 /// Field-only `InteriorPtrRepr` on a MIR binding (`rptr.py
 /// InteriorPtrRepr.__init__`): the variable is the parent GC pointer
 /// (`lowleveltype = parentptrtype`); `place` is the Field path
-/// getattr/setattr use (`rtype_getattr` / `rtype_setattr`).
+/// getattr/setattr use (`rtype_getattr` / `rtype_setattr`). `None` for an
+/// inlined struct field (`FieldInteriorDictKey::container`): only a further
+/// projection reads it.
 /// `Rc` is shared among copies, overlays, and merges of one binding.
 /// Not interned per key (unlike `RPythonTyper.getrepr`'s `reprs` cache);
 /// equality is by `dict_key`.
 #[derive(Clone)]
 pub(in crate::front::mir) struct FieldInteriorRepr {
     pub(in crate::front::mir) dict_key: FieldInteriorDictKey,
-    pub(in crate::front::mir) place: Place,
+    pub(in crate::front::mir) place: Option<Place>,
 }
 
 /// Sparse Repr column: missing = Unseen; otherwise the slot's Repr

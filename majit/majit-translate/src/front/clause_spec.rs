@@ -4639,6 +4639,7 @@ mod tests {
             owner_generics,
             field_name: "x".into(),
             field_ty: "i64".into(),
+            container: false,
         })]);
         let remapped = remap_binding_key_to_llbc(&from, &to, &crates, &key).expect("remap");
         let ParamBinding::FieldInterior(dict) = remapped.of_local(1) else {

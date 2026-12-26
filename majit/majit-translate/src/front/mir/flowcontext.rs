@@ -3407,6 +3407,12 @@ impl<'a> Lowering<'a> {
         &self,
         key: &FieldInteriorDictKey,
     ) -> Result<Rc<FieldInteriorRepr>, LowerError> {
+        if key.container {
+            return Ok(Rc::new(FieldInteriorRepr {
+                dict_key: key.clone(),
+                place: None,
+            }));
+        }
         let place = self.dummy_place_from_dict_key(key).ok_or_else(|| {
             LowerError::Unsupported(format!(
                 "no TypeDecl for FieldInterior {}::{}",
@@ -5469,7 +5475,134 @@ impl<'a> Lowering<'a> {
             .get(local)
             .and_then(Option::as_ref)
             .and_then(LocalValue::field_interior)
-            .map(|repr| &repr.place)
+            .and_then(|repr| repr.place.as_ref())
+    }
+
+    /// Identity of the inlined struct field `local` borrows
+    /// (`FieldInteriorDictKey::container`). The local's word is the parent.
+    pub(in crate::front::mir) fn container_interior_key(
+        &self,
+        local: usize,
+    ) -> Option<&FieldInteriorDictKey> {
+        self.local_var
+            .get(local)
+            .and_then(Option::as_ref)
+            .and_then(LocalValue::field_interior)
+            .map(|repr| &repr.dict_key)
+            .filter(|key| key.container)
+    }
+
+    /// `&(*r).field` of an inlined struct field of a GC object
+    /// (`rptr.py` `InteriorPtrRepr.rtype_getattr` of a `ContainerType`
+    /// returns the parent). The Ref bank cannot hold the address
+    /// (`jtransform.py` `rewrite_op_getsubstruct`), so the borrow is the
+    /// parent and the leaf is read at the use.
+    ///
+    /// Only a shared borrow of a one-word struct at a nonzero offset: that
+    /// word is the one leaf a projection can name. Offset zero is already
+    /// the parent address.
+    fn container_interior_repr_from_ref(
+        &self,
+        rvalue: &Rvalue,
+    ) -> Result<Option<(Rc<FieldInteriorRepr>, Place)>, LowerError> {
+        let Rvalue::Ref { place, kind, .. } = rvalue else {
+            return Ok(None);
+        };
+        if borrow_kind_is_exclusive(kind) {
+            return Ok(None);
+        }
+        let PlaceKind::Projection(inner, elem) = &place.kind else {
+            return Ok(None);
+        };
+        let Some(payload) = elem.field_payload() else {
+            return Ok(None);
+        };
+        let PlaceKind::Projection(ptr_place, ProjectionElem::Atom(label)) = &inner.kind else {
+            return Ok(None);
+        };
+        if label != "Deref"
+            || tyref_peel_one_ref_node(&ptr_place.ty, self.llbc).is_none()
+            || self.ty_scan_is_item(&inner.ty)
+            || self.place_is_raw_owned_exception_field(place)
+            || self.field_ref_base_is_opaque_call_result(place)
+        {
+            return Ok(None);
+        }
+        if let PlaceKind::Local(local) = ptr_place.kind
+            && (self.interior_field_alias.contains_key(&(local as usize))
+                || self.index_only_interior_word(local as usize).is_some()
+                || self.container_interior_key(local as usize).is_some())
+        {
+            return Ok(None);
+        }
+        if !self.inline_substruct_field_is_address(&place.ty)
+            || container_declared_gc(
+                &inner.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) != Some(true)
+            || self.one_word_struct_leaf(&place.ty).is_none()
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            self.struct_field_offset_from_payload(&inner.ty, payload)?,
+            Some(offset) if offset != 0
+        ) {
+            return Ok(None);
+        }
+        let Some((owner, name, ty, owner_id, _)) = self.resolve_adt_field(&inner.ty, payload)?
+        else {
+            return Ok(None);
+        };
+        let repr = Rc::new(FieldInteriorRepr {
+            dict_key: FieldInteriorDictKey {
+                owner_id,
+                owner_fallback: owner,
+                owner_def_id: None,
+                owner_generics: crate::front::repr_binding::empty_generic_args(),
+                field_name: name,
+                field_ty: tyref_to_ast_string(&ty, self.llbc),
+                container: true,
+            },
+            place: None,
+        });
+        Ok(Some((repr, clone_place(inner))))
+    }
+
+    /// The leaf of a by-value struct whose storage is one integer or raw
+    /// pointer word, with the struct's own field name.
+    pub(in crate::front::mir) fn one_word_struct_leaf(
+        &self,
+        ty: &TyRef,
+    ) -> Option<crate::model::InlineLeaf> {
+        let decl = tyref_by_value_struct_decl(
+            ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )?;
+        let mut leaves = collect_by_value_struct_leaves(
+            decl,
+            ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        );
+        let leaf = leaves.pop()?;
+        (leaves.is_empty()
+            && leaf.super_path.is_empty()
+            && !leaf.field.name.contains('.')
+            && leaf.field.owner_id == Some(struct_copy_owner_keys(decl, self.tombstoned_leaves).1)
+            && (value_type_is_int_bank(&leaf.ty)
+                || tyref_is_raw_pointer(&leaf.source_ty, self.llbc)))
+        .then_some(leaf)
     }
 
     /// `interior_ptr_repr_dict_key` of a scalar GC field place, or `None`
@@ -5492,6 +5625,7 @@ impl<'a> Lowering<'a> {
                 owner_generics,
                 field_name: name,
                 field_ty: tyref_to_ast_string(&ty, self.llbc),
+                container: false,
             }))
         } else if let Some((owner, name, _, _)) =
             self.opaque_scalar_field(&inner.ty, &place.ty, payload)?
@@ -5503,6 +5637,7 @@ impl<'a> Lowering<'a> {
                 owner_generics,
                 field_name: name,
                 field_ty: tyref_to_ast_string(&place.ty, self.llbc),
+                container: false,
             }))
         } else {
             let Some((_, field_idx)) = indexed_field_parts(payload) else {
@@ -5515,6 +5650,7 @@ impl<'a> Lowering<'a> {
                 owner_generics,
                 field_name: format!("__pos_{field_idx}"),
                 field_ty: tyref_to_ast_string(&place.ty, self.llbc),
+                container: false,
             }))
         }
     }
@@ -5544,7 +5680,7 @@ impl<'a> Lowering<'a> {
         };
         Ok(Some(Rc::new(FieldInteriorRepr {
             dict_key,
-            place: clone_place(place),
+            place: Some(clone_place(place)),
         })))
     }
 
@@ -5652,7 +5788,11 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         repr: &FieldInteriorRepr,
     ) -> Result<Variable, LowerError> {
-        let Some((inner, _)) = self.scalar_gc_field_interior_parts(&repr.place)? else {
+        let parts = match &repr.place {
+            Some(place) => self.scalar_gc_field_interior_parts(place)?,
+            None => None,
+        };
+        let Some((inner, _)) = parts else {
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: remaining-pointer leftover lost InteriorPtrRepr parent \
                  (`rptr.py` `InteriorPtrRepr.__init__`)"
@@ -5846,6 +5986,18 @@ impl<'a> Lowering<'a> {
             self.local_var[dest] = Some(LocalValue::FieldInterior(owner, repr));
             return Ok(true);
         }
+        // The returned word is the address: a residual caller takes it from
+        // the host function.
+        if dest != 0
+            && let Some((repr, inner)) = self.container_interior_repr_from_ref(rvalue)?
+        {
+            let owner = self.resolve_place(mir_bb, inner)?;
+            self.local_var[dest] = Some(LocalValue::FieldInterior(owner, repr));
+            return Ok(true);
+        }
+        let returned_container = |src: usize, lowering: &Self| {
+            dest == 0 && lowering.container_interior_key(src).is_some()
+        };
         // Remaining-pointer leftover dest is parentptrtype on this
         // binding (`InteriorPtrRepr.__init__`). Option dests stay `One`;
         // the leftover extract reconstructs via `defining_call`.
@@ -5859,6 +6011,7 @@ impl<'a> Lowering<'a> {
             return Ok(true);
         }
         if let Some(src) = whole_local_copy_source(rvalue)
+            && !returned_container(src, self)
             && let Some(LocalValue::FieldInterior(parent, repr)) =
                 self.local_var.get(src).cloned().flatten()
         {
@@ -5872,6 +6025,7 @@ impl<'a> Lowering<'a> {
         // `ann_direct_fieldptr` (`refuse_direct_fieldptr_address`).
         if let Rvalue::Ref { .. } | Rvalue::RawPtr { .. } = rvalue
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
+            && !returned_container(src, self)
             && let Some(LocalValue::FieldInterior(parent, repr)) =
                 self.local_var.get(src).cloned().flatten()
         {

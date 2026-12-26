@@ -47825,6 +47825,49 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
         root.starts_with("Vec<"),
         "Vec-root cast names the payload Vec, got {root}; ops={ops:?}"
     );
+    // The tag is the truth of the same word, not a field of a shell.
+    let tag = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::BinOp { op: name, lhs, .. } if name == "ne" => {
+                Some((lhs, op.result.as_ref().expect("ne writes a result")))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the tag is ne(word, 0); ops={ops:?}"));
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+        )),
+        "no tag field on the overlay word; ops={ops:?}"
+    );
+    let truth = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "bool" && operand == tag.1 => op.result.as_ref(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("bool(tag) precedes the switch; ops={ops:?}"));
+    let head = body
+        .blocks
+        .iter()
+        .find(|block| {
+            matches!(
+                &block.exitswitch,
+                Some(crate::model::ExitSwitch::Value(switch)) if switch == truth
+            )
+        })
+        .unwrap_or_else(|| panic!("the tag closes the switch; graph={body:?}"));
+    assert!(
+        head.exits
+            .iter()
+            .all(|link| matches!(link.exitcase, Some(crate::model::ExitCase::Bool(_)))),
+        "the tag is a bool switch; exits={:?}",
+        head.exits
+    );
 }
 
 /// `Some.__pos_0` of `Option<Vec<&str>>` recasts the overlay as the
@@ -83157,6 +83200,244 @@ fn look_inside_bump_of_generic_owner_field_interior_passes_parent() {
     );
 }
 
+/// `struct Lock { _lock: *mut Raw }`, the one-word struct `Obj` inlines.
+fn lock_struct_decls(lock_id: u64, raw_id: u64) -> Vec<serde_json::Value> {
+    vec![
+        interior_struct(
+            lock_id,
+            &["rlib", "Lock"],
+            &[("_lock", interior_raw_mut(interior_adt(raw_id)))],
+            8,
+            &[0],
+            false,
+        ),
+        serde_json::json!({
+            "def_id": raw_id,
+            "item_meta": interior_meta(&["rlib", "Raw"], false),
+            "kind": "Opaque"
+        }),
+    ]
+}
+
+/// `Obj { owner: i64, lock: Lock }` with `lock` at offset 8.
+fn lock_owner_decls() -> Vec<serde_json::Value> {
+    let mut decls = vec![interior_struct(
+        0,
+        &["fixture", "Obj"],
+        &[("owner", interior_i64()), ("lock", interior_adt(1))],
+        16,
+        &[0, 8],
+        false,
+    )];
+    decls.extend(lock_struct_decls(1, 2));
+    decls
+}
+
+/// `fn call_word(obj: &Obj) -> *mut Raw { word(&obj.lock) }`; `word` is
+/// function 1.
+fn call_word_of_lock_fun() -> serde_json::Value {
+    let obj_ty = interior_adt(0);
+    let lock_ty = interior_adt(1);
+    let raw_ptr = interior_raw_mut(interior_adt(2));
+    let obj_ref = shared_ref(&obj_ty);
+    let lock_ref = shared_ref(&lock_ty);
+    interior_caller(
+        "call_word",
+        1,
+        vec![obj_ref.clone()],
+        raw_ptr.clone(),
+        vec![
+            interior_local(0, None, &raw_ptr),
+            interior_local(1, Some("obj"), &obj_ref),
+            interior_local(2, Some("p"), &lock_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_shared_field_borrow(
+                    interior_place(2, &lock_ref),
+                    interior_field(1, &obj_ref, &obj_ty, &lock_ty, 1),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &lock_ref))],
+                    interior_place(0, &raw_ptr),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+/// `fn word(lock: &Lock) -> *mut Raw { lock._lock }`.
+fn word_of_lock_fun(def_id: u64, lock_id: u64, raw_id: u64) -> serde_json::Value {
+    let lock_ty = interior_adt(lock_id);
+    let raw_ptr = interior_raw_mut(interior_adt(raw_id));
+    let lock_ref = shared_ref(&lock_ty);
+    interior_fun(
+        def_id,
+        "word",
+        1,
+        vec![lock_ref.clone()],
+        raw_ptr.clone(),
+        vec![
+            interior_local(0, None, &raw_ptr),
+            interior_local(1, Some("lock"), &lock_ref),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &raw_ptr),
+                interior_use(interior_field(1, &lock_ref, &lock_ty, &raw_ptr, 0)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+/// The crate that defines `Lock` and `word`. It has no `Obj`.
+pub(crate) fn lock_word_defining_llbc() -> Llbc {
+    llbc_with_types(
+        "fixture",
+        lock_struct_decls(0, 1),
+        vec![word_of_lock_fun(0, 0, 1)],
+    )
+}
+
+/// The crate that defines `Obj` and imports `word`.
+pub(crate) fn lock_word_caller_llbc() -> Llbc {
+    let lock_ref = shared_ref(&interior_adt(1));
+    llbc_with_types(
+        "app",
+        lock_owner_decls(),
+        vec![
+            call_word_of_lock_fun(),
+            interior_opaque(
+                1,
+                &["fixture", "word"],
+                vec![lock_ref],
+                interior_raw_mut(interior_adt(2)),
+            ),
+        ],
+    )
+}
+
+fn field_reads<'a>(ops: &[&'a SpaceOperation]) -> Vec<(&'a str, bool)> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some((field.name.as_str(), field.taken_by_address)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Look-inside `word(&obj.lock)` of an inlined struct field: the argument is
+/// the parent, and the copy of `word` reads `lock._lock` off it
+/// (`InteriorPtrRepr.rtype_getattr`). No address of the field is taken.
+#[test]
+fn look_inside_borrow_of_inlined_struct_field_passes_parent() {
+    let llbc = llbc_with_types(
+        "fixture",
+        lock_owner_decls(),
+        vec![call_word_of_lock_fun(), word_of_lock_fun(1, 1, 2)],
+    );
+    let (graph, cache) =
+        super::lower_function_with_binding_cache(&llbc, "call_word").expect("lower call_word");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let args: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, args, .. } if call_target_leaf_starts_with(target, "word") => {
+                Some(args.iter().map(LinkArg::as_variable).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(args, vec![vec![Some(obj)]], "ops={ops:?}");
+    assert_eq!(field_reads(&ops), vec![], "ops={ops:?}");
+
+    let copies = cache.graphs_for_fn(1);
+    assert_eq!(copies.len(), 1, "one BindingKey copy of word");
+    let copy_ops = graph_ops(copies[0]);
+    assert_eq!(
+        field_reads(&copy_ops),
+        vec![("lock._lock", false)],
+        "ops={copy_ops:?}"
+    );
+}
+
+/// A callee with no graph takes the address itself, so the borrow stays a
+/// `taken_by_address` read (`rewrite_op_getsubstruct`), never the parent.
+#[test]
+fn residual_borrow_of_inlined_struct_field_keeps_the_address_read() {
+    let graph =
+        crate::test_support::lower_function(&lock_word_caller_llbc(), "call_word").expect("lower");
+    let ops = graph_ops(&graph);
+    assert_eq!(field_reads(&ops), vec![("lock", true)], "ops={ops:?}");
+    let address = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+        .and_then(|op| op.result.as_ref());
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call { target, args, .. }
+                if call_target_leaf_starts_with(target, "word")
+                    && args.first().and_then(LinkArg::as_variable) == address
+        )),
+        "the call takes that address; ops={ops:?}"
+    );
+}
+
+/// `fn lock_of(obj: &Obj) -> &Lock { &obj.lock }` returns the address.
+#[test]
+fn returned_borrow_of_inlined_struct_field_is_the_address() {
+    let obj_ty = interior_adt(0);
+    let lock_ty = interior_adt(1);
+    let obj_ref = shared_ref(&obj_ty);
+    let lock_ref = shared_ref(&lock_ty);
+    let fun = interior_fun(
+        0,
+        "lock_of",
+        1,
+        vec![obj_ref.clone()],
+        lock_ref.clone(),
+        vec![
+            interior_local(0, None, &lock_ref),
+            interior_local(1, Some("obj"), &obj_ref),
+            interior_local(2, Some("p"), &lock_ref),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_shared_field_borrow(
+                    interior_place(2, &lock_ref),
+                    interior_field(1, &obj_ref, &obj_ty, &lock_ty, 1),
+                ),
+                interior_assign(
+                    interior_place(0, &lock_ref),
+                    interior_use(interior_place(2, &lock_ref)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", lock_owner_decls(), vec![fun]);
+    let graph = crate::test_support::lower_function(&llbc, "lock_of").expect("lower lock_of");
+    let ops = graph_ops(&graph);
+    assert_eq!(field_reads(&ops), vec![("lock", true)], "ops={ops:?}");
+    assert_eq!(
+        graph.return_binding,
+        crate::model::GraphReturnBinding::One,
+        "the caller sees a plain word"
+    );
+}
+
 /// Same `FieldInteriorDictKey` shares one `cachedgraph`; a different field
 /// is another copy (`specialize_argtype`).
 #[test]
@@ -107221,6 +107502,97 @@ fn oparg_arg_get_lowers_without_try_get_unwrap() {
         residual.is_empty(),
         "Arg::get identity must not residualize try_get/unwrap: {residual:?}"
     );
+}
+
+/// `Arg::<UnpackExArgs>::get` is not the operand word: `From<u32>` splits
+/// it into two fields (`pyopcode.py` `UNPACK_EX`), so the call stays and
+/// `unpack_ex` receives its result.
+#[test]
+fn oparg_record_get_is_not_the_operand_word() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(llbc, "execute_unpack_ex")
+        .expect("execute_unpack_ex lowers");
+    let ops = graph_ops(&graph);
+    let call_named = |name: &str| {
+        ops.iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call { target, args, .. } => {
+                    let leaf = match target {
+                        CallTarget::FunctionPath { segments, .. } => segments.last()?.as_str(),
+                        CallTarget::Method { name, .. } => name.as_str(),
+                        _ => return None,
+                    };
+                    (crate::front::clause_spec::unspecialized_leaf(leaf) == name)
+                        .then_some((op.result.clone(), args))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} is called; graph={}", graph.dump()))
+    };
+    let (counts, _) = call_named("get");
+    let (_, args) = call_named("unpack_ex");
+    // The value crosses block links between the two calls.
+    let mut reached: Vec<_> = counts.into_iter().collect();
+    let mut next = 0;
+    while let Some(value) = reached.get(next).cloned() {
+        next += 1;
+        for link in graph.blocks.iter().flat_map(|block| &block.exits) {
+            let inputs = &graph.block(link.target).inputargs;
+            for (arg, input) in link.args.iter().zip(inputs) {
+                if arg.as_variable() == Some(&value) && !reached.contains(input) {
+                    reached.push(input.clone());
+                }
+            }
+        }
+    }
+    let passed = args
+        .last()
+        .and_then(crate::model::LinkArg::as_variable)
+        .expect("unpack_ex takes the counts");
+    assert!(reached.contains(passed), "graph={}", graph.dump());
+}
+
+/// `match (&names, &values)` over two `Option<Vec<PyObjectRef>>` parameters
+/// reads each tag through the tuple. The values are header words, which have
+/// no `__discriminant` field.
+#[test]
+fn option_rust_vec_tag_through_a_borrow_tuple_reads_the_word() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            let path = fd.item_meta.name_path_str();
+            path.contains("::argument::")
+                && path.ends_with("::new")
+                && fd.signature.inputs.len() == 7
+        })
+        .expect("Arguments::new");
+    let ctx = crate::front::mir::LowerContext::new(llbc);
+    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
+        &ctx,
+        fd,
+        crate::HostStaticAddrs::default(),
+    )
+    .expect("Arguments::new lowers");
+    let tags: Vec<_> = graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__discriminant" => {
+                Some(field.owner_root.clone())
+            }
+            _ => None,
+        })
+        .filter(|owner| owner.as_deref().is_some_and(|root| root.contains("Vec<")))
+        .collect();
+    assert!(tags.is_empty(), "{tags:?}; graph={}", graph.dump());
 }
 
 /// `rclass.py getgcflavor` of harvested `_alloc_flavor_ = raw` is a raw

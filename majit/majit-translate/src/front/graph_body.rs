@@ -1859,6 +1859,65 @@ mod tests {
         );
     }
 
+    /// `word(&obj.lock)` where `word` is defined in a crate without `Obj`:
+    /// the copy reads the leaf by the caller's owner and field name, so it
+    /// does not need the owner's declaration.
+    #[test]
+    fn cross_crate_borrow_of_inlined_struct_field_reads_the_parent() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(mir::tests::lock_word_defining_llbc(), &["word"]);
+        let caller =
+            provider.lower_named_for_test(mir::tests::lock_word_caller_llbc(), &["call_word"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let obj = graph.block(graph.startblock).inputargs.first();
+        let calls: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, args, .. } => {
+                    Some((call_leaf_name(target)?.to_string(), args.clone()))
+                }
+                _ => None,
+            })
+            .filter(|(leaf, _)| leaf.starts_with("word"))
+            .collect();
+        assert_eq!(calls.len(), 1, "calls={calls:?}");
+        let (leaf, args) = &calls[0];
+        assert!(leaf.contains("__p0_fi_"), "BindingKey copy; leaf={leaf}");
+        assert_eq!(
+            args.iter()
+                .map(crate::model::LinkArg::as_variable)
+                .collect::<Vec<_>>(),
+            vec![obj]
+        );
+        let declared = provider.declared_funcobjs();
+        let copy = declared
+            .iter()
+            .find(|decl| decl.path.segments.last() == Some(leaf))
+            .and_then(|decl| decl.graph.get())
+            .expect("the copy of word is built");
+        let reads: Vec<_> = copy
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } => {
+                    Some((field.name.as_str(), field.taken_by_address))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, vec![("lock._lock", false)]);
+    }
+
     /// Opaque import of a defining-crate `dont_look_inside` `id(&*p)`:
     /// `find_all_graphs` / `JitPolicy.look_inside_graph` has no graph, so
     /// `FunctionReprBase.call` keeps residual target, args and dest.

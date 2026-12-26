@@ -2694,10 +2694,18 @@ impl<'a> Lowering<'a> {
         let recv = self.resolve_operand(mir_bb, call.args[0].clone())?;
         let bb_id = self.emit_bb(mir_bb);
         let res = if let Some(option_owner) = inline_owner.as_deref() {
-            let disc = emit_enum_disc_read(&mut self.graph, bb_id, recv, option_owner, None);
-            // Reads the parent's inline header so `finish_gc_header_views` rewrites the tag to `cap != None niche` (`rptr.py` `InteriorPtrRepr`).
-            self.native_header_tag_sites
-                .push((disc.clone(), clone_tyref(option_ty)));
+            let recv_local = operand_local(call.args.first());
+            let disc = if tyref_option_of_rust_vec_item_kind(option_ty, self.llbc).is_some()
+                && self.borrow_names_local_value(recv_local)
+            {
+                self.emit_local_option_vec_tag(mir_bb, recv, option_ty)
+            } else {
+                let disc = emit_enum_disc_read(&mut self.graph, bb_id, recv, option_owner, None);
+                // Reads the parent's inline header so `finish_gc_header_views` rewrites the tag to `cap != None niche` (`rptr.py` `InteriorPtrRepr`).
+                self.native_header_tag_sites
+                    .push((disc.clone(), clone_tyref(option_ty)));
+                disc
+            };
             if is_some {
                 disc
             } else {

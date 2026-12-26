@@ -4119,7 +4119,7 @@ impl<'a> Lowering<'a> {
                 .expect("native Option cap");
             self.emit_host_variant_index(mir_bb, cap, &tag)
         } else {
-            self.emit_explicit_shell_tag(mir_bb, src.clone(), field_ty)
+            self.emit_local_option_vec_tag(mir_bb, src.clone(), field_ty)
         };
         let head = self.emit_bb(mir_bb);
         let none_bb = self.graph.create_block();
@@ -4152,38 +4152,24 @@ impl<'a> Lowering<'a> {
             self.emit_gc_vec_field_store(mir_bb, dest_base, dest_field, &header);
         }
         self.graph.set_goto(some_bb, join, Vec::new());
-        let links = vec![
-            Link::from_variables(
-                &self.graph,
-                Vec::new(),
-                none_bb,
-                Some(ExitCase::Const(ConstValue::Int(0))),
-            )
-            .with_prevblock(head)
-            .with_llexitcase_from_exitcase(),
-            Link::from_variables(
-                &self.graph,
-                Vec::new(),
-                some_bb,
-                Some(ExitCase::Const(ConstValue::Int(1))),
-            )
-            .with_prevblock(head)
-            .with_llexitcase_from_exitcase(),
-        ];
-        self.graph.block_mut(head).exitswitch = Some(ExitSwitch::Value(local_tag));
-        self.graph.closeblock(head, links);
+        self.graph
+            .set_branch(head, local_tag, some_bb, Vec::new(), none_bb, Vec::new());
         self.emit_block.set(mir_bb, join);
         Ok(())
     }
 
-    /// JIT-local tagged `Option<Vec>` Some payload is the Vec header
-    /// address (`RustVecRepr`), not the Option local itself.
+    /// `Some` payload of a JIT-local `Option<Vec>`: the Vec header address
+    /// (`RustVecRepr`). One-word items hold that address as the Option word;
+    /// the tagged shell of other items holds it in `__pos_0`.
     fn emit_option_some_vec_header(
         &mut self,
         mir_bb: usize,
         src: &Variable,
         field_ty: &TyRef,
     ) -> Variable {
+        if let Some(header) = self.recast_option_vec_word(mir_bb, src.clone(), field_ty) {
+            return header;
+        }
         let owner = self
             .tyref_adt_class_root(field_ty)
             .map(|root| format!("{root}::Some"));
@@ -16339,7 +16325,9 @@ impl<'a> Lowering<'a> {
         // key off the call's concrete destination type instead.  Only the
         // int-newtype results (`VarNum` / `u32`, whose bits *are* the
         // operand) alias; the enum keeps the canonical `…/rd>i` read.
-        if self.tyref_is_fieldless_enum(dest_ty) {
+        // A record result (`Arg::<UnpackExArgs>::get`) is split out of the
+        // operand by its `From<u32>`, so it keeps the call as well.
+        if self.tyref_is_fieldless_enum(dest_ty) || tyref_is_oparg_record(dest_ty, self.llbc) {
             return None;
         }
         args.get(1).cloned()
@@ -16433,15 +16421,25 @@ impl<'a> Lowering<'a> {
     ///     `__discriminant` read for a fieldless enum).
     ///     Gated on the defining impl living in `bytecode::oparg` so the
     ///     generic `from` / `as_u32` / `as_usize` names cannot match
-    ///     unrelated types.
+    ///     unrelated types. A conversion from or to a record
+    ///     ([`tyref_is_oparg_record`]) is not an identity.
     pub(in crate::front::mir) fn oparg_value_alias(
         &self,
         segments: &[String],
         args: &[Variable],
+        arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
     ) -> Option<Variable> {
         let [arg] = args else {
             return None;
         };
+        if arg_ty
+            .into_iter()
+            .chain([dest_ty])
+            .any(|ty| tyref_is_oparg_record(ty, self.llbc))
+        {
+            return None;
+        }
         let [first, .., module, impl_seg, leaf] = segments else {
             return None;
         };

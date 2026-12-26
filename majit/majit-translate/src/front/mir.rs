@@ -13831,6 +13831,7 @@ fn lower_unstructured_body(
     let result_exc_ok_is_unit =
         result_exc_callee && crate::front::result_exc::tyref_result_ok_is_unit(output, llbc);
     let finish = |lo: &mut Lowering<'_>| -> Result<(), LowerError> {
+        lo.graph.func.cachedgraph_key = lo.input_bindings.clone();
         lo.emit_pending_vec_frees();
         // SSA_to_SSI: the array store consumes the operands captured
         // by IndexMut, even if their MIR locals were reassigned. A store

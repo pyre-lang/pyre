@@ -35,6 +35,25 @@ pub struct FieldInteriorDictKey {
     pub owner_generics: serde_json::Value,
     pub field_name: String,
     pub field_ty: String,
+    /// The field is an inlined struct (`InteriorPtrRepr.rtype_getattr` of a
+    /// `ContainerType`). Its leaves come from the pointee type of the local
+    /// that holds the parent, so a crate without the owner's declaration can
+    /// lower them; `owner_def_id` is unset. `field_ty` already tells a
+    /// container from a scalar, so it does not participate in Eq/Hash.
+    pub container: bool,
+}
+
+impl FieldInteriorDictKey {
+    /// Descriptor of the inlined struct field a `container` key borrows.
+    pub(crate) fn container_field(&self) -> crate::model::FieldDescriptor {
+        crate::model::FieldDescriptor::new(
+            self.field_name.clone(),
+            Some(self.owner_fallback.clone()),
+        )
+        .with_owner_id(self.owner_id)
+        .with_owner_declared_gc(Some(true))
+        .with_base_is_deref(true)
+    }
 }
 
 impl PartialEq for FieldInteriorDictKey {
@@ -914,6 +933,7 @@ mod tests {
             owner_generics: empty_generic_args(),
             field_name: "f".to_string(),
             field_ty: "Int".to_string(),
+            container: false,
         };
         let key = BindingKey::from_params([ParamBinding::One, ParamBinding::FieldInterior(dict)]);
         let mut graph = input_graph(vec![

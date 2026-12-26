@@ -20,6 +20,7 @@ fn field_interior_dict_key_uses_owner_id_field_and_type() {
         owner_generics: crate::front::repr_binding::empty_generic_args(),
         field_name: "field".to_string(),
         field_ty: "i64".to_string(),
+        container: false,
     };
     let same_layout = key(Some(i64_id));
     assert_eq!(same_layout, key(Some(i64_id)));
@@ -41,6 +42,7 @@ fn field_interior_dict_key_uses_owner_id_field_and_type() {
         owner_generics: crate::front::repr_binding::empty_generic_args(),
         field_name: "field".to_string(),
         field_ty: "f64".to_string(),
+        container: false,
     };
     assert_ne!(key(Some(i64_id)), other_ty);
     fn hash_of(k: &FieldInteriorDictKey) -> u64 {
@@ -651,11 +653,12 @@ fn interior_of_field(field_name: &str) -> super::InteriorMerge {
             owner_generics: crate::front::repr_binding::empty_generic_args(),
             field_name: field_name.to_string(),
             field_ty: "i64".to_string(),
+            container: false,
         },
-        place: Place {
+        place: Some(Place {
             kind: PlaceKind::Local(0),
             ty: TyRef::Other(serde_json::json!("i64").into()),
-        },
+        }),
     }))
 }
 

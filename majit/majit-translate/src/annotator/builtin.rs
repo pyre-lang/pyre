@@ -2797,6 +2797,18 @@ fn cast_instance_intrinsic(
             ))),
         };
     }
+    // `Option<Vec<T>>` projects as list-or-none, the annotation of a field
+    // of that type. A JIT-local value of non-word items is the tagged Option
+    // its constructor instantiates, and the constructor and the tag read
+    // both recast to that class. Every instance operand takes the instance
+    // arm below, so the result of a wider operand contains the result of a
+    // narrower one (`annrpython.py` `setbinding`). `None` is in both
+    // families and stays `None`.
+    let tagged_option_of_list = matches!(&projected, SomeValue::List(_))
+        && majit_ir::descr::option_payload_spelling(&root).is_some();
+    if tagged_option_of_list && matches!(operand, SomeValue::None_(_)) {
+        return Ok(operand.clone());
+    }
     // A physical `TypedItemsBlock` pointer is the Rust owner for RPython's
     // direct `GcArray(Signed|Float)`. The MIR front records that cast as this
     // same pointer-narrow marker with a `[i64]` / `[f64]` target spelling.
@@ -2808,7 +2820,9 @@ fn cast_instance_intrinsic(
     // `SomeList` carries no `can_be_None` — upstream's does not either — so
     // the nullability computed above has nowhere to land on this arm; a null
     // operand is still admitted rather than hard-errored.
-    if let SomeValue::List(list) = &projected {
+    if let SomeValue::List(list) = &projected
+        && !(tagged_option_of_list && matches!(operand, SomeValue::Instance(_)))
+    {
         let dest_item = list.listdef.s_value();
         return match operand {
             SomeValue::List(op_list) => {
@@ -7538,6 +7552,73 @@ mod tests {
             !matches!(none_out, SomeValue::Tuple(_)),
             "None operand must not project dest as Tuple, got {none_out:?}"
         );
+    }
+
+    #[test]
+    fn cast_instance_intrinsic_option_of_byte_vec_is_the_tagged_option() {
+        // The constructor and the tag read of a local `Option<Vec<u8>>`
+        // recast to the tagged Option. The root projects as a nullable list,
+        // which has no `__discriminant`.
+        use crate::annotator::classdesc::ClassDef;
+        use crate::front::StructFieldRegistry;
+
+        let bk = bk();
+        let root = "option::Option<Vec<u8>>";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            root.to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            format!("{root}::Some"),
+            vec![("__pos_0".to_string(), "Vec<u8>".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let s_root = bk
+            .immutablevalue(&ConstValue::byte_str(root))
+            .expect("Option root constant");
+        let cast = |operand: SomeValue| {
+            call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(operand), Some(s_root.clone())],
+                &no_kwds(),
+            )
+            .expect("cast onto the Option root")
+        };
+
+        let some = bk
+            .getuniqueclassdef_for_enum_variant(root, "Some")
+            .expect("Some classdef");
+        // Each operand is wider than the one before it.
+        let operands = [
+            super::super::model::s_none(),
+            SomeValue::Instance(SomeInstance::new(Some(some), true, Default::default())),
+            SomeValue::Instance(SomeInstance::new(None, true, Default::default())),
+        ];
+        let results: Vec<SomeValue> = operands.iter().cloned().map(cast).collect();
+        for i in 1..operands.len() {
+            assert_eq!(
+                union(&operands[i], &operands[i - 1]).expect("operands of one variable"),
+                operands[i]
+            );
+            assert_eq!(
+                union(&results[i], &results[i - 1]).expect("results of one variable"),
+                results[i],
+                "a wider operand must not leave the family of a narrower one"
+            );
+        }
+        for result in &results[1..] {
+            let SomeValue::Instance(inst) = result else {
+                panic!("the tagged Option, got {result:?}");
+            };
+            ClassDef::s_getattr(
+                inst.classdef.as_ref().expect("classdef"),
+                "__discriminant",
+                &Default::default(),
+            )
+            .expect("the tag of the Option");
+        }
     }
 
     #[test]

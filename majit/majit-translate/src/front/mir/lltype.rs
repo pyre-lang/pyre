@@ -14616,7 +14616,8 @@ pub(in crate::front::mir) fn fun_decl_is_oparg_arg_get(llbc: &Llbc, fd: &FunDecl
 /// Identity Unstructured of `Arg::get`: copy the `OpArg` argument onto
 /// the return local. `None` when T is a fieldless enum — those keep the
 /// `Ref` enum shape so a downstream `Discriminant` still reads a tag
-/// (`oparg_arg_get_alias`).
+/// (`oparg_arg_get_alias`) — or a record, which `From<u32>` splits the
+/// operand into.
 pub(in crate::front::mir) fn maybe_oparg_arg_get_identity_body(
     llbc: &Llbc,
     fd: &FunDecl,
@@ -14626,7 +14627,7 @@ pub(in crate::front::mir) fn maybe_oparg_arg_get_identity_body(
     if !fun_decl_is_oparg_arg_get(llbc, fd) {
         return None;
     }
-    if tyref_is_fieldless_enum_free(output, llbc) {
+    if tyref_is_fieldless_enum_free(output, llbc) || tyref_is_oparg_record(output, llbc) {
         return None;
     }
     crate::front::clause_spec::identity_unstructured_copying_input(1, inputs, output)
@@ -14685,6 +14686,23 @@ pub(in crate::front::mir) fn tyref_is_oparg(ty: &TyRef, llbc: &Llbc) -> bool {
             | "Label"
             | "ResumeContext"
     )
+}
+
+/// An `OpArgType` struct with more than one field (`UnpackExArgs { before,
+/// after }`). Its `From<u32>` splits the operand (`pyopcode.py` `UNPACK_EX`:
+/// `left = oparg & 0xff`, `right = (oparg & 0xff00) >> 8`), so the value is
+/// not the operand word that [`tyref_is_oparg`] describes.
+pub(in crate::front::mir) fn tyref_is_oparg_record(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_node(ty, llbc)
+        .and_then(|node| strip_ty_wrappers(node, llbc))
+        .and_then(adt_node_def_id)
+        .and_then(|id| llbc.type_by_id(id))
+        .is_some_and(|td| {
+            td.item_meta
+                .name_path_str()
+                .starts_with("rustpython_compiler_core::bytecode::oparg::")
+                && matches!(&td.kind, TypeDeclKind::Struct(fields) if fields.len() > 1)
+        })
 }
 
 /// Field-type spelling of a `newtype_oparg!` transparent `u32` wrapper.

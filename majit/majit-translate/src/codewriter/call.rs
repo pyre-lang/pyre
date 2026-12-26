@@ -14638,6 +14638,59 @@ impl CallControl {
         )
     }
 
+    /// `(parameter, words)` of each parameter of `path` that is a parent
+    /// pointer where the host function takes the address of a field
+    /// (`InteriorPtrRepr`). genc compiles every copy of a graph; the host
+    /// compiles only the original, so a native entry for the copy steps
+    /// over the `words` pointers before the field. Empty for a graph that is
+    /// not such a copy. `None` when a parameter is not that shape: no native
+    /// entry can reach the original with that word.
+    pub(crate) fn interior_args(&self, path: &CallPath) -> Option<Vec<(usize, usize)>> {
+        use crate::front::repr_binding::{ParamBinding, ScalarAddressKind};
+
+        let Some(func) = self.func_effects(path) else {
+            return Some(Vec::new());
+        };
+        let mut interior_args = Vec::new();
+        for (i, param) in func.cachedgraph_key.params().iter().enumerate() {
+            match param {
+                ParamBinding::One | ParamBinding::ScalarAddress(ScalarAddressKind::Raw) => {}
+                ParamBinding::FieldInterior(dict_key) if dict_key.container => {
+                    let words = self.header_words_before(&dict_key.container_field())?;
+                    interior_args.push((i, words));
+                }
+                ParamBinding::ScalarAddress(ScalarAddressKind::Interior)
+                | ParamBinding::FieldInterior(_)
+                | ParamBinding::SharedItemInterior(_) => return None,
+            }
+        }
+        Some(interior_args)
+    }
+
+    /// Pointer words of the object header that `field` directly follows.
+    ///
+    /// The source of a native entry is generated once and compiled for
+    /// every target, so the offset of the extraction target does not do: a
+    /// wasm32 pointer is 4 bytes. A header of thin pointers is the same
+    /// number of words everywhere. The number is even, so no target pads
+    /// before a field of one word or 8 bytes. `None` for any other field.
+    fn header_words_before(&self, field: &crate::model::FieldDescriptor) -> Option<usize> {
+        let offset = crate::assembler::inline_substruct_field_offset(self, field)?;
+        let header = &self
+            .struct_field_entries(field.owner_root.as_deref()?)?
+            .first()?
+            .ty;
+        if !crate::codewriter::heaptracker::is_host_object_header_owner(self, header) {
+            return None;
+        }
+        let rows = self.struct_field_entries(header)?;
+        let words = rows.len();
+        (rows.iter().all(|row| thin_raw_pointer_spelling(&row.ty))
+            && words.is_multiple_of(2)
+            && words * crate::layout::target_word_size() == offset)
+            .then_some(words)
+    }
+
     /// Size of the post-`find_all_graphs` candidate set — the graphs the
     /// portal closure actually reaches, against which the registered graph
     /// count (`function_graphs.len()`) is the eagerly-lowered universe.
@@ -39306,6 +39359,84 @@ mod tests {
             targets.iter().all(|t| t.path != key),
             "FrameAnchor formal must not emit a residual shim, got {targets:?}"
         );
+    }
+
+    /// `wait(&obj.lock, us)` in a copy that takes `obj`: a native entry of
+    /// the copy steps over the two pointers of the object header. A field
+    /// after anything else has no offset that holds on every target, so the
+    /// copy gets no native entry.
+    #[test]
+    fn interior_args_of_a_copy_count_the_header_words_before_the_field() {
+        use crate::front::repr_binding::{
+            BindingKey, FieldInteriorDictKey, ParamBinding, binding_leaf_postfix,
+            empty_generic_args,
+        };
+
+        let owner_id = majit_ir::descr::StructId::from_canonical("m::Obj");
+        let key = BindingKey::from_params([ParamBinding::FieldInterior(FieldInteriorDictKey {
+            owner_id: Some(owner_id),
+            owner_fallback: "m::Obj".into(),
+            owner_def_id: None,
+            owner_generics: empty_generic_args(),
+            field_name: "lock".into(),
+            field_ty: "Lock".into(),
+            container: true,
+        })]);
+        let leaf = format!("wait{}", binding_leaf_postfix(&key));
+        let copy = CallPath::from_segments(["m", leaf.as_str()]);
+        let interior_args = |first: (&str, &str), offset: usize, path: &CallPath| {
+            let mut cc = CallControl::new();
+            let mut fields = crate::front::StructFieldRegistry::default();
+            fields.fields.insert(
+                "PyObject".to_string(),
+                vec![
+                    ("ob_type".to_string(), "*const PyType".to_string()),
+                    ("w_class".to_string(), "*mut PyObject".to_string()),
+                ],
+            );
+            fields.fields.insert(
+                "m::Obj".to_string(),
+                vec![
+                    (first.0.to_string(), first.1.to_string()),
+                    ("lock".to_string(), "Lock".to_string()),
+                ],
+            );
+            cc.set_struct_fields(fields);
+            cc.set_struct_layout(
+                owner_id,
+                StructLayout {
+                    size: offset + 8,
+                    align: 8,
+                    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                    repr_transparent: false,
+                    fields: vec![StructFieldLayout {
+                        name: "lock".into(),
+                        offset,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Struct,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: Default::default(),
+                    ll_struct_by_args: Default::default(),
+                },
+            );
+            let mut graph = FunctionGraph::new(leaf.as_str());
+            graph.func.cachedgraph_key = key.clone();
+            cc.register_function_graph(copy.clone(), graph);
+            cc.interior_args(path)
+        };
+        let header = ("ob", "PyObject");
+        assert_eq!(interior_args(header, 16, &copy), Some(vec![(0, 2)]));
+        assert_eq!(
+            interior_args(header, 16, &CallPath::from_segments(["m", "wait"])),
+            Some(Vec::new())
+        );
+        // Another field sits between the header and `lock`.
+        assert_eq!(interior_args(header, 24, &copy), None);
+        // No object header.
+        assert_eq!(interior_args(("count", "i64"), 8, &copy), None);
     }
 
     /// `call.py CallControl.get_jitcode` keys `self.jitcodes` on the graph

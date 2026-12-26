@@ -721,6 +721,8 @@ struct SelectedAdapter<'a> {
     layouts: &'a [Arc<BhSizeSpec>],
     /// Per-source-parameter graph `MutRef<T>` stamp (`SymbolicFnaddrTarget.cell_args`).
     cells: Vec<bool>,
+    /// `SymbolicFnaddrTarget::interior_args`.
+    interior_args: &'a [(usize, usize)],
     /// `SymbolicTargetDecl::leaves_caller_roots`.
     leaves_caller_roots: bool,
 }
@@ -932,7 +934,7 @@ fn select_target<'a>(
     {
         return Err(Skip::from("arg-shape"));
     }
-    Ok(SelectedAdapter {
+    let adapter = SelectedAdapter {
         index,
         path: &target.path,
         rust_path,
@@ -945,8 +947,20 @@ fn select_target<'a>(
         instance_args: &target.identity.instance_args,
         layouts,
         cells,
+        interior_args: &target.interior_args,
         leaves_caller_roots: decl.leaves_caller_roots,
-    })
+    };
+    // A field address is one raw word; it is neither a GC root nor a cell.
+    let pin_slots = adapter_pin_slots(&adapter);
+    if target.interior_args.iter().any(|&(arg, _)| {
+        arg_first_slot(&adapter, arg).is_none_or(|slot| {
+            arg_formal_slots(&adapter.plan.args[arg].conversion) != 1
+                || pin_slots.iter().any(|&(pinned, _, _)| pinned == slot)
+        })
+    }) {
+        return Err(skip_detailed("arg-shape", "arg-interior"));
+    }
+    Ok(adapter)
 }
 
 fn collect_private_type_paths(repo: &Path) -> BTreeSet<String> {
@@ -1090,6 +1104,17 @@ fn arg_formal_slots(conversion: &ArgConversion) -> usize {
         }
         _ => 1,
     }
+}
+
+/// First adapter formal of source parameter `arg`.
+fn arg_first_slot(adapter: &SelectedAdapter<'_>, arg: usize) -> Option<usize> {
+    let before = adapter.plan.args.get(..=arg)?.split_last()?.1;
+    Some(
+        before
+            .iter()
+            .map(|arg| arg_formal_slots(&arg.conversion))
+            .sum(),
+    )
 }
 
 /// Graph-cell arguments are `MutRef<T>`: a sized `&mut ADT` (or
@@ -3577,6 +3602,13 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     out.push_str("    ::majit_ir::icf_identity!(\"");
     out.push_str(&escape_rust_string(&icf_identity_key(adapter)));
     out.push_str("\");\n");
+    for &(arg, words) in adapter.interior_args {
+        let slot = arg_first_slot(adapter, arg).expect("select_target checked the parameter");
+        let _ = writeln!(
+            out,
+            "    let a{slot} = a{slot} + {words} * core::mem::size_of::<usize>() as i64;"
+        );
+    }
     // Copy STR/u8 slice payloads before `pin_roots`, which may collect.
     // Object-element GcArray copies wait until after the pin reloads `aN`.
     // Graph-cell handles unpack after pin (`HandleRefPlan` / MutRef<T>).
@@ -4454,6 +4486,7 @@ pub fn emit_adapter_source(
         instance_args,
         layouts,
         cells,
+        interior_args: &target.interior_args,
         leaves_caller_roots: target
             .decl
             .as_ref()
@@ -5476,6 +5509,30 @@ mod tests {
             decl_path: Some(format!("pyre_interpreter::{path}")),
             ..Default::default()
         }
+    }
+
+    /// A copy that takes the parent pointer calls the original with the
+    /// address of the field.
+    #[test]
+    fn adapter_of_an_interior_copy_adds_the_field_offset() {
+        let mut target = noncopy_arg_target(
+            "baseobjspace::wait__p0_fi_1_lock_Lock",
+            TyShape::Ref {
+                mutable: false,
+                sized: true,
+                pointee: Box::new(adt_ty("majit_rlib::rthread::ThreadLock")),
+            },
+            'r',
+        );
+        let original = emit_adapter_source(&target, "super::wait", "pyre_interpreter", &[]);
+        assert!(!original.contains("let a0 = a0 +"), "{original}");
+        target.interior_args = vec![(0, 2)];
+        let copy = emit_adapter_source(&target, "super::wait", "pyre_interpreter", &[]);
+        let add = copy
+            .find("let a0 = a0 + 2 * core::mem::size_of::<usize>() as i64;")
+            .expect("offset");
+        let call = copy.find("super::wait(").expect("call");
+        assert!(add < call, "{copy}");
     }
 
     #[test]
@@ -7840,6 +7897,7 @@ pub mod cpyext;
             layouts: &layouts,
             cells: cells_r,
             leaves_caller_roots: false,
+            interior_args: &[],
         };
         let plain_selected = SelectedAdapter {
             index: 2,
@@ -7855,6 +7913,7 @@ pub mod cpyext;
             layouts: &layouts,
             cells: cells_p,
             leaves_caller_roots: false,
+            interior_args: &[],
         };
         let mut out = String::new();
         emit_adapter(&mut out, &rtyped_selected);
