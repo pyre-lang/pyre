@@ -1055,6 +1055,31 @@ impl StructFieldRegistry {
         Self::owner_set_contains(&self.raw_word_owners, class_root)
     }
 
+    /// The spelling `get_type_flag` classifies for a field or item of type
+    /// `ty`.
+    ///
+    /// `descr.py` `get_type_flag` reads `TYPE.TO._gckind`: a `Ptr` to a raw
+    /// struct is `FLAG_UNSIGNED`. `*mut T` names `T` and not that flavor, so
+    /// a pointer to an owner in `raw_word_owners` is spelled as the address
+    /// word `rffi.VOIDP`. A bare leaf two modules share has no `StructId`
+    /// and keeps its spelling: the other owner may be a GC struct.
+    pub(crate) fn type_flag_spelling<'a>(&self, ty: &'a str) -> &'a str {
+        let spelling = ty.trim();
+        let Some(pointee) = spelling
+            .strip_prefix("*mut ")
+            .or_else(|| spelling.strip_prefix("*const "))
+        else {
+            return ty;
+        };
+        let names_one_struct =
+            pointee.contains("::") || majit_ir::descr::struct_id_for_name(pointee).is_some();
+        if names_one_struct && self.raw_word_owner_contains(pointee) {
+            "*mut c_void"
+        } else {
+            ty
+        }
+    }
+
     pub(crate) fn has_exact_layout(&self, id: majit_ir::descr::StructId) -> bool {
         self.exact_layout_ids.binary_search(&id).is_ok()
     }

@@ -1798,6 +1798,18 @@ fn field_spelling_lltype(
         if pointee == "u8" {
             return crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone();
         }
+        // `rffi.py` `VOIDP` / `VOIDPP`: a `void *` field is the same `Ptr`
+        // that a null or a cast of that type carries.
+        if is_c_void_leaf_spelling(&pointee) {
+            return crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone();
+        }
+        if pointee
+            .strip_prefix("*const ")
+            .or_else(|| pointee.strip_prefix("*mut "))
+            .is_some_and(is_c_void_leaf_spelling)
+        {
+            return crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone();
+        }
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
@@ -21419,6 +21431,35 @@ mod tests {
             raw_struct_ptr_from_layout(&reg, &layouts, owner).is_none(),
             "repr(transparent) wrapper is the inner field, not a raw ADT"
         );
+    }
+
+    /// A `void *` field is `rffi.VOIDP`, the `Ptr` a null or a cast of that
+    /// type carries. `llannotation.py` has no union of `SomeAddress` and
+    /// `SomePtr`, so an `Address` field could not merge with either.
+    #[test]
+    fn void_pointer_field_is_voidp() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rffi::{VOIDP, VOIDPP};
+
+        let reg = crate::front::StructFieldRegistry::default();
+        let (layouts, _ids) = crate::test_support::layout_table_for(&[], GcKind::Raw);
+        for gckind in [GcKind::Raw, GcKind::Gc] {
+            for (spelling, expected) in [
+                ("*const core::ffi::c_void", &*VOIDP),
+                ("*mut c_void", &*VOIDP),
+                ("*mut *mut core::ffi::c_void", &*VOIDPP),
+            ] {
+                let field = super::field_spelling_lltype(
+                    &reg,
+                    &layouts,
+                    spelling,
+                    gckind,
+                    1,
+                    &mut HashMap::new(),
+                );
+                assert_eq!(&field, expected, "{spelling} in a {gckind:?} owner");
+            }
+        }
     }
 
     /// `PyObject` is the inlined field-0 parent of `W_IntObject`, so

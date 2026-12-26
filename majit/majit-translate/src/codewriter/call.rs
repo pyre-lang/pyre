@@ -8288,6 +8288,27 @@ impl CallControl {
         &self.struct_fields
     }
 
+    /// `descr.py` `get_type_flag` of a field or item type of this program.
+    pub(crate) fn type_flag(
+        &self,
+        type_str: &str,
+    ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+        self.type_flag_with_size(type_str, None)
+    }
+
+    /// [`Self::type_flag`] with the size the STRUCT layout recorded.
+    pub(crate) fn type_flag_with_size(
+        &self,
+        type_str: &str,
+        layout_size: Option<usize>,
+    ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+        get_type_flag_with_size(
+            self.struct_fields.type_flag_spelling(type_str),
+            &self.raw_alloc_flavor_structs,
+            layout_size,
+        )
+    }
+
     /// Register the interpreter's fallible-return carrier (see the
     /// `error_carrier` field doc).
     pub fn set_error_carrier(&mut self, spec: crate::OwnedErrorCarrierSpec) {
@@ -9524,7 +9545,7 @@ impl CallControl {
                 majit_ir::value::Type::Ref,
             )
         } else if let Some(elem) = elem_ref {
-            let (f, t, s) = get_type_flag(elem, &self.raw_alloc_flavor_structs);
+            let (f, t, s) = self.type_flag(elem);
             (f, s, t)
         } else {
             (
@@ -10141,10 +10162,8 @@ impl CallControl {
                         self, owner_root,
                     )
                     .and_then(|_| enum_variant_word_int_option_seat(fty));
-                let (flag, ir_type, field_size) =
-                    variant_word_int_option_seat.unwrap_or_else(|| {
-                        get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size)
-                    });
+                let (flag, ir_type, field_size) = variant_word_int_option_seat
+                    .unwrap_or_else(|| self.type_flag_with_size(fty, layout_size));
                 // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
                 // open with `if FIELD is lltype.Void: continue`, so a zero-sized
                 // field is in neither the descr list nor the positional census.
@@ -10443,7 +10462,7 @@ impl CallControl {
             return None;
         }
         let leaf = &entries[0];
-        let (_, ir_type, _) = get_type_flag(&leaf.ty, &self.raw_alloc_flavor_structs);
+        let (_, ir_type, _) = self.type_flag(&leaf.ty);
         if ir_type == majit_ir::value::Type::Void || self.is_known_struct(&leaf.ty) {
             return None;
         }
@@ -10549,8 +10568,7 @@ impl CallControl {
                 .struct_layout_for(fty)
                 .map(|layout| layout.size)
                 .filter(|&s| s > 0);
-            let (flag, ir_type, field_size) =
-                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
+            let (flag, ir_type, field_size) = self.type_flag_with_size(fty, layout_size);
             if ir_type == majit_ir::value::Type::Void || fname == "typeptr" {
                 continue;
             }
@@ -10822,8 +10840,7 @@ impl CallControl {
             for row in fields {
                 let fname = &row.name;
                 let fty = &row.ty;
-                let (flag, ir_type, field_size) =
-                    get_type_flag(fty, &self.raw_alloc_flavor_structs);
+                let (flag, ir_type, field_size) = self.type_flag(fty);
                 // Same skip, same reason as `fielddescrof_concrete`: this walk
                 // hands its match to `field_pos_in`, and `heaptracker.py
                 // all_interiorfielddescrs` / `get_fielddescr_index_in` both drop
@@ -22255,8 +22272,7 @@ fn all_interiorfielddescrs(
     for row in fields.iter() {
         let field_name = &row.name;
         let field_type_str = &row.ty;
-        let (flag, field_type, field_size) =
-            get_type_flag(field_type_str, &cc.raw_alloc_flavor_structs);
+        let (flag, field_type, field_size) = cc.type_flag(field_type_str);
         if field_type == majit_ir::value::Type::Void {
             continue;
         }
@@ -22460,7 +22476,7 @@ fn compute_struct_size_uncached(
                 .map(|l| l.size)
                 .unwrap_or(crate::layout::target_word_size())
         } else {
-            let (_, field_type, s) = get_type_flag(field_type_str, &cc.raw_alloc_flavor_structs);
+            let (_, field_type, s) = cc.type_flag(field_type_str);
             if field_type == majit_ir::value::Type::Void || s == 0 {
                 continue;
             }

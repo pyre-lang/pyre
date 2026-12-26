@@ -361,7 +361,8 @@ impl HeuristicLayoutProvider {
 
 /// Pair-field rows for the heuristic layout provider, with by-value
 /// `#[repr(transparent)]` wrappers peeled to the inner field spelling
-/// (`rordereddict.py` `get_ll_dict` `DICTKEY`; `field_row_lltype`).
+/// (`rordereddict.py` `get_ll_dict` `DICTKEY`; `field_row_lltype`), and a
+/// pointer to a raw struct spelled as the address word it is.
 pub(crate) fn provider_pair_fields(
     struct_fields: &crate::front::semantic::StructFieldRegistry,
 ) -> HashMap<String, Vec<(String, String)>> {
@@ -371,6 +372,10 @@ pub(crate) fn provider_pair_fields(
         for (_name, ty) in rows.iter_mut() {
             if let Some(inner) = struct_fields.transparent_inner_field(ty) {
                 *ty = inner;
+            }
+            let flag_spelling = struct_fields.type_flag_spelling(ty);
+            if flag_spelling != ty.as_str() {
+                *ty = flag_spelling.to_string();
             }
         }
     }
@@ -1161,6 +1166,84 @@ mod tests {
             .find(|field| field.name == "key")
             .expect("key");
         assert_eq!(unpeeled_key.flag, majit_ir::descr::ArrayFlag::Struct);
+    }
+
+    /// `descr.py` `get_type_flag`: a `Ptr` to a raw struct is
+    /// `FLAG_UNSIGNED`, so a C struct of such pointers stays raw. A pointer
+    /// to any other struct is `FLAG_POINTER`.
+    #[test]
+    fn pointer_to_a_raw_struct_is_an_address_word() {
+        use crate::front::semantic::{FieldRow, StructFieldRegistry};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let (table, procs, object) = ("capi::Table", "capi::Procs", "obj::Object");
+        let holder = "obj::Holder";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields
+            .insert(procs.to_string(), vec![FieldRow::named("get", "usize")]);
+        reg.fields.insert(
+            table.to_string(),
+            vec![
+                FieldRow::named("size", "usize"),
+                FieldRow::named("procs", "*mut capi::Procs"),
+                FieldRow::named("base", "*const capi::Table"),
+            ],
+        );
+        reg.fields.insert(
+            holder.to_string(),
+            vec![
+                FieldRow::named("procs", "*mut capi::Procs"),
+                FieldRow::named("object", "*mut obj::Object"),
+            ],
+        );
+        reg.raw_word_owners.insert(table.to_string());
+        reg.raw_word_owners.insert(procs.to_string());
+
+        let known = HashSet::from([table, procs, object, holder].map(str::to_string));
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &provider_pair_fields(&reg),
+            &known,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let flags = |owner: &str| -> Vec<_> {
+            let layout = provider.get_struct_layout(owner).unwrap();
+            layout
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), field.flag, field.field_type))
+                .collect()
+        };
+        let address = (
+            majit_ir::descr::ArrayFlag::Unsigned,
+            majit_ir::value::Type::Int,
+        );
+        let word = |name: &str| (name.to_string(), address.0, address.1);
+        assert_eq!(flags(table), [word("size"), word("procs"), word("base")]);
+        assert_eq!(
+            provider.get_struct_layout(table).unwrap().gckind,
+            GcKind::Raw
+        );
+        let gc_word = (
+            "object".to_string(),
+            majit_ir::descr::ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+        );
+        assert_eq!(flags(holder), [word("procs"), gc_word]);
+        assert_eq!(
+            provider.get_struct_layout(holder).unwrap().gckind,
+            GcKind::Gc
+        );
+
+        let mut cc = crate::codewriter::call::CallControl::new();
+        cc.set_struct_fields(reg);
+        let (flag, ty, _) = cc.type_flag("*mut capi::Procs");
+        assert_eq!((flag, ty), address);
+        let (flag, _, _) = cc.type_flag("*mut obj::Object");
+        assert_eq!(flag, majit_ir::descr::ArrayFlag::Pointer);
+        // A bare leaf with no `StructId` may name another module's struct.
+        let (flag, _, _) = cc.type_flag("*mut ZzUnregisteredProcs");
+        assert_eq!(flag, majit_ir::descr::ArrayFlag::Pointer);
     }
 
     /// Explicit sum-shell payload slots are WORD (`rclass.py`
