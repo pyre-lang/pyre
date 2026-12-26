@@ -2175,18 +2175,19 @@ pub unsafe fn alloc_mro_block_young_gc(values: &[PyObjectRef]) -> *mut FixedObje
 /// ask `threshold_reached` — [`try_gc_alloc_young_nonmoving_no_collect_raw`]
 /// is that contract with a stable address.
 ///
+/// The items come from `len` published root slots starting at `base`, read
+/// after the malloc.
+///
 /// # Safety
-/// Same contract as [`alloc_mro_block_gc`].
-pub unsafe fn alloc_mro_block_young_nonmoving_gc(values: &[PyObjectRef]) -> *mut FixedObjectArray {
-    let len = values.len();
-    let payload = FIXED_ARRAY_ITEMS_OFFSET + std::mem::size_of_val(values);
-    let _roots = crate::gc_roots::push_roots();
-    let save = crate::gc_roots::pin_roots(values);
+/// `base..base + len` are live, normalized slots of this thread's root stack.
+/// Otherwise the contract of [`alloc_mro_block_gc`].
+pub unsafe fn alloc_mro_block_young_nonmoving_gc(base: usize, len: usize) -> *mut FixedObjectArray {
+    let payload = FIXED_ARRAY_ITEMS_OFFSET + len * std::mem::size_of::<PyObjectRef>();
     let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
         PY_OBJECT_ARRAY_GC_TYPE_ID,
         payload,
     );
-    unsafe { fill_mro_block_from_slot(save, len, raw) }
+    unsafe { fill_mro_block_from_slot(base, len, raw) }
 }
 
 /// `rlist.py` `_ll_alloc_and_clear` (`@jit.oopspec("newlist_clear(count)")`) for a
@@ -2323,20 +2324,18 @@ unsafe fn fill_mro_block_from_slot(
             .unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
             as *mut FixedObjectArray
     };
-    // The ownership question runs before the elements are written rather than
-    // between them and the barrier — see `alloc_list_items_block_gc`.  This
-    // block is raw-malloced and never moves, so no re-read is owed for the
-    // address. Items are copied from the shadow-stack pin taken before the
-    // malloc (`framework.py pop_roots`): a collecting stable request
-    // forwards those slots, not the caller's slice.
-    let owns_block = crate::gc_hook::try_gc_owns_object(block as crate::gc_hook::GCREF);
+    // A non-null `raw` is the collector's own block, so its barrier needs no
+    // ownership query. The block is raw-malloced and never moves, so no
+    // re-read is owed for the address. Items are copied from the shadow-stack
+    // pin taken before the malloc (`framework.py pop_roots`): a collecting
+    // stable request forwards those slots, not the caller's slice.
     unsafe {
         (*block).len = len;
         // Old→young barrier if the block landed in old-gen and any element is a
         // young object: registers the block on the remembered set so a later
         // minor collection forwards the young MRO entries.
-        if owns_block {
-            crate::gc_hook::try_gc_write_barrier(block as crate::gc_hook::GCREF);
+        if !raw.is_null() {
+            crate::gc_hook::try_gc_write_barrier_managed(raw);
         }
         let items = (*block).items_mut_ptr();
         let dst = std::slice::from_raw_parts_mut(items, len);
