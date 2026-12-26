@@ -958,6 +958,17 @@ fn main() {
         );
         println!("   inserted_by_table: {inserted_n}");
         println!("   annotated_not_inserted: {annotated_not_inserted}");
+        // Named for the same reason as the unbracketed calls above.
+        for (f, _) in found_host_malloc
+            .iter()
+            .zip(inserted_flags.iter().zip(annotated_flags.iter()))
+            .filter(|(_, (inserted, annotated))| **annotated && !**inserted)
+        {
+            println!(
+                "       annotated call: {}:{}  {}  across {}  live_non_arg={:?} live_arg={:?}",
+                f.file, f.line, f.func_name, f.callee_name, f.live_non_arg, f.live_arg
+            );
+        }
         println!(
             "       counting unresolved dispatch as collecting too: {} in {} fn(s)",
             found_conservative.len(),

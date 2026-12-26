@@ -2879,9 +2879,10 @@ fn array_value_del(_args: &[PyObjectRef]) -> PyResult {
     ))
 }
 
-/// [3.15-spec] `raw` is a getset without a deleter; `lib_pypy/_ctypes/array.py`
-/// has a `property`, whose error names it "property of '%s' object has no
-/// deleter".
+/// [3.15-spec] `del (c_char * 3)().raw` on 3.15.2t raises "attribute 'raw' of
+/// 'c_char_Array_3' objects cannot be deleted"; a subclass is named by
+/// its own class.  The `property(getraw, setraw)` of `lib_pypy/_ctypes/array.py`
+/// `ArrayMeta.__new__` says "property of '%s' object has no deleter".
 fn char_array_raw_del(args: &[PyObjectRef]) -> PyResult {
     Err(pyre_interpreter::PyError::attribute_error(format!(
         "attribute 'raw' of '{}' objects cannot be deleted",
