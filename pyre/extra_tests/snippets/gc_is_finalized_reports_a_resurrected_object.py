@@ -13,6 +13,7 @@ False for it is correct.
 """
 
 import gc
+import sys
 
 storage = []
 
@@ -62,3 +63,40 @@ assert gc.is_finalized(gen) is True
 
 # An object no collector tracks is never finalized.
 assert gc.is_finalized(3) is False
+
+
+# A `__del__` that cannot be bound is skipped without a report; an error of the
+# call is reported.
+class Unbindable:
+    def __get__(self, instance, owner):
+        bound.append(type(instance))
+        raise ValueError("bind")
+
+
+class NeverCalled:
+    __del__ = Unbindable()
+
+
+class Raising:
+    def __del__(self):
+        raise ValueError("call")
+
+
+class Bound:
+    def __get__(self, instance, owner):
+        return lambda: bound.append(owner)
+
+
+class CalledThroughGet:
+    __del__ = Bound()
+
+
+bound = []
+reports = []
+sys.unraisablehook = lambda report: reports.append(str(report.exc_value))
+for cls in (NeverCalled, Raising, CalledThroughGet):
+    cls()
+    gc.collect()
+sys.unraisablehook = sys.__unraisablehook__
+assert bound == [NeverCalled, CalledThroughGet], bound
+assert reports == ["call"], reports
