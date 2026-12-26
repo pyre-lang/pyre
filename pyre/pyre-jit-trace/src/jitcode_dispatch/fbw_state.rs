@@ -2032,8 +2032,8 @@ fn fbw_bridge_cursor_journal_push(
 /// List, list-reverse, and tuple iterators move only a cursor.  A generator,
 /// `map`, dict/set iterator, itertools iterator, or user `__next__` does not:
 /// nothing is recorded, and entry replay would call `__next__` again.
-/// `try_walker_specialize_for_iter_next` folds a machine-word `range` before
-/// this residual and journals that fold's own advance.
+/// `try_walker_orthodox_range_iter_next` descends a machine-word `range` before
+/// this residual and journals its advance.
 pub(crate) fn fbw_bridge_iter_journalable(iter: pyre_object::PyObjectRef) -> bool {
     if iter.is_null() {
         return false;
@@ -2144,7 +2144,7 @@ pub(crate) enum ForiterPendingCursor {
         seq_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
     },
     Range {
-        shape: RangeStepOneShape,
+        shape: RangeIterShape,
         current: i64,
         remaining: i64,
     },
@@ -2547,7 +2547,7 @@ fn finish_range_helper_consume<Sym: WalkSym>(
     helper_ran_in_child: bool,
     iter_op: OpRef,
     iter_obj: pyre_object::PyObjectRef,
-    shape: RangeStepOneShape,
+    shape: RangeIterShape,
     concrete_current: i64,
     concrete_remaining: i64,
     journal_mark: FbwEffectJournalMark,

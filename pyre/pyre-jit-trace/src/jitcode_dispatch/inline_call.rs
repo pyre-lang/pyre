@@ -34945,25 +34945,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         } else if let Some(op_tag) =
             super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
         {
-            // Named `add`/`mul`/… helpers arrive as `dR>r`, not
-            // `binary_value_from_tag`.  Descend the generated body the same
-            // way the tagged helper does; do not emit `try_emit_exact_*`
-            // under this descent row.
-            //
-            // This frame is already that helper walk (`perform_call` of
-            // `binary_value_from_tag` → `and_` / `add` / …).  Opening the
-            // wrapper again suspends at this inline_call and the driver
-            // pushes it forever.  Walk the callee body instead.
-            if !ctx.fbw_mode.transparent_helper_subwalk {
-                let tag_op = ctx.trace_ctx.const_int(op_tag);
-                if let Some(outcome) = spec_gate(SpecFold::BinaryOpDescent, || {
-                    super::specialize::try_walker_orthodox_binary_op(
-                        ctx, op.pc, op_tag, tag_op, &args, dst, dst_bank,
-                    )
-                })? {
-                    return Ok((outcome, op.next_pc));
-                }
-            }
             // Named `add`/`mul` helpers are the same BINARY family as
             // `binary_value_from_tag`.  A Python forward dunder must be
             // admitted here too, or `p + i` residualizes the whole helper.
@@ -35267,29 +35248,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         && ref_args.len() == 2
         && let Some(op_tag) = op_tag
     {
-        let int_args_tag = int_args
-            .first()
-            .copied()
-            .unwrap_or_else(|| ctx.trace_ctx.const_int(op_tag));
         let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        // Inside a transparent helper subwalk this frame already walks the
-        // `binary_value_from_tag` body; descending again re-enters the same
-        // inline_call.  Walk the callee body instead (see the `iRd` site).
-        if !ctx.fbw_mode.transparent_helper_subwalk
-            && let Some(outcome) = spec_gate(SpecFold::BinaryOpDescent, || {
-                super::specialize::try_walker_orthodox_binary_op(
-                    ctx,
-                    op.pc,
-                    op_tag,
-                    int_args_tag,
-                    &ref_args,
-                    dst,
-                    dst_bank,
-                )
-            })?
-        {
-            return Ok((outcome, op.next_pc));
-        }
         // Residual BINARY_OP used to admit a Python forward dunder here.
         // Flatten now lowers BINARY to `inline_call` of
         // `binary_value_from_tag`, so the residual gate never sees
@@ -35328,10 +35287,15 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         if let Ok(setup) =
             inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
             && let Some(_) = setup.descr.as_call_descr()
-            && let Some(inlined) =
-                try_walker_inline_user_compareop(ctx, op, code, cmp_tag, &ref_args, dst, dst_bank)?
         {
-            return Ok(inlined);
+            let inlined = if pyre_interpreter::runtime_ops::compare_op_tag_is_contains(cmp_tag) {
+                try_walker_inline_contains_dunder(ctx, op, code, cmp_tag, &ref_args, dst, dst_bank)?
+            } else {
+                try_walker_inline_user_compareop(ctx, op, code, cmp_tag, &ref_args, dst, dst_bank)?
+            };
+            if let Some(inlined) = inlined {
+                return Ok(inlined);
+            }
         }
     }
 

@@ -12587,8 +12587,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
-    // Range FOR_ITER is a C-level iterator advance.  Re-emit its field
-    // updates so the opaque ForIterNext residual cannot invalidate optheap;
+    // Range, list and zip FOR_ITER descend the iterator's own `next`.
     // The user-instance route below separately enters a Python `__next__`;
     // remaining iterator families retain the residual and its Python semantics.
     // In particular, a generic W_SeqIterObject must stay residual: its PyPy
@@ -12613,9 +12612,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         {
             fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(iter_op))?;
         }
-        if let Some(item_op) = spec_gate(SpecFold::ForIterNext, || {
-            try_walker_specialize_for_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)
-        })? {
+        // A machine-int range iterator records its class's `next`.
+        // Not a spec-fold row.
+        if let Some(item_op) = try_walker_orthodox_range_iter_next(ctx, op.pc, &r_args, dst_bank)? {
             return continue_after_helper_result_dest(
                 ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
             );
@@ -14399,8 +14398,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     // non-int operands / deferred operators.
     //
     // The eval-loop codewriter residual can arrive with
-    // `RuntimeHelperKind::None`; identify the helper by fnaddr so
-    // `binary_op_descent` still runs after `binary_op_int` retired.
+    // `RuntimeHelperKind::None`; identify the helper by fnaddr.
     let func_addr = match ctx.trace_ctx.box_value(funcptr) {
         Some(majit_ir::Value::Int(n)) => n,
         _ => 0,
@@ -14442,19 +14440,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         }
                         None
                     } else {
-                        // Descend the helper whole ahead of the hand folds, so
-                        // their `consulted` counts read whether the descent
-                        // took the site.
-                        if let Some(outcome) = spec_gate(SpecFold::BinaryOpDescent, || {
-                            try_walker_orthodox_binary_op(
-                                ctx, op.pc, op_tag, tag_opref, &r_args, dst, dst_bank,
-                            )
-                        })? {
-                            return Ok((outcome, op.next_pc));
-                        }
-                        // Exact int pairs and long `**` are recorded by
-                        // `binary_op_descent` (`long_pow` →
-                        // `jit_bigint_int_pow_nomod`).
                         None
                     }
                 } else if op_tag == 10 && ctx.is_authoritative_executor {
@@ -14480,24 +14465,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     }
                     folded
                 } else {
-                    // Descend the helper whole ahead of the hand folds, so
-                    // their `consulted` counts read whether the descent
-                    // took the site. Tags 8/9 (`is` / `is_not`) record
-                    // `compare_value_from_tag` → `ObjSpace.is_w` on this
-                    // same descent. Bytecode `IS_OP` does not reach here:
-                    // it is an `inline_call` of `runtime_ops::is_op`.
-                    if let Some(outcome) = spec_gate(SpecFold::CompareOpDescent, || {
-                        try_walker_orthodox_compare_op(
-                            ctx, op.pc, op_tag, tag_opref, &r_args, dst, dst_bank,
-                        )
-                    })? {
-                        return Ok((outcome, op.next_pc));
-                    }
-                    // Exact int, long and str compares are recorded by the
-                    // descent above (`compare_value_from_tag` →
-                    // `compare_slot`). Short exact tuples of ints or None are
-                    // folded by `try_walker_fold_small_tuple_eq`. Longer
-                    // tuples and subclasses still reach this residual.
                     None
                 };
                 if specialized.is_some() {
