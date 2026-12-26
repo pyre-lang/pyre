@@ -5229,32 +5229,13 @@ impl<'a> Transformer<'a> {
     /// 3-arg `jit_force_virtualizable` genop and lets
     /// `rewrite_op_jit_force_virtualizable` file this per-block table.
     ///
-    /// The two frame constructors call the hint (`pyre-interpreter`
-    /// `pyframe.rs` `PyFrame::new` and `createframe_obj`, mirroring
-    /// `pyframe.py PyFrame.__init__`), but neither is the caller this arm
-    /// answers for:
-    /// both hint a frame they hold by value, so the reachable path there
-    /// is the structural sibling below,
-    /// `FieldDescriptor::base_is_local_aggregate`, which recovers the
-    /// same fact from the access reaching a container that was never
-    /// dereferenced.  Keep this arm anyway — the two are not the same
-    /// claim, and the structural one is not a superset.  "The container
-    /// is a value in this frame" and "the programmer asserts this object
-    /// is freshly allocated" diverge for a frame that is heap-allocated
-    /// and then initialised *through* the pointer: fresh, but reached by
-    /// a deref, so only the hint can see it.  The frame constructor takes
-    /// its frame by value today, which is exactly why the structural arm
-    /// suffices; this arm is what survives that becoming by-pointer.
-    ///
-    /// That by-value parameter is not a JIT-imposed constraint, so do not
-    /// "fix" it on the JIT's behalf: the constructor publishes every GCREF
-    /// field into the root bracket, allocates, reads them back, then does a
-    /// single `ptr::write` of the whole aggregate.  Allocating first would
-    /// leave those fields in a heap object live across the allocation —
-    /// the situation the `push_roots` / `pin_roots` / `get` dance exists to
-    /// avoid for a stack aggregate — and would cost a write barrier per
-    /// field instead of one at the end.  The GC and the JIT want the same
-    /// shape here; they simply want it for different reasons.
+    /// `pyframe.rs` `PyFrame::__init__` initialises the frame its caller
+    /// allocated through a pointer, as `pyframe.py PyFrame.__init__` does, so
+    /// only the hint can say that the frame is fresh. The structural sibling
+    /// below, `FieldDescriptor::base_is_local_aggregate`, answers for the
+    /// constructors that still build a `PyFrame` by value
+    /// (`finish_for_call_with_globals_obj`): the access reaches a container
+    /// that was never dereferenced.
     fn is_fresh_virtualizable(&self, base: &crate::flowspace::model::Variable) -> bool {
         // `flags = self.vable_flags[op.args[0]]` — KeyError if the hook
         // did not file this access. Missing is not "empty flags".

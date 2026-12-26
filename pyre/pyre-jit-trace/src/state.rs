@@ -6972,8 +6972,8 @@ pub(crate) fn set_concrete_stack_depth(frame: usize, depth: usize) {
 ///
 /// The `(callee_nlocals, callee_vsd)` pair CALL_ASSEMBLER emission
 /// (`trace_opcode.rs`) uses for the callee frame. The second value is
-/// sized to match `PyFrame::__init__` (`alloc_fixed_array_with_header(
-/// num_locals + num_cells + max_stack, ...)`) — heap capacity rather
+/// sized to match the array `PyFrame::__init__` allocates
+/// (`num_locals + num_cells + max_stack`) — heap capacity rather
 /// than live depth. Used when the callee has a JCT but no live frame
 /// yet (e.g. a `compile_tmp_callback` target).
 pub(crate) fn callee_layout_for_call_assembler(
