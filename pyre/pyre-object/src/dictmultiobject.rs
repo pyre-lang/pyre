@@ -198,9 +198,9 @@ impl std::fmt::Debug for BytesKey {
 pub struct UnicodeKey(pub PyObjectRef);
 
 impl UnicodeKey {
-    /// The WTF-8 bytes `W_UnicodeObject.eq_w` compares.
-    pub fn as_bytes(&self) -> &[u8] {
-        unsafe { crate::w_str_get_wtf8(self.0).as_bytes() }
+    /// The `_utf8` payload `W_UnicodeObject.eq_w` compares.
+    pub fn as_wtf8(&self) -> &rustpython_wtf8::Wtf8 {
+        unsafe { crate::w_str_get_wtf8(self.0) }
     }
 }
 
@@ -291,6 +291,7 @@ pub struct ObjectKeyBuildHasher {
     pub(crate) fnkeyhash: ObjectKeyHashFn,
 }
 
+#[cfg(test)]
 impl ObjectKeyBuildHasher {
     pub const fn with_callbacks(fnkeyeq: ObjectKeyEqFn, fnkeyhash: ObjectKeyHashFn) -> Self {
         Self { fnkeyeq, fnkeyhash }
@@ -553,7 +554,7 @@ impl crate::rordereddict::Equivalent<UnicodeKey> for TypeDictLookupKey<'_> {
     #[inline]
     fn equivalent(&self, k: &UnicodeKey) -> bool {
         // `unicode_eq` over the borrowed bytes; the digest already matched.
-        k.as_bytes() == self.key
+        k.as_wtf8().as_bytes() == self.key
     }
 }
 
@@ -677,7 +678,7 @@ unsafe fn unicode_dict_entries_index_of_str(
         let Some((stored, _)) = entries.get_slot(slot) else {
             continue;
         };
-        if stored.as_bytes() == key {
+        if stored.as_wtf8().as_bytes() == key {
             return Some(slot);
         }
     }

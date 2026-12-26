@@ -1143,6 +1143,49 @@ fn borrowed_key_hash_runs_the_key_hash() {
     }
 }
 
+/// `_hash_string` reads `s[0]` of the bytes it is passed, so the digest of a
+/// name has a graph down to its byte reads.
+#[test]
+fn string_digest_reads_its_first_byte() {
+    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        HostStaticAddrs::default(),
+        &["lowlevel_string"],
+        &["hash_string_bytes"],
+    )
+    .expect("lower hash_string_bytes");
+    let digest = program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("hash_string_bytes"))
+        .expect("hash_string_bytes has a graph");
+    let ops: Vec<&OpKind> = digest
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .map(|op| &op.kind)
+        .collect();
+    let byte_reads = ops
+        .iter()
+        .filter(|op| matches!(op, OpKind::RawLoad { itemsize: 1, .. }))
+        .count();
+    assert_eq!(byte_reads, 2, "`s[0]` and the loop's `s[i]`: {ops:?}");
+    for op in ops {
+        assert!(!matches!(op, OpKind::ArrayRead { .. }), "{op:?}");
+        if let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } = op
+        {
+            // The window is `{data, len}`: its length is not read off `data`.
+            let leaf = segments.last().map(String::as_str);
+            assert!(!matches!(leaf, Some("first" | "__len")), "{op:?}");
+        }
+    }
+}
+
 /// IntegerRepr `Hash::hash` (`rint.py` `ll_hash_int`): `&mut H` is the
 /// hasher word in and the hasher word out. Integer keys lower to the
 /// hasher's `write_*` (`core::hash`); identity is what that body does.

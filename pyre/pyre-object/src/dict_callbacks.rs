@@ -319,7 +319,10 @@ pub unsafe fn space_hash_w(obj: PyObjectRef) -> i64 {
 /// Every build stores the function items. The registry trampoline is
 /// never written into `fnkeyeq` / `fnkeyhash`.
 pub fn object_key_build_hasher() -> ObjectKeyBuildHasher {
-    ObjectKeyBuildHasher::with_callbacks(space_eq_w, space_hash_w)
+    ObjectKeyBuildHasher {
+        fnkeyeq: space_eq_w,
+        fnkeyhash: space_hash_w,
+    }
 }
 
 /// Direct `fnkeyeq` or `fnkeyhash` function item stored on a custom table

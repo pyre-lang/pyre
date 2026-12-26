@@ -143,6 +143,14 @@ pub(in crate::front::mir) fn tyref_returns_address_pair(ty: &TyRef, llbc: &Llbc)
     tyref_is_leftover_f1_slice_value(ty, llbc) || tyref_option_payload_is_leftover_f1(ty, llbc)
 }
 
+/// `core::slice::<Impl>::first` / `last`.
+pub(in crate::front::mir) fn decl_is_slice_first_or_last(fd: &FunDecl) -> bool {
+    matches!(
+        fd.item_meta.name_path_str(),
+        "core::slice::<Impl>::first" | "core::slice::<Impl>::last"
+    )
+}
+
 /// Leftover F1 slice value: `&[T]`, or Charon's peeled `[T]` referent.
 /// A field `&[T]` peels to `[T]` (`spelling_pair_field_kind`); that
 /// referent is `two_word_fat_struct` (`rtuple.py` `TupleRepr`), so the
@@ -8051,6 +8059,9 @@ impl<'a> Lowering<'a> {
     /// [`Self::pair_or_window_fun_inputs`] reads a body's formals the same
     /// way. A callee that returns a tuple (`align_to`, `split_at`) has none:
     /// a residual call returns one word.
+    ///
+    /// `<[u8]>::first` / `last` read an item of a `{data, len}` window below
+    /// its length, so they take the window's two words the same way.
     fn opaque_f1_slice_inputs(&self, fd: &FunDecl, generics: &serde_json::Value) -> Vec<bool> {
         if crate::front::clause_spec::decl_has_unstructured_body(fd)
             || self.takes_the_generic_body(fd)
@@ -8068,7 +8079,10 @@ impl<'a> Lowering<'a> {
         crate::front::clause_spec::substituted_signature(&fd.signature, self.llbc, &types, &consts)
             .inputs
             .iter()
-            .map(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc))
+            .map(|ty| {
+                tyref_is_leftover_f1_slice_value(ty, self.llbc)
+                    || (decl_is_slice_first_or_last(fd) && tyref_is_u8_window(ty, self.llbc))
+            })
             .collect()
     }
 

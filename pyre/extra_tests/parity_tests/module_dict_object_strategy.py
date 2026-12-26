@@ -136,8 +136,8 @@ def replace_current(d, key):
 
 
 def replace_last(d, key):
-    d.popitem()
-    d["new"] = 0
+    last, _ = d.popitem()
+    d[last * 2] = 0
 
 
 def refill(d, key):

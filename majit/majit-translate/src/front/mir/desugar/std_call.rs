@@ -1184,6 +1184,17 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// `true` when `reg` is `<[u8]>::first` / `last`: an item read bounded by
+    /// the length word, so a window receiver passes both of its words.
+    pub(in crate::front::mir) fn is_window_first_or_last_call(&self, reg: &RegularCall) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc
+            .fn_by_id(*id)
+            .is_some_and(decl_is_slice_first_or_last)
+    }
+
     /// ARRAY identity proof for the scalar-index `<[T]>::get` rewrite.
     ///
     /// This is the `get` counterpart of the `Index::index` element gate: a
