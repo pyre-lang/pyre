@@ -2,6 +2,7 @@ use std::slice;
 use std::sync::OnceLock;
 
 use crate::bytecode::{BinaryOperator, ComparisonOperator, ConvertValueOparg};
+use pyre_object::object_array::ItemsBlock;
 use pyre_object::{
     PY_NULL, PyObjectRef, W_ListIterObject, W_SeqIterObject, W_TupleIterObject, is_instance,
     is_list, is_list_iter, is_range_iter, is_seq_iter, is_str, is_str_iter, is_tuple,
@@ -2200,48 +2201,57 @@ pub extern "C" fn jit_sequence_getitem(seq: PyObjectRef, index: i64) -> PyObject
     }
 }
 
-pub fn unpack_sequence_exact(seq: PyObjectRef, count: usize) -> Result<Vec<PyObjectRef>, PyError> {
-    unpack_sequence_collected(seq, count, false)
-}
-
-/// Same collection as [`unpack_sequence_exact`], but the returned vec is in
-/// TOS order: the last element is first, so a forward push leaves the first
-/// element on top.
-pub fn unpack_sequence_exact_tos(
-    seq: PyObjectRef,
-    count: usize,
-) -> Result<Vec<PyObjectRef>, PyError> {
-    unpack_sequence_collected(seq, count, true)
-}
-
-/// Residual helper for `opcode_unpack_sequence` (`pyopcode.py UNPACK_SEQUENCE`
-/// -> `space.fixedview_unroll`): validates the exact item count and returns an
-/// array-backed `W_TupleObject` in TOS order so the caller's push loop uses no
-/// Rust `Vec` operations and reads items back without allocating.
-#[majit_macros::dont_look_inside]
-pub fn unpack_sequence_exact_tos_tuple(
-    seq: PyObjectRef,
-    count: usize,
-) -> Result<PyObjectRef, PyError> {
-    let items = unpack_sequence_collected(seq, count, true)?;
-    Ok(pyre_object::w_tuple_new_array_backed(items))
-}
-
-/// Read item `index` from an array-backed `W_TupleObject` returned by
-/// [`unpack_sequence_exact_tos_tuple`] or [`unpack_ex_slots_tuple`].
+/// `space.fixedview_unroll(w_iterable, itemcount)` for `UNPACK_SEQUENCE`
+/// (`pyopcode.py`): the items as a fixed-size array the caller only reads.
 ///
-/// Mirrors `pyframe.py pushrevvalues` indexing the fixed-size `values_w` array.
-/// Array-backed tuples never box on item reads, so this cannot raise or collect.
-#[majit_macros::dont_look_inside_cannot_raise]
-pub fn unpack_tuple_item(tuple: PyObjectRef, index: usize) -> PyObjectRef {
-    unsafe { w_tuple_getitem(tuple, index as i64).unwrap_or(PY_NULL) }
+/// A tuple that still uses the builtin iterator is `w_obj.tolist()`
+/// (`objspace.py fixedview`). Every other iterable, and every length error,
+/// goes through [`unpack_sequence_iterable`].
+pub fn unpack_sequence_items(
+    w_iterable: PyObjectRef,
+    itemcount: usize,
+) -> Result<*mut ItemsBlock, PyError> {
+    unsafe {
+        if is_tuple(w_iterable)
+            && crate::baseobjspace::builtin_iter_replacement(w_iterable, &pyre_object::TUPLE_TYPE)
+                .is_none()
+            && w_tuple_len(w_iterable) == itemcount
+        {
+            let items = pyre_object::tupleobject::w_tuple_tolist(w_iterable);
+            if items.is_null() {
+                return Err(fetch_memory_error());
+            }
+            return Ok(items);
+        }
+    }
+    unpack_sequence_iterable(w_iterable, itemcount)
 }
 
-fn unpack_sequence_collected(
+/// `make_sure_not_resized(items)` over an interpreter-level list: a fixed-size
+/// items array holding `items`.
+pub fn fixed_items_from_refs(items: &[PyObjectRef]) -> Result<*mut ItemsBlock, PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(items);
+    fixed_items_from_slots(base, items.len())
+}
+
+/// [`fixed_items_from_refs`] over `count` shadow-stack slots from `base`.
+fn fixed_items_from_slots(base: usize, count: usize) -> Result<*mut ItemsBlock, PyError> {
+    let block = unsafe { pyre_object::object_array::alloc_tuple_items_block_gc(base, count) };
+    if block.is_null() {
+        return Err(fetch_memory_error());
+    }
+    Ok(block)
+}
+
+/// The rest of `space.fixedview_unroll`: exact lists, the known-length
+/// iterator loop (`_unpackiterable_known_length_jitlook`), and the errors
+/// `UNPACK_SEQUENCE` reports.
+#[majit_macros::dont_look_inside]
+pub fn unpack_sequence_iterable(
     mut seq: PyObjectRef,
     count: usize,
-    tos_order: bool,
-) -> Result<Vec<PyObjectRef>, PyError> {
+) -> Result<*mut ItemsBlock, PyError> {
     // Fast path only for exact built-in sequence types. Subclasses and other
     // instances may define custom `__iter__` that must be honored.
     // CPython 3.14 `ceval.c:_PyEval_UnpackIterableStackRef` reports the total
@@ -2277,8 +2287,8 @@ fn unpack_sequence_collected(
         // A fetch off an unboxed `list` strategy boxes the element, and a `str`
         // fetch builds the one-character string, so every turn allocates: the
         // receiver relocates and a plain accumulator is scanned by nothing.
-        // Publish both and rebuild the flat return from the slots, as the
-        // iterator loop below does.
+        // Publish both and fill the result from the slots, as the iterator
+        // loop below does.
         let _roots = pyre_object::gc_roots::push_roots();
         let seq_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(seq);
@@ -2287,9 +2297,7 @@ fn unpack_sequence_collected(
         for idx in 0..count {
             let _ = pyre_object::gc_roots::pin_root(sequence_getitem(seq(), idx)?);
         }
-        let mut items = Vec::with_capacity(count);
-        push_shadow_slots(&mut items, items_base, count, tos_order);
-        return Ok(items);
+        return fixed_items_from_slots(items_base, count);
     }
     // Fallback: iteration protocol (handles type objects with metaclass __iter__, etc.)
     // baseobjspace.py _unpackiterable_known_length_jitlook.  pyopcode.py STORE_NAME
@@ -2311,8 +2319,8 @@ fn unpack_sequence_collected(
     // cannot be a plain `Vec` — nothing scans it, which would leave each item
     // already pulled unreachable while the next one is produced, and `iter` is
     // a native copy the collector does not update.  Publish the whole set and
-    // rebuild the flat return from it, as `_unpackiterable_known_length_jitlook`
-    // does for the same loop.
+    // fill the result from it, as `_unpackiterable_known_length_jitlook` does
+    // for the same loop.
     let _roots = pyre_object::gc_roots::push_roots();
     let seq_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(seq);
@@ -2363,46 +2371,25 @@ fn unpack_sequence_collected(
             "not enough values to unpack (expected {count}, got {pulled})"
         )));
     }
-    let mut items = Vec::with_capacity(pulled);
-    push_shadow_slots(&mut items, root_base + 1, pulled, tos_order);
-    Ok(items)
+    fixed_items_from_slots(root_base + 1, pulled)
 }
 
-fn push_shadow_slots(items: &mut Vec<PyObjectRef>, base: usize, count: usize, tos_order: bool) {
-    if tos_order {
-        let mut index = count;
-        while index > 0 {
-            index -= 1;
-            items.push(pyre_object::gc_roots::shadow_stack_get(base + index));
-        }
-    } else {
-        for index in 0..count {
-            items.push(pyre_object::gc_roots::shadow_stack_get(base + index));
-        }
-    }
-}
-
-/// Residual helper for `PyFrame::unpack_ex` (`pyopcode.py UNPACK_EX` ->
-/// `space.fixedview`): returns the `before + 1 + after` slots in TOS order
-/// inside an array-backed `W_TupleObject` so the push loop uses no Rust `Vec`.
+/// `UNPACK_EX` (`pyopcode.py`, `space.fixedview`): the `before + 1 + after`
+/// slots, the first head item at index 0, as a fixed-size array.
 #[majit_macros::dont_look_inside]
-pub fn unpack_ex_slots_tuple(
+pub fn unpack_ex_items(
     before: usize,
     after: usize,
     value: PyObjectRef,
-) -> Result<PyObjectRef, PyError> {
-    let slots = unpack_ex_slots(before, after, value)?;
-    Ok(pyre_object::w_tuple_new_array_backed(slots))
+) -> Result<*mut ItemsBlock, PyError> {
+    fixed_items_from_refs(&unpack_ex_slots(before, after, value)?)
 }
 
 /// UNPACK_EX — split `value` for `a, *b, c = value` into `before` head
 /// items, a starred middle list, and `after` tail items, returning the
-/// `before + 1 + after` slots in TOS order ([head items], middle list,
-/// [tail items]).  Shared by the interpreter's `unpack_ex` handler and the
-/// JIT residual `bh_unpack_ex_fn`; the portal reads each slot back out with
-/// `bh_unpack_item_fn`, exactly as `unpack_sequence_exact`.  Raises
-/// ValueError when fewer than `before + after` values are available.
-pub fn unpack_ex_slots(
+/// `before + 1 + after` slots ([head items], middle list, [tail items]).
+/// Raises ValueError when fewer than `before + after` values are available.
+fn unpack_ex_slots(
     before: usize,
     after: usize,
     value: PyObjectRef,
@@ -2412,7 +2399,7 @@ pub fn unpack_ex_slots(
     // `value` nor the element words may stay in plain natives across them: a
     // `list` / `dict` among them relocates and the native copy names the
     // pre-move address.  Publish them and read every operand back out of the
-    // slots, as `unpack_sequence_exact` does for the same split.
+    // slots, as `unpack_sequence_iterable` does for the same split.
     let _roots = pyre_object::gc_roots::push_roots();
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(value);

@@ -27731,6 +27731,7 @@ pub fn contains(haystack: PyObjectRef, needle: PyObjectRef) -> Result<bool, PyEr
         if (is_list(haystack)
             || is_tuple(haystack)
             || is_str(haystack)
+            || pyre_object::bytesobject::is_bytes_like(haystack)
             || is_any_dict(haystack)
             || pyre_object::is_set_or_frozenset(haystack))
             && let Some((method, w_type)) = subclass_special_override(haystack, "__contains__")

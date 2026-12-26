@@ -3800,21 +3800,6 @@
       "col": 34
     },
     {
-      "file": "pyre/pyre-interpreter/src/eval.rs",
-      "func": "pyre_interpreter::eval::<Impl>::unpack_ex",
-      "func_key": "pyre_interpreter::eval::<Impl>::unpack_ex@6941",
-      "fn_ident": "unpack_ex",
-      "impl_self": "PyFrame",
-      "segment": "unpack_tuple_item",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "slots"
-      ],
-      "line": 6954,
-      "col": 41
-    },
-    {
       "file": "pyre/pyre-interpreter/src/function.rs",
       "func": "pyre_interpreter::function::restamped_bound_method_new",
       "func_key": "pyre_interpreter::function::restamped_bound_method_new",

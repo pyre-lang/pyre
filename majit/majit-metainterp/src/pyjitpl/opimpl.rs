@@ -64,6 +64,7 @@ where
         table[jitcode::insns::BC_GETARRAYITEM_GC_F_PURE as usize] = Self::opimpl_getarrayitem_gc_f;
         table[jitcode::insns::BC_GETARRAYITEM_GC_R_RID as usize] =
             Self::opimpl_getarrayitem_gc_r_rid;
+        table[jitcode::insns::BC_GETARRAYITEM_GC_R_C as usize] = Self::opimpl_getarrayitem_gc_r_rid;
         table[jitcode::insns::BC_GETARRAYITEM_GC_R_PURE as usize] =
             Self::opimpl_getarrayitem_gc_r_rid;
         table[jitcode::insns::BC_GETINTERIORFIELD_GC_I as usize] =
@@ -2399,7 +2400,13 @@ where
             return TraceAction::Abort;
         };
         let (array_opref, array_addr) = self.read_ref_reg(ctx, array_reg);
-        let (index_opref, index_value) = self.read_int_reg(ctx, index_reg);
+        // `_get_opimpl_method`: argcode `c` is `ConstInt(signedord(byte))`.
+        let (index_opref, index_value) = if bytecode == jitcode::insns::BC_GETARRAYITEM_GC_R_C {
+            let v = index_reg as u8 as i8 as i64;
+            (OpRef::ConstInt(v), v)
+        } else {
+            self.read_int_reg(ctx, index_reg)
+        };
         let descr_index = descr.index();
         let cached = ctx.heapcache_getarrayitem(array_opref, index_opref, descr_index);
         // blackhole.py bhimpl_getarrayitem_gc_r reads GCREF through

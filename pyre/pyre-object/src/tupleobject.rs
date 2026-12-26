@@ -865,6 +865,43 @@ unsafe fn w_tuple_getitem_known(obj: PyObjectRef, idx: usize) -> PyObjectRef {
     }
 }
 
+/// `W_AbstractTupleObject.tolist`: "Returns the items, as a fixed-size list."
+///
+/// `W_TupleObject.tolist` returns `self.wrappeditems` itself, so the caller
+/// must not write to the block. `Cls_ii` / `Cls_ff` / `Cls_oo` build a fresh
+/// two-item list of the wrapped slots (`specialisedtupleobject.py tolist`).
+/// A null result is a refused allocation, left pending.
+///
+/// # Safety
+/// `obj` must point to a valid tuple (`is_tuple`).
+pub unsafe fn w_tuple_tolist(mut obj: PyObjectRef) -> *mut ItemsBlock {
+    let ob_type = unsafe { (*obj).ob_type };
+    if std::ptr::eq(ob_type, &TUPLE_TYPE)
+        || std::ptr::eq(ob_type, &crate::pyobject::TUPLE_USER_TYPE)
+    {
+        return unsafe { (*(obj as *const W_TupleObject)).wrappeditems };
+    }
+    let mut block = crate::with_roots!(obj => {
+        (unsafe { ll_new_items_array(2) }) as PyObjectRef
+    });
+    if block.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Wrapping a slot allocates, so each item is stored before the next one
+    // is built and the block is reloaded across both.
+    let first = crate::with_roots!(obj, block => unsafe { w_tuple_getitem_known(obj, 0) });
+    if first.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { items_block_set_ref(block as *mut ItemsBlock, 0, first) };
+    let second = crate::with_roots!(block => unsafe { w_tuple_getitem_known(obj, 1) });
+    if second.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { items_block_set_ref(block as *mut ItemsBlock, 1, second) };
+    block as *mut ItemsBlock
+}
+
 /// `W_TupleObject.tolist` — `return self.wrappeditems`.
 ///
 /// Arity-2 `Cls_ii` / `Cls_ff` / `Cls_oo` implement `tolist` by allocating
@@ -1034,6 +1071,34 @@ mod tests {
                 5
             );
             assert_eq!(w_tuple_items_copy_as_vec(tup).len(), 2);
+        }
+    }
+
+    /// `W_TupleObject.tolist` answers `wrappeditems` itself; the arity-2
+    /// layouts answer a fresh two-item array of the wrapped slots.
+    #[test]
+    fn tolist_shares_wrappeditems_and_builds_specialised_pairs() {
+        use crate::object_array::items_block_get_ref;
+        unsafe {
+            let plain = w_tuple_new(vec![w_int_new(1), w_int_new(2), w_int_new(3)]);
+            assert_eq!(Some(w_tuple_tolist(plain)), w_tuple_wrappeditems(plain));
+
+            let ints = w_tuple_new(vec![w_int_new(10), w_int_new(20)]);
+            assert!(is_specialised_tuple_ii(ints));
+            let items = w_tuple_tolist(ints);
+            assert_eq!(items_block_capacity(items), 2);
+            for (index, expected) in [(0, 10), (1, 20)] {
+                assert_eq!(
+                    crate::intobject::w_int_get_value(items_block_get_ref(items, index)),
+                    expected
+                );
+            }
+
+            let (first, second) = (crate::w_str_new("a"), crate::w_none());
+            let objects = w_tuple_new(vec![first, second]);
+            let items = w_tuple_tolist(objects);
+            assert!(std::ptr::eq(items_block_get_ref(items, 0), first));
+            assert!(std::ptr::eq(items_block_get_ref(items, 1), second));
         }
     }
 

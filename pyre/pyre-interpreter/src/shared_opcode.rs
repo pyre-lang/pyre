@@ -75,8 +75,12 @@ pub trait SharedOpcodeHandler {
         value: Self::Value,
     ) -> OpcodeResult<()>;
     fn list_append(&mut self, list: Self::Value, value: Self::Value) -> OpcodeResult<()>;
-    fn unpack_sequence(&mut self, seq: Self::Value, count: usize) -> OpcodeResult<Self::Value>;
-    fn unpack_tuple_item(tuple: Self::Value, index: usize) -> Self::Value;
+    fn unpack_sequence(
+        &mut self,
+        seq: Self::Value,
+        count: usize,
+    ) -> OpcodeResult<*mut pyre_object::ItemsBlock>;
+    fn unpacked_item(items: *mut pyre_object::ItemsBlock, index: usize) -> Self::Value;
     fn load_attr(&mut self, obj: Self::Value, name: &str) -> OpcodeResult<Self::Value>;
     fn load_special_attr(&mut self, obj: Self::Value, name: &str) -> OpcodeResult<Self::Value>;
     fn store_attr(&mut self, obj: Self::Value, name: &str, value: Self::Value) -> OpcodeResult<()>;
@@ -217,13 +221,11 @@ pub fn opcode_unpack_sequence<H: SharedOpcodeHandler + ?Sized>(
     let seq = handler.pop_value()?;
     let anchor = handler.anchor();
     let items = handler.unpack_sequence(seq, count)?;
-    // Items arrive last-to-first in an array-backed `W_TupleObject`, so a
-    // forward push leaves the first item on top (`pyopcode.py UNPACK_SEQUENCE`
-    // / `pyframe.py pushrevvalues`).
-    let mut i = 0;
-    while i < count {
-        H::push_anchored(&anchor, H::unpack_tuple_item(items, i))?;
-        i += 1;
+    // `pushrevvalues(itemcount, items)`: the last item goes first.
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        H::push_anchored(&anchor, H::unpacked_item(items, i))?;
     }
     Ok(())
 }

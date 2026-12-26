@@ -13121,6 +13121,12 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
         "setarrayitem_gc_r/rcrd".to_string(),
         majit_jitcode::insns::BC_SETARRAYITEM_GC_R_C,
     );
+    // `UNPACK_SEQUENCE` / `UNPACK_EX` read the items array at constant
+    // indices (`pyframe.py pushrevvalues`).
+    insns.insert(
+        "getarrayitem_gc_r/rcd>r".to_string(),
+        majit_jitcode::insns::BC_GETARRAYITEM_GC_R_C,
+    );
     insns.insert(
         "setarrayitem_gc_r/rird".to_string(),
         majit_jitcode::insns::BC_SETARRAYITEM_GC_R,
@@ -13175,6 +13181,10 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
     insns.insert(
         "getarrayitem_gc_r/rid>r".to_string(),
         majit_jitcode::insns::BC_GETARRAYITEM_GC_R_RID,
+    );
+    insns.insert(
+        "getarrayitem_gc_r/rcd>r".to_string(),
+        majit_jitcode::insns::BC_GETARRAYITEM_GC_R_C,
     );
     insns.insert(
         "getarrayitem_gc_f/rid>f".to_string(),

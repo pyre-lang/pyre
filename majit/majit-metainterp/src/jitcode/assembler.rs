@@ -2486,6 +2486,20 @@ impl JitCodeBuilder {
         self.push_reg_u8(dst, "getarrayitem_gc_r dst");
     }
 
+    /// `c`-argcode form of [`Self::getarrayitem_gc_r`]:
+    /// `assembler.py emit_const(allow_short=True)` writes a small ConstInt
+    /// index (-128..127) inline as one signed byte (`getarrayitem_gc_r` is in
+    /// `USE_C_FORM`).
+    pub fn getarrayitem_gc_r_c(&mut self, dst: u16, array_reg: u16, index: i8, descr_idx: u16) {
+        self.touch_ref_reg(array_reg);
+        self.touch_ref_reg(dst);
+        self.write_insn("getarrayitem_gc_r/rcd>r");
+        self.push_reg_u8(array_reg, "getarrayitem_gc_r array");
+        self.push_u8(index as u8);
+        self.push_u16(descr_idx);
+        self.push_reg_u8(dst, "getarrayitem_gc_r dst");
+    }
+
     /// Load an f64 element (`blackhole.py` `bhimpl_getarrayitem_gc_f`).
     ///
     /// `jtransform.py` `rewrite_op_getarrayitem` picks `getarrayitem_gc_f`

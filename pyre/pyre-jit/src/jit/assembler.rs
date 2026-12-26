@@ -1623,6 +1623,31 @@ fn dispatch_op(
                 }
             }
         }
+        // `getarrayitem_gc_r/rid>r` (`bhimpl_getarrayitem_gc_r`) and its
+        // `rcd>r` short-constant index form.
+        "getarrayitem_gc_r" => {
+            assert_eq!(
+                args.len(),
+                3,
+                "getarrayitem_gc_r expects [array, index, arraydescr]"
+            );
+            let dst = expect_result_reg(result, Kind::Ref, "getarrayitem_gc_r needs result");
+            let array = expect_reg(&args[0], Kind::Ref);
+            let descr_idx = expect_array_bh_descr(state, &args[2], "getarrayitem_gc_r");
+            match &args[1] {
+                Operand::ConstInt(v) if (-128..=127).contains(v) => {
+                    state
+                        .builder
+                        .getarrayitem_gc_r_c(dst, array, *v as i8, descr_idx);
+                }
+                other => {
+                    let index = expect_int_reg_or_pool(state, other);
+                    state
+                        .builder
+                        .getarrayitem_gc_r(dst, array, index, descr_idx);
+                }
+            }
+        }
         "setarrayitem_gc_r" => {
             assert_eq!(
                 args.len(),

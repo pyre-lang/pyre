@@ -3417,12 +3417,16 @@ impl SharedOpcodeHandler for PyFrame {
         Ok(())
     }
 
-    fn unpack_sequence(&mut self, seq: Self::Value, count: usize) -> Result<Self::Value, PyError> {
-        crate::runtime_ops::unpack_sequence_exact_tos_tuple(seq, count)
+    fn unpack_sequence(
+        &mut self,
+        seq: Self::Value,
+        count: usize,
+    ) -> Result<*mut pyre_object::ItemsBlock, PyError> {
+        crate::runtime_ops::unpack_sequence_items(seq, count)
     }
 
-    fn unpack_tuple_item(tuple: Self::Value, index: usize) -> Self::Value {
-        crate::runtime_ops::unpack_tuple_item(tuple, index)
+    fn unpacked_item(items: *mut pyre_object::ItemsBlock, index: usize) -> Self::Value {
+        unsafe { pyre_object::object_array::items_block_get_ref(items, index) }
     }
 
     fn load_attr(&mut self, obj: Self::Value, name: &str) -> Result<Self::Value, PyError> {
@@ -7095,15 +7099,17 @@ impl OpcodeStepExecutor for PyFrame {
         let before = (oparg & 0xFF) as usize;
         let after = (oparg >> 8) as usize;
         let value = self.pop();
-        // `unpack_ex_slots_tuple` returns the `before + 1 + after` slots in TOS
-        // order (head items, starred list, tail items) inside an array-backed
-        // `W_TupleObject`; push bottom-first so the first head item ends on top.
+        // Head items, starred list, tail items; push last-first so the first
+        // head item ends on top (`pyframe.py pushrevvalues`).
         let anchor = FrameAnchor::new(self);
-        let slots = crate::runtime_ops::unpack_ex_slots_tuple(before, after, value)?;
+        let slots = crate::runtime_ops::unpack_ex_items(before, after, value)?;
         let mut i = before + 1 + after;
         while i > 0 {
             i -= 1;
-            Self::push_anchored(&anchor, crate::runtime_ops::unpack_tuple_item(slots, i))?;
+            Self::push_anchored(
+                &anchor,
+                <Self as SharedOpcodeHandler>::unpacked_item(slots, i),
+            )?;
         }
         Ok(())
     }

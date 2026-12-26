@@ -688,10 +688,12 @@ pub const BC_ABORT_RESULT_R: u8 = 195;
 // address refused by `rewrite_op_getsubstruct`).
 pub const BC_ABORT_RESULT_I: u8 = 249;
 
-// slot 196 (formerly BC_VTABLE_METHOD_PTR) freed — dyn Trait dispatch
-// is `ClassRepr.getclsfield` (`getfield_raw_i` of `{vtable}.method_*`)
-// plus `indirect_call`. Do not reuse this byte until a new opcode is
-// assigned here on purpose.
+// `getarrayitem_gc_r` is in `USE_C_FORM` (`assembler.py`): a small ConstInt
+// index (-128..127) is written inline as one signed byte, giving the key
+// `getarrayitem_gc_r/rcd>r` (sibling of `getarrayitem_gc_r/rid>r`,
+// BC_GETARRAYITEM_GC_R_RID = 174, and the load twin of
+// `setarrayitem_gc_r/rcrd`, BC_SETARRAYITEM_GC_R_C = 215).
+pub const BC_GETARRAYITEM_GC_R_C: u8 = 196;
 
 // `record_quasiimmut_field/rdd` — RPython `blackhole.py bhimpl_record_quasiimmut_field`
 // `bhimpl_record_quasiimmut_field`.  Records that a quasi-immutable
@@ -1172,6 +1174,7 @@ pub fn wellknown_bh_insns() -> IndexMap<&'static str, u8> {
     // arraydescr)` (`blackhole.py bhimpl_setarrayitem_gc_i`): array (Ref), index (Int),
     // newvalue ({Int,Ref,Float}), arraydescr.
     m.insert("getarrayitem_gc_r/rid>r", BC_GETARRAYITEM_GC_R_RID);
+    m.insert("getarrayitem_gc_r/rcd>r", BC_GETARRAYITEM_GC_R_C);
     m.insert("setarrayitem_gc_i/riid", BC_SETARRAYITEM_GC_I);
     m.insert("setarrayitem_gc_r/rird", BC_SETARRAYITEM_GC_R);
     m.insert("setarrayitem_gc_f/rifd", BC_SETARRAYITEM_GC_F);
