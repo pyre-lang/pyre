@@ -329,16 +329,35 @@ UNBRACKETED_SITE = re.compile(
 TIER15_SITE = re.compile(
     r"tier 1\.5 call: (?P<file>\S+):(?P<line>\d+)\s+(?P<func>\S+)\s+across (?P<callee>\S+)"
 )
+ANNOTATED_SITE = re.compile(
+    r"annotated call: (?P<file>\S+):(?P<line>\d+)\s+(?P<func>\S+)\s+across (?P<callee>\S+)"
+)
+
+# Diagnostic site list -> (its line pattern, its heading).
+SITE_LISTS = {
+    "unbracketed_sites": (UNBRACKETED_SITE, "unbracketed calls"),
+    "tier15_sites": (TIER15_SITE, "tier15 calls"),
+    "annotated_sites": (ANNOTATED_SITE, "annotated, not inserted"),
+}
 
 
 def format_site(m: re.Match[str]) -> str:
     return f"{m['func']}  across {m['callee']}  at {m['file']}:{m['line']}"
 
 
-def parse_sites(report: str) -> tuple[list[str], list[str]]:
-    unbracketed = [format_site(m) for m in UNBRACKETED_SITE.finditer(report)]
-    tier15 = [format_site(m) for m in TIER15_SITE.finditer(report)]
-    return unbracketed, tier15
+def parse_sites(report: str) -> dict[str, list[str]]:
+    return {
+        key: [format_site(m) for m in pattern.finditer(report)]
+        for key, (pattern, _) in SITE_LISTS.items()
+    }
+
+
+def print_sites(sites: dict[str, list[str]]) -> None:
+    for key, (_, heading) in SITE_LISTS.items():
+        if sites[key]:
+            print(f"  {heading}:")
+            for site in sites[key]:
+                print(f"    {site}")
 
 
 def parse(report: str) -> dict:
@@ -384,9 +403,7 @@ def parse(report: str) -> dict:
             got[key] = int(m.group("v"))
             if "w" in m.groupdict() and m.group("w") is not None:
                 got[key + "_fns"] = int(m.group("w"))
-    unbracketed_sites, tier15_sites = parse_sites(report)
-    got["unbracketed_sites"] = unbracketed_sites
-    got["tier15_sites"] = tier15_sites
+    got.update(parse_sites(report))
     return got
 
 
@@ -593,7 +610,7 @@ def main() -> int:
         # diagnostic names of the count columns, not ratchet values.
         recorded[key] = {
             k: v for k, v in got.items()
-            if k not in ("unbracketed_sites", "tier15_sites")
+            if k not in SITE_LISTS
         }
         BASELINE.write_text(json.dumps(recorded, indent=2, sort_keys=True) + "\n")
         print(f"wrote {BASELINE.relative_to(ROOT)} [{key}]")
@@ -626,16 +643,8 @@ def compare(got: dict, want: dict) -> int:
     main is fixed on main.
     """
     got = dict(got)
-    unbracketed_sites = got.pop("unbracketed_sites", [])
-    tier15_sites = got.pop("tier15_sites", [])
-    if unbracketed_sites:
-        print("  unbracketed calls:")
-        for site in unbracketed_sites:
-            print(f"    {site}")
-    if tier15_sites:
-        print("  tier15 calls:")
-        for site in tier15_sites:
-            print(f"    {site}")
+    sites = {key: got.pop(key, []) for key in SITE_LISTS}
+    print_sites(sites)
     for k in sorted(got):
         if k not in want:
             mark = "   (unrecorded)"
@@ -691,14 +700,7 @@ def compare(got: dict, want: dict) -> int:
         print("\nFAIL")
         for b in bad:
             print(f"  - {b}")
-        if unbracketed_sites:
-            print("  unbracketed calls:")
-            for site in unbracketed_sites:
-                print(f"    {site}")
-        if tier15_sites:
-            print("  tier15 calls:")
-            for site in tier15_sites:
-                print(f"    {site}")
+        print_sites(sites)
         return 1
     print("\nOK — invariants at zero, backlog not raised.")
     return 0

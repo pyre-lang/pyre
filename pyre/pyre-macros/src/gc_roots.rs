@@ -250,23 +250,21 @@ fn item_start_span(attrs: &[syn::Attribute], vis: &Visibility, sig: &Signature) 
 }
 
 fn row_matches(row: &TableRow, fn_ident: &str, impl_self: Option<&str>, loc: &FnLoc) -> bool {
-    if row.fn_ident != fn_ident {
-        return false;
-    }
-    if row.impl_self.as_deref() != impl_self {
-        return false;
-    }
-    if let Some(file) = &loc.local_file
-        && !file_is_suffix(file, &row.file)
-    {
-        return false;
-    }
-    if (loc.start_line != 0 || loc.end_line != 0)
-        && (row.line < loc.start_line || row.line > loc.end_line)
-    {
-        return false;
-    }
-    true
+    row_names_fn(row, fn_ident, impl_self, loc) && row_line_is_in(row, loc)
+}
+
+fn row_names_fn(row: &TableRow, fn_ident: &str, impl_self: Option<&str>, loc: &FnLoc) -> bool {
+    row.fn_ident == fn_ident
+        && row.impl_self.as_deref() == impl_self
+        && loc
+            .local_file
+            .as_ref()
+            .is_none_or(|file| file_is_suffix(file, &row.file))
+}
+
+fn row_line_is_in(row: &TableRow, loc: &FnLoc) -> bool {
+    (loc.start_line == 0 && loc.end_line == 0)
+        || (loc.start_line..=loc.end_line).contains(&row.line)
 }
 
 fn file_is_suffix(local_file: &str, row_file: &str) -> bool {
@@ -298,15 +296,31 @@ struct AppliedRow<'a> {
     mut_bindings: Vec<Binding>,
 }
 
+/// The rows of one annotated fn.
+///
+/// `gct_direct_call` brackets every collecting call of the graph it is given,
+/// so a row of this fn is never dropped in silence. The row's line is the one
+/// of the tree the table was written from, and an edit above the fn moves the
+/// fn away from it. The line therefore only chooses between fns that share a
+/// name (`func_key` differs); when the name has one owner in the table, every
+/// row of that owner is selected and `decide_row` checks it against the body.
 fn matched_rows<'a>(
     rows: &'a [TableRow],
     fn_ident: &str,
     impl_self: Option<&str>,
     loc: &FnLoc,
 ) -> Vec<&'a TableRow> {
-    rows.iter()
-        .filter(|row| row_matches(row, fn_ident, impl_self, loc))
-        .collect()
+    let mut named: Vec<&TableRow> = rows
+        .iter()
+        .filter(|row| row_names_fn(row, fn_ident, impl_self, loc))
+        .collect();
+    if named
+        .windows(2)
+        .any(|pair| pair[0].func_key != pair[1].func_key)
+    {
+        named.retain(|row| row_line_is_in(row, loc));
+    }
+    named
 }
 
 /// Product selection (`row_matches`) plus `decide_row`. Shared by the
@@ -915,6 +929,39 @@ mod tests {
         body_row.line = 2;
         assert!(row_matches(&body_row, "f", None, &loc));
         let tokens = rewrite_fn(func, &[body_row]).unwrap();
+        assert_eq!(
+            norm(tokens),
+            "fn f (mut a : T) { :: pyre_object :: with_roots ! (a => foo (a)) ; }"
+        );
+    }
+
+    #[test]
+    fn a_row_of_a_moved_fn_still_applies() {
+        // The table was written when both calls were 4 lines higher, so the
+        // first row's line is above the fn and the second one's is inside it.
+        let func = parse_fn("\n\n\n\nfn f(a: T) {\n    foo(a);\n\n\n    bar(a);\n}");
+        let mut first = row("f", None, "foo", 0, 1, &["a"]);
+        first.line = 2;
+        let mut second = row("f", None, "bar", 0, 1, &["a"]);
+        second.line = 5;
+        let tokens = rewrite_fn(func, &[first, second]).unwrap();
+        assert_eq!(
+            norm(tokens),
+            "fn f (mut a : T) { :: pyre_object :: with_roots ! (a => foo (a)) ; \
+             :: pyre_object :: with_roots ! (a => bar (a)) ; }"
+        );
+    }
+
+    #[test]
+    fn the_line_chooses_between_fns_that_share_a_name() {
+        let func = parse_fn("fn f(a: T) {\n    foo(a);\n}");
+        let mut here = row("f", None, "foo", 0, 1, &["a"]);
+        here.func_key = "m::f@1".to_string();
+        here.line = 2;
+        let mut there = row("f", None, "bar", 0, 1, &["a"]);
+        there.func_key = "m::f@9".to_string();
+        there.line = 10;
+        let tokens = rewrite_fn(func, &[here, there]).unwrap();
         assert_eq!(
             norm(tokens),
             "fn f (mut a : T) { :: pyre_object :: with_roots ! (a => foo (a)) ; }"

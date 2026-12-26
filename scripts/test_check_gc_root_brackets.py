@@ -138,6 +138,10 @@ class GcRootParseTests(unittest.TestCase):
             "       tier 1.5 call: pyre/pyre-interpreter/src/module/_codecs/mod.rs:701"
             "  pyre_interpreter::module::_codecs::register_builtin_error_handlers"
             "  across codec_error_registry  movable-use=['w_handler']\n"
+            "       annotated call: pyre/pyre-module/src/module/_ctypes/metaclass.rs:3029"
+            "  pyre_module::module::_ctypes::metaclass::pointer_init_stginfo"
+            "  across pyre_interpreter::baseobjspace::lookup_in_type"
+            "  live_non_arg=['cls'] live_arg=[]\n"
         )
         got = CHECKER.parse(report)
         self.assertEqual(
@@ -165,10 +169,21 @@ class GcRootParseTests(unittest.TestCase):
                 ),
             ],
         )
+        self.assertEqual(
+            got["annotated_sites"],
+            [
+                (
+                    "pyre_module::module::_ctypes::metaclass::pointer_init_stginfo"
+                    "  across pyre_interpreter::baseobjspace::lookup_in_type"
+                    "  at pyre/pyre-module/src/module/_ctypes/metaclass.rs:3029"
+                ),
+            ],
+        )
 
     def test_compare_prints_sites_on_fail(self) -> None:
         got = measured(
             tier15_calls=1,
+            annotated_sites=["h  across lookup_in_type  at c.rs:3"],
             unbracketed_calls=2,
             unbracketed_sites=[
                 "f  across codec_error_registry  at a.rs:1",
@@ -181,8 +196,10 @@ class GcRootParseTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("across codec_error_registry  at a.rs:1", text)
         self.assertIn("across mutated  at b.rs:2", text)
+        self.assertIn("across lookup_in_type  at c.rs:3", text)
         self.assertNotIn("unbracketed_sites", text)
         self.assertNotIn("tier15_sites", text)
+        self.assertNotIn("annotated_sites", text)
 
 
 class RealReportParseTests(unittest.TestCase):
