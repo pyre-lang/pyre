@@ -32,7 +32,8 @@ use crate::translator::rtyper::rmodel::{
 };
 use crate::translator::rtyper::rtyper::{
     HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype, exception_args,
-    functionptr_const, helper_pygraph_from_graph, variable_with_lltype, void_field_const,
+    functionptr_const, helper_pygraph_from_graph, null_ptr_constant, variable_with_lltype,
+    void_field_const,
 };
 
 fn ptr_to_lowlevel(target: LowLevelType) -> LowLevelType {
@@ -251,10 +252,7 @@ pub fn build_ll_bool_helper_graph(
     );
 
     // result = ptr_ne(ll_builder, nullptr(TO))
-    let null_builder = Hlvalue::Constant(Constant::with_concretetype(
-        ConstValue::None,
-        builder_ptr_lltype,
-    ));
+    let null_builder = null_ptr_constant(builder_ptr_lltype);
     let result = variable_with_lltype("result", LowLevelType::Bool);
     startblock.borrow_mut().operations.push(SpaceOperation::new(
         "ptr_ne",
@@ -5329,10 +5327,7 @@ pub fn build_ll_fold_pieces_helper_graph(
         vec![
             Hlvalue::Variable(ll_builder.clone()),
             void_field_const("extra_pieces"),
-            Hlvalue::Constant(Constant::with_concretetype(
-                ConstValue::None,
-                piece_ptr_lltype,
-            )),
+            null_ptr_constant(piece_ptr_lltype),
         ],
         Hlvalue::Variable(void_result()),
     ));
@@ -6729,7 +6724,10 @@ mod tests {
         let Hlvalue::Constant(null_arg) = &startblock.operations[0].args[1] else {
             panic!("ptr_ne second arg must be a null Constant");
         };
-        assert_eq!(null_arg.value, super::ConstValue::None);
+        assert!(
+            matches!(&null_arg.value, super::ConstValue::LLPtr(p) if !p.nonzero()),
+            "{null_arg:?}"
+        );
         let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
             panic!("returnblock inputarg must be a Variable");
         };
@@ -8498,6 +8496,14 @@ mod tests {
     fn direct_simple() {
         let direct = Direct::new(&super::STRINGBUILDER_TYPE);
         let sb = direct.ll_new(3);
+        let LowLevelType::Ptr(ptr) = super::STRINGBUILDERPTR.clone() else {
+            panic!("STRINGBUILDERPTR is a pointer");
+        };
+        let null = LowLevelValue::Ptr(Box::new(ptr._defl()));
+        for (p, expected) in [(&sb, true), (&null, false)] {
+            let result = direct.call(super::BuilderType::ll_bool, std::slice::from_ref(p));
+            assert!(matches!(result, LowLevelValue::Bool(b) if b == expected));
+        }
         assert_eq!(direct.getlength(&sb), 0);
         direct.append_char(&sb, 'x');
         assert_eq!(direct.getlength(&sb), 1);

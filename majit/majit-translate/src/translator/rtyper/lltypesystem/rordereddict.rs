@@ -38,7 +38,8 @@ use crate::translator::rtyper::rmodel::{
 };
 use crate::translator::rtyper::rtyper::{
     ConvertedTo, GenopResult, HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype,
-    exception_args, helper_pygraph_from_graph, variable_with_lltype, void_field_const,
+    exception_args, helper_pygraph_from_graph, null_ptr_constant, variable_with_lltype,
+    void_field_const,
 };
 
 fn ptr_to_gc_array(of: LowLevelType) -> LowLevelType {
@@ -10888,12 +10889,7 @@ pub fn build_ll_dictnext_helper_graph(
 ) -> Result<PyGraph, TyperError> {
     let signed = |n: i64| constant_with_lltype(ConstValue::Int(n), LowLevelType::Signed);
     let var = |v: &Variable| Hlvalue::Variable(v.clone());
-    let null_dict = || {
-        Hlvalue::Constant(Constant::with_concretetype(
-            ConstValue::None,
-            dict_ptr_lltype.clone(),
-        ))
-    };
+    let null_dict = || null_ptr_constant(dict_ptr_lltype.clone());
     let push = |block: &BlockRef, opname: &str, args: Vec<Hlvalue>, result: &Variable| {
         block.borrow_mut().operations.push(SpaceOperation::new(
             opname,
