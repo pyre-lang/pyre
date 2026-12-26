@@ -1383,20 +1383,27 @@ fn emit_cast_int_to_voidpp_is_two_arg_voidpp() {
     assert_eq!(raw.concretetype().as_ref(), Some(&*VOIDPP));
 }
 
-/// VOIDP is `Ptr(Array(Char))` with `render_as_void`, so
-/// `lltype_is_ccharp` matches the shape. Alias in `try_emit_int_to_c_ptr`
-/// is exact `CCHARP` (`rffi.py` `CCHARP` vs `VOIDP`).
+/// `rffi.py` `VOIDP` and `CONST_CCHARP` have the item of `CCHARP` and other
+/// hints: raw char arrays, but not `CCHARP`.
 #[test]
-fn voidp_matches_ccharp_shape_not_identity() {
-    use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, VOIDP};
-    assert!(
-        super::lltype_is_ccharp(&*VOIDP),
-        "VOIDP OF is Char, the CCHARP shape"
-    );
-    assert_ne!(
-        *VOIDP, *CCHARP,
-        "VOIDP hints (`render_as_void`) differ from CCHARP"
-    );
+fn only_ccharp_itself_is_ccharp() {
+    use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CONST_CCHARP, VOIDP};
+    for (ty, is_ccharp) in [(&*CCHARP, true), (&*CONST_CCHARP, false), (&*VOIDP, false)] {
+        assert_eq!(super::lltype_is_ccharp(ty), is_ccharp, "{ty:?}");
+        assert!(super::lltype_is_raw_char_array_ptr(ty), "{ty:?}");
+    }
+}
+
+/// `lltype.py` `GcArray(Char)` has the item of `Array(Char)` and is a GC
+/// object.
+#[test]
+fn pointer_to_a_gc_array_is_not_a_raw_array_pointer() {
+    use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, Ptr, PtrTarget};
+    let gc = LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Array(Array::gc(LowLevelType::Char)),
+    }));
+    assert_eq!(super::raw_array_ptr_item(&gc), None);
+    assert!(!super::lltype_is_raw_char_array_ptr(&gc));
 }
 
 /// `interior_header_base` stamps `Ptr(ARRAY)` on both the recovered

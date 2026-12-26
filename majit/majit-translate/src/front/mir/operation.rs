@@ -11353,7 +11353,7 @@ impl<'a> Lowering<'a> {
         }
         matches!(src_kind, Some(ValueType::Ref(_) | ValueType::Str))
             || arg.concretetype().as_ref().is_some_and(|ct| {
-                lltype_is_ccharp(ct)
+                lltype_is_raw_char_array_ptr(ct)
                     || ct == &*crate::translator::rtyper::lltypesystem::lltype::GCREF
             })
     }
@@ -22690,7 +22690,17 @@ pub(in crate::front::mir) fn is_raw_array_ptr(
     raw_array_ptr_item(ty).is_some()
 }
 
+/// `rffi.CCHARP` itself. `VOIDP` and `CONST_CCHARP` are other types over the
+/// same item (`rffi.py`), so an `rffi.cast` from them is not an alias.
 pub(in crate::front::mir) fn lltype_is_ccharp(
+    ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> bool {
+    *ty == *crate::translator::rtyper::lltypesystem::rffi::CCHARP
+}
+
+/// A raw `Ptr(Array(Char))` whatever its hints: `CCHARP`, `CONST_CCHARP` or
+/// `VOIDP`. Such a value is a byte address, not a list or a string.
+pub(in crate::front::mir) fn lltype_is_raw_char_array_ptr(
     ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> bool {
     raw_array_ptr_item(ty).is_some_and(|of| {
@@ -22698,17 +22708,19 @@ pub(in crate::front::mir) fn lltype_is_ccharp(
     })
 }
 
+/// Item type of a `Ptr(Array(OF))`. A `GcArray` is not a raw array
+/// (`lltype.py` `GcArray._gckind`).
 pub(in crate::front::mir) fn raw_array_ptr_item(
     ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
     let LowLevelType::Ptr(ptr) = ty else {
         return None;
     };
     let PtrTarget::Array(arr) = &ptr.TO else {
         return None;
     };
-    Some(&arr.OF)
+    (arr._gckind == GcKind::Raw).then_some(&arr.OF)
 }
 
 /// Item STRUCT of `Ptr(Array(OF: Struct, Raw, nolength))`
