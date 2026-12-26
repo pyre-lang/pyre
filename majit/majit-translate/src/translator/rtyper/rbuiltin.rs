@@ -406,10 +406,6 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "cast_instance_to_base_ptr",
             rtype_cast_instance_to_base_ptr,
         ),
-        // `HLStrEntry.specialize_call` / `LLStrEntry.specialize_call`
-        // (`annlowlevel.py` `make_string_entries`).
-        ("rpython.rtyper.annlowlevel", "hlstr", rtype_hlstr),
-        ("rpython.rtyper.annlowlevel", "llstr", rtype_llstr),
         // rbuiltin.py:471-477
         (
             "rpython.rtyper.lltypesystem.lltype",
@@ -899,6 +895,17 @@ impl Repr for BuiltinFunctionRepr {
         hop2.r_s_popfirstarg();
         hop2.r_s_popfirstarg();
         self._call(&hop2, &kwds_i)
+    }
+}
+
+/// The call `bltintyper(hop2, **kwds_i)` of `BuiltinFunctionRepr._call` for a
+/// typer whose only parameter is `hop`.
+fn takes_only_hop(typer: &str, kwds_i: &HashMap<String, usize>) -> Result<(), TyperError> {
+    match kwds_i.keys().min() {
+        None => Ok(()),
+        Some(key) => Err(TyperError::message(format!(
+            "TypeError: {typer}() got an unexpected keyword argument '{key}'"
+        ))),
     }
 }
 
@@ -1709,6 +1716,7 @@ pub fn rtype_is_possibly_shadowing(
         FuncType {
             args: vec![r_arg.lowleveltype().clone()],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "is_possibly_shadowing",
         Some("is_possibly_shadowing".to_string()),
@@ -1737,6 +1745,7 @@ pub fn rtype_sys_exc_info_code(hop: &HighLevelOp, _kwds_i: &HashMap<String, usiz
         FuncType {
             args: vec![],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "sys_exc_info_code",
         Some("sys_exc_info_code".to_string()),
@@ -1770,6 +1779,7 @@ pub fn rtype_sys_exc_info_direct_fn(
         FuncType {
             args: vec![],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "sys_exc_info_direct_fn",
         Some("sys_exc_info_direct_fn".to_string()),
@@ -1801,6 +1811,7 @@ pub fn rtype_dummy_family(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -
         FuncType {
             args: vec![],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "dummy_family",
         Some("dummy_family".to_string()),
@@ -1839,6 +1850,7 @@ pub fn rtype_error_pin(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> R
                 r_roots.lowleveltype().clone(),
             ],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "error.pin",
         Some("error.pin".to_string()),
@@ -2428,6 +2440,7 @@ pub fn rtype_bigint_from(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) ->
         FuncType {
             args: vec![arg_lltype],
             result: result_lltype,
+            _id: Default::default(),
         },
         "bigint_from",
         Some("BigInt.from".to_string()),
@@ -2588,6 +2601,7 @@ pub fn rtype_malloc_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> 
         FuncType {
             args: vec![arg_lltype],
             result: result_lltype,
+            _id: Default::default(),
         },
         "malloc_raw",
         Some("malloc_raw".to_string()),
@@ -2730,6 +2744,7 @@ fn rtype_alloc_varsize_gc_header(
         FuncType {
             args: vec![r_size.lowleveltype().clone(), r_tid.lowleveltype().clone()],
             result: result_lltype.clone(),
+            _id: Default::default(),
         },
         external_name,
         Some(external_name.to_string()),
@@ -2774,6 +2789,7 @@ fn rtype_dealloc_varsize_gc_header(
                 r_size.lowleveltype().clone(),
             ],
             result: LowLevelType::Void,
+            _id: Default::default(),
         },
         "dealloc_varsize_with_gc_header",
         Some("dealloc_varsize_with_gc_header".to_string()),
@@ -2834,6 +2850,7 @@ fn rtype_std_alloc_raw(
         FuncType {
             args: vec![arg_lltype],
             result: result_lltype,
+            _id: Default::default(),
         },
         external_name,
         Some(format!("std.alloc.{external_name}")),
@@ -3846,10 +3863,12 @@ pub fn rtype_cast_instance_to_base_ptr(
 
 /// `HLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
 /// then `same_as` of `hop.inputargs(*hop.args_r)` onto
-/// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
-pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+/// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`, or `Ptr(UNICODE)`
+/// for `hlunicode`.
+pub fn rtype_hlstr(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::translator::rtyper::rtyper::GenopResult;
 
+    takes_only_hop("specialize_call", kwds_i)?;
     hop.exception_cannot_occur()?;
     let r_arg = arg_repr(hop, 0)?;
     let lltype = {
@@ -3880,27 +3899,43 @@ pub fn rtype_hlstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RType
 /// `LLStrEntry.specialize_call` (`annlowlevel.py`): `exception_cannot_occur`
 /// then `same_as` of `hop.inputarg(string_repr, 0)` onto
 /// `hop.r_result.lowleveltype`. Both reprs are `Ptr(STR)`.
-/// `NoneRepr` is `string_repr.convert_const(None)` — a null `STRPTR`.
-pub fn rtype_llstr(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
-    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-    use crate::translator::rtyper::rstr::string_repr;
+pub fn rtype_llstr(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    takes_only_hop("specialize_call", kwds_i)?;
+    rtype_llstr_entry(hop, crate::translator::rtyper::rstr::string_repr().as_ref())
+}
+
+/// `LLStrEntry.specialize_call` (`annlowlevel.py`) of `llunicode`, which
+/// reads its argument through `unicode_repr`.
+pub fn rtype_llunicode(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    takes_only_hop("specialize_call", kwds_i)?;
+    rtype_llstr_entry(
+        hop,
+        crate::translator::rtyper::rstr::unicode_repr().as_ref(),
+    )
+}
+
+/// `BaseEntry.specialize_call` (`rlib/rstring.py`):
+/// `hop.r_result.rtyper_new(hop)`.
+pub(crate) fn rtype_builder_entry(
+    hop: &HighLevelOp,
+    kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    takes_only_hop("specialize_call", kwds_i)?;
+    crate::translator::rtyper::lltypesystem::rbuilder::rtype_newstringbuilder(hop)
+}
+
+fn rtype_llstr_entry(hop: &HighLevelOp, r_str: &dyn Repr) -> RTypeResult {
     use crate::translator::rtyper::rtyper::GenopResult;
 
     hop.exception_cannot_occur()?;
-    let r_arg = arg_repr(hop, 0)?;
-    if r_arg.repr_class_id() == ReprClassId::NoneRepr {
-        let LowLevelType::Ptr(ptr) = &*STRPTR else {
-            return Err(TyperError::message(
-                "rtype_llstr: STRPTR is not a Ptr".to_string(),
-            ));
-        };
-        return Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
-            ConstValue::LLPtr(Box::new(ptr._defl())),
-            STRPTR.clone(),
-        ))));
+    // `inputarg` of a `None` argument is `r_str.convert_const(None)`, a null
+    // string pointer.
+    if arg_repr(hop, 0)?.repr_class_id() == ReprClassId::NoneRepr {
+        return Ok(Some(Hlvalue::Constant(
+            r_str.convert_const(&ConstValue::None)?,
+        )));
     }
-    let r_str = string_repr();
-    let v_ll_str = hop.inputarg(r_str.as_ref(), 0)?;
+    let v_ll_str = hop.inputarg(r_str, 0)?;
     let lltype = {
         let r_result_borrow = hop.r_result.borrow();
         r_result_borrow
@@ -5810,9 +5845,10 @@ fn rtype_empty_string_ctor(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) 
 /// Registration below mirrors upstream's
 /// `BUILTIN_TYPER` shape structurally; dispatch flips on once the
 /// M2.5g extern-Rust-helper walker lands.
-pub fn rtype_const_result(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+pub fn rtype_const_result(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
     use crate::flowspace::model::Hlvalue;
 
+    takes_only_hop("rtype_const_result", kwds_i)?;
     hop.exception_cannot_occur()?;
     let const_val = hop
         .s_result
@@ -7029,6 +7065,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn typers_of_only_hop_reject_keywords() {
+        for (typer, key) in [
+            (rtype_hlstr as BuiltinTyperFn, "i_ll_str"),
+            (rtype_llstr, "i_str"),
+            (rtype_llunicode, "i_str"),
+            (rtype_builder_entry, "i_init_size"),
+            (rtype_const_result, "i_val"),
+        ] {
+            let err = typer(&dummy_hop(), &HashMap::from([(key.to_string(), 0)])).unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
+
+    #[test]
     fn rtype_call_args_forwards_kwds_i_and_pops_two_leading_args() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static LAST_CATEGORY_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -7799,6 +7849,7 @@ pub(crate) mod tests {
                 TO: PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             })))));
         let src = Variable::named("src");
@@ -8158,22 +8209,6 @@ pub(crate) mod tests {
             "Ptr operands must convert to Address, missing cast_ptr_to_adr in {names:?}"
         );
         assert_eq!(result.concretetype(), Some(LowLevelType::Void));
-    }
-
-    #[test]
-    fn install_default_typers_registers_hlstr_llstr_from_annlowlevel_module() {
-        let module = HOST_ENV
-            .import_module("rpython.rtyper.annlowlevel")
-            .expect("HOST_ENV missing rpython.rtyper.annlowlevel");
-        for attr in ["hlstr", "llstr"] {
-            let host = module
-                .module_get(attr)
-                .unwrap_or_else(|| panic!("HOST_ENV missing annlowlevel.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `annlowlevel.{attr}`"
-            );
-        }
     }
 
     #[test]
@@ -8822,6 +8857,7 @@ pub(crate) mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "dummy_cond_call_fn",
             None,
@@ -8906,6 +8942,7 @@ pub(crate) mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "dummy_cond_call_void_fn",
             None,
@@ -10059,7 +10096,7 @@ pub(crate) mod tests {
         let bk = Rc::new(Bookkeeper::new());
         let layout = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
         let s_p = call_builtin(
-            &bk,
+            Some(&bk),
             "std.alloc.alloc_zeroed",
             &[Some(layout)],
             &HashMap::new(),

@@ -1075,7 +1075,11 @@ pub struct HLOperation {
 
 impl HLOperation {
     /// RPython `HLOperation.__init__(*args)` (operation.py:73-76).
-    pub fn new(kind: OpKind, args: Vec<Hlvalue>) -> Self {
+    pub fn new(kind: OpKind, mut args: Vec<Hlvalue>) -> Self {
+        // `Pow.__init__(self, w_base, w_exponent, w_mod=const(None))`.
+        if kind == OpKind::Pow && args.len() == 2 {
+            args.push(Hlvalue::Constant(Constant::new(ConstValue::None)));
+        }
         HLOperation {
             kind,
             args,
@@ -1168,6 +1172,31 @@ impl HLOperation {
         // upstream — record_pure_op consumers (build_flow / flowcontext)
         // see the FlowingError instead of silently emitting a runtime-
         // failing SpaceOperation.
+        // `pyfunc(*args)` accepts what the function accepts, which is not
+        // always `arity` arguments.
+        match (self.kind, args.as_slice()) {
+            (OpKind::Bool, []) => {
+                let empty = ConstValue::Bool(false);
+                return Ok(Some(Hlvalue::Constant(Constant::new(empty))));
+            }
+            (OpKind::Str, []) => {
+                let empty = ConstValue::byte_str("");
+                return Ok(Some(Hlvalue::Constant(Constant::new(empty))));
+            }
+            // `def get(x, y, z=None)`, `buffer(object[, offset[, size]])`.
+            (OpKind::Get, [_, _]) | (OpKind::Buffer, [_, _] | [_, _, _]) => {}
+            _ => {
+                if let Some(arity) = self.kind.arity()
+                    && args.len() != arity
+                {
+                    return Err(FlowingError::new(format!(
+                        "{}{args:?} always raises TypeError: takes {arity} arguments ({} given)",
+                        self.kind.opname(),
+                        args.len()
+                    )));
+                }
+            }
+        }
         if let Some(err) = constfold_always_raises(self.kind, &args) {
             return Err(err);
         }
@@ -1443,6 +1472,7 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         (OpKind::Len, [ConstValue::Tuple(items)]) => Some(ConstValue::Int(items.len() as i64)),
         (OpKind::Len, [ConstValue::List(items)]) => Some(ConstValue::Int(items.len() as i64)),
         (OpKind::Len, [ConstValue::Dict(items)]) => Some(ConstValue::Int(items.len() as i64)),
+        (OpKind::Len, [ConstValue::ModuleDict(dict)]) => Some(ConstValue::Int(dict.len() as i64)),
 
         // binary identity
         // `operator.is_` compares Python identity. For the value set
@@ -1450,7 +1480,7 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         // `ConstValue` is a safe proxy: two `ConstValue::Int(3)` do
         // compare `==` in Python via small-int cache and we never
         // synthesise two distinct wrappers for the same primitive.
-        (OpKind::Is, [a, b]) => Some(ConstValue::Bool(a == b)),
+        (OpKind::Is, [a, b]) => Some(ConstValue::Bool(a.object_is(b))),
 
         // binary concat (str / tuple / list)
         // These come BEFORE the numeric arithmetic arms because the
@@ -2376,13 +2406,9 @@ fn float_py_floor_div(x: f64, y: f64) -> f64 {
 ///   diagnostic, not an exception). For these the strict variant
 ///   compare matches semantics, so we fall through to `a == b`.
 /// - **Containers** — `Tuple` / `List` of equal length compare
-///   element-wise via the same `python_eq_const`, so
+///   element-wise via `item_eq_const`, so
 ///   `(1, True) == (1, 1)` returns `True` (each numeric element
-///   coerces). `Dict` deep-equality is left to variant compare for
-///   now: keys hash by variant identity, so `{1: 'a'}` and
-///   `{True: 'a'}` already key into different slots, and rebuilding
-///   the lookup via Python-equality would require re-keying the
-///   whole side-table — left as a follow-up.
+///   coerces). `Dict` compares its entries, in any order.
 pub(crate) fn python_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
     use ConstValue as C;
     if let (Some(x), Some(y)) = (integer_numeric(a), integer_numeric(b)) {
@@ -2404,13 +2430,48 @@ pub(crate) fn python_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
         // distinct variants. Cross-container types stay distinct
         // (`(1,) == [1]` is False in Python 3).
         (C::Tuple(xs), C::Tuple(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| python_eq_const(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| item_eq_const(x, y))
         }
         (C::List(xs), C::List(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| python_eq_const(x, y))
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| item_eq_const(x, y))
+        }
+        (C::Dict(x), C::Dict(y)) => dict_eq_const(x, y),
+        (C::ModuleDict(x), C::ModuleDict(y)) => {
+            x == y
+                || dict_eq_const(
+                    &x.items().into_iter().collect(),
+                    &y.items().into_iter().collect(),
+                )
+        }
+        (C::ModuleDict(m), C::Dict(d)) | (C::Dict(d), C::ModuleDict(m)) => {
+            dict_eq_const(&m.items().into_iter().collect(), d)
         }
         _ => a == b,
     }
+}
+
+/// `space.eq_w` of two items of a container: `x is y or x == y`, so a NaN
+/// item equals itself.
+fn item_eq_const(a: &ConstValue, b: &ConstValue) -> bool {
+    a == b || python_eq_const(a, b)
+}
+
+/// `DictStrategy.eq`: the same length, then `w_other.getitem(w_key)` and
+/// `space.eq_w` of the values. Equal keys of different types (`1`, `True`)
+/// do not share a `ConstValue` hash, so a miss compares the keys.
+fn dict_eq_const(
+    a: &indexmap::IndexMap<ConstValue, ConstValue>,
+    b: &indexmap::IndexMap<ConstValue, ConstValue>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(w_key, w_val)| {
+            b.get(w_key)
+                .or_else(|| {
+                    let found = b.iter().find(|(other, _)| item_eq_const(w_key, other));
+                    found.map(|(_, w_rightval)| w_rightval)
+                })
+                .is_some_and(|w_rightval| item_eq_const(w_val, w_rightval))
+        })
 }
 
 /// Detect operation/argument combinations that RPython's
@@ -2636,6 +2697,7 @@ fn shift_type_error(lhs: &ConstValue, rhs: &ConstValue) -> bool {
                 | ConstValue::Tuple(_)
                 | ConstValue::List(_)
                 | ConstValue::Dict(_)
+                | ConstValue::ModuleDict(_)
                 | ConstValue::None
         )
     }
@@ -2945,6 +3007,19 @@ impl HLOperation {
                 ))
             })?;
             args_s.push(s);
+        }
+        // `spec(annotator, *self.args)` raises TypeError for a wrong
+        // argument count. An operation without dispatch has its own
+        // `consider`.
+        if self.kind.dispatch() != Dispatch::None
+            && let Some(arity) = self.kind.arity()
+            && self.args.len() != arity
+        {
+            return Err(AnnotatorError::new(format!(
+                "{} takes {arity} arguments ({} given)",
+                self.kind.opname(),
+                self.args.len()
+            )));
         }
         match self.kind.dispatch() {
             Dispatch::Single => {
@@ -3311,6 +3386,61 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_argument_count_is_a_type_error() {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let mut args = Vec::new();
+        for _ in 0..2 {
+            let mut v = crate::flowspace::model::Variable::new();
+            ann.setbinding(
+                &mut v,
+                crate::annotator::model::SomeValue::Bool(crate::annotator::model::SomeBool::new()),
+            );
+            args.push(Hlvalue::Variable(v));
+        }
+        assert!(
+            HLOperation::new(OpKind::Bool, args[..1].to_vec())
+                .consider(&ann)
+                .is_ok()
+        );
+        assert!(HLOperation::new(OpKind::Bool, args).consider(&ann).is_err());
+        let one = || Hlvalue::Constant(Constant::new(ConstValue::Int(1)));
+        assert!(
+            HLOperation::new(OpKind::Bool, vec![one(), one()])
+                .constfold()
+                .is_err()
+        );
+        let fold = |kind, args| match HLOperation::new(kind, args).constfold() {
+            Ok(Some(Hlvalue::Constant(c))) => Some(c.value),
+            _ => None,
+        };
+        assert_eq!(
+            fold(OpKind::Bool, Vec::new()),
+            Some(ConstValue::Bool(false))
+        );
+        assert_eq!(
+            fold(OpKind::Str, Vec::new()),
+            Some(ConstValue::byte_str(""))
+        );
+        assert!(
+            HLOperation::new(OpKind::Len, Vec::new())
+                .constfold()
+                .is_err()
+        );
+        // `operator.is_`: equal lists are two objects.
+        let list = ConstValue::List(std::sync::Arc::new(vec![ConstValue::Int(1)]));
+        let other = ConstValue::List(std::sync::Arc::new(vec![ConstValue::Int(1)]));
+        let constant = |value: &ConstValue| Hlvalue::Constant(Constant::new(value.clone()));
+        assert_eq!(
+            fold(OpKind::Is, vec![constant(&list), constant(&list)]),
+            Some(ConstValue::Bool(true))
+        );
+        assert_eq!(
+            fold(OpKind::Is, vec![constant(&list), constant(&other)]),
+            Some(ConstValue::Bool(false))
+        );
+    }
+
+    #[test]
     fn arity_matches_upstream() {
         assert_eq!(OpKind::Add.arity(), Some(2));
         assert_eq!(OpKind::Len.arity(), Some(1));
@@ -3319,6 +3449,26 @@ mod tests {
         // variadic / manual-dispatch → None.
         assert_eq!(OpKind::NewTuple.arity(), None);
         assert_eq!(OpKind::SimpleCall.arity(), None);
+    }
+
+    #[test]
+    fn constfold_accepts_the_arguments_of_the_function() {
+        // `arity` is not the signature: `get(x, y, z=None)` and
+        // `buffer(object[, offset[, size]])` take optional arguments.
+        for (kind, accepted) in [
+            (OpKind::Get, 2..=3),
+            (OpKind::Buffer, 1..=3),
+            (OpKind::Bool, 0..=1),
+            (OpKind::Str, 0..=1),
+            (OpKind::Len, 1..=1),
+        ] {
+            for n in 0..=4 {
+                let arg = || Hlvalue::Constant(Constant::new(ConstValue::byte_str("x")));
+                let args = (0..n).map(|_| arg()).collect();
+                let folded = HLOperation::new(kind, args).constfold();
+                assert_eq!(folded.is_ok(), accepted.contains(&n), "{kind:?} {n}");
+            }
+        }
     }
 
     #[test]
@@ -5309,6 +5459,51 @@ mod tests {
             fold(OpKind::Is, vec![ci(3), ci(4)]),
             Some(ConstValue::Bool(false))
         );
+    }
+
+    /// `==` on dicts compares the entries; `is` compares the objects.
+    #[test]
+    fn constfold_dict_equality() {
+        let module_dict = |value| {
+            let dict = crate::flowspace::model::ModuleDict::default();
+            dict.set("x", ConstValue::Int(value));
+            ConstValue::ModuleDict(dict)
+        };
+        let plain_dict = |entries: Vec<(ConstValue, ConstValue)>| {
+            ConstValue::Dict(std::sync::Arc::new(entries.into_iter().collect()))
+        };
+        let x = || ConstValue::byte_str("x");
+        let eq =
+            |a: &ConstValue, b: &ConstValue| fold(OpKind::Eq, vec![c(a.clone()), c(b.clone())]);
+        let t = Some(ConstValue::Bool(true));
+        let f = Some(ConstValue::Bool(false));
+
+        let one = module_dict(1);
+        assert_eq!(eq(&one, &one), t);
+        assert_eq!(eq(&one, &module_dict(1)), t);
+        assert_eq!(eq(&one, &module_dict(2)), f);
+        assert_eq!(fold(OpKind::Is, vec![c(one.clone()), c(module_dict(1))]), f);
+        let same = plain_dict(vec![(x(), ConstValue::Int(1))]);
+        assert_eq!(eq(&one, &same), t);
+        assert_eq!(eq(&same, &one), t);
+        assert_eq!(eq(&one, &plain_dict(Vec::new())), f);
+        assert_eq!(
+            eq(
+                &plain_dict(vec![(ConstValue::Bool(true), ConstValue::Int(1))]),
+                &plain_dict(vec![(ConstValue::Int(1), ConstValue::Bool(true))]),
+            ),
+            t
+        );
+        // An item is equal to itself, a NaN too.
+        let nan = || ConstValue::float(f64::NAN);
+        assert_eq!(eq(&nan(), &nan()), f);
+        for of_nan in [
+            plain_dict(vec![(nan(), nan())]),
+            ConstValue::Tuple(vec![nan()]),
+            ConstValue::List(std::sync::Arc::new(vec![nan()])),
+        ] {
+            assert_eq!(eq(&of_nan, &of_nan), t);
+        }
     }
 
     #[test]

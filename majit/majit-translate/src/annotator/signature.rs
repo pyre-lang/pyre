@@ -39,6 +39,7 @@
 //!   correctness matches upstream.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::bookkeeper::Bookkeeper;
 use super::dictdef::DictDef;
@@ -47,7 +48,9 @@ use super::model::{
     AnnotatorError, SomeBool, SomeDict, SomeFloat, SomeInstance, SomeInteger, SomeList,
     SomeObjectTrait, SomeString, SomeTuple, SomeType, SomeUnicodeString, SomeValue, s_none, union,
 };
-use crate::flowspace::model::HostObject;
+use crate::flowspace::model::{ConstValue, HOST_ENV, HostObject, host_class_mro_lookup};
+use crate::translator::rtyper::extregistry;
+use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
 /// Polymorphic input to [`annotation`] / [`annotationoftype`].
 ///
@@ -92,6 +95,57 @@ pub enum AnnotationSpec {
     /// Already-computed `SomeValue` — upstream `isinstance(t,
     /// SomeObject)` short-circuit (signature.py:57-58).
     Already(Box<SomeValue>),
+    /// An item of a container, classified by [`AnnotationSpec::from_const`]
+    /// when `annotation(item)` reaches it.
+    Const(ConstValue),
+    /// `extregistry.is_registered(t)`: the entry's
+    /// `compute_result_annotation()`.
+    Registered(ConstValue),
+}
+
+impl AnnotationSpec {
+    /// The `t` argument of `annotation(t)` (`_compute_annotation`,
+    /// signature.py) as a constant.
+    pub fn from_const(t: &ConstValue) -> Result<Self, AnnotatorError> {
+        // `_validate_annotation_size`, then the read of `t[0]`.
+        let one = |len: usize, type_: &str| match len {
+            0 => Err(AnnotatorError::new(format!(
+                "IndexError: {type_} index out of range"
+            ))),
+            1 => Ok(()),
+            _ => Err(AnnotatorError::new(format!(
+                "TypeError: Cannot specify multiple types in a {type_} (try using tuple)"
+            ))),
+        };
+        let item = |t: &ConstValue| Box::new(AnnotationSpec::Const(t.clone()));
+        match t {
+            ConstValue::LowLevelType(t) => Ok(AnnotationSpec::Already(Box::new(
+                crate::translator::rtyper::llannotation::lltype_to_annotation((**t).clone()),
+            ))),
+            ConstValue::List(items) => {
+                one(items.len(), "list")?;
+                Ok(AnnotationSpec::List(item(&items[0])))
+            }
+            ConstValue::Tuple(items) => Ok(AnnotationSpec::Tuple(
+                items.iter().cloned().map(AnnotationSpec::Const).collect(),
+            )),
+            ConstValue::Dict(items) => {
+                one(items.len(), "dict")?;
+                let (key, value) = items.get_index(0).expect("one item");
+                Ok(AnnotationSpec::Dict(item(key), item(value)))
+            }
+            ConstValue::ModuleDict(dict) => {
+                let items = dict.items();
+                one(items.len(), "dict")?;
+                Ok(AnnotationSpec::Dict(item(&items[0].0), item(&items[0].1)))
+            }
+            ConstValue::None => Ok(AnnotationSpec::NoneType),
+            t if extregistry::is_registered(t) => Ok(AnnotationSpec::Registered(t.clone())),
+            t => super::binaryop::host_to_annotation_spec(t).ok_or_else(|| {
+                AnnotatorError::new(format!("TypeError: Annotation of type {t:?} not supported"))
+            }),
+        }
+    }
 }
 
 /// RPython `class SignatureError(AnnotatorError)` (signature.py).
@@ -130,6 +184,38 @@ fn validate_annotation_size(_spec: &AnnotationSpec) -> Result<(), SignatureError
     Ok(())
 }
 
+/// The checks of `_annotation_key(t)` (signature.py) on a constant `t`.
+fn check_annotation_key(t: &ConstValue) -> Result<(), SignatureError> {
+    let one = |len: usize| match len {
+        1 => Ok(()),
+        _ => Err(SignatureError::new(format!(
+            "AssertionError: annotation {t:?} must have one item"
+        ))),
+    };
+    let pair = |key: &ConstValue, value: &ConstValue| {
+        check_annotation_key(key)?;
+        check_annotation_key(value)
+    };
+    match t {
+        ConstValue::List(items) => {
+            one(items.len())?;
+            check_annotation_key(&items[0])
+        }
+        ConstValue::Dict(items) => {
+            one(items.len())?;
+            let (key, value) = items.get_index(0).expect("one item");
+            pair(key, value)
+        }
+        ConstValue::ModuleDict(dict) => {
+            let items = dict.items();
+            one(items.len())?;
+            pair(&items[0].0, &items[0].1)
+        }
+        ConstValue::Tuple(items) => items.iter().try_for_each(check_annotation_key),
+        _ => Ok(()),
+    }
+}
+
 /// RPython `annotation(t, bookkeeper=None)` (signature.py).
 ///
 /// Upstream memoises lookups in `_annotation_cache` when
@@ -139,6 +225,9 @@ pub fn annotation(
     spec: &AnnotationSpec,
     bookkeeper: Option<&Rc<Bookkeeper>>,
 ) -> Result<SomeValue, SignatureError> {
+    if let (None, AnnotationSpec::Const(t)) = (bookkeeper, spec) {
+        check_annotation_key(t)?;
+    }
     compute_annotation(spec, bookkeeper)
 }
 
@@ -149,12 +238,17 @@ fn compute_annotation(
 ) -> Result<SomeValue, SignatureError> {
     validate_annotation_size(spec)?;
     match spec {
+        AnnotationSpec::Const(t) => {
+            let spec = AnnotationSpec::from_const(t)
+                .map_err(|e| SignatureError::new(e.msg.unwrap_or_default()))?;
+            compute_annotation(&spec, bookkeeper)
+        }
         // upstream: `if isinstance(t, SomeObject): return t`.
         AnnotationSpec::Already(sv) => Ok(sv.as_ref().clone()),
         // upstream: `elif isinstance(t, list): return SomeList(
         //     ListDef(bookkeeper, annotation(t[0]), mutated=True, resized=True))`.
         AnnotationSpec::List(inner) => {
-            let s_inner = annotation(inner, bookkeeper)?;
+            let s_inner = annotation(inner, None)?;
             Ok(SomeValue::List(SomeList::new(ListDef::new(
                 bookkeeper.cloned(),
                 s_inner,
@@ -166,15 +260,15 @@ fn compute_annotation(
         AnnotationSpec::Tuple(items) => {
             let items_s = items
                 .iter()
-                .map(|i| annotation(i, bookkeeper))
+                .map(|i| annotation(i, None))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(SomeValue::Tuple(SomeTuple::new(items_s)))
         }
         // upstream: `elif isinstance(t, dict): return SomeDict(
         //     DictDef(bookkeeper, annotation(t.keys()[0]), annotation(t.values()[0])))`.
         AnnotationSpec::Dict(k_spec, v_spec) => {
-            let s_k = annotation(k_spec, bookkeeper)?;
-            let s_v = annotation(v_spec, bookkeeper)?;
+            let s_k = annotation(k_spec, None)?;
+            let s_v = annotation(v_spec, None)?;
             Ok(SomeValue::Dict(SomeDict::new(DictDef::new(
                 bookkeeper.cloned(),
                 s_k,
@@ -186,8 +280,14 @@ fn compute_annotation(
         }
         // upstream: `elif type(t) is types.NoneType: return s_None`.
         AnnotationSpec::NoneType => Ok(s_none()),
+        // upstream: `elif extregistry.is_registered(t): entry =
+        //     extregistry.lookup(t); entry.bookkeeper = bookkeeper;
+        //     return entry.compute_result_annotation()`.
+        AnnotationSpec::Registered(t) => extregistry::lookup(t)
+            .ok_or_else(|| SignatureError(format!("KeyError: {t:?}")))?
+            .compute_result_annotation(bookkeeper, &[], &Default::default())
+            .map_err(|e| SignatureError(e.to_string())),
         // upstream: everything else delegates to annotationoftype.
-        // extregistry / lltype branches remain rtyper-phase deps.
         _ => annotationoftype(spec, bookkeeper),
     }
 }
@@ -237,11 +337,9 @@ pub fn annotationoftype(
             // upstream signature.py:103-104:
             //     elif bookkeeper and not hasattr(t, '_freeze_'):
             //         return SomeInstance(bookkeeper.getuniqueclassdef(t))
-            // The `hasattr(t, '_freeze_')` guard is the Frozen-PBC branch
-            // (handled elsewhere via `getfrozen`); here we assume the
-            // caller already dispatched frozen types through the
-            // dedicated path.
-            if let Some(bk) = bookkeeper {
+            if let Some(bk) = bookkeeper
+                && host_class_mro_lookup(cls, "_freeze_").is_none()
+            {
                 let classdef = bk.getuniqueclassdef(cls).map_err(|e| {
                     SignatureError::new(format!(
                         "Annotation of user class {:?}: {}",
@@ -258,8 +356,7 @@ pub fn annotationoftype(
                 // upstream signature.py:106 — `raise TypeError("Annotation
                 // of type %r not supported" % (t,))`.
                 Err(SignatureError(format!(
-                    "Annotation of type {:?} not supported \
-                     (no bookkeeper — signature.py:106)",
+                    "Annotation of type {:?} not supported",
                     cls.qualname()
                 )))
             }
@@ -295,13 +392,8 @@ pub enum SigArgType {
     /// `types.FunctionType` / `types.MethodType` — upstream invokes
     /// `argtype = argtype(*inputcells)` (signature.py) to
     /// resolve the real argtype at call time. The Rust port models
-    /// the callable as a Rust closure that receives the inputcells
-    /// and returns the resolved [`SigArgType`].
-    #[expect(
-        clippy::type_complexity,
-        reason = "This is the literal nested tuple/list/dict/callable shape at an RPython parity boundary; a wrapper would change structural ownership, while a one-use alias would conceal the audited upstream shape"
-    )]
-    DynamicCallable(Rc<dyn Fn(&[SomeValue]) -> Result<SigArgType, SignatureError>>),
+    /// the callable as a [`SigArgFn`].
+    DynamicCallable(SigArgFn),
     /// `lltype.Void` — upstream requires the inputcell to be a
     /// constant `SomePBC` / `SomeNone`; passes the inputcell through
     /// unchanged (signature.py:121-127).
@@ -312,6 +404,9 @@ pub enum SigArgType {
     /// `NOT_CONSTANT` sentinel — upstream drops the `const` tag on
     /// the inputcell via `not_const` (signature.py:130-132).
     NotConstant,
+    /// An `argtype` object, classified by [`SigArgType::from_const`] when
+    /// `Sig.__call__` reaches it, after the calls of the functions before it.
+    Const(ConstValue),
     /// Plain type object / `AnnotationSpec` — upstream's `else`
     /// branch dispatches to `annotation(argtype, bookkeeper=...)`
     /// (signature.py:134).
@@ -325,6 +420,7 @@ impl std::fmt::Debug for SigArgType {
             SigArgType::Void => f.write_str("Void"),
             SigArgType::PassThrough => f.write_str("PassThrough"),
             SigArgType::NotConstant => f.write_str("NotConstant"),
+            SigArgType::Const(value) => write!(f, "Const({value:?})"),
             SigArgType::Spec(s) => write!(f, "Spec({s:?})"),
         }
     }
@@ -336,10 +432,11 @@ impl PartialEq for SigArgType {
             (SigArgType::Void, SigArgType::Void) => true,
             (SigArgType::PassThrough, SigArgType::PassThrough) => true,
             (SigArgType::NotConstant, SigArgType::NotConstant) => true,
+            (SigArgType::Const(a), SigArgType::Const(b)) => a == b,
             (SigArgType::Spec(a), SigArgType::Spec(b)) => a == b,
             // `DynamicCallable` closures are opaque — match upstream
-            // `types.FunctionType` identity by Rc pointer equality.
-            (SigArgType::DynamicCallable(a), SigArgType::DynamicCallable(b)) => Rc::ptr_eq(a, b),
+            // `types.FunctionType` identity by Arc pointer equality.
+            (SigArgType::DynamicCallable(a), SigArgType::DynamicCallable(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -361,6 +458,94 @@ impl From<AnnotationSpec> for SigArgType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sig {
     pub argtypes: Vec<SigArgType>,
+}
+
+/// `rpython.rlib.objectmodel.NOT_CONSTANT`.
+fn not_constant() -> HostObject {
+    HOST_ENV
+        .import_module("rpython.rlib.objectmodel")
+        .and_then(|module| module.module_get("NOT_CONSTANT"))
+        .expect("objectmodel.NOT_CONSTANT")
+}
+
+/// A function of the input annotations that computes an `argtype`
+/// (`argtype(*inputcells)` in `Sig.__call__`). It takes and returns
+/// annotations, so it is host code: a Rust function, not a flow-space one.
+pub type SigArgFn = Arc<dyn Fn(&[SomeValue]) -> Result<SigArgType, SignatureError> + Send + Sync>;
+
+/// One item of a function's `_annenforceargs_`.
+#[derive(Clone)]
+pub enum EnforcedArg {
+    Const(ConstValue),
+    /// A `SomeObject`, or a container of one, such as `[s_Str0]`. Host
+    /// functions are shared between threads and annotations are not, so this
+    /// builds the object for the thread that annotates.
+    Spec(Arc<dyn Fn() -> AnnotationSpec + Send + Sync>),
+    Function(SigArgFn),
+}
+
+impl std::fmt::Debug for EnforcedArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnforcedArg::Const(value) => value.fmt(f),
+            EnforcedArg::Spec(_) => f.write_str("<annotation>"),
+            EnforcedArg::Function(_) => f.write_str("<function>"),
+        }
+    }
+}
+
+/// A function's `_annenforceargs_`: the `types` that `enforceargs` stores, or
+/// a callable, which upstream always is a `Sig`. An empty `types` enforces
+/// nothing, and `Sig()` enforces that there is no argument.
+#[derive(Clone, Debug)]
+pub enum EnforceArgs {
+    Types(Vec<EnforcedArg>),
+    Sig(Vec<EnforcedArg>),
+}
+
+impl EnforceArgs {
+    /// The items of `enforceargs`, or `None` where `if enforceargs:` is false.
+    pub fn truthy(&self) -> Option<&[EnforcedArg]> {
+        match self {
+            EnforceArgs::Types(types) if types.is_empty() => None,
+            EnforceArgs::Types(types) | EnforceArgs::Sig(types) => Some(types),
+        }
+    }
+}
+
+impl From<Vec<EnforcedArg>> for EnforceArgs {
+    fn from(types: Vec<EnforcedArg>) -> Self {
+        EnforceArgs::Types(types)
+    }
+}
+
+impl From<ConstValue> for EnforcedArg {
+    fn from(value: ConstValue) -> Self {
+        EnforcedArg::Const(value)
+    }
+}
+
+impl EnforcedArg {
+    /// The `argtype` that `Sig(*self.pyobj._annenforceargs_)` holds.
+    pub fn argtype(&self) -> SigArgType {
+        match self {
+            EnforcedArg::Const(value) => SigArgType::Const(value.clone()),
+            EnforcedArg::Spec(spec) => SigArgType::Spec(spec()),
+            EnforcedArg::Function(f) => SigArgType::DynamicCallable(f.clone()),
+        }
+    }
+}
+
+impl SigArgType {
+    /// A constant `argtype` of `Sig(*argtypes)`.
+    pub fn from_const(argtype: &ConstValue) -> Result<Self, AnnotatorError> {
+        match argtype {
+            ConstValue::None => Ok(SigArgType::PassThrough),
+            ConstValue::LowLevelType(t) if **t == LowLevelType::Void => Ok(SigArgType::Void),
+            ConstValue::HostObject(obj) if *obj == not_constant() => Ok(SigArgType::NotConstant),
+            argtype => AnnotationSpec::from_const(argtype).map(SigArgType::Spec),
+        }
+    }
 }
 
 impl Sig {
@@ -417,7 +602,21 @@ impl Sig {
             // treat the result uniformly.
             let resolved: SigArgType = match argtype_slot {
                 SigArgType::DynamicCallable(f) => f(inputcells)?,
+                // The body of a flow-space function has no host evaluator, so
+                // `argtype(*inputcells)` needs `EnforcedArg::Function`.
+                SigArgType::Const(ConstValue::HostObject(f))
+                    if f.is_user_function() || f.is_bound_method() =>
+                {
+                    return Err(SignatureError::new(format!(
+                        "{funcname}: cannot call argtype {i}, {f:?}: it has no host-level body",
+                    )));
+                }
                 other => other.clone(),
+            };
+            let resolved = match resolved {
+                SigArgType::Const(value) => SigArgType::from_const(&value)
+                    .map_err(|e| SignatureError::new(e.msg.unwrap_or_default()))?,
+                other => other,
             };
             match resolved {
                 // upstream signature.py — `lltype.Void` branch:
@@ -457,7 +656,7 @@ impl Sig {
                 // another `DynamicCallable` we reject to match upstream's
                 // `argtype(*inputcells)` returning a callable being the
                 // caller's programming error.
-                SigArgType::DynamicCallable(_) => {
+                SigArgType::DynamicCallable(_) | SigArgType::Const(_) => {
                     return Err(SignatureError::new(format!(
                         "{funcname}: DynamicCallable at index {i} returned another DynamicCallable",
                     )));
@@ -636,6 +835,178 @@ mod tests {
 
     fn bk() -> Rc<Bookkeeper> {
         Rc::new(Bookkeeper::new())
+    }
+
+    #[test]
+    fn sig_argtypes_from_constants() {
+        let class = |name: &str| ConstValue::HostObject(HostObject::new_class(name, vec![]));
+        let lltype = |t| ConstValue::LowLevelType(Box::new(t));
+        let not_constant = ConstValue::HostObject(not_constant());
+        let list = |items| ConstValue::List(std::sync::Arc::new(items));
+        let builtin = |name: &str| ConstValue::HostObject(HOST_ENV.lookup_builtin(name).unwrap());
+        let int = builtin("int");
+        for (argtype, expected) in [
+            (ConstValue::None, SigArgType::PassThrough),
+            (lltype(LowLevelType::Void), SigArgType::Void),
+            (not_constant, SigArgType::NotConstant),
+            (builtin("bool"), SigArgType::Spec(AnnotationSpec::Bool)),
+            (
+                lltype(LowLevelType::Signed),
+                SigArgType::Spec(AnnotationSpec::Already(Box::new(
+                    crate::translator::rtyper::llannotation::lltype_to_annotation(
+                        LowLevelType::Signed,
+                    ),
+                ))),
+            ),
+            (
+                list(vec![int.clone()]),
+                SigArgType::Spec(AnnotationSpec::List(Box::new(AnnotationSpec::Const(int)))),
+            ),
+            (
+                ConstValue::Tuple(vec![ConstValue::Int(3), ConstValue::None]),
+                SigArgType::Spec(AnnotationSpec::Tuple(vec![
+                    AnnotationSpec::Const(ConstValue::Int(3)),
+                    AnnotationSpec::Const(ConstValue::None),
+                ])),
+            ),
+        ] {
+            assert_eq!(SigArgType::from_const(&argtype), Ok(expected));
+        }
+        for (argtype, error) in [
+            (list(vec![builtin("int"), builtin("str")]), "TypeError"),
+            (list(Vec::new()), "IndexError"),
+            (ConstValue::Int(3), "TypeError"),
+            // Only `objectmodel.NOT_CONSTANT` itself is the marker.
+            (
+                ConstValue::HostObject(HostObject::new_opaque("objectmodel.NOT_CONSTANT")),
+                "TypeError",
+            ),
+        ] {
+            let err = SigArgType::from_const(&argtype).expect_err("not an argtype");
+            assert!(
+                err.msg.as_deref().unwrap_or("").starts_with(error),
+                "{err:?}"
+            );
+        }
+        // `annotation(i)` of an item precedes the read of the next item.
+        let t = ConstValue::Tuple(vec![class("C"), ConstValue::Int(3)]);
+        let err = annotation(&AnnotationSpec::from_const(&t).unwrap(), None).unwrap_err();
+        assert!(err.0.contains('C'), "{err:?}");
+        // `annotation(t)` computes `_annotation_key(t)` first, on the whole `t`.
+        let two = list(vec![ConstValue::None, ConstValue::None]);
+        let t = AnnotationSpec::Const(ConstValue::Tuple(vec![class("C"), two]));
+        for (bookkeeper, error) in [
+            (None, "AssertionError"),
+            (Some(&bk()), "Annotation of type"),
+        ] {
+            let err = annotation(&t, bookkeeper).unwrap_err();
+            assert!(err.0.starts_with(error), "{err:?}");
+        }
+        let module_dict = crate::flowspace::model::ModuleDict::default();
+        module_dict.set("x", ConstValue::None);
+        assert!(matches!(
+            AnnotationSpec::from_const(&ConstValue::ModuleDict(module_dict)),
+            Ok(AnnotationSpec::Dict(..))
+        ));
+        let t = ConstValue::Tuple(vec![builtin("str"), ConstValue::None]);
+        assert_eq!(
+            annotation(&AnnotationSpec::from_const(&t).unwrap(), None),
+            annotation(
+                &AnnotationSpec::Tuple(vec![AnnotationSpec::Str, AnnotationSpec::NoneType]),
+                None
+            )
+        );
+        // `extregistry.lookup(StringBuilder).compute_result_annotation()`.
+        let builder = HOST_ENV
+            .import_module("rpython.rlib.rstring")
+            .and_then(|module| module.module_get("StringBuilder"))
+            .expect("rstring.StringBuilder");
+        assert!(builder.is_class());
+        let Ok(SigArgType::Spec(spec)) = SigArgType::from_const(&ConstValue::HostObject(builder))
+        else {
+            panic!("StringBuilder is an annotation");
+        };
+        for bookkeeper in [None, Some(&bk())] {
+            assert!(matches!(
+                annotation(&spec, bookkeeper),
+                Ok(SomeValue::StringBuilder(_))
+            ));
+        }
+        // `PrebuiltStringBuilderEntry` / `PrebuiltUnicodeBuilderEntry`.
+        let rstring = HOST_ENV.import_module("rpython.rlib.rstring").unwrap();
+        let prebuilt = |name: &str| {
+            let class = rstring.module_get(name).unwrap();
+            let instance = ConstValue::HostObject(HostObject::new_instance(class, vec![]));
+            extregistry::lookup(&instance).unwrap().compute_annotation()
+        };
+        assert!(matches!(
+            prebuilt("StringBuilder"),
+            Ok(SomeValue::StringBuilder(_))
+        ));
+        assert!(matches!(
+            prebuilt("UnicodeBuilder"),
+            Ok(SomeValue::UnicodeBuilder(_))
+        ));
+        // `ForTypeEntry.compute_result_annotation` reads no bookkeeper; the
+        // `ForValuesEntry` of an instance has no result annotation.
+        let r_uint = HOST_ENV
+            .import_module("rpython.rlib.rarithmetic")
+            .and_then(|module| module.module_get("r_uint"))
+            .expect("rarithmetic.r_uint");
+        let spec = AnnotationSpec::from_const(&ConstValue::HostObject(r_uint)).expect("r_uint");
+        assert!(matches!(
+            annotation(&spec, None),
+            Ok(SomeValue::Integer(s)) if s.unsigned
+        ));
+        let entry = extregistry::ExtRegistryEntry::ForValues {
+            knowntype: crate::annotator::model::KnownType::Ruint,
+            instance: None,
+        };
+        assert!(
+            entry
+                .compute_result_annotation(Some(&bk()), &[], &Default::default())
+                .is_err()
+        );
+        // Entries whose result depends on their one argument.
+        use extregistry::ExtRegistryEntry as Entry;
+        let result = |entry: &Entry, s_arg: SomeValue| {
+            entry.compute_result_annotation(None, &[Some(s_arg)], &Default::default())
+        };
+        let s_float = SomeValue::Float(SomeFloat::new());
+        let s_longlong = result(&Entry::Float2LongLong, s_float.clone()).unwrap();
+        assert!(matches!(&s_longlong, SomeValue::Integer(s) if !s.unsigned));
+        assert_eq!(
+            result(&Entry::LongLong2Float, s_longlong.clone()),
+            Ok(s_float.clone())
+        );
+        let s_str = SomeValue::String(SomeString::default());
+        assert!(result(&Entry::Float2LongLong, s_str.clone()).is_err());
+        assert!(result(&Entry::LongLong2Float, s_str.clone()).is_err());
+        for (entry, name, s_arg) in [
+            (Entry::Float2LongLong, "s_float", &s_float),
+            (Entry::LongLong2Float, "s_longlong", &s_longlong),
+            (Entry::NonConstant, "s_arg", &s_str),
+            (Entry::AssertNotNone, "s_x", &s_str),
+        ] {
+            let by_keyword = |name: &str| {
+                let kwds_s = [(name.to_string(), Some(s_arg.clone()))].into();
+                entry.compute_result_annotation(None, &[], &kwds_s)
+            };
+            assert_eq!(by_keyword(name), result(&entry, s_arg.clone()));
+            assert!(by_keyword(name).is_ok());
+            assert!(by_keyword("s_other").is_err());
+        }
+        assert_eq!(
+            result(&Entry::NonConstant, s_str.clone()),
+            Ok(s_str.clone())
+        );
+        assert_eq!(
+            result(&Entry::AssertNotNone, s_str.clone()),
+            Ok(s_str.nonnoneify())
+        );
+        // An unrelated object of the same name has no entry.
+        let namesake = HostObject::new_opaque("rpython.rlib.rstring.StringBuilder");
+        assert!(SigArgType::from_const(&ConstValue::HostObject(namesake)).is_err());
     }
 
     #[test]
@@ -939,8 +1310,7 @@ mod tests {
         // invoked when the argtype is a FunctionType/MethodType. The
         // resolved argtype then drives the normal Spec/Void/… dispatch.
         let bk = bk();
-        let resolve: Rc<dyn Fn(&[SomeValue]) -> Result<SigArgType, SignatureError>> =
-            Rc::new(|_inputcells| Ok(SigArgType::Spec(AnnotationSpec::Int)));
+        let resolve: SigArgFn = Arc::new(|_inputcells| Ok(SigArgType::Spec(AnnotationSpec::Int)));
         let sig = Sig::new(vec![SigArgType::DynamicCallable(resolve)]);
         let mut inputs = vec![SomeValue::Integer(SomeInteger::new(true, false))];
         sig.call("f", &bk, &mut inputs).expect("dynamic callable");

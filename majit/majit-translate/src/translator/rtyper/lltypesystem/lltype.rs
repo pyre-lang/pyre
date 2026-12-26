@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::ThreadId;
 
@@ -36,6 +36,7 @@ use crate::rlib::rarithmetic::{
     RIntValue, mask_bigint, normalizedinttype, r_longlong, rint_new, rint_value,
     signed_int_overflow_message,
 };
+use crate::tool::leakfinder;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::rclass::{FieldListAccessor, ImmutableRanking};
 use malachite_bigint::BigInt;
@@ -47,6 +48,9 @@ thread_local! {
     /// records the post-`_become` target by pointer identity here and
     /// routes read-side operations through the redirect.
     static PTR_BECOME_TARGETS: RefCell<HashMap<u64, _ptr>> = RefCell::new(HashMap::new());
+
+    /// `TLS.seeing` of `saferecursive`: the calls that are running.
+    static TLS_SEEING: RefCell<Vec<(&'static str, u64)>> = const { RefCell::new(Vec::new()) };
 
     /// `_subarray._cache` (lltype.py) — keyed by the parent
     /// container's identity and the `baseoffset_or_fieldname`, so two
@@ -216,9 +220,37 @@ pub static _to_primitive: LazyLock<HashMap<&'static str, &'static str>> = LazyLo
     ])
 });
 
+/// The `uninitialized_ok` argument of `_array.getitem` (`lltype.py`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninitializedOk {
+    False,
+    True,
+    /// `uninitialized_ok=2`: the extra item past the end of an
+    /// `extra_item_after_alloc` array reads as uninitialized too.
+    ExtraItem,
+}
+
 /// RPython `UninitializedMemoryAccess` (`lltype.py`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UninitializedMemoryAccess;
+
+impl std::fmt::Display for UninitializedMemoryAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UninitializedMemoryAccess")
+    }
+}
+
+/// The `initialization` argument of `LowLevelType._allocate` and of the
+/// container constructors (`lltype.py`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Initialization {
+    /// `'raw'`: every primitive and pointer cell is uninitialized.
+    Raw,
+    /// `'malloc'`: as `'raw'`, but GC pointers are null.
+    Malloc,
+    /// `'example'`: every cell holds its `_defl()`.
+    Example,
+}
 
 /// RPython `_ptrEntry(ExtRegistryEntry)` (`lltype.py`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -250,8 +282,21 @@ pub fn constPtr() -> Result<(), TyperError> {
     Err(deferred("constPtr"))
 }
 
-pub fn ann_typeOf() -> Result<(), TyperError> {
-    Err(deferred("ann_typeOf"))
+/// RPython `ann_typeOf(s_val)` (`lltype.py`).
+pub fn ann_typeOf(
+    bk: &Rc<crate::annotator::bookkeeper::Bookkeeper>,
+    args_s: &[Option<crate::annotator::model::SomeValue>],
+    kwds: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
+) -> Result<crate::annotator::model::SomeValue, crate::annotator::model::AnnotatorError> {
+    let (([Some(s_val)], None) | ([], Some(Some(s_val)))) = (args_s, kwds.get("s_val")) else {
+        use crate::annotator::model::AnnotatorError;
+        return Err(AnnotatorError::new("ann_typeOf: expected (s_val)"));
+    };
+    let lltype = crate::translator::rtyper::llannotation::annotation_to_lltype(
+        s_val,
+        Some("in typeOf(): "),
+    )?;
+    bk.immutablevalue(&ConstValue::LowLevelType(Box::new(lltype)))
 }
 
 pub fn ann_cast_primitive() -> Result<(), TyperError> {
@@ -296,49 +341,86 @@ pub fn _get_empty_instance_of_struct_variety() -> Result<(), TyperError> {
     Err(deferred("_get_empty_instance_of_struct_variety"))
 }
 
-/// `lltype.py ann_malloc`: the annotation comes from the constant
-/// container type, independently of the allocation flavor.
+/// RPython `ann_malloc(s_T, s_n=None, s_flavor=None, s_immortal=None,
+/// s_zero=None, s_track_allocation=None, s_add_memory_pressure=None,
+/// s_nonmovable=None)` (`lltype.py`).
+#[expect(non_snake_case, reason = "`s_T` is the upstream parameter name")]
 pub fn ann_malloc(
     _bk: &Rc<crate::annotator::bookkeeper::Bookkeeper>,
     args_s: &[Option<crate::annotator::model::SomeValue>],
     kwds: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
 ) -> Result<crate::annotator::model::SomeValue, crate::annotator::model::AnnotatorError> {
-    use crate::annotator::model::AnnotatorError;
-    use crate::annotator::model::{SomeObjectTrait, SomeValue};
-    if !(1..=2).contains(&args_s.len()) {
-        return Err(AnnotatorError::new(
-            "malloc() expects a type and optional length",
-        ));
+    use crate::annotator::model::{AnnotatorError, SomeObjectTrait, SomeValue};
+
+    // Python's signature binding.
+    const NAMES: [&str; 8] = [
+        "s_T",
+        "s_n",
+        "s_flavor",
+        "s_immortal",
+        "s_zero",
+        "s_track_allocation",
+        "s_add_memory_pressure",
+        "s_nonmovable",
+    ];
+    if args_s.len() > NAMES.len() {
+        return Err(AnnotatorError::new(format!(
+            "ann_malloc() takes at most {} arguments ({} given)",
+            NAMES.len(),
+            args_s.len()
+        )));
     }
-    let n = match args_s.get(1).and_then(Option::as_ref) {
-        None => None,
-        Some(SomeValue::Integer(_)) => Some(1),
-        _ => return Err(AnnotatorError::new("malloc() length must be an integer")),
+    let mut bound: [Option<&SomeValue>; 8] = [None; 8];
+    for (index, name) in NAMES.into_iter().enumerate() {
+        bound[index] = match (args_s.get(index), kwds.get(name)) {
+            (Some(_), Some(_)) => {
+                return Err(AnnotatorError::new(format!(
+                    "ann_malloc() got multiple values for keyword argument {name:?}"
+                )));
+            }
+            (Some(s), None) | (None, Some(s)) => s.as_ref(),
+            (None, None) => None,
+        };
+    }
+    let [
+        s_T,
+        s_n,
+        s_flavor,
+        _s_immortal,
+        s_zero,
+        s_track_allocation,
+        s_add_memory_pressure,
+        s_nonmovable,
+    ] = bound;
+    if s_n.is_some_and(|s_n| !matches!(s_n, SomeValue::Integer(_))) {
+        return Err(AnnotatorError::new("ann_malloc: n is not an integer"));
+    }
+    let assert_constant = |s: Option<&SomeValue>, name: &str| match s {
+        Some(s) if !s.is_constant() => Err(AnnotatorError::new(format!(
+            "ann_malloc: {name} is not constant"
+        ))),
+        _ => Ok(()),
     };
-    let Some(ConstValue::LowLevelType(T)) = args_s[0].as_ref().and_then(|s| s.const_()) else {
-        return Err(AnnotatorError::new("malloc() type must be constant"));
+    let Some(ConstValue::LowLevelType(t)) = s_T.and_then(SomeValue::const_) else {
+        return Err(AnnotatorError::new(
+            "ann_malloc: T is not a constant LowLevelType",
+        ));
     };
-    let is_constant = |name: &str| -> Result<(), AnnotatorError> {
-        match kwds.get(name) {
-            Some(Some(value)) if !value.is_constant() => Err(AnnotatorError::new(format!(
-                "malloc() {name} must be constant"
-            ))),
-            _ => Ok(()),
-        }
-    };
-    is_constant("s_zero")?;
-    let ptr = if kwds.get("s_flavor").and_then(Option::as_ref).is_none() {
-        malloc((**T).clone(), n, MallocFlavor::Gc, false)
-            .map_err(AnnotatorError::new)?
-            ._TYPE
+    assert_constant(s_zero, "s_zero")?;
+    if s_flavor.is_some() {
+        assert_constant(s_flavor, "s_flavor")?;
+        assert_constant(s_track_allocation, "s_track_allocation")?;
+        assert_constant(s_add_memory_pressure, "s_add_memory_pressure")?;
+        assert_constant(s_nonmovable, "s_nonmovable")?;
+    }
+    let ptrtype = if s_flavor.is_none() {
+        let p = malloc((**t).clone(), s_n.map(|_| 1), MallocFlavor::Gc, false)
+            .map_err(AnnotatorError::new)?;
+        typeOf(&p)
     } else {
-        is_constant("s_flavor")?;
-        is_constant("s_track_allocation")?;
-        is_constant("s_add_memory_pressure")?;
-        is_constant("s_nonmovable")?;
-        Ptr::from_container_type((**T).clone()).map_err(AnnotatorError::new)?
+        Ptr::from_container_type((**t).clone()).map_err(AnnotatorError::new)?
     };
-    Ok(SomeValue::Ptr(SomePtr::new(ptr)))
+    Ok(SomeValue::Ptr(SomePtr::new(ptrtype)))
 }
 
 pub fn ann_free() -> Result<(), TyperError> {
@@ -705,6 +787,193 @@ impl LowLevelType {
     }
 }
 
+/// The `id` of a container type. A clone is the same upstream object, so it
+/// keeps the id. Equality and hashing of the type do not read it.
+#[derive(Clone)]
+pub struct ContainerId(u64);
+
+impl Default for ContainerId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        ContainerId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for ContainerId {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ContainerId {}
+
+impl Hash for ContainerId {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+impl fmt::Debug for ContainerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("_")
+    }
+}
+
+/// `saferecursive(func, '...')` of the functions below.
+fn saferecursive(func: &'static str, id: u64, body: impl FnOnce() -> String) -> String {
+    /// The `finally` of `saferecursive`.
+    struct Seeing;
+    impl Drop for Seeing {
+        fn drop(&mut self) {
+            TLS_SEEING.with(|seeing| seeing.borrow_mut().pop());
+        }
+    }
+    let seeingkey = (func, id);
+    let seen = TLS_SEEING.with(|seeing| seeing.borrow().contains(&seeingkey));
+    if seen {
+        return "...".to_string();
+    }
+    TLS_SEEING.with(|seeing| seeing.borrow_mut().push(seeingkey));
+    let _seeing = Seeing;
+    body()
+}
+
+/// `str(T)`.
+impl fmt::Display for LowLevelType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LowLevelType::Func(t) => t.fmt(f),
+            LowLevelType::Struct(t) => t.fmt(f),
+            LowLevelType::Array(t) => t.fmt(f),
+            LowLevelType::FixedSizeArray(t) => t.fmt(f),
+            LowLevelType::Opaque(t) => t.fmt(f),
+            LowLevelType::ForwardReference(t) => match t.resolved() {
+                Some(real) => real.fmt(f),
+                None => f.write_str(match t._gckind {
+                    GcKind::Raw => "ForwardReference",
+                    GcKind::Gc => "GcForwardReference",
+                    GcKind::Prebuilt => "FuncForwardReference",
+                }),
+            },
+            LowLevelType::Ptr(t) => write!(f, "* {}", t.TO),
+            LowLevelType::InteriorPtr(t) => {
+                let offsets = t.offsets.iter().map(|offset| match offset {
+                    InteriorOffset::Field(name) => name.clone(),
+                    InteriorOffset::Index(index) => index.to_string(),
+                });
+                let offsets = offsets.collect::<Vec<_>>().join(".");
+                write!(f, "InteriorPtr ({}).{offsets}", t.PARENTTYPE.short_name())
+            }
+            // `Primitive.__str__` is `_name`.
+            primitive => f.write_str(&primitive.short_name()),
+        }
+    }
+}
+
+impl fmt::Display for PtrTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        LowLevelType::from(self.clone()).fmt(f)
+    }
+}
+
+/// `FuncType.__str__`.
+impl fmt::Display for FuncType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&saferecursive("FuncType.__str__", self._id.0, || {
+            let args: Vec<String> = self.args.iter().map(ToString::to_string).collect();
+            format!("Func ( {} ) -> {}", args.join(", "), self.result)
+        }))
+    }
+}
+
+impl Struct {
+    fn _str_fields(&self) -> String {
+        let id = self._id.0;
+        saferecursive("Struct._str_fields", id, || {
+            let field = |name: &String| format!("{name}: {}", self._flds.get(name).unwrap());
+            self._names.iter().map(field).collect::<Vec<_>>().join(", ")
+        })
+    }
+}
+
+/// `Struct.__str__`, the short version.
+impl fmt::Display for Struct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, names) = (&self._name, self._names.join(", "));
+        write!(f, "{} {name} {{ {names} }}", self._class_name())
+    }
+}
+
+impl Array {
+    fn _str_fields(&self) -> String {
+        let id = self._id.0;
+        saferecursive("Array._str_fields", id, || {
+            let of = match &self.OF {
+                LowLevelType::ForwardReference(t) => t.resolved(),
+                _ => None,
+            };
+            match of.as_ref().unwrap_or(&self.OF) {
+                LowLevelType::Struct(of) if self._anonym_struct => {
+                    format!("{{ {} }}", of._str_fields())
+                }
+                LowLevelType::Struct(of) => format!("{} {{ {} }}", of._name, of._str_fields()),
+                LowLevelType::FixedSizeArray(of) => {
+                    format!("array{} {{ {} }}", of.length, of._str_fields())
+                }
+                _ if self
+                    ._hints
+                    .get("render_as_void")
+                    .and_then(ConstValue::truthy)
+                    == Some(true) =>
+                {
+                    "void".to_string()
+                }
+                of => of.to_string(),
+            }
+        })
+    }
+}
+
+/// `Array.__str__`.
+impl fmt::Display for Array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hints = if self._hints.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", str_hints(&self._hints))
+        };
+        let class_name = match self._gckind {
+            GcKind::Gc => "GcArray",
+            _ => "Array",
+        };
+        write!(f, "{class_name} of {}{hints} ", self._str_fields())
+    }
+}
+
+impl FixedSizeArray {
+    fn _str_fields(&self) -> String {
+        let id = self._id.0;
+        saferecursive("FixedSizeArray._str_fields", id, || self.OF.to_string())
+    }
+}
+
+/// `FixedSizeArray.__str__`.
+impl fmt::Display for FixedSizeArray {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (length, fields) = (self.length, self._str_fields());
+        write!(f, "FixedSizeArray of {length} {fields} ")
+    }
+}
+
+/// `OpaqueType.__str__` / `GcOpaqueType.__str__`, and `_WeakRefType.__str__`.
+impl fmt::Display for OpaqueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self._gckind {
+            _ if self._is_weakref => f.write_str("WeakRef"),
+            GcKind::Gc => write!(f, "{} (gcopaque)", self.tag),
+            _ => write!(f, "{} (opaque)", self.tag),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AttributeError;
 
@@ -729,7 +998,8 @@ pub enum LowLevelValue {
     SingleFloat(u32),
     LongFloat(u64),
     Char(char),
-    UniChar(char),
+    /// The code point. A surrogate is a valid `UniChar`, so it is no `char`.
+    UniChar(u32),
     /// Heap cell of a [`LowLevelType::Number`]: the `build_int` class
     /// constructor applied to 0 (`Primitive._defl` is `_type()`).
     Number(Box<Number>, i128),
@@ -742,6 +1012,10 @@ pub enum LowLevelValue {
     Opaque(Box<_opaque>),
     Ptr(Box<_ptr>),
     InteriorPtr(Box<_interior_ptr>),
+    /// A cell of a container allocated without `zero`, before its first
+    /// write. Only the containers hold it: a read through a pointer raises
+    /// [`UninitializedMemoryAccess`].
+    Uninitialized(Box<_uninitialized>),
 }
 
 /// RPython `_fakeaddress(self, ptr)` (`llmemory.py:441-570`).
@@ -1101,6 +1375,7 @@ impl Hash for LowLevelType {
 pub struct FuncType {
     pub args: Vec<ConcretetypePlaceholder>,
     pub result: ConcretetypePlaceholder,
+    pub _id: ContainerId,
 }
 
 /// RPython `Struct`/`GcStruct` (`lltype.py`).
@@ -1121,6 +1396,7 @@ pub struct Struct {
     /// same distinction upstream Python makes via per-instance
     /// `_runtime_type_info` attrs.
     pub _runtime_type_info: Option<Box<_opaque>>,
+    pub _id: ContainerId,
 }
 
 impl std::fmt::Debug for Struct {
@@ -1133,13 +1409,7 @@ impl std::fmt::Debug for Struct {
     /// combinatorially huge string, overflowing the stack when a
     /// `where_info` diagnostic formats a variable's concretetype.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} {} {{ {} }}",
-            self._class_name(),
-            self._name,
-            self._names.join(", ")
-        )
+        fmt::Display::fmt(self, f)
     }
 }
 
@@ -1152,6 +1422,9 @@ pub struct Array {
     pub _adtmeths: frozendict<ConstValue>,
     pub _hints: frozendict<ConstValue>,
     pub _gckind: GcKind,
+    /// `Array(*fields)` made the item struct itself.
+    pub _anonym_struct: bool,
+    pub _id: ContainerId,
 }
 
 /// RPython `FixedSizeArray` (`lltype.py`) — a `Struct` whose fields are
@@ -1163,12 +1436,15 @@ pub struct FixedSizeArray {
     pub length: usize,
     pub _hints: frozendict<ConstValue>,
     pub _gckind: GcKind,
+    pub _id: ContainerId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OpaqueType {
     pub tag: String,
     pub _gckind: GcKind,
+    /// `llmemory._WeakRefType`, a class of its own upstream.
+    _is_weakref: bool,
 }
 
 /// Flattens upstream's three sibling classes
@@ -1586,6 +1862,364 @@ pub enum ArrayContainer {
     FixedSizeArray(FixedSizeArray),
 }
 
+/// `repr` of a string given as its characters: the quote is `'`, or `"`
+/// around a string with a `'` and no `"`.
+fn repr_str(prefix: &str, codes: &[u32]) -> String {
+    let has = |quote: char| codes.contains(&quote.into());
+    let quote = if has('\'') && !has('"') { '"' } else { '\'' };
+    let mut body = String::new();
+    for &code in codes {
+        body += &match code {
+            0x09 => "\\t".to_string(),
+            0x0a => "\\n".to_string(),
+            0x0d => "\\r".to_string(),
+            0x5c => "\\\\".to_string(),
+            _ if code == u32::from(quote) => format!("\\{quote}"),
+            0x20..=0x7e => char::from_u32(code).unwrap().to_string(),
+            0..=0xff => format!("\\x{code:02x}"),
+            0x100..=0xffff => format!("\\u{code:04x}"),
+            _ => format!("\\U{code:08x}"),
+        };
+    }
+    format!("{prefix}{quote}{body}{quote}")
+}
+
+/// `r_longfloat` has no `__repr__`, so this is `object`'s.
+fn repr_longfloat(value: &u64) -> String {
+    format!("<rpython.rlib.rarithmetic.r_longfloat object at {value:p}>")
+}
+
+/// `repr` of a constant: the containers show the `repr` of their items.
+fn repr_const(value: &ConstValue) -> String {
+    let all = |items: &[ConstValue]| items.iter().map(repr_const).collect::<Vec<_>>().join(", ");
+    match value {
+        ConstValue::Bool(true) => "True".to_string(),
+        ConstValue::Bool(false) => "False".to_string(),
+        ConstValue::UInt(_)
+        | ConstValue::Int128(_)
+        | ConstValue::UInt128(_)
+        | ConstValue::Long(_)
+        | ConstValue::RInt(..) => format!("{value}L"),
+        ConstValue::Float(bits) => repr_float(f64::from_bits(*bits)),
+        ConstValue::SingleFloat(bits) => {
+            format!("r_singlefloat({})", str_float(f32::from_bits(*bits).into()))
+        }
+        ConstValue::LongFloat(value) => repr_longfloat(value),
+        ConstValue::ByteStr(value) => {
+            repr_str("", &value.iter().map(|&c| c.into()).collect::<Vec<_>>())
+        }
+        ConstValue::UniStr(value) => {
+            repr_str("u", &value.chars().map(u32::from).collect::<Vec<_>>())
+        }
+        ConstValue::UniChar(code) => repr_str("u", &[*code]),
+        ConstValue::Tuple(items) if items.len() == 1 => format!("({},)", all(items)),
+        ConstValue::Tuple(items) => format!("({})", all(items)),
+        ConstValue::List(items) => format!("[{}]", all(items)),
+        ConstValue::Dict(items) => {
+            let item = |(key, value)| format!("{}: {}", repr_const(key), repr_const(value));
+            format!(
+                "{{{}}}",
+                items.iter().map(item).collect::<Vec<_>>().join(", ")
+            )
+        }
+        ConstValue::ModuleDict(dict) => repr_const(&ConstValue::Dict(Arc::new(
+            dict.items().into_iter().collect(),
+        ))),
+        ConstValue::LowLevelType(T) => format!("<{T}>"),
+        ConstValue::LLPtr(ptr) => format!("<{ptr}>"),
+        ConstValue::Repr(repr) => repr.as_repr().repr_string(),
+        value => value.to_string(),
+    }
+}
+
+/// `str(_hints)`: the `repr` of a dict.
+fn str_hints(hints: &frozendict<ConstValue>) -> String {
+    let items = hints.iter();
+    let items = items.map(|(name, value)| (ConstValue::byte_str(name.as_str()), value.clone()));
+    repr_const(&ConstValue::Dict(Arc::new(items.collect())))
+}
+
+/// `repr` of a float: the shortest digits, and a signed exponent of at least
+/// two digits.
+fn repr_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_string();
+    }
+    let digits = format!("{value:?}");
+    match digits.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let exponent: i32 = exponent.parse().expect("an exponent");
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{mantissa}e{sign}{:02}", exponent.abs())
+        }
+        None => digits,
+    }
+}
+
+/// `str` of a float: `'%.12g'`, with `.0` after an integer.
+fn str_float(value: f64) -> String {
+    if !value.is_finite() {
+        return repr_float(value);
+    }
+    let short = |digits: &str| {
+        let digits = digits.trim_end_matches('0');
+        digits.strip_suffix('.').unwrap_or(digits).to_string()
+    };
+    let digits = format!("{value:.11e}");
+    let (mantissa, exponent) = digits.split_once('e').expect("an exponent");
+    let exponent: i32 = exponent.parse().expect("an exponent");
+    match exponent {
+        -4..=10 => {
+            let digits = short(&format!("{value:.*}", (11 - exponent) as usize));
+            let point = if digits.contains('.') { "" } else { ".0" };
+            format!("{digits}{point}")
+        }
+        11 => format!("{value:.0}.0"),
+        _ => {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{}e{sign}{:02}", short(mantissa), exponent.abs())
+        }
+    }
+}
+
+impl LowLevelValue {
+    /// `repr(value)` of a container cell.
+    fn _repr(&self) -> String {
+        match self {
+            LowLevelValue::Void => "None".to_string(),
+            LowLevelValue::Signed(n) => n.to_string(),
+            // `base_int` is a `long`.
+            LowLevelValue::Unsigned(n) => format!("{n}L"),
+            LowLevelValue::SignedLongLongLong(n) => format!("{n}L"),
+            LowLevelValue::UnsignedLongLongLong(n) => format!("{n}L"),
+            LowLevelValue::Number(_, n) => format!("{n}L"),
+            LowLevelValue::Bool(true) => "True".to_string(),
+            LowLevelValue::Bool(false) => "False".to_string(),
+            LowLevelValue::Float(bits) => repr_float(f64::from_bits(*bits)),
+            LowLevelValue::SingleFloat(bits) => {
+                format!("r_singlefloat({})", str_float(f32::from_bits(*bits).into()))
+            }
+            LowLevelValue::LongFloat(value) => repr_longfloat(value),
+            LowLevelValue::Char(c) => repr_str("", &[(*c).into()]),
+            LowLevelValue::UniChar(code) => repr_str("u", &[*code]),
+            LowLevelValue::Uninitialized(cell) => format!("<Uninitialized <{}>>", cell.TYPE),
+            LowLevelValue::Struct(obj) => format!("<{obj}>"),
+            LowLevelValue::Array(obj) => format!("<{obj}>"),
+            LowLevelValue::Opaque(obj) => format!("<{obj}>"),
+            LowLevelValue::Ptr(ptr) => format!("<{ptr}>"),
+            LowLevelValue::Address(_address::Null) => "<fakeaddr NULL>".to_string(),
+            LowLevelValue::Address(_address::Fake(ptr)) => format!("<fakeaddr {ptr}>"),
+            LowLevelValue::Address(_address::IntCast(n)) => format!("<fakeaddr {n}>"),
+            LowLevelValue::InteriorPtr(ptr) => format!("{ptr:?}"),
+        }
+    }
+}
+
+/// The shared shape of `_struct._str_fields` and `_array.__str__`: past
+/// `max` items, the first `head` and the last `tail` around a `(...)`.
+fn str_items<T>(
+    items: &[T],
+    (max, head, tail): (usize, usize, usize),
+    item: impl Fn(&T) -> String,
+) -> String {
+    let shown: Vec<String> = if items.len() > max {
+        let (first, last) = (&items[..head], &items[items.len() - tail..]);
+        let skipped = std::iter::once("(...)".to_string());
+        let first = first.iter().map(&item);
+        first.chain(skipped).chain(last.iter().map(&item)).collect()
+    } else {
+        items.iter().map(&item).collect()
+    };
+    shown.join(", ")
+}
+
+/// `_struct._str_fields`: a field that is no primitive is `...`.
+fn str_fields(fields: &[(String, LowLevelValue)], is_primitive: impl Fn(&str) -> bool) -> String {
+    str_items(fields, (10, 5, 1), |(name, value)| {
+        let value = if is_primitive(name) {
+            value._repr()
+        } else {
+            "...".to_string()
+        };
+        format!("{name}={value}")
+    })
+}
+
+impl _struct {
+    fn _str_fields(&self) -> String {
+        let fields = self._fields.lock().clone();
+        str_fields(&fields, |name| {
+            self.TYPE._flds.get(name).is_some_and(|T| T.is_primitive())
+        })
+    }
+}
+
+/// `_struct.__str__`.
+impl fmt::Display for _struct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "struct {} {{ {} }}", self.TYPE._name, self._str_fields())
+    }
+}
+
+impl _array {
+    /// `_struct._str_fields` of a `_fixedsizearray`.
+    fn _str_fields(&self, array_t: &FixedSizeArray) -> String {
+        let items = self.items.lock().clone();
+        let named = |(i, value)| (format!("item{i}"), value);
+        let fields: Vec<_> = items.into_iter().enumerate().map(named).collect();
+        str_fields(&fields, |_| array_t.OF.is_primitive())
+    }
+}
+
+/// `_array.__str__`, and `_struct.__str__` of a `_fixedsizearray`.
+impl fmt::Display for _array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let array_t = match &self.TYPE {
+            ArrayContainer::Array(array_t) => array_t,
+            ArrayContainer::FixedSizeArray(array_t) => {
+                let fields = self._str_fields(array_t);
+                return write!(f, "struct array{} {{ {fields} }}", array_t.length);
+            }
+        };
+        let items = self.items.lock().clone();
+        let items = str_items(&items, (20, 12, 5), |item| match item {
+            LowLevelValue::Uninitialized(_) => "#".to_string(),
+            LowLevelValue::Struct(item) if array_t._anonym_struct => {
+                format!("{{{}}}", item._str_fields())
+            }
+            LowLevelValue::Struct(item) => {
+                format!("{} {{{}}}", item.TYPE._name, item._str_fields())
+            }
+            LowLevelValue::Array(item) => match &item.TYPE {
+                ArrayContainer::FixedSizeArray(of) => {
+                    format!("array{} {{{}}}", of.length, item._str_fields(of))
+                }
+                ArrayContainer::Array(_) => format!("<{item}>"),
+            },
+            item => item._repr(),
+        });
+        write!(f, "array [ {items} ]")
+    }
+}
+
+/// `_opaque.__str__`: `OpaqueType.__name__` is the tag.
+impl fmt::Display for _opaque {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self._name.as_deref().unwrap_or("?");
+        write!(f, "{} {name}", self.TYPE.tag)
+    }
+}
+
+/// `_subarray.__str__`.
+impl fmt::Display for _subarray {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let link = self._parentable.parent.lock();
+        let link = link.as_ref().expect("a _subarray always has a parent");
+        let alive = link.wrparent.upgrade().is_some();
+        let index = match &link.parent_index {
+            ParentIndex::Item(index) => index.to_string(),
+            ParentIndex::Field(name) if alive => {
+                repr_str("", &name.chars().map(u32::from).collect::<Vec<_>>())
+            }
+            ParentIndex::Field(name) => name.clone(),
+        };
+        if alive {
+            write!(f, "_subarray at {index} in {}", link.parent_type)
+        } else {
+            write!(f, "_subarray at {index} in already freed")
+        }
+    }
+}
+
+/// `_struct.__str__` of an `_endmarker_struct`, which never holds a field.
+impl fmt::Display for _endmarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let fields = str_items(&self.TYPE._names, (10, 5, 1), |name| {
+            let primitive = self.TYPE._flds.get(name).is_some_and(|T| T.is_primitive());
+            let value = if primitive {
+                "'<uninitialized>'"
+            } else {
+                "..."
+            };
+            format!("{name}={value}")
+        });
+        write!(f, "struct {} {{ {fields} }}", self.TYPE._name)
+    }
+}
+
+/// `_wref.__str__`.
+impl fmt::Display for _wref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let obj = match &*self._obref {
+            PtrObj::Strong(obj) => Some(obj.clone()),
+            PtrObj::Weak(obj) => obj.upgrade(),
+            PtrObj::Null | PtrObj::Delayed(_) => None,
+        };
+        match obj {
+            Some(obj) => write!(f, "wref -> {obj}"),
+            None => f.write_str("wref -> None"),
+        }
+    }
+}
+
+/// `str` of the containers. `_arraylenref` defines no `__str__`: the text of
+/// a plain object.
+impl fmt::Display for _ptr_obj {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            _ptr_obj::Struct(obj) => obj.fmt(f),
+            _ptr_obj::Array(obj) => obj.fmt(f),
+            _ptr_obj::Opaque(obj) => obj.fmt(f),
+            _ptr_obj::Func(func) => write!(f, "fn {}", func._name),
+            _ptr_obj::Wref(wref) => wref.fmt(f),
+            _ptr_obj::Subarray(obj) => obj.fmt(f),
+            _ptr_obj::ArrayLenRef(obj) => {
+                write!(
+                    f,
+                    "<rpython.rtyper.lltypesystem.lltype._arraylenref object at {:#x}>",
+                    obj._identity
+                )
+            }
+            _ptr_obj::EndMarker(obj) => obj.fmt(f),
+            _ptr_obj::IntCast(n) => n.fmt(f),
+        }
+    }
+}
+
+/// `_ptr.__str__`.
+impl fmt::Display for _ptr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let obj = match self._resolved_ptr()._obj0 {
+            PtrObj::Null => return f.write_str("* None"),
+            PtrObj::Delayed(_) => return f.write_str("* delayed!"),
+            PtrObj::Strong(obj) => Some(obj),
+            PtrObj::Weak(obj) => obj.upgrade(),
+        };
+        // `self._obj` raises `RuntimeError` for a container that was freed or
+        // whose parent was collected.
+        match obj.filter(|obj| obj._try_check().is_ok()) {
+            Some(obj) => write!(f, "* {obj}"),
+            None => write!(f, "* DEAD {}", self._TYPE.TO),
+        }
+    }
+}
+
+/// `id(obj)` of a container `malloc` returned.
+impl leakfinder::Tracked for _ptr_obj {
+    fn id(&self) -> usize {
+        match self {
+            _ptr_obj::Struct(s) => s.identity(),
+            _ptr_obj::Array(a) => a.identity(),
+            _ptr_obj::Opaque(o) => o.identity(),
+            other => panic!("{other:?} is not a malloc'ed container"),
+        }
+    }
+
+    fn eq_object(&self, other: &dyn leakfinder::Tracked) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum _ptr_obj {
     Func(_func),
@@ -1945,14 +2579,28 @@ impl Parentable {
         }
     }
 
-    /// `_parentable._check` (lltype.py): accessing freed storage
-    /// is an error. Upstream checks `self._storage is None` then recurses
-    /// through `_parentstructure()` (which calls `parent._check()`); the
-    /// net condition is "freed anywhere in the chain", i.e. `_was_freed()`.
-    fn check(&self) {
-        if self.was_freed() {
-            panic!("accessing freed container");
+    /// `_parentable._check` (lltype.py), with the `RuntimeError` it raises as
+    /// a result: this container or one around it was freed, or a parent was
+    /// collected.
+    fn try_check(&self) -> Result<(), String> {
+        if !self.storage_live.load(Ordering::Relaxed) {
+            return Err("accessing freed container".to_string());
         }
+        match &*self.parent.lock() {
+            None => Ok(()),
+            Some(link) => match link.wrparent.upgrade() {
+                None => Err(format!(
+                    "accessing sub-container, but already garbage collected parent {:?}",
+                    link.parent_type
+                )),
+                Some(parent) => parent._try_check(),
+            },
+        }
+    }
+
+    /// `_parentable._check` (lltype.py): raises.
+    fn check(&self) {
+        self.try_check().unwrap_or_else(|err| panic!("{err}"));
     }
 
     /// `_parentable._free` (lltype.py): `self._check()` (no
@@ -2124,7 +2772,7 @@ fn first_field_container(parent: &_ptr_obj, name: &str) -> Option<_ptr_obj> {
     let _ptr_obj::Struct(s) = parent else {
         return None;
     };
-    match s._getattr(name)? {
+    match s._getattr(name, false).ok()? {
         LowLevelValue::Struct(c) => Some(_ptr_obj::Struct(*c)),
         LowLevelValue::Array(c) => Some(_ptr_obj::Array(*c)),
         LowLevelValue::Opaque(c) => Some(_ptr_obj::Opaque(*c)),
@@ -2328,7 +2976,11 @@ impl _subarray {
     /// `base + index`. A struct-field subarray (`_parent_index` is a name)
     /// reads the field (index must be 0); an array subarray (`_parent_index`
     /// is the integer base) reads the parent item at `base + index`.
-    pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
+    pub fn getitem(
+        &self,
+        index: usize,
+        uninitialized_ok: UninitializedOk,
+    ) -> Result<LowLevelValue, String> {
         let parent = self
             ._parentable
             .parentstructure(true)
@@ -2343,7 +2995,8 @@ impl _subarray {
                 let _ptr_obj::Struct(s) = parent else {
                     panic!("_subarray over a struct field expects a Struct parent");
                 };
-                s._getattr(&fieldname)
+                // `getattr(parent, fieldname)` returns the cell unchecked.
+                s._getattr(&fieldname, true)
             }
             ParentIndex::Item(base) => {
                 let _ptr_obj::Array(a) = parent else {
@@ -2358,7 +3011,7 @@ impl _subarray {
                 let effective = base + index as i64;
                 let effective =
                     usize::try_from(effective).expect("out-of-bounds read of a backward _subarray");
-                a.getitem(effective)
+                a.getitem(effective, uninitialized_ok)
             }
         }
     }
@@ -2518,9 +3171,13 @@ impl _arraylenref {
 
     /// `_arraylenref.getitem` (lltype.py): `assert index == 0;
     /// return self.array.getlength()`.
-    pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
+    pub fn getitem(
+        &self,
+        index: usize,
+        _uninitialized_ok: UninitializedOk,
+    ) -> Result<LowLevelValue, String> {
         assert_eq!(index, 0);
-        Some(LowLevelValue::Signed(self.array.getlength() as i64))
+        Ok(LowLevelValue::Signed(self.array.getlength() as i64))
     }
 
     /// `_arraylenref.setitem` (lltype.py): `assert index == 0`;
@@ -3043,7 +3700,7 @@ impl _wref {
     pub fn _as_ptr(self) -> _ptr {
         _ptr::new_with_solid(
             Ptr {
-                TO: PtrTarget::Opaque(OpaqueType::gc("WeakRef")),
+                TO: PtrTarget::Opaque(OpaqueType::weakref()),
             },
             Ok(Some(_ptr_obj::Wref(self))),
             true,
@@ -3070,12 +3727,22 @@ impl _struct {
     /// variants Clone the inner `_struct`/`_array` (which themselves
     /// share their inner `_fields`/`items` via `Arc::clone` per the
     /// shared-storage discipline).
-    pub fn _getattr(&self, field_name: &str) -> Option<LowLevelValue> {
-        self._fields
+    pub fn _getattr(
+        &self,
+        field_name: &str,
+        uninitialized_ok: bool,
+    ) -> Result<LowLevelValue, String> {
+        let r = self
+            ._fields
             .lock()
             .iter()
             .find(|(name, _)| name == field_name)
             .map(|(_, value)| value.clone())
+            .ok_or_else(|| self.TYPE._nofield(field_name))?;
+        if uninitialized_ok {
+            return Ok(r);
+        }
+        r.initialized(|| format!("<{self}>.{field_name}"))
     }
 
     pub fn _setattr(&self, field_name: &str, value: LowLevelValue) -> bool {
@@ -3128,6 +3795,15 @@ impl _array {
         self._parentable.was_freed()
     }
 
+    /// `_array._check_range` (lltype.py): whether an array of size `n` is a
+    /// reasonable amount of memory.
+    fn _check_range(n: usize) -> Result<(), String> {
+        if n > 1 << 30 {
+            return Err("MemoryError: 8 GiB should be enough for tests".to_string());
+        }
+        Ok(())
+    }
+
     pub fn getlength(&self) -> usize {
         self.items.lock().len()
     }
@@ -3142,8 +3818,35 @@ impl _array {
     }
 
     /// Cloned out of the lock guard — same rationale as `_struct::_getattr`.
-    pub fn getitem(&self, index: usize) -> Option<LowLevelValue> {
-        self.items.lock().get(index).cloned()
+    pub fn getitem(
+        &self,
+        index: usize,
+        uninitialized_ok: UninitializedOk,
+    ) -> Result<LowLevelValue, String> {
+        let (v, length) = {
+            let items = self.items.lock();
+            (items.get(index).cloned(), items.len())
+        };
+        let Some(v) = v else {
+            if index == length
+                && uninitialized_ok == UninitializedOk::ExtraItem
+                && self.extra_item_after_alloc()
+            {
+                // special case: reading the extra final char returns an
+                // uninitialized
+                return Ok(LowLevelValue::Uninitialized(Box::new(_uninitialized {
+                    TYPE: self.OF(),
+                })));
+            }
+            return Err(format!("array index out of bounds: {index}"));
+        };
+        // `_fixedsizearray.getitem` returns the cell unchecked.
+        if uninitialized_ok != UninitializedOk::False
+            || matches!(self.TYPE, ArrayContainer::FixedSizeArray(_))
+        {
+            return Ok(v);
+        }
+        v.initialized(|| format!("<{self}>[{index}]"))
     }
 
     pub fn setitem(&self, index: usize, value: LowLevelValue) -> bool {
@@ -3760,9 +4463,16 @@ impl _ptr {
         self._TYPE._interior_ptr_type_with_index(to)
     }
 
-    pub fn _expose(&self, offset: InteriorOffset, value: LowLevelValue) -> LowLevelValue {
+    pub fn _expose(
+        &self,
+        offset: InteriorOffset,
+        value: LowLevelValue,
+    ) -> Result<LowLevelValue, String> {
+        // `T = typeOf(val)` raises for an uninitialized cell, such as one of a
+        // `_fixedsizearray`.
+        let value = value.initialized(|| "typeOf uninitialized value".to_string())?;
         let wrap_as_interior_ptr = self._TYPE._gckind() == GcKind::Gc;
-        match value {
+        Ok(match value {
             LowLevelValue::Struct(obj) => {
                 if wrap_as_interior_ptr && obj.TYPE._gckind == GcKind::Raw {
                     LowLevelValue::InteriorPtr(Box::new(_interior_ptr {
@@ -3809,7 +4519,7 @@ impl _ptr {
                 self._solid,
             ))),
             other => other,
-        }
+        })
     }
 
     pub fn _lookup_adtmeth(&self, member_name: &str) -> Result<LowLevelAdtMember, AttributeError> {
@@ -3851,10 +4561,12 @@ impl _ptr {
                     return Err(self._TYPE._nofield(field_name));
                 }
             }
-            if let Some(value) = obj.container_getitem(index) {
-                return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value));
-            }
-            return Err(self._TYPE._nofield(field_name));
+            // `_struct._getattr` checks the cell `_fixedsizearray.getitem`
+            // hands out.
+            let value = obj
+                .container_getitem(index)?
+                .initialized(|| format!("<{obj}>.{field_name}"))?;
+            return self._expose(InteriorOffset::Field(field_name.to_owned()), value);
         }
         if (matches!(&self._TYPE.TO, PtrTarget::Struct(_))
             || matches!(
@@ -3868,9 +4580,10 @@ impl _ptr {
                     self._TYPE, field_name
                 )
             })?
-            && let Some(value) = obj._getattr(field_name)
+            && obj.TYPE.getattr_field_type(field_name).is_some()
         {
-            return Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value.clone()));
+            let value = obj._getattr(field_name, false)?;
+            return self._expose(InteriorOffset::Field(field_name.to_owned()), value);
         }
         match self._lookup_adtmeth(field_name) {
             Ok(_) => {
@@ -3911,10 +4624,8 @@ impl _ptr {
                     return Err(format!("array index out of bounds: {index}"));
                 }
             }
-            if let Some(value) = obj.container_getitem(index) {
-                return Ok(self._expose(InteriorOffset::Index(index), value));
-            }
-            return Err(format!("array index out of bounds: {index}"));
+            let value = obj.container_getitem(index)?;
+            return self._expose(InteriorOffset::Index(index), value);
         }
         Err(format!("{:?} instance is not an array", self._TYPE))
     }
@@ -4087,11 +4798,11 @@ impl _interior_ptr {
         for offset in &self._offsets {
             ob = match (offset, ob) {
                 (InteriorOffset::Field(name), LowLevelValue::Struct(obj)) => obj
-                    ._getattr(name)
-                    .unwrap_or_else(|| panic!("interior ptr field {name:?} missing")),
+                    ._getattr(name, false)
+                    .unwrap_or_else(|e| panic!("interior ptr: {e}")),
                 (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => obj
-                    .getitem(*index)
-                    .unwrap_or_else(|| panic!("interior ptr index path missing item {index}")),
+                    .getitem(*index, UninitializedOk::False)
+                    .unwrap_or_else(|e| panic!("interior ptr: {e}")),
                 (offset, other) => panic!("invalid interior ptr offset {offset:?} on {other:?}"),
             };
         }
@@ -4151,9 +4862,16 @@ impl _interior_ptr {
         }
     }
 
-    pub fn _expose(&self, offset: InteriorOffset, value: LowLevelValue) -> LowLevelValue {
+    pub fn _expose(
+        &self,
+        offset: InteriorOffset,
+        value: LowLevelValue,
+    ) -> Result<LowLevelValue, String> {
+        // `T = typeOf(val)` raises for an uninitialized cell, such as one of a
+        // `_fixedsizearray`.
+        let value = value.initialized(|| "typeOf uninitialized value".to_string())?;
         let typ = typeOf_value(&value);
-        match typ {
+        Ok(match typ {
             LowLevelType::Struct(_)
             | LowLevelType::Array(_)
             | LowLevelType::FixedSizeArray(_)
@@ -4168,17 +4886,15 @@ impl _interior_ptr {
                 }))
             }
             _ => value,
-        }
+        })
     }
 
     pub fn getattr(&self, field_name: &str) -> Result<LowLevelValue, String> {
         let LowLevelValue::Struct(obj) = self._obj() else {
             return Err(format!("{:?} has no field {:?}", self._TYPE(), field_name));
         };
-        let Some(value) = obj._getattr(field_name) else {
-            return Err(format!("{:?} has no field {:?}", self._TYPE(), field_name));
-        };
-        Ok(self._expose(InteriorOffset::Field(field_name.to_owned()), value.clone()))
+        let value = obj._getattr(field_name, false)?;
+        self._expose(InteriorOffset::Field(field_name.to_owned()), value)
     }
 
     pub fn setitem(&mut self, index: usize, val: LowLevelValue) -> Result<(), String> {
@@ -4211,10 +4927,8 @@ impl _interior_ptr {
         let LowLevelValue::Array(obj) = self._obj() else {
             return Err(format!("{:?} instance is not an array", self._TYPE()));
         };
-        let Some(value) = obj.getitem(index) else {
-            return Err(format!("array index out of bounds: {index}"));
-        };
-        Ok(self._expose(InteriorOffset::Index(index), value.clone()))
+        let value = obj.getitem(index, UninitializedOk::False)?;
+        self._expose(InteriorOffset::Index(index), value)
     }
 
     pub fn setattr(&mut self, field_name: &str, val: LowLevelValue) -> Result<(), String> {
@@ -4278,15 +4992,10 @@ impl _interior_ptr {
             }
             match (&offsets[0], current) {
                 (InteriorOffset::Field(name), LowLevelValue::Struct(obj)) => {
-                    let next = obj
-                        ._getattr(name)
-                        .ok_or_else(|| format!("interior ptr field {name:?} missing"))?;
-                    descend(next, &offsets[1..])
+                    descend(obj._getattr(name, false)?, &offsets[1..])
                 }
                 (InteriorOffset::Index(index), LowLevelValue::Array(obj)) => {
-                    let next = obj
-                        .getitem(*index)
-                        .ok_or_else(|| format!("array index out of bounds: {index}"))?;
+                    let next = obj.getitem(*index, UninitializedOk::False)?;
                     descend(next, &offsets[1..])
                 }
                 (offset, other) => Err(format!(
@@ -4298,7 +5007,54 @@ impl _interior_ptr {
     }
 }
 
+impl LowLevelValue {
+    /// `if isinstance(r, _uninitialized) and not uninitialized_ok: raise
+    /// UninitializedMemoryAccess(...)` of `_struct._getattr` and
+    /// `_array.getitem` (`lltype.py`).
+    fn initialized(self, what: impl FnOnce() -> String) -> Result<LowLevelValue, String> {
+        match self {
+            LowLevelValue::Uninitialized(_) => {
+                Err(format!("{UninitializedMemoryAccess}: {}", what()))
+            }
+            value => Ok(value),
+        }
+    }
+}
+
 impl LowLevelType {
+    /// RPython `LowLevelType._allocate(self, initialization, parent=None,
+    /// parentindex=None)` (`lltype.py`) with the overrides of `Struct`,
+    /// `Primitive` and `Ptr`. The container constructors link the parent.
+    pub fn _allocate(&self, initialization: Initialization) -> LowLevelValue {
+        let uninitialized =
+            || LowLevelValue::Uninitialized(Box::new(_uninitialized { TYPE: self.clone() }));
+        match self {
+            LowLevelType::Struct(t) => {
+                LowLevelValue::Struct(Box::new(t._allocate_container(None, initialization)))
+            }
+            LowLevelType::FixedSizeArray(t) => {
+                LowLevelValue::Array(Box::new(t._allocate_container(initialization)))
+            }
+            LowLevelType::ForwardReference(fwd) => fwd
+                .resolved()
+                .expect("ForwardReference must be resolved before _allocate()")
+                ._allocate(initialization),
+            // The base method raises `NotImplementedError`. An array needs a
+            // length, so it is not a field or an item by itself.
+            LowLevelType::Func(_) | LowLevelType::Array(_) | LowLevelType::InteriorPtr(_) => {
+                panic!("NotImplementedError: _allocate of {self:?}")
+            }
+            _ if initialization == Initialization::Example => self._defl(),
+            LowLevelType::Ptr(ptr)
+                if initialization == Initialization::Malloc && ptr._needsgc() =>
+            {
+                self._defl()
+            }
+            LowLevelType::Void | LowLevelType::Opaque(_) => self._defl(),
+            _ => uninitialized(),
+        }
+    }
+
     pub fn _defl(&self) -> LowLevelValue {
         match self {
             LowLevelType::Void => LowLevelValue::Void,
@@ -4313,7 +5069,7 @@ impl LowLevelType {
             LowLevelType::SingleFloat => LowLevelValue::SingleFloat(0.0f32.to_bits()),
             LowLevelType::LongFloat => LowLevelValue::LongFloat(0.0f64.to_bits()),
             LowLevelType::Char => LowLevelValue::Char('\0'),
-            LowLevelType::UniChar => LowLevelValue::UniChar('\0'),
+            LowLevelType::UniChar => LowLevelValue::UniChar(0),
             // upstream `Address = Primitive("Address", NULL)` with
             // `NULL = fakeaddress(None)` — `_defl` returns the NULL
             // sentinel.
@@ -4361,10 +5117,7 @@ pub fn identityhash(p: &_ptr) -> i64 {
 }
 
 /// RPython `free(p, flavor, track_allocation=True)` (`lltype.py`).
-/// The leakfinder side effect is intentionally absent; pyre does not port
-/// RPython's allocation tracker, but it preserves the flavor/type guards and
-/// clears the same `_parentable` storage bit through `_free()`.
-pub fn free(p: &_ptr, flavor: &str, _track_allocation: bool) -> Result<(), String> {
+pub fn free(p: &_ptr, flavor: &str, track_allocation: bool) -> Result<(), String> {
     if flavor.starts_with("gc") {
         return Err("gc flavor free".to_string());
     }
@@ -4374,7 +5127,21 @@ pub fn free(p: &_ptr, flavor: &str, _track_allocation: bool) -> Result<(), Strin
     let obj = p
         ._obj()
         .map_err(|_| "free(): delayed pointer has no concrete container".to_string())?;
+    if track_allocation {
+        leakfinder::remember_free(&obj)?;
+    }
     obj._free()
+}
+
+impl LowLevelValue {
+    /// The unicode `Constant` value of a `UniChar`: one-character text, or
+    /// the bare code point for a surrogate, which no `String` holds.
+    pub(crate) fn unichar_constvalue(cp: u32) -> ConstValue {
+        match char::from_u32(cp) {
+            Some(ch) => ConstValue::uni_str(ch.to_string()),
+            None => ConstValue::UniChar(cp),
+        }
+    }
 }
 
 pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {
@@ -4402,6 +5169,9 @@ pub fn typeOf_value(value: &LowLevelValue) -> ConcretetypePlaceholder {
         LowLevelValue::Opaque(obj) => LowLevelType::Opaque(Box::new(obj.TYPE.clone())),
         LowLevelValue::Ptr(ptr) => LowLevelType::Ptr(Box::new(typeOf(ptr))),
         LowLevelValue::InteriorPtr(ptr) => LowLevelType::InteriorPtr(Box::new(ptr._TYPE())),
+        LowLevelValue::Uninitialized(_) => {
+            panic!("{UninitializedMemoryAccess}: typeOf uninitialized value")
+        }
     }
 }
 
@@ -4686,6 +5456,7 @@ impl Struct {
             _arrayfld,
             _gckind: gckind,
             _runtime_type_info: None,
+            _id: ContainerId::default(),
         };
         let parent = LowLevelType::Struct(Box::new(result.clone()));
         for (i, (_, typ)) in result._flds.iter().enumerate() {
@@ -4844,8 +5615,22 @@ impl Struct {
         ImmutableField::False
     }
 
+    /// RPython `Struct._container_example` (`lltype.py`).
     pub fn _container_example(&self) -> _struct {
-        let fields: Vec<(String, LowLevelValue)> = self
+        let n = self._arrayfld.is_some().then_some(1);
+        self._allocate_container(n, Initialization::Example)
+    }
+
+    /// RPython `_struct(TYPE, n, initialization=...)` (`lltype.py`
+    /// `_struct.__init__`).
+    fn _allocate_container(&self, n: Option<usize>, initialization: Initialization) -> _struct {
+        assert_eq!(
+            n.is_some(),
+            self._arrayfld.is_some(),
+            "{:?}: a length goes with a variable-sized struct",
+            self._name
+        );
+        let fields = self
             ._names
             .iter()
             .map(|name| {
@@ -4853,7 +5638,17 @@ impl Struct {
                     ._flds
                     .get(name)
                     .expect("Struct._names entry must exist in _flds");
-                (name.clone(), typ._defl())
+                let value = match (typ, n) {
+                    (LowLevelType::Array(array_t), Some(n))
+                        if Some(name) == self._arrayfld.as_ref() =>
+                    {
+                        LowLevelValue::Array(Box::new(
+                            array_t._allocate_container(n, initialization),
+                        ))
+                    }
+                    _ => typ._allocate(initialization),
+                };
+                (name.clone(), value)
             })
             .collect();
         build_struct(self.clone(), fields)
@@ -4937,6 +5732,16 @@ impl Array {
         Self::_build(of, GcKind::Gc, adtmeths, vec![])
     }
 
+    /// `Array(*fields)` / `GcArray(*fields)`: the items are structs of these
+    /// fields.
+    pub fn with_fields(gckind: GcKind, fields: Vec<(String, LowLevelType)>) -> Self {
+        let OF = LowLevelType::Struct(Box::new(Struct::new("<arrayitem>", fields)));
+        Array {
+            _anonym_struct: true,
+            ..Self::_build(OF, gckind, vec![], vec![])
+        }
+    }
+
     /// Unified constructor mirroring `Array.__init__` / `_install_extras`
     /// (`lltype.py`). Rejects any non-raw container as the item
     /// type (`lltype.py`) — a gc array-of-gc-containers would
@@ -4958,6 +5763,8 @@ impl Array {
             _adtmeths: frozendict::new(adtmeths),
             _hints: frozendict::new(hints),
             _gckind: gckind,
+            _anonym_struct: false,
+            _id: ContainerId::default(),
         };
         let parent = LowLevelType::Array(Box::new(result.clone()));
         result
@@ -4975,8 +5782,16 @@ impl Array {
         lookup_adtmeth_member(&self._adtmeths, member_name, ll_ptrtype)
     }
 
+    /// RPython `Array._container_example` (`lltype.py`).
     pub fn _container_example(&self) -> _array {
-        build_array(ArrayContainer::Array(self.clone()), vec![self.OF._defl()])
+        self._allocate_container(1, Initialization::Example)
+    }
+
+    /// RPython `_array(TYPE, n, initialization=...)` (`lltype.py`
+    /// `_array.__init__`).
+    fn _allocate_container(&self, n: usize, initialization: Initialization) -> _array {
+        let items = (0..n).map(|_| self.OF._allocate(initialization)).collect();
+        build_array(ArrayContainer::Array(self.clone()), items)
     }
 
     /// RPython `Array._is_atomic` (`lltype.py`) — an array is
@@ -5052,6 +5867,7 @@ impl FixedSizeArray {
             length,
             _hints: frozendict::new(hints),
             _gckind: gckind,
+            _id: ContainerId::default(),
         };
         let parent = LowLevelType::FixedSizeArray(Box::new(result.clone()));
         result
@@ -5062,7 +5878,15 @@ impl FixedSizeArray {
     }
 
     pub fn _container_example(&self) -> _array {
-        let items: Vec<LowLevelValue> = (0..self.length).map(|_| self.OF._defl()).collect();
+        self._allocate_container(Initialization::Example)
+    }
+
+    /// RPython `_fixedsizearray(TYPE, initialization=...)` (`lltype.py`
+    /// `_fixedsizearray.__init__`).
+    fn _allocate_container(&self, initialization: Initialization) -> _array {
+        let items = (0..self.length)
+            .map(|_| self.OF._allocate(initialization))
+            .collect();
         build_array(ArrayContainer::FixedSizeArray(self.clone()), items)
     }
 
@@ -5100,10 +5924,19 @@ fn fixed_size_array_item_index(name: &str) -> Option<usize> {
 }
 
 impl OpaqueType {
+    /// `llmemory._WeakRefType()`.
+    fn weakref() -> Self {
+        OpaqueType {
+            _is_weakref: true,
+            ..OpaqueType::gc("WeakRef")
+        }
+    }
+
     pub fn new(tag: &str) -> Self {
         OpaqueType {
             tag: tag.into(),
             _gckind: GcKind::Raw,
+            _is_weakref: false,
         }
     }
 
@@ -5111,6 +5944,7 @@ impl OpaqueType {
         OpaqueType {
             tag: tag.into(),
             _gckind: GcKind::Gc,
+            _is_weakref: false,
         }
     }
 
@@ -5159,12 +5993,12 @@ pub static RUNTIME_TYPE_INFO: LazyLock<LowLevelType> =
 
 /// `_WeakRefType(_gckind='gc')` (llmemory.py).
 pub static WEAKREF: LazyLock<LowLevelType> =
-    LazyLock::new(|| LowLevelType::Opaque(Box::new(OpaqueType::gc("WeakRef"))));
+    LazyLock::new(|| LowLevelType::Opaque(Box::new(OpaqueType::weakref())));
 
 /// `WeakRefPtr = Ptr(WeakRef)` (llmemory.py).
 pub static WEAKREF_PTR: LazyLock<LowLevelType> = LazyLock::new(|| {
     LowLevelType::Ptr(Box::new(Ptr {
-        TO: PtrTarget::Opaque(OpaqueType::gc("WeakRef")),
+        TO: PtrTarget::Opaque(OpaqueType::weakref()),
     }))
 });
 
@@ -5372,7 +6206,9 @@ impl ForwardReference {
         }
     }
 
-    pub fn r#become(&self, realcontainertype: LowLevelType) -> Result<(), String> {
+    /// The forward reference takes over the content of the real type and
+    /// stays an object of its own, so the target gets a new id.
+    pub fn r#become(&self, mut realcontainertype: LowLevelType) -> Result<(), String> {
         if !realcontainertype.is_container_type() {
             return Err(format!(
                 "ForwardReference can only be to a container, not {realcontainertype:?}"
@@ -5382,6 +6218,13 @@ impl ForwardReference {
             return Err(
                 "become() gives conflicting gckind, use the correct XxForwardReference".to_string(),
             );
+        }
+        match &mut realcontainertype {
+            LowLevelType::Func(t) => t._id = ContainerId::default(),
+            LowLevelType::Struct(t) => t._id = ContainerId::default(),
+            LowLevelType::Array(t) => t._id = ContainerId::default(),
+            LowLevelType::FixedSizeArray(t) => t._id = ContainerId::default(),
+            _ => {}
         }
         *self.target.lock() = Some(realcontainertype);
         Ok(())
@@ -5898,7 +6741,7 @@ fn const_value_type_name(value: &ConstValue) -> &'static str {
     match value {
         ConstValue::Placeholder => "Placeholder",
         ConstValue::Atom(_) => "Atom",
-        ConstValue::Dict(_) => "dict",
+        ConstValue::Dict(_) | ConstValue::ModuleDict(_) => "dict",
         ConstValue::Tuple(_) => "tuple",
         ConstValue::List(_) => "list",
         ConstValue::Code(_) => "code",
@@ -6402,13 +7245,13 @@ impl _ptr_obj {
     /// reaches (lltype.py): `_array`, plus the `_subarray` /
     /// `_arraylenref` interior containers built by `direct_fieldptr` /
     /// `direct_arrayitems` / `ArrayLengthOffset`. Non-array containers (and an
-    /// `_endmarker`, which exposes no items) yield `None`.
-    fn container_getitem(&self, index: usize) -> Option<LowLevelValue> {
+    /// `_endmarker`, which exposes no items) have no such index.
+    fn container_getitem(&self, index: usize) -> Result<LowLevelValue, String> {
         match self {
-            _ptr_obj::Array(a) => a.getitem(index),
-            _ptr_obj::Subarray(s) => s.getitem(index),
-            _ptr_obj::ArrayLenRef(l) => l.getitem(index),
-            _ => None,
+            _ptr_obj::Array(a) => a.getitem(index, UninitializedOk::False),
+            _ptr_obj::Subarray(s) => s.getitem(index, UninitializedOk::False),
+            _ptr_obj::ArrayLenRef(l) => l.getitem(index, UninitializedOk::False),
+            _ => Err(format!("array index out of bounds: {index}")),
         }
     }
 
@@ -6510,7 +7353,7 @@ impl _ptr_obj {
             // `_endmarker_struct._as_ptr`: `Ptr(A)` (the item struct type).
             _ptr_obj::EndMarker(e) => PtrTarget::Struct(e.TYPE.clone()),
             // `_wref._as_ptr`: `Ptr(WeakRef)`.
-            _ptr_obj::Wref(_) => PtrTarget::Opaque(OpaqueType::gc("WeakRef")),
+            _ptr_obj::Wref(_) => PtrTarget::Opaque(OpaqueType::weakref()),
             _ptr_obj::IntCast(_) => {
                 panic!("tagged-int pointer has no container to take _as_ptr of")
             }
@@ -6556,7 +7399,7 @@ impl _ptr_obj {
     /// `_container._free()` for variants that carry `_parentable` storage.
     /// Plain `_container` values (`_func`, `_wref`) have no storage slot to
     /// clear; tagged integer carriers are not freeable containers.
-    fn _free(&self) -> Result<(), String> {
+    pub(crate) fn _free(&self) -> Result<(), String> {
         match self {
             _ptr_obj::Struct(s) => {
                 s._free();
@@ -6583,22 +7426,17 @@ impl _ptr_obj {
         }
     }
 
-    /// `_container._check()` dispatched per variant. The three `_parentable`
+    /// `_container._check()` dispatched per variant. The `_parentable`
     /// containers raise on access to freed storage (lltype.py);
     /// `_func`/`_wref` are plain `_container`s whose `_check` is a no-op
     /// (lltype.py). Called by `_ptr._getobj(check=True)`.
     fn _check(&self) {
-        match self {
-            _ptr_obj::Struct(s) => s._parentable.check(),
-            _ptr_obj::Array(a) => a._parentable.check(),
-            _ptr_obj::Opaque(o) => o._parentable.check(),
-            _ptr_obj::Subarray(s) => s._parentable.check(),
-            _ptr_obj::EndMarker(e) => e._parentable.check(),
-            _ptr_obj::Func(_)
-            | _ptr_obj::Wref(_)
-            | _ptr_obj::ArrayLenRef(_)
-            | _ptr_obj::IntCast(_) => {}
-        }
+        self._try_check().unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// [`Self::_check`] with the `RuntimeError` as a result.
+    fn _try_check(&self) -> Result<(), String> {
+        parentable_of_obj(self).map_or(Ok(()), Parentable::try_check)
     }
 
     /// `_container._normalizedcontainer()` — `_opaque` rewrites itself
@@ -7005,70 +7843,76 @@ pub enum MallocFlavor {
 ///     return _ptr(Ptr(T), o, solid)
 /// ```
 ///
-/// This port covers the subset R3/RString needs: `flavor='gc'` or
-/// `'raw'` × `immortal=True/False` × Struct / Array / OpaqueType,
-/// including varsize Structs whose trailing field is an `Array`.
-/// `zero`, `track_allocation`, `add_memory_pressure`, and
-/// `nonmovable` upstream kwargs are still not accepted. The `solid`
-/// kwarg threaded through upstream `_ptr(Ptr(T), o, solid)` is
-/// tracked on `_ptr._solid` (upstream lltype.py `immortal or
-/// flavor == 'raw'`).
+/// `zero=False, track_allocation=True`; [`malloc_with_kwds`] takes the two.
+/// `add_memory_pressure` and `nonmovable` select nothing in the upstream
+/// body.
 pub fn malloc(
     T: LowLevelType,
     n: Option<usize>,
     flavor: MallocFlavor,
     immortal: bool,
 ) -> Result<_ptr, String> {
-    let obj: _ptr_obj = match &T {
+    _malloc(T, n, flavor, immortal, false, true)
+}
+
+/// [`malloc`] with its `zero` and `track_allocation` keywords.
+pub fn malloc_with_kwds(
+    T: LowLevelType,
+    n: Option<usize>,
+    flavor: MallocFlavor,
+    immortal: bool,
+    zero: bool,
+    track_allocation: bool,
+) -> Result<_ptr, String> {
+    _malloc(T, n, flavor, immortal, zero, track_allocation)
+}
+
+/// The body shared by [`malloc`] and [`malloc_with_kwds`].
+#[inline(never)]
+fn _malloc(
+    T: LowLevelType,
+    n: Option<usize>,
+    flavor: MallocFlavor,
+    immortal: bool,
+    zero: bool,
+    track_allocation: bool,
+) -> Result<_ptr, String> {
+    let initialization = if zero || immortal {
+        Initialization::Example
+    } else if flavor == MallocFlavor::Raw {
+        Initialization::Raw
+    } else {
+        Initialization::Malloc
+    };
+    let o = match &T {
         LowLevelType::Struct(struct_t) => {
-            if struct_t._arrayfld.is_some() {
-                let n = n.ok_or_else(|| {
-                    format!("malloc: varsize struct {:?} requires n", struct_t._name)
-                })?;
-                let fields = struct_t
-                    ._names
-                    .iter()
-                    .map(|name| {
-                        let typ = struct_t
-                            ._flds
-                            .get(name)
-                            .expect("Struct._names entry must exist in _flds");
-                        if Some(name) == struct_t._arrayfld.as_ref() {
-                            let LowLevelType::Array(array_t) = typ else {
-                                panic!("Struct._arrayfld must name an Array field");
-                            };
-                            let inner_items: Vec<LowLevelValue> =
-                                (0..n).map(|_| array_t.OF._defl()).collect();
-                            let arr = build_array(
-                                ArrayContainer::Array((**array_t).clone()),
-                                inner_items,
-                            );
-                            (name.clone(), LowLevelValue::Array(Box::new(arr)))
-                        } else {
-                            (name.clone(), typ._defl())
-                        }
-                    })
-                    .collect();
-                _ptr_obj::Struct(build_struct((**struct_t).clone(), fields))
-            } else {
-                if n.is_some() {
-                    return Err(format!(
-                        "malloc: non-varsize struct {:?} got n={n:?}",
-                        struct_t._name
-                    ));
-                }
-                _ptr_obj::Struct(struct_t._container_example())
+            if struct_t._arrayfld.is_some() && n.is_none() {
+                return Err(format!(
+                    "malloc: varsize struct {:?} requires n",
+                    struct_t._name
+                ));
             }
+            if struct_t._arrayfld.is_none() && n.is_some() {
+                return Err(format!(
+                    "malloc: non-varsize struct {:?} got n={n:?}",
+                    struct_t._name
+                ));
+            }
+            if let Some(n) = n {
+                _array::_check_range(n)?;
+            }
+            _ptr_obj::Struct(struct_t._allocate_container(n, initialization))
+        }
+        LowLevelType::FixedSizeArray(array_t) => {
+            if n.is_some() {
+                return Err(format!("malloc: {array_t:?} is not variable-sized"));
+            }
+            _ptr_obj::Array(array_t._allocate_container(initialization))
         }
         LowLevelType::Array(array_t) => {
-            let items: Vec<LowLevelValue> = match n {
-                Some(n) => (0..n).map(|_| array_t.OF._defl()).collect(),
-                None => array_t._container_example().items.lock().clone(),
-            };
-            _ptr_obj::Array(build_array(
-                ArrayContainer::Array((**array_t).clone()),
-                items,
-            ))
+            let n = n.ok_or("array length must be an int")?;
+            _array::_check_range(n)?;
+            _ptr_obj::Array(array_t._allocate_container(n, initialization))
         }
         LowLevelType::Opaque(opaque_t) => {
             if n.is_some() {
@@ -7080,19 +7924,21 @@ pub fn malloc(
             return Err(format!("malloc: unmallocable type {other:?}"));
         }
     };
-    // upstream lltype.py:2211-2212 — gc flavor on non-gc, non-immortal
-    // struct/array/opaque is rejected. We only enforce it when !immortal
-    // because the init_vtable call site is immortal and can target
-    // either a gc or non-gc prototype container.
     if flavor == MallocFlavor::Gc && !immortal && T._gckind() != GcKind::Gc {
         return Err(format!(
             "gc flavor malloc of a non-GC non-immortal structure {:?}",
             T.short_name()
         ));
     }
+    if flavor == MallocFlavor::Raw && !immortal && track_allocation {
+        // Depth 1 is this function. A call from `malloc` may be a tail call,
+        // which leaves no frame, so depth 2 is the first that never skips the
+        // caller of `malloc`.
+        leakfinder::remember_malloc(&o, 2);
+    }
     let solid = immortal || flavor == MallocFlavor::Raw;
     let ptr_t = Ptr::from_container_type(T)?;
-    Ok(_ptr::new_with_solid(ptr_t, Ok(Some(obj)), solid))
+    Ok(_ptr::new_with_solid(ptr_t, Ok(Some(o)), solid))
 }
 
 impl InteriorPtr {
@@ -7337,6 +8183,7 @@ where
         FuncType {
             args: llinputs,
             result: lloutput,
+            _id: Default::default(),
         }
     };
     Ok(functionptr_for_graph_with_type(graph, ft))
@@ -7568,7 +8415,7 @@ mod tests {
             panic!("malloc(Struct, immortal=true) must produce Struct container");
         };
         assert_eq!(inner.TYPE._name, "vtable");
-        assert!(inner._getattr("super").is_some());
+        assert!(inner._getattr("super", false).is_ok());
     }
 
     #[test]
@@ -7577,6 +8424,596 @@ mod tests {
         let p = malloc(T, None, MallocFlavor::Gc, true).unwrap();
         assert!(matches!(p._obj0_value(), Ok(Some(_ptr_obj::Opaque(_)))));
         assert!(p._solid);
+    }
+
+    /// `test_uninitialized_malloc` / `test_malloc_struct_with_ptr` of
+    /// `test_lltype.py`: `initialization` selects which cells `malloc` fills.
+    #[test]
+    fn malloc_without_zero_leaves_primitives_uninitialized() {
+        let array = LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        for initialization in [Initialization::Example, Initialization::Raw] {
+            let allocate = std::panic::AssertUnwindSafe(|| array._allocate(initialization));
+            assert!(std::panic::catch_unwind(allocate).is_err());
+        }
+        let raw_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::new(LowLevelType::Char)),
+        }));
+        let gc_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::gc(LowLevelType::Char)),
+        }));
+        let inner = LowLevelType::Struct(Box::new(Struct::new(
+            "inner",
+            vec![("y".into(), LowLevelType::Float)],
+        )));
+        let S = LowLevelType::Struct(Box::new(Struct::gc(
+            "S",
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                ("v".into(), LowLevelType::Void),
+                ("raw".into(), raw_ptr),
+                ("gc".into(), gc_ptr),
+                ("inner".into(), inner),
+                (
+                    "items".into(),
+                    LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(
+                        LowLevelType::Signed,
+                        2,
+                    ))),
+                ),
+            ],
+        )));
+        let read_inner = |p: &_ptr| match p.getattr("inner").unwrap() {
+            LowLevelValue::InteriorPtr(inner) => inner.getattr("y"),
+            other => panic!("expected an interior pointer, got {other:?}"),
+        };
+        let uninitialized = |value: Result<LowLevelValue, String>| {
+            assert!(
+                matches!(&value, Err(e) if e.starts_with("UninitializedMemoryAccess")),
+                "{value:?}"
+            );
+        };
+
+        let mut p = malloc(S.clone(), None, MallocFlavor::Gc, false).unwrap();
+        uninitialized(p.getattr("x"));
+        uninitialized(p.getattr("raw"));
+        uninitialized(read_inner(&p));
+        assert_eq!(p.getattr("v"), Ok(LowLevelValue::Void));
+        assert!(matches!(p.getattr("gc"), Ok(LowLevelValue::Ptr(gc)) if !gc.nonzero()));
+        p.setattr("x", LowLevelValue::Signed(3)).unwrap();
+        assert_eq!(p.getattr("x"), Ok(LowLevelValue::Signed(3)));
+
+        // `flavor='raw'` leaves a GC pointer uninitialized as well.
+        let p = malloc(S.clone(), None, MallocFlavor::Raw, false).unwrap();
+        uninitialized(p.getattr("gc"));
+
+        let zeroed = malloc_with_kwds(S.clone(), None, MallocFlavor::Gc, false, true, true);
+        for p in [
+            zeroed.unwrap(),
+            malloc(S, None, MallocFlavor::Gc, true).unwrap(),
+        ] {
+            assert_eq!(p.getattr("x"), Ok(LowLevelValue::Signed(0)));
+            assert_eq!(read_inner(&p), Ok(LowLevelValue::Float(0)));
+        }
+
+        let A = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Char)));
+        let mut a = malloc(A, Some(2), MallocFlavor::Gc, false).unwrap();
+        a.setitem(1, LowLevelValue::Char('b')).unwrap();
+        uninitialized(a.getitem(0));
+        assert_eq!(a.getitem(1), Ok(LowLevelValue::Char('b')));
+    }
+
+    /// `track_allocation` of `malloc` and `free` drives `leakfinder.py`. The
+    /// tracking covers the whole process, so the body runs in a process of
+    /// its own, away from the concurrent tests.
+    #[test]
+    fn raw_malloc_is_tracked_until_freed() {
+        const ALONE: &str = "MAJIT_TEST_LEAKFINDER_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let thread = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let A = || LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        let new = || malloc(A(), Some(1), MallocFlavor::Raw, false).unwrap();
+        assert!(leakfinder::start_tracking_allocations().is_none());
+        let leaked = new();
+        // A nested start hands the outer allocations back to its caller.
+        let prev = leakfinder::start_tracking_allocations();
+        // The tracking is not a thread's: another one may free.
+        let freed = new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| free(&freed, "raw", true).unwrap());
+        });
+        let untracked =
+            malloc_with_kwds(A(), Some(1), MallocFlavor::Raw, false, false, false).unwrap();
+        assert!(free(&untracked, "raw", true).is_err());
+        free(&untracked, "raw", false).unwrap();
+        // Two opaque wrappers of one container are equal, not identical.
+        let hidden = |container: &_ptr| {
+            let container = Some(Box::new(container._obj().unwrap()));
+            let hidden = OpaqueType::new("hidden");
+            _ptr_obj::Opaque(_opaque::from_parts(
+                hidden, None, None, None, None, container, None, false,
+            ))
+        };
+        let (remembered, other) = (hidden(&leaked), hidden(&leaked));
+        leakfinder::remember_malloc(&remembered, 1);
+        leakfinder::remember_free(&other).unwrap();
+        assert!(leakfinder::remember_free(&other).is_err());
+        assert!(leakfinder::stop_tracking_allocations(true, prev, leakfinder::gc_collect).is_ok());
+
+        let mismatch =
+            leakfinder::stop_tracking_allocations(true, None, leakfinder::gc_collect).unwrap_err();
+        assert_eq!(mismatch.0.len(), 1);
+        let (_, traceback) = &mismatch.0[0];
+        assert!(!traceback.contains("remember_malloc"), "{traceback}");
+        assert!(traceback.lines().count() > 8, "{traceback}");
+        let report = mismatch.to_string();
+        let shown = report
+            .split_once("    ...\n")
+            .expect("a shortened traceback")
+            .1;
+        assert_eq!(shown.lines().count(), 6 + 1, "{report}");
+        assert!(report.starts_with("{\n\narray [ # ]:\n"), "{report}");
+        free(&leaked, "raw", true).unwrap();
+
+        // Any object is tracked by identity. `framedepth` selects the first
+        // frame of the traceback.
+        #[inline(never)]
+        fn remember_at(x: &Arc<i64>, framedepth: usize) {
+            leakfinder::remember_malloc(x, framedepth);
+            // Not a tail call: the frame stays.
+            std::hint::black_box(x);
+        }
+        let start = leakfinder::start_tracking_allocations;
+        let x = Arc::new(1234);
+        for (framedepth, shown) in [(1, true), (2, false)] {
+            assert!(start().is_none());
+            remember_at(&x, framedepth);
+            let allocated =
+                leakfinder::stop_tracking_allocations(false, None, leakfinder::gc_collect).unwrap();
+            assert_eq!(allocated.len(), 1);
+            let (_, traceback) = &allocated[&Arc::as_ptr(&x).addr()];
+            assert_eq!(traceback.contains("remember_at"), shown, "{traceback}");
+            assert!(traceback.contains("raw_malloc_is_tracked"), "{traceback}");
+        }
+        // The operations of a tracked object may use the tracker.
+        struct Reentrant(Arc<i64>);
+        impl Reentrant {
+            fn track(&self) {
+                leakfinder::remember_malloc(&self.0, 1);
+                leakfinder::remember_free(&self.0).unwrap();
+            }
+        }
+        impl Clone for Reentrant {
+            fn clone(&self) -> Self {
+                self.track();
+                Reentrant(self.0.clone())
+            }
+        }
+        impl Drop for Reentrant {
+            fn drop(&mut self) {
+                self.track();
+            }
+        }
+        impl fmt::Display for Reentrant {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.track();
+                f.write_str("reentrant")
+            }
+        }
+        impl leakfinder::Tracked for Reentrant {
+            fn id(&self) -> usize {
+                self.track();
+                std::ptr::from_ref(self).addr()
+            }
+            fn eq_object(&self, other: &dyn leakfinder::Tracked) -> bool {
+                self.track();
+                let other = (other as &dyn std::any::Any).downcast_ref::<Self>();
+                other.is_some_and(|other| Arc::ptr_eq(&self.0, &other.0))
+            }
+        }
+        assert!(start().is_none());
+        let [one, same, other] = [&x, &x, &Arc::new(5)].map(|x| Reentrant(x.clone()));
+        leakfinder::remember_malloc(&one, 1);
+        assert_eq!(
+            leakfinder::remember_free(&other).unwrap_err(),
+            "KeyError: reentrant"
+        );
+        leakfinder::remember_free(&same).unwrap();
+        drop((one, same, other));
+        leakfinder::stop_tracking_allocations(true, None, leakfinder::gc_collect).unwrap();
+        // `do_collection` runs until nothing is left, at most five times.
+        for (freed_at, calls) in [(3, 3), (9, 5)] {
+            assert!(start().is_none());
+            remember_at(&x, 1);
+            let mut seen = 0;
+            let result = leakfinder::stop_tracking_allocations(true, None, || {
+                seen += 1;
+                if seen == freed_at {
+                    leakfinder::remember_free(&x).unwrap();
+                }
+            });
+            assert_eq!((seen, result.is_ok()), (calls, freed_at == calls));
+        }
+    }
+
+    /// `__str__` of the containers, which a leak report shows.
+    #[test]
+    fn containers_have_their_string_form() {
+        let array = |OF: LowLevelType, n: usize, values: &[LowLevelValue]| {
+            let T = LowLevelType::Array(Box::new(Array::new(OF)));
+            let mut a = malloc(T, Some(n), MallocFlavor::Raw, false).unwrap();
+            for (i, value) in values.iter().enumerate() {
+                a.setitem(i, value.clone()).unwrap();
+            }
+            a
+        };
+        let signed: Vec<_> = (0..21).map(LowLevelValue::Signed).collect();
+        let a = array(LowLevelType::Signed, 3, &signed[..2]);
+        assert_eq!(a._obj().unwrap().to_string(), "array [ 0, 1, # ]");
+        assert_eq!(a.to_string(), "* array [ 0, 1, # ]");
+        let long = array(LowLevelType::Signed, 21, &signed);
+        assert_eq!(
+            long.to_string(),
+            "* array [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, (...), 16, 17, 18, 19, 20 ]"
+        );
+        let chars = ['a', '\'', '\n', '\\', '\u{e9}'].map(LowLevelValue::Char);
+        assert_eq!(
+            array(LowLevelType::Char, 5, &chars).to_string(),
+            r#"* array [ 'a', "'", '\n', '\\', '\xe9' ]"#
+        );
+        let unichars = [0x61, 0xd800, 0x1f600].map(LowLevelValue::UniChar);
+        assert_eq!(
+            array(LowLevelType::UniChar, 3, &unichars).to_string(),
+            r"* array [ u'a', u'\ud800', u'\U0001f600' ]"
+        );
+        let floats = [1.0, 0.1, 1e16, 1e-7].map(|x: f64| LowLevelValue::Float(x.to_bits()));
+        assert_eq!(
+            array(LowLevelType::Float, 4, &floats).to_string(),
+            "* array [ 1.0, 0.1, 1e+16, 1e-07 ]"
+        );
+        // `r_singlefloat.__repr__` formats with `%s`.
+        let singles = [0.1f32, 3.0, 1e-5, 1e11, 1e12, 1e16];
+        let singles = singles.map(|x| LowLevelValue::SingleFloat(x.to_bits()));
+        let text = [
+            "0.10000000149",
+            "3.0",
+            "9.99999974738e-06",
+            "99999997952.0",
+            "999999995904.0",
+            "1.00000002726e+16",
+        ];
+        let text = text.map(|x| format!("r_singlefloat({x})")).join(", ");
+        assert_eq!(
+            array(LowLevelType::SingleFloat, 6, &singles).to_string(),
+            format!("* array [ {text} ]")
+        );
+        let unsigned = [LowLevelValue::Unsigned(7)];
+        assert_eq!(
+            array(LowLevelType::Unsigned, 1, &unsigned).to_string(),
+            "* array [ 7L ]"
+        );
+
+        let ptr_a = LowLevelType::Ptr(Box::new(a._TYPE.clone()));
+        let fields = [
+            ("x", LowLevelType::Signed),
+            ("p", ptr_a.clone()),
+            ("y", LowLevelType::Bool),
+        ];
+        let fields = fields.map(|(name, T)| (name.to_string(), T)).to_vec();
+        let S = LowLevelType::Struct(Box::new(Struct::new("S", fields)));
+        let mut s = malloc(S.clone(), None, MallocFlavor::Raw, false).unwrap();
+        s.setattr("y", LowLevelValue::Bool(true)).unwrap();
+        assert_eq!(
+            s.to_string(),
+            "* struct S { x=<Uninitialized <Signed>>, p=..., y=True }"
+        );
+        assert_eq!(
+            array(S, 1, &[]).to_string(),
+            "* array [ S {x=<Uninitialized <Signed>>, p=..., y=<Uninitialized <Bool>>} ]"
+        );
+        let wide = (0..11).map(|i| (format!("f{i}"), LowLevelType::Void));
+        let wide = LowLevelType::Struct(Box::new(Struct::new("W", wide.collect())));
+        assert_eq!(
+            malloc(wide, None, MallocFlavor::Raw, false)
+                .unwrap()
+                .to_string(),
+            "* struct W { f0=None, f1=None, f2=None, f3=None, f4=None, (...), f10=None }"
+        );
+        let holder = array(ptr_a, 1, &[LowLevelValue::Ptr(Box::new(a.clone()))]);
+        assert_eq!(holder.to_string(), "* array [ <* array [ 0, 1, # ]> ]");
+        free(&a, "raw", true).unwrap();
+        assert_eq!(a.to_string(), "* DEAD Array of Signed ");
+        assert_eq!(holder.to_string(), "* array [ <* DEAD Array of Signed > ]");
+
+        // `Array(*fields)` marks its item struct; the name does not.
+        let x = || vec![("x".to_string(), LowLevelType::Signed)];
+        let anonymous = Array::with_fields(GcKind::Raw, x());
+        let named = Struct::new("<arrayitem>", x());
+        let named = Array::new(LowLevelType::Struct(Box::new(named)));
+        assert_ne!(anonymous, named);
+        for (T, text, item) in [
+            (&anonymous, "Array of { x: Signed } ", "{x=1}"),
+            (
+                &named,
+                "Array of <arrayitem> { x: Signed } ",
+                "<arrayitem> {x=1}",
+            ),
+        ] {
+            assert_eq!(T.to_string(), text);
+            let T = LowLevelType::Array(Box::new(T.clone()));
+            let p = malloc(T, Some(1), MallocFlavor::Raw, false).unwrap();
+            let _ptr_obj::Array(items) = p._obj().unwrap() else {
+                panic!("an array");
+            };
+            let LowLevelValue::Struct(first) = items.getitem(0, UninitializedOk::False).unwrap()
+            else {
+                panic!("a struct item");
+            };
+            assert!(first._setattr("x", LowLevelValue::Signed(1)));
+            assert_eq!(p.to_string(), format!("* array [ {item} ]"));
+        }
+        let pair =
+            LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(LowLevelType::Signed, 2)));
+        assert_eq!(
+            array(pair, 1, &[]).to_string(),
+            "* array [ array2 {item0=<Uninitialized <Signed>>, item1=<Uninitialized <Signed>>} ]"
+        );
+
+        // Interior views name their place in the parent.
+        let numbers = array(LowLevelType::Signed, 3, &signed[..3]);
+        assert_eq!(
+            direct_arrayitems(&numbers).unwrap().to_string(),
+            "* _subarray at 0 in Array of Signed "
+        );
+        assert_eq!(
+            direct_fieldptr(&s, "x").unwrap().to_string(),
+            "* _subarray at 'x' in Struct S { x, p, y }"
+        );
+        // A container outlives its parent: the pointer is dead.
+        let inner = LowLevelType::Struct(Box::new(Struct::new("inner", x())));
+        let outer = vec![
+            ("first".to_string(), LowLevelType::Signed),
+            ("sub".to_string(), inner),
+        ];
+        let outer = LowLevelType::Struct(Box::new(Struct::new("outer", outer)));
+        let outer = malloc(outer, None, MallocFlavor::Raw, false).unwrap();
+        let _ptr_obj::Struct(container) = outer._obj().unwrap() else {
+            panic!("a struct");
+        };
+        let Ok(LowLevelValue::Struct(sub)) = container._getattr("sub", false) else {
+            panic!("an inlined struct");
+        };
+        let sub = _ptr_obj::Struct(*sub)._as_ptr(true);
+        assert_eq!(
+            sub.to_string(),
+            "* struct inner { x=<Uninitialized <Signed>> }"
+        );
+        drop((outer, container));
+        assert_eq!(sub.to_string(), "* DEAD Struct inner { x }");
+    }
+
+    #[test]
+    fn types_have_their_string_form() {
+        let boxed = |T: Array| LowLevelType::Array(Box::new(T));
+        let ptr =
+            |T: LowLevelType| LowLevelType::Ptr(Box::new(Ptr::from_container_type(T).unwrap()));
+        let hints = |names: &[&str]| {
+            let hint = |name: &&str| (name.to_string(), ConstValue::Bool(true));
+            names.iter().map(hint).collect::<Vec<_>>()
+        };
+        let chars = Array::with_hints(LowLevelType::Char, hints(&["nolength", "immutable"]));
+        let void = Array::with_hints(LowLevelType::Char, hints(&["render_as_void"]));
+        let list = ConstValue::List(Arc::new(vec![ConstValue::None]));
+        let module_dict = crate::flowspace::model::ModuleDict::default();
+        module_dict.set("x", ConstValue::Int(3));
+        let string_repr = crate::flowspace::model::ReprConst::new_shared(
+            crate::translator::rtyper::rstr::string_repr(),
+        );
+        let others = [
+            ("render_as_void", ConstValue::Int(1)),
+            ("a", ConstValue::Float(1.0f64.to_bits())),
+            (
+                "b",
+                ConstValue::Tuple(vec![ConstValue::byte_str("x"), list]),
+            ),
+            ("c", ConstValue::Tuple(vec![ConstValue::UInt(2)])),
+            ("d", ConstValue::ModuleDict(module_dict)),
+            ("e", ConstValue::Repr(string_repr)),
+        ];
+        let others = others
+            .map(|(name, value)| (name.to_string(), value))
+            .to_vec();
+        let others = Array::with_hints(LowLevelType::Char, others);
+        let func = FuncType {
+            args: vec![LowLevelType::Signed, ptr(boxed(chars.clone()))],
+            result: LowLevelType::Void,
+            _id: Default::default(),
+        };
+        let fixed = FixedSizeArray::new(LowLevelType::Float, 2);
+        for (T, text) in [
+            (
+                boxed(chars),
+                "Array of Char {'nolength': True, 'immutable': True} ",
+            ),
+            (boxed(void), "Array of void {'render_as_void': True} "),
+            (
+                boxed(others),
+                "Array of void {'render_as_void': 1, 'a': 1.0, 'b': ('x', [None]), 'c': (2L,), 'd': {'x': 3}, 'e': <StringRepr * GcStruct rpy_string { hash, chars }>} ",
+            ),
+            (boxed(Array::gc(LowLevelType::Signed)), "GcArray of Signed "),
+            (
+                LowLevelType::Func(Box::new(func)),
+                "Func ( Signed, * Array of Char {'nolength': True, 'immutable': True}  ) -> Void",
+            ),
+            (
+                boxed(Array::new(LowLevelType::FixedSizeArray(Box::new(fixed)))),
+                "Array of array2 { Float } ",
+            ),
+            (RUNTIME_TYPE_INFO.clone(), "RuntimeTypeInfo (opaque)"),
+            (WEAKREF.clone(), "WeakRef"),
+            (
+                LowLevelType::Opaque(Box::new(OpaqueType::gc("WeakRef"))),
+                "WeakRef (gcopaque)",
+            ),
+            (
+                LowLevelType::ForwardReference(Box::new(ForwardReference::gc())),
+                "GcForwardReference",
+            ),
+        ] {
+            assert_eq!(T.to_string(), text);
+        }
+        // A type that reaches itself stops at `...`. The forward reference and
+        // the type it becomes are two objects, and so are two equal types.
+        let forward = || {
+            let forward = ForwardReference::new();
+            let this = LowLevelType::ForwardReference(Box::new(forward.clone()));
+            (forward, this)
+        };
+        let nested = |levels: usize| {
+            let (arrays, spaces) = ("Array of * ".repeat(levels - 1), " ".repeat(levels));
+            format!("{arrays}Array of ...{spaces}")
+        };
+        let array = |T: &LowLevelType| boxed(Array::new(ptr(T.clone())));
+
+        let (become_real, this) = forward();
+        let real = array(&this);
+        become_real.r#become(real.clone()).unwrap();
+        assert_eq!(real.to_string(), nested(3));
+        assert_eq!(this.to_string(), nested(2));
+
+        let ((become_a, forward_a), (become_b, forward_b)) = (forward(), forward());
+        let (a, b) = (array(&forward_b), array(&forward_a));
+        become_a.r#become(a.clone()).unwrap();
+        become_b.r#become(b.clone()).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.to_string(), nested(4));
+        assert_eq!(forward_a.to_string(), nested(3));
+
+        let (become_real, this) = forward();
+        let (inner, other) = (array(&this), array(&this));
+        become_real.r#become(array(&inner)).unwrap();
+        assert_eq!(inner, other);
+        assert_eq!(inner.to_string(), nested(3));
+        assert_eq!(other.to_string(), nested(4));
+
+        let func = |T: &LowLevelType| {
+            LowLevelType::Func(Box::new(FuncType {
+                args: vec![ptr(T.clone())],
+                result: LowLevelType::Void,
+                _id: Default::default(),
+            }))
+        };
+        let (become_real, this) = forward();
+        let real = func(&this);
+        become_real.r#become(real.clone()).unwrap();
+        let text = "Func ( * Func ( * ... ) -> Void ) -> Void";
+        assert_eq!(real.to_string(), text);
+        assert_eq!(this.to_string(), "Func ( * ... ) -> Void");
+        let (become_real, this) = forward();
+        let real = func(&this);
+        become_real.r#become(array(&real)).unwrap();
+        let other = func(&this);
+        assert_eq!(real, other);
+        assert_eq!(real.to_string(), "Func ( * Array of * ...  ) -> Void");
+        assert_eq!(
+            other.to_string(),
+            "Func ( * Array of * Func ( * Array of ...  ) -> Void  ) -> Void"
+        );
+    }
+
+    /// `_struct._getattr` and `_array.getitem` check the cell unless
+    /// `uninitialized_ok`; `_array.__init__` checks the length.
+    #[test]
+    fn container_reads_check_uninitialized_cells() {
+        let unread = |v: Result<LowLevelValue, String>| {
+            assert!(
+                matches!(&v, Err(e) if e.starts_with("UninitializedMemoryAccess")),
+                "{v:?}"
+            );
+        };
+        let sentinel =
+            |v: Result<LowLevelValue, String>| matches!(v, Ok(LowLevelValue::Uninitialized(_)));
+        let S = Struct::new("S", vec![("x".to_string(), LowLevelType::Signed)]);
+        let S = LowLevelType::Struct(Box::new(S));
+        let err = malloc(S.clone(), Some((1 << 30) + 1), MallocFlavor::Raw, false).unwrap_err();
+        assert!(err.contains("non-varsize"), "{err}");
+        let s = malloc(S, None, MallocFlavor::Raw, false).unwrap();
+        let x = direct_fieldptr(&s, "x").unwrap();
+        unread(x.getitem(0));
+        let _ptr_obj::Subarray(x) = x._obj().unwrap() else {
+            panic!("a subarray");
+        };
+        assert!(sentinel(x.getitem(0, UninitializedOk::False)));
+        let p = s;
+        let _ptr_obj::Struct(s) = p._obj().unwrap() else {
+            panic!("a struct");
+        };
+        assert_eq!(
+            s._getattr("x", false).unwrap_err(),
+            "UninitializedMemoryAccess: <struct S { x=<Uninitialized <Signed>> }>.x"
+        );
+        let pair = FixedSizeArray::new(LowLevelType::Signed, 2);
+        let pair = LowLevelType::FixedSizeArray(Box::new(pair));
+        let pair = malloc(pair, None, MallocFlavor::Raw, false).unwrap();
+        assert_eq!(
+            pair.getitem(1).unwrap_err(),
+            "UninitializedMemoryAccess: typeOf uninitialized value"
+        );
+        assert!(sentinel(s._getattr("x", true)));
+        assert!(s._getattr("y", true).is_err());
+        // `_expose` takes the type of the value first.
+        let cell = s._getattr("x", true).unwrap();
+        let expose = |value| p._expose(InteriorOffset::Field("x".to_string()), value);
+        unread(expose(cell));
+        let one = LowLevelValue::Signed(1);
+        assert_eq!(expose(one.clone()), Ok(one));
+
+        let chars = |hints| {
+            let A = Array::with_hints(LowLevelType::Char, hints);
+            let a = malloc(
+                LowLevelType::Array(Box::new(A)),
+                Some(1),
+                MallocFlavor::Raw,
+                false,
+            )
+            .unwrap();
+            let _ptr_obj::Array(a) = a._obj().unwrap() else {
+                panic!("an array");
+            };
+            a
+        };
+        let extra = "extra_item_after_alloc".to_string();
+        let a = chars(vec![(extra, ConstValue::Bool(true))]);
+        unread(a.getitem(0, UninitializedOk::False));
+        assert!(sentinel(a.getitem(0, UninitializedOk::True)));
+        assert!(a.getitem(1, UninitializedOk::True).is_err());
+        assert!(sentinel(a.getitem(1, UninitializedOk::ExtraItem)));
+        assert!(
+            chars(vec![])
+                .getitem(1, UninitializedOk::ExtraItem)
+                .is_err()
+        );
+
+        let A = LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
+        let malloc = |n| malloc(A.clone(), n, MallocFlavor::Gc, false);
+        assert_eq!(malloc(None).unwrap_err(), "array length must be an int");
+        assert!(
+            malloc(Some((1 << 30) + 1))
+                .unwrap_err()
+                .starts_with("MemoryError")
+        );
     }
 
     #[test]
@@ -7612,7 +9049,7 @@ mod tests {
             panic!("malloc should return a live Struct pointer");
         };
         let items_value = s
-            ._getattr("items")
+            ._getattr("items", false)
             .expect("varsize Struct must expose 'items' field");
         let LowLevelValue::Array(items) = items_value else {
             panic!("varsize array field should be initialised as an Array");
@@ -7832,6 +9269,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Ptr(Box::new(self_ptr_t.clone()))],
                 result: LowLevelType::Ptr(Box::new(rtti_ptr_t)),
+                _id: Default::default(),
             },
             "query",
             None,
@@ -7841,6 +9279,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Ptr(Box::new(self_ptr_t))],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "destr",
             None,
@@ -8052,6 +9491,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "f",
             None,
@@ -8070,6 +9510,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "g",
             None,
@@ -8088,6 +9529,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "h",
             None,
@@ -8102,6 +9544,7 @@ mod tests {
         let ft = FuncType {
             args: vec![],
             result: LowLevelType::Void,
+            _id: Default::default(),
         };
         let p1 = functionptr(ft.clone(), "f", None, Some("f".to_string()));
         let _ptr_obj::Func(func) = p1._obj().unwrap() else {
@@ -8209,6 +9652,7 @@ mod tests {
                 TO: PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             })),
         ] {
@@ -8292,6 +9736,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Void, LowLevelType::Void],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         }));
         assert_eq!(ptr.short_name(), "Ptr Func(Void, Void)->Void");
@@ -8319,6 +9764,7 @@ mod tests {
                 TO: PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             },
             Err(DelayedPointer),
@@ -9017,7 +10463,7 @@ mod tests {
         // The `_struct._fields` cell is shared via `Arc<Mutex<>>` so
         // modifying `arr.items` propagates back to `parent._fields`.
         let arr_value = parent
-            ._getattr("arr")
+            ._getattr("arr", false)
             .expect("parent must expose 'arr' field");
         let LowLevelValue::Array(arr) = arr_value else {
             panic!("expected array field");
@@ -9054,7 +10500,10 @@ mod tests {
         let LowLevelValue::Array(arr) = iptr._obj() else {
             panic!("expected array after interior setitem");
         };
-        assert_eq!(arr.getitem(0), Some(LowLevelValue::Signed(9)));
+        assert_eq!(
+            arr.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(9))
+        );
     }
 
     #[test]
@@ -9491,6 +10940,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -9508,6 +10958,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -9525,6 +10976,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -9540,6 +10992,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -9701,7 +11154,7 @@ mod tests {
         let _ptr_obj::Struct(parent_container) = parent._obj().unwrap() else {
             panic!("gc struct ptr must hold a Struct container");
         };
-        let Some(LowLevelValue::Struct(sub)) = parent_container._getattr("sub") else {
+        let Ok(LowLevelValue::Struct(sub)) = parent_container._getattr("sub", false) else {
             panic!("inlined sub field must hold a Struct container");
         };
 
@@ -9738,7 +11191,7 @@ mod tests {
         let _ptr_obj::Struct(parent_container) = parent_obj.clone() else {
             panic!("gc struct ptr must hold a Struct container");
         };
-        let Some(LowLevelValue::Struct(sub)) = parent_container._getattr("sub") else {
+        let Ok(LowLevelValue::Struct(sub)) = parent_container._getattr("sub", false) else {
             panic!("inlined sub field must hold a Struct container");
         };
 
@@ -9783,7 +11236,10 @@ mod tests {
         let _ptr_obj::Subarray(sub) = fieldptr._obj().unwrap() else {
             panic!("direct_fieldptr yields a _subarray interior pointer");
         };
-        assert_eq!(sub.getitem(0), Some(LowLevelValue::Signed(7)));
+        assert_eq!(
+            sub.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(7))
+        );
 
         assert!(direct_fieldptr(&p, "z").is_err());
     }
@@ -9886,7 +11342,7 @@ mod tests {
         fieldptr.setitem(0, LowLevelValue::Signed(9)).unwrap();
         // The write lands in the parent struct field, visible both through
         // the parent container and a re-read of the interior pointer.
-        assert_eq!(container._getattr("x"), Some(LowLevelValue::Signed(9)));
+        assert_eq!(container._getattr("x", false), Ok(LowLevelValue::Signed(9)));
         assert_eq!(fieldptr.getitem(0).unwrap(), LowLevelValue::Signed(9));
     }
 
@@ -9908,7 +11364,10 @@ mod tests {
         let _ptr_obj::Subarray(sub) = back._obj().unwrap() else {
             panic!("direct_ptradd yields a _subarray interior pointer");
         };
-        assert_eq!(sub.getitem(0), Some(LowLevelValue::Signed(20)));
+        assert_eq!(
+            sub.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(20))
+        );
     }
 
     #[test]

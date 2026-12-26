@@ -12,9 +12,9 @@ use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _arraylenref, _endmarker, _ptr, _ptr_obj, _wref, Array, ArrayContainer,
     CastWhateverError, FixedSizeArray, GCREF, GcKind, LowLevelType, LowLevelValue, MallocFlavor,
-    NONGCREF, ParentIndex, Ptr, PtrTarget, WEAKREF_PTR, cast_int_to_ptr, cast_opaque_ptr,
-    cast_pointer, container_value_as_ptr, direct_arrayitems, direct_fieldptr, direct_ptradd,
-    malloc, normalizeptr, nullptr, parentlink,
+    NONGCREF, ParentIndex, Ptr, PtrTarget, UninitializedOk, WEAKREF_PTR, cast_int_to_ptr,
+    cast_opaque_ptr, cast_pointer, container_value_as_ptr, direct_arrayitems, direct_fieldptr,
+    direct_ptradd, malloc_with_kwds, normalizeptr, nullptr, parentlink,
 };
 
 /// RPython `class fakeaddress(object)` (llmemory.py).
@@ -684,9 +684,7 @@ fn item_offset_ref(ty: &LowLevelType, repeat: i64, firstitemptr: &_ptr) -> Resul
     if actual < 0 || actual >= len {
         return Err(format!("ItemOffset::ref item {index} out of range"));
     }
-    let item = arr
-        .getitem(actual as usize)
-        .ok_or_else(|| format!("ItemOffset::ref item {index} out of range"))?;
+    let item = arr.getitem(actual as usize, UninitializedOk::False)?;
     container_value_as_ptr(&item, true)
         .ok_or_else(|| "ItemOffset::ref: item is not a container".into())
 }
@@ -734,27 +732,22 @@ fn item_offset_raw_malloc(
                 offset.repeat
             ));
         }
-        // `lltype.malloc(self.TYPE, flavor='raw', zero=zero, track_allocation=False)`.
-        // pyre's `malloc` always `_defl()`s (`zero=True`).
-        let _ = zero;
-        let p = malloc(offset.TYPE.clone(), None, MallocFlavor::Raw, false)?;
+        let p = malloc_with_kwds(
+            offset.TYPE.clone(),
+            None,
+            MallocFlavor::Raw,
+            false,
+            zero,
+            false,
+        )?;
         return Ok(cast_ptr_to_adr(&p));
     }
     let length = usize::try_from(offset.repeat)
         .map_err(|_| format!("ItemOffset._raw_malloc: negative repeat {}", offset.repeat))?;
-    // `T = lltype.FixedSizeArray(self.TYPE, self.repeat)` then
-    // `lltype.malloc(T, flavor='raw', zero=zero, track_allocation=False)`.
-    // `FixedSizeArray` is a `Struct` (lltype.py) so upstream malloc takes it;
-    // pyre's `malloc` enum arm does not. `_container_example` is
-    // `initialization='example'` (`zero=True`).
-    let _ = zero;
+    // `T = lltype.FixedSizeArray(self.TYPE, self.repeat)`.
     let T =
         LowLevelType::FixedSizeArray(Box::new(FixedSizeArray::new(offset.TYPE.clone(), length)));
-    let o = match &T {
-        LowLevelType::FixedSizeArray(fa) => _ptr_obj::Array(fa._container_example()),
-        _ => unreachable!("T is FixedSizeArray"),
-    };
-    let p = _ptr::new_with_solid(Ptr::from_container_type(T.clone())?, Ok(Some(o)), true);
+    let p = malloc_with_kwds(T.clone(), None, MallocFlavor::Raw, false, zero, false)?;
     let array_adr = cast_ptr_to_adr(&p);
     fakeaddress_add(
         &array_adr,
@@ -969,10 +962,7 @@ fn array_items_offset_raw_malloc(
         LowLevelType::Struct(st) if st._arrayfld.is_some() => Some(count),
         _ => None,
     };
-    // `lltype.malloc(..., zero=zero, track_allocation=False)`. pyre's
-    // `malloc` always `_defl()`s.
-    let _ = zero;
-    let p = malloc(T, n, MallocFlavor::Gc, immortal)?;
+    let p = malloc_with_kwds(T, n, MallocFlavor::Gc, immortal, zero, false)?;
     Ok(cast_ptr_to_adr(&p))
 }
 
@@ -1039,11 +1029,15 @@ impl ReccopyStep {
     }
 }
 
-fn obj_getitem(obj: &_ptr_obj, i: usize) -> Option<LowLevelValue> {
+fn obj_getitem(
+    obj: &_ptr_obj,
+    i: usize,
+    uninitialized_ok: UninitializedOk,
+) -> Result<LowLevelValue, String> {
     match obj {
-        _ptr_obj::Array(a) => a.getitem(i),
-        _ptr_obj::Subarray(s) => s.getitem(i),
-        _ => None,
+        _ptr_obj::Array(a) => a.getitem(i, uninitialized_ok),
+        _ptr_obj::Subarray(s) => s.getitem(i, uninitialized_ok),
+        other => Err(format!("{other:?} has no getitem")),
     }
 }
 
@@ -1084,23 +1078,22 @@ fn _reccopy_lazy(source: &_ptr, dest: &_ptr, steps: &mut Vec<ReccopyStep>) -> Re
             let lgt = sourcelgt.min(destlgt);
             for i in 0..lgt {
                 if itemtype.is_container_type() {
-                    let subsrc = obj_getitem(&src_obj, i)
-                        .ok_or_else(|| format!("_reccopy_lazy getitem({i})"))?;
-                    let subdst = obj_getitem(&dst_obj, i)
-                        .ok_or_else(|| format!("_reccopy_lazy dest getitem({i})"))?;
+                    let subsrc = obj_getitem(&src_obj, i, UninitializedOk::False)?;
+                    let subdst = obj_getitem(&dst_obj, i, UninitializedOk::False)?;
                     let subsrc = container_value_as_ptr(&subsrc, true)
                         .ok_or_else(|| "_reccopy_lazy: item is not a container".to_string())?;
                     let subdst = container_value_as_ptr(&subdst, true)
                         .ok_or_else(|| "_reccopy_lazy: dest item is not a container".to_string())?;
                     _reccopy_lazy(&subsrc, &subdst, steps)?;
                 } else {
-                    let llvalue = obj_getitem(&src_obj, i)
-                        .ok_or_else(|| format!("_reccopy_lazy getitem({i})"))?;
-                    steps.push(ReccopyStep::SetItem {
-                        dest: dest.clone(),
-                        i,
-                        llvalue,
-                    });
+                    let llvalue = obj_getitem(&src_obj, i, UninitializedOk::ExtraItem)?;
+                    if !matches!(llvalue, LowLevelValue::Uninitialized(_)) {
+                        steps.push(ReccopyStep::SetItem {
+                            dest: dest.clone(),
+                            i,
+                            llvalue,
+                        });
+                    }
                 }
             }
             Ok(())
@@ -1120,12 +1113,8 @@ fn _reccopy_lazy(source: &_ptr, dest: &_ptr, steps: &mut Vec<ReccopyStep>) -> Re
                     .get(name)
                     .ok_or_else(|| format!("_reccopy_lazy: {} has no field {name}", st._name))?;
                 if fieldtype.is_container_type() {
-                    let subsrc = src_s
-                        ._getattr(name)
-                        .ok_or_else(|| format!("_reccopy_lazy getattr({name:?})"))?;
-                    let subdst = dst_s
-                        ._getattr(name)
-                        .ok_or_else(|| format!("_reccopy_lazy dest getattr({name:?})"))?;
+                    let subsrc = src_s._getattr(name, false)?;
+                    let subdst = dst_s._getattr(name, false)?;
                     let subsrc = container_value_as_ptr(&subsrc, true)
                         .ok_or_else(|| "_reccopy_lazy: field is not a container".to_string())?;
                     let subdst = container_value_as_ptr(&subdst, true).ok_or_else(|| {
@@ -1133,9 +1122,7 @@ fn _reccopy_lazy(source: &_ptr, dest: &_ptr, steps: &mut Vec<ReccopyStep>) -> Re
                     })?;
                     _reccopy_lazy(&subsrc, &subdst, steps)?;
                 } else {
-                    let llvalue = src_s
-                        ._getattr(name)
-                        .ok_or_else(|| format!("_reccopy_lazy getattr({name:?})"))?;
+                    let llvalue = src_s._getattr(name, true)?;
                     steps.push(ReccopyStep::SetField {
                         dest: dest.clone(),
                         name: name.clone(),
@@ -1191,9 +1178,7 @@ fn field_offset_ref(ty: &LowLevelType, fldname: &str, struct_ptr: &_ptr) -> Resu
     let _ptr_obj::Struct(s) = &obj else {
         return Err(format!("FieldOffset::ref target is not a struct: {obj:?}"));
     };
-    let sub = s
-        ._getattr(fldname)
-        .ok_or_else(|| format!("struct has no field {fldname:?}"))?;
+    let sub = s._getattr(fldname, false)?;
     container_value_as_ptr(&sub, true)
         .ok_or_else(|| "FieldOffset::ref: field is not a container".into())
 }
@@ -1223,9 +1208,7 @@ fn array_items_offset_ref(ty: &LowLevelType, arrayptr: &_ptr) -> Result<_ptr, St
             "ArrayItemsOffset::ref target is not an array: {obj:?}"
         ));
     };
-    let item0 = arr
-        .getitem(0)
-        .ok_or_else(|| "ArrayItemsOffset::ref: empty array".to_string())?;
+    let item0 = arr.getitem(0, UninitializedOk::False)?;
     container_value_as_ptr(&item0, true)
         .ok_or_else(|| "ArrayItemsOffset::ref: item is not a container".into())
 }
@@ -2294,6 +2277,8 @@ mod tests {
             _adtmeths: frozendict::from(Vec::new()),
             _hints: frozendict::from(Vec::new()),
             _gckind: GcKind::Gc,
+            _anonym_struct: false,
+            _id: Default::default(),
         }));
         let expected = composite(vec![
             array_items(array_ty.clone()),
@@ -2360,6 +2345,8 @@ mod tests {
             _adtmeths: frozendict::from(Vec::new()),
             _hints: frozendict::from(hints),
             _gckind: GcKind::Gc,
+            _anonym_struct: false,
+            _id: Default::default(),
         }))
     }
 
@@ -2442,7 +2429,10 @@ mod tests {
             panic!("ArrayLengthOffset::ref must yield an _arraylenref");
         };
         assert_eq!(lenref.getlength(), 1);
-        assert_eq!(lenref.getitem(0), Some(LowLevelValue::Signed(3)));
+        assert_eq!(
+            lenref.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Signed(3))
+        );
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub(crate) enum SpecialCaseDispatch {
     /// decorator-registered `sc_redirected_function` closure forwards
     /// the call to the target HostObject (resolved at registration).
     Redirect(HostObject),
+    /// RPython `register_flow_sc(fn)(oper.make_sc())` (`operation.py`): a
+    /// call of the builtin is the operation `cls(*args_w).eval(ctx)`.
+    Operator(OpKind),
 }
 
 impl std::fmt::Debug for SpecialCaseDispatch {
@@ -55,6 +58,7 @@ impl std::fmt::Debug for SpecialCaseDispatch {
             SpecialCaseDispatch::Redirect(target) => {
                 f.debug_tuple("Redirect").field(&target.qualname()).finish()
             }
+            SpecialCaseDispatch::Operator(kind) => f.debug_tuple("Operator").field(kind).finish(),
         }
     }
 }
@@ -97,6 +101,12 @@ pub(crate) static SPECIAL_CASES: LazyLock<HashMap<HostObject, SpecialCaseDispatc
         cases.insert(builtin("locals"), SpecialCaseDispatch::Handler(sc_locals));
         // @register_flow_sc(getattr) / sc_getattr
         cases.insert(builtin("getattr"), SpecialCaseDispatch::Handler(sc_getattr));
+        // @register_flow_sc(we_are_translated) / sc_we_are_translated
+        // (rlib/objectmodel.py)
+        cases.insert(
+            module_attr("rpython.rlib.objectmodel", "we_are_translated"),
+            SpecialCaseDispatch::Handler(crate::rlib::objectmodel::sc_we_are_translated),
+        );
         // redirect_function(open,       'rpython.rlib.rfile.create_file')
         cases.insert(
             builtin("open"),
@@ -148,6 +158,33 @@ pub(crate) static SPECIAL_CASES: LazyLock<HashMap<HostObject, SpecialCaseDispatc
             module_attr("os.path", "splitdrive"),
             SpecialCaseDispatch::Redirect(module_attr("rpython.rlib.rpath", "rsplitdrive")),
         );
+        // for fn, oper in func2op.items():
+        //     register_flow_sc(fn)(oper.make_sc())
+        // `getattr` stays with `sc_getattr`, which also takes a default.
+        for (name, kind) in [
+            ("id", OpKind::Id),
+            ("type", OpKind::Type),
+            ("issubclass", OpKind::IsSubtype),
+            ("isinstance", OpKind::IsInstance),
+            ("repr", OpKind::Repr),
+            ("str", OpKind::Str),
+            ("len", OpKind::Len),
+            ("hash", OpKind::Hash),
+            ("setattr", OpKind::SetAttr),
+            ("delattr", OpKind::DelAttr),
+            ("bool", OpKind::Bool),
+            ("abs", OpKind::Abs),
+            ("hex", OpKind::Hex),
+            ("oct", OpKind::Oct),
+            ("bin", OpKind::Bin),
+            ("ord", OpKind::Ord),
+            ("divmod", OpKind::DivMod),
+            ("pow", OpKind::Pow),
+            ("iter", OpKind::Iter),
+            ("next", OpKind::Next),
+        ] {
+            cases.insert(builtin(name), SpecialCaseDispatch::Operator(kind));
+        }
         cases
     });
 

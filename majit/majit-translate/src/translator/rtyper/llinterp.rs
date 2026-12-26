@@ -35,13 +35,14 @@ use crate::rlib::rarithmetic::{
 use crate::tool::ansi_print::AnsiLogger;
 use crate::translator::backendopt::constfold::{MALLOC_ZERO_FILLED_TAG_ID, WE_ARE_JITTED_TAG_ID};
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::lltypesystem::llheap::{Heap, LLHeap};
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lloperation::ll_operations;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _func, _ptr, _ptr_obj, CastWhateverError, LowLevelType, LowLevelValue, MallocFlavor,
     Ptr, PtrTarget, Struct, TruncatedInt, build_number, cast_opaque_ptr, cast_pointer,
     f64_trunc_toward_zero, identityhash, isCompatibleType, length_of_simple_gcarray_from_opaque,
-    malloc, signed_int_overflow_from_truncated, typeOf, typeOf_value,
+    malloc, nullptr, signed_int_overflow_from_truncated, typeOf, typeOf_value,
 };
 use crate::translator::rtyper::lltypesystem::opimpl;
 use crate::translator::rtyper::lltypesystem::rffi;
@@ -481,10 +482,12 @@ fn llvalue_to_lowlevel_of_type(
 ) -> Result<LowLevelValue, TaskError> {
     match (RESULT, value) {
         (LowLevelType::UniChar, LLValue::Int(n)) => {
-            let c = char::from_u32(*n as u32).ok_or_else(|| TaskError {
-                message: format!("{opname}: {n} is not a valid UniChar"),
-            })?;
-            Ok(LowLevelValue::UniChar(c))
+            if !(0..=0x10_FFFF).contains(n) {
+                return Err(TaskError {
+                    message: format!("{opname}: {n} is not a valid UniChar"),
+                });
+            }
+            Ok(LowLevelValue::UniChar(*n as u32))
         }
         (LowLevelType::Char, LLValue::Int(n)) => {
             let c = char::from_u32(*n as u32).ok_or_else(|| TaskError {
@@ -527,7 +530,11 @@ fn llvalue_to_lowlevel_matching_carrier(
         (LowLevelType::UniChar, LLValue::Str(s) | LLValue::Const(ConstValue::UniStr(s)))
             if s.chars().count() == 1 =>
         {
-            Ok(LowLevelValue::UniChar(s.chars().next().expect("one char")))
+            let c = s.chars().next().expect("one char");
+            Ok(LowLevelValue::UniChar(u32::from(c)))
+        }
+        (LowLevelType::UniChar, LLValue::Const(ConstValue::UniChar(cp))) => {
+            Ok(LowLevelValue::UniChar(*cp))
         }
         (LowLevelType::Char, LLValue::Str(s)) if s.chars().count() == 1 => {
             Ok(LowLevelValue::Char(s.chars().next().expect("one char")))
@@ -576,7 +583,7 @@ fn lowlevel_value_to_constvalue(
         LowLevelValue::SingleFloat(bits) => Ok(ConstValue::SingleFloat(*bits)),
         LowLevelValue::LongFloat(bits) => Ok(ConstValue::LongFloat(*bits)),
         LowLevelValue::Char(c) => Ok(ConstValue::ByteStr(vec![*c as u8])),
-        LowLevelValue::UniChar(c) => Ok(ConstValue::uni_str(c.to_string())),
+        LowLevelValue::UniChar(c) => Ok(LowLevelValue::unichar_constvalue(*c)),
         LowLevelValue::Ptr(p) => Ok(ConstValue::LLPtr(p.clone())),
         LowLevelValue::Address(a) => Ok(ConstValue::LLAddress(a.clone())),
         other => Err(TaskError {
@@ -608,7 +615,8 @@ fn any_to_llvalue(value: &Rc<dyn Any>) -> Result<LLValue, TaskError> {
             // (`llvalue_to_lowlevel_of_type`) narrows back to the same bits.
             LowLevelValue::SingleFloat(bits) => Ok(singlefloat_to_llvalue(*bits)),
             LowLevelValue::LongFloat(bits) => Ok(longfloat_to_llvalue(*bits)),
-            LowLevelValue::Char(c) | LowLevelValue::UniChar(c) => Ok(LLValue::Str(c.to_string())),
+            LowLevelValue::Char(c) => Ok(LLValue::Str(c.to_string())),
+            LowLevelValue::UniChar(c) => unichr_from_i128(i128::from(*c)),
             LowLevelValue::Address(a) => Ok(LLValue::Address(a.clone())),
             LowLevelValue::Ptr(p) => Ok(LLValue::Ptr(p.clone())),
             LowLevelValue::InteriorPtr(ip) => {
@@ -759,10 +767,7 @@ fn llvalue_to_constvalue(v: &LLValue, ty: Option<&LowLevelType>) -> ConstValue {
             ConstValue::UniStr(s.clone())
         }
         (Some(&LowLevelType::UniChar), LLValue::Const(ConstValue::UniChar(cp))) => {
-            match char::from_u32(*cp) {
-                Some(ch) => ConstValue::uni_str(ch.to_string()),
-                None => ConstValue::UniChar(*cp),
-            }
+            LowLevelValue::unichar_constvalue(*cp)
         }
         (Some(&LowLevelType::Number(_)), LLValue::Number(c, n)) => ConstValue::rint(*c, *n),
         _ => match v {
@@ -1190,12 +1195,8 @@ pub struct LLInterpreter {
     pub bindings: RefCell<Vec<(Rc<dyn Any>, Rc<dyn Any>)>>,
     /// Upstream `self.typer = typer` at `:74`.
     pub typer: Rc<RPythonTyper>,
-    /// Upstream `self.heap = llheap` at `:76`. Upstream points at the
-    /// `rpython.rtyper.lltypesystem.llheap` module (the `malloc`/`free`
-    /// surface). Pyre exposes that facade in
-    /// [`crate::translator::rtyper::lltypesystem::llheap`], but this slot
-    /// remains opaque until LLFrame opcode handlers need to dereference it.
-    pub heap: Option<Rc<dyn Any>>,
+    /// `LLInterpreter.__init__`: `self.heap = llheap`.
+    pub heap: Rc<dyn Heap>,
     /// Upstream `self.exc_data_ptr = exc_data_ptr` at `:77`.
     pub exc_data_ptr: Option<Rc<dyn Any>>,
     /// Upstream `self.frame_stack = []` at `:78`.
@@ -1242,9 +1243,7 @@ impl LLInterpreter {
         Self {
             bindings: RefCell::new(Vec::new()),
             typer,
-            // Upstream `:76`: `self.heap = llheap`. The module facade exists,
-            // but no local LLFrame path reads this slot yet.
-            heap: None,
+            heap: Rc::new(LLHeap),
             exc_data_ptr,
             frame_stack: RefCell::new(Vec::new()),
             tracer: None,
@@ -1370,11 +1369,13 @@ pub struct LLFrame {
     /// owning `Rc` would cycle when a caller catches the exception and
     /// `eval_graph` never calls `print_traceback`.
     llinterpreter: Weak<LLInterpreter>,
+    /// `LLFrame.__init__`: `self.heap = llinterpreter.heap`.
+    heap: Rc<dyn Heap>,
     /// Upstream `self.bindings = {}` at `:221`.
     bindings: HashMap<Variable, LLValue>,
     pub curr_block: Option<BlockRef>,
     pub curr_operation_index: usize,
-    pub alloca_objects: Vec<Rc<dyn Any>>,
+    pub alloca_objects: Vec<_ptr>,
     /// `(etype, evalue)` pair of a pending `LLException`.
     /// `LLFrame.make_llexception` and a raising `LLFrame.perform_call`
     /// store it here; `LLFrame.eval_block` consumes it on a `canraise`
@@ -1396,6 +1397,7 @@ impl LLFrame {
             graph,
             args,
             llinterpreter: Rc::downgrade(&llinterpreter),
+            heap: llinterpreter.heap.clone(),
             bindings: HashMap::new(),
             curr_block: None,
             curr_operation_index: 0,
@@ -1541,7 +1543,11 @@ impl LLFrame {
                 }),
             },
             // `typeOf(u"x")` is UniChar: a one-char unicode Constant.
-            Some(LowLevelType::UniChar) if matches!(&val, LLValue::Const(ConstValue::UniStr(s)) if s.chars().count() == 1) => {
+            // A surrogate is the bare code point.
+            Some(LowLevelType::UniChar)
+                if matches!(&val, LLValue::Const(ConstValue::UniChar(_)))
+                    || matches!(&val, LLValue::Const(ConstValue::UniStr(s)) if s.chars().count() == 1) =>
+            {
                 Ok(val)
             }
             Some(LowLevelType::Char) | Some(LowLevelType::UniChar) => match val {
@@ -1596,6 +1602,9 @@ impl LLFrame {
                     args = values;
                 }
                 None => {
+                    if let Err(message) = self.free_alloca_objects() {
+                        break Err(TaskError { message }.into());
+                    }
                     break match values.into_iter().next() {
                         Some(v) => Ok(v),
                         None => Err(TaskError {
@@ -1619,6 +1628,16 @@ impl LLFrame {
                 .is_some_and(|frame| Rc::ptr_eq(frame, &self_ref))
         );
         result
+    }
+
+    /// `for obj in self.alloca_objects: obj._obj._free()` (`LLFrame.eval`).
+    fn free_alloca_objects(&mut self) -> Result<(), String> {
+        for ptr in std::mem::take(&mut self.alloca_objects) {
+            ptr._obj()
+                .map_err(|_| "stack allocation is a delayed pointer".to_string())?
+                ._free()?;
+        }
+        Ok(())
     }
 
     /// `LLFrame.eval_block`: run ops, then pick the next block. An
@@ -2124,34 +2143,99 @@ impl LLFrame {
             // Heap ops: `_struct`/`_array` are Arc-shared with interior
             // mutability, so writes through the cloned `_ptr` carrier persist
             // on the original allocation (pointer semantics).
-            "malloc_varsize" => {
+            "malloc" | "malloc_varsize" => {
                 let LLValue::Const(ConstValue::LowLevelType(t)) = &vals[0] else {
                     return Err(TaskError {
                         message: format!("{opname}: arg0 must be a LowLevelType constant"),
                     }
                     .into());
                 };
-                // `flavor='gc'` unless the flags dict spells `'raw'`
-                // (rmodel gc_flavor_const: `Dict{"flavor": "gc"}`).
-                let flavor = match &vals[1] {
-                    LLValue::Const(ConstValue::Dict(flags))
-                        if matches!(
-                            flags.get(&ConstValue::byte_str("flavor")),
-                            Some(ConstValue::ByteStr(f)) if f.as_slice() == b"raw"
-                        ) =>
-                    {
-                        MallocFlavor::Raw
+                let LLValue::Const(ConstValue::Dict(flags)) = &vals[1] else {
+                    return Err(TaskError {
+                        message: format!("{opname}: arg1 must be the flags dict"),
                     }
-                    _ => MallocFlavor::Gc,
+                    .into());
                 };
-                let n_signed = vals[2].as_i64(opname)?;
-                let n = usize::try_from(n_signed).map_err(|_| TaskError {
-                    message: format!("{opname}: negative varsize length {n_signed}"),
-                })?;
-                let ptr = malloc((**t).clone(), Some(n), flavor, false).map_err(|e| TaskError {
-                    message: format!("{opname}: {e}"),
-                })?;
+                let size = if opname == "malloc" {
+                    None
+                } else {
+                    let n_signed = vals[2].as_i64(opname)?;
+                    Some(usize::try_from(n_signed).map_err(|_| TaskError {
+                        message: format!("{opname}: negative varsize length {n_signed}"),
+                    })?)
+                };
+                let flag = |name: &str, default: bool| {
+                    flags
+                        .get(&ConstValue::byte_str(name))
+                        .map_or(default, |value| value.truthy() == Some(true))
+                };
+                let zero = flag("zero", false);
+                let mut track_allocation = flag("track_allocation", true);
+                let flavor = flags
+                    .get(&ConstValue::byte_str("flavor"))
+                    .and_then(ConstValue::as_byte_str);
+                let (flavor, on_stack) = match flavor {
+                    Some(b"gc") => (MallocFlavor::Gc, false),
+                    Some(b"raw") => (MallocFlavor::Raw, false),
+                    // `op_malloc` alone has a `'stack'` flavor: raw memory
+                    // freed when the frame returns.
+                    Some(b"stack") if size.is_none() => (MallocFlavor::Raw, true),
+                    other => {
+                        return Err(TaskError {
+                            message: format!("{opname}: unknown flavor {other:?}"),
+                        }
+                        .into());
+                    }
+                };
+                // The `'stack'` allocation passes no `track_allocation`.
+                track_allocation |= on_stack;
+                let ptr =
+                    match self
+                        .heap
+                        .malloc((**t).clone(), size, flavor, zero, track_allocation)
+                    {
+                        Ok(ptr) => ptr,
+                        // `op_malloc_varsize`: `except MemoryError:
+                        // self.make_llexception()`.
+                        Err(e) if size.is_some() && e.starts_with("MemoryError") => {
+                            self.make_llexception(opname, "MemoryError")?;
+                            nullptr((**t).clone()).map_err(|message| TaskError { message })?
+                        }
+                        Err(e) => {
+                            return Err(TaskError {
+                                message: format!("{opname}: {e}"),
+                            }
+                            .into());
+                        }
+                    };
+                if on_stack {
+                    self.alloca_objects.push(ptr.clone());
+                }
                 Ok(LLValue::Ptr(Box::new(ptr)))
+            }
+            "free" => {
+                let [LLValue::Ptr(p), LLValue::Const(ConstValue::Dict(flags))] = vals else {
+                    return Err(TaskError {
+                        message: "free: expected a pointer and the flags dict".to_string(),
+                    }
+                    .into());
+                };
+                let flavor = flags
+                    .get(&ConstValue::byte_str("flavor"))
+                    .and_then(ConstValue::as_byte_str);
+                if flavor != Some(b"raw") {
+                    return Err(TaskError {
+                        message: format!("free: the flavor must be raw, not {flavor:?}"),
+                    }
+                    .into());
+                }
+                let track_allocation = flags
+                    .get(&ConstValue::byte_str("track_allocation"))
+                    .is_none_or(|value| value.truthy() == Some(true));
+                self.heap
+                    .free(p, MallocFlavor::Raw, track_allocation)
+                    .map_err(|message| TaskError { message })?;
+                Ok(LLValue::Void)
             }
             "setfield" => {
                 let LLValue::Ptr(p) = &vals[0] else {
@@ -2169,14 +2253,19 @@ impl LLFrame {
                     },
                     _ => None,
                 };
+                if field_t == Some(LowLevelType::Void) {
+                    return Ok(LLValue::Void);
+                }
                 let stored = match &field_t {
                     Some(ty) => llvalue_to_lowlevel_for_store(&vals[2], ty, opname)?,
                     None => llvalue_to_lowlevel(&vals[2], opname)?,
                 };
                 let mut ptr = (**p).clone();
-                ptr.setattr(&field, stored).map_err(|e| TaskError {
-                    message: format!("{opname}: {e}"),
-                })?;
+                self.heap
+                    .setfield(&mut ptr, &field, stored)
+                    .map_err(|e| TaskError {
+                        message: format!("{opname}: {e}"),
+                    })?;
                 Ok(LLValue::Void)
             }
             "getsubstruct" => {
@@ -2241,21 +2330,29 @@ impl LLFrame {
                         .into());
                     }
                 };
+                if of == LowLevelType::Void {
+                    return Ok(LLValue::Void);
+                }
                 let mut ptr = (**p).clone();
-                ptr.setitem(index, llvalue_to_lowlevel_for_store(&vals[2], &of, opname)?)
+                let stored = llvalue_to_lowlevel_for_store(&vals[2], &of, opname)?;
+                self.heap
+                    .setarrayitem(&mut ptr, index, stored)
                     .map_err(|e| TaskError {
                         message: format!("{opname}: {e}"),
                     })?;
                 Ok(LLValue::Void)
             }
             "getfield" => self.op_getfield(vals),
-            "getarrayitem" => self.op_getarrayitem(vals),
+            // `getarrayitem_pure` is `ll_getitem_foldable_nonneg` inlined: the
+            // same read, foldable.
+            "getarrayitem" | "getarrayitem_pure" => self.op_getarrayitem(vals),
             "getarraysize" => self.op_getarraysize(vals),
             "length_of_simple_gcarray_from_opaque" => {
                 self.op_length_of_simple_gcarray_from_opaque(vals)
             }
             "cast_pointer" => return self.op_cast_pointer(vals),
             "cast_opaque_ptr" => return self.op_cast_opaque_ptr(vals),
+            "getinteriorarraysize" => self.op_getinteriorarraysize(vals),
             "getinteriorfield" => self.op_getinteriorfield(vals),
             "direct_call" => return self.op_direct_call(vals),
             "int_xor" => Ok(LLValue::Int(
@@ -2355,10 +2452,17 @@ impl LLFrame {
                 vals[0].as_f64(opname)? < vals[1].as_f64(opname)?,
             )),
             "float_is_true" => Ok(LLValue::Bool(vals[0].as_f64(opname)? != 0.0)),
-            "char_eq" | "unichar_eq" => {
+            // `get_primitive_op_src` `op_unichar_eq` requires two length-1
+            // unicode values.
+            "unichar_eq" => match (unichar_ord(&vals[0]), unichar_ord(&vals[1])) {
+                (Some(a), Some(b)) => Ok(LLValue::Bool(a == b)),
+                _ => Err(TaskError {
+                    message: format!("TypeError: {opname} expects two characters"),
+                }),
+            },
+            "char_eq" => {
                 // `get_primitive_op_src` `op_char_eq` raises `TypeError` unless
-                // both args are length-1 `str`; `op_unichar_eq` requires two
-                // length-1 unicode values.
+                // both args are length-1 `str`.
                 match (&vals[0], &vals[1]) {
                     (LLValue::Str(a), LLValue::Str(b))
                         if a.chars().count() == 1 && b.chars().count() == 1 =>
@@ -2370,7 +2474,13 @@ impl LLFrame {
                     }),
                 }
             }
-            "cast_char_to_int" | "cast_unichar_to_int" => {
+            "cast_unichar_to_int" => match unichar_ord(&vals[0]) {
+                Some(cp) => Ok(LLValue::Int(i64::from(cp))),
+                None => Err(TaskError {
+                    message: format!("{opname}: expected UniChar, got {:?}", vals[0]),
+                }),
+            },
+            "cast_char_to_int" => {
                 let LLValue::Str(s) = &vals[0] else {
                     return Err(TaskError {
                         message: format!("{opname}: expected Char, got {:?}", vals[0]),
@@ -2723,51 +2833,51 @@ impl LLFrame {
         Ok(LLValue::Ptr(Box::new(result)))
     }
 
-    /// `op_getinteriorfield` (`llinterp.py`): walk field names / indices.
-    fn op_getinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
-        checkptr_ll(&vals[0], "getinteriorfield")?;
-        let mut current = llvalue_to_lowlevel(&vals[0], "getinteriorfield")?;
+    /// Walk field names / indices from the pointer `vals[0]`: the loop
+    /// `op_getinteriorfield` (`llinterp.py`) and `op_getinteriorarraysize`
+    /// (`opimpl.py`) share.
+    fn walk_interior(vals: &[LLValue], opname: &str) -> Result<LowLevelValue, TaskError> {
+        checkptr_ll(&vals[0], opname)?;
+        let mut current = llvalue_to_lowlevel(&vals[0], opname)?;
         for offset in &vals[1..] {
             current = match offset {
                 LLValue::Int(i) => {
                     if *i < 0 {
                         return Err(TaskError {
-                            message: format!("getinteriorfield: negative index {i}"),
+                            message: format!("{opname}: negative index {i}"),
                         });
                     }
                     match current {
                         LowLevelValue::Ptr(p) => p.getitem(*i as usize).map_err(|e| TaskError {
-                            message: format!("getinteriorfield: {e}"),
+                            message: format!("{opname}: {e}"),
                         })?,
                         LowLevelValue::InteriorPtr(ip) => {
                             ip.getitem(*i as usize).map_err(|e| TaskError {
-                                message: format!("getinteriorfield: {e}"),
+                                message: format!("{opname}: {e}"),
                             })?
                         }
                         other => {
                             return Err(TaskError {
-                                message: format!(
-                                    "getinteriorfield: not an array at index: {other:?}"
-                                ),
+                                message: format!("{opname}: not an array at index: {other:?}"),
                             });
                         }
                     }
                 }
                 other => {
-                    let field = field_name(other, "getinteriorfield")?;
+                    let field = field_name(other, opname)?;
                     match current {
                         LowLevelValue::Ptr(p) => p.getattr(&field).map_err(|e| TaskError {
-                            message: format!("getinteriorfield: {e}"),
+                            message: format!("{opname}: {e}"),
                         })?,
                         LowLevelValue::InteriorPtr(ip) => {
                             ip.getattr(&field).map_err(|e| TaskError {
-                                message: format!("getinteriorfield: {e}"),
+                                message: format!("{opname}: {e}"),
                             })?
                         }
                         other => {
                             return Err(TaskError {
                                 message: format!(
-                                    "getinteriorfield: not a struct at field {field}: {other:?}"
+                                    "{opname}: not a struct at field {field}: {other:?}"
                                 ),
                             });
                         }
@@ -2775,6 +2885,26 @@ impl LLFrame {
                 }
             };
         }
+        Ok(current)
+    }
+
+    /// `op_getinteriorarraysize` (`opimpl.py`): `len(ob)`.
+    fn op_getinteriorarraysize(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        let opname = "getinteriorarraysize";
+        let len = match Self::walk_interior(vals, opname)? {
+            LowLevelValue::Ptr(p) => p.len(),
+            LowLevelValue::InteriorPtr(ip) => ip.len(),
+            other => Err(format!("not an array: {other:?}")),
+        };
+        let n = len.map_err(|e| TaskError {
+            message: format!("{opname}: {e}"),
+        })?;
+        Ok(LLValue::Int(n as i64))
+    }
+
+    /// `op_getinteriorfield` (`llinterp.py`).
+    fn op_getinteriorfield(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        let current = Self::walk_interior(vals, "getinteriorfield")?;
         // `LLFrame.op_getinteriorfield`: `assert not isinstance(ob, _interior_ptr)`
         // after walking offsets, before materialising the value.
         if matches!(current, LowLevelValue::InteriorPtr(_)) {
@@ -3108,6 +3238,21 @@ fn chr_from_i128(v: i128) -> Result<LLValue, TaskError> {
     Ok(LLValue::Str((v as u8 as char).to_string()))
 }
 
+/// `ord` of a one-character unicode value.
+fn unichar_ord(value: &LLValue) -> Option<u32> {
+    match value {
+        LLValue::Str(s) | LLValue::Const(ConstValue::UniStr(s)) => {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            chars.next().is_none().then_some(u32::from(c))
+        }
+        LLValue::Const(ConstValue::UniChar(cp)) => Some(*cp),
+        _ => None,
+    }
+}
+
+/// `unichr`. A surrogate has no one-character `String`, so it stays a
+/// `ConstValue::UniChar`.
 fn unichr_from_i128(v: i128) -> Result<LLValue, TaskError> {
     if !(0..=0x10_FFFF).contains(&v) {
         return Err(TaskError {
@@ -3117,11 +3262,7 @@ fn unichr_from_i128(v: i128) -> Result<LLValue, TaskError> {
     let cp = v as u32;
     match char::from_u32(cp) {
         Some(ch) => Ok(LLValue::Str(ch.to_string())),
-        None => Err(TaskError {
-            message: format!(
-                "cast_primitive: UniChar carrier cannot hold surrogate code point 0x{cp:X}"
-            ),
-        }),
+        None => Ok(LLValue::Const(ConstValue::UniChar(cp))),
     }
 }
 
@@ -3240,6 +3381,9 @@ fn cast_primitive(
                     message: format!("{opname}: empty char"),
                 })?;
                 u32::from(ch) as i128
+            }
+            LLValue::Const(ConstValue::UniChar(cp)) if *ORIG == LowLevelType::UniChar => {
+                i128::from(*cp)
             }
             LLValue::Const(ConstValue::ByteStr(b)) if *ORIG == LowLevelType::Char => {
                 let byte = b.first().copied().ok_or_else(|| TaskError {
@@ -4094,11 +4238,7 @@ mod tests {
                 char_array.clone(),
             ))))
         };
-        let flavor_c = || {
-            Hlvalue::Constant(FlowConstant::new(ConstValue::Dict(std::sync::Arc::new(
-                indexmap::IndexMap::new(),
-            ))))
-        };
+        let flavor_c = || crate::translator::rtyper::rmodel::gc_flavor_const().expect("gc flavor");
         let int_c = |n: i64| Hlvalue::Constant(FlowConstant::new(ConstValue::Int(n)));
 
         let arr = Variable::named("arr");
@@ -4149,6 +4289,127 @@ mod tests {
                 other => panic!("expected Char at {idx}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn allocations_and_writes_go_through_the_interpreter_heap() {
+        struct RecordingHeap(RefCell<Vec<&'static str>>);
+        #[allow(non_snake_case)]
+        impl Heap for RecordingHeap {
+            fn malloc(
+                &self,
+                T: LowLevelType,
+                n: Option<usize>,
+                flavor: MallocFlavor,
+                zero: bool,
+                track_allocation: bool,
+            ) -> Result<_ptr, String> {
+                self.0.borrow_mut().push("malloc");
+                LLHeap.malloc(T, n, flavor, zero, track_allocation)
+            }
+            fn free(
+                &self,
+                p: &_ptr,
+                flavor: MallocFlavor,
+                track_allocation: bool,
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("free");
+                LLHeap.free(p, flavor, track_allocation)
+            }
+            fn setfield(
+                &self,
+                p: &mut _ptr,
+                field_name: &str,
+                newvalue: LowLevelValue,
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("setfield");
+                LLHeap.setfield(p, field_name, newvalue)
+            }
+            fn setarrayitem(
+                &self,
+                p: &mut _ptr,
+                index: usize,
+                newvalue: LowLevelValue,
+            ) -> Result<(), String> {
+                self.0.borrow_mut().push("setarrayitem");
+                LLHeap.setarrayitem(p, index, newvalue)
+            }
+        }
+
+        let heap = Rc::new(RecordingHeap(RefCell::new(Vec::new())));
+        let mut interp = LLInterpreter::new(fixture_typer(), false, None);
+        interp.heap = heap.clone();
+        let interp = Rc::new(interp);
+        let graph = Rc::new(RefCell::new(FunctionGraph::new(
+            "heap",
+            Block::shared(vec![]),
+        )));
+        let mut frame = LLFrame::new(graph, Vec::new(), interp);
+        let type_c = |t| LLValue::Const(ConstValue::LowLevelType(Box::new(t)));
+        let flags = |flavor| {
+            let flags = indexmap::IndexMap::from([(
+                ConstValue::byte_str("flavor"),
+                ConstValue::byte_str(flavor),
+            )]);
+            LLValue::Const(ConstValue::Dict(std::sync::Arc::new(flags)))
+        };
+        let struct_t = LowLevelType::Struct(Box::new(Struct::new(
+            "S",
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                ("v".into(), LowLevelType::Void),
+            ],
+        )));
+        let array_t = LowLevelType::Array(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Array::gc(LowLevelType::Signed),
+        ));
+
+        let p = frame
+            .getoperationhandler("malloc", &[type_c(struct_t.clone()), flags("stack")], None)
+            .expect("malloc");
+        let field = LLValue::Const(ConstValue::byte_str("x"));
+        frame
+            .getoperationhandler("setfield", &[p.clone(), field, LLValue::Int(1)], None)
+            .expect("setfield");
+        // A store into a `Void` field does not reach the heap.
+        let field = LLValue::Const(ConstValue::byte_str("v"));
+        frame
+            .getoperationhandler("setfield", &[p, field, LLValue::Int(1)], None)
+            .expect("setfield of a Void field");
+        let a = frame
+            .getoperationhandler(
+                "malloc_varsize",
+                &[type_c(array_t), flags("gc"), LLValue::Int(2)],
+                None,
+            )
+            .expect("malloc_varsize");
+        frame
+            .getoperationhandler("setarrayitem", &[a, LLValue::Int(0), LLValue::Int(1)], None)
+            .expect("setarrayitem");
+        let raw = frame
+            .getoperationhandler("malloc", &[type_c(struct_t), flags("raw")], None)
+            .expect("malloc");
+        let free = |frame: &mut LLFrame, p: &LLValue, flavor| {
+            frame.getoperationhandler("free", &[p.clone(), flags(flavor)], None)
+        };
+        assert!(free(&mut frame, &raw, "gc").is_err());
+        free(&mut frame, &raw, "raw").expect("free");
+        let LLValue::Ptr(raw) = &raw else {
+            panic!("malloc returns a pointer");
+        };
+        assert_eq!(raw._was_freed(), Ok(true));
+        assert_eq!(
+            *heap.0.borrow(),
+            [
+                "malloc",
+                "setfield",
+                "malloc",
+                "setarrayitem",
+                "malloc",
+                "free"
+            ]
+        );
+        frame.free_alloca_objects().expect("free");
     }
 
     #[test]
@@ -4506,6 +4767,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
         )
     }
@@ -4936,7 +5198,7 @@ mod tests {
         }
     }
 
-    fn pending_overflow_name(frame: &LLFrame) -> Option<String> {
+    fn pending_exception_name(frame: &LLFrame) -> Option<String> {
         match &frame.pending_exception {
             Some((etype, _)) => find_exception(etype)
                 .ok()
@@ -4951,13 +5213,13 @@ mod tests {
             other => panic!("expected Ptr/Ptr pending_exception, got {other:?}"),
         }
         assert_eq!(
-            pending_overflow_name(frame).as_deref(),
+            pending_exception_name(frame).as_deref(),
             Some("OverflowError")
         );
     }
 
     #[test]
-    fn int_add_ovf_returns_sum_and_raises_overflowerror() {
+    fn ovf_and_malloc_varsize_operations_raise_ll_exceptions() {
         // `LLFrame.op_int_add_ovf`: ovfcheck(x + y); OverflowError becomes
         // pending_exception via `make_llexception`. Keep the annotator
         // alive: `RPythonTyper` holds only a Weak to it.
@@ -5026,6 +5288,32 @@ mod tests {
             .expect("int_mul_ovf overflow");
         assert_eq!(mul, LLValue::Int(0));
         assert_pending_overflowerror_ptrs(&frame);
+
+        // `LLFrame.op_malloc_varsize`: `except MemoryError:
+        // self.make_llexception()`.
+        frame.pending_exception = None;
+        let array = LowLevelType::Array(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Array::gc(LowLevelType::Char),
+        ));
+        let Ok(Hlvalue::Constant(flags)) = crate::translator::rtyper::rmodel::gc_flavor_const()
+        else {
+            panic!("the flags of a gc malloc");
+        };
+        frame
+            .getoperationhandler(
+                "malloc_varsize",
+                &[
+                    LLValue::Const(ConstValue::LowLevelType(Box::new(array))),
+                    LLValue::Const(flags.value),
+                    LLValue::Int((1 << 30) + 1),
+                ],
+                None,
+            )
+            .expect("malloc_varsize raises MemoryError");
+        assert_eq!(
+            pending_exception_name(&frame).as_deref(),
+            Some("MemoryError")
+        );
 
         CURRENT_INTERPRETER.with(|cell| {
             *cell.borrow_mut() = prior;
@@ -5244,7 +5532,11 @@ mod tests {
 
     fn graphless(name: &str, args: Vec<LowLevelType>, result: LowLevelType) -> _ptr {
         functionptr(
-            FuncType { args, result },
+            FuncType {
+                args,
+                result,
+                _id: Default::default(),
+            },
             name,
             None,
             Some(name.to_string()),
@@ -5505,6 +5797,7 @@ mod tests {
         let arity_ft = FuncType {
             args: vec![],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let arity_ptr = functionptr_for_graph_with_type(&graph, arity_ft);
         let arity_err = eval_funcptr(&arity_ptr, &[]).expect_err("arity mismatch");
@@ -5522,6 +5815,7 @@ mod tests {
         let type_ft = FuncType {
             args: vec![LowLevelType::Float, LowLevelType::Float],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let type_ptr = functionptr_for_graph_with_type(&graph, type_ft);
         let type_err = eval_funcptr(
@@ -5571,6 +5865,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Unsigned],
             result: LowLevelType::Unsigned,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         let out = eval_funcptr(&ptr, &[LowLevelValue::Unsigned(7)]).expect("unsigned identity");
@@ -5617,6 +5912,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::SingleFloat],
             result: LowLevelType::SingleFloat,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         let interp = Rc::new(LLInterpreter::new(fixture_typer(), false, None));
@@ -6472,6 +6768,7 @@ mod tests {
         let tgt = LowLevelType::Func(Box::new(FuncType {
             args: vec![],
             result: LowLevelType::Void,
+            _id: Default::default(),
         }));
         let err = super::cast_primitive(&tgt, None, &LLValue::Int(1), "cast_primitive")
             .expect_err("non-Primitive TGT");
@@ -6672,18 +6969,17 @@ mod tests {
             LLValue::UInt128(u128::MAX)
         );
 
-        let err = run(
+        // A surrogate is a valid UniChar, and `ord` reads it back.
+        let surrogate = run(
             LowLevelType::Signed,
             LowLevelType::UniChar,
             LLValue::Int(0xD800),
         )
-        .expect_err("UniChar surrogate");
-        assert!(
-            err.message.contains(
-                "cast_primitive: UniChar carrier cannot hold surrogate code point 0xD800"
-            ),
-            "{}",
-            err.message
+        .unwrap();
+        assert_eq!(surrogate, LLValue::Const(ConstValue::UniChar(0xD800)));
+        assert_eq!(
+            run(LowLevelType::UniChar, LowLevelType::Signed, surrogate).unwrap(),
+            LLValue::Int(0xD800)
         );
     }
 
@@ -7031,6 +7327,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::SignedLongLongLong,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         let out = eval_funcptr(&ptr, &[LowLevelValue::Signed(1)]).expect("cast to 128-bit");

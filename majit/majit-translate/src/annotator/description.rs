@@ -1192,11 +1192,10 @@ pub struct FunctionDesc {
     /// vector of [`ParamType`] is consumed by
     /// [`super::signature::enforce_signature_args`].
     pub(crate) annsignature: Option<Rc<AnnSignature>>,
-    /// Upstream `self.pyobj._annenforceargs_` (description.py).
-    /// Carried directly on FunctionDesc for the same reason as
-    /// [`Self::annsignature`]. `Some(sig)` means an `@enforceargs(...)`
-    /// decoration was applied and `normalize_args` should invoke it.
-    pub annenforceargs: Option<Rc<super::signature::Sig>>,
+    /// The `Sig` that the first `normalize_args` stores back in
+    /// `self.pyobj._annenforceargs_`. Host functions are shared between
+    /// threads and annotations are not, so the desc keeps it.
+    enforceargs: std::cell::OnceCell<super::signature::Sig>,
     /// CallRegistry keys that name this desc: FunDecl identity and
     /// harvest aliases of the same funcobj (`bookkeeper.py
     /// Bookkeeper.getdesc` of the function object). Empty when the
@@ -1260,7 +1259,7 @@ impl FunctionDesc {
             lift_error: RefCell::new(None),
             source_graph: RefCell::new(None),
             annsignature: None,
-            annenforceargs: None,
+            enforceargs: std::cell::OnceCell::new(),
             funcobj_keys: Vec::new(),
         }
     }
@@ -1894,7 +1893,7 @@ impl FunctionDesc {
     /// (description.py).
     ///
     /// Honours `@enforceargs` and `@signature(...)` decorators carried
-    /// via [`Self::annenforceargs`] / [`Self::annsignature`]. Upstream
+    /// via `self.pyobj._annenforceargs_` / [`Self::annsignature`]. Upstream
     /// raises on having both simultaneously; the Rust port returns
     /// `AnnotatorError` with the same message.
     ///
@@ -1907,7 +1906,12 @@ impl FunctionDesc {
     /// access point (panicking on `None` to mirror upstream's
     /// `inputs_s[i].knowntype` AttributeError surface).
     pub fn normalize_args(&self, inputs_s: &mut [Option<SomeValue>]) -> Result<(), AnnotatorError> {
-        let enforceargs = self.annenforceargs.clone();
+        let enforceargs = self
+            .base
+            .pyobj
+            .as_ref()
+            .and_then(|pyobj| pyobj.user_function())
+            .and_then(|func| func._annenforceargs_.as_ref()?.truthy());
         let signature = self.annsignature.clone();
         if enforceargs.is_some() && signature.is_some() {
             return Err(AnnotatorError::new(format!(
@@ -1938,9 +1942,12 @@ impl FunctionDesc {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(sig) = enforceargs {
-            // upstream: `enforceargs(self, inputs_s)` — Sig.__call__
-            // (signature.py:113-147).
+        if let Some(types) = enforceargs {
+            // `enforceargs = Sig(*enforceargs)`, then `enforceargs(self, inputs_s)`.
+            let sig = self.enforceargs.get_or_init(|| {
+                let argtypes = types.iter().map(super::signature::EnforcedArg::argtype);
+                super::signature::Sig::new(argtypes.collect())
+            });
             sig.call(&self.name, &self.base.bookkeeper, &mut concrete)
                 .map_err(|e| -> AnnotatorError { e.into() })?;
         } else if let Some(sig) = signature {
@@ -3166,16 +3173,20 @@ impl FrozenDesc {
     }
 
     /// A frozen description for a non-HostObject prebuilt constant.
-    /// `Repr._freeze_` is true and has no attributes; attribute reads
-    /// miss. `const_value` is upstream `FrozenDesc.pyobj`.
+    /// `const_value` is upstream `FrozenDesc.pyobj`, the object the default
+    /// `lambda attr: getattr(pyobj, attr)` reads.
     pub fn prebuilt(bookkeeper: Rc<Bookkeeper>, const_value: ConstValue) -> Self {
+        let pyobj = const_value.clone();
         FrozenDesc {
             base: Desc::new(bookkeeper, None),
             attrcache: RefCell::new(HashMap::new()),
             knowntype: None,
             const_value: Some(const_value),
-            _read_attribute: Box::new(|_attr: &str| {
-                Err(crate::flowspace::model::HostGetAttrError::Missing)
+            _read_attribute: Box::new(move |attr: &str| {
+                match crate::flowspace::model::const_runtime_getattr(&pyobj, attr) {
+                    Ok(Some(value)) => Ok(value),
+                    _ => Err(crate::flowspace::model::HostGetAttrError::Missing),
+                }
             }),
         }
     }
@@ -6298,8 +6309,12 @@ mod tests {
     #[test]
     fn function_desc_normalize_args_rejects_both_enforceargs_and_signature() {
         let bk = bk();
-        let mut fd = FunctionDesc::new(bk.clone(), None, "f", int_sig(&["a"]), None, None);
-        fd.annenforceargs = Some(Rc::new(super::super::signature::Sig::new(Vec::new())));
+        let source =
+            crate::tool::sourcetools::SourceModule::new("f", "f.py", "def f(a):\n    return a\n");
+        let func = source.def("f", |func| {
+            func._annenforceargs_ = Some(vec![ConstValue::None.into()].into());
+        });
+        let mut fd = FunctionDesc::new(bk.clone(), Some(func), "f", int_sig(&["a"]), None, None);
         fd.annsignature = Some(Rc::new(AnnSignature {
             params: Vec::new(),
             result: ParamType::Marker(super::super::signature::TypeMarker::AnyType),
@@ -6311,6 +6326,41 @@ mod tests {
                 .unwrap_or_default()
                 .contains("signature and enforceargs")
         );
+
+        // Every call returns the one annotation object of the function.
+        let func = source.def("f", |func| {
+            let s_list = || {
+                let listdef = ListDef::new(None, SomeValue::Impossible, false, false);
+                super::super::signature::AnnotationSpec::Already(Box::new(SomeValue::List(
+                    SomeList::new(listdef),
+                )))
+            };
+            let spec = super::super::signature::EnforcedArg::Spec(std::sync::Arc::new(s_list));
+            func._annenforceargs_ = Some(vec![spec].into());
+        });
+        let fd = FunctionDesc::new(bk, Some(func), "f", int_sig(&["a"]), None, None);
+        let normalized = || {
+            let mut inputs = vec![Some(SomeValue::Impossible)];
+            fd.normalize_args(&mut inputs).unwrap();
+            let Some(SomeValue::List(s_list)) = inputs.remove(0) else {
+                panic!("a list annotation");
+            };
+            s_list.listdef
+        };
+        assert!(normalized().same_as(&normalized()));
+
+        // `if enforceargs:` is false for `()` and true for `Sig()`, which
+        // takes no argument.
+        use super::super::signature::EnforceArgs;
+        for (enforceargs, accepted) in [
+            (EnforceArgs::Types(vec![]), true),
+            (EnforceArgs::Sig(vec![]), false),
+        ] {
+            let func = source.def("f", |func| func._annenforceargs_ = Some(enforceargs));
+            let fd = FunctionDesc::new(self::bk(), Some(func), "f", int_sig(&["a"]), None, None);
+            let mut inputs = vec![Some(SomeValue::Impossible)];
+            assert_eq!(fd.normalize_args(&mut inputs).is_ok(), accepted);
+        }
     }
 
     // MethodDesc + FrozenDesc + MethodOfFrozenDesc (commit 3)

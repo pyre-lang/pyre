@@ -5,10 +5,14 @@
 //! `types.CodeType`, frame locals, and `exec`. The Rust host model does
 //! not execute Python source, so this module ports the same observable
 //! helper surface onto `GraphFunc` / `HostObject` where the surrounding
-//! translator can carry equivalent metadata.
+//! translator can carry equivalent metadata. [`SourceModule`] compiles
+//! RPython source and binds its `def`s one by one.
 
-use crate::flowspace::bytecode::{CoFlags, HostCode};
-use crate::flowspace::model::{Constant, GraphFunc, HostObject};
+use rustpython_compiler_core::bytecode::oparg::CommonConstant;
+
+use crate::flowspace::bytecode::{CoFlags, ConstantData, HostCode, Instruction, MakeFunctionFlag};
+use crate::flowspace::flowcontext::FlowContext;
+use crate::flowspace::model::{ConstValue, Constant, GraphFunc, HostObject, ModuleDict};
 
 /// RPython `sourcetools.render_docstr(func, indent_str='',
 /// closing_str='')` (`sourcetools.py`), specialised to an
@@ -175,19 +179,13 @@ pub fn func_with_new_name(
 /// post-construction `f.__module__ = globals.get('__name__')` rule
 /// (`Objects/funcobject.c:func_new_impl`).
 fn module_from_globals(globals: &Constant) -> Option<String> {
-    let dict = match &globals.value {
-        crate::flowspace::model::ConstValue::Dict(d) => d,
-        _ => return None,
-    };
-    use crate::flowspace::model::ConstValue;
     let key_uni = ConstValue::UniStr("__name__".to_string());
-    let key_byte = ConstValue::ByteStr(b"__name__".to_vec());
-    let entry = dict.get(&key_uni).or_else(|| dict.get(&key_byte))?;
-    match entry {
-        ConstValue::UniStr(s) => Some(s.clone()),
-        ConstValue::ByteStr(b) => std::str::from_utf8(b).ok().map(str::to_string),
-        _ => None,
-    }
+    let entry = globals
+        .value
+        .dict_items()
+        .and_then(|dict| dict.get(&key_uni).cloned())
+        .or_else(|| globals.value.globals_get("__name__").ok().flatten())?;
+    entry.as_text().map(str::to_string)
 }
 
 /// Host-object counterpart for callers that still hold a Python
@@ -196,10 +194,224 @@ pub fn host_func_with_new_name(func: &HostObject, newname: &str) -> Option<HostO
     func.renamed_user_function(newname)
 }
 
+/// A module of RPython source whose `def` statements are executed on
+/// request. Decorators and every other module-level statement are the
+/// caller's: it binds their results with [`SourceModule::bind`].
+///
+/// The module dict and the functions in it own each other, and nothing
+/// collects that cycle: a source module lives until the process ends, as one
+/// in `sys.modules` does. Create one per source file, in a `static`.
+pub struct SourceModule {
+    filename: String,
+    /// Each function's code and `__defaults__`.
+    defs: Vec<(HostCode, Vec<Constant>)>,
+    /// The module object; its dict is the functions' `__globals__`.
+    module: HostObject,
+}
+
+impl SourceModule {
+    /// Compile `source`. The text is a compile-time constant of this crate,
+    /// so a syntax error is a bug here.
+    pub fn new(name: &str, filename: &str, source: &str) -> Self {
+        let code = rustpython_compiler::compile(
+            source,
+            rustpython_compiler::Mode::Exec,
+            filename,
+            Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{filename}: {e}"));
+        let module = SourceModule {
+            filename: filename.to_string(),
+            defs: Self::functions(&HostCode::from_code(&code))
+                .unwrap_or_else(|e| panic!("{filename}: {e}")),
+            module: HostObject::new_module(name),
+        };
+        module.bind("__name__", ConstValue::byte_str(name));
+        module
+    }
+
+    /// The functions the module's `def` statements make. A default value is
+    /// a constant expression.
+    fn functions(module: &HostCode) -> Result<Vec<(HostCode, Vec<Constant>)>, String> {
+        enum Value {
+            Const(ConstValue),
+            Code(HostCode),
+            Function(HostCode, Vec<Constant>),
+        }
+        let mut functions = Vec::new();
+        let mut stack = Vec::new();
+        let mut offset = 0;
+        loop {
+            let (next, instruction, oparg) = module.read(offset).map_err(|e| format!("{e:?}"))?;
+            offset = next;
+            match instruction.deoptimize() {
+                Instruction::Resume { .. } | Instruction::Cache | Instruction::Nop => {}
+                Instruction::LoadConst { .. } => stack.push(match &module.consts[oparg as usize] {
+                    ConstantData::Code { code } => Value::Code(HostCode::from_code(code)),
+                    constant => Value::Const(
+                        FlowContext::host_const_value(constant).map_err(|e| format!("{e:?}"))?,
+                    ),
+                }),
+                Instruction::LoadSmallInt { .. } => {
+                    stack.push(Value::Const(ConstValue::Int(i64::from(oparg))));
+                }
+                Instruction::LoadCommonConstant { .. } => {
+                    stack.push(Value::Const(match CommonConstant::try_from(oparg) {
+                        Ok(CommonConstant::None) => ConstValue::None,
+                        Ok(CommonConstant::True) => ConstValue::Bool(true),
+                        Ok(CommonConstant::False) => ConstValue::Bool(false),
+                        Ok(CommonConstant::MinusOne) => ConstValue::Int(-1),
+                        _ => return Err(format!("LOAD_COMMON_CONSTANT {oparg}")),
+                    }));
+                }
+                Instruction::BuildTuple { .. } => {
+                    let items = stack
+                        .split_off(stack.len() - oparg as usize)
+                        .into_iter()
+                        .map(|item| match item {
+                            Value::Const(value) => Ok(value),
+                            _ => Err("a default value is not a constant"),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    stack.push(Value::Const(ConstValue::Tuple(items)));
+                }
+                Instruction::MakeFunction => match stack.pop() {
+                    Some(Value::Code(code)) => stack.push(Value::Function(code, Vec::new())),
+                    _ => return Err("MAKE_FUNCTION without a code object".to_string()),
+                },
+                Instruction::SetFunctionAttribute { .. }
+                    if oparg == u32::from(MakeFunctionFlag::Defaults) =>
+                {
+                    let (Some(Value::Function(code, _)), Some(Value::Const(defaults))) =
+                        (stack.pop(), stack.pop())
+                    else {
+                        return Err("SET_FUNCTION_ATTRIBUTE without a function".to_string());
+                    };
+                    let ConstValue::Tuple(defaults) = defaults else {
+                        return Err("__defaults__ is not a tuple".to_string());
+                    };
+                    let defaults = defaults.into_iter().map(Constant::new).collect();
+                    stack.push(Value::Function(code, defaults));
+                }
+                Instruction::StoreName { .. } => match stack.pop() {
+                    Some(Value::Function(code, defaults)) => functions.push((code, defaults)),
+                    _ => return Err("a module-level statement is not a `def`".to_string()),
+                },
+                Instruction::ReturnValue => return Ok(functions),
+                other => return Err(format!("unsupported module-level {other:?}")),
+            }
+        }
+    }
+
+    /// `name = value` at module level.
+    pub fn bind(&self, name: &str, value: ConstValue) {
+        self.globals().set(name, value);
+    }
+
+    /// The module object.
+    pub fn module(&self) -> &HostObject {
+        &self.module
+    }
+
+    fn globals(&self) -> &ModuleDict {
+        self.module.module_dict().expect("a module")
+    }
+
+    /// Execute `def name(...)`; `decorate` sets the function's attributes. A
+    /// repeated definition rebinds the name, so the last one counts.
+    pub fn def(&self, name: &str, decorate: impl FnOnce(&mut GraphFunc)) -> HostObject {
+        let (code, defaults) = self
+            .defs
+            .iter()
+            .rfind(|(code, _)| code.co_name == name)
+            .unwrap_or_else(|| panic!("{}: no `def {name}`", self.filename))
+            .clone();
+        let globals = Constant::new(ConstValue::ModuleDict(self.globals().clone()));
+        let mut func = GraphFunc::from_host_code(code, globals, defaults);
+        decorate(&mut func);
+        let func = HostObject::new_user_function(func);
+        self.bind(name, ConstValue::HostObject(func.clone()));
+        func
+    }
+
+    /// `newname = decorate(func_with_new_name(func, newname))`.
+    pub fn bind_copy(
+        &self,
+        func: &HostObject,
+        newname: &str,
+        decorate: impl FnOnce(&mut GraphFunc),
+    ) {
+        let func = func.user_function().expect("a function");
+        let mut copy = func_with_new_name(func, newname, None);
+        decorate(&mut copy);
+        let copy = HostObject::new_user_function(copy);
+        self.bind(newname, ConstValue::HostObject(copy));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::flowspace::model::{ConstValue, Constant};
+
+    #[test]
+    fn the_last_of_repeated_definitions_counts() {
+        let source = "def f(a):\n    return a\ndef f(a, b=2):\n    return b\n";
+        let f = SourceModule::new("m", "m.py", source).def("f", |_| ());
+        assert_eq!(
+            f.user_function().expect("f is a function").defaults.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn source_functions_share_the_module_dict_and_keep_their_defaults() {
+        let module = SourceModule::new(
+            "m",
+            "m.py",
+            "def f(a, b=False, c=3):\n    return g(a)\ndef g(x):\n    return g(x)\n",
+        );
+        let f = module.def("f", |_| ());
+        let g = module.def("g", |_| ());
+        let f = f.user_function().expect("f is a function");
+        assert_eq!(
+            f.defaults.iter().map(|c| &c.value).collect::<Vec<_>>(),
+            [&ConstValue::Bool(false), &ConstValue::Int(3)]
+        );
+        assert_eq!(f.module.as_deref(), Some("m"));
+        // `f` sees the later definition, `g` itself, and a rebinding.
+        for func in [f, g.user_function().expect("g is a function")] {
+            assert_eq!(
+                func.live_globals().globals_get("g"),
+                Ok(Some(ConstValue::HostObject(g.clone())))
+            );
+        }
+        assert_eq!(module.module().module_get("g"), Some(g));
+        // A globals value that was read before is the same dict.
+        let globals = f.live_globals();
+        module.bind("g", ConstValue::Int(1));
+        assert_eq!(globals.globals_get("g"), Ok(Some(ConstValue::Int(1))));
+        assert_eq!(
+            Constant::new(globals),
+            Constant::new(f.live_globals()),
+            "one dict object"
+        );
+        // `func_with_new_name(func, newname, globals)` reads the new dict.
+        let other = Constant::new(ConstValue::Dict(std::sync::Arc::new(
+            [
+                (ConstValue::byte_str("__name__"), ConstValue::byte_str("n")),
+                (ConstValue::byte_str("g"), ConstValue::Int(2)),
+            ]
+            .into_iter()
+            .collect(),
+        )));
+        let copy = func_with_new_name(f, "h", Some(&other));
+        assert_eq!(
+            copy.live_globals().globals_get("g"),
+            Ok(Some(ConstValue::Int(2)))
+        );
+        assert_eq!(copy.module.as_deref(), Some("n"));
+    }
 
     #[test]
     fn alphanumeric_passes_through() {

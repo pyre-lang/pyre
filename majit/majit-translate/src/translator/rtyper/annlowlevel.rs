@@ -33,11 +33,9 @@
 //!
 //! The items whose callable bodies are still scheduled as follow-ups:
 //!
-//! * `LLStrEntry.compute_result_annotation` for `str` (`llstr`,
-//!   `annlowlevel.py`) is ported. `LLStrEntry.specialize_call` is
-//!   `rtype_llstr`. The interpreter-level `llstr` body
-//!   (`StringEntryHelper::call`, `mallocstr`) and the unicode pair
-//!   (`llunicode` / `hlunicode`) still return the pending error.
+//! * The interpreter-level bodies of `hlstr`, `llstr`, `hlunicode` and
+//!   `llunicode` (`StringEntryHelper::call`) return the pending error; their
+//!   `HLStrEntry` / `LLStrEntry` are complete.
 //!   A `STRPTR` field `getattr` stays `SomePtr` (`lltype.py`
 //!   `SomePtr.getattr`); the mix-level load is `hlstr` (`HLStrEntry`).
 //! * The pointer-cast helper surfaces are present below, but their
@@ -88,7 +86,9 @@ use std::sync::Arc;
 use crate::annotator::annrpython::RPythonAnnotator;
 use crate::annotator::bookkeeper::{self, EmulatedPbcCallKey};
 use crate::annotator::description::{FunctionDesc, GraphCacheKey};
-use crate::annotator::model::{SomeObjectTrait, SomePtr, SomeValue, not_const};
+use crate::annotator::model::{
+    SomeObjectTrait, SomePtr, SomeString, SomeUnicodeString, SomeValue, not_const,
+};
 use crate::annotator::policy::{
     AnnotatorPolicy, PolicyError, PolicyHandle, PolicyOps, Specializer,
     parse_specializer_directive, specializer_from_normalized,
@@ -102,6 +102,7 @@ use super::llannotation::{annotation_to_lltype, lltype_to_annotation};
 use super::lltypesystem::lltype::{
     self, _ptr, DelayedPointer, FuncType, LowLevelType, Ptr, PtrTarget,
 };
+use super::rbuiltin::BuiltinTyperFn;
 use super::rmodel::Repr;
 use super::rmodel::{RTypeResult, inputconst_from_lltype};
 use super::rpbc::FunctionRepr;
@@ -215,7 +216,7 @@ fn lowlevel_attr_from_ptrtarget(t: &PtrTarget, attr: &str) -> Result<LowLevelTyp
 
 pub fn placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
     match s {
-        "self" => Ok(SigArgType::DynamicCallable(Rc::new(|inputcells| {
+        "self" => Ok(SigArgType::DynamicCallable(Arc::new(|inputcells| {
             let Some(s_self) = inputcells.first() else {
                 return Err(signature_error("placeholder_sigarg('self'): missing self"));
             };
@@ -231,7 +232,7 @@ pub fn placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
         )),
         _ if s.chars().all(|c| c.is_ascii_lowercase()) => {
             let attr = s.to_ascii_uppercase();
-            Ok(SigArgType::DynamicCallable(Rc::new(move |inputcells| {
+            Ok(SigArgType::DynamicCallable(Arc::new(move |inputcells| {
                 let Some(s_self) = inputcells.first() else {
                     return Err(signature_error(format!(
                         "placeholder_sigarg({attr:?}): missing self"
@@ -255,7 +256,7 @@ pub fn placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
 
 pub fn typemeth_placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
     match s {
-        "SELF" => Ok(SigArgType::DynamicCallable(Rc::new(|inputcells| {
+        "SELF" => Ok(SigArgType::DynamicCallable(Arc::new(|inputcells| {
             let Some(s_type) = inputcells.first() else {
                 return Err(signature_error(
                     "typemeth_placeholder_sigarg('SELF'): missing SELF",
@@ -270,7 +271,7 @@ pub fn typemeth_placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
                 ))),
             }
         }))),
-        "self" => Ok(SigArgType::DynamicCallable(Rc::new(|inputcells| {
+        "self" => Ok(SigArgType::DynamicCallable(Arc::new(|inputcells| {
             let Some(s_type) = inputcells.first() else {
                 return Err(signature_error(
                     "typemeth_placeholder_sigarg('self'): missing SELF",
@@ -290,7 +291,7 @@ pub fn typemeth_placeholder_sigarg(s: &str) -> Result<SigArgType, TyperError> {
         }))),
         _ if s.chars().all(|c| c.is_ascii_lowercase()) => {
             let attr = s.to_ascii_uppercase();
-            Ok(SigArgType::DynamicCallable(Rc::new(move |inputcells| {
+            Ok(SigArgType::DynamicCallable(Arc::new(move |inputcells| {
                 let Some(s_type) = inputcells.first() else {
                     return Err(signature_error(format!(
                         "typemeth_placeholder_sigarg({attr:?}): missing SELF"
@@ -952,6 +953,7 @@ pub fn llhelper_args(f: &HostObject, ARGS: Vec<LowLevelType>, RESULT: LowLevelTy
             TO: PtrTarget::Func(FuncType {
                 args: ARGS,
                 result: RESULT,
+                _id: Default::default(),
             }),
         },
         f,
@@ -1364,7 +1366,11 @@ impl MixLevelHelperAnnotator {
                 .getdelayedrepr(&s_result, false)?
                 .lowleveltype()
                 .clone();
-            Some(LowLevelType::Func(Box::new(FuncType { args, result })))
+            Some(LowLevelType::Func(Box::new(FuncType {
+                args,
+                result,
+                _id: Default::default(),
+            })))
         } else {
             None
         };
@@ -1916,19 +1922,45 @@ pub struct LLStrEntry {
     pub helper: StringEntryHelper,
 }
 
+impl HLStrEntry {
+    /// `HLStrEntry.compute_result_annotation` (`annlowlevel.py`): a string of
+    /// `strtype` that can be `None`. The argument is not read.
+    pub fn compute_result_annotation(&self, _s_ll_str: &Option<SomeValue>) -> SomeValue {
+        match self.helper.strtype {
+            StringEntryType::Str => SomeValue::String(SomeString::new(true, false)),
+            StringEntryType::Unicode => {
+                SomeValue::UnicodeString(SomeUnicodeString::new(true, false))
+            }
+        }
+    }
+
+    /// `HLStrEntry.specialize_call`.
+    pub fn specialize_call(&self) -> BuiltinTyperFn {
+        super::rbuiltin::rtype_hlstr
+    }
+}
+
 impl LLStrEntry {
     /// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`).
     ///
     /// `str` returns `lltype_to_annotation(Ptr(STR))`, `unicode`
-    /// returns `lltype_to_annotation(Ptr(UNICODE))`.
-    /// `specialize_call` is `rtype_llstr`.
-    pub fn compute_result_annotation(&self, _s_str: &SomeValue) -> SomeValue {
+    /// returns `lltype_to_annotation(Ptr(UNICODE))`. The argument is not
+    /// read.
+    pub fn compute_result_annotation(&self, _s_str: &Option<SomeValue>) -> SomeValue {
         use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, UNICODEPTR};
         let ptr = match self.helper.strtype {
             StringEntryType::Str => STRPTR.clone(),
             StringEntryType::Unicode => UNICODEPTR.clone(),
         };
         lltype_to_annotation(ptr)
+    }
+
+    /// `LLStrEntry.specialize_call`.
+    pub fn specialize_call(&self) -> BuiltinTyperFn {
+        match self.helper.strtype {
+            StringEntryType::Str => super::rbuiltin::rtype_llstr,
+            StringEntryType::Unicode => super::rbuiltin::rtype_llunicode,
+        }
     }
 }
 
@@ -2176,6 +2208,7 @@ mod tests {
         let func_t = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let fnptr = lltype::functionptr(
             func_t,
@@ -2244,6 +2277,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let s_f = lowlevel_type_const_annotation(LowLevelType::Ptr(Box::new(f_type.clone())));
@@ -2265,6 +2299,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let ptr_lltype = LowLevelType::Ptr(Box::new(f_type.clone()));
@@ -2628,6 +2663,65 @@ mod tests {
                 .to_string()
                 .contains("annlowlevel.py:380 make_string_entries")
         );
+    }
+
+    /// `hlstr`, `llstr`, `hlunicode` and `llunicode` are the `_about_` of
+    /// their `HLStrEntry` / `LLStrEntry`.
+    #[test]
+    fn string_entries_are_registered_and_annotate_their_calls() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::s_none;
+        use crate::flowspace::model::HOST_ENV;
+        use crate::translator::rtyper::extregistry;
+        use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, UNICODEPTR};
+
+        let module = HOST_ENV
+            .import_module("rpython.rtyper.annlowlevel")
+            .expect("annlowlevel");
+        let bk = Rc::new(Bookkeeper::new());
+        let _guard = bk.at_position(None);
+        let s_str = SomeValue::String(SomeString::new(true, false));
+        let s_unicode = SomeValue::UnicodeString(SomeUnicodeString::new(true, false));
+        for (attr, __name__, param, s_expected) in [
+            ("hlstr", "hlstr", "ll_str", s_str.clone()),
+            (
+                "llstr",
+                "llstr",
+                "str",
+                lltype_to_annotation(STRPTR.clone()),
+            ),
+            ("hlunicode", "hlstr", "ll_str", s_unicode),
+            (
+                "llunicode",
+                "llstr",
+                "str",
+                lltype_to_annotation(UNICODEPTR.clone()),
+            ),
+        ] {
+            let host = module.module_get(attr).expect(attr);
+            assert_eq!(host.simple_name(), __name__, "{attr}");
+            let func = ConstValue::HostObject(host);
+            let entry = extregistry::lookup(&func).expect(attr);
+            assert!(entry.specialize_call().is_ok(), "{attr}");
+            let s_func = bk.immutablevalue(&func).expect(attr);
+            let call = |args_s: Vec<Option<SomeValue>>, keywords: &[&str]| {
+                let keywords = keywords
+                    .iter()
+                    .map(|key| (key.to_string(), Some(s_none())))
+                    .collect();
+                s_func.call(&ArgumentsForTranslation::new(args_s, Some(keywords), None))
+            };
+            // The argument is not read: any annotation will do, or none.
+            for s_arg in [Some(s_none()), Some(s_str.clone()), None] {
+                let s_result = call(vec![s_arg], &[]).expect(attr);
+                assert_eq!(s_result, Some(s_expected.clone()), "{attr}");
+            }
+            assert_eq!(call(vec![], &[param]).expect(attr), Some(s_expected));
+            assert!(call(vec![], &["x"]).is_err(), "{attr}");
+            assert!(call(vec![Some(s_none())], &[param]).is_err(), "{attr}");
+            assert!(call(vec![], &[]).is_err(), "{attr}");
+        }
     }
 
     #[test]

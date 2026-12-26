@@ -557,6 +557,7 @@ pub(crate) mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed; arity],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             name,
             None,
@@ -664,6 +665,7 @@ pub(crate) mod tests {
                 fntype: FuncType {
                     args: vec![LowLevelType::Signed],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 },
                 attrname: None,
             })));
@@ -673,6 +675,7 @@ pub(crate) mod tests {
             fntype: FuncType {
                 args: vec![LowLevelType::Signed, LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             attrname: None,
         };
@@ -3197,12 +3200,12 @@ impl SmallFunctionSetPBCRepr {
             let mut entries: Vec<Constant> = Vec::new();
             let n = array.getbounds().1;
             for i in 0..n {
-                let entry = array.getitem(i).ok_or_else(|| {
-                    TyperError::message(format!(
-                        "SmallFunctionSetPBCRepr.make_compression_function: \
-                         c_pointer_table entry {i} missing"
-                    ))
-                })?;
+                let entry = array
+                    .getitem(
+                        i,
+                        crate::translator::rtyper::lltypesystem::lltype::UninitializedOk::False,
+                    )
+                    .map_err(TyperError::message)?;
                 let LowLevelValue::Ptr(entry_ptr) = entry else {
                     return Err(TyperError::message(format!(
                         "SmallFunctionSetPBCRepr.make_compression_function: \

@@ -19,6 +19,7 @@ use crate::annotator::description::DescEntry;
 use crate::annotator::model::{AnnotatorError, SomeInstance, SomeObjectTrait, SomeValue, s_none};
 use crate::flowspace::model::{ConstValue, Hlvalue};
 use crate::translator::rtyper::error::TyperError;
+use crate::translator::rtyper::extregistry::{bind_args, read_arg};
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::rbuiltin::{arg_repr, hlvalue_concretetype_for_gen_cast};
@@ -108,10 +109,10 @@ fn _spec_ob(hop: &HighLevelOp, v_ob: Hlvalue) -> Result<Hlvalue, TyperError> {
 /// `rawrefcount.py Entry(create_link_pypy, create_link_pyobj, mark_deallocating).compute_result_annotation`
 /// — `pass` / `s_None`.
 pub fn link_entry_compute_result_annotation(
-    _bk: &Rc<Bookkeeper>,
-    _args_s: &[Option<SomeValue>],
-    _kwds_s: &HashMap<String, Option<SomeValue>>,
+    args_s: &[Option<SomeValue>],
+    kwds_s: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
+    bind_args(["s_p", "s_ob"], args_s, kwds_s)?;
     Ok(s_none())
 }
 
@@ -184,32 +185,20 @@ pub fn mark_deallocating_specialize_call(
 /// `rawrefcount.py Entry(from_obj).compute_result_annotation` —
 /// `lltype_to_annotation(s_OB_PTR_TYPE.const)`.
 pub fn from_obj_compute_result_annotation(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds_s.is_empty() || args_s.len() != 2 {
-        return Err(AnnotatorError::new(
-            "from_obj() expects (OB_PTR_TYPE, p) positional arguments",
-        ));
-    }
-    let s_ob_ptr_type = args_s[0]
-        .as_ref()
-        .ok_or_else(|| AnnotatorError::new("from_obj: missing OB_PTR_TYPE"))?;
-    let s_p = args_s[1]
-        .as_ref()
-        .ok_or_else(|| AnnotatorError::new("from_obj: missing p"))?;
+    let [s_ob_ptr_type, s_p] = bind_args(["s_OB_PTR_TYPE", "s_p"], args_s, kwds_s)?;
+    let s_ob_ptr_type = read_arg("s_OB_PTR_TYPE", s_ob_ptr_type)?;
+    let s_p = read_arg("s_p", s_p)?;
     if !matches!(s_p, SomeValue::Instance(_)) && !s_none().contains(s_p) {
         return Err(AnnotatorError::new(
             "from_obj: s_p must be SomeInstance or None",
         ));
     }
-    if !s_ob_ptr_type.is_constant() {
-        return Err(AnnotatorError::new("from_obj: OB_PTR_TYPE is not constant"));
-    }
     let Some(ConstValue::LowLevelType(ll)) = s_ob_ptr_type.const_() else {
         return Err(AnnotatorError::new(
-            "from_obj: OB_PTR_TYPE.const is not a LowLevelType",
+            "from_obj: OB_PTR_TYPE is not a constant LowLevelType",
         ));
     };
     Ok(lltype_to_annotation((**ll).clone()))
@@ -240,17 +229,9 @@ pub fn to_obj_compute_result_annotation(
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds_s.is_empty() || args_s.len() != 2 {
-        return Err(AnnotatorError::new(
-            "to_obj() expects (Class, ob) positional arguments",
-        ));
-    }
-    let s_class = args_s[0]
-        .as_ref()
-        .ok_or_else(|| AnnotatorError::new("to_obj: missing Class"))?;
-    let s_ob = args_s[1]
-        .as_ref()
-        .ok_or_else(|| AnnotatorError::new("to_obj: missing ob"))?;
+    let [s_class, s_ob] = bind_args(["s_Class", "s_ob"], args_s, kwds_s)?;
+    let s_ob = read_arg("s_ob", s_ob)?;
+    let s_class = read_arg("s_Class", s_class)?;
     if !matches!(s_ob, SomeValue::Ptr(_)) {
         return Err(AnnotatorError::new("to_obj: s_ob must be SomePtr"));
     }
@@ -296,26 +277,14 @@ pub fn to_obj_specialize_call(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize
 /// `rawrefcount.py Entry(next_dead).compute_result_annotation` —
 /// `lltype_to_annotation(s_OB_PTR_TYPE.const)`.
 pub fn next_dead_compute_result_annotation(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds_s.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "next_dead() expects (OB_PTR_TYPE,) positional arguments",
-        ));
-    }
-    let s_ob_ptr_type = args_s[0]
-        .as_ref()
-        .ok_or_else(|| AnnotatorError::new("next_dead: missing OB_PTR_TYPE"))?;
-    if !s_ob_ptr_type.is_constant() {
-        return Err(AnnotatorError::new(
-            "next_dead: OB_PTR_TYPE is not constant",
-        ));
-    }
+    let [s_ob_ptr_type] = bind_args(["s_OB_PTR_TYPE"], args_s, kwds_s)?;
+    let s_ob_ptr_type = read_arg("s_OB_PTR_TYPE", s_ob_ptr_type)?;
     let Some(ConstValue::LowLevelType(ll)) = s_ob_ptr_type.const_() else {
         return Err(AnnotatorError::new(
-            "next_dead: OB_PTR_TYPE.const is not a LowLevelType",
+            "next_dead: OB_PTR_TYPE is not a constant LowLevelType",
         ));
     };
     Ok(lltype_to_annotation((**ll).clone()))
@@ -339,19 +308,12 @@ pub fn next_dead_specialize_call(
 
 /// `rawrefcount.py Entry(init).compute_result_annotation` — SomePtr callback.
 pub fn init_compute_result_annotation(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds_s.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "init() expects (dealloc_callback,) positional arguments",
-        ));
-    }
-    let s_cb = args_s[0]
-        .as_ref()
-        .ok_or_else(|| AnnotatorError::new("init: missing dealloc_callback"))?;
-    if !matches!(s_cb, SomeValue::Ptr(_)) {
+    let [s_dealloc_callback] = bind_args(["s_dealloc_callback"], args_s, kwds_s)?;
+    let s_dealloc_callback = read_arg("s_dealloc_callback", s_dealloc_callback)?;
+    if !matches!(s_dealloc_callback, SomeValue::Ptr(_)) {
         return Err(AnnotatorError::new(
             "init: dealloc_callback must be SomePtr",
         ));
@@ -407,6 +369,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         }))
     }
@@ -696,17 +659,21 @@ mod tests {
     /// `Entry.compute_result_annotation`, which receives the call's
     /// positional annotations.
     #[test]
-    fn registry_entries_annotate_from_positional_args() {
+    fn registry_entries_annotate_from_their_args() {
         use crate::flowspace::model::HostObject;
         use crate::runtime_names::modules;
         use crate::translator::rtyper::extregistry::lookup;
 
         let bk = Rc::new(Bookkeeper::new());
-        let annotate = |qualname: &str, args_s: &[Option<SomeValue>]| {
+        let entry = |qualname: &str| {
             let host = HostObject::new_builtin_callable(qualname);
             lookup(&ConstValue::HostObject(host))
                 .unwrap_or_else(|| panic!("{qualname} must surface an entry"))
-                .compute_result_annotation(&bk, args_s, &HashMap::new())
+        };
+        // Only `to_obj` reads `self.bookkeeper`.
+        let annotate = |qualname: &str, args_s: &[Option<SomeValue>]| {
+            let bookkeeper = (qualname == modules::GC_RAWREFCOUNT_TO_OBJ).then_some(&bk);
+            entry(qualname).compute_result_annotation(bookkeeper, args_s, &HashMap::new())
         };
         let s_ob_ptr_type = bk
             .immutablevalue(&ConstValue::LowLevelType(Box::new(raw_ob_ptr())))
@@ -725,8 +692,11 @@ mod tests {
         )
         .expect("from_obj");
         assert_eq!(s_from, s_ob);
-        let s_dead =
-            annotate(modules::GC_RAWREFCOUNT_NEXT_DEAD, &[Some(s_ob_ptr_type)]).expect("next_dead");
+        let s_dead = annotate(
+            modules::GC_RAWREFCOUNT_NEXT_DEAD,
+            &[Some(s_ob_ptr_type.clone())],
+        )
+        .expect("next_dead");
         assert_eq!(s_dead, s_ob);
         let s_to = annotate(
             modules::GC_RAWREFCOUNT_TO_OBJ,
@@ -743,5 +713,33 @@ mod tests {
         .expect("init");
         assert!(matches!(s_init, SomeValue::None_(_)));
         assert!(annotate(modules::GC_RAWREFCOUNT_INIT, &[Some(s_none())]).is_err());
+        for qualname in [
+            modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY,
+            modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ,
+            modules::GC_RAWREFCOUNT_MARK_DEALLOCATING,
+        ] {
+            let args_s = [Some(s_none()), Some(s_ob.clone())];
+            assert_eq!(annotate(qualname, &args_s), Ok(s_none()));
+            assert!(annotate(qualname, &args_s[..1]).is_err());
+            // The body reads neither argument.
+            assert_eq!(annotate(qualname, &[None, None]), Ok(s_none()));
+        }
+
+        // The arguments also bind by keyword.
+        let from_obj = |args_s: &[Option<SomeValue>], kwds: &[(&str, &SomeValue)]| {
+            let kwds_s = kwds
+                .iter()
+                .map(|(name, s)| (name.to_string(), Some((*s).clone())))
+                .collect();
+            entry(modules::GC_RAWREFCOUNT_FROM_OBJ).compute_result_annotation(None, args_s, &kwds_s)
+        };
+        let s_p = s_none();
+        let first = [Some(s_ob_ptr_type.clone())];
+        let by_keyword = [("s_p", &s_p), ("s_OB_PTR_TYPE", &s_ob_ptr_type)];
+        assert_eq!(from_obj(&[], &by_keyword), Ok(s_ob.clone()));
+        assert_eq!(from_obj(&first, &by_keyword[..1]), Ok(s_ob));
+        assert!(from_obj(&first, &by_keyword).is_err());
+        assert!(from_obj(&first, &[("s_other", &s_p)]).is_err());
+        assert!(annotate(modules::GC_RAWREFCOUNT_NEXT_DEAD, &[None]).is_err());
     }
 }

@@ -52,6 +52,9 @@ cc = "1.2"
 # Critically this is NOT a dependency on pyre: rustpython-compiler-core is
 # external to both majit and pyre. The `rpython/` ⊥ `pypy/` boundary holds.
 rustpython-compiler-core = { workspace = true }
+# Compiles the RPython source of helper functions (`tool/sourcetools.rs`
+# `SourceModule`), the role of the host `compile()` in `rpython/tool/sourcetools.py`.
+rustpython-compiler = { workspace = true }
 rustpython-wtf8 = { workspace = true }
 # `md-5` mirrors upstream `hashlib.md5(...).hexdigest()` used by
 # `rpython/translator/backendopt/stat.py:48` to fingerprint each
@@ -92,4 +95,3 @@ mir-frontend = []
 [dev-dependencies]
 tempfile = { workspace = true }
 walkdir = { workspace = true }
-rustpython-compiler = { workspace = true }

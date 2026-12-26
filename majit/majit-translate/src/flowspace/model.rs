@@ -186,9 +186,7 @@ enum HostObjectKind {
     /// `getattr` lookup. Insertion order matches a Python `__dict__`
     /// (`enumerate_exceptions_top_down` walks `exceptions.__dict__.values()`).
     /// `Mutex` satisfies the `Sync` requirement of the `LazyLock` singleton.
-    Module {
-        members: Mutex<IndexMap<String, HostObject>>,
-    },
+    Module { members: ModuleDict },
     /// Python builtin callable (function, method). No structure beyond the name.
     BuiltinCallable,
     /// Python function object (user-defined). `graph_func` is the code + closure
@@ -597,7 +595,10 @@ impl HostObject {
     /// Module member lookup — upstream `getattr(module, name)`.
     pub fn module_get(&self, name: &str) -> Option<HostObject> {
         match &self.inner.kind {
-            HostObjectKind::Module { members } => members.lock().get(name).cloned(),
+            HostObjectKind::Module { members } => match members.get(name)? {
+                ConstValue::HostObject(value) => Some(value),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -605,7 +606,15 @@ impl HostObject {
     /// Module setter — used only while bootstrapping a module object.
     pub fn module_set(&self, name: impl Into<String>, value: HostObject) {
         if let HostObjectKind::Module { members } = &self.inner.kind {
-            members.lock().insert(name.into(), value);
+            members.set(name, ConstValue::HostObject(value));
+        }
+    }
+
+    /// `module.__dict__`.
+    pub fn module_dict(&self) -> Option<&ModuleDict> {
+        match &self.inner.kind {
+            HostObjectKind::Module { members } => Some(members),
+            _ => None,
         }
     }
 
@@ -613,7 +622,15 @@ impl HostObject {
     /// Empty for every other kind.
     pub fn module_values(&self) -> Vec<HostObject> {
         match &self.inner.kind {
-            HostObjectKind::Module { members } => members.lock().values().cloned().collect(),
+            HostObjectKind::Module { members } => members
+                .0
+                .lock()
+                .values()
+                .filter_map(|value| match value {
+                    ConstValue::HostObject(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -695,7 +712,7 @@ impl HostObject {
                 module_name: None,
                 qualname,
                 kind: HostObjectKind::Module {
-                    members: Mutex::new(IndexMap::new()),
+                    members: ModuleDict::default(),
                 },
             }),
         }
@@ -1148,12 +1165,6 @@ fn host_object_own_getattr(pyobj: &HostObject, name: &str) -> Option<ConstValue>
             _ => None,
         },
         "__globals__" => match &pyobj.inner.kind {
-            // `live_globals()` returns the static `self.globals.value`
-            // snapshot frozen at construction (`flowcontext.py:284
-            // self.w_globals = Constant(func.__globals__)`). Upstream only
-            // reads the globals dict during flow analysis (`flowcontext.py:847`)
-            // and never mutates it, so the snapshot is observationally
-            // identical to upstream's live dict reference.
             HostObjectKind::UserFunction { graph_func } => Some(graph_func.live_globals()),
             _ => None,
         },
@@ -1301,7 +1312,10 @@ fn is_data_descriptor(value: &ConstValue) -> bool {
     }
 }
 
-fn host_class_mro_lookup(cls: &HostObject, name: &str) -> Option<(ConstValue, HostObject)> {
+pub(crate) fn host_class_mro_lookup(
+    cls: &HostObject,
+    name: &str,
+) -> Option<(ConstValue, HostObject)> {
     if let Some(value) = cls.class_get(name) {
         return Some((value, cls.clone()));
     }
@@ -1441,6 +1455,14 @@ pub(crate) fn const_runtime_getattr(
             )),
             Err(HostGetAttrError::Unsupported) => Ok(None),
         },
+        // `Ptr.TO` (`lltype.py`).
+        ConstValue::LowLevelType(lltype) if name == "TO" => match &**lltype {
+            ConcretetypePlaceholder::Ptr(ptr) => Ok(Some(ConstValue::LowLevelType(Box::new(
+                ptr.TO.clone().into(),
+            )))),
+            _ => Ok(None),
+        },
+        ConstValue::Repr(repr) => Ok(repr.getattr(name)),
         ConstValue::Function(func) => match name {
             "__name__" => {
                 let (simple_name, _) = split_attr_name_module(&func.name);
@@ -1519,11 +1541,8 @@ pub(crate) fn host_getattr(pyobj: &HostObject, name: &str) -> Result<ConstValue,
     if let Some(value) = host_object_own_getattr(pyobj, name) {
         return Ok(value);
     }
-    if pyobj.is_module() {
-        return pyobj
-            .module_get(name)
-            .map(ConstValue::HostObject)
-            .ok_or(HostGetAttrError::Missing);
+    if let Some(module_dict) = pyobj.module_dict() {
+        return module_dict.get(name).ok_or(HostGetAttrError::Missing);
     }
     if pyobj.is_class() {
         let Some((value, origin_class)) = host_class_mro_lookup(pyobj, name) else {
@@ -2054,6 +2073,10 @@ impl HostEnv {
         // RPython decorators look up the callable by module attribute.
         let objectmodel = HostObject::new_module("rpython.rlib.objectmodel");
         objectmodel.module_set(
+            "NOT_CONSTANT",
+            HostObject::new_opaque("objectmodel.NOT_CONSTANT"),
+        );
+        objectmodel.module_set(
             "keepalive_until_here",
             HostObject::new_builtin_callable("objectmodel.keepalive_until_here"),
         );
@@ -2064,6 +2087,10 @@ impl HostEnv {
         objectmodel.module_set(
             "instantiate",
             HostObject::new_builtin_callable("rpython.rlib.objectmodel.instantiate"),
+        );
+        objectmodel.module_set(
+            "we_are_translated",
+            HostObject::new_builtin_callable("objectmodel.we_are_translated"),
         );
         // `rbuiltin.py typer_for(objectmodel.hlinvoke)` /
         // `typer_for(objectmodel.r_dict)` /
@@ -2200,22 +2227,48 @@ impl HostEnv {
         // calls `cast_object_to_ptr(OBJECTPTR, instance)`; pyre has
         // no graph for that helper, so HOST_ENV plus the analyser /
         // typer stand in for `CastObjectToPtrEntry`.
-        // `llstr` is `LLStrEntry` (`make_string_entries`): the
-        // NOT_RPYTHON body is replaced by the same registry.
+        use crate::translator::rtyper::annlowlevel::{StringEntryType, make_string_entries};
         let annlowlevel = HostObject::new_module("rpython.rtyper.annlowlevel");
         annlowlevel.module_set(
             "cast_instance_to_base_ptr",
             HostObject::new_builtin_callable("annlowlevel.cast_instance_to_base_ptr"),
         );
-        // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
-        annlowlevel.module_set(
-            "hlstr",
-            HostObject::new_builtin_callable("annlowlevel.hlstr"),
-        );
-        annlowlevel.module_set(
-            "llstr",
-            HostObject::new_builtin_callable("annlowlevel.llstr"),
-        );
+        // `hlstr, llstr = make_string_entries(str)` and
+        // `hlunicode, llunicode = make_string_entries(unicode)`: the functions
+        // of both calls are named `hlstr` and `llstr`.
+        for (hl_attr, ll_attr, strtype) in [
+            ("hlstr", "llstr", StringEntryType::Str),
+            ("hlunicode", "llunicode", StringEntryType::Unicode),
+        ] {
+            let (hl, ll) = make_string_entries(strtype);
+            for (attr, name, helper) in [(hl_attr, "hlstr", hl), (ll_attr, "llstr", ll)] {
+                let func =
+                    HostObject::new_builtin_callable(format!("rpython.rtyper.annlowlevel.{name}"));
+                annlowlevel.module_set(attr, func.clone());
+                crate::translator::rtyper::extregistry::register_string_entry(func, helper);
+            }
+        }
+
+        // `StringBuilderEntry` / `UnicodeBuilderEntry` (`rlib/rstring.py`):
+        // the classes are `ExtRegistryEntry`s, so calling one is a builtin
+        // call and never a class instantiation.
+        let rstring = HostObject::new_module("rpython.rlib.rstring");
+        let abstract_builder =
+            HostObject::new_class("rpython.rlib.rstring.AbstractStringBuilder", vec![]);
+        rstring.module_set("AbstractStringBuilder", abstract_builder.clone());
+        for (name, tp, use_unicode) in [
+            ("StringBuilder", "str", false),
+            ("UnicodeBuilder", "unicode", true),
+        ] {
+            let tp = self.lookup_builtin(tp).expect("a builtin type");
+            let class = HostObject::new_class_with_members(
+                format!("rpython.rlib.rstring.{name}"),
+                vec![abstract_builder.clone()],
+                IndexMap::from([("_tp".to_string(), ConstValue::HostObject(tp))]),
+            );
+            rstring.module_set(name, class.clone());
+            crate::translator::rtyper::extregistry::register_string_builder(class, use_unicode);
+        }
 
         // `rpython.rtyper.lltypesystem.llmemory` — address-arithmetic
         // and weakref typing callables routed through
@@ -2572,6 +2625,13 @@ impl HostEnv {
         let nonconst = HostObject::new_module("nonconst");
         nonconst.module_set(
             "non_constant",
+            majit_rlib_nonconst
+                .module_get("non_constant")
+                .expect("majit_rlib.nonconst.non_constant bound above"),
+        );
+        let rpython_nonconst = HostObject::new_module("rpython.rlib.nonconst");
+        rpython_nonconst.module_set(
+            "NonConstant",
             majit_rlib_nonconst
                 .module_get("non_constant")
                 .expect("majit_rlib.nonconst.non_constant bound above"),
@@ -3049,6 +3109,7 @@ impl HostEnv {
         mods.insert("collections".into(), collections);
         mods.insert("rpython.rtyper.lltypesystem.lltype".into(), lltype);
         mods.insert("rpython.rtyper.annlowlevel".into(), annlowlevel);
+        mods.insert("rpython.rlib.rstring".into(), rstring);
         mods.insert("rpython.rtyper.lltypesystem.llmemory".into(), llmemory);
         mods.insert("rpython.rtyper.lltypesystem.rffi".into(), rffi);
         mods.insert("rpython.rtyper.lltypesystem.ll2ctypes".into(), ll2ctypes);
@@ -3080,6 +3141,7 @@ impl HostEnv {
         mods.insert("majit_rlib.jit".into(), majit_rlib_jit);
         mods.insert("majit_gc".into(), majit_gc);
         mods.insert("majit_rlib.nonconst".into(), majit_rlib_nonconst);
+        mods.insert("rpython.rlib.nonconst".into(), rpython_nonconst);
         mods.insert("nonconst".into(), nonconst);
         mods.insert("majit_rlib.debug".into(), majit_rlib_debug);
         mods.insert("debug".into(), debug);
@@ -3416,6 +3478,10 @@ pub enum ConstValue {
     /// `IndexMap` keeps insertion order so `OrderedDictRepr.convert_const`
     /// (`rordereddict.py`) walks keys in the source dict's iteration order.
     Dict(Arc<IndexMap<ConstValue, ConstValue>>),
+    /// The `__dict__` of a module: the one host dict that is still written
+    /// while constants refer to it. `func.__globals__` of a function defined
+    /// by executing the module's source is this object.
+    ModuleDict(ModuleDict),
     /// Python 2 byte string constant (`str`).
     ///
     /// RPython keeps the byte/unicode distinction in the concrete
@@ -3544,13 +3610,23 @@ pub enum ConstValue {
 /// `Constant.value` (`rbuiltin.py` `rtype_hlinvoke`: `r_callable = s_repr.const`).
 /// Identity is the inner `Arc` data pointer.
 pub struct ReprConst {
-    /// `Rc::into_raw(Rc::new(Arc<dyn Repr>))` as an integer. Always
-    /// nonzero: only [`ReprConst::new`] constructs this type.
-    leaked: usize,
+    handle: ReprHandle,
     /// Data pointer of the inner `Arc`, captured at construction so
     /// `PartialEq` / `Hash` / `Debug` never dereference.
     data_ptr: usize,
-    thread: std::thread::ThreadId,
+}
+
+enum ReprHandle {
+    /// A repr of one rtyper, usable on the thread that made the handle.
+    Local {
+        /// `Rc::into_raw(Rc::new(Arc<dyn Repr>))` as an integer. Always
+        /// nonzero: only [`ReprConst::new`] constructs this variant.
+        leaked: usize,
+        thread: std::thread::ThreadId,
+    },
+    /// A module-global repr (`string_repr = StringRepr()`), which any
+    /// thread may read.
+    Shared(Arc<dyn crate::translator::rtyper::rmodel::Repr + Send + Sync>),
 }
 
 impl ReprConst {
@@ -3558,57 +3634,96 @@ impl ReprConst {
         let data_ptr = Arc::as_ptr(&repr) as *const () as usize;
         let leaked = Rc::into_raw(Rc::new(repr)) as usize;
         ReprConst {
-            leaked,
+            handle: ReprHandle::Local {
+                leaked,
+                thread: std::thread::current().id(),
+            },
             data_ptr,
-            thread: std::thread::current().id(),
+        }
+    }
+
+    /// A handle of a module-global repr. Equal to a [`Self::new`] handle of
+    /// the same repr.
+    pub fn new_shared(
+        repr: Arc<dyn crate::translator::rtyper::rmodel::Repr + Send + Sync>,
+    ) -> Self {
+        ReprConst {
+            data_ptr: Arc::as_ptr(&repr) as *const () as usize,
+            handle: ReprHandle::Shared(repr),
+        }
+    }
+
+    /// `getattr(repr, name)` for the attributes RPython helper source reads.
+    /// `None` when the attribute is not modelled.
+    pub fn getattr(&self, name: &str) -> Option<ConstValue> {
+        let repr = self.as_repr();
+        match name {
+            "lowleveltype" => Some(ConstValue::LowLevelType(Box::new(
+                repr.lowleveltype().clone(),
+            ))),
+            "iterator_repr" => repr.iterator_repr().map(ConstValue::Repr),
+            _ => None,
         }
     }
 
     pub fn as_repr(&self) -> Arc<dyn crate::translator::rtyper::rmodel::Repr> {
+        let (leaked, thread) = match &self.handle {
+            ReprHandle::Local { leaked, thread } => (*leaked, *thread),
+            ReprHandle::Shared(repr) => return repr.clone(),
+        };
         assert_eq!(
             std::thread::current().id(),
-            self.thread,
+            thread,
             "ReprConst::as_repr called off the creating thread"
         );
         // SAFETY: `leaked` is `Rc::into_raw` of `Rc<Arc<dyn Repr>>`;
         // Clone/Drop keep strong_count ≥ 1 while this handle lives;
         // only the owner thread dereferences.
-        unsafe {
-            Arc::clone(&*(self.leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>))
-        }
+        unsafe { Arc::clone(&*(leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>)) }
     }
 }
 
 impl Clone for ReprConst {
     fn clone(&self) -> Self {
-        assert_eq!(
-            std::thread::current().id(),
-            self.thread,
-            "ReprConst::clone called off the creating thread"
-        );
-        unsafe {
-            Rc::increment_strong_count(
-                self.leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
-            );
-        }
+        let handle = match &self.handle {
+            ReprHandle::Shared(repr) => ReprHandle::Shared(repr.clone()),
+            ReprHandle::Local { leaked, thread } => {
+                assert_eq!(
+                    std::thread::current().id(),
+                    *thread,
+                    "ReprConst::clone called off the creating thread"
+                );
+                unsafe {
+                    Rc::increment_strong_count(
+                        *leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
+                    );
+                }
+                ReprHandle::Local {
+                    leaked: *leaked,
+                    thread: *thread,
+                }
+            }
+        };
         ReprConst {
-            leaked: self.leaked,
+            handle,
             data_ptr: self.data_ptr,
-            thread: self.thread,
         }
     }
 }
 
 impl Drop for ReprConst {
     fn drop(&mut self) {
-        if std::thread::current().id() != self.thread {
+        let ReprHandle::Local { leaked, thread } = self.handle else {
+            return;
+        };
+        if std::thread::current().id() != thread {
             // Other thread: leak the Rc. Leaking is safe; a count race is not.
             // Same rule as lltype.rs OwnedGraph.
             return;
         }
         unsafe {
             drop(Rc::from_raw(
-                self.leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
+                leaked as *const Arc<dyn crate::translator::rtyper::rmodel::Repr>,
             ));
         }
     }
@@ -3820,6 +3935,7 @@ impl PartialEq for ConstValue {
                 f64::from_bits(*a) == f64::from_bits(*b)
             }
             (ConstValue::Dict(a), ConstValue::Dict(b)) => a == b,
+            (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
             (ConstValue::ByteStr(a), ConstValue::ByteStr(b)) => a == b,
             (ConstValue::UniStr(a), ConstValue::UniStr(b)) => a == b,
             (ConstValue::UniChar(a), ConstValue::UniChar(b)) => a == b,
@@ -3914,6 +4030,7 @@ impl std::fmt::Display for ConstValue {
             ConstValue::Repr(repr) => write!(f, "<repr {:#x}>", repr.data_ptr),
             ConstValue::Desc(desc) => write!(f, "<desc {:?}>", desc.key),
             ConstValue::Dict(_)
+            | ConstValue::ModuleDict(_)
             | ConstValue::Tuple(_)
             | ConstValue::List(_)
             | ConstValue::Code(_)
@@ -3986,6 +4103,7 @@ impl Hash for ConstValue {
                     entry_hash.hash(state);
                 }
             }
+            ConstValue::ModuleDict(dict) => dict.hash(state),
             ConstValue::ByteStr(value) => value.hash(state),
             ConstValue::UniStr(value) => value.hash(state),
             ConstValue::UniChar(_) => {}
@@ -4518,9 +4636,9 @@ impl Constant {
         if let ConstValue::HostObject(obj) = to_check {
             return Self::call_foldable_freeze_method(obj);
         }
-        if matches!(to_check, ConstValue::LowLevelType(_)) {
-            // RPython lltype.LowLevelType implements `_freeze_()` and
-            // returns True, so Constant(TYPE).foldable() is True.
+        if matches!(to_check, ConstValue::LowLevelType(_) | ConstValue::Repr(_)) {
+            // `LowLevelType._freeze_` (`lltype.py`) and `Repr._freeze_`
+            // (`rmodel.py`) return True.
             return true;
         }
         false
@@ -4547,7 +4665,10 @@ impl Constant {
     /// unhashable `Tuple`.
     fn uses_hashable_identity_fallback(value: &ConstValue) -> bool {
         match value {
-            ConstValue::List(_) | ConstValue::Dict(_) | ConstValue::Graphs(_) => true,
+            ConstValue::List(_)
+            | ConstValue::Dict(_)
+            | ConstValue::ModuleDict(_)
+            | ConstValue::Graphs(_) => true,
             // `AddressAsInt` is a `Symbolic` (`objectmodel.py`);
             // `Hashable.__init__` falls back to `id(self.value)`.
             ConstValue::AddressAsInt(_) => true,
@@ -4651,6 +4772,7 @@ fn const_value_variant_name(value: &ConstValue) -> &'static str {
         ConstValue::SingleFloat(_) => "SingleFloat",
         ConstValue::LongFloat(_) => "LongFloat",
         ConstValue::Dict(_) => "Dict",
+        ConstValue::ModuleDict(_) => "ModuleDict",
         ConstValue::ByteStr(_) => "ByteStr",
         ConstValue::UniStr(_) => "UniStr",
         ConstValue::UniChar(_) => "UniChar",
@@ -4693,6 +4815,7 @@ impl PartialEq for Constant {
             match (&self.value, &other.value) {
                 (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
                 (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
+                (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => a == b,
                 // Vec-backed `Tuple` / `Graphs(Vec<usize>)` carry no shared object identity.
                 // `AddressAsInt` is a `Symbolic` (unhashable), keyed by `id(value)`.
                 (ConstValue::Graphs(_), ConstValue::Graphs(_))
@@ -4718,6 +4841,7 @@ impl Hash for Constant {
             match &self.value {
                 ConstValue::List(a) => (Arc::as_ptr(a) as *const () as usize).hash(state),
                 ConstValue::Dict(d) => (Arc::as_ptr(d) as *const () as usize).hash(state),
+                ConstValue::ModuleDict(d) => d.hash(state),
                 _ => self.id.hash(state),
             }
         } else {
@@ -4767,9 +4891,12 @@ impl ConstValue {
     ///
     /// HostObject / Opaque / SpecTag already compare by identity in
     /// `PartialEq`. RInt compares by value there (`Hashable.key`);
-    /// identity is the token minted at construction.
+    /// identity is the token minted at construction. A list or a dict is
+    /// the object its handle refers to.
     pub fn object_is(&self, other: &Self) -> bool {
         match (self, other) {
+            (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
+            (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
             (ConstValue::RInt(_, _, a), ConstValue::RInt(_, _, b)) => a.is_same(*b),
             _ => self == other,
         }
@@ -4799,6 +4926,16 @@ impl ConstValue {
             (ConstValue::Tuple(a), ConstValue::Tuple(b)) => python_seq_eq(a, b),
             (ConstValue::List(a), ConstValue::List(b)) => python_seq_eq(a, b),
             (ConstValue::Dict(a), ConstValue::Dict(b)) => python_dict_eq(a, b),
+            (ConstValue::ModuleDict(a), ConstValue::ModuleDict(b)) => {
+                a == b || {
+                    let (a, b) = (a.items(), b.items());
+                    python_dict_eq(&a.into_iter().collect(), &b.into_iter().collect())
+                }
+            }
+            (ConstValue::ModuleDict(m), ConstValue::Dict(d))
+            | (ConstValue::Dict(d), ConstValue::ModuleDict(m)) => {
+                python_dict_eq(&m.items().into_iter().collect(), d)
+            }
             // `str.__eq__(unicode)` decodes the byte string with the
             // default (ascii) codec; a byte string that does not decode
             // compares unequal.
@@ -4962,6 +5099,7 @@ impl ConstValue {
             // TypeError; there is no boolean value.
             ConstValue::SingleFloat(_) | ConstValue::LongFloat(_) => None,
             ConstValue::Dict(items) => Some(!items.is_empty()),
+            ConstValue::ModuleDict(dict) => Some(dict.len() != 0),
             ConstValue::ByteStr(s) => Some(!s.is_empty()),
             ConstValue::UniStr(s) => Some(!s.is_empty()),
             // `unichr` result is a length-1 unicode; always true.
@@ -4990,6 +5128,15 @@ impl ConstValue {
             | ConstValue::Repr(_)
             | ConstValue::Desc(_)
             | ConstValue::ErrorCarrierClass => Some(true),
+        }
+    }
+
+    /// `func.__globals__.get(name)`; `Err` when `self` is not a dict.
+    pub fn globals_get(&self, name: &str) -> Result<Option<ConstValue>, &Self> {
+        match self {
+            ConstValue::Dict(items) => Ok(items.get(&ConstValue::byte_str(name)).cloned()),
+            ConstValue::ModuleDict(dict) => Ok(dict.get(name)),
+            _ => Err(self),
         }
     }
 
@@ -5039,6 +5186,9 @@ impl ConstValue {
                     .collect(),
             ),
             ConstValue::Dict(items) => Some(items.keys().cloned().collect()),
+            ConstValue::ModuleDict(dict) => {
+                Some(dict.items().into_iter().map(|(key, _)| key).collect())
+            }
             _ => None,
         }
     }
@@ -5072,7 +5222,7 @@ impl ConstValue {
             ConstValue::UniStr(_) | ConstValue::UniChar(_) => HOST_ENV.lookup_builtin("unicode"),
             ConstValue::Tuple(_) => HOST_ENV.lookup_builtin("tuple"),
             ConstValue::List(_) => HOST_ENV.lookup_builtin("list"),
-            ConstValue::Dict(_) => HOST_ENV.lookup_builtin("dict"),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => HOST_ENV.lookup_builtin("dict"),
             ConstValue::None => HOST_ENV.lookup_builtin("NoneType"),
             ConstValue::Code(_) => HOST_ENV.lookup_builtin("code"),
             ConstValue::Function(_) => HOST_ENV.lookup_builtin("function"),
@@ -5850,6 +6000,11 @@ pub struct GraphFunc {
     /// it to pick `EF_ELIDABLE_*`. `false` mirrors the "attribute absent"
     /// default (`getattr(func, '_elidable_function_', False)`).
     pub _elidable_function_: bool,
+    /// Upstream `func._annenforceargs_`, set by `rlib/objectmodel.py`
+    /// `enforceargs`: per argument a type object, a function of the input
+    /// annotations, or `None` where the argument is not enforced. A callable
+    /// `Sig` may stand here instead of the types.
+    pub _annenforceargs_: Option<crate::annotator::signature::EnforceArgs>,
     /// Upstream `func.oopspec` set by `rlib/jit.py oopspec`. `None`
     /// mirrors the attribute-absent case (`hasattr(func, 'oopspec')`
     /// is false). `look_inside_iff` moves this onto the trampoline
@@ -6012,6 +6167,7 @@ impl GraphFunc {
             _jit_unroll_safe_: false,
             _jit_llop_: None,
             _elidable_function_: false,
+            _annenforceargs_: None,
             oopspec: None,
             relax_sig_check: None,
             _dont_reach_me_in_del_: false,
@@ -6040,9 +6196,8 @@ impl GraphFunc {
         }
     }
 
-    /// Snapshot accessor for `func.__globals__`: returns a clone of
-    /// the static `self.globals.value` snapshot frozen at construction
-    /// (`flowcontext.py self.w_globals = Constant(func.__globals__)`).
+    /// `func.__globals__` (`flowcontext.py self.w_globals =
+    /// Constant(func.__globals__)`): the dict object, not a copy of it.
     pub fn live_globals(&self) -> ConstValue {
         self.globals.value.clone()
     }
@@ -6070,13 +6225,14 @@ impl GraphFunc {
         // when present. Synthetic callers that pass an empty Dict get
         // `module = None`, which keeps the existing fallback path in
         // [`crate::tool::sourcetools::nice_repr_for_func`].
-        let module = match &globals.value {
-            ConstValue::Dict(items) => items
-                .get(&ConstValue::byte_str(b"__name__"))
-                .and_then(ConstValue::as_byte_str)
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
-            _ => None,
-        };
+        let module = globals
+            .value
+            .globals_get("__name__")
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(ConstValue::as_byte_str)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
         let mut func = GraphFunc::new(code.co_name.clone(), globals);
         func.filename = Some(code.co_filename.clone());
         func.firstlineno = Some(code.co_firstlineno);
@@ -6084,6 +6240,56 @@ impl GraphFunc {
         func.defaults = defaults;
         func.code = Some(Box::new(code));
         func
+    }
+}
+
+/// A module's `__dict__`, shared by the module and every function defined
+/// in it. Two values are equal when they are the same dict object.
+#[derive(Clone, Default)]
+pub struct ModuleDict(Arc<Mutex<IndexMap<String, ConstValue>>>);
+
+impl ModuleDict {
+    pub fn set(&self, name: impl Into<String>, value: ConstValue) {
+        self.0.lock().insert(name.into(), value);
+    }
+
+    pub fn get(&self, name: &str) -> Option<ConstValue> {
+        self.0.lock().get(name).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    /// `dict.items()`.
+    pub fn items(&self) -> Vec<(ConstValue, ConstValue)> {
+        let items = self.0.lock();
+        items
+            .iter()
+            .map(|(name, value)| (ConstValue::byte_str(name), value.clone()))
+            .collect()
+    }
+}
+
+impl PartialEq for ModuleDict {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ModuleDict {}
+
+impl Hash for ModuleDict {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+/// The functions in the dict refer back to it, so the contents are not
+/// printed.
+impl std::fmt::Debug for ModuleDict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<module dict {:p}>", Arc::as_ptr(&self.0))
     }
 }
 
@@ -7433,6 +7639,8 @@ mod tests {
         let a = Constant::new(ConstValue::List(Arc::new(vec![ConstValue::Int(1)])));
         let b = Constant::new(ConstValue::List(Arc::new(vec![ConstValue::Int(1)])));
         assert_ne!(a, b);
+        assert!(!a.value.object_is(&b.value));
+        assert!(a.value.object_is(&a.value.clone()));
     }
 
     #[test]
@@ -7471,6 +7679,8 @@ mod tests {
         let a = Constant::new(ConstValue::Dict(Arc::new(a_items)));
         let b = Constant::new(ConstValue::Dict(Arc::new(b_items)));
         assert_ne!(a, b);
+        assert!(!a.value.object_is(&b.value));
+        assert!(a.value.object_is(&a.value.clone()));
     }
 
     #[test]
@@ -7964,6 +8174,18 @@ mod tests {
                 .python_eq(&d(vec![(ConstValue::Int(2), ConstValue::Int(2))]))
         );
         assert!(!d(vec![(ConstValue::Int(1), ConstValue::Int(2))]).python_eq(&d(vec![])));
+
+        let module_dict = |value| {
+            let dict = ModuleDict::default();
+            dict.set("x", ConstValue::Int(value));
+            ConstValue::ModuleDict(dict)
+        };
+        let plain = [(ConstValue::byte_str("x"), ConstValue::Bool(true))];
+        let plain = ConstValue::Dict(Arc::new(plain.into_iter().collect()));
+        assert!(module_dict(1).python_eq(&module_dict(1)));
+        assert!(!module_dict(1).python_eq(&module_dict(2)));
+        assert!(module_dict(1).python_eq(&plain));
+        assert!(plain.python_eq(&module_dict(1)));
     }
 
     #[test]

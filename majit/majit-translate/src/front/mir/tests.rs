@@ -38557,6 +38557,36 @@ fn f64_to_bits_projects_to_float2longlong() {
 }
 
 #[test]
+fn f64_from_bits_masks_the_word_for_longlong2float() {
+    let llbc = scalar_method_call_fixture(
+        "f64_from_bits",
+        &["core", "f64", "<Impl>", "from_bits"],
+        serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}}),
+        serde_json::json!({"Scalar": {"Float": "F64"}}),
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "f64_from_bits").expect("lower f64::from_bits");
+    let ops = graph_ops(&graph);
+    let call = |name: &str| {
+        ops.iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|leaf| leaf == name) => {
+                    Some((op.result.clone(), args.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} missing; ops={ops:?}"))
+    };
+    let (masked, _) = call("intmask");
+    let (_, args) = call("longlong2float");
+    assert_eq!(args, crate::model::call_args(vec![masked.unwrap()]));
+}
+
+#[test]
 fn f32_to_bits_is_not_projected() {
     let llbc = scalar_method_call_fixture(
         "f32_to_bits",

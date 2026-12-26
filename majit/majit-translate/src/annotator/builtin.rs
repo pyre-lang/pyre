@@ -61,7 +61,6 @@ use super::model::{
 };
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::llannotation::lltype_to_annotation;
-use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 use crate::translator::rtyper::rclass::OBJECTPTR;
 
 // Registry.
@@ -108,6 +107,14 @@ pub enum BuiltinAnalyzer {
             args_s: &[Option<SomeValue>],
             kwds_s: &HashMap<String, Option<SomeValue>>,
         ) -> Result<(), AnnotatorError>,
+    ),
+    /// An `ExtRegistryEntry.compute_result_annotation` that does not read
+    /// `self.bookkeeper`.
+    NoBookkeeper(
+        fn(
+            args_s: &[Option<SomeValue>],
+            kwds_s: &HashMap<String, Option<SomeValue>>,
+        ) -> Result<SomeValue, AnnotatorError>,
     ),
 }
 
@@ -184,7 +191,17 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "enumerate" => &["s_start"],
         // robjmodel_instantiate(s_clspbc, s_nonmovable=None)
         "rpython.rlib.objectmodel.instantiate" => &["s_nonmovable"],
+        // _r_dict_helper(cls, s_eqfn, s_hashfn, s_force_non_null,
+        //                s_simple_hash_eq)
+        "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
+            &["s_force_non_null", "s_simple_hash_eq"]
+        }
+        // ann_typeOf(s_val)
+        "lltype.typeOf" => &["s_val"],
+        // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
         "lltype.malloc" => &[
+            "s_T",
+            "s_n",
             "s_flavor",
             "s_immortal",
             "s_zero",
@@ -192,11 +209,6 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
             "s_add_memory_pressure",
             "s_nonmovable",
         ],
-        // _r_dict_helper(cls, s_eqfn, s_hashfn, s_force_non_null,
-        //                s_simple_hash_eq)
-        "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
-            &["s_force_non_null", "s_simple_hash_eq"]
-        }
         _ => &[],
     }
 }
@@ -219,8 +231,10 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
 /// signature binding; the Rust dispatcher emulates it so calls like
 /// `list(xs, foo=1)` or `bool(x, foo=1)` fail cleanly instead of
 /// silently dropping `foo=1`.
+///
+/// `bk` is `None` for an extregistry entry whose `bookkeeper` is `None`.
 pub(crate) fn call_builtin(
-    bk: &Rc<Bookkeeper>,
+    bk: Option<&Rc<Bookkeeper>>,
     analyser_name: &str,
     args_s: &[Option<SomeValue>],
     kwds_s: &HashMap<String, Option<SomeValue>>,
@@ -238,9 +252,12 @@ pub(crate) fn call_builtin(
             )));
         }
     }
+    let bk =
+        || bk.ok_or_else(|| AnnotatorError::new("AttributeError: the entry's bookkeeper is None"));
     match analyser {
-        BuiltinAnalyzer::Value(analyser) => analyser(bk, args_s, kwds_s).map(Some),
-        BuiltinAnalyzer::NoResult(analyser) => analyser(bk, args_s, kwds_s).map(|()| None),
+        BuiltinAnalyzer::Value(analyser) => analyser(bk()?, args_s, kwds_s).map(Some),
+        BuiltinAnalyzer::NoResult(analyser) => analyser(bk()?, args_s, kwds_s).map(|()| None),
+        BuiltinAnalyzer::NoBookkeeper(analyser) => analyser(args_s, kwds_s).map(Some),
     }
 }
 
@@ -252,7 +269,7 @@ pub(crate) fn call_builtin(
 /// assignment (builtin.py:86) places both names into
 /// `BUILTIN_ANALYZERS` via the mass scan.
 fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
-    use super::bookkeeper::{analyzer_for, analyzer_for_no_result};
+    use super::bookkeeper::{analyzer_for, analyzer_for_no_bookkeeper, analyzer_for_no_result};
 
     let mut reg: HashMap<String, BuiltinAnalyzer> = HashMap::new();
     // builtin.py — `builtin_range` + `builtin_xrange` alias.
@@ -354,9 +371,11 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "lltype.malloc",
         crate::translator::rtyper::lltypesystem::lltype::ann_malloc,
     );
-    // `HLStrEntry` / `LLStrEntry` (`annlowlevel.py` `make_string_entries`).
-    analyzer_for(&mut reg, "annlowlevel.hlstr", hlstr);
-    analyzer_for(&mut reg, "annlowlevel.llstr", llstr);
+    analyzer_for(
+        &mut reg,
+        "lltype.typeOf",
+        crate::translator::rtyper::lltypesystem::lltype::ann_typeOf,
+    );
     // `pyre_object::lltype::malloc[_typed]` — GC allocation intrinsics.
     // Keyed by the qualname the HOST_ENV `pyre_object.lltype` module assigns
     // (`flowspace/model.rs`); recognising it as a builtin keeps its body out
@@ -741,42 +760,42 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // `access_directly` onto an annotation. Upstream spells the kwargs on a
     // single `hint(x, **kwds)`; pyre dispatches one helper per kwarg, so the
     // branch on which kwargs are present becomes the choice of analyzer.
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_access_directly",
         jit_hint_access_directly,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_fresh_virtualizable",
         jit_hint_fresh_virtualizable,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_no_access_directly",
         jit_hint_no_access_directly,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_force_virtualizable",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote_string",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote_unicode",
         jit_hint_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "majit_metainterp.jit.hint_promote_or_string",
         jit_hint_identity,
@@ -786,17 +805,17 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // source; the analyzer is the identity the annotator would have seen
     // had the transformer not run yet, so `access_directly` survives
     // (`same_as` would be illegal as a canraise-block tail).
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "pyre_object.gc_roots.reload_top_root",
         gc_root_reload_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "pyre_object.gc_roots.reload_top_root_at",
         gc_root_reload_identity,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         "pyre_object.gc_hook.try_gc_current_object_address",
         gc_root_reload_identity,
@@ -820,7 +839,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     analyzer_for(&mut reg, "usize.try_from", primitive_integer_conversion);
     // `BigInt::from(i64)` — boxes a machine int into the foreign opaque
     // `BigInt` (Python `long`); returns the classdef-less GcRef shell.
-    analyzer_for(&mut reg, "BigInt.from", bigint_from);
+    analyzer_for_no_bookkeeper(&mut reg, "BigInt.from", bigint_from);
     analyzer_for(
         &mut reg,
         "longlong2float.float2longlong",
@@ -933,7 +952,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "majit_gc.add_memory_pressure",
         gc_add_memory_pressure,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ,
         crate::rlib::rawrefcount::from_obj_compute_result_annotation,
@@ -943,27 +962,27 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         crate::runtime_names::modules::GC_RAWREFCOUNT_TO_OBJ,
         crate::rlib::rawrefcount::to_obj_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY,
         crate::rlib::rawrefcount::link_entry_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ,
         crate::rlib::rawrefcount::link_entry_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_MARK_DEALLOCATING,
         crate::rlib::rawrefcount::link_entry_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD,
         crate::rlib::rawrefcount::next_dead_compute_result_annotation,
     );
-    analyzer_for(
+    analyzer_for_no_bookkeeper(
         &mut reg,
         crate::runtime_names::modules::GC_RAWREFCOUNT_INIT,
         crate::rlib::rawrefcount::init_compute_result_annotation,
@@ -1418,6 +1437,7 @@ pub fn builtin_bool(
             ConstValue::List(items) => !items.is_empty(),
             ConstValue::Graphs(graphs) => !graphs.is_empty(),
             ConstValue::Dict(m) => !m.is_empty(),
+            ConstValue::ModuleDict(m) => m.len() != 0,
             // HostObject / Function / Code etc. have no `__bool__`
             // override metadata in the Rust port, so take Python's
             // default `True`.
@@ -1982,8 +2002,7 @@ pub fn rarith_ulonglongmask(
 
 /// `longlong2float.float2longlong(floatval)` — upstream
 /// `Float2LongLongEntry.compute_result_annotation` returns
-/// `SomeInteger(knowntype=r_int64)` (`r_int64` is `r_longlong`, and
-/// `r_longlong is r_int` when `LONG_BIT == 64`).
+/// `SomeInteger(knowntype=r_int64)`.
 pub fn float2longlong_analyzer(
     _bk: &Rc<Bookkeeper>,
     _args_s: &[Option<SomeValue>],
@@ -1991,7 +2010,7 @@ pub fn float2longlong_analyzer(
 ) -> Result<SomeValue, AnnotatorError> {
     Ok(SomeValue::Integer(SomeInteger::new_with_knowntype(
         false,
-        crate::rlib::rarithmetic::r_longlong(),
+        crate::rlib::rarithmetic::r_int64(),
     )))
 }
 
@@ -3199,7 +3218,6 @@ fn string_constructor(
 /// Residualizing those foreign-method calls on an opaque instance is a
 /// separate port.
 fn bigint_from(
-    _bk: &Rc<Bookkeeper>,
     _args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3266,7 +3284,6 @@ fn foreign_container_ctor(
 /// CALLEE a flagged argument reaches — never the function that spells this
 /// hint, whose own arguments arrive unflagged.
 fn jit_hint_access_directly(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3285,7 +3302,6 @@ fn jit_hint_access_directly(
 /// `fresh_virtualizable=True` kwarg. A virtualizable instance that does
 /// not already carry `access_directly` is the lone-fresh assertion.
 fn jit_hint_fresh_virtualizable(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3314,7 +3330,6 @@ fn jit_hint_fresh_virtualizable(
 /// `rlib/jit.py` `Entry(_about_=hint).compute_result_annotation` for
 /// promote / force_virtualizable spellings: `return annmodel.not_const(s_x)`.
 fn jit_hint_identity(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3326,7 +3341,6 @@ fn jit_hint_identity(
 
 /// Identity of the reloaded root (`gctransform` insert after annotate).
 fn gc_root_reload_identity(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3408,7 +3422,6 @@ fn hint_virtualizable_flags(args_s: &[Option<SomeValue>]) -> SomeValue {
 /// class does not declare `_virtualizable_`. `executioncontext.py` spells it
 /// at both points where a frame is handed to arbitrary Python.
 fn jit_hint_no_access_directly(
-    _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -3534,10 +3547,7 @@ fn conditional_call_emulate(
     let s_fn = arg_at(args_s, 1, what);
     match s_fn {
         SomeValue::PBC(_) => {
-            let unique_key = match bk.current_position_key() {
-                Some(pk) => EmulatedPbcCallKey::Position(pk),
-                None => EmulatedPbcCallKey::Text(what.to_string()),
-            };
+            let unique_key = EmulatedPbcCallKey::Position(bk.current_position_key());
             let call_args: Vec<SomeValue> = (2..args_s.len())
                 .map(|i| arg_at(args_s, i, what).clone())
                 .collect();
@@ -4073,38 +4083,6 @@ fn cast_instance_to_base_ptr(
         ));
     }
     Ok(lltype_to_annotation(OBJECTPTR.clone()))
-}
-
-/// `HLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
-/// `hlstr(ll_str)` → `SomeString(can_be_None=True)`. The argument is
-/// ignored, including `s_None`.
-fn hlstr(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "hlstr() expects one positional argument",
-        ));
-    }
-    Ok(SomeValue::String(SomeString::new(true, false)))
-}
-
-/// `LLStrEntry.compute_result_annotation` (`annlowlevel.py`) for
-/// `llstr(s)` → `lltype_to_annotation(Ptr(STR))`. The argument is
-/// ignored, including `s_None`.
-fn llstr(
-    _bk: &Rc<Bookkeeper>,
-    args_s: &[Option<SomeValue>],
-    kwds: &HashMap<String, Option<SomeValue>>,
-) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "llstr() expects one positional argument",
-        ));
-    }
-    Ok(lltype_to_annotation(STRPTR.clone()))
 }
 
 /// Analyzer for `pyre_object::lltype::malloc[_typed]::<T>(value: T) -> *mut T`
@@ -4734,27 +4712,8 @@ mod tests {
         args_s: &[Option<SomeValue>],
         kwds_s: &HashMap<String, Option<SomeValue>>,
     ) -> Result<SomeValue, AnnotatorError> {
-        super::call_builtin(bk, analyser_name, args_s, kwds_s)?
+        super::call_builtin(Some(bk), analyser_name, args_s, kwds_s)?
             .ok_or_else(|| AnnotatorError::new("void analyser"))
-    }
-
-    #[test]
-    fn llstr_analyzer_returns_strptr() {
-        let s = SomeValue::String(SomeString::new(true, false));
-        let out = super::llstr(&bk(), &[Some(s)], &HashMap::new())
-            .expect("LLStrEntry.compute_result_annotation of SomeString");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr(SomeString) annotates as SomePtr(STRPTR)"
-        );
-        let out = super::llstr(&bk(), &[Some(s_none())], &HashMap::new())
-            .expect("LLStrEntry.compute_result_annotation of s_None");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr(s_None) annotates as SomePtr(STRPTR)"
-        );
     }
 
     #[test]
@@ -4768,71 +4727,11 @@ mod tests {
     }
 
     #[test]
-    fn hlstr_annotates_as_nullable_somestring() {
-        use crate::annotator::model::SomeObjectTrait;
-        let out = super::hlstr(&bk(), &[Some(s_none())], &HashMap::new())
-            .expect("HLStrEntry.compute_result_annotation ignores the argument");
-        let SomeValue::String(s) = &out else {
-            panic!("hlstr annotates as SomeString, got {out:?}");
-        };
-        assert!(
-            s.can_be_none(),
-            "hlstr is SomeString(can_be_None=True), got {s:?}"
-        );
-        assert!(!s.inner.no_nul);
-    }
-
-    #[test]
     fn cast_instance_to_base_ptr_annotates_unannotated_slot_as_objectptr() {
         use crate::translator::rtyper::llannotation::lltype_to_annotation;
         let out = super::cast_instance_to_base_ptr(&bk(), &[None], &HashMap::new())
             .expect("CastObjectToPtrEntry.compute_result_annotation ignores the instance");
         assert_eq!(out, lltype_to_annotation(OBJECTPTR.clone()));
-    }
-
-    #[test]
-    fn hlstr_annotates_unannotated_slot_as_nullable_somestring() {
-        use crate::annotator::model::SomeObjectTrait;
-        let out = super::hlstr(&bk(), &[None], &HashMap::new())
-            .expect("HLStrEntry.compute_result_annotation ignores the argument");
-        let SomeValue::String(s) = &out else {
-            panic!("hlstr annotates as SomeString, got {out:?}");
-        };
-        assert!(
-            s.can_be_none(),
-            "hlstr is SomeString(can_be_None=True), got {s:?}"
-        );
-        assert!(!s.inner.no_nul);
-    }
-
-    #[test]
-    fn llstr_annotates_as_strptr() {
-        use crate::translator::rtyper::llannotation::lltype_to_annotation;
-        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-        let out = super::llstr(
-            &bk(),
-            &[Some(SomeValue::String(SomeString::new(false, false)))],
-            &HashMap::new(),
-        )
-        .expect("LLStrEntry.compute_result_annotation ignores the argument");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr annotates as lltype_to_annotation(STRPTR)"
-        );
-    }
-
-    #[test]
-    fn llstr_annotates_unannotated_slot_as_strptr() {
-        use crate::translator::rtyper::llannotation::lltype_to_annotation;
-        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
-        let out = super::llstr(&bk(), &[None], &HashMap::new())
-            .expect("LLStrEntry.compute_result_annotation ignores the argument");
-        assert_eq!(
-            out,
-            lltype_to_annotation(STRPTR.clone()),
-            "llstr annotates as lltype_to_annotation(STRPTR)"
-        );
     }
 
     /// `Option<fn>`'s null and a `fn` field read are one `SomePtr`.
@@ -5258,7 +5157,7 @@ mod tests {
     fn lone_fresh_virtualizable_hint_is_an_error() {
         let bk = bk();
         let s = instance_of(&bk, "PyFrame", true, &[]);
-        let err = jit_hint_fresh_virtualizable(&bk, &[Some(s)], &HashMap::new()).unwrap_err();
+        let err = jit_hint_fresh_virtualizable(&[Some(s)], &HashMap::new()).unwrap_err();
         assert_eq!(err.msg.as_deref(), Some("lone fresh_virtualizable hint"));
     }
 
@@ -5268,7 +5167,7 @@ mod tests {
     fn fresh_virtualizable_on_a_non_virtualizable_leaves_the_annotation() {
         let bk = bk();
         let s = instance_of(&bk, "Plain", false, &[]);
-        let out = jit_hint_fresh_virtualizable(&bk, &[Some(s.clone())], &HashMap::new())
+        let out = jit_hint_fresh_virtualizable(&[Some(s.clone())], &HashMap::new())
             .expect("non-virtualizable is a passthrough");
         assert_eq!(out, super::super::model::not_const(&s));
     }
@@ -5279,7 +5178,7 @@ mod tests {
     fn fresh_virtualizable_on_an_access_directly_instance_adds_the_flag() {
         let bk = bk();
         let s = instance_of(&bk, "PyFrame", true, &["access_directly"]);
-        let out = jit_hint_fresh_virtualizable(&bk, &[Some(s)], &HashMap::new())
+        let out = jit_hint_fresh_virtualizable(&[Some(s)], &HashMap::new())
             .expect("input already carries access_directly");
         assert_eq!(
             flags_of(&out),
@@ -5847,7 +5746,7 @@ mod tests {
     fn gc_root_reload_is_the_argument_identity() {
         let bk = bk();
         let flagged = instance_of(&bk, "PyFrame", true, &["access_directly"]);
-        let out = gc_root_reload_identity(&bk, &[Some(flagged.clone())], &HashMap::new())
+        let out = gc_root_reload_identity(&[Some(flagged.clone())], &HashMap::new())
             .expect("reload is an identity");
         assert_eq!(flags_of(&out), vec!["access_directly".to_string()]);
     }
@@ -5888,7 +5787,7 @@ mod tests {
             "GCREF must project dest as SomePtr, got {projected:?}"
         );
 
-        let current = gc_root_reload_identity(&bk, &[Some(flagged.clone())], &HashMap::new())
+        let current = gc_root_reload_identity(&[Some(flagged.clone())], &HashMap::new())
             .expect("try_gc_current_object_address is an identity");
         assert_eq!(flags_of(&current), vec!["access_directly".to_string()]);
 
@@ -6007,6 +5906,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }));
         let s_arg = SomeValue::Integer(SomeInteger::new(false, false));
@@ -6032,6 +5932,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }));
         let s_arg = SomeValue::Integer(SomeInteger::new(false, false));
@@ -6103,9 +6004,7 @@ mod tests {
         assert!(
             bk.emulated_pbc_calls
                 .borrow()
-                .contains_key(&EmulatedPbcCallKey::Text(
-                    "jit.conditional_call".to_string()
-                )),
+                .contains_key(&EmulatedPbcCallKey::Position(None)),
             "void form must record emulate_pbc_call on f"
         );
         let fd = bk
@@ -6231,8 +6130,6 @@ mod tests {
         assert!(is_registered("rpython.rlib.objectmodel.hlinvoke"));
         assert!(is_registered("rffi.cast"));
         assert!(is_registered("annlowlevel.cast_instance_to_base_ptr"));
-        assert!(is_registered("annlowlevel.hlstr"));
-        assert!(is_registered("annlowlevel.llstr"));
         assert!(is_registered("weakref.ref"));
         assert!(is_registered("pdb.set_trace"));
         assert!(is_registered("std.alloc.alloc"));
@@ -6497,12 +6394,53 @@ mod tests {
         );
     }
 
+    /// `ann_malloc` binds its arguments as a Python call does.
+    #[test]
+    fn lltype_malloc_binds_its_signature() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+
+        let bk = bk();
+        let array = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
+        let s_t = bk
+            .immutablevalue(&ConstValue::LowLevelType(Box::new(array)))
+            .expect("a LowLevelType constant");
+        let s_n = SomeValue::Integer(SomeInteger::default());
+        let s_bool = SomeValue::Bool(crate::annotator::model::SomeBool::new());
+        let s_gc = bk
+            .immutablevalue(&ConstValue::byte_str("gc"))
+            .expect("a flavor");
+        let call = |args: &[&SomeValue], kwds: &[(&str, &SomeValue)]| {
+            let args: Vec<_> = args.iter().map(|s| Some((*s).clone())).collect();
+            let kwds = kwds
+                .iter()
+                .map(|(name, s)| (name.to_string(), Some((*s).clone())))
+                .collect();
+            call_builtin(&bk, "lltype.malloc", &args, &kwds)
+        };
+        for result in [
+            call(&[&s_t, &s_n], &[]),
+            call(&[], &[("s_T", &s_t), ("s_n", &s_n)]),
+            // A flag is asserted constant only beside a flavor.
+            call(&[&s_t, &s_n], &[("s_nonmovable", &s_bool)]),
+        ] {
+            assert!(matches!(result, Ok(SomeValue::Ptr(_))), "{result:?}");
+        }
+        for result in [
+            call(&[&s_t, &s_n], &[("s_n", &s_n)]),
+            call(&[&s_t, &s_bool], &[]),
+            call(&[&s_t, &s_n, &s_gc], &[("s_nonmovable", &s_bool)]),
+            call(&[&s_t; 9], &[]),
+        ] {
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
+
     #[test]
     fn lltype_cast_pointer_accepts_constant_ptrtype() {
         // `ann_cast_pointer(PtrT, s_p)` (lltype.py) for a constant
         // `LowLevelType` Ptr — the same SomePtr `ann_cast_int_to_ptr`
         // returns for that PTRTYPE (`Bookkeeper.immutablevalue` annotates
-        // `ConstValue::LowLevelType` as SomeType with `.const_`).
+        // `ConstValue::LowLevelType` as a constant SomePBC).
         use crate::annotator::model::SomeObjectTrait;
         use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, Struct};
@@ -10538,7 +10476,7 @@ mod tests {
         )
         .expect("RawMemmoveEntry.compute_result_annotation falls off the end");
         let out = super::call_builtin(
-            &bk(),
+            Some(&bk()),
             "llmemory.raw_memmove",
             &[
                 Some(SomeValue::Address(SomeAddress::new())),
@@ -10619,7 +10557,7 @@ mod tests {
         )
         .expect("ann_raw_memcopy of Address falls off the end");
         let out = super::call_builtin(
-            &bk(),
+            Some(&bk()),
             "llmemory.raw_memcopy",
             &[
                 Some(SomeValue::Address(SomeAddress::new())),
@@ -10872,6 +10810,25 @@ mod tests {
         let err = call_builtin(&bk(), "std.alloc.alloc_zeroed", &[], &no_kwds())
             .expect_err("Layout argument is required");
         assert!(err.to_string().contains("expects a Layout"), "got {err}");
+    }
+
+    /// `ann_typeOf(s_val)` binds a positional or a `val=` argument.
+    #[test]
+    fn type_of_accepts_the_val_keyword() {
+        let bk = bk();
+        let s_int = || {
+            Some(SomeValue::Integer(
+                super::super::model::SomeInteger::default(),
+            ))
+        };
+        let keyword = HashMap::from([("s_val".to_string(), s_int())]);
+        let positional = call_builtin(&bk, "lltype.typeOf", &[s_int()], &no_kwds()).unwrap();
+        assert_eq!(
+            call_builtin(&bk, "lltype.typeOf", &[], &keyword).unwrap(),
+            positional
+        );
+        assert!(call_builtin(&bk, "lltype.typeOf", &[s_int()], &keyword).is_err());
+        assert!(call_builtin(&bk, "lltype.typeOf", &[], &no_kwds()).is_err());
     }
 
     #[test]
@@ -11146,7 +11103,7 @@ mod tests {
 
     #[test]
     fn longlongmask_annotates_as_the_word_integer_on_64_bit() {
-        use crate::rlib::rarithmetic::{long_bit, r_longlong, r_ulonglong};
+        use crate::rlib::rarithmetic::{long_bit, r_int64, r_longlong, r_ulonglong};
         assert_eq!(long_bit(), 64);
         let empty = HashMap::new();
         let s = rarith_longlongmask(&bk(), &[], &empty).expect("longlongmask");
@@ -11167,7 +11124,7 @@ mod tests {
         let SomeValue::Integer(i) = s else {
             panic!("float2longlong annotates as SomeInteger, got {s:?}");
         };
-        assert_eq!(i.base.knowntype, r_longlong());
-        assert_eq!(i.base.knowntype, crate::annotator::model::KnownType::Rint);
+        assert_eq!(i.base.knowntype, r_int64());
+        assert_eq!(i.base.knowntype, crate::annotator::model::KnownType::Int);
     }
 }

@@ -16188,7 +16188,11 @@ pub(in crate::front::mir) fn func_type_from_fn_ptr_ty(
         Some(n) => fn_ptr_ty_node_to_lltype(n, llbc, error_carrier, struct_fields),
         None => LowLevelType::Void,
     };
-    Some(FuncType { args, result })
+    Some(FuncType {
+        args,
+        result,
+        _id: Default::default(),
+    })
 }
 
 fn fn_ptr_ty_node_to_lltype(

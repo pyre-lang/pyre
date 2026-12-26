@@ -197,6 +197,7 @@ impl ExternalFunctionRepr {
             FuncType {
                 args: args_ll,
                 result: ll_result,
+                _id: Default::default(),
             },
             &self.s_func.name,
             callable,

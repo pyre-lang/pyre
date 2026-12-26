@@ -482,14 +482,16 @@ pub trait Repr: Debug + std::any::Any {
     /// and return a reference here.
     fn state(&self) -> &ReprState;
 
+    /// The `iterator_repr` attribute of `string_repr` and `unicode_repr`
+    /// (`lltypesystem/rstr.py`).
+    fn iterator_repr(&self) -> Option<crate::flowspace::model::ReprConst> {
+        None
+    }
+
     /// RPython `Repr.__repr__` (`rmodel.py`):
     /// `return '<%s %s>' % (self.__class__.__name__, self.lowleveltype)`.
     fn repr_string(&self) -> String {
-        format!(
-            "<{} {}>",
-            self.class_name(),
-            self.lowleveltype().short_name()
-        )
+        format!("<{} {}>", self.class_name(), self.lowleveltype())
     }
 
     /// RPython `Repr.compact_repr` (`rmodel.py`):
@@ -1535,6 +1537,22 @@ pub trait CanBeNull: Repr {
 /// `newiter` hooks on [`Repr`] so all reprs share one dispatch surface; this
 /// marker preserves the upstream base-class name for iterator reprs.
 pub trait IteratorRepr: Repr {}
+
+/// The methods of `IteratorRepr` (`rmodel.py`): `rtype_method_next` is
+/// `rtype_next`.
+pub(crate) fn iterator_rtype_method<R: Repr>(
+    r_iter: &R,
+    method_name: &str,
+    hop: &HighLevelOp,
+) -> RTypeResult {
+    match method_name {
+        "next" => r_iter.rtype_next(hop),
+        other => Err(TyperError::message(format!(
+            "missing {}.rtype_method_{other}",
+            r_iter.class_name()
+        ))),
+    }
+}
 
 // ____________________________________________________________
 // Concrete Repr leaves that every downstream port needs.
@@ -3833,6 +3851,7 @@ mod tests {
                 TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             },
         ));
@@ -4101,6 +4120,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
@@ -4551,6 +4571,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
@@ -4585,6 +4606,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let rtyper = rtyper_for_tests();
@@ -5095,6 +5117,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let adtmeth = SomeLLADTMeth::new(LowLevelPointerType::Ptr(ptr.clone()), ConstValue::None);
@@ -5593,6 +5616,7 @@ mod tests {
                     TO: PtrTarget::Func(FuncType {
                         args: vec![arg],
                         result: LowLevelType::Void,
+                        _id: Default::default(),
                     }),
                 },
                 Ok(None),
