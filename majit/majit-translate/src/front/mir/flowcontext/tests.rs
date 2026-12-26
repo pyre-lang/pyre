@@ -12398,6 +12398,198 @@ fn push_cast_ptr_to_int_emits_the_lltype_helper() {
     );
 }
 
+/// Run `check` on a new lowering of an empty body, once per case. Type 0 of
+/// the fixture is `c_void`.
+fn with_empty_lowering<D>(cases: Vec<D>, check: impl Fn(&mut super::Lowering, D)) {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![crate::front::mir::tests::c_void_opaque_decl(0)],
+        vec![],
+    );
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span, "ty": crate::front::mir::tests::i64_ty()}
+        ]},
+        "body": [{"statements": [], "terminator": {"span": span, "kind": "Return"}}],
+        "span": span
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    for case in cases {
+        let mut lowering = super::Lowering::new(
+            &llbc,
+            "fixture".into(),
+            &body,
+            crate::HostStaticAddrs::default(),
+            &[],
+            None,
+            &dont_look_inside,
+            crate::front::mir::empty_hint_set(),
+            &tombstoned,
+            &gc_struct_ids_llbc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::<String>::new(),
+            &accum,
+            &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+            false,
+            false,
+        )
+        .unwrap();
+        check(&mut lowering, case);
+    }
+}
+
+/// Arguments of the first call in `kinds` whose path ends with `leaf`.
+fn call_args_of(kinds: &[OpKind], leaf: &str) -> Option<Vec<crate::model::LinkArg>> {
+    kinds.iter().find_map(|kind| match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some(leaf) => Some(args.clone()),
+        _ => None,
+    })
+}
+
+/// `rbuiltin.py` `gen_cast` of an `llmemory.Address` to an integer is
+/// `cast_adr_to_int` (Signed), then `gen_cast(..., TGT)`. The address is not
+/// passed on as if it were already an integer.
+#[test]
+fn address_as_int_emits_cast_adr_to_int() {
+    use crate::front::mir::tests::{i64_ty, u8_ty, usize_ty};
+    let dests = vec![(i64_ty(), false), (usize_ty(), true), (u8_ty(), true)];
+    with_empty_lowering(dests, |lowering, (dest, unsigned)| {
+        let ptr = lowering
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let adr = lowering.emit_cast_ptr_to_adr(0, ptr);
+        let dest_ty: TyRef = serde_json::from_value(dest.clone()).unwrap();
+        let (last, _) = if unsigned {
+            lowering.raw_ptr_to_unsigned(0, true, &dest_ty, &adr)
+        } else {
+            lowering.raw_ptr_to_signed(0, true, &dest_ty, &adr)
+        }
+        .unwrap_or_else(|| panic!("an address converts to {dest}"));
+        let mut kinds: Vec<OpKind> = graph_ops(&lowering.graph)
+            .into_iter()
+            .map(|op| op.kind.clone())
+            .collect();
+        kinds.push(last);
+        assert_eq!(
+            call_args_of(&kinds, "cast_adr_to_int"),
+            Some(vec![adr.into()]),
+            "{dest}"
+        );
+        assert_eq!(call_args_of(&kinds, "cast_ptr_to_int"), None, "{dest}");
+        assert_eq!(call_args_of(&kinds, "r_uint").is_some(), unsigned, "{dest}");
+    });
+}
+
+/// The window data word and the items-block item address take an `Address`
+/// through `cast_adr_to_int` before the integer operation.
+#[test]
+fn address_words_convert_before_integer_operations() {
+    type Emit = fn(&mut super::Lowering, crate::flowspace::model::Variable);
+    let emits: Vec<Emit> = vec![
+        |lowering, adr| {
+            lowering.emit_gen_cast_ptr_to_unsigned(0, adr);
+        },
+        |lowering, adr| {
+            lowering.items_block_item_address(
+                0,
+                adr,
+                &["pyre_object", "object_array", "ITEMS_BLOCK_ITEMS_OFFSET"],
+            );
+        },
+    ];
+    with_empty_lowering(emits, |lowering, emit| {
+        let ptr = lowering
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let adr = lowering.emit_cast_ptr_to_adr(0, ptr);
+        emit(lowering, adr.clone());
+        let kinds: Vec<OpKind> = graph_ops(&lowering.graph)
+            .into_iter()
+            .map(|op| op.kind.clone())
+            .collect();
+        assert_eq!(
+            call_args_of(&kinds, "cast_adr_to_int"),
+            Some(vec![adr.into()])
+        );
+        assert_eq!(call_args_of(&kinds, "cast_ptr_to_int"), None);
+    });
+}
+
+/// `rbuiltin.py` `gen_cast` to a `Ptr` reads ORIG off the value: an `Address`
+/// is `cast_adr_to_ptr`, with no integer in between. A GC reference is
+/// `cast_ptr_to_int` then `cast_int_to_ptr`, never `force_cast`:
+/// `jtransform.py` `rewrite_op_force_cast` asserts that a GC source has a GC
+/// result.
+#[test]
+fn address_and_gc_ref_to_c_pointers_follow_gen_cast() {
+    use crate::flowspace::model::ConstValue;
+    use crate::front::mir::tests::{c_void_adt, u8_ty};
+    use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, VOIDP, VOIDPP};
+    let raw_mut = |ty: serde_json::Value| serde_json::json!({"RawPtr": [ty, "Mut"]});
+    let dests = || {
+        vec![
+            (raw_mut(u8_ty()), (*CCHARP).clone()),
+            (raw_mut(c_void_adt(0)), (*VOIDP).clone()),
+            (raw_mut(raw_mut(c_void_adt(0))), (*VOIDPP).clone()),
+        ]
+    };
+    let kinds_of = |lowering: &super::Lowering| -> Vec<OpKind> {
+        graph_ops(&lowering.graph)
+            .into_iter()
+            .map(|op| op.kind.clone())
+            .collect()
+    };
+    with_empty_lowering(dests(), |lowering, (dest, dest_ll)| {
+        let ptr = lowering
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let adr = lowering.emit_cast_ptr_to_adr(0, ptr);
+        let dest_ty: TyRef = serde_json::from_value(dest).unwrap();
+        let out = lowering
+            .try_emit_int_to_c_ptr(0, &dest_ty, adr.clone())
+            .expect("a C pointer destination");
+        assert_eq!(out.concretetype(), Some(dest_ll.clone()));
+        let kinds = kinds_of(lowering);
+        assert_eq!(
+            call_args_of(&kinds, "cast_adr_to_ptr"),
+            Some(vec![
+                adr.into(),
+                ConstValue::LowLevelType(Box::new(dest_ll)).into()
+            ])
+        );
+        assert_eq!(call_args_of(&kinds, "cast_adr_to_int"), None);
+        assert_eq!(call_args_of(&kinds, "cast_int_to_ptr"), None);
+    });
+    with_empty_lowering(dests(), |lowering, (dest, dest_ll)| {
+        let gc = lowering
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        let dest_ty: TyRef = serde_json::from_value(dest).unwrap();
+        let out = lowering
+            .try_emit_int_to_c_ptr(0, &dest_ty, gc.clone())
+            .expect("a C pointer destination");
+        assert_eq!(out.concretetype(), Some(dest_ll));
+        let kinds = kinds_of(lowering);
+        assert_eq!(
+            call_args_of(&kinds, "cast_ptr_to_int"),
+            Some(vec![gc.into()])
+        );
+        assert!(call_args_of(&kinds, "cast_int_to_ptr").is_some());
+        assert_eq!(call_args_of(&kinds, "cast"), None, "no rffi.cast");
+    });
+}
+
 /// `*mut UnicodeValueStorage as i64` (`w_str_from_storage`) is Str→Int,
 /// not Ref→Int. `rbuiltin.py gen_cast` Ptr→Signed is `cast_ptr_to_int`
 /// for the whole `'ref'` bank (`Ref` / `Str` / `StringBuilder`).

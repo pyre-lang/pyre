@@ -728,7 +728,7 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
     // `rstr.mallocstr`; the `name` slot is greyed from `type_object_custom_trace`.
     // The immortal fallback (pre-GC / snapshot tools) keeps an immortal STR that
     // an immortal holder can never grey. The type alloc above may collect; bases
-    // / dict are pinned. `bh_alloc_str_nofill` does not collect, so the STR cannot
+    // / dict are pinned. `malloc_str_nofill` does not collect, so the STR cannot
     // be swept before it is stored into the type below. `qualname` is a
     // `NameStorage` box born by `malloc_fixedsize` (nursery bump).
     let (name, qualname, raw) = if raw.is_null() {

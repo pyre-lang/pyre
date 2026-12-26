@@ -743,7 +743,7 @@ pub fn _ll_fixed_alloc_and_set_nonnull_f_trampoline(count: i64, item: f64) -> *m
 /// `len == 0` stays immortal. A declared slot is `alloc_nursery_typed`.
 /// With no collector the header tid is the declared slot, or `0` while
 /// the slot is unset.
-fn alloc_list_of_str_payload(len: usize) -> *mut u8 {
+fn alloc_list_of_str_payload(len: usize) -> majit_gc::header::GCREF {
     let Some(payload_size) = OBJECT_ITEMS_ITEM_SIZE
         .checked_mul(len)
         .and_then(|items_bytes| OBJECT_ITEMS_OFFSET.checked_add(items_bytes))
@@ -761,25 +761,26 @@ fn alloc_list_of_str_payload(len: usize) -> *mut u8 {
         std::process::abort();
     }
     let tid = if unset { 0 } else { declared };
-    let raw = if collector && !unset {
+    let gc = if collector && !unset {
         let gcref = majit_gc::alloc_nursery_typed(tid, payload_size);
         if gcref.is_null() {
             std::ptr::null_mut()
         } else {
-            gcref.0 as *mut u8
+            gcref.0 as majit_gc::header::GCREF
         }
     } else {
-        majit_gc::header::alloc_varsize_with_gc_header_immortal(payload_size, tid) as *mut u8
+        majit_gc::header::alloc_varsize_with_gc_header_immortal(payload_size, tid)
     };
-    if raw.is_null() {
+    if gc.is_null() {
         // `_ll_malloc_varsize_no_length`: null from `allocate` raises MemoryError.
         majit_gc::raise_memory_error();
         return std::ptr::null_mut();
     }
+    let ptr = gc as *mut u8;
     unsafe {
-        std::ptr::write_bytes(raw, 0, payload_size);
+        std::ptr::write_bytes(ptr, 0, payload_size);
     }
-    raw
+    gc
 }
 
 /// `HighLevelOp.convertvar` from a rust-heap `Vec<String>` (`{cap, ptr, len}`)
@@ -802,28 +803,26 @@ fn alloc_list_of_str_payload(len: usize) -> *mut u8 {
 #[majit_macros::dont_look_inside]
 pub extern "C" fn jit_ll_list_str_from_rust_vec(
     src: *mut std::vec::Vec<std::string::String>,
-) -> *mut u8 {
+) -> majit_gc::header::GCREF {
     let vec = if src.is_null() {
         std::vec::Vec::new()
     } else {
         unsafe { std::ptr::read(src) }
     };
     let len = vec.len();
-    let payload = alloc_list_of_str_payload(len);
-    if payload.is_null() {
+    let gc = alloc_list_of_str_payload(len);
+    if gc.is_null() {
         drop(vec);
         return std::ptr::null_mut();
     }
+    let ptr = gc as *mut u8;
     unsafe {
-        payload
-            .add(OBJECT_ITEMS_LEN_OFFSET)
-            .cast::<usize>()
-            .write(len);
+        ptr.add(OBJECT_ITEMS_LEN_OFFSET).cast::<usize>().write(len);
     }
     // `gct_fv_gc_malloc` `push_roots` / `pop_roots`: this array is the live
     // GC pointer across each string malloc. A minor collection rewrites the
     // slot; every use after the call reads it back.
-    let mut roots = [majit_ir::GcRef(payload as usize)];
+    let mut roots = [majit_ir::GcRef(gc as usize)];
     let collector = majit_gc::gc_allocator_installed();
     for (index, item) in vec.into_iter().enumerate() {
         let nbytes = item.len();
@@ -839,7 +838,8 @@ pub extern "C" fn jit_ll_list_str_from_rust_vec(
                 return std::ptr::null_mut();
             }
         };
-        let payload = roots[0].0 as *mut u8;
+        let gc = roots[0].0 as majit_gc::header::GCREF;
+        let ptr = gc as *mut u8;
         let bytes = item.as_bytes();
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -850,16 +850,15 @@ pub extern "C" fn jit_ll_list_str_from_rust_vec(
             if collector {
                 // `transform_generic_set` emits `write_barrier_from_array`
                 // before a GC-pointer store into an array.
-                majit_gc::gc_write_barrier_from_array(majit_ir::GcRef(payload as usize), index);
+                majit_gc::gc_write_barrier_from_array(majit_ir::GcRef(gc as usize), index);
             }
-            payload
-                .add(OBJECT_ITEMS_OFFSET)
+            ptr.add(OBJECT_ITEMS_OFFSET)
                 .cast::<usize>()
                 .add(index)
                 .write(gcref.0);
         }
     }
-    roots[0].0 as *mut u8
+    roots[0].0 as majit_gc::header::GCREF
 }
 
 #[cfg(test)]
@@ -1142,7 +1141,7 @@ mod tests {
         std::mem::forget(source);
         assert!(!payload.is_null());
         assert_eq!(HITS.load(Ordering::SeqCst), 2);
-        unsafe { free_list_of_str(payload, &[5, 4]) };
+        unsafe { free_list_of_str(payload as *mut u8, &[5, 4]) };
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1180,8 +1179,9 @@ mod tests {
         let empty = jit_ll_list_str_from_rust_vec(std::ptr::null_mut());
         assert!(!empty.is_null());
         unsafe {
-            assert_eq!(list_of_str_len(empty), 0);
-            free_list_of_str(empty, &[]);
+            let ptr = empty as *mut u8;
+            assert_eq!(list_of_str_len(ptr), 0);
+            free_list_of_str(ptr, &[]);
         }
 
         let mut spare = std::vec::Vec::<String>::with_capacity(4);
@@ -1190,8 +1190,9 @@ mod tests {
         std::mem::forget(spare);
         assert!(!empty_cap.is_null());
         unsafe {
-            assert_eq!(list_of_str_len(empty_cap), 0);
-            free_list_of_str(empty_cap, &[]);
+            let ptr = empty_cap as *mut u8;
+            assert_eq!(list_of_str_len(ptr), 0);
+            free_list_of_str(ptr, &[]);
         }
 
         let mut items = vec!["a".to_string(), "bb".to_string(), String::new()];
@@ -1201,11 +1202,12 @@ mod tests {
         assert!(!payload.is_null());
         let expected = ["a", "bb", ""];
         unsafe {
-            let hdr = majit_gc::header::header_of(payload as usize);
+            let ptr = payload as *mut u8;
+            let hdr = majit_gc::header::header_of(ptr as usize);
             assert_eq!((*hdr).type_id(), gc_object_items_array_gc_type_id());
-            assert_eq!(list_of_str_len(payload), expected.len());
+            assert_eq!(list_of_str_len(ptr), expected.len());
             for (index, text) in expected.iter().enumerate() {
-                let word = list_of_str_item(payload, index);
+                let word = list_of_str_item(ptr, index);
                 let s = word as *const super::super::rstr::STR;
                 assert_eq!((*s).hash, 0);
                 assert_eq!((*s).length, text.len());
@@ -1215,7 +1217,7 @@ mod tests {
                     0
                 );
             }
-            free_list_of_str(payload, &expected.map(str::len));
+            free_list_of_str(ptr, &expected.map(str::len));
         }
     }
 

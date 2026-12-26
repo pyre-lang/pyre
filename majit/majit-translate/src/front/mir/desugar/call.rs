@@ -1580,8 +1580,11 @@ impl<'a> Lowering<'a> {
         // annotation until `FunctionReprBase.call` (`rpbc.py`). A
         // GCREF-typed place can still intern as a classed GC pointer,
         // so the recast keys off the formal, not the actual's place
-        // type. GCREF→GCREF is identity at consider
-        // (`ann_cast_opaque_ptr` dest) and rtype (same `lowleveltype`).
+        // type. `HighLevelOp.convertvar` (`rtyper.py`) / `rmodel.py`
+        // returns the variable unchanged when from-repr equals
+        // to-repr: an actual interned as `llmemory.GCREF`
+        // (`src_word_is_gcref` on the intern, not the declared
+        // spelling) gets no op.
         for (index, formal) in call_formals.iter().enumerate() {
             if !tyref_is_gcref_spelling(formal, self.llbc) {
                 continue;
@@ -1589,6 +1592,9 @@ impl<'a> Lowering<'a> {
             let Some(actual) = args.get(index).cloned() else {
                 continue;
             };
+            if self.src_word_is_gcref(None, &actual) {
+                continue;
+            }
             let (kind, res) = self.recast_instance_to_gcref(&actual);
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: Some(res.clone()),
@@ -5836,24 +5842,24 @@ impl<'a> Lowering<'a> {
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else if self
                         .identity_cast_int_raw_ptr_to_ccharp(&call.dest.ty, first_arg_ty.as_ref())
+                        && !orig_lltype_is_ptr(&args[0])
+                        && !self.var_is_gc_ref_value(&args[0])
                     {
                         // `libc::malloc` is `*mut c_void` (`lltype.py`
                         // `ann_malloc` flavor raw, kind Int/Unsigned).
-                        // `ptr.cast::<u8>()` / `cast::<CHAR>()` is
-                        // `lltype.py` `ann_cast_int_to_ptr` / `rffi.cast`
-                        // onto `CCHARP`, the same wrap
-                        // `ensure_window_ccharp` /
-                        // `emit_window_from_raw_parts_ptr` emit. Other
-                        // identity casts stay aliases.
+                        // `ptr.cast::<u8>()` of a Primitive is
+                        // `lltype.py` `ann_cast_int_to_ptr`. A live Ptr
+                        // ORIG is Ptr → Ptr (`rbuiltin.py` `gen_cast`);
+                        // [`Self::bind_raw_u8_dest`] emits `rffi.cast`.
                         let res = emit_cast_int_to_ccharp(&mut self.graph, bb_id, args[0].clone());
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else {
                         self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     }
-                    // Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). An int-kind
-                    // source is already that word. A Ref receiver
-                    // (`p.cast::<u8>()` of `*mut i8`) `rffi.cast`s except
-                    // inside an items-base accessor (`cast_ptr_to_adr`).
+                    // Dest `*u8` is CCHARP (`rffi.py` `CCHARP`).
+                    // `rbuiltin.py` `gen_cast`: same lltype aliases;
+                    // a different Ptr / a Signed word is a new dest-typed
+                    // CCHARP. An items-base accessor keeps `cast_ptr_to_adr`.
                     self.bind_raw_u8_dest(mir_bb, dest_local, &call.dest.ty);
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;

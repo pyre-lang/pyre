@@ -1016,6 +1016,26 @@ pub(in crate::front::mir) fn paint_str_param_gcref(var: &Variable, ty: &ValueTyp
     }
 }
 
+/// `rtyper.py` `setconcretetype` of a parameter whose `FUNC.ARGS` entry is
+/// a raw `Ptr`: a function pointer is `Ptr(FuncType)`, `*mut c_void` is
+/// `rffi.VOIDP`. [`paint_str_param_gcref`] writes the bank (`history.py`
+/// `getkind` `'int'`) as `Signed`; `rbuiltin.py` `gen_cast` reads
+/// `v_value.concretetype`, where `Signed` is an integer.
+fn stamp_raw_ptr_param(
+    var: &Variable,
+    ty: &ValueType,
+    declared: &TyRef,
+    llbc: &Llbc,
+    error_carrier: crate::ErrorCarrierSpec<'_>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) {
+    if !matches!(ty, ValueType::Int | ValueType::Unsigned) {
+        return;
+    }
+    stamp_fn_ptr(var, declared, llbc, error_carrier, struct_fields);
+    stamp_raw_c_void_ptr(var, declared, llbc);
+}
+
 /// `PyGraph.__init__` (`flowspace/pygraph.py`): the startblock of a
 /// declared function, one named inputarg per formal parameter, built from
 /// the code object's locals alone. Returns the local-to-Variable table
@@ -1378,6 +1398,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
             None => (ty, class_root),
         };
         paint_str_param_gcref(&var, &ty);
+        if len_slot.is_none() {
+            stamp_raw_ptr_param(&var, &ty, &local.ty, llbc, error_carrier, struct_fields);
+        }
         if class_root.as_deref() == Some("CCHARP") {
             stamp_as_ccharp(&var);
         }
@@ -2531,6 +2554,16 @@ impl<'a> Lowering<'a> {
                 None => (ty, class_root),
             };
             paint_str_param_gcref(&var, &ty);
+            if len_slot.is_none() {
+                stamp_raw_ptr_param(
+                    &var,
+                    &ty,
+                    &local.ty,
+                    llbc,
+                    static_addrs.error_carrier,
+                    struct_fields,
+                );
+            }
             if class_root.as_deref() == Some("CCHARP") {
                 stamp_as_ccharp(&var);
             }
@@ -6536,6 +6569,19 @@ impl<'a> Lowering<'a> {
                 // assign must keep the mark so `slice::len` / `Rvalue::Len`
                 // still emit `__strlen` rather than `arraylen_gc`.
                 let dest_local = i as usize;
+                // The `STR` word of a copied `as_ptr` view, not a `CCHARP`.
+                let string_view_byte_ptr_copy = match &rvalue {
+                    Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+                        self.is_string_view_byte_ptr_copy(op, &dest_ty)
+                    }
+                    Rvalue::UnaryOp(kind, op) if unary_op_is_cast(kind) => {
+                        self.is_string_view_byte_ptr_copy(op, &dest_ty)
+                    }
+                    Rvalue::RawPtr { place, .. } => {
+                        self.is_string_view_byte_ptr_reborrow(place, &dest_ty)
+                    }
+                    _ => false,
+                };
                 let inherit_byte_view = match &rvalue {
                     Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
                         self.operand_is_string_byte_view(op)
@@ -6777,6 +6823,12 @@ impl<'a> Lowering<'a> {
                         LocalValue::One(result_var.clone())
                     },
                 );
+                // Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). `rbuiltin.py`
+                // `gen_cast`: a GCREF source is a new dest-typed word, not
+                // an alias (`llmemory.cast_ptr_to_adr` / `rffi.cast`).
+                if !string_view_byte_ptr_copy {
+                    self.bind_raw_u8_dest(mir_bb, i as usize, &dest_ty);
+                }
                 if let Some(src) = inherit_interior_src {
                     self.inherit_interior_elem_alias(dest_local, src);
                 }

@@ -890,11 +890,16 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     // (`ll2ctypes.py`) keys the analyser on the HostObject qualname.
     analyzer_for(&mut reg, "rffi.cast", rffi_cast);
     // llmemory.py — `@analyzer_for(cast_ptr_to_adr)`,
-    // `@analyzer_for(cast_adr_to_int)`.
+    // `@analyzer_for(cast_adr_to_ptr)`, `@analyzer_for(cast_adr_to_int)`.
     analyzer_for(
         &mut reg,
         "llmemory.cast_ptr_to_adr",
         llmemory_cast_ptr_to_adr,
+    );
+    analyzer_for(
+        &mut reg,
+        "llmemory.cast_adr_to_ptr",
+        llmemory_cast_adr_to_ptr,
     );
     analyzer_for(
         &mut reg,
@@ -3692,6 +3697,44 @@ fn llmemory_raw_memmove(
     Ok(())
 }
 
+/// Upstream `ann_cast_adr_to_ptr(s, s_type)` (`llmemory.py`).
+///
+/// ```python
+/// @analyzer_for(cast_adr_to_ptr)
+/// def ann_cast_adr_to_ptr(s, s_type):
+///     assert s_type.is_constant()
+///     return SomePtr(s_type.const)
+/// ```
+fn llmemory_cast_adr_to_ptr(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if !kwds.is_empty() || args_s.len() != 2 {
+        return Err(AnnotatorError::new(
+            "ann_cast_adr_to_ptr: expected (s, s_type)",
+        ));
+    }
+    let s_type = arg_at(args_s, 1, "llmemory.cast_adr_to_ptr");
+    if !s_type.is_constant() {
+        return Err(AnnotatorError::new(
+            "ann_cast_adr_to_ptr: s_type is not constant",
+        ));
+    }
+    match s_type.const_() {
+        Some(ConstValue::LowLevelType(ll)) => match ll.as_ref() {
+            LowLevelType::Ptr(ptr_ty) => Ok(somevalue_from_constant_ptrtype(ptr_ty)),
+            _ => Err(AnnotatorError::new(
+                "ann_cast_adr_to_ptr: s_type.const is not a Ptr",
+            )),
+        },
+        _ => Err(AnnotatorError::new(
+            "ann_cast_adr_to_ptr: s_type.const is not a LowLevelType",
+        )),
+    }
+}
+
 /// Upstream `ann_cast_adr_to_int(s, s_mode=None)` (`llmemory.py`).
 ///
 /// ```python
@@ -6249,6 +6292,7 @@ mod tests {
         assert!(is_registered("std.slice.from_raw_parts"));
         assert!(is_registered("std.slice.from_raw_parts_mut"));
         assert!(is_registered("llmemory.cast_ptr_to_adr"));
+        assert!(is_registered("llmemory.cast_adr_to_ptr"));
         assert!(is_registered("llmemory.cast_adr_to_int"));
         assert!(is_registered("llmemory.raw_memmove"));
     }
@@ -10672,6 +10716,33 @@ mod tests {
             matches!(two, SomeValue::Integer(_)),
             "2-arg mode form yields SomeInteger, got {two:?}"
         );
+    }
+
+    #[test]
+    fn ann_cast_adr_to_ptr_is_someptr_of_the_constant_type() {
+        use crate::flowspace::model::{ConstValue, Constant};
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rffi::VOIDP;
+
+        let s_addr = SomeValue::Address(SomeAddress::new());
+        let mut s_type = SomeValue::Type(super::super::model::SomeType::new());
+        let err = llmemory_cast_adr_to_ptr(
+            &bk(),
+            &[Some(s_addr.clone()), Some(s_type.clone())],
+            &no_kwds(),
+        )
+        .expect_err("ann_cast_adr_to_ptr asserts s_type.is_constant()");
+        assert!(err.to_string().contains("not constant"), "got {err}");
+
+        s_type.set_const_box(Constant::new(ConstValue::LowLevelType(Box::new(
+            (*VOIDP).clone(),
+        ))));
+        let out = llmemory_cast_adr_to_ptr(&bk(), &[Some(s_addr), Some(s_type)], &no_kwds())
+            .expect("ann_cast_adr_to_ptr returns SomePtr");
+        let SomeValue::Ptr(ptr) = &out else {
+            panic!("expected SomePtr, got {out:?}");
+        };
+        assert_eq!(LowLevelType::Ptr(Box::new(ptr.ll_ptrtype.clone())), *VOIDP);
     }
 
     #[test]
