@@ -236,6 +236,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(pyre_minimal_curses)");
     println!("cargo:rustc-check-cfg=cfg(rsocket_have_sockaddr_qrtr)");
     println!("cargo:rustc-check-cfg=cfg(rsocket_have_sockaddr_alg)");
+    println!("cargo:rustc-check-cfg=cfg(rpoll_have_ppoll)");
+    println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_PPOLL");
+    if std::env::var("DEP_MAJIT_RLIB_HAVE_PPOLL").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=rpoll_have_ppoll");
+    }
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_SOCKADDR_QRTR");
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_SOCKADDR_ALG");
     if std::env::var("DEP_MAJIT_RLIB_HAVE_SOCKADDR_QRTR").as_deref() == Ok("1") {

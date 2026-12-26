@@ -5,6 +5,12 @@
 #[cfg(all(any(unix, windows), feature = "host_env"))]
 use pyre_object::PyObjectRef;
 
+#[cfg(all(any(unix, windows), feature = "host_env"))]
+use pyre_interpreter::module::time::timeutils;
+
+#[cfg(all(unix, feature = "host_env"))]
+use indexmap::IndexMap;
+
 /// `select.poll` object — PyPy: `interp_select.py class Poll`.
 ///
 /// Holds the registered `{fd: events}` map and a re-entrancy guard.
@@ -16,7 +22,15 @@ use pyre_object::PyObjectRef;
 #[pyre_interpreter::pyre_class("select.poll", cpython_mutable)]
 #[derive(Default)]
 pub struct Poll {
-    fddict: std::collections::HashMap<i32, i16>,
+    /// `rpoll.poll` hands the descriptors over in this dict's order, and
+    /// `poll()` reports the ready ones in it.
+    ///
+    /// [3.15-spec] registration order ↔ PyPy `Poll.fddict` is an RPython
+    /// dict, whose order is that of its hash table; evidence: v3.15.0
+    /// `Modules/selectmodule.c` `update_ufd_array` fills the pollfd array with
+    /// `PyDict_Next`; `parity_tests/time_sleep_timestamp_conversion_errors.py`
+    /// asserts it against the pinned oracle.
+    fddict: IndexMap<i32, i16>,
     running: bool,
 }
 
@@ -124,7 +138,7 @@ impl Poll {
     /// an unknown descriptor.
     fn unregister(&mut self, w_fd: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
         let fd = filedescriptor_w(w_fd)?;
-        if self.fddict.remove(&fd).is_none() {
+        if self.fddict.shift_remove(&fd).is_none() {
             return Err(pyre_interpreter::PyError::key_error_with_key(
                 pyre_object::w_int_new(fd as i64),
             ));
@@ -135,67 +149,20 @@ impl Poll {
     /// `interp_select.py Poll.poll` — `timeout` is in milliseconds;
     /// `None` or a negative value blocks indefinitely.  Returns a list
     /// of `(fd, revents)` for the descriptors with pending events.
+    ///
+    /// [3.15-spec] `select_poll_poll_impl` converts the timeout with
+    /// `_PyTime_FromMillisecondsObject` ↔ PyPy `Poll.poll` takes
+    /// `space.c_int_w(space.int(w_timeout))` — a fraction of a millisecond is
+    /// rounded up, not cut off, an argument with `__index__` or `__float__`
+    /// alone is accepted, and the TypeError, NaN and OverflowError messages
+    /// are the ones of that function; evidence: v3.15.0
+    /// `Modules/selectmodule.c` `select_poll_poll_impl`.
     fn poll(
         &mut self,
         #[default(pyre_object::w_none())] w_timeout: PyObjectRef,
     ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-        // `None` / negative → block indefinitely (timeout = -1).  Otherwise
-        // `c_int_w(space.int(w_timeout))`: truncate a float to int, then
-        // range-check to a 32-bit C int (millisecond count).
-        let timeout: i32 = if unsafe { pyre_object::is_none(w_timeout) } {
-            -1
-        } else if unsafe { pyre_object::is_int(w_timeout) } {
-            let t = unsafe { pyre_object::w_int_get_value(w_timeout) };
-            if t < 0 {
-                -1
-            } else if t > i32::MAX as i64 {
-                return Err(pyre_interpreter::PyError::overflow_error(
-                    "expected a 32-bit integer",
-                ));
-            } else {
-                t as i32
-            }
-        } else if unsafe { pyre_object::is_long(w_timeout) } {
-            let big = unsafe { pyre_object::w_long_get_value(w_timeout) };
-            if big.get_sign() < 0 {
-                -1
-            } else if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                let t = pyre_object::longobject::jit_bigint_to_i64_value(big);
-                if t > i32::MAX as i64 {
-                    return Err(pyre_interpreter::PyError::overflow_error(
-                        "expected a 32-bit integer",
-                    ));
-                }
-                t as i32
-            } else {
-                return Err(pyre_interpreter::PyError::overflow_error(
-                    "expected a 32-bit integer",
-                ));
-            }
-        } else if unsafe { pyre_object::is_float(w_timeout) } {
-            let t = unsafe { pyre_object::w_float_get_value(w_timeout) };
-            // [3.15-spec] `_PyTime_FromMillisecondsObject` message; PyPy `space.int` raises ValueError "cannot convert float NaN to integer".
-            if t.is_nan() {
-                return Err(pyre_interpreter::PyError::value_error(
-                    "Invalid value NaN (not a number)",
-                ));
-            }
-            if t < 0.0 {
-                -1
-            } else {
-                let trunc = t.trunc();
-                if trunc > i32::MAX as f64 {
-                    return Err(pyre_interpreter::PyError::overflow_error(
-                        "expected a 32-bit integer",
-                    ));
-                }
-                trunc as i32
-            }
-        } else {
-            return Err(pyre_interpreter::PyError::type_error(
-                "timeout must be an integer or None",
-            ));
-        };
+        let timeout = timeout_w(w_timeout, timeutils::timestamp_from_milliseconds_w)?;
+        let mut ms = PollTimeout::from_timestamp(timeout)?;
 
         if self.running {
             return Err(pyre_interpreter::PyError::runtime_error(
@@ -203,20 +170,17 @@ impl Poll {
             ));
         }
 
-        // EINTR retry with a recomputed timeout (`Poll.poll` rounds the
-        // remaining time up to the next millisecond). A negative timeout
-        // stays blocking: `end_time` is only consulted after EINTR when the
+        // EINTR retry with a recomputed timeout. A negative timeout stays
+        // blocking: the deadline is only consulted after EINTR when the
         // caller asked for a finite wait.
-        let deadline = (timeout >= 0)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64));
-        let mut cur_timeout = timeout;
+        let deadline = timeout.and_then(deadline_from_timestamp);
         self.running = true;
         let ready = loop {
             // Snapshot first. `rpoll.poll` releases the GIL inside
             // `_rsocket_rffi.poll`, and this `&mut self` must not stay
             // borrowed across that call.
             let snapshot = self.fddict.clone();
-            match majit_rlib::rpoll::poll(&snapshot, cur_timeout) {
+            match ms.poll(&snapshot) {
                 Ok(ready) => break ready,
                 Err(err) if err.errno == libc::EINTR => {
                     // Deliver a pending signal, then retry. Reset `running`
@@ -228,13 +192,8 @@ impl Poll {
                         self.running = false;
                         return Err(err);
                     }
-                    if let Some(dl) = deadline {
-                        let now = std::time::Instant::now();
-                        cur_timeout = if now >= dl {
-                            0
-                        } else {
-                            ((dl - now).as_secs_f64() * 1000.0 + 0.999) as i32
-                        };
+                    if deadline.is_some() {
+                        ms = PollTimeout::from_timestamp(deadline.map(time_left))?;
                     }
                     continue;
                 }
@@ -261,6 +220,97 @@ impl Poll {
             retval.push(entry);
         }
         Ok(pyre_object::w_list_new(retval.take()))
+    }
+}
+
+/// The `timeout` of `select`, `poll.poll` and `kqueue.control`: `None` stays
+/// `None`, a number goes through `convert`, and its TypeError is replaced by
+/// the one these three functions share.
+#[cfg(all(any(unix, windows), feature = "host_env"))]
+pub(crate) fn timeout_w(
+    mut w_timeout: PyObjectRef,
+    convert: fn(PyObjectRef, timeutils::Round) -> Result<i64, pyre_interpreter::PyError>,
+) -> Result<Option<i64>, pyre_interpreter::PyError> {
+    if unsafe { pyre_object::is_none(w_timeout) } {
+        return Ok(None);
+    }
+    let ns = pyre_object::with_roots!(w_timeout => convert(w_timeout, timeutils::Round::Timeout));
+    match ns {
+        Ok(ns) => Ok(Some(ns)),
+        Err(err) if err.kind == pyre_interpreter::PyErrorKind::TypeError => {
+            let name = match pyre_interpreter::typedef::r#type(w_timeout) {
+                Some(tp) => unsafe {
+                    pyre_interpreter::baseobjspace::type_fully_qualified_name(tp.as_ptr())
+                },
+                None => rustpython_wtf8::Wtf8Buf::from("object"),
+            };
+            Err(pyre_interpreter::PyError::type_error(format!(
+                "timeout must be a real number or None, not {name}"
+            )))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// When a wait of `ns` nanoseconds that starts now ends; `None` for a
+/// negative count.
+#[cfg(all(any(unix, windows), feature = "host_env"))]
+fn deadline_from_timestamp(ns: i64) -> Option<std::time::Instant> {
+    let timeout = std::time::Duration::from_nanos(u64::try_from(ns).ok()?);
+    Some(std::time::Instant::now() + timeout)
+}
+
+/// The nanoseconds until `deadline`, 0 once it has passed.
+#[cfg(all(any(unix, windows), feature = "host_env"))]
+fn time_left(deadline: std::time::Instant) -> i64 {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    i64::try_from(left.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// The timeout argument of `poll()` in milliseconds, or of `ppoll()` as a
+/// timespec where the C library has it (`HAVE_PPOLL`).
+#[cfg(all(unix, feature = "host_env"))]
+struct PollTimeout(
+    #[cfg(rpoll_have_ppoll)] Option<libc::timespec>,
+    #[cfg(not(rpoll_have_ppoll))] i32,
+);
+
+#[cfg(all(unix, feature = "host_env"))]
+impl PollTimeout {
+    /// `None` and a negative count block.
+    #[cfg(rpoll_have_ppoll)]
+    fn from_timestamp(ns: Option<i64>) -> Result<Self, pyre_interpreter::PyError> {
+        Ok(Self(ns.filter(|ns| *ns >= 0).map(|ns| {
+            let (tv_sec, tv_nsec) = timeutils::timestamp_as_timespec(ns);
+            libc::timespec {
+                tv_sec: tv_sec as _,
+                tv_nsec: tv_nsec as _,
+            }
+        })))
+    }
+
+    #[cfg(not(rpoll_have_ppoll))]
+    fn from_timestamp(ns: Option<i64>) -> Result<Self, pyre_interpreter::PyError> {
+        let Some(ns) = ns else {
+            return Ok(Self(-1));
+        };
+        let ms = timeutils::timestamp_divide(ns, timeutils::MS_TO_NS, timeutils::Round::Timeout);
+        match i32::try_from(ms) {
+            Ok(ms) => Ok(Self(ms.max(-1))),
+            Err(_) => Err(pyre_interpreter::PyError::overflow_error(
+                "timeout is too large",
+            )),
+        }
+    }
+
+    fn poll(
+        &self,
+        fddict: &IndexMap<i32, i16>,
+    ) -> Result<Vec<(i32, i32)>, majit_rlib::rpoll::PollError> {
+        #[cfg(rpoll_have_ppoll)]
+        return majit_rlib::rpoll::ppoll(fddict, self.0);
+        #[cfg(not(rpoll_have_ppoll))]
+        return majit_rlib::rpoll::poll(fddict, self.0);
     }
 }
 
@@ -398,13 +448,16 @@ fn fd_set_ptr(set: &mut Option<PreparedFdSet>) -> *mut majit_rlib::_rsocket_rffi
     }
 }
 
-/// `_call_select` writes `int(timeout)` and `int((timeout - sec) * 1000000)`.
+/// `_PyTime_AsTimeval(timeout, &tv, _PyTime_ROUND_TIMEOUT)`. The seconds of a
+/// Windows `timeval` are a C `long`.
 #[cfg(all(any(unix, windows), feature = "host_env"))]
-fn fill_timeval(timeout: f64, tv: &mut OsTimeval) {
-    let sec = timeout as i64;
-    let usec = ((timeout - sec as f64) * 1_000_000.0) as i64;
-    tv.tv_sec = sec as _;
+fn fill_timeval(ns: i64, tv: &mut OsTimeval) -> Result<(), pyre_interpreter::PyError> {
+    let (sec, usec) = timeutils::timestamp_as_timeval(ns, timeutils::Round::Timeout);
+    tv.tv_sec = sec.try_into().map_err(|_| {
+        pyre_interpreter::PyError::overflow_error("timestamp out of range for platform time_t")
+    })?;
     tv.tv_usec = usec as _;
+    Ok(())
 }
 
 /// Dispose of a failed `select()`.  `Ok` means the call was interrupted and
@@ -511,6 +564,29 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                             args[2],
                             args.get(3).copied().unwrap_or(pyre_object::PY_NULL),
                         ]);
+                        // [3.15-spec] The timeout is converted before the three
+                        // sequences are read, to an int64 nanosecond count ↔ PyPy
+                        // `select` takes `space.float_w` after them; evidence:
+                        // v3.15.0 `Modules/selectmodule.c` `select_select_impl`
+                        // calls `_PyTime_FromSecondsObject` before `seq2set`.
+                        let w_timeout = arg_roots.get(args_base + 3);
+                        let timeout = if w_timeout.is_null() {
+                            None
+                        } else {
+                            timeout_w(w_timeout, timeutils::timestamp_w)?
+                        };
+                        let mut tv = OsTimeval {
+                            tv_sec: 0,
+                            tv_usec: 0,
+                        };
+                        if let Some(ns) = timeout {
+                            fill_timeval(ns, &mut tv)?;
+                            if ns < 0 {
+                                return Err(pyre_interpreter::PyError::value_error(
+                                    "timeout must be non-negative",
+                                ));
+                            }
+                        }
                         let rfds = collect_fds(arg_roots.get(args_base))?;
                         let wfds = collect_fds(arg_roots.get(args_base + 1))?;
                         let xfds = collect_fds(arg_roots.get(args_base + 2))?;
@@ -533,66 +609,20 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                         #[cfg(windows)]
                         let nfds: i32 = 0;
 
-                        // `interp_select.py select` — `None` blocks forever, else
-                        // `space.float_w` (applies `__float__`); a negative count is
-                        // a ValueError.
-                        let w_timeout = arg_roots.get(args_base + 3);
-                        let timeout_secs: Option<f64> =
-                            match (!w_timeout.is_null()).then_some(w_timeout) {
-                                None => None,
-                                Some(t) if unsafe { pyre_object::is_none(t) } => None,
-                                Some(t) => {
-                                    let secs = pyre_interpreter::baseobjspace::float_w(t)?;
-                                    if secs < 0.0 {
-                                        return Err(pyre_interpreter::PyError::value_error(
-                                            "timeout must be non-negative",
-                                        ));
-                                    }
-                                    Some(secs)
-                                }
-                            };
-
                         // `_call_select` builds each fd_set once, then retries on
                         // EINTR without rebuilding. POSIX leaves the sets unmodified
                         // when `select` fails. The first pass writes the caller's
-                        // timeout. After EINTR only a positive timeout is replaced
-                        // with the time left until the deadline taken here; a zero
-                        // timeout stays zero. A non-finite timeout, or one `Duration`
-                        // cannot represent, is a ValueError: `float_w` accepts it,
-                        // and it is not a finite timeval.
-                        let mut timeout_left = timeout_secs;
-                        let end_time = if let Some(s) = timeout_secs.filter(|s| *s > 0.0) {
-                            Some(
-                                std::time::Duration::try_from_secs_f64(s)
-                                    .ok()
-                                    .and_then(|d| std::time::Instant::now().checked_add(d))
-                                    .ok_or_else(|| {
-                                        pyre_interpreter::PyError::value_error(
-                                            "timeout is too large",
-                                        )
-                                    })?,
-                            )
-                        } else if timeout_secs.is_some_and(|s| !s.is_finite()) {
-                            return Err(pyre_interpreter::PyError::value_error(
-                                "timeout is too large",
-                            ));
-                        } else {
-                            None
-                        };
+                        // timeout; after EINTR it is replaced with the time left
+                        // until the deadline taken here.
+                        let end_time = timeout.and_then(deadline_from_timestamp);
                         let mut rset = prepare_fd_set(&rfds)?;
                         let mut wset = prepare_fd_set(&wfds)?;
                         let mut xset = prepare_fd_set(&xfds)?;
-                        let mut tv = OsTimeval {
-                            tv_sec: 0,
-                            tv_usec: 0,
-                        };
                         let res = loop {
-                            let tv_ptr = match timeout_left {
-                                None => std::ptr::null_mut(),
-                                Some(t) => {
-                                    fill_timeval(t, &mut tv);
-                                    &raw mut tv
-                                }
+                            let tv_ptr = if timeout.is_some() {
+                                &raw mut tv
+                            } else {
+                                std::ptr::null_mut()
                             };
                             // `_rsocket_rffi.select` releases the GIL and stashes errno.
                             let res = unsafe {
@@ -609,19 +639,10 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                             }
                             let errno = majit_rlib::_rsocket_rffi::geterrno();
                             // A retryable failure returns `Ok`, having delivered any
-                            // pending signal. `_call_select` then updates `timeout`
-                            // only when it was positive.
+                            // pending signal.
                             select_failure(std::io::Error::from_raw_os_error(errno))?;
-                            if let (Some(t), Some(dl)) = (timeout_left, end_time)
-                                && t > 0.0
-                            {
-                                let now = std::time::Instant::now();
-                                let remaining = if now >= dl {
-                                    0.0
-                                } else {
-                                    (dl - now).as_secs_f64()
-                                };
-                                timeout_left = Some(remaining);
+                            if let Some(deadline) = end_time {
+                                fill_timeval(time_left(deadline), &mut tv)?;
                             }
                         };
 

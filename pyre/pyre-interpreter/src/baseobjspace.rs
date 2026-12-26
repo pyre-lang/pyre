@@ -11872,6 +11872,27 @@ pub fn c_int_w(obj: PyObjectRef) -> Result<i32, PyError> {
     Ok(value as i32)
 }
 
+/// The `"i"` format unit of `PyArg_ParseTuple`: `PyLong_AsLong`, whose
+/// OverflowError names the C `long`, then the range of a C `int`. An error
+/// raised by `__index__` itself is passed on.
+pub fn getargs_int_w(obj: PyObjectRef) -> Result<i32, PyError> {
+    let long_overflow = || PyError::overflow_error("Python int too large to convert to C long");
+    let value = match int_w(space_index(obj)?) {
+        Err(err) if err.kind == PyErrorKind::OverflowError => return Err(long_overflow()),
+        value => value?,
+    };
+    // A C `long` is 32 bits wide on Windows, where the first message covers
+    // everything out of range.
+    let value = std::ffi::c_long::try_from(value).map_err(|_| long_overflow())?;
+    i32::try_from(value).map_err(|_| {
+        PyError::overflow_error(if value > 0 {
+            "signed integer is greater than maximum"
+        } else {
+            "signed integer is less than minimum"
+        })
+    })
+}
+
 /// The `str` check the `text_w` family shares —
 /// `_typed_unwrap_error(space, "str")`, `"expected %s, got %T object"`.
 ///

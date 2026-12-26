@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rposix_have_sched_getparam)");
     println!("cargo:rustc-check-cfg=cfg(rposix_have_memfd_create)");
     println!("cargo:rustc-check-cfg=cfg(rposix_have_unshare)");
+    println!("cargo:rustc-check-cfg=cfg(rtime_have_clock_nanosleep)");
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_PIPE2");
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_FADVISE");
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_FALLOCATE");
@@ -32,6 +33,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_SCHED_GETPARAM");
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_MEMFD_CREATE");
     println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_UNSHARE");
+    println!("cargo:rerun-if-env-changed=DEP_MAJIT_RLIB_HAVE_CLOCK_NANOSLEEP");
+    if std::env::var("DEP_MAJIT_RLIB_HAVE_CLOCK_NANOSLEEP").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=rtime_have_clock_nanosleep");
+    }
     // These mirror `moduledef.py`'s `rposix.HAVE_PIPE2` / `hasattr(rposix, 'posix_fadvise')`.
     if std::env::var("DEP_MAJIT_RLIB_HAVE_PIPE2").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=rposix_have_pipe2");

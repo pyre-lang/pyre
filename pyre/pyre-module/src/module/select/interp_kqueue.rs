@@ -221,7 +221,7 @@ impl W_Kqueue {
         &mut self,
         mut w_changelist: PyObjectRef,
         max_events: PyIndexCInt,
-        #[default(pyre_object::w_none())] mut w_timeout: PyObjectRef,
+        #[default(pyre_object::w_none())] w_timeout: PyObjectRef,
     ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
         if self.open_fd() < 0 {
             return Err(pyre_interpreter::PyError::value_error(
@@ -234,32 +234,19 @@ impl W_Kqueue {
             )));
         }
 
-        let timeout_is_none = unsafe { pyre_object::is_none(w_timeout) };
-        let timeout: Option<std::time::Duration> = if timeout_is_none {
-            None
-        } else {
-            let nanos = match pyre_object::with_roots!(w_changelist, w_timeout => timestamp_w(w_timeout))
-            {
-                Ok(nanos) => nanos,
-                Err(err) if err.kind == pyre_interpreter::PyErrorKind::TypeError => {
-                    let name = match pyre_interpreter::typedef::r#type(w_timeout) {
-                        Some(tp) => unsafe {
-                            pyre_interpreter::baseobjspace::type_fully_qualified_name(tp.as_ptr())
-                        },
-                        None => rustpython_wtf8::Wtf8Buf::from("object"),
-                    };
-                    return Err(pyre_interpreter::PyError::type_error(format!(
-                        "timeout must be a real number or None, not {name}"
-                    )));
+        let timeout = pyre_object::with_roots!(w_changelist => {
+            super::interp_select::timeout_w(w_timeout, timestamp_w)
+        })?;
+        let timeout = match timeout {
+            None => None,
+            Some(ns) => match u64::try_from(ns) {
+                Ok(ns) => Some(std::time::Duration::from_nanos(ns)),
+                Err(_) => {
+                    return Err(pyre_interpreter::PyError::value_error(
+                        "timeout must be positive or None",
+                    ));
                 }
-                Err(err) => return Err(err),
-            };
-            if nanos < 0 {
-                return Err(pyre_interpreter::PyError::value_error(
-                    "timeout must be positive or None",
-                ));
-            }
-            Some(std::time::Duration::from_nanos(nanos as u64))
+            },
         };
 
         let changelist_is_none = unsafe { pyre_object::is_none(w_changelist) };

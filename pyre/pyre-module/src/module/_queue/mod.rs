@@ -11,6 +11,7 @@
 //! not a claim of provenance for this type.
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
+use pyre_interpreter::module::time::timeutils;
 use pyre_object::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -117,44 +118,29 @@ fn queue_notify_one(queue: &W_SimpleQueue) {
 /// `_PyTime_FromSecondsObject` runs before the sign check, so a value it cannot
 /// represent as a nanosecond timestamp is refused rather than turned into a
 /// wait: an infinity would otherwise block forever and a NaN would poll once.
-/// The conversion is the one `_thread.lock.acquire` already performs
-/// (`module/thread/mod.rs parse_acquire_args`).
 fn parse_timeout(
     block: bool,
     timeout: PyObjectRef,
-) -> Result<Option<f64>, pyre_interpreter::PyError> {
+) -> Result<Option<i64>, pyre_interpreter::PyError> {
     if !block {
         return Ok(None);
     }
     if timeout.is_null() || unsafe { pyre_object::is_none(timeout) } {
         return Ok(None);
     }
-    let seconds = pyre_interpreter::baseobjspace::float_w(timeout)?;
-    if seconds.is_nan() {
-        return Err(pyre_interpreter::PyError::value_error(
-            "Invalid value NaN (not a number)",
-        ));
-    }
-    // `rarithmetic.ovfcheck_float_to_longlong` bounds, as in `parse_acquire_args`.
-    const NS_MIN: f64 = -9223372036854776832.0;
-    const NS_MAX: f64 = 9223372036854775296.0;
-    if !(NS_MIN..NS_MAX).contains(&(seconds * 1e9).ceil()) {
-        return Err(pyre_interpreter::PyError::overflow_error(
-            "timestamp out of range for platform time_t",
-        ));
-    }
-    if seconds < 0.0 {
+    let ns = timeutils::timestamp_w(timeout, timeutils::Round::Ceiling)?;
+    if ns < 0 {
         return Err(pyre_interpreter::PyError::value_error(
             "'timeout' must be a non-negative number",
         ));
     }
-    Ok(Some(seconds))
+    Ok(Some(ns))
 }
 
-/// `parse_timeout` accepted only a finite, non-negative number of seconds, so
-/// the deadline is always representable and `None` means "wait forever".
-fn deadline_from_timeout(timeout: Option<f64>) -> Option<Instant> {
-    timeout.map(|seconds| Instant::now() + Duration::from_secs_f64(seconds))
+/// `parse_timeout` accepted only a non-negative number of nanoseconds; `None`
+/// means "wait forever".
+fn deadline_from_timeout(timeout: Option<i64>) -> Option<Instant> {
+    timeout.map(|ns| Instant::now() + Duration::from_nanos(ns as u64))
 }
 
 fn empty_error() -> pyre_interpreter::PyError {
@@ -199,7 +185,7 @@ fn simplequeue_put(queue: &W_SimpleQueue, item: PyObjectRef) -> PyObjectRef {
 #[majit_macros::dont_look_inside]
 fn simplequeue_wait_for_item(
     queue: &W_SimpleQueue,
-    timeout: Option<f64>,
+    timeout: Option<i64>,
 ) -> Result<MutexGuard<'_, VecDeque<PyObjectRef>>, pyre_interpreter::PyError> {
     let mut guard = queue_lock(&queue.queue);
     let deadline = deadline_from_timeout(timeout);
@@ -245,7 +231,7 @@ fn simplequeue_get(
 #[majit_macros::dont_look_inside]
 fn simplequeue_wait_and_pop(
     queue: &W_SimpleQueue,
-    timeout: Option<f64>,
+    timeout: Option<i64>,
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     let mut guard = simplequeue_wait_for_item(queue, timeout)?;
     guard.pop_front().ok_or_else(empty_error)

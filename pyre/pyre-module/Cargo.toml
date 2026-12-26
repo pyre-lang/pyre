@@ -31,6 +31,7 @@ pyre-interpreter = { workspace = true }
 pyre-macros = { workspace = true }
 pyre-native = { workspace = true }
 ctor = { workspace = true }
+indexmap = { workspace = true }
 libc = { workspace = true }
 linkme = { workspace = true }
 bitflags = { workspace = true }

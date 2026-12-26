@@ -144,17 +144,16 @@ fn clock_gettime_timespec(
     Ok(ts)
 }
 
-/// Monotonic reading as a `Duration`, for sleep deadlines.
-#[cfg(all(unix, feature = "host_env"))]
-fn clock_monotonic_duration() -> Option<std::time::Duration> {
-    let ts = clock_gettime_timespec(majit_rlib::rtime::CLOCK_MONOTONIC? as _).ok()?;
-    if ts.c_tv_sec < 0 {
-        return None;
-    }
-    Some(std::time::Duration::new(
-        ts.c_tv_sec as u64,
-        ts.c_tv_nsec as u32,
-    ))
+/// `_monotonic_impl` as a `Duration`, for sleep deadlines. A failed read
+/// raises: the kernel compares an absolute deadline with its own clock, so no
+/// other clock can stand in.
+#[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
+fn clock_monotonic_duration() -> Result<std::time::Duration, crate::PyError> {
+    majit_rlib::rtime::CLOCK_MONOTONIC
+        .ok_or(libc::EINVAL)
+        .and_then(|clk| clock_gettime_timespec(clk as _))
+        .map(|ts| std::time::Duration::new(ts.c_tv_sec as u64, ts.c_tv_nsec as u32))
+        .map_err(|errno| crate::PyError::os_error_syscall(errno, pyre_object::PY_NULL))
 }
 
 fn monotonic_seconds() -> f64 {
@@ -328,9 +327,13 @@ pub fn monotonic(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 
 /// time.sleep(seconds)
 ///
-/// Routes through `host_env::time::nanosleep` on Unix when available so
-/// that signal-driven wakeups propagate; falls back to
-/// `std::thread::sleep` otherwise.
+/// `interp_time.py time_sleep`. On Unix the wait runs toward a monotonic
+/// deadline and delivers pending signals when one interrupts it.
+///
+/// [3.15-spec] `time_sleep` raises the auditing event `time.sleep` with the
+/// unconverted argument ↔ PyPy `time_sleep` raises none; evidence:
+/// `test_audit.py` `test_time` expects `("time.sleep", "0")`, `"0.0625"` and
+/// `"-1"`, and `test_time_fail` expects a failing hook to abort the call.
 pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() != 1 {
         return Err(crate::PyError::type_error(format!(
@@ -339,15 +342,17 @@ pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         )));
     }
     let mut w_secs = args[0];
-    let timeout_ns = pyre_object::with_roots!(w_secs => super::timeutils::timestamp_w(w_secs))?;
+    pyre_object::with_roots!(w_secs => {
+        crate::module::sys::vm::audit("time.sleep", &[w_secs])
+    })?;
+    let timeout_ns = pyre_object::with_roots!(w_secs => {
+        super::timeutils::timestamp_w(w_secs, super::timeutils::Round::Timeout)
+    })?;
     // `interp_time.py` — `if not (timeout >= 0)`.
     if timeout_ns < 0 {
         return Err(crate::PyError::value_error(
             "sleep length must be non-negative",
         ));
-    }
-    if timeout_ns == 0 {
-        return Ok(w_none());
     }
     let dur = std::time::Duration::from_nanos(timeout_ns as u64);
     // `nanosleep` is a `releasegil=True` external (interp_time.py), so
@@ -371,10 +376,33 @@ pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         // deadline from `rtime.c_clock_gettime(CLOCK_MONOTONIC)`; on EINTR
         // deliver any pending signal and retry with the remaining time,
         // breaking once the deadline has passed.
-        let now = clock_monotonic_duration().unwrap_or_else(|| monotonic_baseline().elapsed());
-        let deadline = now + dur;
+        let deadline = clock_monotonic_duration()? + dur;
+        #[cfg(not(rtime_have_clock_nanosleep))]
         let mut remaining = dur;
         loop {
+            // `TIMER_ABSTIME`: a retry waits for the same deadline.
+            #[cfg(rtime_have_clock_nanosleep)]
+            let slept = pyre_object::with_roots!(w_secs => {
+                let _blocking = crate::module::thread::before_external_block();
+                let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
+                ts.c_tv_sec = deadline.as_secs() as _;
+                ts.c_tv_nsec = deadline.subsec_nanos() as _;
+                let ret = unsafe {
+                    majit_rlib::rtime::c_clock_nanosleep(
+                        libc::CLOCK_MONOTONIC,
+                        libc::TIMER_ABSTIME,
+                        &mut ts,
+                        std::ptr::null_mut(),
+                    )
+                };
+                // `py_clock_nanosleep`: the C function returns the error
+                // number instead of setting errno.
+                if ret != 0 {
+                    majit_rlib::rposix::set_saved_errno(ret);
+                }
+                ret
+            });
+            #[cfg(not(rtime_have_clock_nanosleep))]
             let slept = pyre_object::with_roots!(w_secs => {
                 let _blocking = crate::module::thread::before_external_block();
                 let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
@@ -392,12 +420,14 @@ pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
                 pyre_object::with_roots!(w_secs => {
                     crate::module::signal::interp_signal::checksignals_now()
                 })?;
-                let now =
-                    clock_monotonic_duration().unwrap_or_else(|| monotonic_baseline().elapsed());
+                let now = clock_monotonic_duration()?;
                 if now >= deadline {
                     return Ok(w_none());
                 }
-                remaining = deadline - now;
+                #[cfg(not(rtime_have_clock_nanosleep))]
+                {
+                    remaining = deadline - now;
+                }
             } else {
                 return Err(crate::PyError::os_error_with_errno(
                     errno,
@@ -944,6 +974,14 @@ pub fn clock_gettime_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
 }
 
 /// time.clock_settime(clk_id, time: float) → None
+///
+/// [3.15-spec] `time_clock_settime` reads `clk_id` as a C int and rounds the
+/// time down to an int64 nanosecond count ↔ PyPy `clock_settime` takes a float
+/// and truncates its parts — NaN, an infinity and `2**40` raise before the
+/// clock is touched, and an argument with `__index__` alone is accepted;
+/// evidence: v3.15.0 `Modules/timemodule.c` `time_clock_settime`, which parses
+/// `"iO:clock_settime"` and calls `_PyTime_FromSecondsObject` with
+/// `_PyTime_ROUND_FLOOR`.
 #[cfg(all(
     unix,
     feature = "host_env",
@@ -951,35 +989,24 @@ pub fn clock_gettime_ns(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     not(feature = "sandbox")
 ))]
 pub fn clock_settime(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() < 2 {
-        return Err(crate::PyError::type_error(
-            "clock_settime() requires 2 arguments",
-        ));
-    }
-    if !unsafe { is_int(args[0]) } {
-        return Err(crate::PyError::type_error("clock id must be an integer"));
+    if args.len() != 2 {
+        return Err(crate::PyError::type_error(format!(
+            "clock_settime() takes exactly 2 arguments ({} given)",
+            args.len()
+        )));
     }
     let mut w_clk_id = args[0];
     let mut w_when = args[1];
-    let id = unsafe { w_int_get_value(w_clk_id) } as majit_rlib::rffi::SIGNED;
-    let secs = unsafe {
-        if is_int(w_when) {
-            w_int_get_value(w_when) as f64
-        } else if is_float(w_when) {
-            floatobject::w_float_get_value(w_when)
-        } else {
-            return Err(crate::PyError::type_error(
-                "clock_settime: time must be a real number",
-            ));
-        }
-    };
-    // Build a signed timespec: `integer_secs = rffi.cast(c_tv_sec, secs)`
-    // truncates toward zero, `frac = secs - integer_secs`.
-    let integer_secs = secs.trunc();
-    let frac = secs - integer_secs;
+    let id = pyre_object::with_roots!(w_clk_id, w_when => {
+        crate::baseobjspace::getargs_int_w(w_clk_id)
+    })?;
+    let ns = pyre_object::with_roots!(w_clk_id, w_when => {
+        super::timeutils::timestamp_w(w_when, super::timeutils::Round::Floor)
+    })?;
+    let (tv_sec, tv_nsec) = super::timeutils::timestamp_as_timespec(ns);
     let mut ts = unsafe { std::mem::zeroed::<majit_rlib::rtime::TIMESPEC>() };
-    ts.c_tv_sec = integer_secs as _;
-    ts.c_tv_nsec = (frac * 1e9) as _;
+    ts.c_tv_sec = tv_sec as _;
+    ts.c_tv_nsec = tv_nsec as _;
     let ret = pyre_object::with_roots!(w_clk_id, w_when => unsafe {
         majit_rlib::rtime::c_clock_settime(id as _, &mut ts)
     });
