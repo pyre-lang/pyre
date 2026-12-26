@@ -90,6 +90,11 @@ impl TestGilGuard {
         } else if release {
             majit_gc::rgil::acquire_maybe_in_new_thread();
         }
+        // The launcher starts the collector before it creates an execution
+        // context. In the other order the first intern builds the process-wide
+        // `interned_strings` table in host memory, no collection traces it, and
+        // its entries array goes stale once a resize allocates it in the nursery.
+        crate::eval::init_gc_subsystem();
         Self(release)
     }
 }
