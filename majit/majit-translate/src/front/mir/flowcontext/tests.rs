@@ -14015,6 +14015,14 @@ fn eval_cast_int_to_ptr_of_codeobject_is_int_identity() {
 /// Harvest `names` of `modules` from the rlib, object and interpreter
 /// artefacts together.
 fn harvest_functions(modules: &[&str], names: &[&str]) -> crate::front::semantic::SemanticProgram {
+    harvest_functions_with(crate::HostStaticAddrs::default(), modules, names)
+}
+
+fn harvest_functions_with(
+    static_addrs: crate::HostStaticAddrs<'_>,
+    modules: &[&str],
+    names: &[&str],
+) -> crate::front::semantic::SemanticProgram {
     use crate::runtime_names::artifacts;
     let llbcs = [
         artifacts::MAJIT_RLIB_ULLBC,
@@ -14024,7 +14032,7 @@ fn harvest_functions(modules: &[&str], names: &[&str]) -> crate::front::semantic
     .map(crate::test_support::load_ullbc);
     crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &llbcs,
-        crate::HostStaticAddrs::default(),
+        static_addrs,
         modules,
         names,
     )
@@ -14044,6 +14052,94 @@ fn harvested_callcontrol(
     cc.set_known_struct_names(program.known_struct_names.clone());
     cc.set_struct_fields(program.struct_fields.clone());
     cc
+}
+
+/// The portal calls `bytecode_only_trace` inside its exception handler, and
+/// `BaseInliner.inline_once` splices it there only when each operation that
+/// raises has an exception exit of its own.
+#[test]
+fn bytecode_only_trace_raises_only_through_its_exception_exits() {
+    // `run_trace_func` raises through an exit only when `PyError` is declared
+    // as the exception carrier.
+    let static_addrs = crate::HostStaticAddrs {
+        error_carrier: crate::ErrorCarrierSpec {
+            carrier_path: "pyre_interpreter::error::PyError",
+            carrier_class: "error::PyErrorObject",
+            carrier_wrappers: &[],
+            to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
+            from_exc_object: Some(("PyError", "from_exc_object")),
+        },
+        ..Default::default()
+    };
+    let program = harvest_functions_with(
+        static_addrs,
+        &["pyframe", "executioncontext"],
+        &[
+            "bytecode_only_trace",
+            "run_trace_func",
+            "gettrace",
+            "get_w_f_trace",
+            "getdebug_data",
+        ],
+    );
+    let _origins =
+        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
+    let mut cc = harvested_callcontrol(&program);
+    crate::local_crates::with_local_crate_root("pyre_interpreter", || {
+        for func in &program.functions {
+            let (Some(graph), Some(owner)) =
+                (func.lazy_graph().get(), func.self_ty_root.as_deref())
+            else {
+                continue;
+            };
+            let path = crate::CallPath::for_impl_method(owner, &func.name);
+            cc.register_function_graph(path, graph.clone());
+        }
+        let mut analysis = crate::codewriter::call::AnalysisCache::default();
+        let mut raising = Vec::new();
+        for leaf in [
+            "getdebug_data",
+            "get_w_f_trace",
+            "gettrace",
+            "bytecode_only_trace",
+        ] {
+            let graph = program
+                .functions
+                .iter()
+                .find(|func| harvested_leaf(&func.name) == leaf)
+                .and_then(|func| func.lazy_graph().get())
+                .unwrap_or_else(|| panic!("no graph for {leaf}"));
+            for op in crate::inline::unguarded_raising_ops(graph, &cc, &mut analysis) {
+                raising.push(match &op.kind {
+                    crate::model::OpKind::Call { target, .. } => format!("{leaf}: {target}"),
+                    kind => format!("{leaf}: {kind:?}"),
+                });
+            }
+        }
+        assert!(raising.is_empty(), "{raising:#?}");
+    });
+}
+
+/// `execute_load_global` widens the oparg before it reads the name. Upstream
+/// `oparg` is already a Signed, so the conversion must not raise.
+#[test]
+fn oparg_widening_cannot_raise() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph =
+        crate::test_support::lower_function(llbc, "pyre_interpreter::pyopcode::u32_as_usize")
+            .expect("lower u32_as_usize");
+    let raises = graph
+        .iterblocks()
+        .iter()
+        .flat_map(|block| &block.exits)
+        .any(|link| link.target == graph.exceptblock);
+    assert!(!raises, "{:#?}", dump_graph_ops(&graph));
+    let raising = crate::inline::unguarded_raising_ops(
+        &graph,
+        &crate::codewriter::call::CallControl::new(),
+        &mut crate::codewriter::call::AnalysisCache::default(),
+    );
+    assert!(raising.is_empty(), "{raising:#?}");
 }
 
 /// A heap frame stays a GCREF through these look-inside bodies.

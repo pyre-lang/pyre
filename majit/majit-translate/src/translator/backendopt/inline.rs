@@ -77,6 +77,25 @@ impl CannotInline {
     pub fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }
+
+    /// The end of `auto_inlining`: `invalid` lists the graphs with
+    /// `_always_inline_ = True` that `parent` still calls, and why.
+    pub(crate) fn unless_empty(parent: &str, invalid: &[(String, String)]) -> Result<(), Self> {
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        Err(Self(
+            invalid
+                .iter()
+                .map(|(graph, msg)| {
+                    format!(
+                        "{graph} has _always_inline_=True but inlining into {parent} failed:\n\t{msg}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
 }
 
 /// `class CanRaise(object): def __init__(self, can_raise)` at

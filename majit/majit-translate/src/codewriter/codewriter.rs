@@ -202,15 +202,17 @@ const DEFL_INLINE_THRESHOLD: f64 = 32.4;
 ///
 /// Run on the codewriter's private graph copy: Spine A still reads the
 /// shared rtyped graphs by operation index. Revisit calls exposed by an
-/// inline before callee discovery. `CannotInline` leaves its call intact.
+/// inline before callee discovery. A refused call stays, which is an error
+/// only for a graph with `_always_inline_ = True` (`auto_inlining`).
 fn prejit_inline_helpers(
     graph: &crate::flowspace::model::FunctionGraph,
     translator: &crate::translator::translator::TranslationContext,
     rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
-) {
+) -> Result<(), crate::translator::backendopt::inline::CannotInline> {
     use crate::flowspace::model::GraphKey;
     use crate::translator::backendopt::inline::{
-        CalleeMatcher, InlineFuncTarget, always_inline, inline_function, iter_callsites,
+        CalleeMatcher, CannotInline, InlineFuncTarget, always_inline, inline_function,
+        iter_callsites,
     };
     // `inline.py Inliner` mutates blocks, so this handle shares the caller's
     // blocks while retaining its return/exception endpoints and attributes.
@@ -227,6 +229,7 @@ fn prejit_inline_helpers(
         },
     ));
     let mut refused = Vec::new();
+    let mut invalid = Vec::new();
     loop {
         let mut candidates = Vec::new();
         for site in iter_callsites(&handle, CalleeMatcher::Any, translator) {
@@ -287,22 +290,33 @@ fn prejit_inline_helpers(
                     }
                 }
             }
-            if recursive
-                || inline_function(
+            let inlined = if recursive {
+                Err(CannotInline::new("inlining a recursive function"))
+            } else {
+                inline_function(
                     translator,
-                    InlineFuncTarget::Graph(callee),
+                    InlineFuncTarget::Graph(callee.clone()),
                     handle.clone(),
                     (),
                     crate::translator::backendopt::canraise::RaiseAnalyzer::new(translator),
                     None,
                     true,
                 )
-                .is_err()
-            {
+            };
+            if let Err(CannotInline(msg)) = inlined {
+                let callee = callee.borrow();
+                if callee
+                    .func
+                    .as_ref()
+                    .is_some_and(|f| f._always_inline_.is_strict())
+                {
+                    invalid.push((callee.name.clone(), msg));
+                }
                 refused.push(key);
             }
         }
     }
+    CannotInline::unless_empty(&graph.name, &invalid)
 }
 
 fn prejit_marked_call_reaches(
@@ -1358,7 +1372,8 @@ impl CodeWriter {
             &mut graph_owned,
             callcontrol,
             &mut |callee, path, cc| self.prepare_legacy_graph(callee, path, cc),
-        );
+        )
+        .unwrap_or_else(|e| panic!("CannotInline: {}", e.0));
 
         // RPython codewriter.py:37 `portal_jd =
         // self.callcontrol.jitdriver_sd_from_portal_graph(graph)` — look
@@ -1945,7 +1960,8 @@ impl CodeWriter {
                 .session_if_started()
                 .map(|(ann, rt)| (std::rc::Rc::clone(&ann.translator), std::rc::Rc::clone(&rt)));
             if let Some((translator, rt)) = session {
-                prejit_inline_helpers(flow_graph, &translator, &rt);
+                prejit_inline_helpers(flow_graph, &translator, &rt)
+                    .unwrap_or_else(|e| panic!("CannotInline: {}", e.0));
             }
         }
         // `call.py CallControl.find_all_graphs` walks regular `direct_call`
@@ -4972,7 +4988,7 @@ mod opname_spine_prejit_tests {
             .borrow_mut()
             .extend([leaf, wrapper.clone(), opaque.clone()]);
         let original = graph_opnames(&wrapper.borrow());
-        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt).unwrap();
         assert_eq!(
             graph_opnames(&wrapper.borrow()),
             original,
@@ -5001,7 +5017,7 @@ mod opname_spine_prejit_tests {
             .graphs
             .borrow_mut()
             .extend([blocked.clone(), tiny.clone(), marked]);
-        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt).unwrap();
         let calls = crate::translator::backendopt::inline::iter_callsites(
             &caller,
             crate::translator::backendopt::inline::CalleeMatcher::Any,
@@ -5022,7 +5038,13 @@ mod opname_spine_prejit_tests {
 
     #[test]
     fn prejit_recursive_marked_graphs_remain_calls() {
-        for mutual in [false, true] {
+        use crate::flowspace::model::AlwaysInline;
+        for (mutual, hint) in [
+            (false, AlwaysInline::True),
+            (false, AlwaysInline::Try),
+            (true, AlwaysInline::True),
+            (true, AlwaysInline::Try),
+        ] {
             let ann = RPythonAnnotator::new(None, None, None, false);
             let rt = RPythonTyper::new(&ann);
             let a = marked_int_graph("a", true);
@@ -5031,25 +5053,34 @@ mod opname_spine_prejit_tests {
             replace_int_body_with_calls(&a, &[if mutual { b.clone() } else { a.clone() }]);
             replace_int_body_with_calls(&b, std::slice::from_ref(&a));
             replace_int_body_with_calls(&caller, std::slice::from_ref(&a));
+            for graph in [&a, &b] {
+                graph.borrow_mut().func.as_mut().unwrap()._always_inline_ = hint;
+            }
             ann.translator.graphs.borrow_mut().extend([a, b]);
-            prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+            let result = prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+            assert_eq!(result.is_err(), hint.is_strict(), "{result:?}");
             assert_eq!(graph_opnames(&caller.borrow()), ["direct_call"]);
         }
     }
 
     #[test]
     fn prejit_cannot_inline_keeps_exception_guarded_site() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rt = RPythonTyper::new(&ann);
-        let callee = marked_int_graph("guarded_callee", true);
-        let caller = marked_int_graph("caller", false);
-        replace_int_body_with_calls(&caller, std::slice::from_ref(&callee));
-        caller.borrow().startblock.borrow_mut().exitswitch =
-            Some(Hlvalue::Constant(c_last_exception()));
-        ann.translator.graphs.borrow_mut().push(callee);
-        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
-        assert_eq!(graph_opnames(&caller.borrow()), ["direct_call"]);
-        assert!(caller.borrow().startblock.borrow().canraise());
+        use crate::flowspace::model::AlwaysInline;
+        for hint in [AlwaysInline::True, AlwaysInline::Try] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rt = RPythonTyper::new(&ann);
+            let callee = marked_int_graph("guarded_callee", true);
+            callee.borrow_mut().func.as_mut().unwrap()._always_inline_ = hint;
+            let caller = marked_int_graph("caller", false);
+            replace_int_body_with_calls(&caller, std::slice::from_ref(&callee));
+            caller.borrow().startblock.borrow_mut().exitswitch =
+                Some(Hlvalue::Constant(c_last_exception()));
+            ann.translator.graphs.borrow_mut().push(callee);
+            let result = prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+            assert_eq!(result.is_err(), hint.is_strict(), "{result:?}");
+            assert_eq!(graph_opnames(&caller.borrow()), ["direct_call"]);
+            assert!(caller.borrow().startblock.borrow().canraise());
+        }
     }
 
     fn graph_opnames(graph: &FunctionGraph) -> Vec<String> {
