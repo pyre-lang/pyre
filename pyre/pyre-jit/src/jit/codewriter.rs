@@ -1508,79 +1508,6 @@ fn fresh_variable_for_state(
     }
 }
 
-/// CFG-level Variable-pair collector — port of
-/// `rpython/tool/algo/regalloc.py coalesce_variables
-/// RegAllocator.coalesce_variables`.
-///
-/// Iterates `graph.iterblocks()` → `block.exits` → paired
-/// `(link.args[i], link.target.inputargs[i])` (matching upstream's
-/// `for i, v in enumerate(link.args): self._try_coalesce(v,
-/// link.target.inputargs[i])`).  Returns Variable pairs directly,
-/// matching upstream's `_try_coalesce(v1, v2)` Variable-direct
-/// shape.
-///
-/// Filter: only Ref-kind pairs are emitted.  Every
-/// `FrameState.mergeable()` position in pyre holds a Ref-kind
-/// Variable (locals, stack, last_exc pair), so Int / Float kinds
-/// never produce CFG pairs in practice.
-///
-/// `last_exception` / `last_exc_value` link args are skipped per
-/// `flatten.py generate_last_exc` — those are emitted
-/// separately and don't participate in coalesce.
-fn collect_cfg_coalesce_pairs(
-    graph: &super::flow::FunctionGraph,
-) -> Vec<(super::flow::VariableId, super::flow::VariableId)> {
-    let mut pairs: Vec<(super::flow::VariableId, super::flow::VariableId)> = Vec::new();
-    for block in graph.iterblocks() {
-        let block_borrow = block.borrow();
-        for link_ref in &block_borrow.exits {
-            let link_borrow = link_ref.borrow();
-            let Some(target_ref) = link_borrow.target.clone() else {
-                continue;
-            };
-            let target_borrow = target_ref.borrow();
-            if link_borrow.args.len() != target_borrow.inputargs.len() {
-                continue;
-            }
-            for (i, arg) in link_borrow.args.iter().enumerate() {
-                let Some(src_value) = arg.as_ref() else {
-                    continue;
-                };
-                let Some(src_variable) = src_value.as_variable() else {
-                    continue;
-                };
-                let Some(dst_variable) = target_borrow.inputargs[i].as_variable() else {
-                    continue;
-                };
-                if Some(src_variable.clone()) == link_borrow.last_exception
-                    || Some(src_variable.clone()) == link_borrow.last_exc_value
-                {
-                    continue;
-                }
-                // `regalloc.py _try_coalesce` predicates on
-                // `consider_var(v) and consider_var(w)`; the Ref-kind
-                // pass requires both endpoints to be Ref.
-                if src_variable.kind != Some(Kind::Ref) || dst_variable.kind != Some(Kind::Ref) {
-                    continue;
-                }
-                // `regalloc.py _try_coalesce` rejects `v is w` before
-                // any further work — an inputarg forwarded unchanged
-                // through `link.args[i] == target.inputargs[i]` has
-                // nothing to coalesce with itself.  Pyre's pre-merge
-                // into union-find treats same-VariableId as a no-op,
-                // but emitting the pair still costs a `find` lookup
-                // per side; drop it at the source to match PyPy's
-                // self-pair short-circuit.
-                if src_variable.id == dst_variable.id {
-                    continue;
-                }
-                pairs.push((src_variable.id, dst_variable.id));
-            }
-        }
-    }
-    pairs
-}
-
 /// Port of `rpython/translator/simplify.py` `eliminate_empty_blocks`.
 ///
 /// `simplify_graph` (`translator.py:55-56`) runs this right after
@@ -18129,9 +18056,9 @@ impl CodeWriter {
         // `simplify_graph` (`translator.py:55-56`) parity: collapse the
         // empty forwarding blocks `mergeblock` supersede left behind
         // (`flowcontext.py`) before regalloc coalescing and the
-        // canonical splice reads the graph.  Runs BEFORE
-        // `collect_cfg_coalesce_pairs` so the coalesce pairs (and therefore
-        // the colors the renamings use) reflect the collapsed
+        // canonical splice reads the graph.  Runs BEFORE register
+        // allocation so `coalesce_variables` (and therefore the colors the
+        // renamings use) reads the collapsed
         // `predecessor -> generalization` links.
         //
         // The full orthodox pass list lives in
@@ -18230,44 +18157,12 @@ impl CodeWriter {
         // separate regalloc calls would otherwise diverge bridge-
         // fallback Variables' colors).
         //
-        // PyPy `regalloc.py` runs the CFG coalesce sweep BEFORE
-        // `flatten.py insert_renamings` mutates the graph.  Collect the
-        // `link.args ↔ target.inputargs` pairs once here so the canonical
-        // pass observes the pre-renaming graph.
-        //
-        // These pairs are pre-merged into the union-find BEFORE
-        // `make_dependencies` in `perform_register_allocation_with_pairs`.
-        // PyPy `regalloc.py coalesce_variables` + `:98-112
-        // _try_coalesce` coalesce a `link.args ↔ target.inputargs` pair only
-        // when the two endpoints do NOT interfere (`v0 not in
-        // dg.neighbours[w0]`, py:105); the pre-merge bypasses that check.
-        // Filter the candidates through PyPy's interference check here, on
-        // the SAME pre-renaming graph PyPy runs the CFG sweep over (the
-        // collect below precedes `flatten`'s `insert_renamings`), so an
-        // interfering pair is dropped exactly as upstream would drop it.
-        // The earlier blanket-honour attempt that regressed cranelift
-        // (fib_recursive/raise_catch/fannkuch TIMEOUT) checked interference
-        // on the POST-renaming graph, where `insert_renamings` manufactures
-        // spurious interference; checking on the pre-renaming graph keeps
-        // the non-interfering walker pins (so the canonical coloring still
-        // matches the walker emit) while rejecting the genuinely-interfering
-        // short-circuit `(i and C)` PHI ↔ loop-var merge that collapses the
-        // kept operand-stack slot's color onto the loop var (#124 float).
-        let cfg_variable_pairs = collect_cfg_coalesce_pairs(&graph);
-        // The per-PC `-live-` graph ops force every frame-live Ref Variable
-        // alive, so `make_dependencies` inside the filter models CPython
-        // frame-slot liveness alongside SSA liveness and the `has_edge`
-        // guard rejects both the co-live and the frame-lifetime-overlap
-        // merges in one pass.
-        let cfg_variable_pairs = super::regalloc::filter_coalesce_pairs_by_interference(
-            &graph,
-            Kind::Ref,
-            &cfg_variable_pairs,
-        );
-        let mut graph_regallocs = super::regalloc::perform_register_allocation_all_kinds_with_pairs(
-            &graph,
-            &cfg_variable_pairs,
-        );
+        // `regalloc.py coalesce_variables` sweeps `link.args ↔
+        // target.inputargs` BEFORE `flatten.py insert_renamings`, so it sees
+        // the pre-renaming graph.  `_try_coalesce` rejects a pair whose
+        // endpoints interfere, such as the short-circuit `(i and C)` PHI and
+        // the loop var `i`.
+        let mut graph_regallocs = super::regalloc::perform_register_allocation_all_kinds(&graph);
         super::regalloc::enforce_input_args(&graph, &mut graph_regallocs);
         // Build the canonical `flatten_graph(graph, regallocs, false,
         // cpu)` stream and make it the production SSARepr — the single
@@ -18288,12 +18183,11 @@ impl CodeWriter {
         // `RegAllocator.make_dependencies` sees each frame slot's value live
         // through every resume point it covers: co-live frame slots
         // interfere structurally and a coalesce whose endpoints' frame
-        // lifetimes overlap is rejected by the ordinary `regalloc.py:105
-        // has_edge` guard inside the filter above.  One
+        // lifetimes overlap is rejected by the ordinary `_try_coalesce` guard.
+        // One
         // dependency/coalesce/color pass therefore suffices — the
         // pcdep-derived slot-identity + co-live interference side tables and
         // the second Ref allocation are retired (#371).
-        let splice_pairs = cfg_variable_pairs;
         let (canonical, splice_regallocs) = (|| {
             let mut splice_regallocs = graph_regallocs.clone();
             // `interp_jit.py reds = ['frame', 'ec']`: both portal inputs
@@ -18699,6 +18593,7 @@ impl CodeWriter {
         // Variables sharing one color. Expectation: `inj_violations=0`. Only
         // runs under `PYRE_PCDEP_VALIDATE`.
         if pcdep_validate {
+            let coalesced = super::regalloc::coalesced_pairs(&graph, Kind::Ref);
             validate_pcdep_color_map(
                 &pcdep_slot_var,
                 [
@@ -18714,7 +18609,7 @@ impl CodeWriter {
                 &alloc_result.rename,
                 code,
                 &depth_at_pc,
-                &splice_pairs,
+                &coalesced,
                 "production",
             );
             // The SHIPPED per-PC map is built from `pcdep_slot_var_resume`
@@ -18739,7 +18634,7 @@ impl CodeWriter {
                 &alloc_result.rename,
                 code,
                 &depth_at_pc,
-                &splice_pairs,
+                &coalesced,
                 "production-resume",
             );
         }

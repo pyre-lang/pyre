@@ -373,12 +373,7 @@ impl RegAllocatorState {
                 );
             }
         }
-        if self
-            .depgraph
-            .neighbours
-            .get(&w0)
-            .is_some_and(|ns| ns.contains(&v0))
-        {
+        if self.depgraph.has_edge(&w0, &v0) {
             return;
         }
         let rep = self.unionfind.union(v0.clone(), w0.clone());
