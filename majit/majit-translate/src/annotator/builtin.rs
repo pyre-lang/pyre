@@ -5120,6 +5120,55 @@ mod tests {
         );
     }
 
+    /// The items of a `Vec<*mut T>` of a raw struct are `SomePtr` of the
+    /// registered struct, an int-kinded word. A pointer constant that names
+    /// the same struct with other fields is that one `Ptr`.
+    #[test]
+    fn raw_struct_pointer_vec_item_is_the_registered_ptrtype() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GcKind, LowLevelType, OpaqueType, Ptr, PtrTarget, Struct,
+        };
+
+        let (bk, _ids) = raw_mapped_obj_bk();
+        let s_ptr = bk
+            .raw_struct_ptr_annotation("mmap::MappedObj")
+            .expect("raw struct ptr");
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut mmap::MappedObj>")
+        else {
+            panic!("Vec<*mut T> must be SomeRustVec");
+        };
+        assert_eq!(*s_vec.s_item, s_ptr);
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Int));
+
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut pyobject::PyObject>")
+        else {
+            panic!("Vec<PyObjectRef> must be SomeRustVec");
+        };
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Ref));
+
+        let SomeValue::Ptr(s_ptr) = s_ptr else {
+            panic!("raw_struct_ptr_annotation must be SomePtr");
+        };
+        let registered = LowLevelType::Ptr(Box::new(s_ptr.ll_ptrtype));
+        for container in [
+            PtrTarget::Opaque(OpaqueType {
+                tag: "mmap::MappedObj".to_string(),
+                _gckind: GcKind::Raw,
+            }),
+            PtrTarget::Struct(Struct::registry_fields(
+                "mmap::MappedObj",
+                vec![("other".to_string(), LowLevelType::Float)],
+                GcKind::Raw,
+            )),
+        ] {
+            let ptr = LowLevelType::Ptr(Box::new(Ptr { TO: container }));
+            assert_ne!(ptr, registered);
+            assert_eq!(bk.registered_raw_ptrtype(ptr), registered);
+        }
+        let ccharp = crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone();
+        assert_eq!(bk.registered_raw_ptrtype(ccharp.clone()), ccharp);
+    }
+
     /// `lltype.nullptr(T)` of a flavor-raw class (`_alloc_flavor_ = raw`)
     /// is a nullable `SomeInstance` of that classdef, not `SomePtr`.
     /// `raw_struct_ptr_annotation` is storage-raw only.

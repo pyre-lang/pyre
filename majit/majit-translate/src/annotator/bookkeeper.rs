@@ -3801,6 +3801,36 @@ impl Bookkeeper {
         raw_struct_ptr_from_layout(registry, &layouts, class_root)
     }
 
+    /// The `Ptr` of the registered raw struct `ll` names, or `ll` itself.
+    ///
+    /// An lltype `Struct` is one object, so every `Ptr(S)` compares equal
+    /// (`lltype.py` `Ptr.__eq__`). The front end builds a pointer constant
+    /// from the declaration alone, before the layouts exist; its container
+    /// carries the struct's name and an approximation of its fields.
+    pub fn registered_raw_ptrtype(
+        &self,
+        ll: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+        let LowLevelType::Ptr(ptr) = &ll else {
+            return ll;
+        };
+        if ptr._gckind() != GcKind::Raw {
+            return ll;
+        }
+        let name = match &ptr.TO {
+            PtrTarget::Struct(st) => &st._name,
+            PtrTarget::Opaque(opaque) => &opaque.tag,
+            _ => return ll,
+        };
+        match self.raw_struct_ptr_annotation(name) {
+            Some(super::model::SomeValue::Ptr(s_ptr)) => {
+                LowLevelType::Ptr(Box::new(s_ptr.ll_ptrtype))
+            }
+            _ => ll,
+        }
+    }
+
     /// True when `pointee` has a harvested layout whose gckind is Gc
     /// (`gc_struct_ids` / first-field ancestor). No layout is not GC.
     pub fn owner_layout_gckind_is_gc(&self, pointee: &str) -> bool {
@@ -7830,8 +7860,9 @@ impl Bookkeeper {
     /// Signedness is the item lltype, not the register kind. `usize` and
     /// `u64` are `SomeInteger(unsigned=True)` (`rint.py` `unsigned_repr`,
     /// the type `descr.py` `get_type_flag` reads as FLAG_UNSIGNED).
-    /// `isize` and `i64` stay signed. Float and reference items still come
-    /// from `SomeRustVec::for_kind`.
+    /// `isize` and `i64` stay signed. A pointer to a raw struct is
+    /// `SomePtr`. Float and GC reference items still come from
+    /// `SomeRustVec::for_kind`.
     pub fn project_rust_vec(&self, ty: &str) -> Option<SomeValue> {
         use majit_ir::rvec::VecItemKind;
         let kind =
@@ -7844,9 +7875,23 @@ impl Bookkeeper {
                     false, unsigned,
                 )))
             }
-            VecItemKind::Float | VecItemKind::Ref => super::model::SomeRustVec::for_kind(kind),
+            VecItemKind::Ref => match self.raw_struct_ptr_vec_item(ty) {
+                Some(s_item) => super::model::SomeRustVec::new(s_item),
+                None => super::model::SomeRustVec::for_kind(kind),
+            },
+            VecItemKind::Float => super::model::SomeRustVec::for_kind(kind),
         };
         Some(SomeValue::RustVec(s_vec))
+    }
+
+    /// `SomePtr` item of a `Vec<*mut T>` / `Vec<*const T>` spelling whose `T`
+    /// is a registered raw struct. `None` for a GC pointee.
+    fn raw_struct_ptr_vec_item(&self, ty: &str) -> Option<SomeValue> {
+        let item = majit_ir::rvec::vec_item_spelling(ty)?.trim();
+        let pointee = item
+            .strip_prefix("*mut ")
+            .or_else(|| item.strip_prefix("*const "))?;
+        self.raw_struct_ptr_annotation(pointee.trim())
     }
 
     /// Stored raw pointers (`*mut T` / `*const T`) and the `PyObjectRef`

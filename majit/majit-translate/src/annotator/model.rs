@@ -1138,13 +1138,19 @@ impl SomeRustVec {
     }
 
     /// Register kind of the items: an integer is `Int`, a float `Float`, an
-    /// instance (a managed object reference) `Ref`.
+    /// instance (a managed object reference) `Ref`, a pointer the kind of its
+    /// `TO._gckind`.
     pub fn item_kind(&self) -> Option<majit_ir::rvec::VecItemKind> {
         use majit_ir::rvec::VecItemKind;
         match &*self.s_item {
             SomeValue::Integer(_) => Some(VecItemKind::Int),
             SomeValue::Float(_) => Some(VecItemKind::Float),
             SomeValue::Instance(_) => Some(VecItemKind::Ref),
+            SomeValue::Ptr(s_ptr) => crate::translator::rtyper::rrustvec::vec_item_kind_of(
+                &crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(Box::new(
+                    s_ptr.ll_ptrtype.clone(),
+                )),
+            ),
             _ => None,
         }
     }

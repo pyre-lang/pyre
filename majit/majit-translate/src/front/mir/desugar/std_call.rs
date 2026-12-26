@@ -2955,10 +2955,10 @@ impl<'a> Lowering<'a> {
                             };
                             fresh
                         } else {
-                            let Some(zero) = self.zero_for_mem_slot(mir_bb, &slot) else {
+                            let Some(default) = self.default_for_mem_slot(mir_bb, &slot) else {
                                 return Ok(false);
                             };
-                            zero
+                            default
                         };
                         let old = self.read_mem_slot(mir_bb, &slot)?;
                         self.write_mem_slot(mir_bb, slot, fresh.clone())?;
@@ -5070,7 +5070,81 @@ impl<'a> Lowering<'a> {
         loaded
     }
 
+    /// The value moved out of `slot`, read before the exchange stores into it.
     pub(in crate::front::mir) fn read_mem_slot(
+        &mut self,
+        mir_bb: usize,
+        slot: &MemSlot,
+    ) -> Result<Variable, LowerError> {
+        let value = self.read_mem_slot_view(mir_bb, slot)?;
+        if self
+            .mem_slot_place(slot)
+            .is_some_and(|place| self.is_one_word_item_vec_field(&place))
+        {
+            return Ok(self.detach_vec_field_read(mir_bb, value));
+        }
+        Ok(value)
+    }
+
+    /// The place `slot` names, or `None` for an element or a pointer cell.
+    fn mem_slot_place(&self, slot: &MemSlot) -> Option<Place> {
+        match slot {
+            MemSlot::Place(place) | MemSlot::CapturedPlace { place, .. } => {
+                Some(self.concrete_borrow_place(place.clone()))
+            }
+            MemSlot::FieldInterior(local) => self.field_interior_place(*local).cloned(),
+            MemSlot::Cell { .. } | MemSlot::Index(_) => None,
+        }
+    }
+
+    fn is_one_word_item_vec_field(&self, place: &Place) -> bool {
+        matches!(&place.kind, PlaceKind::Projection(_, elem) if elem.label() == "Field")
+            && tyref_is_vec_value(&place.ty, self.llbc)
+            && tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some()
+    }
+
+    /// Make the read of a `Vec` field a copy of its header.
+    ///
+    /// The read of such a field is otherwise a view: `inline_vec` and
+    /// `taken_by_address` keep it the field's address, and a later `len` or
+    /// index reads the parent field again (`gc_parent_inline_vec_field_var`).
+    /// A borrow allows that because nothing stores into the field while it
+    /// lives. An exchange stores into the field right after the read, so the
+    /// moved value is the header words themselves
+    /// (`Transformer::rewrite_native_vec_read`). `same_as` separates its uses
+    /// from the field read that produced them.
+    fn detach_vec_field_read(&mut self, mir_bb: usize, value: Variable) -> Variable {
+        let read = self
+            .graph
+            .blocks
+            .iter_mut()
+            .flat_map(|block| block.operations.iter_mut())
+            .find(|op| op.result.as_ref() == Some(&value));
+        let Some(SpaceOperation {
+            kind: OpKind::FieldRead { field, .. },
+            ..
+        }) = read
+        else {
+            return value;
+        };
+        field.inline_vec = false;
+        field.taken_by_address = false;
+        let moved = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(moved.clone()),
+            kind: OpKind::UnaryOp {
+                op: "same_as".to_string(),
+                operand: value,
+                result_ty: ValueType::Int,
+            },
+        });
+        moved
+    }
+
+    fn read_mem_slot_view(
         &mut self,
         mir_bb: usize,
         slot: &MemSlot,
@@ -5182,8 +5256,36 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// `Default` for `mem::take` when the slot is a scalar zero.
-    /// A non-scalar stays a residual call: its `Default` is not a literal.
+    /// `<T as Default>::default()` that `mem::take` stores back into `slot`,
+    /// or `None` when the call has to stay residual.
+    ///
+    /// A local is rebound, so any default [`Self::emit_default_of_ty`] builds
+    /// will do. A field is native storage: a scalar is zero, and a `Vec` of
+    /// one-word items is an empty header stored word by word. A `Vec<u8>` or
+    /// `String` field is a three-word native header while its value is a GC
+    /// list or `STR`, so neither the moved value nor the empty one can cross.
+    /// `*v` of a `v: &mut Vec<T>` is `v` itself, and the store would empty
+    /// the value `take` returns.
+    fn default_for_mem_slot(&mut self, mir_bb: usize, slot: &MemSlot) -> Option<Variable> {
+        if let Some(place) = self.mem_slot_place(slot) {
+            let is_local =
+                matches!(slot, MemSlot::Place(_)) && matches!(place.kind, PlaceKind::Local(_));
+            let bb_id = self.emit_bb(mir_bb);
+            if is_local && let Some(default) = self.emit_default_of_ty(bb_id, &place.ty) {
+                return Some(default);
+            }
+            if self.is_one_word_item_vec_field(&place) {
+                return Some(self.emit_vec_new(bb_id, &place.ty));
+            }
+            // Zero is not an empty header.
+            if tyref_is_vec_value(&place.ty, self.llbc) {
+                return None;
+            }
+        }
+        self.zero_for_mem_slot(mir_bb, slot)
+    }
+
+    /// Zero of a scalar slot, or `None`.
     pub(in crate::front::mir) fn zero_for_mem_slot(
         &mut self,
         mir_bb: usize,
