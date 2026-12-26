@@ -3106,6 +3106,115 @@ fn concrete_rdict_entries_getattr_ops(
     ]))
 }
 
+/// `Option<L>` where `L` is an RPython list. The Option is the list or
+/// `None` (`rlist.py` `AbstractBaseListRepr.convert_const` of `None` is
+/// `null_const`), so it has no variant class and no tag field.
+fn option_is_nullable_list(
+    owner: &str,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> bool {
+    enum_base_leaf_is_option(owner)
+        && matches!(
+            call_registry.bookkeeper().project_struct_field_type(owner),
+            crate::annotator::model::SomeValue::List(_)
+        )
+}
+
+/// `simple_call(__cast_instance_intrinsic, value, root)`.
+fn cast_instance_op(
+    value: Hlvalue,
+    root: &str,
+    result: Hlvalue,
+) -> Result<FlowspaceOp, TyperError> {
+    let callable_host = HOST_ENV
+        .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+        .ok_or_else(|| {
+            TyperError::message(
+                "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+            )
+        })?;
+    Ok(FlowspaceOp::new(
+        "simple_call",
+        vec![
+            Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
+            value,
+            Hlvalue::Constant(Constant::new(ConstValue::byte_str(root))),
+        ],
+        result,
+    ))
+}
+
+/// A `Some(list)` / `None` aggregate of an [`option_is_nullable_list`]
+/// Option: the list it holds, and the index of the block operation that
+/// takes its place.
+struct ListOptionAggregate {
+    root: String,
+    payload: Option<crate::model::LinkArg>,
+    at: usize,
+}
+
+/// The aggregate built by the variant ctor at `ctor_at`. The write of its
+/// tag has no counterpart on a list. Every read of the Option takes it for
+/// the list, so a `Some` whose payload is not written exactly once in the
+/// block is an error.
+fn list_option_aggregate(
+    operations: &[SpaceOperation],
+    ctor_at: usize,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Result<Option<ListOptionAggregate>, TyperError> {
+    let OpKind::Call {
+        target:
+            crate::model::CallTarget::SyntheticTransparentCtor {
+                name, owner_path, ..
+            },
+        args,
+        ..
+    } = &operations[ctor_at].kind
+    else {
+        return Ok(None);
+    };
+    let Some(result) = operations[ctor_at].result.as_ref() else {
+        return Ok(None);
+    };
+    let root = owner_path.join("::");
+    if !option_is_nullable_list(&root, call_registry) {
+        return Ok(None);
+    }
+    if name == "None" && args.is_empty() {
+        return Ok(Some(ListOptionAggregate {
+            root,
+            payload: None,
+            at: ctor_at,
+        }));
+    }
+    let mut writes = operations
+        .iter()
+        .enumerate()
+        .filter_map(|(at, op)| match &op.kind {
+            OpKind::FieldWrite {
+                base, field, value, ..
+            } if base.id() == result.id() && field.name != "__discriminant" => {
+                Some((at, field, value))
+            }
+            _ => None,
+        });
+    match (writes.next(), writes.next()) {
+        (Some((at, field, value)), None)
+            if args.is_empty() && field.name == "__pos_0" && field.vec_part.is_none() =>
+        {
+            Ok(Some(ListOptionAggregate {
+                root,
+                payload: Some(value.clone()),
+                at,
+            }))
+        }
+        _ => Err(TyperError::message(format!(
+            "flowspace_adapter: `{root}::{name}` is a nullable list, but its payload is not \
+             written exactly once in the block of its ctor"
+        ))),
+    }
+}
+
 /// Recast a `__discriminant` FieldRead receiver onto the FieldRead owner
 /// before `getattr`, so `getuniqueclassdef` of that tagged instantiation
 /// (`rclass.py`) supplies the tag field. Variant payload reads use
@@ -3130,6 +3239,28 @@ fn enum_discriminant_getattr_ops(
     };
     if !is_enum {
         return Ok(None);
+    }
+    // `Some` is variant 1: the tag of a nullable list is `v is not None`
+    // (`rnone.py` `rtype_is_None`).
+    if option_is_nullable_list(owner, call_registry) {
+        let list = Hlvalue::Variable(Variable::new());
+        let is_none = Hlvalue::Variable(Variable::new());
+        return Ok(Some(vec![
+            cast_instance_op(base_hl, owner, list.clone())?,
+            FlowspaceOp::new(
+                "is_",
+                vec![list, Hlvalue::Constant(Constant::new(ConstValue::None))],
+                is_none.clone(),
+            ),
+            FlowspaceOp::new(
+                "eq",
+                vec![
+                    is_none,
+                    Hlvalue::Constant(Constant::new(ConstValue::Bool(false))),
+                ],
+                result,
+            ),
+        ]));
     }
     // A generic core enum receiver (`option::Option`) intern's through
     // `getuniqueclassdef_for_core_enum_decl_receiver` (`ClassRepr.getclsfield`
@@ -3251,6 +3382,10 @@ fn enum_payload_getattr_ops(
         return Ok(None);
     }
     let enum_root = root_parts.join("::");
+    // The payload of a nullable list is the list.
+    if variant == "Some" && option_is_nullable_list(&enum_root, call_registry) {
+        return Ok(Some(vec![cast_instance_op(base_hl, &enum_root, result)?]));
+    }
     // `getuniqueclassdef_for_enum_variant` interns the variant under
     // `enum_root`. A closure capture is not a variant of that path, and
     // the first mint would freeze the closure without its own fields.
@@ -4833,6 +4968,49 @@ pub fn translate_op(
             let result = resolve_result_hlvalue(op, value_map)?;
             Ok(vec![FlowspaceOp::new("len", vec![base_hl], result)])
         }
+        // The buffer or capacity of a Vec that a struct, tuple or variant
+        // holds: read that Vec as any other field, then the word off it
+        // (`rlist.py` `ll_items` is `l.items`). Only the `{ptr, len, cap}`
+        // header has these words: a list or a nullable header address does
+        // not.
+        OpKind::FieldRead { field, .. } if field_is_held_vec_header_word(field) => {
+            let held = projected_owner_field_spelling(call_registry, field);
+            if !held.as_deref().is_some_and(|ty| {
+                matches!(
+                    call_registry.bookkeeper().project_struct_field_type(ty),
+                    crate::annotator::model::SomeValue::RustVec(_)
+                )
+            }) {
+                return Err(TyperError::message(format!(
+                    "flowspace_adapter: `{}` word of `{}.{}`, whose type {held:?} is not a Vec header",
+                    field_read_attr_name(field),
+                    field.owner_root.as_deref().unwrap_or_default(),
+                    field.name
+                )));
+            }
+            let mut read_vec = op.clone();
+            let OpKind::FieldRead { field: whole, .. } = &mut read_vec.kind else {
+                unreachable!("matched a FieldRead")
+            };
+            whole.vec_part = None;
+            let mut ops = translate_op(&read_vec, value_map, call_registry)?;
+            let last = ops
+                .last_mut()
+                .ok_or_else(|| TyperError::message("field read of a Vec has no operation"))?;
+            let vec = Hlvalue::Variable(Variable::new());
+            let result = std::mem::replace(&mut last.result, vec.clone());
+            ops.push(FlowspaceOp::new(
+                "getattr",
+                vec![
+                    vec,
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                        field,
+                    )))),
+                ],
+                result,
+            ));
+            Ok(ops)
+        }
         OpKind::FieldRead {
             base, field, ty, ..
         } => {
@@ -4986,7 +5164,12 @@ pub fn translate_op(
                     base_hl
                 } else {
                     let selected = Hlvalue::Variable(Variable::new());
-                    ops.extend(select_owner_field_ops(base_hl, field, selected.clone()));
+                    ops.extend(select_owner_field_ops(
+                        base_hl,
+                        field,
+                        selected.clone(),
+                        call_registry,
+                    )?);
                     selected
                 };
                 ops.push(FlowspaceOp::new(
@@ -5007,7 +5190,7 @@ pub fn translate_op(
                 // returned above as `getitem` of `two_word_fat_struct`
                 // (`rtuple.py` `rtype_getitem`).
                 let list = Hlvalue::Variable(Variable::new());
-                let mut ops = select_owner_field_ops(base_hl, field, list.clone());
+                let mut ops = select_owner_field_ops(base_hl, field, list.clone(), call_registry)?;
                 ops.push(FlowspaceOp::new("len", vec![list], result));
                 return Ok(ops);
             }
@@ -5026,7 +5209,8 @@ pub fn translate_op(
                 // RustVec and union with Integer at `ll_vec_alloc_and_set_*`.
                 if shaped_tuple_item_index(field).is_some() || field.inline_vec {
                     let list = Hlvalue::Variable(Variable::new());
-                    let mut ops = select_owner_field_ops(base_hl, field, list.clone());
+                    let mut ops =
+                        select_owner_field_ops(base_hl, field, list.clone(), call_registry)?;
                     ops.push(FlowspaceOp::new("len", vec![list], result));
                     return Ok(ops);
                 }
@@ -5046,7 +5230,7 @@ pub fn translate_op(
             // `t.N` of a Rust tuple is `getitem(t, N)` on the `SomeTuple`
             // that `newtuple` built (`rtuple.py` `rtype_getitem`).
             if shaped_tuple_item_index(field).is_some() {
-                return Ok(select_owner_field_ops(base_hl, field, result));
+                return select_owner_field_ops(base_hl, field, result, call_registry);
             }
             // `__discriminant` on a tagged Option/Result intern's the
             // FieldRead owner (`rclass.py` `getuniqueclassdef`) before
@@ -5060,63 +5244,10 @@ pub fn translate_op(
             )? {
                 return Ok(ops);
             }
-            // Registered per-instantiation `__pos_` rows
-            // (`Option<T>::Some.__pos_0`) intern the variant first
-            // (`Bookkeeper.getuniqueclassdef` via
-            // `getuniqueclassdef_for_enum_variant`): the first mint of a
-            // qualname wins, so the cast must not be that mint. Other
-            // enum-base owners fall through to the parent narrowing.
             if let Some(ops) =
-                enum_payload_getattr_ops(base_hl.clone(), field, result.clone(), call_registry)?
+                variant_field_getattr_ops(base_hl.clone(), field, result.clone(), call_registry)?
             {
                 return Ok(ops);
-            }
-            // A variant payload is not a field of the enum base. Narrow to
-            // the variant class before `getattr`, so `__pos_0` keeps that
-            // variant's type when another variant uses the same name.
-            // Only an owner whose parent is an enum base; a struct path
-            // also contains `::`.
-            let variant_owner = field.owner_root.as_deref().filter(|root| {
-                let Some((parent, _)) = root.rsplit_once("::") else {
-                    return false;
-                };
-                call_registry
-                    .bookkeeper()
-                    .struct_fields
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|reg| reg.is_enum_base(parent))
-            });
-            if let Some(owner) = variant_owner {
-                let callable_host = HOST_ENV
-                    .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
-                    .ok_or_else(|| {
-                        TyperError::message(
-                            "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
-                        )
-                    })?;
-                let narrowed = Hlvalue::Variable(Variable::new());
-                return Ok(vec![
-                    FlowspaceOp::new(
-                        "simple_call",
-                        vec![
-                            Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
-                            base_hl,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(owner))),
-                        ],
-                        narrowed.clone(),
-                    ),
-                    FlowspaceOp::new(
-                        "getattr",
-                        vec![
-                            narrowed,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-                                field_read_attr_name(field),
-                            ))),
-                        ],
-                        result,
-                    ),
-                ]);
             }
             if let Some(owner) = header_owner_for_projected_header_field(field, call_registry) {
                 let callable_host = HOST_ENV
@@ -8323,44 +8454,112 @@ fn shaped_tuple_item_index(field: &crate::model::FieldDescriptor) -> Option<i64>
         .and_then(|n| n.parse::<i64>().ok())
 }
 
-/// `rlist.py` `ll_items`: the semantic buffer part of a Vec header is
-/// the `ptr` field `rust_vec_lltype` declares.
+/// `rlist.py` `ll_items`: the buffer and capacity parts of a Vec header are
+/// the `ptr` and `cap` fields `rust_vec_lltype` declares.
 fn field_read_attr_name(field: &crate::model::FieldDescriptor) -> &str {
     match field.vec_part {
         Some(crate::model::VecFieldPart::Buf) => "ptr",
+        Some(crate::model::VecFieldPart::Cap) => "cap",
         _ => field.name.as_str(),
     }
 }
 
+/// A `ptr` / `cap` word whose base is the owner of the Vec, not the Vec.
+fn field_is_held_vec_header_word(field: &crate::model::FieldDescriptor) -> bool {
+    matches!(
+        field.vec_part,
+        Some(crate::model::VecFieldPart::Buf | crate::model::VecFieldPart::Cap)
+    ) && field.owner_root.as_deref() != Some("alloc::vec::Vec")
+}
+
 /// Select one field of `base_hl`: `getitem(t, N)` for a shaped-tuple
 /// `__pos_N` (`rtuple.py` `rtype_getitem`), otherwise `getattr` of the
-/// field name (`rclass.py` `InstanceRepr.getfield`).
+/// field name (`rclass.py` `InstanceRepr.getfield`), on the variant class
+/// when the field belongs to an enum variant.
 fn select_owner_field_ops(
     base_hl: Hlvalue,
     field: &crate::model::FieldDescriptor,
     dest: Hlvalue,
-) -> Vec<FlowspaceOp> {
-    if let Some(index) = shaped_tuple_item_index(field) {
-        vec![FlowspaceOp::new(
-            "getitem",
-            vec![
-                base_hl,
-                Hlvalue::Constant(Constant::new(ConstValue::Int(index))),
-            ],
-            dest,
-        )]
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Result<Vec<FlowspaceOp>, TyperError> {
+    let (opname, key) = if let Some(index) = shaped_tuple_item_index(field) {
+        ("getitem", ConstValue::Int(index))
+    } else if let Some(ops) =
+        variant_field_getattr_ops(base_hl.clone(), field, dest.clone(), call_registry)?
+    {
+        return Ok(ops);
     } else {
-        vec![FlowspaceOp::new(
+        ("getattr", ConstValue::byte_str(field_read_attr_name(field)))
+    };
+    Ok(vec![FlowspaceOp::new(
+        opname,
+        vec![base_hl, Hlvalue::Constant(Constant::new(key))],
+        dest,
+    )])
+}
+
+/// `getattr` of an enum variant's field. A variant payload is not a field
+/// of the enum base, so the receiver is narrowed to the variant class
+/// first: `__pos_0` keeps that variant's type when another variant uses the
+/// same name. `None` when the owner's parent is not an enum base; a struct
+/// path also contains `::`.
+///
+/// Registered per-instantiation `__pos_` rows (`Option<T>::Some.__pos_0`)
+/// intern the variant first (`Bookkeeper.getuniqueclassdef` via
+/// `getuniqueclassdef_for_enum_variant`): the first mint of a qualname
+/// wins, so the cast must not be that mint.
+fn variant_field_getattr_ops(
+    base_hl: Hlvalue,
+    field: &crate::model::FieldDescriptor,
+    result: Hlvalue,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Result<Option<Vec<FlowspaceOp>>, TyperError> {
+    if let Some(ops) =
+        enum_payload_getattr_ops(base_hl.clone(), field, result.clone(), call_registry)?
+    {
+        return Ok(Some(ops));
+    }
+    let Some(owner) = field.owner_root.as_deref().filter(|root| {
+        root.rsplit_once("::").is_some_and(|(parent, _)| {
+            call_registry
+                .bookkeeper()
+                .struct_fields
+                .borrow()
+                .as_ref()
+                .is_some_and(|reg| reg.is_enum_base(parent))
+        })
+    }) else {
+        return Ok(None);
+    };
+    let callable_host = HOST_ENV
+        .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+        .ok_or_else(|| {
+            TyperError::message(
+                "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+            )
+        })?;
+    let narrowed = Hlvalue::Variable(Variable::new());
+    Ok(Some(vec![
+        FlowspaceOp::new(
+            "simple_call",
+            vec![
+                Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
+                base_hl,
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(owner))),
+            ],
+            narrowed.clone(),
+        ),
+        FlowspaceOp::new(
             "getattr",
             vec![
-                base_hl,
+                narrowed,
                 Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
                     field,
                 )))),
             ],
-            dest,
-        )]
-    }
+            result,
+        ),
+    ]))
 }
 
 fn unique_string_field(
@@ -8924,6 +9123,15 @@ fn function_graph_to_flowspace_inner(
                 Some((result, aggregate))
             })
             .collect();
+        let mut list_options: HashMap<Variable, ListOptionAggregate> = HashMap::new();
+        for (index, op) in legacy_block.operations.iter().enumerate() {
+            if let Some(aggregate) =
+                list_option_aggregate(&legacy_block.operations, index, call_registry)?
+                && let Some(result) = &op.result
+            {
+                list_options.insert(result.clone(), aggregate);
+            }
+        }
         let vec_header_writes = vec_header_field_writes(&legacy_block.operations);
         for (op_index, legacy_op) in legacy_block.operations.iter().enumerate() {
             if let Some(hlvalue) =
@@ -9124,6 +9332,28 @@ fn function_graph_to_flowspace_inner(
                 }
                 continue;
             }
+            // `Some(list)` is the list and `None` the null list.
+            let option_var = match &legacy_op.kind {
+                OpKind::FieldWrite { base, .. } if list_options.contains_key(base) => Some(base),
+                _ => legacy_op
+                    .result
+                    .as_ref()
+                    .filter(|result| list_options.contains_key(*result)),
+            };
+            if let Some(option_var) = option_var {
+                let aggregate = &list_options[option_var];
+                if aggregate.at == op_index {
+                    let value = match &aggregate.payload {
+                        Some(payload) => {
+                            lookup_link_arg(&value_map, payload, legacy_op, "option_payload")?
+                        }
+                        None => Hlvalue::Constant(Constant::new(ConstValue::None)),
+                    };
+                    let result = lookup_operand(&value_map, option_var, legacy_op, "option")?;
+                    translated_ops.push(cast_instance_op(value, &aggregate.root, result)?);
+                }
+                continue;
+            }
             if let OpKind::FieldWrite { .. } = &legacy_op.kind
                 && let Some(pair) = window_pairs
                     .iter()
@@ -9177,7 +9407,8 @@ fn function_graph_to_flowspace_inner(
                                 parent_hl,
                                 field,
                                 src.clone(),
-                            ));
+                                call_registry,
+                            )?);
                             translated_ops.extend(setattr_instance_field(
                                 base_hl,
                                 &field_without_part,
@@ -19355,6 +19586,140 @@ mod tests {
         assert_eq!(getattr_attr_bytes(&translated[0]), Some(b"ptr".as_slice()));
     }
 
+    /// `rlist.py` `ll_items` is `l.items`: a header word of a Vec held in a
+    /// struct field or a tuple item is read off that Vec, not off its parent.
+    #[test]
+    fn translate_op_inline_vec_header_word_selects_the_vec_first() {
+        use crate::model::{FieldDescriptor, VecFieldPart};
+
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "Object".to_string(),
+            vec![
+                ("storage".to_string(), "Vec<*mut PyObject>".to_string()),
+                ("bytes".to_string(), "Vec<u8>".to_string()),
+                (
+                    "cached".to_string(),
+                    "Option<Vec<*mut PyObject>>".to_string(),
+                ),
+            ],
+        );
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
+        for (part, word) in [
+            (VecFieldPart::Buf, b"ptr".as_slice()),
+            (VecFieldPart::Cap, b"cap"),
+        ] {
+            for (field, select, selector) in [
+                (
+                    FieldDescriptor::new("storage", Some("Object".into())).with_inline_vec(true),
+                    "getattr",
+                    ConstValue::byte_str("storage"),
+                ),
+                (
+                    FieldDescriptor::new("__pos_1", Some("Tuple<i64,Vec<*mut PyObject>>".into())),
+                    "getitem",
+                    ConstValue::Int(1),
+                ),
+            ] {
+                let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+                let parent = Hlvalue::Variable(Variable::new());
+                let result = Hlvalue::Variable(Variable::new());
+                let mut graph = LegacyGraph::new("translate_op_inline_vec_buf_fixture");
+                let vars = mint_vars(&mut graph, 3);
+                value_map.insert(vars[1].clone(), parent.clone());
+                value_map.insert(vars[2].clone(), result.clone());
+                let op = SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[1].clone(),
+                        field: field.with_vec_part(part),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                };
+                let translated = translate_op(&op, &value_map, &registry)
+                    .expect("inline Vec header word read must lower");
+                let [vec, read] = translated.as_slice() else {
+                    panic!("select the Vec, then its word: {translated:?}");
+                };
+                assert_eq!(vec.opname, select);
+                assert_eq!(vec.args[0], parent);
+                let Hlvalue::Constant(ref key) = vec.args[1] else {
+                    panic!("constant selector");
+                };
+                assert_eq!(key.value, selector);
+                assert_eq!(getattr_attr_bytes(read), Some(word));
+                assert_eq!(read.args[0], vec.result);
+                assert_eq!(read.result, result);
+            }
+            for name in ["bytes", "cached"] {
+                let mut graph = LegacyGraph::new("translate_op_no_vec_header_fixture");
+                let vars = mint_vars(&mut graph, 3);
+                let value_map: HashMap<Variable, Hlvalue> = vars[1..]
+                    .iter()
+                    .map(|v| (v.clone(), Hlvalue::Variable(Variable::new())))
+                    .collect();
+                let op = SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[1].clone(),
+                        field: FieldDescriptor::new(name, Some("Object".into()))
+                            .with_vec_part(part),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                };
+                let err = translate_op(&op, &value_map, &registry).expect_err("no Vec header");
+                assert!(err.to_string().contains("is not a Vec header"), "{err}");
+            }
+        }
+    }
+
+    /// Two variants spell their payload `__pos_0`. Reading a word of the
+    /// `&[u8]` one selects its variant class first, so the attribute is that
+    /// variant's pair and not the other variant's string.
+    #[test]
+    fn translate_op_variant_window_word_narrows_before_getattr() {
+        let mut fields = crate::front::StructFieldRegistry::default();
+        for (class, row) in [
+            ("error::FmtArg", ("__discriminant", "i64")),
+            ("error::FmtArg::Text", ("__pos_0", "str")),
+            ("error::FmtArg::Bytes", ("__pos_0", "&[u8]")),
+        ] {
+            fields.fields.insert(
+                class.to_string(),
+                vec![(row.0.to_string(), row.1.to_string())],
+            );
+        }
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
+        for (part, ty, metadata) in [
+            (
+                crate::model::VecFieldPart::FatData,
+                ValueType::Unsigned,
+                false,
+            ),
+            (crate::model::VecFieldPart::FatLen, ValueType::Int, true),
+        ] {
+            let field =
+                crate::model::FieldDescriptor::new("__pos_0", Some("error::FmtArg::Bytes".into()))
+                    .with_vec_part(part);
+            let ops = translate_field_read(field, ty, &registry);
+            let names: Vec<&str> = ops.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(names, ["simple_call", "getattr", "getitem"]);
+            assert!(matches!(
+                &ops[0].args[2],
+                Hlvalue::Constant(c) if c.value == ConstValue::byte_str("error::FmtArg::Bytes")
+            ));
+            assert_eq!(ops[1].args[0], ops[0].result);
+            assert_eq!(ops[2].args[0], ops[1].result);
+            assert_eq!(getitem_index(&ops[2]), fat_dyn_word_index(metadata));
+        }
+    }
+
     #[test]
     fn translate_op_enum_payload_field_narrows_before_getattr() {
         let owner = "core::option::Option<i64>::Some";
@@ -20893,6 +21258,14 @@ mod tests {
         let mut legacy = LegacyGraph::new("vec_header_to_setattr");
         let vars = mint_vars(&mut legacy, 8);
         let (obj, src) = (&vars[1], &vars[2]);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "Holder".to_string(),
+            vec![("items".to_string(), "Vec<i64>".to_string())],
+        );
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
         let from_local = vec![
             input(src, ValueType::Int),
             op(
@@ -20933,7 +21306,11 @@ mod tests {
                 "parent field",
                 from_parent,
                 &[Cap, Buf, Len],
-                &["getattr", "getattr", "getattr", "len", "getattr", "setattr"],
+                // The Vec, then one word of it: `cap`, `ptr`, `len`.
+                &[
+                    "getattr", "getattr", "getattr", "getattr", "getattr", "len", "getattr",
+                    "setattr",
+                ],
             ),
             ("lone cap", lone_cap, &[Cap], &["setattr"]),
         ] {
@@ -20976,7 +21353,7 @@ mod tests {
                 ),
             ];
 
-            let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            let output = function_graph_to_flowspace(&graph, &registry)
                 .unwrap_or_else(|err| panic!("{name} must adapt: {err:?}"));
             let graph = output.graph.borrow();
             let startblock = graph.startblock.borrow();
@@ -20995,7 +21372,13 @@ mod tests {
             match name {
                 "local Vec" => assert_eq!(value, &startblock.inputargs[1], "{name}"),
                 "parent field" => {
-                    let getattr = &ops[4];
+                    for (read, attr) in
+                        ops.iter()
+                            .zip([b"items", b"cap".as_slice(), b"items", b"ptr"])
+                    {
+                        assert_eq!(getattr_attr_bytes(read), Some(attr));
+                    }
+                    let getattr = &ops[6];
                     assert_eq!(getattr_attr_bytes(getattr), Some(b"items".as_slice()));
                     assert_eq!(value, &getattr.result, "{name}");
                 }

@@ -2206,6 +2206,18 @@ fn is_direct_pointer_word_spelling(spelling: &str) -> bool {
     peel_one_pointer(t).is_some()
 }
 
+/// The spelling is an `Option`, or a pointer to one.
+fn spelling_reaches_option(spelling: &str) -> bool {
+    let mut t = spelling.trim().to_string();
+    while strip_generic_leaf(&t, "Option").is_none() {
+        let Some(pointee) = peel_one_pointer(&t) else {
+            return false;
+        };
+        t = pointee;
+    }
+    true
+}
+
 /// `Box<[T]>`, `Box<str>`, and `Box<dyn Trait>`: data word then length word
 /// (`fat_ptr_layout`). A thin `Box<T>` stays on `peel_one_pointer`.
 fn fat_box_field_lltype(
@@ -8421,7 +8433,9 @@ impl Bookkeeper {
             // a nested Option: `Option<Option<&T>>` is a tagged ADT
             // whose payload is the inner niche (`peel_one_pointer`
             // of `Option<&T>` is a pointer word as a type).
-            if is_direct_pointer_word_spelling(inner)
+            let nested = spelling_reaches_option(inner);
+            if !nested
+                && is_direct_pointer_word_spelling(inner)
                 && matches!(s_inner, SomeValue::Ptr(_) | SomeValue::InteriorPtr(_))
             {
                 return s_inner;
@@ -8441,16 +8455,17 @@ impl Bookkeeper {
             // succeeds (`model.py` `SomeObject.noneify` raising `UnionError`
             // for annotations that cannot hold None); otherwise it is a
             // low-level tagged struct value, not an instance ClassDef.
-            let s_none = super::model::s_none();
-            match super::model::unionof([&s_inner, &s_none]) {
-                Ok(s) => return s,
-                Err(_) => {
-                    if let Some(s_ptr) = self.raw_struct_ptr_annotation(stripped) {
-                        return s_ptr;
-                    }
-                    return self.project_tagged_enum_instantiation(stripped);
-                }
+            // `noneify` is idempotent, so a payload that is an Option with
+            // its own None keeps the outer tag: `None` is not `Some(None)`.
+            if !(nested && super::model::SomeObjectTrait::can_be_none(&s_inner))
+                && let Ok(s) = super::model::unionof([&s_inner, &super::model::s_none()])
+            {
+                return s;
             }
+            if let Some(s_ptr) = self.raw_struct_ptr_annotation(stripped) {
+                return s_ptr;
+            }
+            return self.project_tagged_enum_instantiation(stripped);
         }
         // `Result<Never, E>` is still the Result ADT on a field
         // (`Try::branch` stores `Result::Err` in `ControlFlow::Break`).
@@ -23110,6 +23125,33 @@ mod tests {
             matches!(payload, SomeValue::Ptr(_)),
             "option::Option<T>::Some.__pos_0 of a raw_word_owner stays SomePtr, got {payload:?}"
         );
+    }
+
+    /// `SomeList.noneify` and `SomeString.noneify` are idempotent, so the
+    /// outer Option of a nullable payload is the tagged class, also behind
+    /// a reference.
+    #[test]
+    fn option_of_nullable_option_keeps_its_tag() {
+        let bk = bk();
+        let mut reg = crate::front::StructFieldRegistry::default();
+        reg.fields.insert(
+            "option::Option".to_string(),
+            vec![("__discriminant".into(), "i64".into())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        for inner in ["Option<Vec<u8>>", "Option<String>"] {
+            assert!(
+                !matches!(bk.project_struct_field_type(inner), SomeValue::Instance(_)),
+                "{inner} is the nullable payload"
+            );
+            for outer in [format!("Option<{inner}>"), format!("Option<&{inner}>")] {
+                assert!(
+                    matches!(bk.project_struct_field_type(&outer), SomeValue::Instance(_)),
+                    "{outer}: {:?}",
+                    bk.project_struct_field_type(&outer)
+                );
+            }
+        }
     }
 
     #[test]

@@ -7361,6 +7361,11 @@ fn slice_of_items_containing_a_gc_pointer_is_a_list() {
     }}});
     let array = serde_json::json!({"Array": [object.clone(), window_usize()]});
     for item in [tuple, array] {
+        let exclusive = serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Mut"]});
+        let exclusive = TyRef::Other(exclusive.into());
+        assert!(!super::views::tyref_slice_field_hides_gc_items(
+            &exclusive, &llbc
+        ));
         let ty = TyRef::Other(serde_json::json!({"Slice": [item, null]}).into());
         assert!(!super::views::tyref_is_leftover_f1_slice_value(&ty, &llbc));
         assert!(super::views::tyref_slice_field_hides_gc_items(&ty, &llbc));

@@ -113,6 +113,10 @@ pub(in crate::front::mir) fn tyref_slice_field_hides_gc_items(ty: &TyRef, llbc: 
     {
         return tyref_slice_field_hides_gc_items(&inner, llbc);
     }
+    // Exclusive `&mut [T]` is the list header, not a pair with an address word.
+    if tyref_is_fat_ref(ty, llbc) && ref_kind_is_mut(ty, llbc) {
+        return false;
+    }
     let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
         return false;
     };
@@ -2949,16 +2953,16 @@ impl<'a> Lowering<'a> {
         // header to `SomeInteger` unconditionally (`lltype.cast_ptr_to_int`
         // accepts `RustVecRepr` in `rbuiltin.rs`) so every call site unifies
         // on `SomeInteger` (`gcarray_from_pyobject_vec_jit_abi` takes the header
-        // address word).
-        let header = if spill.is_some() {
-            header
-        } else {
-            crate::front::mir::push_cast_ptr_to_int(&mut self.graph, bb_id, header)
-        };
+        // address word). The spill cell is such an address too.
+        let header = crate::front::mir::push_cast_ptr_to_int(
+            &mut self.graph,
+            bb_id,
+            spill.clone().unwrap_or(header),
+        );
         let view = self.emit_path_call(
             mir_bb,
             "pyre_object::gc_roots::gcarray_from_pyobject_vec",
-            vec![spill.clone().unwrap_or(header)],
+            vec![header],
             ValueType::Ref(None),
         );
         if let Some(raw) = spill {
@@ -3175,10 +3179,12 @@ impl<'a> Lowering<'a> {
                 }
                 Fix::Copy { base, field } => {
                     let raw = spill_gc_header(&mut self.graph, bb, &base, &field);
+                    let header =
+                        crate::front::mir::push_cast_ptr_to_int(&mut self.graph, bb, raw.clone());
                     let OpKind::Call { args, .. } = &mut op.kind else {
                         unreachable!()
                     };
-                    args[0] = LinkArg::Value(raw.clone());
+                    args[0] = LinkArg::Value(header);
                     free = Some(raw);
                 }
             }
@@ -8357,7 +8363,11 @@ fn spill_gc_header(
         (crate::model::VecFieldPart::Buf, layout.ptr_offset),
         (crate::model::VecFieldPart::Len, layout.len_offset),
     ] {
-        let value = emit_gc_header_word(graph, bb, base, field, part);
+        let mut value = emit_gc_header_word(graph, bb, base, field, part);
+        if part == crate::model::VecFieldPart::Buf {
+            // The cell holds machine words; the buffer is a pointer.
+            value = crate::front::mir::push_cast_ptr_to_int(graph, bb, value);
+        }
         words.push((value, offset));
     }
     let raw = super::address::emit_raw_cell_malloc(graph, bb, 3 * word);
