@@ -904,6 +904,50 @@ enum VirtualizableGetset {
     Array,
 }
 
+/// `rpbc.py` `SingleFrozenPBCRepr`: a parameter annotated as one frozen
+/// prebuilt instance is Void in `FUNC.ARGS`, so no caller passes it, and
+/// every use in the body is the prebuilt constant. The variable keeps its
+/// uses as a `ConstRefAddr` of that instance and leaves a Void inputarg in
+/// its slot.
+fn erase_single_frozen_pbc_inputs(graph: &mut FunctionGraph) {
+    use crate::codewriter::type_state::ConcreteType;
+
+    let start = graph.startblock;
+    for index in 0..graph.block(start).inputargs.len() {
+        let var = graph.block(start).inputargs[index].clone();
+        // The rtyper leaves such a parameter Void while the front's Input
+        // still spells the source type, which
+        // `authoritative_result_types` would stamp back onto it.
+        let Some(input) = graph.block(start).operations.iter().position(|op| {
+            op.result.as_ref() == Some(&var)
+                && matches!(&op.kind, OpKind::Input { ty, .. } if *ty != ValueType::Void)
+        }) else {
+            continue;
+        };
+        let Some(addr) = crate::call::single_frozen_pbc_gcref_addr(&var) else {
+            continue;
+        };
+        FunctionGraph::set_concretetype_of_inline(&var, ConcreteType::GcRef);
+        let erased = graph.alloc_value_var_with_type(ConcreteType::Void);
+        *erased.annotation.borrow_mut() = var.annotation.borrow().clone();
+        let block = graph.block_mut(start);
+        block.inputargs[index] = erased;
+        block.operations.remove(input);
+        let after_inputs = block
+            .operations
+            .iter()
+            .take_while(|op| matches!(op.kind, OpKind::Input { .. }))
+            .count();
+        block.operations.insert(
+            after_inputs,
+            SpaceOperation {
+                result: Some(var),
+                kind: OpKind::ConstRefAddr(addr),
+            },
+        );
+    }
+}
+
 /// `support.py result.append(Constant(obj, lltype.typeOf(obj)))`
 /// — prepend the constant-injection ops that `decode_builtin_call`'s
 /// `NormalizedArg::ConstInt(v)` slots required, in front of the
@@ -4391,6 +4435,7 @@ impl<'a> Transformer<'a> {
     }
 
     fn transform_body(&mut self, mut rewritten: FunctionGraph) -> GraphTransformResult {
+        erase_single_frozen_pbc_inputs(&mut rewritten);
         join_blocks(&mut rewritten);
 
         // jtransform.py transform_graph starts with
@@ -15709,6 +15754,18 @@ impl<'a> Transformer<'a> {
         // RPython: guess_call_kind(op) → dispatch to handle_*_call;
         if self.callcontrol.is_some() {
             let kind = self.callcontrol.as_ref().unwrap().guess_call_kind(op);
+            if matches!(
+                kind,
+                crate::call::CallKind::Regular | crate::call::CallKind::Residual
+            ) && let Some((call, mut const_prefix)) =
+                self.materialize_const_actuals(op, target, graph)
+                && let OpKind::Call { args, .. } = &call.kind
+            {
+                let args = crate::model::call_arg_vars(args);
+                let rewritten =
+                    self.rewrite_op_direct_call(&call, target, &args, result_ty, graph_name, graph);
+                return prepend_const_prefix(&mut const_prefix, rewritten);
+            }
             return match kind {
                 crate::call::CallKind::Regular => {
                     // RPython call.py:230: the call result must have the same
@@ -15725,16 +15782,27 @@ impl<'a> Transformer<'a> {
                     let effective_result_ty =
                         self.effective_call_result_ty(declared, op.result.as_ref(), result_ty);
                     self.stamp_gcref_func_result(declared, op.result.as_ref());
-                    let non_void_args = self
+                    let mut non_void_args = self
                         .callcontrol
                         .as_deref()
                         .unwrap()
                         .non_void_actual_args_for_target(target, args);
                     // `call.py getcalldescr` NON_VOID_ARGS; `rpbc.py`
                     // `convert_from_to` / `convert_desc` Constant(Ptr)
-                    // for a Void FrozenPBC actual whose formal is Ref.
+                    // for a Void FrozenPBC actual whose formal is Ref;
+                    // `rnone.py` `convert_from_to` null for `s_None`.
                     let mut const_prefix =
-                        crate::call::frozen_pbc_gcref_const_ops_for_converted(args, &non_void_args);
+                        crate::call::const_ops_for_converted_voids(args, &non_void_args);
+                    let path = self
+                        .callcontrol
+                        .as_deref()
+                        .and_then(|cc| Self::regular_call_path(cc, op, target));
+                    self.convert_actuals_to_func_args(
+                        path.as_ref(),
+                        &mut non_void_args,
+                        &mut const_prefix,
+                        graph,
+                    );
                     prepend_const_prefix(
                         &mut const_prefix,
                         self.handle_regular_call(
@@ -15784,60 +15852,20 @@ impl<'a> Transformer<'a> {
                         .non_void_actual_args_for_target(target, args);
                     // `call.py getcalldescr` NON_VOID_ARGS; `rpbc.py`
                     // `convert_from_to` / `convert_desc` Constant(Ptr)
-                    // for a Void FrozenPBC actual whose formal is Ref.
+                    // for a Void FrozenPBC actual whose formal is Ref;
+                    // `rnone.py` `convert_from_to` null for `s_None`.
                     let mut ptr_retypes =
-                        crate::call::frozen_pbc_gcref_const_ops_for_converted(args, &call_args);
-                    // A `Result` payload read of a ref-banked aggregate
-                    // (`FrameBox::new`'s `PyFrame`, `pyerror_to_exc_object`'s
-                    // `PyError`) is the raw address (`int`). The parameter
-                    // stays a ref. Retype that word before the signature check.
-                    if let Some(classes) = self
+                        crate::call::const_ops_for_converted_voids(args, &call_args);
+                    let path = self
                         .callcontrol
                         .as_deref()
-                        .and_then(|cc| cc.target_to_path(target))
-                        .and_then(|path| {
-                            self.callcontrol
-                                .as_deref()
-                                .unwrap()
-                                .declared_non_void_arg_classes(&path)
-                        })
-                        && classes.len() == call_args.len()
-                    {
-                        for (arg, class) in call_args.iter_mut().zip(classes.chars()) {
-                            let kind = self.get_value_kind_var(arg);
-                            if class == 'r' && kind == 'i' {
-                                let casted = graph.alloc_value_var_with_type(
-                                    crate::codewriter::type_state::ConcreteType::GcRef,
-                                );
-                                ptr_retypes.push(SpaceOperation {
-                                    result: Some(casted.clone()),
-                                    kind: OpKind::UnaryOp {
-                                        op: "cast_int_to_ptr".into(),
-                                        operand: arg.clone(),
-                                        result_ty: ValueType::Ref(None),
-                                    },
-                                });
-                                *arg = casted;
-                            } else if class == 'i' && kind == 'r' {
-                                // Flavor-raw FUNC.ARGS is int (`rclass.py
-                                // getgcflavor`). A still-Ref actual is the
-                                // address word (`rbuiltin.py
-                                // rtype_cast_ptr_to_int`).
-                                let casted = graph.alloc_value_var_with_type(
-                                    crate::codewriter::type_state::ConcreteType::Signed,
-                                );
-                                ptr_retypes.push(SpaceOperation {
-                                    result: Some(casted.clone()),
-                                    kind: OpKind::UnaryOp {
-                                        op: "cast_ptr_to_int".into(),
-                                        operand: arg.clone(),
-                                        result_ty: ValueType::Int,
-                                    },
-                                });
-                                *arg = casted;
-                            }
-                        }
-                    }
+                        .and_then(|cc| cc.target_to_path(target));
+                    self.convert_actuals_to_func_args(
+                        path.as_ref(),
+                        &mut call_args,
+                        &mut ptr_retypes,
+                        graph,
+                    );
                     let non_void_args = resolve_non_void_arg_types_from_vars(&call_args);
                     // Reconcile a `Result<(), PyError>` scoped callee's
                     // declared void `RESULT` against the `Ref` the front
@@ -18802,6 +18830,118 @@ impl<'a> Transformer<'a> {
         Some(vec![field, array])
     }
 
+    /// Path of the graph a regular call inlines (`jtransform.py`
+    /// `handle_regular_call`: `[targetgraph] = graphs_from(op)`).
+    fn regular_call_path(
+        cc: &crate::call::CallControl,
+        op: &SpaceOperation,
+        target: &CallTarget,
+    ) -> Option<crate::parse::CallPath> {
+        cc.graphs_from(op)
+            .and_then(|graphs| graphs.into_iter().next())
+            .or_else(|| cc.target_to_path(target))
+    }
+
+    /// `jtransform.py` `make_three_lists` lists a Constant actual like a
+    /// Variable one. The argument lists here hold Variables, so define one
+    /// for each Constant (`optimize_block` renames the result of a folded
+    /// `cast_int_to_ptr(PTRTYPE, 0)` to its Constant).
+    ///
+    /// `None` when no actual is a Constant, or when the callee has no graph
+    /// with one formal per actual: a Constant is then the type marker of an
+    /// intrinsic, not an argument.
+    fn materialize_const_actuals(
+        &self,
+        op: &SpaceOperation,
+        target: &CallTarget,
+        graph: &mut FunctionGraph,
+    ) -> Option<(SpaceOperation, Vec<SpaceOperation>)> {
+        let mut call = op.clone();
+        let OpKind::Call { args, .. } = &mut call.kind else {
+            return None;
+        };
+        if !args.iter().any(|arg| matches!(arg, LinkArg::Const(_)))
+            || self
+                .callcontrol
+                .as_deref()?
+                .declared_arity_for_target(target)?
+                != args.len()
+        {
+            return None;
+        }
+        let mut consts = Vec::new();
+        for arg in args {
+            let LinkArg::Const(c) = arg else {
+                continue;
+            };
+            let kind = crate::flatten::constant_kind(c);
+            let var = graph.alloc_value_var_with_type(
+                crate::codewriter::type_state::kind_char_to_concrete(kind),
+            );
+            if kind != 'v' {
+                consts.push(materialize_const_result(var.clone(), c));
+            } else if matches!(c.value, crate::flowspace::model::ConstValue::None) {
+                // `rtyper.py` `HighLevelOp.inputarg` converts the Constant
+                // itself: keep it an `s_None` for `convert_void_actual`.
+                *var.annotation.borrow_mut() =
+                    Some(std::rc::Rc::new(crate::annotator::model::SomeValue::None_(
+                        crate::annotator::model::SomeNone::new(),
+                    )));
+            }
+            *arg = LinkArg::Value(var);
+        }
+        Some((call, consts))
+    }
+
+    /// `rpbc.py` `FunctionReprBase.call` converts every actual to the repr
+    /// of its formal (`callparse.py` `callparse` / `hop.inputargs`), for a
+    /// call that will be inlined as for one that stays residual.
+    ///
+    /// A `Result` payload read of a ref-banked aggregate (`FrameBox::new`'s
+    /// `PyFrame`, `pyerror_to_exc_object`'s `PyError`) is the raw address
+    /// (`int`) while the parameter is a ref; a flavor-raw `FUNC.ARGS` is int
+    /// (`rclass.py` `getgcflavor`) while the actual can still be a ref. Cast
+    /// that word into the formal's bank (`rbuiltin.py`
+    /// `rtype_cast_int_to_ptr` / `rtype_cast_ptr_to_int`).
+    fn convert_actuals_to_func_args(
+        &self,
+        path: Option<&crate::parse::CallPath>,
+        args: &mut [crate::flowspace::model::Variable],
+        casts: &mut Vec<SpaceOperation>,
+        graph: &mut FunctionGraph,
+    ) {
+        use crate::codewriter::type_state::ConcreteType;
+
+        let Some(classes) = self
+            .callcontrol
+            .as_deref()
+            .zip(path)
+            .and_then(|(cc, path)| cc.declared_non_void_arg_classes(path))
+        else {
+            return;
+        };
+        if classes.len() != args.len() {
+            return;
+        }
+        for (arg, class) in args.iter_mut().zip(classes.chars()) {
+            let (opname, concretetype, result_ty) = match (class, self.get_value_kind_var(arg)) {
+                ('r', 'i') => ("cast_int_to_ptr", ConcreteType::GcRef, ValueType::Ref(None)),
+                ('i', 'r') => ("cast_ptr_to_int", ConcreteType::Signed, ValueType::Int),
+                _ => continue,
+            };
+            let casted = graph.alloc_value_var_with_type(concretetype);
+            casts.push(SpaceOperation {
+                result: Some(casted.clone()),
+                kind: OpKind::UnaryOp {
+                    op: opname.into(),
+                    operand: arg.clone(),
+                    result_ty,
+                },
+            });
+            *arg = casted;
+        }
+    }
+
     /// RPython: `Transformer.handle_regular_call(op)`.
     /// Callee is a candidate graph — emit `inline_call_*` referencing
     /// the callee's JitCode. The meta-interpreter will descend into
@@ -18833,10 +18973,7 @@ impl<'a> Transformer<'a> {
         let (jitcode, callee_return_kind) = if let Some(cc) = self.callcontrol.as_mut() {
             // `jtransform.py handle_regular_call`: `get_jitcode(targetgraph)`
             // where `targetgraph` is `graphs_from` / `funcobj.graph`.
-            let path = cc
-                .graphs_from(op)
-                .and_then(|graphs| graphs.into_iter().next())
-                .or_else(|| cc.target_to_path(target))
+            let path = Self::regular_call_path(cc, op, target)
                 .unwrap_or_else(|| target_to_call_path(target));
             let jitcode = cc.get_jitcode(&path);
             let return_kind = Self::known_inline_callee_return_kind(&jitcode);
@@ -18853,6 +18990,21 @@ impl<'a> Transformer<'a> {
         // Split args by kind (RPython make_three_lists)
         let (args_i, args_r, args_f, arg_classes) =
             self.rewrite_call_three_lists(args, graph_name, &format!("call argument ({target})"));
+        // `call.py` `getcalldescr`: `NON_VOID_ARGS` of the call is the
+        // callee's `FUNC.ARGS`. `inline_call` copies each list into the
+        // callee's registers of the same kind, so a disagreement would leave
+        // one of them unset. `getkind(SingleFloat)` is `'int'`.
+        if let Some(cc) = self.callcontrol.as_deref()
+            && let Some(path) = Self::regular_call_path(cc, op, target)
+            && let Some(func_args) = cc.declared_non_void_arg_classes(&path)
+        {
+            assert_eq!(
+                arg_classes,
+                func_args.replace('S', "i"),
+                "inline_call of {path} in {graph_name}: the argument kinds \
+                 (ignoring voids) are not the callee's FUNC.ARGS"
+            );
+        }
         let callee_kind = self.callee_func_result_kind(target);
         let mut dest = op.result.clone();
         // RPython still carries a typed `op.result` (`rewrite_call`
@@ -20426,8 +20578,7 @@ impl<'a> Transformer<'a> {
         // `call.py getcalldescr` NON_VOID_ARGS; `rpbc.py`
         // `convert_from_to` / `convert_desc` Constant(Ptr) for a Void
         // FrozenPBC actual whose formal is Ref.
-        let mut const_prefix =
-            crate::call::frozen_pbc_gcref_const_ops_for_converted(args, &filtered_args);
+        let mut const_prefix = crate::call::const_ops_for_converted_voids(args, &filtered_args);
         let args = filtered_args.as_slice();
         let (args_i, args_r, args_f, _) =
             self.rewrite_call_three_lists(args, graph_name, "call argument (indirect)");
@@ -21992,7 +22143,11 @@ pub(crate) fn materialize_const_result(
             }
         }
         ConstValue::HostObject(obj) => OpKind::ConstRef(obj.clone()),
-        ConstValue::LLPtr(p) if !p.nonzero() => OpKind::ConstRefNull,
+        // `history.py` `getkind` of a raw `Ptr` is `'int'`.
+        ConstValue::LLPtr(p) if !p.nonzero() => match crate::flatten::constant_kind(c) {
+            'i' => OpKind::ConstInt(0),
+            _ => OpKind::ConstRefNull,
+        },
         _ => return materialize_const_result_copy(result, c),
     };
     SpaceOperation {
@@ -36880,12 +37035,31 @@ mod tests {
         }
     }
 
+    /// Declare one parameter of a callee fixture (`FUNC.ARGS`).
+    fn push_callee_param(graph: &mut FunctionGraph, name: &str, ty: ValueType) {
+        let param = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: name.into(),
+                    ty,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, param);
+    }
+
     /// Route (a): `rewrite_op_int_floordiv = _do_builtin_call`.  Once the
     /// `_ll_2_int_floordiv` graph is a candidate, the i64 `floordiv` BinOp
     /// is an `inline_call`.
     #[test]
     fn int_floordiv_registered_graph_lowers_to_inline_call() {
         let mut helper = FunctionGraph::new("_ll_2_int_floordiv");
+        push_callee_param(&mut helper, "x", ValueType::Int);
+        push_callee_param(&mut helper, "y", ValueType::Int);
         helper.set_return(helper.startblock, None);
 
         let mut cc = crate::call::CallControl::new();
@@ -36960,6 +37134,7 @@ mod tests {
     #[test]
     fn int_abs_registered_graph_lowers_to_inline_call() {
         let mut helper = FunctionGraph::new("_ll_1_int_abs");
+        push_callee_param(&mut helper, "x", ValueType::Int);
         helper.set_return(helper.startblock, None);
 
         let mut cc = crate::call::CallControl::new();
@@ -52983,7 +53158,8 @@ mod tests {
     }
 
     fn register_cfg_int_callee(cc: &mut crate::call::CallControl, name: &str) {
-        let callee = FunctionGraph::new(name);
+        let mut callee = FunctionGraph::new(name);
+        push_callee_param(&mut callee, "w_obj", ValueType::Ref(None));
         let ret = callee.block(callee.returnblock).inputargs[0].clone();
         FunctionGraph::set_concretetype_of_inline(&ret, ConcreteType::Signed);
         let path = crate::parse::CallPath::from_segments([name]);
@@ -53048,7 +53224,8 @@ mod tests {
     fn regular_call_unknown_cfg_keeps_gcref_dest() {
         let config = GraphTransformConfig::default();
         let mut cc = crate::call::CallControl::new();
-        let callee = FunctionGraph::new("borrowed");
+        let mut callee = FunctionGraph::new("borrowed");
+        push_callee_param(&mut callee, "w_obj", ValueType::Ref(None));
         let path = crate::parse::CallPath::from_segments(["borrowed"]);
         cc.register_function_graph(path.clone(), callee);
         cc.add_candidate_graph(path);

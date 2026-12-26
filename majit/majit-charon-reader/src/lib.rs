@@ -317,6 +317,13 @@ pub(crate) struct DedupBody {
 }
 
 impl DedupBody {
+    fn from_value(value: serde_json::Value) -> Self {
+        DedupBody {
+            raw: serde_json::value::to_raw_value(&value).expect("a JSON value serializes"),
+            parsed: std::sync::OnceLock::from(value),
+        }
+    }
+
     #[inline]
     pub(crate) fn get(&self) -> Option<&serde_json::Value> {
         if let Some(value) = self.parsed.get() {
@@ -1730,7 +1737,7 @@ impl Llbc {
             self.file.translated.target_fun_decls.as_deref(),
         ) {
             (None, None) => None,
-            (Some(1), Some(rows)) => Some(rows),
+            (Some(2), Some(rows)) => Some(rows),
             _ => panic!("invalid target function declaration manifest; re-extract LLBC"),
         }
     }
@@ -1785,12 +1792,64 @@ impl Llbc {
 
     /// Pair this host artefact with its own layout sidecar. Sidecar
     /// `Deduplicated` layout ids resolve against the sidecar's tables.
+    /// The integer literals the sidecar lists take their target value.
     pub fn attach_layout_sidecar(&mut self, sidecar: Llbc) {
         debug_assert!(
             sidecar.layout_sidecar.is_none(),
             "layout sidecar must not itself carry a sidecar"
         );
+        if let Some(rows) = &sidecar.file.translated.target_integer_literals {
+            self.retarget_integer_literals(rows);
+        }
         self.layout_sidecar = Some(Box::new(sidecar));
+    }
+
+    /// `llmemory.py` keeps `offsetof` and `sizeof` symbolic until the target's
+    /// layout is known. rustc evaluates `offset_of!` of a concrete type, and a
+    /// constant used as a match pattern, before MIR is built, so a host body
+    /// holds the host's number. Give each such literal the value the target's
+    /// own extraction recorded for it.
+    fn retarget_integer_literals(&mut self, rows: &[schema::TargetBodyLiterals]) {
+        let mut next_id = self.dedup_const.last().map_or(0, |&(id, _)| id + 1);
+        for schema::TargetBodyLiterals(def_id, literals) in rows {
+            let stale = |what: &str| -> ! {
+                panic!(
+                    "{}: fun_decls[{def_id}] {what}; the layout sidecar belongs to \
+                     another host artefact, re-extract LLBC",
+                    self.file.translated.crate_name
+                )
+            };
+            let Some(mut body) = self.fn_by_id(*def_id).and_then(|fd| {
+                let raw = fd.body.as_ref()?;
+                raw.with_json(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            }) else {
+                stale("has no body")
+            };
+            let mut added = Vec::with_capacity(literals.len());
+            for schema::TargetLiteral(path, host, target) in literals {
+                let Some(expr) = body.pointer_mut(path) else {
+                    stale("has no such operand")
+                };
+                let Some([kind, ty]) = self.const_expr_body(expr).map(Vec::as_slice) else {
+                    stale("has no constant at an operand")
+                };
+                if kind != host {
+                    stale("holds another literal")
+                }
+                added.push((
+                    next_id,
+                    DedupBody::from_value(serde_json::json!([target, ty])),
+                ));
+                *expr = serde_json::json!({ "Deduplicated": next_id });
+                next_id += 1;
+            }
+            self.dedup_const.extend(added);
+            if let Some(fd) = self.file.translated.fun_decls[*def_id as usize].as_mut() {
+                fd.replace_body(RawBody::from_value(&body));
+            }
+        }
+        let rewritten: Vec<u64> = rows.iter().map(|row| row.0).collect();
+        ullbc::refresh_promoted_inits(&mut self.file, &self.dedup_const, &rewritten);
     }
 
     /// The attached layout sidecar, if any.

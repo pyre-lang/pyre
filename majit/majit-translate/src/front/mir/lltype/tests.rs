@@ -7736,7 +7736,7 @@ fn layout_sidecar_and_exception_carrier_skip_transparent_inner() {
             "files": []
         });
         if with_target_fun_decls {
-            translated["target_fun_decls_version"] = serde_json::json!(1);
+            translated["target_fun_decls_version"] = serde_json::json!(2);
             translated["target_fun_decls"] = serde_json::json!([]);
         }
         let file = serde_json::json!({
@@ -28415,11 +28415,10 @@ fn niched_unwrap_or_else_keeps_self_input() {
     );
 }
 
-/// A function-item (`FnDef`) parameter keeps an Input and carries
-/// `class_root` `"fn"` so `derive_subject_inputcells` seeds `Impossible`
-/// (`bookkeeper.py` `immutablevalue` of a function, `description.py`
-/// `FunctionDesc.pycall`). A classdef-less `Ref(None)` cannot union a
-/// function PBC.
+/// A function-item (`FnDef`) parameter is a `Void` Input (`rpbc.py`
+/// `FunctionRepr.lowleveltype`) that carries `class_root` `"fn"` so
+/// `derive_subject_inputcells` seeds `Impossible`, which callers' `pycall`
+/// unions the function PBC into (`description.py` `FunctionDesc.pycall`).
 #[test]
 fn fn_def_param_input_class_root_is_fn() {
     let llbc = fixture_llbc_with_gctype(
@@ -28439,10 +28438,10 @@ fn fn_def_param_input_class_root_is_fn() {
     });
     let inputs = stamp_option_method_inputs(&llbc, &opt_ty, Some(&fn_ty));
     let f_input = inputs.iter().find(|(n, _, _)| n == "f").expect("f Input");
-    assert!(
-        !matches!(f_input.1, ValueType::Void),
-        "function-item param stays an Input, got {:?}",
-        f_input.1
+    assert_eq!(
+        f_input.1,
+        ValueType::Void,
+        "FunctionRepr.lowleveltype is Void"
     );
     assert_eq!(
         f_input.2.as_deref(),

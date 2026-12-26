@@ -586,37 +586,32 @@ fn allocate_ssl_socket(
     socket: PyObjectRef,
     incoming: PyObjectRef,
     outgoing: PyObjectRef,
-    owner: PyObjectRef,
     server_hostname: PyObjectRef,
     server_side: bool,
-    requested_session: *mut pyre_native::ssl::NativeSession,
 ) -> PyObjectRef {
     // Offsets into the pinned-root array below.  The weakref boxing further
-    // down rewrites two of these slots by position, so a reorder of the array
+    // down rewrites one of these slots by position, so a reorder of the array
     // has to move these constants with it.
     const CONTEXT_SLOT: usize = 0;
     const SOCKET_SLOT: usize = 1;
     const INCOMING_SLOT: usize = 2;
     const OUTGOING_SLOT: usize = 3;
-    const OWNER_SLOT: usize = 4;
-    const SERVER_HOSTNAME_SLOT: usize = 5;
+    const SERVER_HOSTNAME_SLOT: usize = 4;
 
     let _ = ssl_socket_methods::type_object();
     let _roots = pyre_object::gc_roots::push_roots();
     // Bound rather than spelled twice: `first` is derived from this array's
     // own length, so pinning one more value cannot leave the block start
     // pointing one slot past where the pins actually begin.
-    let pinned = [context, socket, incoming, outgoing, owner, server_hostname];
+    let pinned = [context, socket, incoming, outgoing, server_hostname];
     for value in pinned {
         let _ = pyre_object::gc_roots::pin_root(value);
     }
     let first = pyre_object::gc_roots::shadow_stack_len() - pinned.len();
-    for slot in [SOCKET_SLOT, OWNER_SLOT] {
-        let rooted = { pyre_object::gc_roots::shadow_stack_get(first + slot) };
-        if !unsafe { is_none(rooted) } {
-            let weak = pyre_object::weakref::w_gc_weakref_box_new_or_strong(rooted);
-            pyre_object::gc_roots::shadow_stack_set(first + slot, weak);
-        }
+    let rooted = { pyre_object::gc_roots::shadow_stack_get(first + SOCKET_SLOT) };
+    if !unsafe { is_none(rooted) } {
+        let weak = pyre_object::weakref::w_gc_weakref_box_new_or_strong(rooted);
+        pyre_object::gc_roots::shadow_stack_set(first + SOCKET_SLOT, weak);
     }
     W_SSLSocket::allocate_stable(W_SSLSocket {
         ob: PyObject {
@@ -634,14 +629,14 @@ fn allocate_ssl_socket(
         outgoing: Cell::new(pyre_object::gc_roots::shadow_stack_get(
             first + OUTGOING_SLOT,
         )),
-        owner: Cell::new(pyre_object::gc_roots::shadow_stack_get(first + OWNER_SLOT)),
+        owner: Cell::new(w_none()),
         server_hostname: Cell::new(pyre_object::gc_roots::shadow_stack_get(
             first + SERVER_HOSTNAME_SLOT,
         )),
         server_side,
         shutdown_started: Cell::new(false),
         record: UnsafeCell::new(RecordCursor::default()),
-        requested_session: Cell::new(requested_session),
+        requested_session: Cell::new(std::ptr::null_mut()),
         got_eof_error: Cell::new(false),
     })
 }
@@ -702,13 +697,11 @@ fn allocate_certificate(der: Vec<u8>) -> PyObjectRef {
     })
 }
 
-fn clone_requested_session(
-    value: Option<PyObjectRef>,
+/// The native session of `value`, which must be a session of `context`.
+fn session_of_context(
+    value: PyObjectRef,
     context: *mut pyre_native::ssl::Context,
 ) -> Result<*mut pyre_native::ssl::NativeSession, pyre_interpreter::PyError> {
-    let Some(value) = value.filter(|value| !unsafe { is_none(*value) }) else {
-        return Ok(std::ptr::null_mut());
-    };
     let session = W_SSLSession::from_obj(value)
         .ok_or_else(|| pyre_interpreter::PyError::type_error("Value is not a SSLSession."))?;
     if unsafe { pyre_native::ssl::session_context_identity(session.backend) }
@@ -718,7 +711,7 @@ fn clone_requested_session(
             "Session refers to a different SSLContext.",
         ));
     }
-    Ok(unsafe { pyre_native::ssl::session_clone(session.backend) })
+    Ok(session.backend)
 }
 
 mod context_methods {
@@ -1517,18 +1510,9 @@ mod context_methods {
                     "incoming and outgoing must be MemoryBIO objects",
                 ));
             }
-            if let Some(session) = session.filter(|value| !unsafe { is_none(*value) })
-                && W_SSLSession::from_obj(session).is_none()
-            {
-                return Err(pyre_interpreter::PyError::type_error(
-                    "Value is not a SSLSession.",
-                ));
-            }
-            let has_session = session.is_some();
             let session_roots = pyre_object::gc_roots::push_roots();
-            let session_slot = session_roots.pin_roots(&[session.unwrap_or(pyre_object::PY_NULL)]);
+            let session_slot = session_roots.pin_roots(&[session.unwrap_or_else(w_none)]);
             let (hostname, hostname_obj) = pyre_object::with_roots!(incoming, outgoing, owner => parse_server_hostname(hostname))?;
-            let session = has_session.then(|| session_roots.get(session_slot));
             if !server_side
                 && unsafe { pyre_native::ssl::context_check_hostname(self.backend) }
                 && hostname.is_none()
@@ -1548,18 +1532,25 @@ mod context_methods {
                     "Cannot create a client socket with a PROTOCOL_TLS_SERVER context",
                 ));
             }
-            let requested_session = clone_requested_session(session, self.backend)?;
-            Ok(allocate_ssl_socket(
+            let mut connection = pyre_object::with_roots!(owner => allocate_ssl_socket(
                 std::ptr::null_mut(),
                 self as *const W_SSLContext as PyObjectRef,
                 w_none(),
                 incoming,
                 outgoing,
-                owner,
                 hostname_obj,
                 server_side,
-                requested_session,
-            ))
+            ));
+            let ssl_socket =
+                W_SSLSocket::from_obj(connection).expect("the connection was just allocated");
+            if !unsafe { is_none(owner) } {
+                pyre_object::with_roots!(connection => ssl_socket.set_owner(owner))?;
+            }
+            let session = session_roots.get(session_slot);
+            if !unsafe { is_none(session) } {
+                pyre_object::with_roots!(connection => ssl_socket.set_session(session))?;
+            }
+            Ok(connection)
         }
 
         fn _wrap_socket(
@@ -1597,19 +1588,10 @@ mod context_methods {
             let mut owner = owner.unwrap_or_else(w_none);
             let mut socket = sock;
             let hostname = server_hostname;
-            if let Some(session) = session.filter(|value| !unsafe { is_none(*value) })
-                && W_SSLSession::from_obj(session).is_none()
-            {
-                return Err(pyre_interpreter::PyError::type_error(
-                    "Value is not a SSLSession.",
-                ));
-            }
-            let has_session = session.is_some();
             let session_roots = pyre_object::gc_roots::push_roots();
-            let session_slot = session_roots.pin_roots(&[session.unwrap_or(pyre_object::PY_NULL)]);
+            let session_slot = session_roots.pin_roots(&[session.unwrap_or_else(w_none)]);
             let (hostname, hostname_obj) =
                 pyre_object::with_roots!(owner, socket => parse_server_hostname(hostname))?;
-            let session = has_session.then(|| session_roots.get(session_slot));
             if !server_side
                 && unsafe { pyre_native::ssl::context_check_hostname(self.backend) }
                 && hostname.is_none()
@@ -1629,18 +1611,25 @@ mod context_methods {
                     "Cannot create a client socket with a PROTOCOL_TLS_SERVER context",
                 ));
             }
-            let requested_session = clone_requested_session(session, self.backend)?;
-            Ok(allocate_ssl_socket(
+            let mut connection = pyre_object::with_roots!(owner => allocate_ssl_socket(
                 std::ptr::null_mut(),
                 self as *const W_SSLContext as PyObjectRef,
                 socket,
                 w_none(),
                 w_none(),
-                owner,
                 hostname_obj,
                 server_side,
-                requested_session,
-            ))
+            ));
+            let ssl_socket =
+                W_SSLSocket::from_obj(connection).expect("the connection was just allocated");
+            if !unsafe { is_none(owner) } {
+                pyre_object::with_roots!(connection => ssl_socket.set_owner(owner))?;
+            }
+            let session = session_roots.get(session_slot);
+            if !unsafe { is_none(session) } {
+                pyre_object::with_roots!(connection => ssl_socket.set_session(session))?;
+            }
+            Ok(connection)
         }
 
         fn _set_alpn_protocols(
@@ -1841,34 +1830,56 @@ mod ssl_socket_methods {
         Ok(())
     }
 
+    /// The connection object that a callback receives: the owner, else the
+    /// transport socket, else the `_SSLSocket` itself. Null when the owner or
+    /// the socket was set and neither is alive.
+    ///
+    /// `_PySSL_msg_callback` and `_servername_callback` in `_ssl.c` choose in
+    /// this order. `lib_pypy/_cffi_ssl` `_msg_callback` reads a `Socket`
+    /// attribute that its `_SSLSocket` never has, so it skips the transport.
+    fn callback_connection(socket: &W_SSLSocket) -> PyObjectRef {
+        let mut collected = false;
+        for reference in [socket.owner.get(), socket.socket.get()] {
+            if unsafe { is_none(reference) } {
+                continue;
+            }
+            let value =
+                unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(reference) };
+            if !value.is_null() {
+                return value;
+            }
+            collected = true;
+        }
+        if collected {
+            pyre_object::PY_NULL
+        } else {
+            socket as *const W_SSLSocket as PyObjectRef
+        }
+    }
+
     fn run_message_callbacks(socket: &W_SSLSocket) -> Result<(), pyre_interpreter::PyError> {
         let events =
             unsafe { pyre_native::ssl::connection_take_message_events(socket.backend.get()) };
         if events.is_empty() {
             return Ok(());
         }
-        let owner =
-            unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.owner.get()) };
-        if owner.is_null() {
-            return Ok(());
-        }
-        let _owner_roots = pyre_object::gc_roots::push_roots();
-        let owner_live = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(owner);
         for event in events {
             // A callback can assign `_SSLSocket.context`, so each event reads
-            // the callback from the context that is current when it is sent.
+            // the callback from the context that is current when it is sent. It
+            // can assign the owner too.
             let msg_callback = W_SSLContext::from_obj(socket.context.get())
                 .expect("SSL socket owns its context")
                 .msg_callback;
             if unsafe { is_none(msg_callback) } {
                 return Ok(());
             }
+            let mut connection = callback_connection(socket);
+            if connection.is_null() {
+                connection = socket as *const W_SSLSocket as PyObjectRef;
+            }
             let _event_roots = pyre_object::gc_roots::push_roots();
             let owner_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(pyre_object::gc_roots::shadow_stack_get(
-                owner_live,
-            ));
+            let _ = pyre_object::gc_roots::pin_root(connection);
             let callback_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(msg_callback);
             let data_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2335,9 +2346,7 @@ mod ssl_socket_methods {
             .expect("SSL socket owns a live initial context");
         let callback = context.sni_callback;
         if !unsafe { is_none(callback) } {
-            let owner = unsafe {
-                pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.owner.get())
-            };
+            let owner = callback_connection(socket);
             if owner.is_null() {
                 return Err(tls_error(
                     pyre_native::ssl::TLS_ERROR_SSL,
@@ -2424,6 +2433,30 @@ mod ssl_socket_methods {
             if owner.is_null() { w_none() } else { owner }
         }
 
+        #[setter]
+        pub(super) fn set_owner(
+            &self,
+            mut value: PyObjectRef,
+        ) -> Result<(), pyre_interpreter::PyError> {
+            // `_ssl__SSLSocket_owner_set_impl` stores the result of
+            // `PyWeakref_NewRef` before it tests it, so a value that has no
+            // weak reference, None included, raises TypeError and leaves the
+            // socket without an owner. `lib_pypy/_cffi_ssl` clears the owner
+            // for None and keeps it when `weakref.ref` raises.
+            self.owner.set(w_none());
+            // `weakref.ref(value)`, for the error it raises.
+            pyre_object::with_roots!(value => pyre_interpreter::call::call_function_impl_result(
+                pyre_interpreter::module::_weakref::interp__weakref::weakref_type(),
+                &[value],
+            ))?;
+            let reference = pyre_object::weakref::w_gc_weakref_box_new_or_strong(value);
+            pyre_object::gc_hook::try_gc_write_barrier(
+                self as *const W_SSLSocket as pyre_object::gc_hook::GCREF,
+            );
+            self.owner.set(reference);
+            Ok(())
+        }
+
         #[getter]
         fn server_side(&self) -> bool {
             self.server_side
@@ -2443,7 +2476,7 @@ mod ssl_socket_methods {
         fn set_context(&self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
             if W_SSLContext::from_obj(value).is_none() {
                 return Err(pyre_interpreter::PyError::type_error(
-                    "context must be an SSLContext",
+                    "The value must be a SSLContext",
                 ));
             }
             pyre_object::gc_hook::try_gc_write_barrier(
@@ -2477,10 +2510,16 @@ mod ssl_socket_methods {
         }
 
         #[setter]
-        fn set_session(&self, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
-            if !unsafe { is_none(value) } && W_SSLSession::from_obj(value).is_none() {
-                return Err(pyre_interpreter::PyError::type_error(
-                    "Value is not a SSLSession.",
+        pub(super) fn set_session(
+            &self,
+            value: PyObjectRef,
+        ) -> Result<(), pyre_interpreter::PyError> {
+            let context =
+                W_SSLContext::from_obj(self.context.get()).expect("SSL socket owns its context");
+            let session = session_of_context(value, context.backend)?;
+            if self.server_side {
+                return Err(pyre_interpreter::PyError::value_error(
+                    "Cannot set session for server-side SSLSocket.",
                 ));
             }
             if !self.backend.get().is_null()
@@ -2490,11 +2529,7 @@ mod ssl_socket_methods {
                     "Cannot set session after handshake.",
                 ));
             }
-            let replacement = clone_requested_session(Some(value), {
-                let context = W_SSLContext::from_obj(self.context.get())
-                    .expect("SSL socket owns its context");
-                context.backend
-            })?;
+            let replacement = unsafe { pyre_native::ssl::session_clone(session) };
             unsafe { pyre_native::ssl::session_free(self.requested_session.get()) };
             self.requested_session.set(replacement);
             Ok(())
@@ -2506,10 +2541,8 @@ mod ssl_socket_methods {
             if self.server_side {
                 let context = W_SSLContext::from_obj(self.context.get())
                     .expect("SSL socket owns its context");
-                let owner = unsafe {
-                    pyre_object::weakref::w_gc_weakref_box_or_strong_deref(self.owner.get())
-                };
-                if !unsafe { is_none(context.sni_callback) } && owner.is_null() {
+                if !unsafe { is_none(context.sni_callback) } && callback_connection(self).is_null()
+                {
                     return Err(tls_error(
                         pyre_native::ssl::TLS_ERROR_SSL,
                         "[SSL: PARSE_TLSEXT] SNI callback owner is no longer available".to_string(),

@@ -23,7 +23,7 @@ use majit_ir::{OpCode, descr_identity};
 const DEFAULT_IMM_SIZE: i64 = 4096;
 
 /// aarch64/regalloc.py `check_imm_arg`.
-fn check_imm_arg(arg: i64) -> bool {
+pub(crate) fn check_imm_arg(arg: i64) -> bool {
     (0..DEFAULT_IMM_SIZE).contains(&arg)
 }
 
@@ -883,6 +883,16 @@ impl<'a> RegAlloc<'a> {
         Loc::Reg(reg)
     }
 
+    /// `make_sure_var_in_reg` for an address operand: a constant is loaded
+    /// into a scratch register, as `ARMRegisterManager.return_constant` does.
+    fn address_operand_in_reg(&mut self, v: &Operand, forbidden: &[Operand]) -> Loc {
+        if v.is_constant() {
+            self.const_int_in_reg(v, forbidden)
+        } else {
+            self.make_sure_var_in_reg(v, self.tp(v), forbidden, None, false)
+        }
+    }
+
     /// aarch64/regalloc.py `prepare_op_guard_value`: arg in a register.
     /// A ConstFloat is loaded by `ARMRegisterManager.return_constant`
     /// (`FCMP_dd` has no immediate form).
@@ -1360,20 +1370,17 @@ impl<'a> RegAlloc<'a> {
         ];
         // aarch64/regalloc.py `_prepare_op_gc_load_indexed`:
         // `make_sure_var_in_reg(boxes[0], boxes)` uses the box type.
-        let base_loc = self.make_sure_var_in_reg(base, self.tp(base), &args, None, false);
-        let index_loc = self.make_sure_var_in_reg(index, Type::Int, &args, None, false);
+        let base_loc = self.address_operand_in_reg(base, &args);
+        let index_loc = self.address_operand_in_reg(index, &args);
         let scale_value = self.const_value(scale);
-        // Upstream `aarch64/regalloc.py` `_prepare_op_gc_load_indexed`
-        // asserts factor == 1. This backend accepts the x86 factor set
-        // (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
-        // `emit_gc_load_or_indexed` can pass 2/4/8 through; the emitter
-        // folds it into `ADD_rr_shifted`.
         if !matches!(scale_value, 1 | 2 | 4 | 8) {
             panic!("aarch64 GcLoadIndexed factor must be 1, 2, 4, or 8 (got {scale_value})");
         }
         let ofs = self.const_value(offset);
         let nsize = self.const_value(size);
         let tp = op.opcode.result_type();
+        self.possibly_free_vars_for_op(op, dst);
+        self.rm.free_temp_vars(&mut self.longevity, &mut self.fm);
         let res_loc = Loc::Reg(self.force_allocate_reg(dst, tp, &[], None, false));
         self.perform(
             i,
@@ -1433,11 +1440,7 @@ impl<'a> RegAlloc<'a> {
         // aarch64/regalloc.py `prepare_op_gc_store`: `make_sure_var_in_reg(boxes[0], boxes)`
         // uses the box type; a Const base is loaded into a scratch register by
         // `ARMRegisterManager.return_constant` (`const_int_in_reg`).
-        let base_loc = if base.is_constant() {
-            self.const_int_in_reg(base, &args)
-        } else {
-            self.make_sure_var_in_reg(base, self.tp(base), &args, None, false)
-        };
+        let base_loc = self.address_operand_in_reg(base, &args);
         let tp_val = self.tp(value);
         let value_loc = self.make_sure_var_in_reg(value, tp_val, &args, None, false);
         let size = size.map(|arg| self.const_value(arg)).unwrap_or(8);
@@ -1474,21 +1477,17 @@ impl<'a> RegAlloc<'a> {
             offset.clone(),
             size.clone(),
         ];
-        let base_loc = self.make_sure_var_in_reg(base, Type::Ref, &args, None, false);
+        let base_loc = self.address_operand_in_reg(base, &args);
         let tp_val = self.tp(value);
         let value_loc = self.make_sure_var_in_reg(value, tp_val, &args, None, false);
-        let index_loc = self.make_sure_var_in_reg(index, Type::Int, &args, None, false);
+        let index_loc = self.address_operand_in_reg(index, &args);
         let scale_value = self.const_value(scale);
-        // Upstream `aarch64/regalloc.py` `prepare_op_gc_store_indexed`
-        // asserts factor == 1. This backend accepts the x86 factor set
-        // (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
-        // `emit_gc_load_or_indexed` can pass 2/4/8 through; the emitter
-        // folds it into `ADD_rr_shifted`.
         if !matches!(scale_value, 1 | 2 | 4 | 8) {
             panic!("aarch64 GcStoreIndexed factor must be 1, 2, 4, or 8 (got {scale_value})");
         }
         let ofs = self.const_value(offset);
         let size = self.const_value(size);
+        self.rm.free_temp_vars(&mut self.longevity, &mut self.fm);
         self.perform_discard(
             i,
             vec![

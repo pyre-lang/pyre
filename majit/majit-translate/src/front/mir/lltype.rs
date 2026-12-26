@@ -3224,6 +3224,17 @@ pub(in crate::front::mir) fn input_param_value_type(
     if tyref_cell_pointer_lltype(local_ty, llbc).is_some() {
         return ValueType::Int;
     }
+    // `rpbc.py` `FunctionRepr.lowleveltype` is `Void`: a parameter that is
+    // one function item has no register and no native slot.
+    // [`tyref_fn_def_input_class_root`] keeps its annotation.
+    if tyref_fn_def_input_class_root(local_ty, llbc).is_some() {
+        return ValueType::Void;
+    }
+    // `history.py` `getkind` of a raw `Ptr` is `'int'`: an `Arc<T>` handle
+    // points at the refcount header (`refcount_header_struct_ptr_lltype`).
+    if tyref_refcount_header_input_class_root(local_ty, llbc, tombstoned_leaves).is_some() {
+        return ValueType::Int;
+    }
     if matches!(ty, ValueType::Ref(None))
         && tyref_is_void_zst(local_ty, llbc)
         && !tyref_keeps_empty_class_instance(local_ty, llbc, tombstoned_leaves)
@@ -17917,11 +17928,12 @@ pub(in crate::front::mir) fn tyref_option_payload_is_fn_ptr(ty: &TyRef, llbc: &L
 ///
 /// A function item is a zero-sized constant (`bookkeeper.py`
 /// `immutablevalue` of a function, `description.py` `FunctionDesc`).
-/// `tyref_to_value_type` paints it `Ref(None)`, and a classdef-less
-/// `SomeInstance` cannot union a function PBC. Carry `"fn"` so
+/// The Input is `Void` (`rpbc.py` `FunctionRepr.lowleveltype`), which
+/// alone would seed `s_None`. Carry `"fn"` so
 /// `derive_subject_inputcells` seeds `Impossible` and callers'
-/// `pycall` unions the family (`description.py` `FunctionDesc.pycall`),
-/// the same seed a bare `fn` pointer uses. A closure ADT is not this:
+/// `pycall` unions the function PBC (`description.py`
+/// `FunctionDesc.pycall`), the same seed a bare `fn` pointer uses. A
+/// closure ADT is not this:
 /// it keeps its env class (`tyref_keeps_callable_identity`).
 pub(in crate::front::mir) fn tyref_fn_def_input_class_root(
     ty: &TyRef,
@@ -26534,6 +26546,20 @@ fn tyref_is_refcount_header_or_thin_handle(ty: &TyRef, llbc: &Llbc) -> bool {
     };
     matches!(td.kind, TypeDeclKind::Struct(_))
         && is_refcount_header_or_thin_handle_path(&type_decl_unsuffixed_identity(td))
+}
+
+/// Class root of a parameter that is a thin `Arc<T>` / `Rc<T>` handle, a
+/// borrow of one (`Arc::deref`'s `&self`), or a pointer to its header:
+/// `derive_subject_inputcells` seeds the `SomePtr` of the header, the
+/// annotation its callers pass.
+pub(in crate::front::mir) fn tyref_refcount_header_input_class_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    tyref_is_refcount_header_or_thin_handle(ty, llbc)
+        .then(|| refcount_header_ptr_return_class_root(ty, llbc, tombstoned))
+        .flatten()
 }
 
 pub(in crate::front::mir) fn refcount_header_ptr_return_class_root(

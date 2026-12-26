@@ -14,6 +14,7 @@ import datetime
 import hashlib
 import importlib.util
 import json
+import mmap
 import os
 import platform
 import posixpath
@@ -27,6 +28,7 @@ import tempfile
 import time
 import tomllib
 import typing
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -3374,9 +3376,291 @@ def scan_for_keys(
 LAYOUT_DECODE_WINDOW = 1 << 22
 
 
-def read_layout_target_declarations(source: Path, offset: int) -> tuple[list, list]:
-    """Read one target function at a time and preserve removed SerDedup definitions."""
+def iter_fun_decls(source: Path, offset: int) -> typing.Iterator[dict | None]:
+    """Decode the `fun_decls` array at `offset` one row at a time."""
     decoder = json.JSONDecoder()
+    with source.open("rb") as artefact:
+        artefact.seek(offset)
+
+        def token():
+            while True:
+                byte = artefact.read(1)
+                if not byte:
+                    raise SystemExit(f"extract-llbc.py: {source.name} truncated fun_decls")
+                if byte not in b" \t\r\n":
+                    return byte
+
+        if token() != b"[":
+            raise SystemExit(f"extract-llbc.py: {source.name} fun_decls is not an array")
+        first = token()
+        if first == b"]":
+            return
+        artefact.seek(-1, os.SEEK_CUR)
+        while True:
+            start = artefact.tell()
+            window = 1 << 14
+            while True:
+                artefact.seek(start)
+                raw = artefact.read(window)
+                text = raw.decode("utf-8", errors="replace")
+                try:
+                    row, end = decoder.raw_decode(text)
+                except json.JSONDecodeError as exc:
+                    if len(raw) == window:
+                        window *= 4
+                        continue
+                    raise SystemExit(
+                        f"extract-llbc.py: {source.name} invalid fun_decls row: {exc}"
+                    ) from exc
+                artefact.seek(start + len(text[:end].encode("utf-8")))
+                break
+            if row is not None and not isinstance(row, dict):
+                raise SystemExit(
+                    f"extract-llbc.py: {source.name} fun_decls row is not an object"
+                )
+            yield row
+            separator = token()
+            if separator == b"]":
+                return
+            if separator != b",":
+                raise SystemExit(
+                    f"extract-llbc.py: {source.name} invalid fun_decls separator"
+                )
+            if token() == b"]":
+                raise SystemExit(
+                    f"extract-llbc.py: {source.name} trailing comma in fun_decls"
+                )
+            artefact.seek(-1, os.SEEK_CUR)
+
+
+# `"Value":[id,[{"Integer":{sign:[width,value]}},ty]]`, the first occurrence of a
+# hash-consed integer `ConstantExpr`. Its ids are one space per artefact.
+INTEGER_CONSTANT = re.compile(
+    rb'"Value":\s*\[(\d+),\s*\[\{"Integer":\s*\{"(\w+)":\s*\["(\w+)",\s*"(-?\d+)"\]\}\}'
+)
+IntegerConstant = tuple[str, str, str]
+
+
+def read_integer_constants(source: Path) -> dict[int, IntegerConstant]:
+    """Every hash-consed integer constant of `source`, as `(sign, width, value)`."""
+    table: dict[int, IntegerConstant] = {}
+    with (
+        source.open("rb") as artefact,
+        mmap.mmap(artefact.fileno(), 0, access=mmap.ACCESS_READ) as text,
+    ):
+        for match in INTEGER_CONSTANT.finditer(text):
+            sign, width, value = (group.decode("ascii") for group in match.groups()[1:])
+            table.setdefault(int(match[1]), (sign, width, value))
+    return table
+
+
+def integer_constant(
+    expr: object, constants: dict[int, IntegerConstant]
+) -> IntegerConstant | None:
+    """The integer literal a `ConstantExpr` spells, if it is one."""
+    if isinstance(expr, dict):
+        if "Deduplicated" in expr:
+            return constants.get(expr["Deduplicated"])
+        if "Value" in expr:
+            expr = expr["Value"][1]
+    if (
+        isinstance(expr, list)
+        and expr
+        and isinstance(expr[0], dict)
+        and "Integer" in expr[0]
+    ):
+        ((sign, (width, value)),) = expr[0]["Integer"].items()
+        return sign, width, value
+    return None
+
+
+def body_integer_literals(
+    body: object, constants: dict[int, IntegerConstant]
+) -> tuple[bytes, list[tuple[tuple, IntegerConstant]]]:
+    """A body's shape digest and its integer literals, each with its JSON path.
+
+    The digest covers everything two extractions of one body share: statement
+    and terminator kinds, locals, branch targets, field numbers, list lengths,
+    literal widths. Declaration ids (`id`, `Fun`), hash-consed nodes and
+    literal values are left out, since those are numbered per artefact or are
+    what the caller compares.
+    """
+    literals = []
+    shape = []
+    pending: list[tuple[object, tuple]] = [(body, ())]
+    while pending:
+        node, path = pending.pop()
+        if isinstance(node, dict):
+            if any(key in node for key in ("Deduplicated", "Value", "Untagged")):
+                shape.append("@")
+                continue
+            shape.append("{" + ",".join(node))
+            for key, value in node.items():
+                if key in ("span", "comments", "comments_before"):
+                    continue
+                if key == "Const":
+                    operands = [((*path, key), value)]
+                elif key == "branches" and all(
+                    isinstance(arm, list) and len(arm) == 2 for arm in value
+                ):
+                    shape.append(f"[{len(value)}")
+                    shape.extend(str(arm[1]) for arm in value)
+                    operands = [
+                        ((*path, key, i, 0), arm[0]) for i, arm in enumerate(value)
+                    ]
+                else:
+                    pending.append((value, (*path, key)))
+                    continue
+                for at, expr in operands:
+                    literal = integer_constant(expr, constants)
+                    if literal is None:
+                        shape.append("const")
+                    else:
+                        shape.append(literal[0] + literal[1])
+                        literals.append((at, literal))
+        elif isinstance(node, list):
+            shape.append(f"[{len(node)}")
+            pending.extend((value, (*path, i)) for i, value in enumerate(node))
+        elif path[-1] in ("id", "Fun"):
+            shape.append("#")
+        else:
+            shape.append(node if isinstance(node, str) else str(node))
+    digest = hashlib.blake2b("\0".join(shape).encode("utf-8"), digest_size=16).digest()
+    return digest, literals
+
+
+def source_file_names(files: list) -> dict[int, str]:
+    """`file_id` -> an identity that does not depend on the artefact's numbering."""
+    return {
+        row["id"]: json.dumps([row["name"], row.get("crate_name")], sort_keys=True)
+        for row in files
+    }
+
+
+def fun_decl_key(row: dict, files: dict[int, str]) -> tuple:
+    """Identity of a function across two extractions of one crate."""
+    meta = row["item_meta"]
+    name = []
+    for segment in meta["name"]:
+        kind, value = (
+            next(iter(segment.items())) if isinstance(segment, dict) else (segment, None)
+        )
+        if kind == "Instantiated":
+            # Its arguments are per-artefact ids, and one span serves every
+            # instantiation.
+            raise SystemExit(
+                "extract-llbc.py: a monomorphized function has no identity "
+                "across two extractions"
+            )
+        # An `Impl` segment holds per-artefact ids; the span tells impls apart.
+        name.append(kind if kind == "Impl" else json.dumps([kind, value]))
+    span = meta["span"]["Untagged"]["data"]
+    return (
+        tuple(name),
+        files.get(span["file_id"]),
+        *(span[end][at] for end in ("beg", "end") for at in ("line", "col")),
+    )
+
+
+class TargetIntegerLiterals:
+    """Integer literals whose value differs between the host and a target.
+
+    rustc evaluates `offset_of!` of a concrete type, a constant used as a match
+    pattern and the bound of an overflow-checked shift before MIR is built, so
+    a host body carries the host's value with nothing left to re-evaluate.
+    Host bodies stay the graph input; this records the target's value for each
+    such literal, taken from the target's own extraction.
+    """
+
+    def __init__(self, target: Path, files: list):
+        self.constants = read_integer_constants(target)
+        self.files = source_file_names(files)
+        self.bodies: dict[tuple, tuple[bytes, list[IntegerConstant]] | None] = {}
+        self.body_counts: Counter[tuple] = Counter()
+
+    def visit_target(self, row: dict) -> None:
+        body = row.get("body")
+        if not isinstance(body, dict) or "Unstructured" not in body:
+            return
+        digest, literals = body_integer_literals(body, self.constants)
+        entry = (digest, [literal for _, literal in literals])
+        key = fun_decl_key(row, self.files)
+        # Impls one macro line expands share a key; they are usable only while
+        # they all agree and the host has as many of them.
+        self.body_counts[key] += 1
+        if self.bodies.setdefault(key, entry) != entry:
+            self.bodies[key] = None
+
+    def against_host(self, host: Path) -> list:
+        """`[host def_id, [[JSON pointer, host kind, target kind], ...]]` rows."""
+        keys = [b'"files":', b'"fun_decls":']
+        offsets = scan_for_keys(host, keys)
+        for key in keys:
+            if key not in offsets:
+                raise SystemExit(
+                    f"extract-llbc.py: {host.name} has no {key.decode()[1:-2]} field"
+                )
+        files = source_file_names(
+            decode_json_value(host, offsets[keys[0]] + len(keys[0]))
+        )
+        constants = read_integer_constants(host)
+        rows = []
+        host_counts: Counter[tuple] = Counter()
+        for row in iter_fun_decls(host, offsets[keys[1]] + len(keys[1])):
+            body = row and row.get("body")
+            if not isinstance(body, dict) or "Unstructured" not in body:
+                continue
+            key = fun_decl_key(row, files)
+            host_counts[key] += 1
+            target = self.bodies.get(key)
+            if target is None or not target[1]:
+                continue
+            digest, literals = body_integer_literals(body, constants)
+            if digest != target[0]:
+                continue
+            changed = [
+                ["/" + "/".join(map(str, path)), literal_kind(ours), literal_kind(theirs)]
+                for (path, ours), theirs in zip(literals, target[1])
+                if ours != theirs
+            ]
+            if changed:
+                rows.append((key, [row["def_id"], changed]))
+        return [row for key, row in rows if host_counts[key] == self.body_counts[key]]
+
+
+def literal_kind(literal: IntegerConstant) -> dict:
+    sign, width, value = literal
+    return {"Integer": {sign: [width, value]}}
+
+
+def decode_json_value(source: Path, start: int):
+    """The JSON value at byte `start`, read through a window that widens until it closes."""
+    size = source.stat().st_size
+    window = LAYOUT_DECODE_WINDOW
+    with source.open("rb") as artefact:
+        while True:
+            artefact.seek(start)
+            # A window cut inside a multi-byte character only loses bytes
+            # PAST the value being decoded; a value that does not close
+            # inside the window is retried with a wider one.
+            text = artefact.read(window).decode("utf-8", errors="replace")
+            # `raw_decode` does not skip leading whitespace of its own.
+            at = len(text) - len(text.lstrip(" \t\r\n"))
+            try:
+                return json.JSONDecoder().raw_decode(text, at)[0]
+            except json.JSONDecodeError:
+                if start + window >= size:
+                    raise
+                window *= 4
+
+
+def read_layout_target_declarations(
+    source: Path, offset: int, visit: Callable[[dict], None] | None = None
+) -> tuple[list, list]:
+    """Read one target function at a time and preserve removed SerDedup definitions.
+
+    `visit` sees each row while it still has its body.
+    """
     declarations = []
     definitions = []
     seen = set()
@@ -3402,77 +3686,30 @@ def read_layout_target_declarations(source: Path, offset: int) -> tuple[list, li
             elif isinstance(node, list):
                 pending.extend(reversed(node))
 
-    with source.open("rb") as artefact:
-        artefact.seek(offset)
-
-        def token():
-            while True:
-                byte = artefact.read(1)
-                if not byte:
-                    raise SystemExit(f"extract-llbc.py: {source.name} truncated fun_decls")
-                if byte not in b" \t\r\n":
-                    return byte
-
-        if token() != b"[":
-            raise SystemExit(f"extract-llbc.py: {source.name} fun_decls is not an array")
-        first = token()
-        if first == b"]":
-            return declarations, definitions
-        artefact.seek(-1, os.SEEK_CUR)
-        while True:
-            start = artefact.tell()
-            window = 1 << 14
-            while True:
-                artefact.seek(start)
-                raw = artefact.read(window)
-                text = raw.decode("utf-8", errors="replace")
-                try:
-                    row, end = decoder.raw_decode(text)
-                except json.JSONDecodeError as exc:
-                    if len(raw) == window:
-                        window *= 4
-                        continue
-                    raise SystemExit(
-                        f"extract-llbc.py: {source.name} invalid fun_decls row: {exc}"
-                    ) from exc
-                artefact.seek(start + len(text[:end].encode("utf-8")))
-                break
-            if row is not None:
-                if not isinstance(row, dict):
-                    raise SystemExit(
-                        f"extract-llbc.py: {source.name} fun_decls row is not an object"
-                    )
-                retain_definitions(row)
-                row["body"] = None
-            declarations.append(row)
-            separator = token()
-            if separator == b"]":
-                break
-            if separator != b",":
-                raise SystemExit(
-                    f"extract-llbc.py: {source.name} invalid fun_decls separator"
-                )
-            if token() == b"]":
-                raise SystemExit(
-                    f"extract-llbc.py: {source.name} trailing comma in fun_decls"
-                )
-            artefact.seek(-1, os.SEEK_CUR)
+    for row in iter_fun_decls(source, offset):
+        if row is not None:
+            if visit is not None:
+                visit(row)
+            retain_definitions(row)
+            row["body"] = None
+        declarations.append(row)
     return declarations, definitions
 
 
-def write_layout_sidecar(source: Path, dest: Path) -> None:
+def write_layout_sidecar(source: Path, dest: Path, host: Path) -> None:
     """Reduce a target extraction to layouts and a body-free declaration manifest.
 
     Host graph bodies remain the translation input. Target declarations only
     authorize callable publication (rtyper getfunctionptr; codewriter
     CallControl.get_jitcode_calldescr). Keep the serialized prelude and type
     declarations, plus SerDedup definitions first emitted in removed bodies.
+    `target_integer_literals` holds what the target's bodies say differently
+    from the ones in `host`, this crate's host artefact.
 
     Peak live decode is one function row; `definitions`/`seen` grow with
     the distinct `Value` pairs in those rows; the slim sidecar keeps
     `target_decl_dedup`.
     """
-    decoder = json.JSONDecoder()
     keys = {
         name: f'"{name}":'.encode("ascii")
         for name in (
@@ -3481,42 +3718,24 @@ def write_layout_sidecar(source: Path, dest: Path) -> None:
         )
     }
     offsets = scan_for_keys(source, list(keys.values()))
-    size = source.stat().st_size
 
     def field(name: str, *, want: type):
         key = keys[name]
         if key not in offsets:
             raise SystemExit(f"extract-llbc.py: {source.name} has no `{name}` field")
-        start = offsets[key] + len(key)
-        window = LAYOUT_DECODE_WINDOW
-        with source.open("rb") as artefact:
-            while True:
-                artefact.seek(start)
-                # A window cut inside a multi-byte character only loses bytes
-                # PAST the value being decoded; a value that does not close
-                # inside the window is retried with a wider one.
-                text = artefact.read(window).decode("utf-8", errors="replace")
-                # `raw_decode` does not skip leading whitespace of its own.
-                at = 0
-                while at < len(text) and text[at] in " \t\r\n":
-                    at += 1
-                try:
-                    value, _ = decoder.raw_decode(text, at)
-                except json.JSONDecodeError as exc:
-                    if start + window < size:
-                        window *= 4
-                        continue
-                    # The substring scan is unscoped, so `"{name}":` could
-                    # match inside a string literal before the real key; then
-                    # `start` points at non-JSON and decoding fails.  Report
-                    # it the same way the rest of this file does instead of
-                    # surfacing a bare traceback.
-                    raise SystemExit(
-                        f"extract-llbc.py: {source.name} `{name}` did not decode as"
-                        f" JSON ({exc}); the reducer's key scan matched a non-field"
-                        " occurrence."
-                    ) from exc
-                break
+        try:
+            value = decode_json_value(source, offsets[key] + len(key))
+        except json.JSONDecodeError as exc:
+            # The substring scan is unscoped, so `"{name}":` could match
+            # inside a string literal before the real key; then the offset
+            # points at non-JSON and decoding fails.  Report it the same way
+            # the rest of this file does instead of surfacing a bare
+            # traceback.
+            raise SystemExit(
+                f"extract-llbc.py: {source.name} `{name}` did not decode as"
+                f" JSON ({exc}); the reducer's key scan matched a non-field"
+                " occurrence."
+            ) from exc
         # Shape guard: a wrong (earlier) match can still decode as valid JSON of
         # the wrong type.  `type_decls` in particular must reach the sidecar
         # intact — it is the sole source of the target field offsets.
@@ -3547,12 +3766,14 @@ def write_layout_sidecar(source: Path, dest: Path) -> None:
     key = keys["fun_decls"]
     if key not in offsets:
         raise SystemExit(f"extract-llbc.py: {source.name} has no fun_decls field")
+    literals = TargetIntegerLiterals(source, translated.get("files", []))
     declarations, definitions = read_layout_target_declarations(
-        source, offsets[key] + len(key)
+        source, offsets[key] + len(key), literals.visit_target
     )
-    translated["target_fun_decls_version"] = 1
+    translated["target_fun_decls_version"] = 2
     translated["target_decl_dedup"] = definitions
     translated["target_fun_decls"] = declarations
+    translated["target_integer_literals"] = literals.against_host(host)
     slim = {
         "charon_version": field("charon_version", want=str),
         "has_errors": field("has_errors", want=bool),
@@ -4176,7 +4397,7 @@ def extract(eng: Engine, args: argparse.Namespace) -> None:
                     raise SystemExit(
                         f"extract-llbc.py: Charon emitted no {target} artefact at {full}"
                     )
-                write_layout_sidecar(full, sidecar)
+                write_layout_sidecar(full, sidecar, dest)
                 # This artefact was compiled on its own, so its file table names
                 # sources the host build never reaches: everything behind a
                 # `cfg(target_arch)`, such as the wasm backend `pyre-interpreter`

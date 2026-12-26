@@ -1283,7 +1283,7 @@ mod target_fnaddr_manifest_tests {
             ]
         });
         if manifest {
-            translated["target_fun_decls_version"] = serde_json::json!(1);
+            translated["target_fun_decls_version"] = serde_json::json!(2);
             translated["target_decl_dedup"] = serde_json::json!([{"Value": [91, "Bool"]}]);
             translated["target_fun_decls"] = serde_json::json!([
                 null,
@@ -1883,7 +1883,7 @@ mod target_fnaddr_manifest_tests {
             "translated": {
                 "crate_name": "example_runtime",
                 "fun_decls": [],
-                "target_fun_decls_version": 2,
+                "target_fun_decls_version": 3,
                 "target_fun_decls": []
             }
         }))
@@ -9636,13 +9636,14 @@ mod portal_driver_tests {
     fn codewriter_make_jitcodes_lowers_indirect_calls() {
         let handler_impl = |name: &str| {
             let mut graph = FunctionGraph::new(name);
-            graph
+            let receiver = graph
                 .push_op_var(
                     graph.startblock,
                     OpKind::input("self", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
+            graph.push_inputarg_var(graph.startblock, receiver);
             graph.set_return(graph.startblock, None);
             graph
         };

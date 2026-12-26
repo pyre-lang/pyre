@@ -4527,7 +4527,7 @@ impl WasmBackend {
                     fail_arg_types: g.fail_arg_types.clone(),
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
-                    force_locs: inputs.frame.force_locs_for(&g.fail_locs),
+                    force_locs: g.force_locs.clone(),
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: previous
                         .as_ref()
@@ -5179,36 +5179,18 @@ pub fn dead_frame_from_ran_frame(_compiled_ptr: usize, frame_ptr: usize) -> Dead
 }
 
 /// `llmodel.py` `AbstractLLCPU._decode_pos` returns
-/// `descr.rd_locs[index] * WORD`. Force words are stored at
-/// `FrameGeometry::force_slot_ofs(compact_rank)` by `emit_force_arm`; those
-/// byte offsets are parked on the descr as `force_locs` when it is built.
+/// `descr.rd_locs[index] * WORD`; `force_locs` holds the same static position
+/// for a frame a force interrupts.
 fn force_arg_word(frame_ptr: usize, fail_descr: &WasmFailDescr, index: usize) -> i64 {
-    let Some(&ofs) = fail_descr.force_locs.get(index) else {
-        return 0;
-    };
-    if ofs == codegen::FORCE_LOC_HOLE {
-        return 0;
+    use codegen::ForceLoc;
+    match fail_descr.force_locs.get(index) {
+        None | Some(ForceLoc::Zero) => 0,
+        Some(ForceLoc::Word(ofs) | ForceLoc::Home(ofs)) => unsafe {
+            *((frame_ptr + *ofs as usize) as *const i64)
+        },
+        // SAFETY: the descr of the armed frame keeps the loop and its table.
+        Some(ForceLoc::GcTable(slot)) => unsafe { (*(*slot as usize as *const GcRef)).0 as i64 },
     }
-    unsafe { *((frame_ptr + ofs as usize) as *const i64) }
-}
-
-fn decoded_force_word(frame_ptr: usize, fail_descr: &WasmFailDescr, index: usize) -> i64 {
-    let word = force_arg_word(frame_ptr, fail_descr, index);
-    // `emit_force_arm` publishes a Ref as `home_offset * 2 + 1`
-    // (bit 0) so the value is read out of the traced home a
-    // collection inside the bracketed call forwards. A non-null
-    // ConstPtr has no home; it is published as `slot_addr | 3` of
-    // the loop's GC table, whose slot the collector forwards.
-    // Anything else is a literal: Ref pointers are 8-aligned, and a
-    // null and a non-Ref argument are published as themselves.
-    if fail_descr.fail_arg_types.get(index) != Some(&majit_ir::Type::Ref) || word & 1 == 0 {
-        return word;
-    }
-    if word & 2 == 0 {
-        return unsafe { *((frame_ptr + (word >> 1) as usize) as *const i64) };
-    }
-    // SAFETY: the descr of the armed frame keeps the loop and its table.
-    unsafe { (*((word & !3) as usize as *const GcRef)).0 as i64 }
 }
 
 /// Reconstruct a [`DeadFrame`] for a frame a FORCE interrupted while its call
@@ -5278,7 +5260,7 @@ fn wasm_frame_word(data: &WasmFrameData, index: usize) -> i64 {
         return data.raw_values[index];
     };
     if data.read_force() {
-        decoded_force_word(base, &data.fail_descr, index)
+        force_arg_word(base, &data.fail_descr, index)
     } else {
         exit_arg_word(base, &data.fail_descr, index)
     }
@@ -5701,7 +5683,7 @@ impl majit_backend::Backend for WasmBackend {
                     fail_arg_types: g.fail_arg_types.clone(),
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
-                    force_locs: frame.force_locs_for(&g.fail_locs),
+                    force_locs: g.force_locs.clone(),
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: Vec::new(),
                     trace_ref_homes: 0,
@@ -6824,7 +6806,7 @@ impl majit_backend::Backend for WasmBackend {
                     fail_arg_types: g.fail_arg_types.clone(),
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
-                    force_locs: source_frame.force_locs_for(&g.fail_locs),
+                    force_locs: g.force_locs.clone(),
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: bridge_advanced.get(index).cloned().unwrap_or_default(),
                     trace_ref_homes: bridge_ref_floor,
@@ -7517,22 +7499,24 @@ mod tests {
 
     #[test]
     fn force_arg_word_reads_precomputed_locs_with_holes_and_tail() {
-        let source = codegen::FrameGeometry::compact(1, 0, 0, 2);
-        let frame = source.extend(1, 0, 4);
+        use codegen::ForceLoc;
+        let source = codegen::FrameGeometry::compact(1, 1, 0, 2);
+        let frame = source.extend(1, 1, 3);
         assert!(frame.has_tail());
         assert_eq!(frame.prefix_force_slots, 2);
+        let word = |rank| ForceLoc::Word(frame.force_slot_ofs(rank) as u32);
+        let force_locs = vec![
+            ForceLoc::Zero,
+            word(0),
+            ForceLoc::Zero,
+            word(1),
+            word(2),
+            ForceLoc::Zero,
+            ForceLoc::Home(frame.home_ofs(0) as u32),
+        ];
         let fail_locs = vec![None, Some(0), None, Some(1), Some(2), None, Some(3)];
-        let force_locs = frame.force_locs_for(&fail_locs);
         let live = [1usize, 3, 4, 6];
         let values = [0x11i64, 0x22, 0x33, 0x44];
-        for (rank, &index) in live.iter().enumerate() {
-            assert_eq!(force_locs[index], frame.force_slot_ofs(rank as u64) as u32);
-        }
-        for (index, slot) in fail_locs.iter().enumerate() {
-            if slot.is_none() {
-                assert_eq!(force_locs[index], codegen::FORCE_LOC_HOLE);
-            }
-        }
         let descr = WasmFailDescr {
             fail_index: 0,
             trace_id: 0,
@@ -7551,9 +7535,11 @@ mod tests {
         let words = frame.frame_bytes as usize / std::mem::size_of::<i64>();
         let mut buf = vec![0i64; words];
         let frame_ptr = buf.as_mut_ptr() as usize;
-        for (rank, &value) in values.iter().enumerate() {
-            let ofs = frame.force_slot_ofs(rank as u64) as usize;
-            buf[ofs / std::mem::size_of::<i64>()] = value;
+        for (&index, &value) in live.iter().zip(&values) {
+            let (ForceLoc::Word(ofs) | ForceLoc::Home(ofs)) = descr.force_locs[index] else {
+                panic!("a live fail argument has a frame location");
+            };
+            buf[ofs as usize / std::mem::size_of::<i64>()] = value;
         }
         for (rank, &index) in live.iter().enumerate() {
             assert_eq!(force_arg_word(frame_ptr, &descr, index), values[rank]);
@@ -9762,15 +9748,10 @@ mod tests {
         );
         let value = young_payload(payload_tid, REF_MARK);
         unsafe {
-            // `emit_force_arm`: a homed Ref is its tagged home offset.
+            // `ForceLoc::Home` for the Ref, `emit_force_arm` for the Int; the
+            // constant is read out of its table.
             write_frame_word(jf, frame.home_ofs(0), value.0 as i64);
-            write_frame_word(
-                jf,
-                frame.force_slot_ofs(0),
-                frame.home_ofs(0) as i64 * 2 + 1,
-            );
-            write_frame_word(jf, frame.force_slot_ofs(1), 7777);
-            write_frame_word(jf, frame.force_slot_ofs(2), slot as i64 | 3);
+            write_frame_word(jf, frame.force_slot_ofs(0), 7777);
             (*jf).jf_force_descr = force_cell;
             // FINISH.
             write_frame_word(jf, frame.spill_slot_ofs(0), value.0 as i64);
@@ -9801,7 +9782,12 @@ mod tests {
         assert_ne!(forced, value, "the FINISH map names the guard's homes");
         assert_eq!(unsafe { *(forced.0 as *const u64) }, REF_MARK);
         assert_eq!(backend.get_int_value(&dead, 1), 7777);
-        assert_eq!(backend.get_ref_value(&dead, 2), constant);
+        // A wasm32 address does not name the host's table, so read the slot here.
+        assert_eq!(
+            wasm_frame_data(&dead).fail_descr.force_locs[2],
+            codegen::ForceLoc::GcTable(slot as u32)
+        );
+        assert_eq!(unsafe { *(slot as *const GcRef) }, constant);
         assert_eq!(unsafe { *(constant.0 as *const u64) }, CONST_MARK);
     }
 }

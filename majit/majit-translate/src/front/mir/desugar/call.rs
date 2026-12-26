@@ -24,8 +24,8 @@ pub(in crate::front::mir) enum CellMethod {
 /// `Cell::get` keep a crate prefix (`fixture::Cell::get`,
 /// `pyre_object::nestedscope`) and stay residual. `RefCell` /
 /// `OnceCell` / `UnsafeCell` / `LazyCell` do not match: `OnceCell::get`
-/// returns `Option<&T>`. The stored value of `set` and the word
-/// `replace` returns have to be primitive scalars.
+/// returns `Option<&T>`. The stored value of `set` has to be a primitive
+/// scalar or a thin pointer, the word `replace` returns a primitive scalar.
 ///
 /// [`Lowering::lower_call`] folds the call, and
 /// [`collect_function_scope_spill_cells`] plans no cell for it.
@@ -54,7 +54,9 @@ pub(in crate::front::mir) fn cell_method_of_call(
     match n_args {
         1 if is_cell_method("get") => Some(CellMethod::Get),
         2 if is_cell_method("set")
-            && value_ty.is_some_and(|ty| tyref_is_primitive_scalar(ty, llbc)) =>
+            && value_ty.is_some_and(|ty| {
+                tyref_is_primitive_scalar(ty, llbc) || tyref_is_copy_scalar_or_thin_ptr(ty, llbc)
+            }) =>
         {
             Some(CellMethod::Set)
         }
@@ -1399,6 +1401,7 @@ impl<'a> Lowering<'a> {
                     && !slice_len_or_is_empty
                     && callee_decl.is_some_and(|(fd, _)| {
                         crate::front::clause_spec::decl_has_unstructured_body(fd)
+                            || self.takes_the_generic_body(fd)
                     });
                 if body_takes_data_word {
                     self.note_address_pair_without_repr();
@@ -7993,9 +7996,20 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 // `Cell::set(&self, v)` is the containing field's own
-                // `setfield` (`jtransform.py rewrite_op_setfield`).
+                // `setfield` (`jtransform.py rewrite_op_setfield`). The
+                // borrow names the place: a call that makes `v` ends the
+                // block of the borrow, and the Variable that crosses the
+                // edge is the word the field held. `*c` of a pointer word
+                // has no containing field and is written below.
                 if cell_method == Some(CellMethod::Set) {
-                    if let Some(slot) = self.mem_slot(arg_locals.first().copied().flatten()) {
+                    let scalar = second_arg_ty
+                        .as_ref()
+                        .or(second_const_arg_ty.as_ref())
+                        .is_some_and(|ty| tyref_is_primitive_scalar(ty, self.llbc));
+                    let slot = self
+                        .mem_slot(arg_locals.first().copied().flatten())
+                        .filter(|slot| scalar || self.bare_deref_place(slot).is_none());
+                    if let Some(slot) = slot {
                         self.write_mem_slot(mir_bb, slot, args[1].clone())?;
                         self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
                         let target_bb = self.block_id[target];

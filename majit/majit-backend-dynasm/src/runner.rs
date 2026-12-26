@@ -870,10 +870,7 @@ pub(crate) fn dynasm_nursery_recycle_window_addr() -> usize {
 
 /// Per-backend `CPU.load_supported_factors` (`rewrite.py`
 /// `emit_gc_load_or_indexed` / `cpu_simplify_scale`, `x86/runner.py`
-/// `load_supported_factors`). x86 addressing scales natively by 1/2/4/8.
-/// Upstream aarch64 keeps factor 1 (`aarch64/regalloc.py`
-/// `_prepare_op_gc_load_indexed`); this backend accepts the x86 factor set
-/// on aarch64 as well so the rewriter does not emit a leading `IntLshift`.
+/// `load_supported_factors`, `aarch64/runner.py` `load_supported_factors`).
 fn gc_store_supported_factors() -> &'static [i64] {
     &[1, 2, 4, 8]
 }

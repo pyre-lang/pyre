@@ -27,6 +27,10 @@ pub struct Translated {
     /// Body-free declarations from the extraction target, never lowered as graphs.
     pub target_fun_decls_version: Option<u32>,
     pub target_fun_decls: Option<Vec<Option<crate::ullbc::FunDecl>>>,
+    /// Integer literals of the host artefact's bodies whose value differs
+    /// on the extraction target. Read by
+    /// [`crate::Llbc::attach_layout_sidecar`].
+    pub(crate) target_integer_literals: Option<Vec<TargetBodyLiterals>>,
     /// Static / const items the MIR references via `Place::Global` and
     /// `Operand::Const(Global { ... })`. Indexed by `def_id` (the same
     /// invariant `fun_decls` upholds; verified against extracted
@@ -99,6 +103,8 @@ struct TranslatedDe {
     #[serde(default)]
     target_fun_decls: Option<Vec<Option<crate::ullbc::FunDecl>>>,
     #[serde(default)]
+    target_integer_literals: Option<Vec<TargetBodyLiterals>>,
+    #[serde(default)]
     global_decls: Vec<Option<crate::ullbc::GlobalDecl>>,
     #[serde(default)]
     type_decls: Vec<Option<crate::ullbc::TypeDecl>>,
@@ -129,6 +135,7 @@ impl<'de> Deserialize<'de> for Translated {
             fun_decls: de.fun_decls,
             target_fun_decls_version: de.target_fun_decls_version,
             target_fun_decls: de.target_fun_decls,
+            target_integer_literals: de.target_integer_literals,
             global_decls: de.global_decls,
             type_decls: de.type_decls,
             trait_decls: de.trait_decls,
@@ -164,6 +171,16 @@ pub struct SourceFile {
     /// loads rather than failing the whole artefact.
     pub name: Value,
 }
+
+/// One row of [`Translated::target_integer_literals`]: a host `fun_decls`
+/// id and the literals of its body the target spells differently.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TargetBodyLiterals(pub(crate) u64, pub(crate) Vec<TargetLiteral>);
+
+/// JSON pointer of a `ConstantExpr` in the body, then its host and its
+/// target `ConstantExprKind`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TargetLiteral(pub(crate) String, pub(crate) Value, pub(crate) Value);
 
 #[derive(Debug, Deserialize)]
 pub struct TargetInformationEntry {
