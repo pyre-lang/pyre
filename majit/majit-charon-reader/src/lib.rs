@@ -67,15 +67,15 @@ pub struct Llbc {
     /// fall back to `Ref` and downstream callers cannot distinguish
     /// `i64`-returning helpers from pointer-returning ones, defeating
     /// `fn_return_types`-based type checks.
-    dedup_body: Vec<(u64, DedupBody)>,
+    dedup_body: DedupTable,
     /// Trait-ref bodies. Their hash-cons ids restart at zero, independently
     /// of type ids, so they cannot share [`Self::dedup_body`].
-    dedup_trait: Vec<(u64, DedupBody)>,
+    dedup_trait: DedupTable,
     /// Constant expressions `[literal, ty]`. Their ids are not type ids.
-    dedup_const: Vec<(u64, DedupBody)>,
+    dedup_const: DedupTable,
     /// Layout scalars `{"Constant": {"Value": [id, [literal, ty]]}}`.
     /// Their ids restart independently of MIR constant expressions.
-    dedup_layout: Vec<(u64, DedupBody)>,
+    dedup_layout: DedupTable,
     /// Hash-consed span id → inline [`ullbc::SpanData`]. Built in the same
     /// scan as [`Self::dedup_body`]. A missing id is not a span.
     span_bodies: Vec<(u64, ullbc::SpanData)>,
@@ -339,15 +339,64 @@ impl DedupBody {
     }
 }
 
-#[inline]
-fn lookup_dedup(table: &[(u64, DedupBody)], id: u64) -> Option<&serde_json::Value> {
-    if let Some(entry) = table.get(id as usize)
-        && entry.0 == id
-    {
-        return entry.1.get();
+#[derive(Debug)]
+struct DedupTable {
+    entries: Vec<(u64, DedupBody)>,
+    /// Dense `id -> entry index` map (`u32::MAX` = absent). Empty when sparse.
+    index: Vec<u32>,
+}
+
+impl DedupTable {
+    fn from_sorted(entries: Vec<(u64, DedupBody)>) -> Self {
+        let mut table = Self {
+            entries,
+            index: Vec::new(),
+        };
+        table.rebuild_index();
+        table
     }
-    let i = table.binary_search_by_key(&id, |p| p.0).ok()?;
-    table[i].1.get()
+
+    #[inline]
+    fn get(&self, id: u64) -> Option<&serde_json::Value> {
+        if !self.index.is_empty() {
+            let idx = usize::try_from(id).ok()?;
+            let slot = *self.index.get(idx)?;
+            if slot == u32::MAX {
+                return None;
+            }
+            return self.entries[slot as usize].1.get();
+        }
+        let i = self.entries.binary_search_by_key(&id, |p| p.0).ok()?;
+        self.entries[i].1.get()
+    }
+
+    fn table_len(&self) -> usize {
+        self.entries.last().map_or(0, |(id, _)| *id as usize + 1)
+    }
+
+    #[allow(dead_code)]
+    fn as_slice(&self) -> &[(u64, DedupBody)] {
+        &self.entries
+    }
+
+    fn extend_sorted(&mut self, added: impl IntoIterator<Item = (u64, DedupBody)>) {
+        self.entries.extend(added);
+        self.rebuild_index();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        if !self.entries.is_empty() && self.entries.len() < u32::MAX as usize {
+            let max_id = self.entries.last().expect("non-empty").0;
+            let limit = self.entries.len().saturating_mul(2).saturating_add(64) as u64;
+            if max_id <= limit {
+                self.index.resize(max_id as usize + 1, u32::MAX);
+                for (slot, (id, _)) in self.entries.iter().enumerate() {
+                    self.index[*id as usize] = slot as u32;
+                }
+            }
+        }
+    }
 }
 
 /// Link-side tables tests publish onto a shared parse.
@@ -618,10 +667,10 @@ impl Llbc {
         Ok(Self {
             file,
             dedup_adt,
-            dedup_body,
-            dedup_trait,
-            dedup_const,
-            dedup_layout,
+            dedup_body: DedupTable::from_sorted(dedup_body),
+            dedup_trait: DedupTable::from_sorted(dedup_trait),
+            dedup_const: DedupTable::from_sorted(dedup_const),
+            dedup_layout: DedupTable::from_sorted(dedup_layout),
             span_bodies,
             transparent_scalar_kinds: parking_lot::RwLock::new(Vec::new()),
             raw_struct_paths: parking_lot::RwLock::new(Vec::new()),
@@ -1147,22 +1196,22 @@ impl Llbc {
     /// this LLBC.  See the [`Self::dedup_body`] field doc for
     /// context.
     pub fn dedup_body(&self, id: u64) -> Option<&serde_json::Value> {
-        lookup_dedup(&self.dedup_body, id)
+        self.dedup_body.get(id)
     }
 
     /// Upper bound (exclusive) on ids stored in [`Self::dedup_body`].
     /// `dedup_body` is sorted and deduplicated by id on load.
     pub fn dedup_body_table_len(&self) -> usize {
-        self.dedup_body.last().map_or(0, |(id, _)| *id as usize + 1)
+        self.dedup_body.table_len()
     }
 
     /// A trait-ref body stored under its own hash-cons id space.
     pub fn dedup_trait_body(&self, id: u64) -> Option<&serde_json::Value> {
-        lookup_dedup(&self.dedup_trait, id)
+        self.dedup_trait.get(id)
     }
 
     pub fn dedup_const_body(&self, id: u64) -> Option<&serde_json::Value> {
-        lookup_dedup(&self.dedup_const, id)
+        self.dedup_const.get(id)
     }
 
     /// The `ConstantExprKind` of a `ConstantExpr`. The expression is
@@ -1210,8 +1259,7 @@ impl Llbc {
 
     /// A layout scalar `{"Constant": ...}`. Its ids are not MIR const ids.
     pub fn layout_scalar_body(&self, id: u64) -> Option<&serde_json::Value> {
-        let i = self.dedup_layout.binary_search_by_key(&id, |p| p.0).ok()?;
-        self.dedup_layout[i].1.get()
+        self.dedup_layout.get(id)
     }
 
     /// Resolve `span`. [`ullbc::SpanRef::Deduplicated`] reads the span table
@@ -1810,7 +1858,7 @@ impl Llbc {
     /// holds the host's number. Give each such literal the value the target's
     /// own extraction recorded for it.
     fn retarget_integer_literals(&mut self, rows: &[schema::TargetBodyLiterals]) {
-        let mut next_id = self.dedup_const.last().map_or(0, |&(id, _)| id + 1);
+        let mut next_id = self.dedup_const.table_len() as u64;
         for schema::TargetBodyLiterals(def_id, literals) in rows {
             let stale = |what: &str| -> ! {
                 panic!(
@@ -1843,13 +1891,13 @@ impl Llbc {
                 *expr = serde_json::json!({ "Deduplicated": next_id });
                 next_id += 1;
             }
-            self.dedup_const.extend(added);
+            self.dedup_const.extend_sorted(added);
             if let Some(fd) = self.file.translated.fun_decls[*def_id as usize].as_mut() {
                 fd.replace_body(RawBody::from_value(&body));
             }
         }
         let rewritten: Vec<u64> = rows.iter().map(|row| row.0).collect();
-        ullbc::refresh_promoted_inits(&mut self.file, &self.dedup_const, &rewritten);
+        ullbc::refresh_promoted_inits(&mut self.file, self.dedup_const.as_slice(), &rewritten);
     }
 
     /// The attached layout sidecar, if any.
@@ -2977,34 +3025,33 @@ mod tests {
                 },
             )
         };
-        let table = vec![
+        let dense = DedupTable::from_sorted(vec![
             mk(0, "zero"),
             mk(1, "one"),
             mk(5, "five"),
             mk(42, "forty-two"),
-        ];
-        assert_eq!(
-            lookup_dedup(&table, 0).and_then(|v| v["tag"].as_str()),
-            Some("zero")
-        );
-        assert_eq!(
-            lookup_dedup(&table, 1).and_then(|v| v["tag"].as_str()),
-            Some("one")
-        );
+        ]);
+        assert!(!dense.index.is_empty());
+        assert_eq!(dense.table_len(), 43);
+        assert_eq!(dense.get(0).and_then(|v| v["tag"].as_str()), Some("zero"));
+        assert_eq!(dense.get(1).and_then(|v| v["tag"].as_str()), Some("one"));
         // Repeat hit exercises the cached OnceLock fast return.
+        assert_eq!(dense.get(1).and_then(|v| v["tag"].as_str()), Some("one"));
+        assert_eq!(dense.get(5).and_then(|v| v["tag"].as_str()), Some("five"));
         assert_eq!(
-            lookup_dedup(&table, 1).and_then(|v| v["tag"].as_str()),
-            Some("one")
-        );
-        assert_eq!(
-            lookup_dedup(&table, 5).and_then(|v| v["tag"].as_str()),
-            Some("five")
-        );
-        assert_eq!(
-            lookup_dedup(&table, 42).and_then(|v| v["tag"].as_str()),
+            dense.get(42).and_then(|v| v["tag"].as_str()),
             Some("forty-two")
         );
-        assert!(lookup_dedup(&table, 2).is_none());
-        assert!(lookup_dedup(&table, 99).is_none());
+        assert!(dense.get(2).is_none());
+        assert!(dense.get(99).is_none());
+
+        let sparse = DedupTable::from_sorted(vec![mk(0, "zero"), mk(1_000_000, "million")]);
+        assert!(sparse.index.is_empty());
+        assert_eq!(sparse.get(0).and_then(|v| v["tag"].as_str()), Some("zero"));
+        assert_eq!(
+            sparse.get(1_000_000).and_then(|v| v["tag"].as_str()),
+            Some("million")
+        );
+        assert!(sparse.get(42).is_none());
     }
 }

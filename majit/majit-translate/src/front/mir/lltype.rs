@@ -6361,6 +6361,10 @@ pub(in crate::front::mir) struct LlbcDerived {
         std::sync::OnceLock<rustc_hash::FxHashMap<u64, u64>>,
     /// `TypeDecl::def_id` of `alloc::vec::Vec` in this artefact (`views::alloc_vec_type_decl_id`).
     pub(in crate::front::mir) alloc_vec_type_decl_id: std::sync::OnceLock<Option<u64>>,
+    /// Memoized `tyref_rust_vec_adt_node_and_layout` state indexed by Charon dedup id
+    /// (`0 = unknown, 1 = not Vec, 2 = is Vec`).
+    pub(in crate::front::mir) rust_vec_adt_state:
+        std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
     /// Memoized `tyref_raw_ptr_pointee_is_string_value` indexed by Charon dedup id
     /// (`0 = unknown, 1 = false, 2 = true`).
     raw_ptr_pointee_is_string: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
@@ -10720,6 +10724,103 @@ mod wtf8_layout_tests {
             .raw_ptr_pointee_is_string
             .get()
             .expect("memo table initialized");
+        assert_eq!(table[0].load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(table[1].load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn tyref_rust_vec_adt_node_and_layout_memoizes_pos_and_neg() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |segs: &[&str]| {
+            serde_json::json!({
+                "name": segs.iter().map(|s| serde_json::json!({ "Ident": [s, 0] })).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [],
+                    "inline": null,
+                    "rename": null,
+                    "public": true
+                },
+                "is_local": false
+            })
+        };
+        let json = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "test",
+                "type_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta(&["alloc", "vec", "Vec"]),
+                        "kind": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta(&["test", "Other"]),
+                        "kind": "Opaque"
+                    }
+                ],
+                "fun_decls": [],
+                "global_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": item_meta(&["G_VEC"]),
+                        "global_kind": "Static",
+                        "ty": {
+                            "Value": [0, {
+                                "Adt": {
+                                    "id": 0,
+                                    "generics": { "types": [], "regions": [], "const_generics": [], "trait_refs": [] }
+                                }
+                            }]
+                        }
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": item_meta(&["G_OTHER"]),
+                        "global_kind": "Static",
+                        "ty": {
+                            "Value": [1, {
+                                "Adt": {
+                                    "id": 1,
+                                    "generics": { "types": [], "regions": [], "const_generics": [], "trait_refs": [] }
+                                }
+                            }]
+                        }
+                    }
+                ],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        });
+        let llbc = Llbc::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let vec_ty = TyRef::Dedup { id: 0 };
+        let other_ty = TyRef::Dedup { id: 1 };
+        assert_eq!(
+            crate::front::mir::views::tyref_rust_vec_adt_node_and_layout(&vec_ty, &llbc)
+                .map(|(_, l)| l),
+            Some(crate::front::mir::views::RustVecLayout::ByValue)
+        );
+        assert!(
+            crate::front::mir::views::tyref_rust_vec_adt_node_and_layout(&other_ty, &llbc)
+                .is_none()
+        );
+        assert!(
+            crate::front::mir::views::tyref_rust_vec_adt_node_and_layout(&other_ty, &llbc)
+                .is_none()
+        );
+        let table = super::llbc_derived(&llbc)
+            .rust_vec_adt_state
+            .get()
+            .expect("rust_vec_adt_state initialized");
         assert_eq!(table[0].load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(table[1].load(std::sync::atomic::Ordering::Relaxed), 1);
     }

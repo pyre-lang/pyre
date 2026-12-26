@@ -3971,7 +3971,7 @@ impl FrameState {
 /// match on the Variable object directly);
 /// `Hlvalue::Constant(c)` → `LinkArg::Const(c)` (direct carry, no
 /// synthetic op or slot allocation required for the Constant domain).
-fn hlvalue_to_linkarg(w: &crate::flowspace::model::Hlvalue) -> LinkArg {
+pub(crate) fn hlvalue_to_linkarg(w: &crate::flowspace::model::Hlvalue) -> LinkArg {
     use crate::flowspace::model::Hlvalue;
     match w {
         Hlvalue::Variable(v) => LinkArg::Value(v.clone()),
@@ -3982,7 +3982,7 @@ fn hlvalue_to_linkarg(w: &crate::flowspace::model::Hlvalue) -> LinkArg {
 /// RPython `framestate.py _exc_args` — return `[w_type, w_value]`,
 /// substituting `Constant(None)` sentinels when no exception is
 /// pending.
-fn exc_args(
+pub(crate) fn exc_args(
     last_exception: &Option<crate::flowspace::model::FSException>,
 ) -> [crate::flowspace::model::Hlvalue; 2] {
     use crate::flowspace::model::{Constant, Hlvalue};

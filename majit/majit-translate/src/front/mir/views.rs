@@ -9593,53 +9593,78 @@ pub(in crate::front::mir) fn tyref_rust_vec_adt_node_and_layout<'a>(
     ty: &'a TyRef,
     llbc: &'a Llbc,
 ) -> Option<(&'a serde_json::Value, RustVecLayout)> {
-    let vec_id = alloc_vec_type_decl_id(llbc)?;
-    let mut node = tyref_node(ty, llbc)?;
-    let mut saw_ptr = false;
-    let mut seen: Vec<u64> = Vec::new();
-    loop {
-        let stripped = strip_ty_indirections(node, llbc)?;
-        if let Some(pointee) = stripped
-            .get("RawPtr")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            node = pointee;
-            saw_ptr = true;
-            continue;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let cache_slot = match ty {
+        TyRef::Dedup { id } | TyRef::Inline { value: (id, _) } => {
+            let table = super::lltype::llbc_derived(llbc)
+                .rust_vec_adt_state
+                .get_or_init(|| {
+                    let len = llbc.dedup_body_table_len();
+                    std::iter::repeat_with(|| AtomicU8::new(0))
+                        .take(len)
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                });
+            usize::try_from(*id).ok().and_then(|idx| table.get(idx))
         }
-        if let Some(pointee) = stripped
-            .get("Ref")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|arr| arr.get(1))
-        {
-            node = pointee;
-            saw_ptr = true;
-            continue;
-        }
-        let Some(def_id) = adt_node_def_id(stripped) else {
-            return None;
-        };
-        if seen.contains(&def_id) {
-            return None;
-        }
-        seen.push(def_id);
-        let td = llbc.type_by_id(def_id)?;
-        match &td.kind {
-            TypeDeclKind::Alias(aliased) => {
-                node = aliased.get("aliased_ty").unwrap_or(aliased);
-            }
-            _ if def_id == vec_id => {
-                let layout = if saw_ptr {
-                    RustVecLayout::HeaderPtr
-                } else {
-                    RustVecLayout::ByValue
-                };
-                return Some((stripped, layout));
-            }
-            _ => return None,
-        }
+        TyRef::Other(_) => None,
+    };
+    if let Some(slot) = cache_slot
+        && slot.load(Ordering::Relaxed) == 1
+    {
+        return None;
     }
+    let result = (|| {
+        let vec_id = alloc_vec_type_decl_id(llbc)?;
+        let mut node = tyref_node(ty, llbc)?;
+        let mut saw_ptr = false;
+        let mut seen: Vec<u64> = Vec::new();
+        loop {
+            let stripped = strip_ty_indirections(node, llbc)?;
+            if let Some(pointee) = stripped
+                .get("RawPtr")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.first())
+            {
+                node = pointee;
+                saw_ptr = true;
+                continue;
+            }
+            if let Some(pointee) = stripped
+                .get("Ref")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.get(1))
+            {
+                node = pointee;
+                saw_ptr = true;
+                continue;
+            }
+            let def_id = adt_node_def_id(stripped)?;
+            let td = llbc.type_by_id(def_id)?;
+            match &td.kind {
+                TypeDeclKind::Alias(aliased) => {
+                    if seen.contains(&def_id) {
+                        return None;
+                    }
+                    seen.push(def_id);
+                    node = aliased.get("aliased_ty").unwrap_or(aliased);
+                }
+                _ if def_id == vec_id => {
+                    let layout = if saw_ptr {
+                        RustVecLayout::HeaderPtr
+                    } else {
+                        RustVecLayout::ByValue
+                    };
+                    return Some((stripped, layout));
+                }
+                _ => return None,
+            }
+        }
+    })();
+    if let Some(slot) = cache_slot {
+        slot.store(if result.is_some() { 2 } else { 1 }, Ordering::Relaxed);
+    }
+    result
 }
 
 /// Logical item of a `Vec` whose item is a one-word `Copy` struct

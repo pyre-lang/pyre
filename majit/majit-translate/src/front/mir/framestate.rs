@@ -787,6 +787,119 @@ impl PackedFrameState {
         fs
     }
 
+    #[inline]
+    fn uses_locals_w(&self) -> bool {
+        self.locals_w_len == self.entries_len
+    }
+
+    /// Invoke `f(slot, var)` for every bound local `Variable` in ascending slot order
+    /// without unpacking dense `entries` / `locals_w` vectors.
+    pub(in crate::front::mir) fn for_each_local_var(
+        &self,
+        mut f: impl FnMut(usize, &crate::flowspace::model::Variable),
+    ) {
+        if self.uses_locals_w() {
+            for (slot, h) in &self.locals_w {
+                if let crate::flowspace::model::Hlvalue::Variable(v) = h {
+                    f(*slot as usize, v);
+                }
+            }
+        } else {
+            for (slot, v) in &self.entries {
+                f(*slot as usize, v);
+            }
+        }
+    }
+
+    /// Sparse equivalent of [`FrameState::getvariables`], avoiding dense unpack.
+    pub(in crate::front::mir) fn getvariables(&self) -> Vec<crate::flowspace::model::Variable> {
+        use crate::flowspace::model::Hlvalue;
+        let mut out = Vec::with_capacity(if self.uses_locals_w() {
+            self.locals_w.len()
+        } else {
+            self.entries.len()
+        });
+        self.for_each_local_var(|_, v| out.push(v.clone()));
+        for h in crate::flowspace::framestate::recursively_flatten(&self.rest.stack) {
+            if let Hlvalue::Variable(v) = h {
+                out.push(v);
+            }
+        }
+        for h in crate::model::exc_args(&self.rest.last_exception).iter() {
+            if let Hlvalue::Variable(v) = h {
+                out.push(v.clone());
+            }
+        }
+        out
+    }
+
+    /// Sparse equivalent of [`FrameState::try_getoutputargs`], avoiding dense unpack.
+    pub(in crate::front::mir) fn try_getoutputargs(
+        &self,
+        target: &PackedFrameState,
+    ) -> Option<Vec<crate::model::LinkArg>> {
+        use crate::flowspace::model::Hlvalue;
+        use crate::model::{LinkArg, exc_args, hlvalue_to_linkarg};
+
+        let mut result: Vec<LinkArg> = Vec::with_capacity(if target.uses_locals_w() {
+            target.locals_w.len()
+        } else {
+            target.entries.len()
+        });
+        let self_uses_w = self.uses_locals_w();
+        let mut self_pos = 0usize;
+        let mut missing = false;
+        target.for_each_local_var(|slot, _| {
+            if missing {
+                return;
+            }
+            let slot_u32 = slot as u32;
+            if self_uses_w {
+                while self_pos < self.locals_w.len() && self.locals_w[self_pos].0 < slot_u32 {
+                    self_pos += 1;
+                }
+                if let Some((s, w_self)) = self.locals_w.get(self_pos)
+                    && *s == slot_u32
+                {
+                    result.push(hlvalue_to_linkarg(w_self));
+                } else {
+                    missing = true;
+                }
+            } else {
+                while self_pos < self.entries.len() && self.entries[self_pos].0 < slot_u32 {
+                    self_pos += 1;
+                }
+                if let Some((s, v_self)) = self.entries.get(self_pos)
+                    && *s == slot_u32
+                {
+                    result.push(LinkArg::Value(v_self.clone()));
+                } else {
+                    missing = true;
+                }
+            }
+        });
+        if missing {
+            return None;
+        }
+        let target_flat_stack =
+            crate::flowspace::framestate::recursively_flatten(&target.rest.stack);
+        let self_flat_stack = crate::flowspace::framestate::recursively_flatten(&self.rest.stack);
+        for (i, w_target) in target_flat_stack.iter().enumerate() {
+            if matches!(w_target, Hlvalue::Variable(_)) {
+                let w_self = self_flat_stack.get(i)?;
+                result.push(hlvalue_to_linkarg(w_self));
+            }
+        }
+        let target_exc = exc_args(&target.rest.last_exception);
+        let self_exc = exc_args(&self.rest.last_exception);
+        for (w_target, w_self) in target_exc.iter().zip(self_exc.iter()) {
+            if matches!(w_target, Hlvalue::Variable(_)) {
+                result.push(hlvalue_to_linkarg(w_self));
+            }
+        }
+        Some(result)
+    }
+
     pub(in crate::front::mir) fn slot_merge(&self, slot: usize) -> InteriorMerge {
         let absence = if self.reprs_complete {
             InteriorMerge::NonInterior

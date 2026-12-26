@@ -13085,31 +13085,24 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn materialize_disagreeing_shared_phi(
         &mut self,
         mir_bb: usize,
-        target: &crate::model::FrameState,
+        target: &super::framestate::PackedFrameState,
         mut args: Vec<LinkArg>,
     ) -> Result<Vec<LinkArg>, LowerError> {
-        let plan: Vec<(usize, usize, Variable)> = {
-            let target_locals = target.locals_w_view(&self.graph);
-            let mut arg_i = 0usize;
-            let mut out = Vec::new();
-            for (slot, w_target) in target_locals.iter().enumerate() {
-                let Some(crate::flowspace::model::Hlvalue::Variable(tgt_var)) = w_target else {
-                    continue;
-                };
-                let idx = arg_i;
-                arg_i += 1;
-                let Some(LinkArg::Value(src_var)) = args.get(idx) else {
-                    continue;
-                };
-                if interior_annotations_equal(src_var, tgt_var)
-                    || interior_annotation_has_field(tgt_var)
-                {
-                    continue;
-                }
-                out.push((idx, slot, src_var.clone()));
+        let mut plan: Vec<(usize, usize, Variable)> = Vec::new();
+        let mut arg_i = 0usize;
+        target.for_each_local_var(|slot, tgt_var| {
+            let idx = arg_i;
+            arg_i += 1;
+            let Some(LinkArg::Value(src_var)) = args.get(idx) else {
+                return;
+            };
+            if interior_annotations_equal(src_var, tgt_var)
+                || interior_annotation_has_field(tgt_var)
+            {
+                return;
             }
-            out
-        };
+            plan.push((idx, slot, src_var.clone()));
+        });
         for (idx, slot, src_var) in plan {
             let Some(ty) = self.mir_local_ty(slot) else {
                 continue;

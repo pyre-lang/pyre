@@ -4328,40 +4328,40 @@ impl<'a> Lowering<'a> {
     /// inputargs `set_branch` already matched to the cascade link. A second
     /// predecessor would need both arities at once; decline to monotonic.
     fn cascade_arm_keeps_prebind_inputs(&self, bb_id: BlockId) -> Result<bool, LowerError> {
+        if self.exception_cascade_blocks.is_empty() {
+            return Ok(false);
+        }
+        let arity = self.graph.block(bb_id).inputargs.len();
         let mut from_cascade = false;
-        let mut from_other = false;
-        for block in &self.graph.blocks {
-            if !block.exits.iter().any(|link| link.target == bb_id) {
-                continue;
-            }
-            if self.exception_cascade_blocks.contains(&block.id) {
-                from_cascade = true;
-            } else {
-                from_other = true;
+        let mut arity_mismatch = false;
+        for &cid in &self.exception_cascade_blocks {
+            for link in &self.graph.block(cid).exits {
+                if link.target == bb_id {
+                    from_cascade = true;
+                    if link.args.len() != arity {
+                        arity_mismatch = true;
+                    }
+                }
             }
         }
-        if from_cascade && from_other {
+        if !from_cascade {
+            return Ok(false);
+        }
+        let from_other = self.graph.blocks.iter().any(|block| {
+            !self.exception_cascade_blocks.contains(&block.id)
+                && block.exits.iter().any(|link| link.target == bb_id)
+        });
+        if from_other {
             return Err(LowerError::Unsupported(
                 "exception-class cascade arm has a non-cascade predecessor".to_string(),
             ));
         }
-        if from_cascade {
-            let arity = self.graph.block(bb_id).inputargs.len();
-            let mismatch = self.graph.blocks.iter().any(|block| {
-                self.exception_cascade_blocks.contains(&block.id)
-                    && block
-                        .exits
-                        .iter()
-                        .any(|link| link.target == bb_id && link.args.len() != arity)
-            });
-            if mismatch {
-                return Err(LowerError::Unsupported(
-                    "exception-class cascade link arity disagrees with the arm inputargs"
-                        .to_string(),
-                ));
-            }
+        if arity_mismatch {
+            return Err(LowerError::Unsupported(
+                "exception-class cascade link arity disagrees with the arm inputargs".to_string(),
+            ));
         }
-        Ok(from_cascade)
+        Ok(true)
     }
 
     /// Sorted identity ids of `bb_id`'s inputargs and of every operation
@@ -4535,7 +4535,7 @@ impl<'a> Lowering<'a> {
             // does not rewrite that link (its source is not a MIR block).
             let keep_prebind = self.cascade_arm_keeps_prebind_inputs(bb_id)?;
             if bb != 0 && !keep_prebind {
-                let inputargs = st.getvariables(&self.graph);
+                let inputargs = packed_st.getvariables();
                 self.graph.block_mut(bb_id).inputargs = inputargs;
                 // Anchor the block body to the framestate locals.
                 // `lower_block` reloads `self.local_var` from
@@ -4591,7 +4591,8 @@ impl<'a> Lowering<'a> {
                 &self.gc_mut_ref_tuple_fields,
             )
             .with_borrow_referents(&self.borrow_referents);
-            exit_state[row] = Some(packed_ex.clone());
+            exit_state[row] = Some(packed_ex);
+            let packed_ex = exit_state[row].as_ref().expect("just stored");
             // Union this exit into each model successor's entry state.
             // Successors are the just-closed exits, plus the MIR arms an
             // exception-class cascade reaches: those blocks are not MIR
@@ -4755,14 +4756,9 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let bb_id = self.emit_bb(bb);
-            let ex = exit_state[row]
-                .as_ref()
-                .map(PackedFrameState::unpack)
-                .ok_or_else(|| {
-                    LowerError::Unsupported(format!(
-                        "framestate: bb{bb} missing exit state in pass 2"
-                    ))
-                })?;
+            let packed_ex = exit_state[row].as_ref().ok_or_else(|| {
+                LowerError::Unsupported(format!("framestate: bb{bb} missing exit state in pass 2"))
+            })?;
             let exits_meta: Vec<(usize, BlockId)> = self
                 .graph
                 .block(bb_id)
@@ -4781,29 +4777,27 @@ impl<'a> Lowering<'a> {
                 if tmir == usize::MAX {
                     continue;
                 }
-                let tgt_state = entry_state[self.block_id.row(tmir)]
-                    .as_ref()
-                    .map(PackedFrameState::unpack)
-                    .ok_or_else(|| {
-                        LowerError::Unsupported(format!(
-                            "framestate: bb{tmir} missing entry state in pass 2"
-                        ))
-                    })?;
+                let packed_tgt =
+                    entry_state[self.block_id.row(tmir)]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "framestate: bb{tmir} missing entry state in pass 2"
+                            ))
+                        })?;
                 // `try_getoutputargs` (not the panicking `getoutputargs`):
                 // a loop header pre-seeded with live-in phis bypasses the
                 // union's None-kill, so a phantom slot scrubbed to `None`
                 // in this predecessor's exit could leave a target
                 // `Variable` slot unbound in `self`.  Decline such a
                 // mismatch to the monotonic fallback instead of panicking.
-                let outputargs =
-                    ex.try_getoutputargs(&tgt_state, &self.graph)
-                        .ok_or_else(|| {
-                            LowerError::Unsupported(format!(
-                                "framestate: getoutputargs phantom-slot mismatch on edge bb{bb} -> \
+                let outputargs = packed_ex.try_getoutputargs(packed_tgt).ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "framestate: getoutputargs phantom-slot mismatch on edge bb{bb} -> \
                          bb{tmir} in graph {:?} — declines to monotonic",
-                                self.graph.name,
-                            ))
-                        })?;
+                        self.graph.name,
+                    ))
+                })?;
                 // Disagreeing shared `&K` whose target is not an interior
                 // word: copy the interior predecessor here, not at the
                 // borrow (`materialize_disagreeing_shared_phi`). A target
@@ -4811,7 +4805,7 @@ impl<'a> Lowering<'a> {
                 // `InteriorPtrRepr.convert_from_to`.
                 let ops_before = self.graph.block(bb_id).operations.len();
                 let outputargs =
-                    self.materialize_disagreeing_shared_phi(bb, &tgt_state, outputargs)?;
+                    self.materialize_disagreeing_shared_phi(bb, packed_tgt, outputargs)?;
                 let ops_now = &self.graph.block(bb_id).operations;
                 if ops_now.len() > ops_before
                     && let Some(ids) = defined_ids.as_mut()
@@ -4845,6 +4839,8 @@ impl<'a> Lowering<'a> {
                             .is_none_or(|ids| ids.binary_search(&var.id()).is_err())
                     {
                         if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
+                            let ex = packed_ex.unpack();
+                            let tgt_state = packed_tgt.unpack();
                             self.debug_dump_undefined_link_arg(
                                 bb, bb_id, tgt, tmir, var, &ex, &tgt_state,
                             );

@@ -702,3 +702,103 @@ fn interior_union_absorbs_impossible_truth_table() {
         );
     }
 }
+
+#[test]
+fn packed_framestate_getvariables_and_try_getoutputargs_match_dense() {
+    use super::PackedFrameState;
+    use crate::flowspace::framestate::StackElem;
+    use crate::flowspace::model::{ConstValue, Constant, FSException, Hlvalue, Variable};
+    use crate::model::{FrameState, FunctionGraph};
+
+    let graph = FunctionGraph::new("packed_fs_parity");
+    let v0 = Variable::new();
+    let v1 = Variable::new();
+    let v2 = Variable::new();
+    let sv_tgt = Variable::new();
+    let sv_src = Variable::new();
+    let ev_tgt = Variable::new();
+    let ev_src = Variable::new();
+    let c7 = Hlvalue::Constant(Constant::new(ConstValue::Int(7)));
+
+    // (1) Matching entries and locals_w (pack_parts clears locals_w).
+    let fs_match_tgt = FrameState {
+        entries: vec![Some(v0.clone()), None, Some(v2.clone())],
+        locals_w: vec![
+            Some(Hlvalue::Variable(v0.clone())),
+            None,
+            Some(Hlvalue::Variable(v2.clone())),
+        ],
+        stack: vec![StackElem::Value(Hlvalue::Variable(sv_tgt.clone()))],
+        last_exception: Some(FSException {
+            w_type: Hlvalue::Variable(ev_tgt.clone()),
+            w_value: c7.clone(),
+        }),
+        ..Default::default()
+    };
+    let s0 = Variable::new();
+    let s2 = Variable::new();
+    let fs_match_src = FrameState {
+        entries: vec![Some(s0.clone()), Some(v1.clone()), Some(s2.clone())],
+        locals_w: vec![
+            Some(Hlvalue::Variable(s0.clone())),
+            Some(Hlvalue::Variable(v1.clone())),
+            Some(Hlvalue::Variable(s2.clone())),
+        ],
+        stack: vec![StackElem::Value(Hlvalue::Variable(sv_src.clone()))],
+        last_exception: Some(FSException {
+            w_type: Hlvalue::Variable(ev_src.clone()),
+            w_value: c7.clone(),
+        }),
+        ..Default::default()
+    };
+    let p_tgt = PackedFrameState::pack(fs_match_tgt);
+    let p_src = PackedFrameState::pack(fs_match_src);
+    assert_eq!(p_tgt.getvariables(), p_tgt.unpack().getvariables(&graph));
+    assert_eq!(
+        p_src.try_getoutputargs(&p_tgt),
+        p_src.unpack().try_getoutputargs(&p_tgt.unpack(), &graph)
+    );
+
+    // (2) Distinct locals_w containing a Constant slot in src.
+    let fs_const_tgt = FrameState {
+        entries: vec![Some(v0.clone()), Some(v1.clone())],
+        locals_w: vec![Some(Hlvalue::Variable(v0.clone())), Some(c7.clone())],
+        ..Default::default()
+    };
+    let fs_const_src = FrameState {
+        entries: vec![Some(s0.clone()), Some(v1.clone())],
+        locals_w: vec![Some(c7.clone()), Some(Hlvalue::Variable(v1.clone()))],
+        ..Default::default()
+    };
+    let p_ctgt = PackedFrameState::pack(fs_const_tgt);
+    let p_csrc = PackedFrameState::pack(fs_const_src);
+    assert_eq!(p_ctgt.getvariables(), p_ctgt.unpack().getvariables(&graph));
+    assert_eq!(
+        p_csrc.try_getoutputargs(&p_ctgt),
+        p_csrc.unpack().try_getoutputargs(&p_ctgt.unpack(), &graph)
+    );
+
+    // (3) Missing / phantom slot in src returns None in both paths.
+    let fs_missing_src = FrameState {
+        entries: vec![None, None, Some(s2)],
+        locals_w: vec![None, None, Some(Hlvalue::Variable(v2))],
+        ..Default::default()
+    };
+    let p_msrc = PackedFrameState::pack(fs_missing_src);
+    assert_eq!(p_msrc.try_getoutputargs(&p_tgt), None);
+    assert_eq!(
+        p_msrc.unpack().try_getoutputargs(&p_tgt.unpack(), &graph),
+        None
+    );
+
+    // (4) Seed target (empty locals_w) matches dense fallback.
+    let p_seed = PackedFrameState::pack_seed(FrameState {
+        entries: vec![Some(v0), None, None],
+        ..Default::default()
+    });
+    assert_eq!(p_seed.getvariables(), p_seed.unpack().getvariables(&graph));
+    assert_eq!(
+        p_src.try_getoutputargs(&p_seed),
+        p_src.unpack().try_getoutputargs(&p_seed.unpack(), &graph)
+    );
+}
