@@ -7091,9 +7091,9 @@ impl OpcodeStepExecutor for PyFrame {
     // `a, *b, c = iterable`
     /// `pyopcode.py UNPACK_EX` is `@jit.unroll_safe`.
     #[majit_macros::unroll_safe]
-    fn unpack_ex(&mut self, args: crate::bytecode::UnpackExArgs) -> Result<(), PyError> {
-        let before = args.before as usize;
-        let after = args.after as usize;
+    fn unpack_ex(&mut self, oparg: u32) -> Result<(), PyError> {
+        let before = (oparg & 0xFF) as usize;
+        let after = (oparg >> 8) as usize;
         let value = self.pop();
         // `unpack_ex_slots_tuple` returns the `before + 1 + after` slots in TOS
         // order (head items, starred list, tail items) inside an array-backed

@@ -1401,6 +1401,7 @@ impl<'a> Lowering<'a> {
                     && !slice_len_or_is_empty
                     && callee_decl.is_some_and(|(fd, _)| {
                         crate::front::clause_spec::decl_has_unstructured_body(fd)
+                            || self.takes_the_generic_body(fd)
                     });
                 if body_takes_data_word {
                     self.note_address_pair_without_repr();

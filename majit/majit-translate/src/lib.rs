@@ -9636,13 +9636,14 @@ mod portal_driver_tests {
     fn codewriter_make_jitcodes_lowers_indirect_calls() {
         let handler_impl = |name: &str| {
             let mut graph = FunctionGraph::new(name);
-            graph
+            let receiver = graph
                 .push_op_var(
                     graph.startblock,
                     OpKind::input("self", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
+            graph.push_inputarg_var(graph.startblock, receiver);
             graph.set_return(graph.startblock, None);
             graph
         };
