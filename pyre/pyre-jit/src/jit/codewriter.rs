@@ -6844,7 +6844,7 @@ fn register_helper_fn_pointers(
     // `bh_unpack_ex_fn` validates `a, *b, c = seq` and allocates the slot
     // array (head items, starred list, tail items).  For a non-list/tuple
     // sequence it drives the iterator protocol
-    // (`runtime_ops::unpack_ex_slots` → `collect_iterable` →
+    // (`runtime_ops::unpack_ex_slots` → `fixedview` →
     // `baseobjspace::next`), so a user `__iter__`/`__next__` can run Python
     // and force the virtualizable → `CallFlavor::MayForce`, symmetric with
     // `store_slice_fn` and the `virtualizable_analyzer.analyze(op)` row of
@@ -16276,7 +16276,7 @@ impl CodeWriter {
                             let seq_value = pop_ref_or_fresh(&mut current_state, &mut graph);
                             emit_after_pops_live!(py_pc);
                             // A non-list/tuple sequence is iterated
-                            // (`collect_iterable` → user `__iter__`/`__next__`),
+                            // (`fixedview` → user `__iter__`/`__next__`),
                             // which can run Python and force the virtualizable →
                             // `CallFlavor::MayForce` (emits `GUARD_NOT_FORCED`).
                             let items_var = residual_call!(

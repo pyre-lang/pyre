@@ -894,7 +894,7 @@ pub unsafe fn w_tuple_tolist(mut obj: PyObjectRef) -> *mut ItemsBlock {
         return std::ptr::null_mut();
     }
     unsafe { items_block_set_ref(block as *mut ItemsBlock, 0, first) };
-    let second = crate::with_roots!(block => unsafe { w_tuple_getitem_known(obj, 1) });
+    let second = crate::with_roots!(obj, block => unsafe { w_tuple_getitem_known(obj, 1) });
     if second.is_null() {
         return std::ptr::null_mut();
     }

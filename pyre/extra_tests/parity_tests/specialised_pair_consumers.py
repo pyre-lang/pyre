@@ -199,6 +199,52 @@ def starred():
         assert a == i and b == [] and c == i * 2
         a, b, *c, d = Swapped("xyz"), i, *range(3)
         assert len(a) == 3 and b == i and c == [0, 1] and d == 2
+        a, *b = Swapped((i, i, i))
+        assert a == "swapped" and b == [3]
+        *a, b = SwappedList([i])
+        assert a == ["swapped"] and b == 1
+
+
+class SwappedList(list):
+    def __iter__(self):
+        return iter(("swapped", len(self)))
+
+
+class Hinted:
+    def __init__(self, hint):
+        self.hint = hint
+        self.asked = 0
+        self.left = 3
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if not self.left:
+            raise StopIteration
+        self.left -= 1
+        return self.left
+
+    def __length_hint__(self):
+        self.asked += 1
+        return self.hint()
+
+
+def starred_length_hint():
+    """UNPACK_EX sizes its list by the hint; UNPACK_SEQUENCE never asks."""
+    source = Hinted(lambda: 3)
+    a, *b = source
+    assert a == 2 and b == [1, 0] and source.asked == 1
+    source = Hinted(lambda: 3)
+    a, b, c = source
+    assert (a, b, c) == (2, 1, 0) and source.asked == 0
+    source = Hinted(lambda: 1 // 0)
+    try:
+        a, *b = source
+    except ZeroDivisionError:
+        pass
+    else:
+        raise AssertionError("the hint did not raise")
 
 
 produced_pairs()
@@ -206,6 +252,7 @@ index_guards()
 unpack_sources()
 unpack_lengths()
 starred()
+starred_length_hint()
 other_consumers()
 one_tuple_class()
 for _ in range(N):

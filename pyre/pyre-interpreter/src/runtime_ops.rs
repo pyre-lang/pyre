@@ -2208,13 +2208,20 @@ pub extern "C" fn jit_sequence_getitem(seq: PyObjectRef, index: i64) -> PyObject
 /// (`objspace.py fixedview`). Every other iterable, and every length error,
 /// goes through [`unpack_sequence_iterable`].
 pub fn unpack_sequence_items(
-    w_iterable: PyObjectRef,
+    mut w_iterable: PyObjectRef,
     itemcount: usize,
 ) -> Result<*mut ItemsBlock, PyError> {
     unsafe {
+        // The operand is off the value stack and the `__iter__` lookup of a
+        // tuple subclass can collect, so it is a root across that lookup.
         if is_tuple(w_iterable)
-            && crate::baseobjspace::builtin_iter_replacement(w_iterable, &pyre_object::TUPLE_TYPE)
-                .is_none()
+            && pyre_object::with_roots!(w_iterable => {
+                crate::baseobjspace::builtin_iter_replacement(
+                    w_iterable,
+                    &pyre_object::TUPLE_TYPE,
+                )
+            })
+            .is_none()
             && w_tuple_len(w_iterable) == itemcount
         {
             let items = pyre_object::tupleobject::w_tuple_tolist(w_iterable);
@@ -2249,7 +2256,7 @@ fn fixed_items_from_slots(base: usize, count: usize) -> Result<*mut ItemsBlock, 
 /// `UNPACK_SEQUENCE` reports.
 #[majit_macros::dont_look_inside]
 pub fn unpack_sequence_iterable(
-    mut seq: PyObjectRef,
+    seq: PyObjectRef,
     count: usize,
 ) -> Result<*mut ItemsBlock, PyError> {
     // Fast path only for exact built-in sequence types. Subclasses and other
@@ -2303,14 +2310,19 @@ pub fn unpack_sequence_iterable(
     // baseobjspace.py _unpackiterable_known_length_jitlook.  pyopcode.py STORE_NAME
     // UNPACK_SEQUENCE wraps the whole `fixedview_unroll` (iter + known-length
     // loop) in a TypeError → "cannot unpack non-iterable %T object" remap.
-    let iter_result = pyre_object::with_roots!(seq => crate::baseobjspace::iter(seq));
+    // `seq` is read again after `iter` and after every `next`, so its root
+    // spans the whole arm.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let seq_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(seq);
+    let seq = || pyre_object::gc_roots::shadow_stack_get(seq_slot);
     let non_iterable = || {
         PyError::type_error(format!(
             "cannot unpack non-iterable {} object",
-            crate::baseobjspace::object_functionstr_type_name(seq)
+            crate::baseobjspace::object_functionstr_type_name(seq())
         ))
     };
-    let iter = match iter_result {
+    let iter = match crate::baseobjspace::iter(seq()) {
         Ok(it) => it,
         Err(e) if e.kind == PyErrorKind::TypeError => return Err(non_iterable()),
         Err(e) => return Err(e),
@@ -2321,11 +2333,7 @@ pub fn unpack_sequence_iterable(
     // a native copy the collector does not update.  Publish the whole set and
     // fill the result from it, as `_unpackiterable_known_length_jitlook` does
     // for the same loop.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let seq_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(seq);
     let _ = pyre_object::gc_roots::pin_root(iter);
-    let seq = || pyre_object::gc_roots::shadow_stack_get(seq_slot);
     let iter = || pyre_object::gc_roots::shadow_stack_get(seq_slot + 1);
     let root_base = seq_slot + 1;
     let mut pulled = 0usize;
@@ -2394,7 +2402,7 @@ fn unpack_ex_slots(
     after: usize,
     value: PyObjectRef,
 ) -> Result<Vec<PyObjectRef>, PyError> {
-    // `collect_iterable` runs the iterator's `__next__` on every turn and the
+    // `fixedview` runs the iterator's `__next__` on every turn and the
     // starred middle `list` is allocated part-way through the split, so neither
     // `value` nor the element words may stay in plain natives across them: a
     // `list` / `dict` among them relocates and the native copy names the
@@ -2404,34 +2412,17 @@ fn unpack_ex_slots(
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(value);
     let value = || pyre_object::gc_roots::shadow_stack_get(value_slot);
-    let elements: Vec<PyObjectRef> = unsafe {
-        if is_tuple(value()) {
-            pyre_object::w_tuple_items_copy_as_vec(value())
-        } else if is_list(value()) {
-            let items = pyre_object::w_list_items_copy_as_vec_mode(
-                value(),
-                majit_metainterp::jit::we_are_jitted(),
-            );
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return Err(fetch_memory_error());
-            }
-            items
-        } else {
-            // pyopcode.py UNPACK_EX wraps `fixedview` in a
-            // TypeError → "cannot unpack non-iterable %T object" remap.
-            // `collect_iterable` is the `fixedview` analog (iter + next
-            // loop), so any TypeError it raises is remapped here.
-            match crate::builtins::collect_iterable(value()) {
-                Ok(items) => items,
-                Err(e) if e.kind == PyErrorKind::TypeError => {
-                    return Err(PyError::type_error(format!(
-                        "cannot unpack non-iterable {} object",
-                        crate::baseobjspace::object_functionstr_type_name(value())
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
+    // `UNPACK_EX` wraps `space.fixedview` in a TypeError → "cannot unpack
+    // non-iterable %T object" remap.
+    let elements = match crate::baseobjspace::fixedview(value(), -1) {
+        Ok(items) => items,
+        Err(e) if e.kind == PyErrorKind::TypeError => {
+            return Err(PyError::type_error(format!(
+                "cannot unpack non-iterable {} object",
+                crate::baseobjspace::object_functionstr_type_name(value())
+            )));
         }
+        Err(e) => return Err(e),
     };
     let min_expected = before + after;
     if elements.len() < min_expected {
