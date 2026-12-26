@@ -5,6 +5,7 @@
 /// that forms a loop (ending with JUMP) or an exit (ending with FINISH).
 ///
 /// Reference: rpython/jit/metainterp/history.py TreeLoop
+use crate::compiler_owned::{CompilerOwned, Release};
 use majit_backend::JitCellToken;
 use majit_ir::{
     CompileArena, DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
@@ -114,6 +115,8 @@ pub struct TargetTokenAttrs {
     minor_scan_pending: bool,
 }
 
+impl Release for TargetTokenAttrs {}
+
 #[derive(Debug, Default)]
 struct LoopTargetDescrState {
     target_arglocs: Vec<majit_ir::TargetArgLoc>,
@@ -154,7 +157,7 @@ pub struct TargetToken {
     /// gate on the source's already-allocated frame being big enough.
     target_frame_depth: std::sync::atomic::AtomicUsize,
     state: Mutex<LoopTargetDescrState>,
-    attrs: Mutex<TargetTokenAttrs>,
+    attrs: Mutex<CompilerOwned<TargetTokenAttrs>>,
 }
 
 /// MiniMark write barrier on a TargetToken traced-field store: every store
@@ -166,9 +169,10 @@ pub(crate) fn target_token_store_epoch() -> u64 {
     TARGET_TOKEN_STORE_EPOCH.load(Ordering::Acquire)
 }
 
-// `VirtualState` / `ShortPreamble` hold `Rc` operands. The token is only
-// touched by the single JIT compile/execute thread, like the `Rc`-carrying
-// resume payload on `ResumeGuardDescr`.
+// SAFETY: `VirtualState` / `ShortPreamble` hold boxes whose reference counts
+// are not atomic. They are read and written by the thread that compiles
+// (`MetaInterp::lock_compilation`) and dropped by it (`CompilerOwned`). The
+// collector walks them while every mutator is stopped.
 unsafe impl Send for TargetToken {}
 unsafe impl Sync for TargetToken {}
 
@@ -181,10 +185,13 @@ impl TargetToken {
             label_block_id: std::sync::atomic::AtomicU32::new(0),
             target_frame_depth: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(LoopTargetDescrState::default()),
-            attrs: Mutex::new(TargetTokenAttrs {
-                minor_scan_pending: true,
-                ..TargetTokenAttrs::default()
-            }),
+            attrs: Mutex::new(
+                TargetTokenAttrs {
+                    minor_scan_pending: true,
+                    ..TargetTokenAttrs::default()
+                }
+                .into(),
+            ),
         })
     }
 
@@ -197,8 +204,8 @@ impl TargetToken {
     }
 
     /// The optimizer-side attributes (`virtual_state`, `short_preamble`, …).
-    pub fn attrs(&self) -> parking_lot::MutexGuard<'_, TargetTokenAttrs> {
-        self.attrs.lock()
+    pub fn attrs(&self) -> parking_lot::MappedMutexGuard<'_, TargetTokenAttrs> {
+        parking_lot::MutexGuard::map(self.attrs.lock(), |attrs| &mut **attrs)
     }
 
     /// This token as the descr a LABEL / JUMP carries: the token itself.

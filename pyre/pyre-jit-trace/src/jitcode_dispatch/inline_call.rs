@@ -24057,8 +24057,7 @@ fn descend_generatorentry<Sym: WalkSym>(
     let mut live = pin.live_clone(&typed_key);
     let green_key = {
         let metainterp = ctx.metainterp.expect("the walk has a MetaInterp");
-        let mut warm =
-            metainterp.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
+        let warm = metainterp.warm_state_for_driver(crate::genentry_state::GENERATORENTRY_JD_INDEX);
         pin.reload(&mut live);
         match crate::genentry_state::genentry_resolved_cell_key(
             &warm,

@@ -26,6 +26,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
+use crate::compiler_owned::CompilerOwned;
 use crate::jitprof::Instant;
 use crate::optimizeopt::optimizer::{Optimizer, PendingBridgeRd};
 use majit_backend::{Backend, FailArgSource, JitCellToken};
@@ -2293,6 +2294,8 @@ pub struct PartialTrace {
     pub(crate) arena: Rc<CompileArena>,
 }
 
+impl crate::compiler_owned::Release for PartialTrace {}
+
 impl PartialTrace {
     /// Fixture constructor: mint an arena and adopt the boxes `ops` name,
     /// matching `TreeLoop::from_oprc`. Production `retrace_needed` clones
@@ -2401,7 +2404,42 @@ pub struct ActiveTraceSession<M: Clone> {
     portal_finish_too_long: bool,
 }
 
+/// What every `MetaInterp` of one driver has in common: `metainterp_sd`, the
+/// CPU, and what is set once while the driver is built. `warmspot.py` closes
+/// `maybe_compile_and_run` and `execute_assembler` over these, and
+/// `compile_and_run_once` makes a `MetaInterp` from them.
+///
+/// Nothing here belongs to one trace, so threads read it without a lock.
+pub struct MetaInterpShared {
+    pub(crate) backend: std::sync::Arc<BackendImpl>,
+    pub staticdata: std::sync::Arc<MetaInterpStaticData>,
+    pub(crate) cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
+    /// `rclass.py` `ll_issubclass` parity: callback
+    /// that decides whether `typeptr` is a subclass of `bounding_class`.
+    /// Default: `Some(default_issubclass)` — active GC subclass-range
+    /// lookup, matching `rclass.py ll_issubclass`. Mirrors the
+    /// blackhole-side resolution in `handler_goto_if_exception_mismatch`
+    /// (`blackhole.rs`).
+    pub(crate) issubclass: Option<fn(i64, i64) -> bool>,
+    /// `warmspot.py` `split_graph_and_record_jitdriver`: `jd.result_type`,
+    /// the per-driver static result type.
+    pub(crate) result_type: Type,
+    /// False only when `record_guard_failure_event` can have no work past the
+    /// failure tally (no hook installed, guardlog, debug printing and guard
+    /// census all off).
+    guard_failure_diag_enabled: std::sync::atomic::AtomicBool,
+}
+
+/// A host keeps these in statics that every thread reads.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MetaInterpStaticData>();
+    assert_send_sync::<MetaInterpShared>();
+};
+
 pub struct MetaInterp<M: Clone> {
+    /// The state this MetaInterp shares with the others of its driver.
+    pub(crate) shared: std::sync::Arc<MetaInterpShared>,
     /// The extra-root walkers enter this struct by address.
     _gc_aliased: majit_ir::GcAliased,
     /// warmspot.py creates one `cpu` and hands the same object to
@@ -2528,10 +2566,6 @@ pub struct MetaInterp<M: Clone> {
     /// even when the binary log is off. Per-trace: a fresh MetaInterp starts
     /// at the constructor default.
     pub(crate) jitlog_trace_id: u64,
-    /// False only when `record_guard_failure_event` can have no work past the
-    /// failure tally for the life of the process (no hook installed, guardlog,
-    /// debug printing and guard census all off).
-    guard_failure_diag_enabled: bool,
     /// Green key of the loop trace currently being recorded. `should_inline_core`
     /// counts it as compiled for the window before the trace is installed
     /// (`warmstate.py get_assembler_token`). The `JitCellToken` itself is made
@@ -2545,8 +2579,6 @@ pub struct MetaInterp<M: Clone> {
     pub(crate) pending_vable_ptr: Cell<*const u8>,
     /// Virtualizable array lengths for trace-entry box layout.
     pub(crate) vable_array_lengths: Vec<usize>,
-    /// warmspot.py:449 jd.result_type — per-driver static result type.
-    pub(crate) result_type: Type,
     /// RPython parity: `prepare_trace_segmenting()` marks the next tracing run
     /// for a green key so the loop should finish early instead of repeatedly
     /// aborting once it nears the trace limit.
@@ -2555,7 +2587,7 @@ pub struct MetaInterp<M: Clone> {
     /// When bridge optimization returns "not final" (retrace needed), the
     /// partial optimized ops are saved here so compile_retrace can append
     /// the new body and compile the complete loop.
-    pub(crate) partial_trace: Option<PartialTrace>,
+    pub(crate) partial_trace: Option<CompilerOwned<PartialTrace>>,
     /// pyjitpl.py:2390: trace position where the retrace should resume.
     /// Set to potential_retrace_position by retrace_needed(). On the next
     /// compile_loop, the merge point's start position is compared
@@ -2564,19 +2596,13 @@ pub struct MetaInterp<M: Clone> {
     /// pyjitpl.py:2374: optimizer state snapshot from the failed bridge attempt.
     /// compile_retrace imports this to resume optimization from where the
     /// first attempt left off.
-    pub(crate) exported_state: Option<crate::optimizeopt::unroll::ExportedState>,
+    pub(crate) exported_state: Option<CompilerOwned<crate::optimizeopt::unroll::ExportedState>>,
     /// pyjitpl.py:2373: number of cancelled compilation attempts.
     pub(crate) cancel_count: u32,
     /// Actual green_key the last compile_loop stored under. May differ
     /// from the tracing green_key when cross-loop cut retargets to the
     /// inner loop's key (compile.py:269).
     pub(crate) last_compiled_key: Option<u64>,
-    /// Owning JitCellToken of the most recently compiled loop or bridge.
-    /// `compile.py:record_loop_or_bridge` registers this token itself on every
-    /// quasi-immutable dependency, including when the dependency was found in
-    /// an attached bridge.  Backend invalidation generations are deliberately
-    /// not exposed here: they describe guard patching, not dependency owner.
-    pub(crate) last_compiled_artifact_token: Option<Arc<JitCellToken>>,
     /// In-flight `compile_loop_body` claim. A fresh MetaInterp has None;
     /// `cut_compiled_keys` is the compiled_loops side table and stays.
     pub(crate) speculative_cut_owned_key: Option<u64>,
@@ -2584,12 +2610,6 @@ pub struct MetaInterp<M: Clone> {
     /// a tentative JUMP. If compile_trace triggers retrace_needed, this
     /// becomes the retracing_from position.
     pub(crate) potential_retrace_position: Option<crate::recorder::TracePosition>,
-    /// RPython compile.py (record_loop_or_bridge) parity:
-    /// quasi-immutable dependencies from the last compilation — the
-    /// `QuasiImmut` instances the recording resolved. After compilation, the
-    /// caller registers the owning loop token on each. Cleared on each
-    /// compile attempt.
-    pub last_quasi_immutable_deps: Vec<std::sync::Arc<dyn majit_ir::QuasiImmutHandle>>,
     /// Addresses of live `SnapshotBox.opref` slots holding an inline
     /// `ConstPtr` reference during compilation. RPython traces the
     /// `ConstPtr.value` field in place; pyre's root walker follows these
@@ -2659,14 +2679,6 @@ pub struct MetaInterp<M: Clone> {
     /// info accessors, etc.).  Default: `Some(default_cpu())` — the
     /// lltype typeptr-at-offset-0 layout.
     pub(crate) cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
-
-    /// model.py:266-273 + RPython `rclass.ll_issubclass` parity: callback
-    /// that decides whether `typeptr` is a subclass of `bounding_class`.
-    /// Default: `Some(default_issubclass)` — active GC subclass-range
-    /// lookup, matching `rclass.py ll_issubclass`. Mirrors the
-    /// blackhole-side resolution in `handler_goto_if_exception_mismatch`
-    /// (`blackhole.rs`).
-    pub(crate) issubclass: Option<fn(i64, i64) -> bool>,
 
     /// pyjitpl.py:2179 `self.metainterp.staticdata` — per-process
     /// static lookup tables (insns, descrs, indirectcalltargets,
@@ -3471,9 +3483,9 @@ fn walk_compile_resume_memos(
     visitor: &mut dyn FnMut(&mut GcRef),
 ) {
     for memo in memos {
-        // SAFETY: pyre is single-threaded and this walker runs from the
-        // allocation path, so the only other code that could hold the
-        // `RefCell` is the optimizer frame this walk interrupted. Going
+        // SAFETY: this walker runs from the allocation path of the compiling
+        // thread or while that thread is stopped, so the only other code that
+        // could hold the `RefCell` is the optimizer frame this walk interrupted. Going
         // through `as_ptr` rather than `borrow_mut` is what lets the
         // collector forward a pool the interrupted frame is mid-way
         // through appending to — the same escape hatch
@@ -3621,6 +3633,15 @@ fn label_minted_target_tokens(
         .collect()
 }
 
+impl<M: Clone> std::ops::Deref for MetaInterp<M> {
+    type Target = MetaInterpShared;
+
+    #[inline]
+    fn deref(&self) -> &MetaInterpShared {
+        &self.shared
+    }
+}
+
 impl<M: Clone> MetaInterp<M> {
     /// `pyjitpl.py MetaInterp.__init__(staticdata, jitdriver_sd)`: build a
     /// distinct meta-interpreter for one root or bridge attempt.
@@ -3631,18 +3652,12 @@ impl<M: Clone> MetaInterp<M> {
     /// same shared values. The backend `Arc` is cloned, matching
     /// `pyjitpl.py MetaInterp.__init__` `self.cpu = staticdata.cpu`.
     /// Everything else is constructor-fresh per-trace state.
-    pub fn new_for_attempt(&self) -> Box<Self> {
-        let mut fresh = Box::new(Self::new_shell(
-            std::sync::Arc::clone(&self.backend),
-            std::sync::Arc::clone(&self.staticdata),
-            Arc::clone(&self.cpu),
-        ));
-        fresh.result_type = self.result_type;
-        fresh.issubclass = self.issubclass;
-        fresh.guard_failure_diag_enabled = self.guard_failure_diag_enabled;
-        fresh
+    pub fn new_for_attempt(shared: &std::sync::Arc<MetaInterpShared>) -> Box<Self> {
+        Box::new(Self::new_shell(std::sync::Arc::clone(shared)))
     }
+}
 
+impl MetaInterpShared {
     /// resume.py:1314 parity: `metainterp_sd.virtualref_info` shared
     /// `VirtualRefInfo` handed to `blackhole_from_resumedata` /
     /// `consume_virtualref_info` so JIT_VIRTUAL_REF handles decode.
@@ -3662,7 +3677,9 @@ impl<M: Clone> MetaInterp<M> {
         remove_executing_token(token);
         self.staticdata.memory_manager.keep_loop_alive(token);
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// The source loop token of the bridge this MetaInterp is tracing:
     /// `pyjitpl.py MetaInterp.resumekey_original_loop_token`.
     pub fn resumekey_original_loop_token(&self) -> Option<Arc<JitCellToken>> {
@@ -3671,7 +3688,9 @@ impl<M: Clone> MetaInterp<M> {
             .or(self.compile_tracing.as_ref())
             .and_then(|c| c.resumekey_original_loop_token().cloned())
     }
+}
 
+impl MetaInterpShared {
     /// MiniMark traces `alive_loops`, every `execute_assembler` frame's
     /// `loop_token` stack local, and from each `_keepalive_jitcell_tokens`.
     /// `sources` are the `resumekey_original_loop_token` fields of the
@@ -3698,11 +3717,7 @@ impl<M: Clone> MetaInterp<M> {
         });
         // The bridge being traced holds its source loop's token as
         // `pyjitpl.py MetaInterp.resumekey_original_loop_token`, which the GC traces.
-        for token in self
-            .resumekey_original_loop_token()
-            .into_iter()
-            .chain(sources.iter().cloned())
-        {
+        for token in sources.iter().cloned() {
             if !tokens.iter().any(|seen| Arc::ptr_eq(seen, &token)) {
                 tokens.push(token);
             }
@@ -3722,7 +3737,9 @@ impl<M: Clone> MetaInterp<M> {
         }
         tokens
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Drop the throwaway `MetaInterp` `compile_and_run_once` built.
     ///
     /// pyre reuses one MetaInterp. A walk that returns without compiling or
@@ -3776,9 +3793,11 @@ impl<M: Clone> MetaInterp<M> {
     /// `NUMBERING` payload addresses. A minor moves the array until it is
     /// promoted, so this walk is not gated on the const-pool scan bit.
     pub fn walk_rd_numb_refs(&self, visitor: impl FnMut(&mut GcRef)) {
-        self.walk_rd_numb_refs_rooting(&[], visitor);
+        self.walk_rd_numb_refs_rooting(self.resumekey_original_loop_token().as_slice(), visitor);
     }
+}
 
+impl MetaInterpShared {
     /// [`Self::walk_rd_numb_refs`] that also roots `sources`, the bridge
     /// source tokens other MetaInterps hold (see `live_jitcell_tokens`).
     pub fn walk_rd_numb_refs_rooting(
@@ -3818,15 +3837,20 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Extra-root walk for in-flight resume pools, numbering cells, and
     /// `OptUnroll.finalize_short_preamble` / `TargetToken.virtual_state`
     /// ConstPtr fields that MiniMark would trace as ordinary GC fields.
     pub fn walk_rd_consts_refs(&mut self, mut visitor: impl FnMut(&mut GcRef)) {
-        self.walk_rd_consts_refs_rooting(&[], &mut visitor);
+        let source = self.resumekey_original_loop_token();
+        self.walk_rd_consts_refs_rooting(source.as_slice(), &mut visitor);
         self.walk_in_flight_compile_const_ptrs(visitor);
     }
+}
 
+impl MetaInterpShared {
     /// The published half of [`Self::walk_rd_consts_refs`]: compiled-loop
     /// pools on the shared `staticdata`, plus `sources`, the bridge source
     /// tokens other MetaInterps hold (see `live_jitcell_tokens`).
@@ -3861,9 +3885,8 @@ impl<M: Clone> MetaInterp<M> {
             if !pool.mark_visited_generation(generation) {
                 return;
             }
-            // SAFETY: pyre is single-threaded and the minor-collection
-            // walker is the only writer; concurrent readers run outside
-            // GC cycles.
+            // SAFETY: every mutator is stopped and the minor-collection
+            // walker is the only writer; readers run outside GC cycles.
             // history.py ConstPtr.value is the field; this pool is the
             // holder, so the walk writes it. ResumeGuardDescr.rd_consts is
             // a GC list of Const; a constant that no descr still names is
@@ -3946,7 +3969,9 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// In-flight compile slots on this MetaInterp. The published pools are
     /// [`Self::walk_rd_consts_refs_rooting`].
     pub fn walk_in_flight_compile_const_ptrs(&mut self, mut visitor: impl FnMut(&mut GcRef)) {
@@ -4587,7 +4612,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> crate::optimizeopt::LiveOpPublication {
         self.compile_live_op_roots.publish_tree_loop(trace)
     }
+}
 
+impl MetaInterpShared {
     #[inline]
     fn prepare_compiled_run_io() {
         io_buffer::io_buffer_discard();
@@ -4624,7 +4651,10 @@ impl<M: Clone> MetaInterp<M> {
         } else {
             self.staticdata.stats.inc_guard_failures();
         }
-        if !self.guard_failure_diag_enabled {
+        if !self
+            .guard_failure_diag_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         self.record_guard_failure_event_diag(green_key, descr);
@@ -4646,7 +4676,9 @@ impl<M: Clone> MetaInterp<M> {
         crate::guard_census_record(green_key, descr_id);
         self.staticdata.on_guard_failure(green_key, descr_id, 0);
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// jitprof.py `Profiler.count_ops(opnum, kind=Counters.OPS)`.
     ///
     /// Thin pass-through to `staticdata.profiler.count_ops`.  RPython
@@ -4702,12 +4734,12 @@ impl<M: Clone> MetaInterp<M> {
         majit_rlib::rjitlog::trace_aborted(self.jitlog_trace_id);
     }
 
-    fn new_shell(
-        backend: std::sync::Arc<BackendImpl>,
-        staticdata: std::sync::Arc<MetaInterpStaticData>,
-        cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
-    ) -> Self {
+    fn new_shell(shared: std::sync::Arc<MetaInterpShared>) -> Self {
+        let backend = std::sync::Arc::clone(&shared.backend);
+        let staticdata = std::sync::Arc::clone(&shared.staticdata);
+        let cpu = std::sync::Arc::clone(&shared.cpu);
         MetaInterp {
+            shared,
             _gc_aliased: majit_ir::GcAliased::new(),
             backend,
             portal_resume_scratch: Cell::new(Some(Box::new(
@@ -4727,23 +4759,17 @@ impl<M: Clone> MetaInterp<M> {
             pending_abort_blackhole: None,
             single_pass_compiled_key: None,
             jitlog_trace_id: 0,
-            guard_failure_diag_enabled: guardlog_enabled()
-                || crate::debug::debug_prints_configured()
-                || crate::guard_census_enabled(),
             pending_green_key: None,
             pending_vable_ptr: Cell::new(std::ptr::null()),
             vable_array_lengths: Vec::new(),
-            result_type: Type::Ref,
             force_finish_trace: false,
             partial_trace: None,
             retracing_from: None,
             exported_state: None,
             cancel_count: 0,
             last_compiled_key: None,
-            last_compiled_artifact_token: None,
             speculative_cut_owned_key: None,
             potential_retrace_position: None,
-            last_quasi_immutable_deps: Vec::new(),
             compile_snapshot_refs: Vec::new(),
             compile_short_preamble_producer: None,
             compile_target_tokens: None,
@@ -4756,7 +4782,6 @@ impl<M: Clone> MetaInterp<M> {
             pending_frontend_boxes: None,
             pending_frontend_box_types: None,
             cpu,
-            issubclass: Some(default_issubclass),
             staticdata,
             framestack: RefCell::new(crate::pyjitpl::MIFrameStack::empty()),
             free_frames_list: RefCell::new(Vec::new()),
@@ -4797,11 +4822,18 @@ impl<M: Clone> MetaInterp<M> {
     pub fn new(threshold: u32) -> Self {
         let mut sd = MetaInterpStaticData::new();
         sd.host = host_hooks();
-        let mut this = Self::new_shell(
-            Arc::new(BackendImpl::new()),
-            std::sync::Arc::new(sd),
-            crate::cpu::default_cpu(),
-        );
+        let this = Self::new_shell(std::sync::Arc::new(MetaInterpShared {
+            backend: Arc::new(BackendImpl::new()),
+            staticdata: std::sync::Arc::new(sd),
+            cpu: crate::cpu::default_cpu(),
+            issubclass: Some(default_issubclass),
+            result_type: Type::Ref,
+            guard_failure_diag_enabled: std::sync::atomic::AtomicBool::new(
+                guardlog_enabled()
+                    || crate::debug::debug_prints_configured()
+                    || crate::guard_census_enabled(),
+            ),
+        }));
         // `pyjitpl.py` `make_and_attach_done_descrs([self, cpu])` —
         // now that both sides of the pair exist, publish the
         // `MetaInterpStaticData`-side `DoneWithThisFrameDescr*` Arcs
@@ -4838,7 +4870,9 @@ impl<M: Clone> MetaInterp<M> {
         this.bind_blackhole_builder_shared_fields();
         this
     }
+}
 
+impl MetaInterpShared {
     /// `BlackholeInterpBuilder.__init__` copies `codewriter.cpu` and
     /// `setup_insns(asm.insns)` onto the builder once. `acquire_interp`
     /// copies those fields; it does not rebind them.
@@ -4865,7 +4899,9 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata.blackholeinterpbuilder.install(builder);
         self.bind_blackhole_builder_shared_fields();
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `warmspot.py` `self.metainterp_sd.finish_setup(self.codewriter)`
     /// — drive `MetaInterpStaticData::finish_setup(asm)` against the
     /// shared staticdata, mirroring the upstream lifecycle in which
@@ -4905,7 +4941,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn finish_setup_descrs(&self) {
         self.staticdata.finish_setup_descrs();
     }
+}
 
+impl MetaInterpShared {
     /// `pyjitpl.py:2273-2283 finish_setup_descrs_for_jitdrivers` —
     /// create the shared `PropagateExceptionDescr`, attach it to the
     /// cpu, and bind `propagate_exc_descr` / `portal_finishtoken` /
@@ -4918,14 +4956,12 @@ impl<M: Clone> MetaInterp<M> {
     /// `MetaInterp` without the registration plumbing.  Idempotent —
     /// re-running picks the same `Arc` by identity.
     pub fn finish_setup_descrs_for_jitdrivers(&self) {
-        let MetaInterp {
-            staticdata,
-            backend,
-            ..
-        } = self;
-        staticdata.finish_setup_descrs_for_jitdrivers(&**backend);
+        self.staticdata
+            .finish_setup_descrs_for_jitdrivers(&*self.backend);
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Narrow lifecycle hook for state-field JIT: install the canonical
     /// liveness payload from a pre-populated `Assembler` without
     /// requiring a full `CodeWriter` / `CallControl`.
@@ -4969,7 +5005,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> R {
         self.staticdata.with_jitcodes(f)
     }
+}
 
+impl MetaInterpShared {
     /// Mutable access to one `jitdrivers_sd` slot, for the install-time wiring
     /// `warmspot.py` performs on `jd`.
     pub fn jitdriver_sd_mut<R>(
@@ -5009,7 +5047,9 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata
             .with_jitdriver_sd(index, |jd| jd.virtualizable_info.is_some())
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Copy a freshly-snapshotted `all_liveness`
     /// byte stream into `staticdata.liveness_info` without re-running
     /// the full `install_canonical_liveness` insn-id seeding.
@@ -5025,7 +5065,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn sync_liveness_info(&mut self, all_liveness: &[u8]) {
         self.staticdata.liveness_info().set(all_liveness.to_vec());
     }
+}
 
+impl MetaInterpShared {
     /// Parts form of [`install_canonical_liveness`](Self::install_canonical_liveness)
     /// for a driver whose jitcode carries build-time-baked `BC_LIVE`
     /// offsets rather than a runtime-encoded `Assembler`.
@@ -5067,7 +5109,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn adopt_published_liveness(&self, published: SharedLiveness) {
         self.staticdata.set_liveness_info(published);
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Install a fresh `ActiveTraceSession` seeded with the frontend
     /// trace metadata.  Called from `force_start_tracing` /
     /// `bound_reached` / `on_back_edge_typed` and the bridge-resume
@@ -5304,6 +5348,18 @@ impl<M: Clone> MetaInterp<M> {
     /// `jd.portal_calldescr` (`warmspot.py`) and
     /// `jd.portal_finishtoken` (`pyjitpl.py`).
     pub fn set_result_type(&mut self, tp: Type) {
+        self.setup_shared().set_result_type(tp);
+    }
+}
+
+impl MetaInterpShared {
+    /// See [`MetaInterp::set_cpu`].
+    pub(crate) fn set_cpu(&mut self, cpu: std::sync::Arc<dyn crate::cpu::Cpu>) {
+        self.cpu = cpu;
+    }
+
+    /// See [`MetaInterp::set_result_type`].
+    pub(crate) fn set_result_type(&mut self, tp: Type) {
         self.result_type = tp;
         self.ensure_default_driver_sd();
         let Self {
@@ -5327,12 +5383,16 @@ impl<M: Clone> MetaInterp<M> {
         // sibling and the cpu observes the shared exc_descr.
         staticdata.finish_setup_descrs_for_jitdrivers(&**backend);
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// warmspot.py:449 — the per-driver static result_type.
     pub fn result_type(&self) -> Type {
         self.result_type
     }
+}
 
+impl MetaInterpShared {
     /// warmspot.py `make_enter_function(jd)`: `jd.warmstate =
     /// WarmEnterState(self, jd)`. Called at registration, before any
     /// `set_param(None, ...)` broadcast, so every driver sees the same
@@ -5405,9 +5465,9 @@ impl<M: Clone> MetaInterp<M> {
                 jd.warmstate.as_ref().map(std::sync::Arc::as_ptr)
             })
             .flatten()?;
-        // SAFETY: a slot keeps the state `make_enter_function` gave it for as
-        // long as `staticdata` lives: `register_jitdriver_sd_at` moves a
-        // shell's state to the descriptor that replaces it.
+        // SAFETY: `with_warmstates_kept` guards every write that can reach
+        // `jd.warmstate`, so a slot keeps the state it got for as long as
+        // `staticdata` lives.
         Some(unsafe { &*state })
     }
 
@@ -5417,7 +5477,9 @@ impl<M: Clone> MetaInterp<M> {
             f(self.warm_state_for_driver(jd_no));
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// unroll.py Optimizer and compile.py CompileData read enable_opts and
     /// pureop_historylength off `jitdriver_sd.warmstate`. Snapshot so later
     /// unroll_opt assignment does not reborrow that slot.
@@ -5510,12 +5572,16 @@ impl<M: Clone> MetaInterp<M> {
         pin.reload(live);
         self.cell_key_for_typed(jd_no, pin, live)
     }
+}
 
+impl MetaInterpShared {
     /// [`Self::warm_state_for_driver`] for a slot that can lack its state.
     pub fn warm_state_ref_for_driver(&self, jd_no: usize) -> Option<&WarmEnterState> {
         Self::installed_warmstate(&self.staticdata, jd_no)
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `warmstate.py maybe_compile_and_run` is closed over that driver's
     /// `WarmEnterState`. Production entry elects the slot from the
     /// descriptor before touching a cell.
@@ -5770,15 +5836,14 @@ impl<M: Clone> MetaInterp<M> {
         // Prefer the trace-bound `active_jitdriver_sd` (RPython
         // `self.jitdriver_sd`); fall back to scanning when an
         // init-time / test caller has not yet elected one.
-        let idx = self.resolve_active_jitdriver_sd_with_vinfo()?;
+        let idx = self.resolve_jitdriver_sd_with_vinfo(self.active_jitdriver_sd)?;
         let (info, index_of_virtualizable_i32) = self.staticdata.with_jitdriver_sd(idx, |jd| {
             (
                 jd.virtualizable_info.as_ref().map(std::sync::Arc::clone),
                 jd.index_of_virtualizable,
             )
         })?;
-        let info =
-            info.expect("resolve_active_jitdriver_sd_with_vinfo returned a slot without vinfo");
+        let info = info.expect("resolve_jitdriver_sd_with_vinfo returned a slot without vinfo");
         // pyjitpl.py:3317-3319:
         //     index = (self.jitdriver_sd.num_green_args +
         //              self.jitdriver_sd.index_of_virtualizable)
@@ -6161,7 +6226,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn set_trace_eagerness(&mut self, eagerness: u32) {
         self.for_each_warmstate(|ws| ws.set_param_trace_eagerness(eagerness));
     }
+}
 
+impl MetaInterpShared {
     /// rlib/jit.py `set_param(None, name, value)` — every `jitdriver_sd.warmstate`.
     pub fn set_param_all_drivers(&self, name: &str, value: i64) {
         self.for_each_warmstate(|ws| ws.set_param(name, value));
@@ -6178,7 +6245,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn set_param_enable_opts_all_drivers(&self, value: &str) {
         self.for_each_warmstate(|ws| ws.set_param_enable_opts(value));
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Update the green_key associated with the current trace.
     /// Called when tracing started at function entry but the loop closes
     /// at a backward jump with a different PC.
@@ -6213,7 +6282,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn set_function_threshold(&mut self, threshold: u32) {
         self.for_each_warmstate(|ws| ws.set_function_threshold(threshold));
     }
+}
 
+impl MetaInterpShared {
     /// pyjitpl.py `metainterp.staticdata.callinfocollection` accessor.
     pub fn callinfocollection(&self) -> Option<std::sync::Arc<majit_ir::CallInfoCollection>> {
         Some(self.staticdata.callinfocollection())
@@ -6256,17 +6327,19 @@ impl<M: Clone> MetaInterp<M> {
             sd_cic.register_func_name(func_addr, name.to_string());
         });
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Decay all counters to avoid stale hotness data.
     ///
     /// warmstate.py `bound_reached` calls `jitcounter.decay_all_counters`
     /// once on the process-wide `warmrunnerdesc.jitcounter`.
     pub fn decay_counters(&mut self) {
-        // Short shared-handle mutation only: `decay_all_counters` borrows the
-        // JitCounter RefCell and cannot execute Python or release the GIL.
         self.staticdata.jitcounter.decay_all_counters();
     }
+}
 
+impl MetaInterpShared {
     /// Lazily ensure a default `JitDriverStaticData` slot exists.
     ///
     /// Returns the index of the slot (always 0 for single-driver pyre).
@@ -6279,13 +6352,15 @@ impl<M: Clone> MetaInterp<M> {
     /// When the host later registers a real driver via
     /// `register_jitdriver_sd`, that driver gets index 1+ and reads
     /// continue to consult the table linearly via `iter()`.
-    pub fn ensure_default_driver_sd(&mut self) -> usize {
+    pub fn ensure_default_driver_sd(&self) -> usize {
         // `make_enter_function` pushes the shell, gives it its `warmstate`
         // and wires the descrs `_setup_once` asserts on.
         self.make_enter_function(0);
         0
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Set virtualizable info for interpreter frame virtualization.
     ///
     /// This tells the JIT how to read/write interpreter frame fields
@@ -6297,8 +6372,19 @@ impl<M: Clone> MetaInterp<M> {
     /// every registered jitdriver_sd so per-driver readers
     /// (`_do_jit_force_virtual`, `vable_*_residual_call`) see the info.
     pub fn set_virtualizable_info(&mut self, info: std::sync::Arc<VirtualizableInfo>) {
+        self.shared
+            .set_virtualizable_info(self.active_jitdriver_sd, info);
+    }
+}
+
+impl MetaInterpShared {
+    /// [`MetaInterp::set_virtualizable_info`] with the elected driver, if any.
+    pub(crate) fn set_virtualizable_info(
+        &self,
+        active: Option<usize>,
+        info: std::sync::Arc<VirtualizableInfo>,
+    ) {
         self.ensure_default_driver_sd();
-        let active = self.active_jitdriver_sd;
         // warmspot.py `jd.virtualizable_info = vinfos[VTYPEPTR]`:
         // upstream binds `virtualizable_info` to a single driver. pyre
         // reuses the same call for both init-time setup (no active
@@ -6335,31 +6421,50 @@ impl<M: Clone> MetaInterp<M> {
         // memoised blackhole projection is stale after this write.
         self.staticdata.clear_bh_jitdrivers_sd();
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Get the active virtualizable info.
     ///
     /// pyjitpl.py:3315 `vinfo = self.jitdriver_sd.virtualizable_info`.
-    /// Same slot as [`Self::resolve_active_jitdriver_sd_with_vinfo`]: an
+    /// Same slot as [`MetaInterpShared::resolve_jitdriver_sd_with_vinfo`]: an
     /// elected novable driver (`generatorentry_driver`) must not inherit
     /// a sibling's vinfo. The resolver still scans when no driver is
     /// elected (warmspot init / host-side queries).
     #[inline]
     pub fn virtualizable_info(&self) -> Option<std::sync::Arc<VirtualizableInfo>> {
-        self.resolve_active_jitdriver_sd_with_vinfo()
+        self.shared.virtualizable_info_of(self.active_jitdriver_sd)
+    }
+}
+
+impl MetaInterpShared {
+    /// The virtualizable info when no driver is elected.
+    #[inline]
+    pub fn unelected_virtualizable_info(&self) -> Option<std::sync::Arc<VirtualizableInfo>> {
+        self.virtualizable_info_of(None)
+    }
+
+    fn virtualizable_info_of(
+        &self,
+        active: Option<usize>,
+    ) -> Option<std::sync::Arc<VirtualizableInfo>> {
+        self.resolve_jitdriver_sd_with_vinfo(active)
             .and_then(|idx| {
                 self.staticdata
                     .with_jitdriver_sd(idx, |jd| jd.virtualizable_info.clone())
                     .flatten()
             })
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// [`Self::virtualizable_info`] without the `Arc` clone: the
     /// `VirtualizableInfo` stays owned by the driver's
     /// `JitDriverStaticData.virtualizable_info` in `staticdata`.
     /// Null when the resolved driver has none.
     #[inline]
     pub(crate) fn virtualizable_info_ptr(&self) -> *const VirtualizableInfo {
-        self.resolve_active_jitdriver_sd_with_vinfo()
+        self.resolve_jitdriver_sd_with_vinfo(self.active_jitdriver_sd)
             .and_then(|idx| {
                 self.staticdata
                     .with_jitdriver_sd(idx, |jd| {
@@ -6401,7 +6506,9 @@ impl<M: Clone> MetaInterp<M> {
                 .or_else(|| if jds.is_empty() { None } else { Some(0) })
         })
     }
+}
 
+impl MetaInterpShared {
     /// Resolve the slot index of the JitDriver that should be treated
     /// as `self.jitdriver_sd` (pyjitpl.py:2411) for callers that need
     /// `virtualizable_info` and the related metadata together.
@@ -6423,8 +6530,8 @@ impl<M: Clone> MetaInterp<M> {
     /// Once one does (pyre: jd0, which replaces the placeholder at slot 0), a
     /// later registered driver that carries none is genuinely novable (pyre:
     /// jd1 at slot 1) and gets `None`.
-    fn resolve_active_jitdriver_sd_with_vinfo(&self) -> Option<usize> {
-        if let Some(idx) = self.active_jitdriver_sd {
+    fn resolve_jitdriver_sd_with_vinfo(&self, active: Option<usize>) -> Option<usize> {
+        if let Some(idx) = active {
             if self
                 .staticdata
                 .with_jitdriver_sd(idx, |jd| jd.virtualizable_info.is_some())
@@ -6445,7 +6552,9 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata
             .with_jitdrivers_sd(|jds| jds.iter().position(|jd| jd.virtualizable_info.is_some()))
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// The active driver's
     /// [`crate::jitdriver::JitDriverStaticData::frame_value_count_fn`] override,
     /// for the backend's `-live-` resume decode.
@@ -6610,27 +6719,41 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata.set_string_constant_alloc(alloc);
     }
 
+    /// The shared state, while no other MetaInterp holds it.
+    fn setup_shared(&mut self) -> &mut MetaInterpShared {
+        std::sync::Arc::get_mut(&mut self.shared)
+            .expect("the shared MetaInterp state is written before the first attempt")
+    }
+
     /// `llmodel.py bh_classof` — override the default backend `Cpu`
     /// impl's class read by wrapping a bare `fn(i64) -> i64` hook.  The
     /// default reads the first word at offset 0 (typeptr).
     /// Callers with a richer backend can install via the underlying
     /// `cpu` field directly.
     pub fn set_bh_classof(&mut self, f: fn(i64) -> i64) {
-        self.cpu = crate::cpu::cpu_from_bh_classof_fn(f);
+        self.set_cpu(crate::cpu::cpu_from_bh_classof_fn(f));
     }
 
     /// Install a full `Cpu` trait object (model.py `AbstractCPU`).
     /// Future ports use this to attach backend services beyond
     /// `cls_of_box`.
     pub fn set_cpu(&mut self, cpu: std::sync::Arc<dyn crate::cpu::Cpu>) {
+        self.setup_shared().set_cpu(std::sync::Arc::clone(&cpu));
         self.cpu = cpu;
+    }
+
+    /// `pyjitpl.py MetaInterp.__init__` `self.staticdata = staticdata`, for a
+    /// fixture that prepares its own.
+    pub fn set_staticdata(&mut self, staticdata: std::sync::Arc<MetaInterpStaticData>) {
+        self.setup_shared().staticdata = std::sync::Arc::clone(&staticdata);
+        self.staticdata = staticdata;
     }
 
     /// model.py:266-273 + RPython `rclass.ll_issubclass` — override the
     /// default subclass test.  The default reads the active GC subclass
     /// range table, falling back to exact-match only in standalone fixtures.
     pub fn set_issubclass(&mut self, f: fn(i64, i64) -> bool) {
-        self.issubclass = Some(f);
+        self.setup_shared().issubclass = Some(f);
     }
 
     /// Set a callback for loop compilation events.
@@ -6648,10 +6771,12 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_compile_bridge = Some(std::sync::Arc::new(f)));
     }
+}
 
+impl MetaInterpShared {
     /// Set a callback for guard failure events.
     /// `f` receives `(green_key, descr_id, count)`.
-    pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + Sync + 'static) {
+    pub fn set_on_guard_failure(&self, f: impl Fn(u64, usize, u32) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_guard_failure = Some(std::sync::Arc::new(f)));
         self.enable_guard_failure_diag();
@@ -6659,10 +6784,13 @@ impl<M: Clone> MetaInterp<M> {
 
     /// Open the `record_guard_failure_event` gate for the shared
     /// `on_guard_failure` hook.
-    pub(crate) fn enable_guard_failure_diag(&mut self) {
-        self.guard_failure_diag_enabled = true;
+    pub(crate) fn enable_guard_failure_diag(&self) {
+        self.guard_failure_diag_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Set a callback fired immediately before a call enters compiled code.
     /// `f` receives `(green_key, target_pc)`.
     pub fn set_on_compiled_entry(&mut self, f: impl Fn(u64, usize) + Send + Sync + 'static) {
@@ -6681,14 +6809,18 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_trace_abort = Some(std::sync::Arc::new(f)));
     }
+}
 
+impl MetaInterpShared {
     /// Install a `rpython/rlib/jit.py` `JitHookInterface` on the shared
     /// staticdata hook table.
-    pub fn set_jit_hook_interface(&mut self, iface: std::sync::Arc<dyn JitHookInterface>) {
+    pub fn set_jit_hook_interface(&self, iface: std::sync::Arc<dyn JitHookInterface>) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.jit_hook_iface = Some(iface));
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Build hook-facing op wrappers (`wrap_oplist` input in
     /// `pypy/module/pypyjit/interp_resop.py`). Called only when
     /// `are_jit_hooks_enabled()` is true.
@@ -7016,12 +7148,16 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_compile_error = Some(std::sync::Arc::new(f)));
     }
+}
 
+impl MetaInterpShared {
     pub(crate) fn has_on_compiled_entry(&self) -> bool {
         self.staticdata
             .with_hooks(|hooks| hooks.on_compiled_entry.is_some())
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     pub(crate) fn fire_on_compiled_entry(&self, green_key: u64, target_pc: usize) {
         self.staticdata.on_compiled_entry(green_key, target_pc);
     }
@@ -7038,7 +7174,9 @@ impl<M: Clone> MetaInterp<M> {
     fn raise_next_global_opref(&self, value: u32) {
         self.staticdata.raise_next_global_opref(value);
     }
+}
 
+impl MetaInterpShared {
     /// Return a snapshot of the cumulative JIT compilation statistics.
     ///
     /// Counters that map to a `Counters.*` id (OPS, RECORDED_OPS, NV*,
@@ -7067,7 +7205,9 @@ impl<M: Clone> MetaInterp<M> {
             internal_compile_panics: self.staticdata.internal_compile_panics(),
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Check a back-edge: is this location hot enough to trace or run?
     ///
     /// `green_key` identifies the loop header (e.g., PC).
@@ -7099,7 +7239,6 @@ impl<M: Clone> MetaInterp<M> {
     fn prepare_trace_start_runtime(&mut self) {
         self.drop_undriven_abort_blackhole();
         self.last_compiled_key = None;
-        self.last_compiled_artifact_token = None;
         // pyjitpl.py `compile_and_run_once` body, line-by-line:
         //   debug_start('jit-tracing')                  # OUTER open
         //   self.staticdata._setup_once()
@@ -7160,7 +7299,9 @@ impl<M: Clone> MetaInterp<M> {
         self.warm_state_for_driver(jd_no)
             .preserve_nested_overflow(hash);
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py bound_reached` steps 1-3 on this driver's warm state.
     pub fn bound_reached_prelude(
         &self,
@@ -7205,7 +7346,9 @@ impl<M: Clone> MetaInterp<M> {
         self.warm_state_for_driver(jd_no)
             .bound_reached_after_confirm()
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `warmstate.py bound_reached` steps 4-5: install the cell if needed
     /// and mark `JC_TRACING | JC_TRACING_OCCURRED`. Confirm, decay, and
     /// stack ran in [`Self::bound_reached_prelude`].
@@ -7406,7 +7549,7 @@ impl<M: Clone> MetaInterp<M> {
     ) -> bool {
         let jd_no = self.entry_warm_jd(None);
         let warm_state = self.warm_state_for_driver(jd_no);
-        match Self::with_typed_decision_key(green_key, code_slot, pc, |key, pin| {
+        match MetaInterpShared::with_typed_decision_key(green_key, code_slot, pc, |key, pin| {
             let mut live = pin.live_clone(key);
             warm_state.should_trace_function_entry_for_key(pin, &mut live)
         }) {
@@ -7685,7 +7828,7 @@ pub(crate) enum GreensWithoutGreenargs {
     Empty,
 }
 
-impl<M: Clone> MetaInterp<M> {
+impl MetaInterpShared {
     /// Run `f` with the typed greenkey `[next_instr, is_being_profiled,
     /// pycode]` that matches `warmstate.py make_green_key`.
     ///
@@ -7727,7 +7870,9 @@ impl<M: Clone> MetaInterp<M> {
         );
         Some(f(&key, &pin))
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `warmstate.py bound_reached` steps 4-5: mark the matched cell, or
     /// `JitCell(*greenargs)` + `install_new_cell` on a miss with greens.
     /// `None` when another thread is tracing from that cell.
@@ -7856,9 +8001,12 @@ impl<M: Clone> MetaInterp<M> {
         code_slot: usize,
         target_pc: usize,
     ) -> GreensWithoutGreenargs {
-        if let Some(key) =
-            Self::with_typed_decision_key(green_key, code_slot, target_pc, |key, _pin| key.clone())
-        {
+        if let Some(key) = MetaInterpShared::with_typed_decision_key(
+            green_key,
+            code_slot,
+            target_pc,
+            |key, _pin| key.clone(),
+        ) {
             return GreensWithoutGreenargs::Portal(key);
         }
         let types = self
@@ -8340,7 +8488,7 @@ impl<M: Clone> MetaInterp<M> {
             let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
             pin.reload(&mut live);
             let red_arg_types = jd.red_arg_types_as_ir_types();
-            let warm_state = Self::jd_warmstate(staticdata, jd_index);
+            let warm_state = MetaInterpShared::jd_warmstate(staticdata, jd_index);
             pin.reload(&mut live);
             let hash = live.get_uhash();
             pin.reload(&mut live);
@@ -8411,7 +8559,7 @@ impl<M: Clone> MetaInterp<M> {
             // one: `decide_recursive_inline` exists to keep this decision and
             // that resolver from drifting, which they would if one asked the
             // celltable about a cell the other never looked at.
-            let mut warm_state = Self::jd_warmstate(staticdata, jd_index);
+            let warm_state = MetaInterpShared::jd_warmstate(staticdata, jd_index);
             let pin = crate::warmstate::GreenRefPin::pin_slices(green_values, &spec);
             let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
             pin.reload(&mut live);
@@ -9968,7 +10116,43 @@ impl<M: Clone> MetaInterp<M> {
         outcome
     }
 
+    /// Enter the part of a compilation that one thread does at a time.
+    ///
+    /// `compile.py` optimizes a trace, assembles it, records its dependencies
+    /// and attaches it to its cell under the GIL. The optimizer reads and
+    /// extends what earlier compilations left on their tokens (`virtual_state`,
+    /// `short_preamble`, `target_tokens`, `retraced_count`), and the backend
+    /// takes its lock once per call, so the whole of it is exclusive here.
+    /// Tracing is not. A thread can enter again: `compile_loop` falls back to
+    /// `compile_retrace`.
+    ///
+    /// Waiting is a safepoint. `closing_args` are the boxes the caller has not
+    /// put into the trace yet; their constants stay rooted meanwhile.
+    fn lock_compilation(
+        &mut self,
+        closing_args: impl FnOnce(&CompileArena) -> Vec<Operand>,
+    ) -> parking_lot::ReentrantMutexGuard<'static, ()> {
+        use crate::compiler_owned::COMPILING;
+        if let Some(guard) = COMPILING.try_lock() {
+            crate::compiler_owned::drop_released();
+            return guard;
+        }
+        let arena = CompileArena::new();
+        let closing = vec![majit_ir::OpRc::new(Op::new(
+            OpCode::Jump,
+            &closing_args(&arena),
+        ))];
+        let _live = self.publish_live_ops(&closing);
+        let guard = {
+            let _blocked = majit_gc::gc_sync::before_external_block();
+            COMPILING.lock()
+        };
+        crate::compiler_owned::drop_released();
+        guard
+    }
+
     fn compile_loop_body(&mut self, jump_args: &[Operand]) -> CompileOutcome {
+        let _compiling = self.lock_compilation(|_| jump_args.to_vec());
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
             &mut self.compile_snapshot_refs,
             &mut self.compile_short_preamble_producer,
@@ -10883,7 +11067,6 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         let _ops_live = self.publish_live_ops(&optimized_ops);
-        self.last_quasi_immutable_deps = quasi_immutable_deps;
         // `compile.py` `compile_loop` holds the optimized op list on the
         // compiling frame until `send_loop_to_backend`. Numbered-guard
         // descrs live on these ops, not on the source `TreeLoop`.
@@ -11394,7 +11577,6 @@ impl<M: Clone> MetaInterp<M> {
         };
         match compile_result {
             Ok(asminfo) => {
-                self.last_compiled_artifact_token = Some(token.clone());
                 // compile.py `store_hash`: assign jitcounter hashes.
                 self.assign_guard_hashes(&compiled_ops);
                 // `compile.py` `send_loop_to_backend` runs `after_compile`
@@ -11415,7 +11597,7 @@ impl<M: Clone> MetaInterp<M> {
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge — record this loop's
                 // CALL_ASSEMBLER / JUMP keepalive targets.
-                self.record_loop_or_bridge(&token, &compiled_ops);
+                self.record_loop_or_bridge(&token, &compiled_ops, &quasi_immutable_deps);
                 if crate::majit_log_enabled() {
                     eprintln!(
                         "[jit] compiled loop at key={}, num_inputs={}",
@@ -11572,7 +11754,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// pyjitpl.py:2389 attribute access — `self.partial_trace`.
     pub fn partial_trace(&self) -> Option<&PartialTrace> {
-        self.partial_trace.as_ref()
+        self.partial_trace.as_deref()
     }
 
     /// See `Self::keep_tracing_after_close`. Read-and-clear: the answer is
@@ -11831,6 +12013,7 @@ impl<M: Clone> MetaInterp<M> {
         // Only this call's own give-up decides the reason the caller accounts.
         self.pending_abort_reason.set(None);
         self.remember_compiled_graph_write();
+        let _compiling = self.lock_compilation(|_| finish_args.to_vec());
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
             &mut self.compile_snapshot_refs,
             &mut self.compile_short_preamble_producer,
@@ -12146,17 +12329,20 @@ impl<M: Clone> MetaInterp<M> {
                 ops.len()
             );
         }
-        self.partial_trace = Some(PartialTrace {
-            ops,
-            inputargs,
-            arena: Rc::clone(&exported_state.arena),
-        });
+        self.partial_trace = Some(
+            PartialTrace {
+                ops,
+                inputargs,
+                arena: Rc::clone(&exported_state.arena),
+            }
+            .into(),
+        );
         // pyjitpl.py:2410: self.retracing_from = self.potential_retrace_position
         self.retracing_from = self.potential_retrace_position;
         if !exported_state.has_shadow_roots() {
             exported_state.root_all_gcrefs();
         }
-        self.exported_state = Some(exported_state);
+        self.exported_state = Some(exported_state.into());
         // pyjitpl.py:2418: self.heapcache.reset()
         if let Some(ctx) = self.tracing.as_mut() {
             ctx.heap_cache_mut().reset();
@@ -12181,6 +12367,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py compile_retrace does not pass jd_name.
         self.jitlog_start_new_trace(true, descr_id, "");
         let mut jitlog_guard = JitlogAbortGuard::arm(self.jitlog_trace_id);
+        let _compiling = self.lock_compilation(|_| jump_args.to_vec());
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
             &mut self.compile_snapshot_refs,
             &mut self.compile_short_preamble_producer,
@@ -12238,7 +12425,7 @@ impl<M: Clone> MetaInterp<M> {
             (green_key, token)
         };
         let partial = match self.partial_trace.take() {
-            Some(p) => p,
+            Some(p) => p.into_inner(),
             None => {
                 self.pending_hook_greenkey = None;
                 return false;
@@ -12246,12 +12433,12 @@ impl<M: Clone> MetaInterp<M> {
         };
         let _partial_live = self.publish_live_ops(&partial.ops);
         let mut start_state = match self.exported_state.take() {
-            Some(s) => s,
+            Some(s) => s.into_inner(),
             None => {
                 // `compile_retrace` returning None leaves `partial_trace` on
                 // the metainterp (`reached_loop_header` keeps tracing).
                 drop(_partial_live);
-                self.partial_trace = Some(partial);
+                self.partial_trace = Some(partial.into());
                 self.pending_hook_greenkey = None;
                 return false;
             }
@@ -12663,7 +12850,7 @@ impl<M: Clone> MetaInterp<M> {
                 // `reached_loop_header` keeps `partial_trace` and
                 // `retracing_from` when `compile_retrace` returns None.
                 drop(_partial_live);
-                self.partial_trace = Some(partial);
+                self.partial_trace = Some(partial.into());
                 self.retracing_from = retracing_from_kept;
                 return false;
             }
@@ -12910,7 +13097,6 @@ impl<M: Clone> MetaInterp<M> {
         };
         match compile_result {
             Ok(asminfo) => {
-                self.last_compiled_artifact_token = Some(token.clone());
                 self.assign_guard_hashes(&combined_ops);
                 let typed_greenkey = self.pending_hook_greenkey.take();
                 self.emit_after_compile_hook(
@@ -12937,7 +13123,7 @@ impl<M: Clone> MetaInterp<M> {
                 }
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
-                self.record_loop_or_bridge(&token, &combined_ops);
+                self.record_loop_or_bridge(&token, &combined_ops, &quasi_immutable_deps);
                 if crate::majit_log_enabled() {
                     eprintln!(
                         "[jit] compiled retrace at key={}, num_inputs={}",
@@ -12990,7 +13176,6 @@ impl<M: Clone> MetaInterp<M> {
 
                 self.staticdata
                     .on_compile_loop(green_key, 0, num_combined_ops, &opcodes_after);
-                self.last_quasi_immutable_deps = quasi_immutable_deps;
                 jitlog_guard.disarm();
                 true
             }
@@ -13165,7 +13350,6 @@ impl<M: Clone> MetaInterp<M> {
                     (fail_descr as *const dyn majit_ir::FailDescr).cast::<()>() as u64,
                     info.code_addr as u64,
                 );
-                self.last_compiled_artifact_token = Some(source_jct.clone());
                 // compile.py `store_hash` for bridge guards.
                 self.assign_guard_hashes(&combined_ops);
                 self.emit_after_compile_bridge_hook(
@@ -13193,7 +13377,6 @@ impl<M: Clone> MetaInterp<M> {
                 // procedure token this retrace specializes, the same one
                 // `unroll_opt.retraced_count` was seeded from.
                 loop_jitcell_token.set_retraced_count(unroll_opt.retraced_count);
-                self.last_quasi_immutable_deps = quasi_immutable_deps;
                 // compile.py `record_loop_or_bridge(metainterp.staticdata,
                 // new_loop)` with `new_loop.original_jitcell_token` = the
                 // source JCT (compile.py:801), so every bridge-internal
@@ -13201,7 +13384,7 @@ impl<M: Clone> MetaInterp<M> {
                 drop(_combined_live);
                 let combined_ops = combined_ops;
                 let _combined_live = self.publish_live_ops(&combined_ops);
-                self.record_loop_or_bridge(&source_jct, &combined_ops);
+                self.record_loop_or_bridge(&source_jct, &combined_ops, &quasi_immutable_deps);
                 self.staticdata.stats.inc_retraces_compiled();
                 if crate::majit_log_enabled() {
                     eprintln!(
@@ -13615,6 +13798,13 @@ impl<M: Clone> MetaInterp<M> {
         // closes `type_info_group` at translation; close before that read.
         majit_gc::ensure_type_registry_closed();
         self.remember_compiled_graph_write();
+        let _compiling = self.lock_compilation(|arena| {
+            finish_args
+                .iter()
+                .filter(|arg| arg.is_constant())
+                .map(|&arg| Operand::from_opref_in(arg, arena))
+                .collect()
+        });
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
             &mut self.compile_snapshot_refs,
             &mut self.compile_short_preamble_producer,
@@ -13917,9 +14107,8 @@ impl<M: Clone> MetaInterp<M> {
         let opcodes_after: Vec<OpCode> = optimized_ops.iter().map(|op| op.opcode).collect();
         // optimizer.py:557 self.resumedata_memo.update_counters(profiler)
         optimizer.update_counters(&self.staticdata.profiler);
-        // RPython compile.py:234 parity: transfer quasi-immutable deps
-        // from optimizer to MetaInterp for post-compile watcher registration.
-        self.last_quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
+        // compile.py `loop.quasi_immutable_deps = info.quasi_immutable_deps`.
+        let quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
 
         // compile.py vectorization runs in `compile_loop` (the
         // unrolled-loop path, `compile_loop_body`), not on the FINISH
@@ -14071,7 +14260,6 @@ impl<M: Clone> MetaInterp<M> {
         let compile_time = Instant::now().saturating_duration_since(compile_start);
         match compile_loop_result {
             Ok(asminfo) => {
-                self.last_compiled_artifact_token = Some(token.clone());
                 self.assign_guard_hashes(&optimized_ops);
                 let typed_greenkey = self.pending_hook_greenkey.take();
                 self.emit_after_compile_hook(
@@ -14086,7 +14274,7 @@ impl<M: Clone> MetaInterp<M> {
                 );
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
-                self.record_loop_or_bridge(&token, &optimized_ops);
+                self.record_loop_or_bridge(&token, &optimized_ops, &quasi_immutable_deps);
                 self.take_back_all_descrs(std::mem::take(&mut optimizer.all_descrs));
                 // Box identity: see compile_loop site.
                 self.raise_next_global_opref(compute_next_global_opref(&inputargs, &optimized_ops));
@@ -14189,6 +14377,7 @@ impl<M: Clone> MetaInterp<M> {
         // Segmented loops optimize here without `compile_loop`.
         // `gctypelayout.py encode_type_shapes_now` closes at translation.
         majit_gc::ensure_type_registry_closed();
+        let _compiling = self.lock_compilation(|_| Vec::new());
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
             &mut self.compile_snapshot_refs,
             &mut self.compile_short_preamble_producer,
@@ -14382,7 +14571,7 @@ impl<M: Clone> MetaInterp<M> {
 
         // optimizer.py:557 self.resumedata_memo.update_counters(profiler)
         optimizer.update_counters(&self.staticdata.profiler);
-        self.last_quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
+        let quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
 
         let num_ops_after = optimized_ops.len();
         let opcodes_after: Vec<OpCode> = optimized_ops.iter().map(|op| op.opcode).collect();
@@ -14547,8 +14736,7 @@ impl<M: Clone> MetaInterp<M> {
             Ok(asminfo) => {
                 // compile.py `record_loop_or_bridge` registers every
                 // dependency against the owning token published by this compile.
-                self.last_compiled_artifact_token = Some(token.clone());
-                if !self.last_quasi_immutable_deps.is_empty() {
+                if !quasi_immutable_deps.is_empty() {
                     crate::mc_diag_bump(75);
                 }
                 self.assign_guard_hashes(&compiled_ops);
@@ -14565,7 +14753,7 @@ impl<M: Clone> MetaInterp<M> {
                 );
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
-                self.record_loop_or_bridge(&token, &compiled_ops);
+                self.record_loop_or_bridge(&token, &compiled_ops, &quasi_immutable_deps);
                 self.take_back_all_descrs(std::mem::take(&mut optimizer.all_descrs));
                 // Box identity: see compile_loop site.
                 self.raise_next_global_opref(compute_next_global_opref(&inputargs, &compiled_ops));
@@ -14636,8 +14824,7 @@ impl<M: Clone> MetaInterp<M> {
         // `target_token.targeting_jitcell_token` from `compile.compile_simple_loop`
         // to `warmstate.attach_procedure_to_interp`. pyre's `compile_simple_loop`
         // returns that minted `JitCellToken` (its `target_tokens` hold the new
-        // TargetToken). `compile.py send_loop_to_backend` still records the
-        // same token on `last_compiled_artifact_token` for other readers.
+        // TargetToken).
         let jd_no = self.active_jitdriver_sd.unwrap_or(0);
         // `warmstate.py attach_procedure_to_interp` redirect+record_jump_to chain
         // routed through MetaInterp's caller-side helper.
@@ -14745,7 +14932,9 @@ impl<M: Clone> MetaInterp<M> {
     ) {
         self.maybe_compile_and_run_step_on_driver(0, resolved, code_slot, pc, Some(greenargs), reds)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` `confirm_enter_jit(*args)` for
     /// this invocation. Preference: this invocation's greens (explicit
     /// `greenargs` / live pin / typed decision key); an empty
@@ -14841,7 +15030,9 @@ impl<M: Clone> MetaInterp<M> {
             (crate::warmstate::HotResult::NotHot, step.1, None)
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// The function-entry door's whole answer, from one walk of the cell chain
     /// — see [`crate::warmstate::WarmEnterState::function_entry_step`].
     ///
@@ -14857,7 +15048,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> crate::warmstate::FunctionEntryStep {
         self.function_entry_step_on_driver(0, resolved, code_slot, pc, Some(greenargs), reds)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` with
     /// `increment_function_threshold`, bound on that driver's WarmEnterState.
     pub fn function_entry_step_on_driver(
@@ -14896,7 +15089,9 @@ impl<M: Clone> MetaInterp<M> {
             crate::warmstate::FunctionEntryStep::NotHot
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Merge-point pc of the cell `cell_key` on driver `jd_no`.
     ///
     /// `warmstate.py` `JitCell` / `make_jitcell_subclass` stores the greenargs
@@ -14998,17 +15193,6 @@ impl<M: Clone> MetaInterp<M> {
         self.last_compiled_key
     }
 
-    /// Owning loop token of the last successful loop/bridge artifact.
-    pub fn last_compiled_artifact_token(&self) -> Option<Arc<JitCellToken>> {
-        self.last_compiled_artifact_token.clone()
-    }
-
-    /// The token names the artifact owner this compilation published, so a new
-    /// compilation attempt starts without one.
-    pub fn clear_last_compiled_artifact_token(&mut self) {
-        self.last_compiled_artifact_token = None;
-    }
-
     /// Whether the loop's own closing JUMP fills a slot the LABEL declares as
     /// a box with a constant, which makes the LABEL a specialized entry.
     ///
@@ -15089,7 +15273,7 @@ impl<M: Clone> MetaInterp<M> {
         // driver 0, not leftover active_jitdriver_sd.
         let token = self.get_procedure_token_on_driver(0, green_key)?;
 
-        Self::prepare_compiled_run_io();
+        MetaInterpShared::prepare_compiled_run_io();
         self.enter_execute(&token);
         let frame = self.backend.execute_token_ints(&token, live_values);
         self.leave_execute(&token);
@@ -15111,7 +15295,7 @@ impl<M: Clone> MetaInterp<M> {
             let grabbed = self.backend.grab_exc_value(&frame);
             grabbed.0 as i64
         }) {
-            Self::finish_compiled_run_io();
+            MetaInterpShared::finish_compiled_run_io();
             return Some(CompileResult {
                 typed_values: ExitValues::from_vec(vec![Value::Ref(GcRef(exc as usize))]),
                 descr_arc: Some(descr_arc),
@@ -15135,7 +15319,7 @@ impl<M: Clone> MetaInterp<M> {
         // (bridge-into-B while running A) read that stamp lock-free.
         // `pyjitpl.py` reads `resumedescr.rd_loop_token` the same way.
         let rd_loop_token = majit_backend::descr_owning_green_key(descr);
-        Self::finish_compiled_run_io();
+        MetaInterpShared::finish_compiled_run_io();
 
         if !is_finish && let Some(fd) = descr_arc.as_fail_descr() {
             self.record_guard_failure_event(green_key, fd, fd.is_back_edge_poll());
@@ -15146,7 +15330,7 @@ impl<M: Clone> MetaInterp<M> {
         // and `fail_index == u32::MAX`. RPython dispatches them on identity;
         // `compile.py AbstractResumeGuardDescr.handle_fail` reads the failing
         // descr itself.
-        let typed_values = Self::decode_exit_slots(&self.backend, &frame, exit_types);
+        let typed_values = MetaInterpShared::decode_exit_slots(&self.backend, &frame, exit_types);
         let savedata = self.backend.get_savedata_ref(&frame);
         // pyjitpl.py raise_if_successful: exc_class = ptr2int(exception_obj.typeptr)
         let exc_value_ref = self.backend.grab_exc_value(&frame);
@@ -15198,7 +15382,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> Option<CompileResult> {
         self.run_compiled_detailed_with_values_on_driver(0, green_key, live_values, dispatch_key)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` on that driver's cell.
     pub fn run_compiled_detailed_with_values_on_driver(
         &self,
@@ -15729,7 +15915,9 @@ impl<M: Clone> MetaInterp<M> {
             err => err,
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Invalidate a compiled loop (e.g., due to GUARD_NOT_INVALIDATED).
     ///
     /// Marks the loop token as invalidated. Subsequent executions of the
@@ -15741,7 +15929,9 @@ impl<M: Clone> MetaInterp<M> {
         let jd_no = self.active_jitdriver_sd.unwrap_or(0);
         self.invalidate_loop_on_driver(jd_no, green_key);
     }
+}
 
+impl MetaInterpShared {
     /// `cpu.invalidate_loop` on the token filed on that driver's
     /// `WarmEnterState` (`warmstate.py get_procedure_token`).
     pub fn invalidate_loop_on_driver(&self, jd_no: usize, green_key: u64) {
@@ -15755,7 +15945,9 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// rpython/rlib/rstack.py `stack_almost_full` — delegates to
     /// the interpreter-registered hook (see [`host_hooks`]) which reads
     /// `PYRE_STACKTOOBIG.stack_end` / `stack_length` and tracks
@@ -15771,7 +15963,9 @@ impl<M: Clone> MetaInterp<M> {
         }
         crate::stack_almost_full()
     }
+}
 
+impl MetaInterpShared {
     /// `memmgr.py` `release_all_loops` via `jit_hooks.stats_memmgr_release_all`
     /// on the one `warmrunnerdesc.memory_manager`, which every
     /// `jitdriver_sd.warmstate` shares.
@@ -15788,7 +15982,9 @@ impl<M: Clone> MetaInterp<M> {
         let memory_manager = &self.staticdata.memory_manager;
         memory_manager.release_all_loops();
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `pyjitpl.py MetaInterpStaticData.try_to_free_some_loops`:
     /// `warmrunnerdesc.memory_manager.next_generation()`. `LoopToken.__del__`
     /// (`memmgr.py`) runs `cpu.free_loop_and_bridges`; here
@@ -15892,7 +16088,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn get_procedure_token(&self, green_key: u64) -> Option<std::sync::Arc<JitCellToken>> {
         self.get_procedure_token_on_driver(self.active_jitdriver_sd.unwrap_or(0), green_key)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` reads the cell on that
     /// driver's `WarmEnterState`, not leftover `active_jitdriver_sd`.
     pub fn get_procedure_token_on_driver(
@@ -15903,7 +16101,9 @@ impl<M: Clone> MetaInterp<M> {
         self.warm_state_ref_for_driver(jd_no)
             .and_then(|warm| warm.get_procedure_token(green_key))
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Typed twin of [`Self::get_procedure_token`] —
     /// `JitCell.get_jit_cell_at_key` on the compiling driver's warmstate.
     fn get_procedure_token_for_key(
@@ -15929,7 +16129,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn get_loop_token(&self, green_key: u64) -> Option<Arc<JitCellToken>> {
         self.get_loop_token_on_driver(0, green_key)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py get_assembler_token` reads that driver's cell table.
     pub fn get_loop_token_on_driver(
         &self,
@@ -15939,7 +16141,9 @@ impl<M: Clone> MetaInterp<M> {
         self.warm_state_ref_for_driver(jd_no)
             .and_then(|warm| warm.get_compiled(green_key))
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `JitCell.is_compiled`: a procedure token that is not the
     /// `compile_tmp_callback` temporary (`JC_TEMPORARY`).
     pub fn jitcell_is_compiled(&self, green_key: u64) -> bool {
@@ -15977,7 +16181,12 @@ impl<M: Clone> MetaInterp<M> {
     /// Each branch below cites its upstream line and, where pyre cannot
     /// yet match RPython 1:1, names the blocker that gates
     /// convergence.
-    fn record_loop_or_bridge(&self, original: &Arc<JitCellToken>, ops: &[majit_ir::OpRc]) {
+    fn record_loop_or_bridge(
+        &self,
+        original: &Arc<JitCellToken>,
+        ops: &[majit_ir::OpRc],
+        quasi_immutable_deps: &[std::sync::Arc<dyn majit_ir::QuasiImmutHandle>],
+    ) {
         // `compile.py` `assert original_jitcell_token.generation > 0`.
         debug_assert!(
             original
@@ -16131,20 +16340,21 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
 
-        // `compile.py:204-207` quasi-immutable_deps register_loop_token.
+        // `compile.py record_loop_or_bridge`: "record this looptoken on the
+        // QuasiImmut used in the code". It comes before the token is attached
+        // to its cell. A write that got in since the optimizer's
+        // `is_still_valid_for` has emptied the instance's list, and the
+        // registration then invalidates the token.
         //
-        // The walk itself is `pyre/pyre-jit/src/eval.rs::
-        // register_quasi_immutable_deps`, called at the post-compile sites that
-        // follow `compile_loop` / `compile_bridge` — the same call-graph depth
-        // as `compile.py:204-207`.  What keeps it out of this method is no
-        // longer the dependency type (each entry is a
-        // `majit_ir::QuasiImmutHandle`, which this crate can name) but
-        // upstream's `wref`: the concrete interpreter-side registration call
-        // lives in pyre-jit while the metainterp publishes the exact owning
-        // JitCellToken through `last_compiled_artifact_token`.
-        // `last_quasi_immutable_deps` is the pyre-side analog
-        // of `loop.quasi_immutable_deps`, populated in this file from
-        // `optimizer.quasi_immutable_deps` and drained by that walk.
+        // The registry upgrades its weak reference on the thread that writes
+        // the field, so it holds the token's invalidation projection: the last
+        // reference to the token itself frees the loop's code.
+        if !quasi_immutable_deps.is_empty() {
+            let wref: Arc<dyn majit_ir::QuasiImmutLoopToken> = original.quasi_immut_handle();
+            for qmut in quasi_immutable_deps {
+                qmut.register_loop_token(&wref);
+            }
+        }
 
         // `compile.py` `loop.original_jitcell_token = None`.
         //
@@ -16199,7 +16409,9 @@ impl<M: Clone> MetaInterp<M> {
         // not reuse it.
         self.entry_procedure_token_on_driver(0, green_key)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` on that driver's WarmEnterState.
     pub fn entry_procedure_token_on_driver(
         &self,
@@ -16209,7 +16421,9 @@ impl<M: Clone> MetaInterp<M> {
         self.get_procedure_token_on_driver(jd_no, green_key)
             .filter(|token| token.has_compiled_code())
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// [`Self::resolve_cell_key`] and [`Self::entry_procedure_token`] from one
     /// walk of the cell chain, reporting the key it resolved beside the token.
     ///
@@ -16233,7 +16447,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> (u64, Option<std::sync::Arc<JitCellToken>>) {
         self.resolved_entry_procedure_token_on_driver(0, green_key_hash, greenargs)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` token read on that driver's
     /// cell table. Production pypyjit lookup is driver 0.
     ///
@@ -16251,7 +16467,9 @@ impl<M: Clone> MetaInterp<M> {
         let (cell_key, token) = warm.resolved_cell_procedure_token(green_key_hash, greenargs);
         (cell_key, token.filter(|token| token.has_compiled_code()))
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// [`Self::has_compiled_loop`] with both flag reads removed, for pricing
     /// the refcount pair alone. See `WarmState::probe_cell_token_upgrades` --
     /// a cost probe, never a decision.
@@ -16283,7 +16501,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn has_compiled_loop_for_key(&self, key: &majit_ir::GreenKey) -> bool {
         self.has_compiled_loop_for_key_on_driver(0, key)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` `cell.get_procedure_token()` via
     /// `comparekey` on that driver's WarmEnterState.
     #[inline]
@@ -16298,7 +16518,9 @@ impl<M: Clone> MetaInterp<M> {
             .and_then(|warm| warm.get_procedure_token_for_key(&pin, &mut live))
             .is_some_and(|token| token.has_compiled_code())
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// Whether the hash and typed forms of a cell query can disagree at this
     /// key's bucket. False means the head IS the match, so the caller can take
     /// the hash path without building a `GreenKey` to prove it.
@@ -16339,7 +16561,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> u64 {
         self.resolve_cell_key_on_driver(0, green_key_hash, structured_green_key)
     }
+}
 
+impl MetaInterpShared {
     /// `warmstate.py maybe_compile_and_run` matches greens on that driver's
     /// WarmEnterState.
     #[inline]
@@ -16669,7 +16893,9 @@ impl<M: Clone> MetaInterp<M> {
         }
         (fired, owning_key)
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `memmgr.py` `MemoryManager.keep_loop_alive`, which
     /// `warmstate.py` `execute_assembler` calls on every run.
     ///
@@ -16776,7 +17002,7 @@ impl<M: Clone> MetaInterp<M> {
     }
 }
 
-impl<M: Clone> crate::jit::JitParameterTarget for &MetaInterp<M> {
+impl crate::jit::JitParameterTarget for &MetaInterpShared {
     fn set_param(&mut self, name: &str, value: i64) -> Result<(), crate::jit::JitHintError> {
         self.set_param_all_drivers(name, value);
         Ok(())
@@ -17225,7 +17451,6 @@ impl<M: Clone> MetaInterp<M> {
             Ok(asminfo) => {
                 // compile.py `record_loop_or_bridge` registers every
                 // dependency against the owning token published by this compile.
-                self.last_compiled_artifact_token = Some(token.clone());
                 self.assign_guard_hashes(&optimized_ops);
                 let typed_greenkey = self.pending_hook_greenkey.take();
                 self.emit_after_compile_hook(
@@ -17240,12 +17465,11 @@ impl<M: Clone> MetaInterp<M> {
                 );
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
-                self.last_quasi_immutable_deps =
-                    std::mem::take(&mut optimizer.quasi_immutable_deps);
-                if !self.last_quasi_immutable_deps.is_empty() {
+                let quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
+                if !quasi_immutable_deps.is_empty() {
                     crate::mc_diag_bump(76);
                 }
-                self.record_loop_or_bridge(&token, &optimized_ops);
+                self.record_loop_or_bridge(&token, &optimized_ops, &quasi_immutable_deps);
                 // Box identity: see compile_loop site.
                 self.raise_next_global_opref(compute_next_global_opref(
                     &entry_inputargs,
@@ -17382,7 +17606,6 @@ impl<M: Clone> MetaInterp<M> {
         // at translation. Close before bridge optimization reads it.
         majit_gc::ensure_type_registry_closed();
         self.remember_compiled_graph_write();
-        self.last_compiled_artifact_token = None;
         crate::mc_diag_bump(8); // compile_bridge entered
         let fail_descr: &dyn majit_ir::FailDescr = fail_descr_arc
             .as_fail_descr()
@@ -17953,7 +18176,6 @@ impl<M: Clone> MetaInterp<M> {
                     (fail_descr as *const dyn majit_ir::FailDescr).cast::<()>() as u64,
                     info.code_addr as u64,
                 );
-                self.last_compiled_artifact_token = Some(source_jct.clone());
                 if crate::majit_log_enabled() {
                     eprintln!(
                         "[jit] compiled bridge at key={}, descr=0x{:x}",
@@ -17998,9 +18220,8 @@ impl<M: Clone> MetaInterp<M> {
                 // (could be a keepalive / replaced token still named by
                 // `rd_loop_token.loop_token_wref()`), not the current running loop's
                 // latest token.
-                self.last_quasi_immutable_deps =
-                    std::mem::take(&mut optimizer.quasi_immutable_deps);
-                self.record_loop_or_bridge(&source_jct, &optimized_ops);
+                let quasi_immutable_deps = std::mem::take(&mut optimizer.quasi_immutable_deps);
+                self.record_loop_or_bridge(&source_jct, &optimized_ops, &quasi_immutable_deps);
                 // `compile.py send_bridge_to_backend`: nothing is
                 // indexed in the frontend for a bridge — see the
                 // retrace site.
@@ -18323,7 +18544,9 @@ impl<M: Clone> MetaInterp<M> {
             &crate::resume::NullAllocator,
         )
     }
+}
 
+impl MetaInterpShared {
     /// `descr` is the forced guard's own `ResumeGuardForcedDescr`
     /// (`compile.py ResumeGuardForcedDescr.handle_async_forcing` reads
     /// `self`). Resume payload is `get_resumestorage`; the cell token is
@@ -18531,7 +18754,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn is_force_token_armed(&self, token: u64) -> bool {
         self.backend.is_force_token_armed(GcRef(token as usize))
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// `pyjitpl.py MetaInterp.handle_guard_failure`.
     ///
     /// The body is `start_retrace_from_guard` (history + resumekey), then
@@ -18948,7 +19173,7 @@ impl<M: Clone> MetaInterp<M> {
             // `ensure_jit_cell_at_key`.
             {
                 let pin = crate::warmstate::GreenRefPin::pin_one(callee_raw.0);
-                Self::with_typed_decision_key(
+                MetaInterpShared::with_typed_decision_key(
                     callee_key,
                     pin.save(),
                     callee_raw.1,
@@ -21952,7 +22177,9 @@ impl<M: Clone> MetaInterp<M> {
         let vablebox = vable_index.and_then(|idx| args.get(idx).map(|(_, opref, _)| *opref));
         (vablebox, Some(op_ref))
     }
+}
 
+impl MetaInterpShared {
     /// Walker-side analog of [`Self::direct_assembler_call`]'s token branch
     /// (pyjitpl.py, warmstate.py get_assembler_token): resolve — or synthesise
     /// via `compile_tmp_callback` — the CALL_ASSEMBLER token object for a
@@ -22128,7 +22355,9 @@ impl<M: Clone> MetaInterp<M> {
             "jd-ca",
         )
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     /// pyjitpl.py `MetaInterp.vable_and_vrefs_before_residual_call`.
     ///
     /// ```python
@@ -22945,7 +23174,9 @@ impl<M: Clone> MetaInterp<M> {
             )
         }
     }
+}
 
+impl MetaInterpShared {
     /// Access the backend directly (for advanced operations).
     pub fn backend(&self) -> &BackendImpl {
         &*self.backend
@@ -22982,7 +23213,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn backend_mut(&self) -> &BackendImpl {
         &self.backend
     }
+}
 
+impl<M: Clone> MetaInterp<M> {
     pub fn backend_supports_dispatch_key_entry(&self) -> bool {
         self.backend.supports_dispatch_key_entry()
     }
@@ -24404,7 +24637,39 @@ impl MetaInterpStaticData {
         &self,
         f: impl FnOnce(&mut Vec<crate::jitdriver::JitDriverStaticData>) -> R,
     ) -> R {
-        f(unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) })
+        Self::with_warmstates_kept(unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) }, f)
+    }
+
+    /// Run `f` on the table and check that no slot lost its warm state.
+    ///
+    /// warmspot.py `make_enter_function` assigns `jd.warmstate` once. Every
+    /// entry of the driver borrows that state from the slot without counting
+    /// the reference, so the state must stay there.
+    fn with_warmstates_kept<R>(
+        jitdrivers_sd: &mut Vec<crate::jitdriver::JitDriverStaticData>,
+        f: impl FnOnce(&mut Vec<crate::jitdriver::JitDriverStaticData>) -> R,
+    ) -> R {
+        // Not dropped when `f` or the assertion unwinds: a borrow of a state
+        // that left its slot may be live further up.
+        let before = std::mem::ManuallyDrop::new(
+            jitdrivers_sd
+                .iter()
+                .map(|jd| jd.warmstate.clone())
+                .collect::<Vec<_>>(),
+        );
+        let result = f(jitdrivers_sd);
+        for (idx, state) in before.iter().enumerate() {
+            let Some(state) = state else { continue };
+            assert!(
+                jitdrivers_sd
+                    .get(idx)
+                    .and_then(|jd| jd.warmstate.as_ref())
+                    .is_some_and(|now| std::sync::Arc::ptr_eq(now, state)),
+                "jitdriver_sd {idx} lost the warmstate make_enter_function gave it",
+            );
+        }
+        drop(std::mem::ManuallyDrop::into_inner(before));
+        result
     }
     pub fn with_jitdriver_sd<R>(
         &self,
@@ -24419,8 +24684,7 @@ impl MetaInterpStaticData {
         idx: usize,
         f: impl FnOnce(&mut crate::jitdriver::JitDriverStaticData) -> R,
     ) -> R {
-        let table = unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) };
-        f(&mut table[idx])
+        self.with_jitdrivers_sd_mut(|table| f(&mut table[idx]))
     }
     pub fn jitdrivers_sd_len(&self) -> usize {
         let table = unsafe { self.jitdrivers_sd.read() };
@@ -25325,8 +25589,7 @@ impl MetaInterpStaticData {
         // and appending the first real driver at 1 makes generated jdindex=0
         // resolve to a record without `portal_runner_adr`. Replace that shell
         // in place so codewriter and blackhole share the exact same numbering.
-        let idx = {
-            let jitdrivers_sd = unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) };
+        let idx = self.with_jitdrivers_sd_mut(|jitdrivers_sd| {
             let replace_default = jitdrivers_sd.len() == 1
                 && jitdrivers_sd[0].index.is_none()
                 && jitdrivers_sd[0].portal_runner_adr == 0
@@ -25387,7 +25650,7 @@ impl MetaInterpStaticData {
                 jitdrivers_sd.push(jd);
             }
             idx
-        };
+        });
         // `pyjitpl.py:2273-2281` — reattach the finish/exc descrs whenever
         // the jitdriver list changes so new drivers pick up the same
         // `portal_finishtoken` / `propagate_exc_descr` as the rest, and
@@ -26003,7 +26266,7 @@ mod portal_resume_rebuild_tests {
         let storage = crate::resume::new_resume_storage(
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
-            vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: Some(majit_ir::descr::make_size_descr(16)),
                 type_id: 0,
                 known_class: None,
@@ -26088,7 +26351,7 @@ mod portal_resume_rebuild_tests {
         let storage = crate::resume::new_resume_storage(
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
-            vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: Some(majit_ir::descr::make_size_descr(16)),
                 type_id: 0,
                 known_class: None,
@@ -26166,7 +26429,7 @@ mod portal_resume_rebuild_tests {
         let storage = crate::resume::new_resume_storage(
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
-            vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: Some(size_descr),
                 type_id: 0,
                 known_class: None,
@@ -26344,7 +26607,7 @@ mod portal_resume_rebuild_tests {
         let storage = crate::resume::new_resume_storage(
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
-            vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: Some(majit_ir::descr::make_size_descr(16)),
                 type_id: 0,
                 known_class: None,
@@ -26479,7 +26742,7 @@ mod metainterp_static_data_tests {
         static PORTAL: std::sync::LazyLock<std::sync::Arc<JitCode>> =
             std::sync::LazyLock::new(|| std::sync::Arc::new(JitCodeBuilder::new().finish()));
         let _test_gil = crate::test_gil();
-        let mut meta = MetaInterp::<()>::new(0);
+        let meta = MetaInterp::<()>::new(0);
         meta.ensure_default_driver_sd();
         meta.jitdriver_sd_mut(0, |jd| {
             jd.mainjitcode = None;
@@ -32465,7 +32728,7 @@ mod metainterp_static_data_tests {
         meta.finish_setup_descrs_for_jitdrivers();
         // Override cls_of_box so we can inject a known typeptr without
         // dereferencing a raw pointer.
-        meta.cpu = crate::cpu::cpu_from_bh_classof_fn(|_| 0xc1a55);
+        meta.set_cpu(crate::cpu::cpu_from_bh_classof_fn(|_| 0xc1a55));
 
         let key = gk(0);
         let action = {
@@ -32537,7 +32800,7 @@ mod metainterp_static_data_tests {
         use crate::BackEdgeAction;
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.cpu = crate::cpu::cpu_from_bh_classof_fn(|_| 0xc1a55);
+        meta.set_cpu(crate::cpu::cpu_from_bh_classof_fn(|_| 0xc1a55));
 
         let key = gk(0);
         let action = {
@@ -32898,7 +33161,7 @@ mod metainterp_static_data_tests {
 
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        meta.cpu = crate::cpu::cpu_from_bh_classof_fn(|_| 0xcafef00d);
+        meta.set_cpu(crate::cpu::cpu_from_bh_classof_fn(|_| 0xcafef00d));
         let key = gk(0);
         meta.staticdata
             .set_op_live(crate::jitcode::insns::BC_LIVE as i32);
@@ -34239,7 +34502,7 @@ mod metainterp_static_data_tests {
         // pyjitpl.py MetaInterp.__init__ `self.staticdata = staticdata`
         let first = MetaInterp::<()>::new(0);
         let mut second = MetaInterp::<()>::new(0);
-        second.staticdata = std::sync::Arc::clone(&first.staticdata);
+        second.set_staticdata(std::sync::Arc::clone(&first.staticdata));
         assert!(std::sync::Arc::strong_count(&first.staticdata) >= 2);
         assert!(std::sync::Arc::ptr_eq(
             &first.staticdata,
@@ -34307,24 +34570,27 @@ mod metainterp_static_data_tests {
         let _test_gil = crate::test_gil();
         // `blackhole.py` reads `metainterp_sd.jitdrivers_sd[jdindex]` in
         // place, so a rebound `jd.virtualizable_info` is visible to the next
-        // resume. The rows cast for the blackhole hold the pointer by value.
+        // resume. The rows cast for the blackhole hold the `Arc` by value.
         let mut meta = MetaInterp::<()>::new(0);
         let vinfos = |meta: &MetaInterp<()>| {
             let open = meta
                 .staticdata
                 .entered_portal_bh_jitdrivers_sd(|rows| rows.into());
             [
-                meta.staticdata.bh_jitdrivers_sd()[0].virtualizable_info,
-                open[0].virtualizable_info,
+                meta.staticdata.bh_jitdrivers_sd()[0]
+                    .virtualizable_info
+                    .clone(),
+                open[0].virtualizable_info.clone(),
             ]
+            .map(|info| info.as_ref().map(std::sync::Arc::as_ptr))
         };
         let first = std::sync::Arc::new(crate::virtualizable::VirtualizableInfo::new(0));
         meta.set_virtualizable_info(first.clone());
-        assert_eq!(vinfos(&meta), [std::sync::Arc::as_ptr(&first); 2]);
+        assert_eq!(vinfos(&meta), [Some(std::sync::Arc::as_ptr(&first)); 2]);
 
         let second = std::sync::Arc::new(crate::virtualizable::VirtualizableInfo::new(0));
         meta.set_virtualizable_info(second.clone());
-        assert_eq!(vinfos(&meta), [std::sync::Arc::as_ptr(&second); 2]);
+        assert_eq!(vinfos(&meta), [Some(std::sync::Arc::as_ptr(&second)); 2]);
     }
 
     #[test]
@@ -34492,15 +34758,11 @@ mod tests {
     #[test]
     fn concurrent_resumes_acquire_different_interpreters() {
         let _test_gil = crate::test_gil();
-        struct Shared(SharedBlackholeInterpBuilder);
-        // SAFETY: the threads reach the builder through its lock only.
-        unsafe impl Sync for Shared {}
-        let shared = Shared(SharedBlackholeInterpBuilder::default());
+        let shared = SharedBlackholeInterpBuilder::default();
         std::thread::scope(|scope| {
             for thread in 1..=4_i64 {
                 let shared = &shared;
                 scope.spawn(move || {
-                    let shared = &shared.0;
                     for round in 0..500 {
                         let value = thread * 1000 + round;
                         let mut outer = shared.lock().acquire_interp();
@@ -34516,7 +34778,7 @@ mod tests {
                 });
             }
         });
-        let bh = shared.0.lock().acquire_interp();
+        let bh = shared.lock().acquire_interp();
         assert!(bh.rooted());
         assert_eq!(bh.tmpreg_r, 0);
     }
@@ -34682,7 +34944,7 @@ mod tests {
             10,
             &arena,
         );
-        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(op)], Vec::new()));
+        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(op)], Vec::new()).into());
 
         meta.walk_partial_trace_refs(|slot| {
             if slot.0 == 0x97_0000_4000 {
@@ -34715,7 +34977,7 @@ mod tests {
             Operand::from_opref_in(OpRef::const_ptr(GcRef(0x7000)), &arena),
             Operand::from_opref_in(OpRef::const_int(123), &arena),
         ]);
-        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(guard)], Vec::new()));
+        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(guard)], Vec::new()).into());
 
         meta.walk_partial_trace_refs(|slot| {
             if slot.0 == 0x7000 {
@@ -37016,7 +37278,7 @@ mod tests {
         let fd = descr.as_fail_descr().expect("resume guard");
         fd.set_rd_numb_arc(Some(rd_numb));
         fd.set_rd_consts(Some(vec![]));
-        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VRawBufferInfo {
                 func: raw_malloc,
                 size: 0,
@@ -39851,7 +40113,7 @@ mod tests {
                 cell.comparekey(&values, &types),
                 "JitCell(*greenargs) stores comparekey"
             );
-            assert!(cell.next.get().is_none(), "these greens own one cell");
+            assert!(cell.next.is_end(), "these greens own one cell");
         }
 
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
@@ -39921,26 +40183,26 @@ mod tests {
     fn status_reads_guard_value() {
         // `compile.py AbstractResumeGuardDescr.must_compile`: the final
         // `else` arm (`make_a_counter_per_value`) — busy clear, type bits set.
-        let slot = 5u64 << MetaInterp::<()>::ST_SHIFT;
-        assert!(MetaInterp::<()>::status_reads_guard_value(
-            MetaInterp::<()>::TY_INT | slot
+        let slot = 5u64 << MetaInterpShared::ST_SHIFT;
+        assert!(MetaInterpShared::status_reads_guard_value(
+            MetaInterpShared::TY_INT | slot
         ));
-        assert!(MetaInterp::<()>::status_reads_guard_value(
-            MetaInterp::<()>::TY_REF | slot
+        assert!(MetaInterpShared::status_reads_guard_value(
+            MetaInterpShared::TY_REF | slot
         ));
-        assert!(MetaInterp::<()>::status_reads_guard_value(
-            MetaInterp::<()>::TY_FLOAT | slot
+        assert!(MetaInterpShared::status_reads_guard_value(
+            MetaInterpShared::TY_FLOAT | slot
         ));
-        assert!(!MetaInterp::<()>::status_reads_guard_value(0));
-        assert!(!MetaInterp::<()>::status_reads_guard_value(slot));
-        assert!(!MetaInterp::<()>::status_reads_guard_value(
-            MetaInterp::<()>::TY_INT | MetaInterp::<()>::ST_BUSY_FLAG
+        assert!(!MetaInterpShared::status_reads_guard_value(0));
+        assert!(!MetaInterpShared::status_reads_guard_value(slot));
+        assert!(!MetaInterpShared::status_reads_guard_value(
+            MetaInterpShared::TY_INT | MetaInterpShared::ST_BUSY_FLAG
         ));
-        assert!(!MetaInterp::<()>::status_reads_guard_value(
-            MetaInterp::<()>::TY_REF | MetaInterp::<()>::ST_BUSY_FLAG
+        assert!(!MetaInterpShared::status_reads_guard_value(
+            MetaInterpShared::TY_REF | MetaInterpShared::ST_BUSY_FLAG
         ));
-        assert!(!MetaInterp::<()>::status_reads_guard_value(
-            MetaInterp::<()>::TY_FLOAT | MetaInterp::<()>::ST_BUSY_FLAG
+        assert!(!MetaInterpShared::status_reads_guard_value(
+            MetaInterpShared::TY_FLOAT | MetaInterpShared::ST_BUSY_FLAG
         ));
     }
 
@@ -39954,7 +40216,7 @@ mod tests {
         meta.set_trace_eagerness(2);
         let descr = crate::compile::make_resume_guard_descr_typed(vec![Type::Ref]);
         let fd = descr.as_fail_descr().expect("resume guard");
-        fd.make_a_counter_per_value(0, MetaInterp::<()>::TY_REF);
+        fd.make_a_counter_per_value(0, MetaInterpShared::TY_REF);
 
         assert!(
             !meta
@@ -40234,10 +40496,23 @@ mod tests {
         fd.store_hash(hash);
         let rgd = crate::compile::resume_guard_from_fail(fd).expect("plain ResumeGuardDescr");
 
-        meta.staticdata.with_jitdriver_sd_mut(idx0, |jd| {
-            jd.warmstate = None;
+        // A descriptor that reached the table without `make_enter_function`.
+        let bare = meta.staticdata.with_jitdrivers_sd_mut(|jds| {
+            jds.push(crate::jitdriver::JitDriverStaticData::new(vec![], vec![]));
+            jds.len() - 1
         });
-        let _ = crate::compile::must_compile(rgd, None, &meta.staticdata, &meta.backend, idx0);
+        let _ = crate::compile::must_compile(rgd, None, &meta.staticdata, &meta.backend, bare);
+    }
+
+    #[test]
+    #[should_panic(expected = "lost the warmstate make_enter_function gave it")]
+    fn a_jitdriver_slot_keeps_its_warmstate() {
+        let _test_gil = crate::test_gil();
+        let meta = MetaInterp::<()>::new(1);
+        let _ = meta.warm_state_for_driver(0);
+        meta.staticdata.with_jitdriver_sd_mut(0, |jd| {
+            *jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
+        });
     }
 
     #[test]
@@ -40875,7 +41150,7 @@ mod tests {
     fn test_on_guard_failure_hook() {
         let _test_gil = crate::test_gil();
         // Parity with test_get_stats: guard failure hook fires with correct args.
-        let mut meta = MetaInterp::<()>::new(10);
+        let meta = MetaInterp::<()>::new(10);
         meta.finish_setup_descrs_for_jitdrivers();
         let failure_events: Arc<Mutex<Vec<(u64, usize, u32)>>> = Arc::new(Mutex::new(Vec::new()));
         let ev = failure_events.clone();
@@ -41212,7 +41487,7 @@ mod tests {
             meta.has_compiled_targets(green_key.get_uhash()),
             "the fall-through compile_loop would give this key up"
         );
-        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()).into());
         meta.retracing_from = Some(start);
         let before = meta.trace_ctx().unwrap().current_merge_points.len();
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
@@ -41284,19 +41559,22 @@ mod tests {
             meta.warm_state_for_driver(0)
                 .attach_procedure_to_interp_for_key(__p, __l, token)
         });
-        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()).into());
         meta.retracing_from = Some(start);
-        meta.exported_state = Some(crate::optimizeopt::unroll::ExportedState::new(
-            Vec::new(),
-            Vec::new(),
-            crate::optimizeopt::virtualstate::VirtualState::new(Vec::new()),
-            indexmap::IndexMap::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ));
+        meta.exported_state = Some(
+            crate::optimizeopt::unroll::ExportedState::new(
+                Vec::new(),
+                Vec::new(),
+                crate::optimizeopt::virtualstate::VirtualState::new(Vec::new()),
+                indexmap::IndexMap::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .into(),
+        );
         let loops_before = meta.get_stats().loops_aborted;
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -41396,7 +41674,7 @@ mod tests {
                 .resolve_cell_key(hash, || closed.clone()),
             minted
         );
-        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()).into());
         meta.retracing_from = Some(meta.trace_ctx().unwrap().current_merge_points[0].position);
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -41494,7 +41772,7 @@ mod tests {
                 vec![majit_ir::GreenType::Int],
             ));
         }
-        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()).into());
         meta.retracing_from = Some(meta.trace_ctx().unwrap().current_merge_points[0].position);
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -41816,7 +42094,7 @@ mod loop_side_table_tests {
         let fd = descr.as_fail_descr().expect("resume guard");
         fd.set_rd_numb_arc(Some(rd_numb));
         fd.set_rd_consts(Some(vec![]));
-        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VRawBufferInfo {
                 func: raw_malloc,
                 size: 0,

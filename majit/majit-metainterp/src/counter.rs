@@ -27,13 +27,17 @@ static DECAY_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// counter.py invoke_after_minor_collection
 ///
-/// This runs inside a minor collection, so it must remain allocation-free and
-/// must not touch the counter table or acquire a lock.
+/// This runs inside a minor collection, so it must not allocate a GC object,
+/// touch the counter table or acquire a lock whose holder can reach a
+/// safepoint.
 fn invoke_after_minor_collection() {
     let step = MINOR_COLLECTION_STEP.fetch_add(1, Ordering::Relaxed) + 1;
     if step == 32 {
         MINOR_COLLECTION_STEP.store(0, Ordering::Relaxed);
         DECAY_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    if majit_gc::rgil::gil_disabled() {
+        crate::memmgr::collect_evicted_loops();
     }
 }
 
@@ -518,11 +522,15 @@ impl JitCounterInner {
     ///      return self.celltable[self._get_index(hash)]
     /// ```
     ///
-    /// One load of the slot. The cell is good until the caller reaches a
-    /// safepoint; one that needs it longer takes [`BaseJitCell::to_arc`].
+    /// One load of the slot.
+    ///
+    /// # Safety
+    ///
+    /// As [`CellLink::get`]: the caller reaches no safepoint while it uses the
+    /// cell. One that needs it longer takes [`BaseJitCell::to_arc`].
     #[inline(always)]
-    pub fn lookup_chain(&self, hash: u64) -> Option<&BaseJitCell> {
-        self.celltable[self._get_index(hash)].get()
+    pub(crate) unsafe fn lookup_chain(&self, hash: u64) -> Option<&BaseJitCell> {
+        unsafe { self.celltable[self._get_index(hash)].get() }
     }
 
     /// counter.py install_new_cell(hash, newcell)
@@ -578,9 +586,8 @@ impl JitCounterInner {
             if cell.cell_key().is_none() {
                 // A minted key of another bucket can equal this raw hash.
                 let cell_key = if !names.minted.contains_key(&hash)
-                    && self
-                        .cell_in_bucket(self.lookup_chain(hash), cell.jitdriver_sd, hash)
-                        .is_none()
+                    // SAFETY: the holder of the lock reaches no safepoint.
+                    && unsafe { self.cell_in_bucket(hash, cell.jitdriver_sd, hash) }.is_none()
                 {
                     hash
                 } else {
@@ -606,7 +613,8 @@ impl JitCounterInner {
     fn unlink_removable<'a>(names: &mut CellNames, slot: &'a CellLink) -> (usize, &'a CellLink) {
         let mut removed = 0;
         let mut link = slot;
-        while let Some(cell) = link.get() {
+        // SAFETY: the holder of the lock reaches no safepoint.
+        while let Some(cell) = unsafe { link.get() } {
             if cell.should_remove_jitcell() {
                 removed += 1;
                 Self::forget_cell_key(names, cell);
@@ -637,13 +645,14 @@ impl JitCounterInner {
         f: impl FnOnce(&Arc<BaseJitCell>) -> R,
     ) -> Option<R> {
         self.with_names(|names| {
-            let mut cell = self.lookup_chain(hash);
+            // SAFETY: the holder of the lock reaches no safepoint.
+            let mut cell = unsafe { self.lookup_chain(hash) };
             while let Some(c) = cell {
                 if c.jitdriver_sd == jitdriver_sd && c.comparekey_matches(live) {
                     // SAFETY: the cell is in a chain and the lock is held.
                     return Some(f(&unsafe { c.to_arc() }));
                 }
-                cell = c.next.get();
+                cell = unsafe { c.next.get() };
             }
             let newcell = newcell?;
             self.install_new_cell_locked(names, hash, Some(Arc::clone(&newcell)));
@@ -661,8 +670,8 @@ impl JitCounterInner {
     ) -> Option<R> {
         self.with_names(|names| {
             let bucket = names.minted.get(&cell_key).copied().unwrap_or(cell_key);
-            self.cell_in_bucket(self.lookup_chain(bucket), jitdriver_sd, cell_key)
-                .map(f)
+            // SAFETY: the holder of the lock reaches no safepoint.
+            unsafe { self.cell_in_bucket(bucket, jitdriver_sd, cell_key) }.map(f)
         })
     }
 
@@ -674,12 +683,14 @@ impl JitCounterInner {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         self.with_names(|_| {
-            let mut link = self.lookup_chain(cell.cell_bucket.load(Ordering::Relaxed));
+            let bucket = cell.cell_bucket.load(Ordering::Relaxed);
+            // SAFETY: the holder of the lock reaches no safepoint.
+            let mut link = unsafe { self.lookup_chain(bucket) };
             while let Some(c) = link {
                 if std::ptr::eq(c, cell) {
                     return Some(f());
                 }
-                link = c.next.get();
+                link = unsafe { c.next.get() };
             }
             None
         })
@@ -720,24 +731,29 @@ impl JitCounterInner {
     /// unique across drivers ([`Self::mint_cell_key`]).
     #[inline]
     pub fn cell_by_key(&self, jitdriver_sd: usize, cell_key: u64) -> Option<Arc<BaseJitCell>> {
-        let head = self.lookup_chain(self.bucket_of(cell_key));
-        self.cell_in_bucket(head, jitdriver_sd, cell_key)
-            // SAFETY: the walk that found the cell reached no safepoint.
-            .map(|cell| unsafe { cell.to_arc() })
+        let bucket = self.bucket_of(cell_key);
+        // SAFETY: no safepoint is reached between the walk and `to_arc`.
+        unsafe {
+            self.cell_in_bucket(bucket, jitdriver_sd, cell_key)
+                .map(|cell| cell.to_arc())
+        }
     }
 
-    fn cell_in_bucket<'a>(
+    /// # Safety
+    ///
+    /// As [`Self::lookup_chain`].
+    unsafe fn cell_in_bucket(
         &self,
-        head: Option<&'a BaseJitCell>,
+        bucket: u64,
         jitdriver_sd: usize,
         cell_key: u64,
-    ) -> Option<&'a BaseJitCell> {
-        let mut cell = head;
+    ) -> Option<&BaseJitCell> {
+        let mut cell = unsafe { self.lookup_chain(bucket) };
         while let Some(c) = cell {
             if c.jitdriver_sd == jitdriver_sd && c.cell_key() == Some(cell_key) {
                 return Some(c);
             }
-            cell = c.next.get();
+            cell = unsafe { c.next.get() };
         }
         None
     }
@@ -745,12 +761,13 @@ impl JitCounterInner {
     /// Whether any driver's cell holds `cell_key`.
     fn key_is_held(&self, names: &CellNames, cell_key: u64) -> bool {
         let bucket = names.minted.get(&cell_key).copied().unwrap_or(cell_key);
-        let mut cell = self.lookup_chain(bucket);
+        // SAFETY: the holder of the lock reaches no safepoint.
+        let mut cell = unsafe { self.lookup_chain(bucket) };
         while let Some(c) = cell {
             if c.cell_key() == Some(cell_key) {
                 return true;
             }
-            cell = c.next.get();
+            cell = unsafe { c.next.get() };
         }
         false
     }
@@ -813,13 +830,17 @@ impl JitCounterInner {
         })
     }
 
-    /// Visit every cell of every chain. `f` must not reach a safepoint.
-    pub fn for_each_cell(&self, mut f: impl FnMut(&BaseJitCell)) {
+    /// Visit every cell of every chain.
+    ///
+    /// # Safety
+    ///
+    /// `f` reaches no safepoint.
+    pub(crate) unsafe fn for_each_cell(&self, mut f: impl FnMut(&BaseJitCell)) {
         for slot in &self.celltable {
-            let mut cell = slot.get();
+            let mut cell = unsafe { slot.get() };
             while let Some(c) = cell {
                 f(c);
-                cell = c.next.get();
+                cell = unsafe { c.next.get() };
             }
         }
     }
@@ -835,10 +856,7 @@ impl JitCounterInner {
     /// fixtures that assert "one bucket" mean one OCCUPIED slot.
     #[cfg(test)]
     pub(crate) fn occupied_buckets(&self) -> usize {
-        self.celltable
-            .iter()
-            .filter(|slot| slot.get().is_some())
-            .count()
+        self.celltable.iter().filter(|slot| !slot.is_end()).count()
     }
 }
 

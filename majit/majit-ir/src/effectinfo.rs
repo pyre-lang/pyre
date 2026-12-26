@@ -325,8 +325,7 @@ impl std::ops::DerefMut for DescrSetKeysImage {
 ///
 /// SAFETY contract (encoded via the `set_bitstrings` documentation,
 /// not enforced statically): exactly one writer at JIT-setup time,
-/// no concurrent reader-borrow in flight during the write. Pyre's
-/// JIT pipeline is single-threaded today; the `OnceLock`-like
+/// no concurrent reader-borrow in flight during the write. The `OnceLock`-like
 /// publish-once pattern at `pyre-jit-trace::state::finish_setup_if_needed`
 /// (gated on `was_done`) honours this contract structurally. Replacing
 /// the earlier raw `&EffectInfo as *const → *mut` cast with `UnsafeCell`
@@ -339,7 +338,7 @@ pub struct EffectInfoCell {
     cell: std::cell::UnsafeCell<EffectInfo>,
 }
 
-// SAFETY: pyre's JIT pipeline is single-threaded today; `EffectInfoCell`
+// SAFETY: `EffectInfoCell`
 // is shared across threads only as part of `Arc<dyn Descr>` cache
 // entries that read `get()` after `finish_setup_descrs` has installed
 // the final bitstrings. The contract documented on `set_bitstrings`
@@ -362,7 +361,7 @@ impl EffectInfoCell {
         // SAFETY: the only mutation goes through `set_bitstrings`,
         // which is documented as setup-time single-writer; readers
         // observe the final value after the JIT-setup happens-before
-        // edge. Pyre is single-threaded today.
+        // edge.
         unsafe { &*self.cell.get() }
     }
 

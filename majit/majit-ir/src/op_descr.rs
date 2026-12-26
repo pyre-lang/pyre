@@ -11,7 +11,6 @@
 //! `op.setdescr(d)` writes on a shared Python object. `setdescr` /
 //! `cleardescr` therefore take `&self`.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::descr::{
@@ -223,7 +222,7 @@ impl Op {
     }
 
     /// Same as `resolved_rd_numb` but for the `rd_virtuals` table.
-    pub fn resolved_rd_virtuals(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    pub fn resolved_rd_virtuals(&self) -> Option<Arc<[std::sync::Arc<RdVirtualInfo>]>> {
         // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
         unsafe { self.descr.peek()?.as_fail_descr()?.rd_virtuals_arc() }
     }

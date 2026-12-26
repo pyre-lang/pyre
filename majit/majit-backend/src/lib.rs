@@ -155,10 +155,11 @@ pub use model::{
 };
 pub use rd_payload::RdPayload;
 pub use resume_guard_descr::{
-    BridgeDispatchCells, ResumeGuardDescr, STATUS_BUSY_FLAG, STATUS_SHIFT, STATUS_SHIFT_MASK,
-    STATUS_TY_FLOAT, STATUS_TY_INT, STATUS_TY_NONE, STATUS_TY_REF, STATUS_TYPE_MASK,
-    alloc_fail_index, build_vector_info_chain, flatten_vector_info, guard_value_counter_slot,
-    make_resume_guard_descr_typed, push_vector_info, reset_fail_index_counter,
+    BridgeDispatchCells, RdLoopToken, ResumeGuardDescr, STATUS_BUSY_FLAG, STATUS_SHIFT,
+    STATUS_SHIFT_MASK, STATUS_TY_FLOAT, STATUS_TY_INT, STATUS_TY_NONE, STATUS_TY_REF,
+    STATUS_TYPE_MASK, alloc_fail_index, build_vector_info_chain, flatten_vector_info,
+    guard_value_counter_slot, make_resume_guard_descr_typed, push_vector_info,
+    reset_fail_index_counter,
 };
 pub use resume_value::{
     FrameInfo, FrameSlotSource, PendingFieldInfo, ResumeData, ResumeValueLayoutSummaryExt,
@@ -901,7 +902,7 @@ pub struct JitCellToken {
     /// `Arc<JitCellToken>` (the same object is reachable from
     /// `record_loop_or_bridge`'s descr walk).  The Mutex is the
     /// Rust-side equivalent of RPython's implicit dict-mutation interior
-    /// mutability under the single-threaded JIT scheduler invariant.
+    /// mutability under the GIL.
     pub keepalive_tokens: parking_lot::Mutex<Vec<Arc<JitCellToken>>>,
     /// `rpython/jit/backend/model.py` `CompiledLoopToken` parity.
     ///

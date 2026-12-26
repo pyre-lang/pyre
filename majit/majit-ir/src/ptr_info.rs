@@ -105,7 +105,7 @@ pub type StringConstantAllocator = std::sync::Arc<dyn Fn(&[i64], bool) -> GcRef 
 /// cache on first miss.
 #[derive(Clone, Debug, Default)]
 pub struct AbstractVirtualPtrInfo {
-    pub cached_vinfo: std::cell::RefCell<Option<std::rc::Rc<RdVirtualInfo>>>,
+    pub cached_vinfo: std::cell::RefCell<Option<std::sync::Arc<RdVirtualInfo>>>,
 }
 
 impl AbstractVirtualPtrInfo {
@@ -1118,7 +1118,9 @@ impl PtrInfo {
     }
 
     /// info.py `_cached_vinfo` accessor — per-instance dedup cell.
-    pub fn cached_vinfo(&self) -> Option<&std::cell::RefCell<Option<std::rc::Rc<RdVirtualInfo>>>> {
+    pub fn cached_vinfo(
+        &self,
+    ) -> Option<&std::cell::RefCell<Option<std::sync::Arc<RdVirtualInfo>>>> {
         match self {
             PtrInfo::Virtual(v) => Some(&v.avpi.cached_vinfo),
             PtrInfo::VirtualStruct(v) => Some(&v.avpi.cached_vinfo),

@@ -2279,7 +2279,7 @@ fn rebound_codewriter_callinfo_row(
 /// `codewriter.callcontrol.callinfocollection`, rebuilt from frozen
 /// rows. `CallInfoCollection.add` overwrites, so a codewriter row
 /// replaces a walker seed for the same oopspec. Walker-only keys stay.
-pub fn add_codewriter_callinfo_rows<M: Clone>(meta: &majit_metainterp::MetaInterp<M>) {
+pub fn add_codewriter_callinfo_rows(meta: &majit_metainterp::MetaInterpShared) {
     for row in callinfo_rows() {
         let (oopspec, descr, func, name) = rebound_codewriter_callinfo_row(row);
         meta.add_oopspec_callinfo(oopspec, descr, func, &name);

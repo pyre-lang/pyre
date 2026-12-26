@@ -49,7 +49,7 @@ fn resume_guard_descr_fields(
 ) -> (
     Option<&majit_ir::NumberingRef>,
     &[majit_ir::Const],
-    Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     &[majit_ir::Type],
     &[majit_ir::GuardPendingFieldEntry],
     &[u16],
@@ -73,7 +73,7 @@ fn fail_descr_resume_fields(
 ) -> (
     Option<&majit_ir::NumberingRef>,
     &[majit_ir::Const],
-    Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     &[majit_ir::Type],
     &[majit_ir::GuardPendingFieldEntry],
     &[u16],
@@ -208,10 +208,7 @@ fn build_bh_jitdrivers_sd(
                     portal_runner_ptr,
                     mainjitcode_calldescr,
                     handle_jitexc_from_bh: jd.handle_jitexc_from_bh,
-                    virtualizable_info: jd
-                        .virtualizable_info
-                        .as_ref()
-                        .map_or(std::ptr::null(), std::sync::Arc::as_ptr),
+                    virtualizable_info: jd.virtualizable_info.clone(),
                 }
             })
             .collect()
@@ -2043,10 +2040,33 @@ struct PortalEntryCaptures {
     confirm_enter_jit_ptr:
         std::sync::Arc<majit_gc::hook_cell::FnPtrCell<crate::warmstate::ConfirmEnterJitFn>>,
     /// `jitdriver_sd.virtualizable_info` captured by `make_entry_point`.
-    /// Owned by the driver slot or descriptor `Arc`; null when none.
-    vinfo: *const VirtualizableInfo,
+    vinfo: Option<std::sync::Arc<VirtualizableInfo>>,
     /// `jitdriver_sd.index` — `isinstance(cell, JitCell)` operand.
     jd_index: usize,
+}
+
+/// The `Assembler` of a [`JitDriver`].
+struct SharedAssembler(
+    std::sync::Arc<parking_lot::Mutex<majit_jitcode::codewriter::assembler::Assembler>>,
+);
+
+// SAFETY: every access takes the lock. What a clone of a `JitCode` handle can
+// reach after that is written once, by `set_body`, except `_ssarepr`: the
+// translator's graph is not shareable, and a jitcode built in the process that
+// runs the JIT has none (`JitCodeBuilder::finish`).
+unsafe impl Send for SharedAssembler {}
+unsafe impl Sync for SharedAssembler {}
+
+impl SharedAssembler {
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "the unshareable translator payload is absent here; see the impls above"
+    )]
+    fn new() -> Self {
+        Self(std::sync::Arc::new(parking_lot::Mutex::new(
+            majit_jitcode::codewriter::assembler::Assembler::new(),
+        )))
+    }
 }
 
 /// High-level JIT driver that automates the tracing lifecycle.
@@ -2173,6 +2193,11 @@ struct LiveAttempts<S: JitState> {
     head: parking_lot::Mutex<*mut TraceAttempt<S>>,
 }
 
+// SAFETY: the pointers are followed under the lock, for the links, or by a
+// root walker while the threads that own the attempts are stopped.
+unsafe impl<S: JitState> Send for LiveAttempts<S> {}
+unsafe impl<S: JitState> Sync for LiveAttempts<S> {}
+
 impl<S: JitState> LiveAttempts<S> {
     fn new() -> Self {
         Self {
@@ -2237,7 +2262,7 @@ pub struct JitDriver<S: JitState> {
     /// Shared handles `MetaInterp::new_for_attempt` copies onto each thread's
     /// attempt. Never the MetaInterp a thread traces with (`warmstate.py`
     /// `bound_reached` constructs a local).
-    meta_shared: Box<MetaInterp<S::Meta>>,
+    meta_shared: std::sync::Arc<crate::pyjitpl::MetaInterpShared>,
     /// Process-wide list of live attempts. Boxed so its address is stable
     /// across a `JitDriver` move (`build_jit_driver_pair` publishes a local).
     live_attempts: Box<LiveAttempts<S>>,
@@ -2288,11 +2313,11 @@ pub struct JitDriver<S: JitState> {
     /// `sync_liveness_info_from_shared_asm()`.  This preserves PyPy's
     /// `make_jitcodes() -> finish_setup()` order while keeping
     /// `MetaInterpStaticData.liveness_info` immutable during tracing.
-    shared_asm: std::sync::Arc<parking_lot::Mutex<majit_jitcode::codewriter::assembler::Assembler>>,
+    shared_asm: SharedAssembler,
     /// resume.py:1367 — CPU allocation backend for virtual materialization
     /// during blackhole resume. Registered by the embedding interpreter at
     /// startup.
-    blackhole_allocator: Option<Box<dyn crate::resume::BlackholeAllocator + Send>>,
+    blackhole_allocator: Option<Box<dyn crate::resume::BlackholeAllocator + Send + Sync>>,
     /// warmspot.py handle_jitexception parity: portal runner callback.
     /// Called when ContinueRunningNormally is raised at a recursive portal
     /// jtransform.py `portal_jd.index` — the `jitdrivers_sd` slot this
@@ -2332,13 +2357,57 @@ pub struct JitDriver<S: JitState> {
     /// twenty bytes out of this field and the same back into it on every entry,
     /// for buffers whose contents never move at all. `None` is the window
     /// between the two, which is what a nested entry finds.
-    entry_scratch: std::cell::Cell<Option<Box<EntryScratch>>>,
+    entry_scratch: ScratchSlot<EntryScratch>,
     /// Machine-word projection of one guard exit's typed deadframe values.
     /// Kept separate from `entry_scratch`: bridge tracing can re-enter this
     /// driver while the outer guard is still consuming these words, and that
     /// nested entry should still be able to reuse the ordinary entry buffers.
-    /// Empty and without capacity while an exit holds the buffer.
-    exit_raw_scratch: std::cell::Cell<Vec<i64>>,
+    /// Empty while an exit holds the buffer.
+    exit_raw_scratch: ScratchSlot<Vec<i64>>,
+}
+
+/// One recycled buffer that any thread entering through the driver may borrow.
+///
+/// `warmstate.py execute_assembler` keeps the entry arguments in locals. The
+/// buffer stands for those locals: the borrower owns it until it puts it back,
+/// and a second borrower meanwhile finds the slot empty and allocates.
+struct ScratchSlot<T>(
+    std::sync::atomic::AtomicPtr<T>,
+    std::marker::PhantomData<Box<T>>,
+);
+
+impl<T> ScratchSlot<T> {
+    fn new(value: Box<T>) -> Self {
+        Self(
+            std::sync::atomic::AtomicPtr::new(Box::into_raw(value)),
+            std::marker::PhantomData,
+        )
+    }
+
+    #[inline(always)]
+    fn swap(&self, raw: *mut T) -> Option<Box<T>> {
+        let old = self.0.swap(raw, std::sync::atomic::Ordering::AcqRel);
+        // SAFETY: the slot owns the box it points at, and the swap moved that
+        // ownership here.
+        (!old.is_null()).then(|| unsafe { Box::from_raw(old) })
+    }
+
+    #[inline(always)]
+    fn take(&self) -> Option<Box<T>> {
+        self.swap(std::ptr::null_mut())
+    }
+
+    /// Store `value`, dropping what a nested or concurrent borrower left.
+    #[inline(always)]
+    fn put(&self, value: Box<T>) {
+        drop(self.swap(Box::into_raw(value)));
+    }
+}
+
+impl<T> Drop for ScratchSlot<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
 }
 
 unsafe fn release_thread_trace_attempt_chain(raw: *mut u8) {
@@ -2606,19 +2675,12 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// Any number of reads may be open on an attempt. Making one while a
     /// [`TracingSession`] is open panics, as making a session while one is
-    /// open does. A thread without an attempt reads the driver's template,
-    /// whose per-trace fields are those of a trace that has not started; the
-    /// read does not allocate an attempt.
+    /// open does. `None` when this thread has no attempt.
     #[inline]
     #[track_caller]
-    pub fn read_attempt(&self) -> AttemptRead<'_, S> {
+    pub fn read_attempt(&self) -> Option<AttemptRead<'_, S>> {
         let ptr = self.current_attempt_ptr_or_null();
-        let Some(attempt) = std::ptr::NonNull::new(ptr) else {
-            return AttemptRead {
-                driver: self,
-                attempt: None,
-            };
-        };
+        let attempt = std::ptr::NonNull::new(ptr)?;
         let caller = std::panic::Location::caller();
         // SAFETY: a non-null answer is this thread's live attempt.
         unsafe {
@@ -2628,10 +2690,10 @@ impl<S: JitState> JitDriver<S> {
             (*ptr).readers.set((*ptr).readers.get() + 1);
             (*ptr).last_reader.set(Some(caller));
         }
-        AttemptRead {
-            driver: self,
-            attempt: Some(attempt),
-        }
+        Some(AttemptRead {
+            attempt,
+            _driver: std::marker::PhantomData,
+        })
     }
 
     /// The history of the trace that is suspended below a residual call.
@@ -2658,14 +2720,17 @@ impl<S: JitState> JitDriver<S> {
     /// The walk's session may be open: the slot is a cell and no reference
     /// leaves this method.
     pub fn stage_abort_reason(&self, reason: i32) {
-        self.meta_current_or_shared().stage_abort_reason(reason);
+        if let Some(meta) = self.current_meta() {
+            meta.stage_abort_reason(reason);
+        }
     }
 
     /// Whether this thread's attempt has begun a trace session
     /// (`begin_trace_session`). The answer is a value, so the session of an
     /// enclosing walk may be open.
     pub fn has_active_trace_session(&self) -> bool {
-        self.meta_current_or_shared().trace_meta().is_some()
+        self.current_meta()
+            .is_some_and(|meta| meta.trace_meta().is_some())
     }
 
     #[inline(always)]
@@ -2722,7 +2787,7 @@ impl<S: JitState> JitDriver<S> {
         if !own.is_null() {
             return own;
         }
-        let meta = self.meta_shared.new_for_attempt();
+        let meta = MetaInterp::new_for_attempt(&self.meta_shared);
         let mut boxed = TraceAttempt::new_empty(meta, &*self.live_attempts, self.owner_id());
         boxed.header.outer = majit_gc::threadlocal::current_trace_attempt() as *mut AttemptHeader;
         boxed.header.chain_word = majit_gc::threadlocal::current_trace_attempt_addr();
@@ -2812,8 +2877,8 @@ impl<S: JitState> JitDriver<S> {
     /// _trace_and_compile_from_bridge`: install a fresh `MetaInterp` for the
     /// new attempt and suspend the complete outer object.
     pub fn park_nested_trace(&self) {
-        let enclosing = self.ensure_attempt();
-        let nested_meta = unsafe { (*enclosing).meta.new_for_attempt() };
+        self.ensure_attempt();
+        let nested_meta = MetaInterp::new_for_attempt(&self.meta_shared);
         let mut nested =
             TraceAttempt::new_empty(nested_meta, &*self.live_attempts, self.owner_id());
         nested.nested = true;
@@ -2911,9 +2976,8 @@ unsafe fn assert_attempt_unborrowed<S: JitState>(attempt: *mut TraceAttempt<S>) 
 /// It dereferences to the attempt's `MetaInterp`. A reference taken from it
 /// ends with it, and no [`TracingSession`] opens on the attempt before that.
 pub struct AttemptRead<'d, S: JitState> {
-    driver: &'d JitDriver<S>,
-    /// `None` when the thread had no attempt: the read is of the template.
-    attempt: Option<std::ptr::NonNull<TraceAttempt<S>>>,
+    attempt: std::ptr::NonNull<TraceAttempt<S>>,
+    _driver: std::marker::PhantomData<&'d JitDriver<S>>,
 }
 
 impl<S: JitState> std::ops::Deref for AttemptRead<'_, S> {
@@ -2921,24 +2985,19 @@ impl<S: JitState> std::ops::Deref for AttemptRead<'_, S> {
 
     #[inline]
     fn deref(&self) -> &MetaInterp<S::Meta> {
-        match &self.attempt {
-            // SAFETY: the functions that free an attempt refuse one with an
-            // open read, and no session writes it meanwhile.
-            Some(attempt) => unsafe { &attempt.as_ref().meta },
-            None => self.driver.shared_meta(),
-        }
+        // SAFETY: the functions that free an attempt refuse one with an open
+        // read, and no session writes it meanwhile.
+        unsafe { &self.attempt.as_ref().meta }
     }
 }
 
 impl<S: JitState> Drop for AttemptRead<'_, S> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(attempt) = self.attempt {
-            // SAFETY: the attempt outlives the read, see `Deref`.
-            unsafe {
-                let readers = &(*attempt.as_ptr()).readers;
-                readers.set(readers.get() - 1);
-            }
+        // SAFETY: the attempt outlives the read, see `Deref`.
+        unsafe {
+            let readers = &(*self.attempt.as_ptr()).readers;
+            readers.set(readers.get() - 1);
         }
     }
 }
@@ -3386,7 +3445,7 @@ impl<S: JitState> JitDriver<S> {
         // `ensure_default_driver_sd`, so slot 0 is this unregistered driver.
         let confirm_enter_jit_ptr = Self::capture_confirm_enter_jit_ptr(&meta, 0);
         let mut driver = JitDriver {
-            meta_shared: Box::new(meta),
+            meta_shared: meta.shared,
             live_attempts: Box::new(LiveAttempts::new()),
             descriptor: None,
             descriptor_cache: std::sync::OnceLock::new(),
@@ -3402,19 +3461,16 @@ impl<S: JitState> JitDriver<S> {
             state_field_fvc: None,
             portal_entry: PortalEntryCaptures {
                 confirm_enter_jit_ptr,
-                vinfo: std::ptr::null(),
+                vinfo: None,
                 jd_index: 0,
             },
-            entry_scratch: std::cell::Cell::new(Some(Box::default())),
-            exit_raw_scratch: std::cell::Cell::new(Vec::new()),
-            #[expect(
-                clippy::arc_with_non_send_sync,
-                reason = "Arc preserves shared JitCode/descriptor identity across compiled artifacts; the non-Send translator payload is confined to the single-threaded build phase and is never transferred between threads"
-            )]
-            shared_asm: std::sync::Arc::new(parking_lot::Mutex::new(
-                majit_jitcode::codewriter::assembler::Assembler::new(),
-            )),
+            entry_scratch: ScratchSlot::new(Box::default()),
+            exit_raw_scratch: ScratchSlot::new(Box::default()),
+            shared_asm: SharedAssembler::new(),
         };
+        // A host keeps the driver in a static that every thread reads.
+        const fn assert_send_sync<T: Send + Sync>(_: &T) {}
+        assert_send_sync(&driver);
         driver.recapture_portal_vinfo();
         driver
     }
@@ -3429,7 +3485,7 @@ impl<S: JitState> JitDriver<S> {
     pub fn shared_asm(
         &self,
     ) -> std::sync::Arc<parking_lot::Mutex<majit_jitcode::codewriter::assembler::Assembler>> {
-        self.shared_asm.clone()
+        self.shared_asm.0.clone()
     }
 
     /// Copy `shared_asm`'s `all_liveness` byte
@@ -3440,7 +3496,7 @@ impl<S: JitState> JitDriver<S> {
     /// the first trace clones it), after macro-emitted prebuild has
     /// registered every per-marker liveness entry.
     pub fn sync_liveness_info_from_shared_asm(&mut self) {
-        let asm = self.shared_asm.clone();
+        let asm = self.shared_asm.0.clone();
         let asm_guard = asm.lock();
         self.attempt_mut()
             .meta
@@ -3664,7 +3720,7 @@ impl<S: JitState> JitDriver<S> {
     /// and raw buffers are allocated as null/zero.
     pub fn register_blackhole_allocator(
         &mut self,
-        allocator: impl crate::resume::BlackholeAllocator + Send + 'static,
+        allocator: impl crate::resume::BlackholeAllocator + Send + Sync + 'static,
     ) {
         self.blackhole_allocator = Some(Box::new(allocator));
     }
@@ -4002,12 +4058,16 @@ impl<S: JitState> JitDriver<S> {
 
     /// `warmstate.py make_entry_point` captures `vinfo = jitdriver_sd.virtualizable_info`.
     fn recapture_portal_vinfo(&mut self) {
-        self.portal_entry.vinfo = self.this_driver_virtualizable_info_ptr();
+        self.portal_entry.vinfo = self.this_driver_virtualizable_info().cloned();
     }
 
-    fn this_driver_virtualizable_info_ptr(&self) -> *const VirtualizableInfo {
-        self.this_driver_virtualizable_info()
-            .map_or(std::ptr::null(), |v| v as *const _)
+    /// Whether [`Self::recapture_portal_vinfo`] ran after the last change of
+    /// `jitdriver_sd.virtualizable_info`.
+    fn portal_vinfo_is_current(&self) -> bool {
+        self.portal_entry.vinfo.as_ref().map(std::sync::Arc::as_ptr)
+            == self
+                .this_driver_virtualizable_info()
+                .map(std::sync::Arc::as_ptr)
     }
 
     /// Register `jd` with the embedded `MetaInterpStaticData` and stamp the
@@ -5354,8 +5414,8 @@ impl<S: JitState> JitDriver<S> {
 
     /// The green key of the active trace, if any.
     pub fn current_trace_green_key(&self) -> Option<u64> {
-        self.meta_current_or_shared()
-            .trace_ctx_ref()
+        self.current_meta()
+            .and_then(|meta| meta.trace_ctx_ref())
             .map(|ctx| ctx.green_key())
     }
 }
@@ -5651,7 +5711,7 @@ impl<S: JitState> JitDriver<S> {
     /// RPython rlib.jit.current_trace_length().
     /// Returns the number of ops in the active trace, or -1 if not tracing.
     pub fn current_trace_length(&self) -> i64 {
-        match self.meta_current_or_shared().trace_ctx_ref() {
+        match self.current_meta().and_then(|meta| meta.trace_ctx_ref()) {
             Some(ctx) => ctx.num_ops() as i64,
             None => -1,
         }
@@ -9074,13 +9134,10 @@ impl<S: JitState> JitDriver<S> {
             // true; extend appends nothing vable-related; Ok restore of absent no-ops
             // unless a trace began in the run; then it would wipe a recording root that
             // `sync_before` never retargeted, so the raw arm is the correct one.
-            debug_assert_eq!(
-                self.portal_entry.vinfo,
-                self.this_driver_virtualizable_info_ptr(),
-            );
+            debug_assert!(self.portal_vinfo_is_current());
             if direct_live_values.is_none()
                 && self.recording_attempt_ptr().is_null()
-                && self.portal_entry.vinfo.is_null()
+                && self.portal_entry.vinfo.is_none()
             {
                 let mut scratch = self.take_entry_scratch_raw();
                 if state.fill_entry_raw_reds(&mut scratch.raw)
@@ -9651,11 +9708,8 @@ impl<S: JitState> JitDriver<S> {
             // gate already reads `portal_entry.vinfo`. `handle_fail` is a
             // method on this portal (`self.index()`, jd 0 when unregistered).
             let jitdriver_sd = self.index().unwrap_or(0);
-            debug_assert_eq!(
-                self.portal_entry.vinfo,
-                self.this_driver_virtualizable_info_ptr(),
-            );
-            if !self.portal_entry.vinfo.is_null() {
+            debug_assert!(self.portal_vinfo_is_current());
+            if self.portal_entry.vinfo.is_some() {
                 let saved_absent;
                 let saved = match saved_vable_ptr {
                     Some(saved) => saved,
@@ -10454,7 +10508,7 @@ impl<S: JitState> JitDriver<S> {
     ) -> (
         Option<&'a majit_ir::NumberingRef>,
         &'a [majit_ir::Const],
-        Option<&'a [std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+        Option<&'a [std::sync::Arc<majit_ir::RdVirtualInfo>]>,
         &'a [majit_ir::Type],
         &'a [majit_ir::GuardPendingFieldEntry],
         &'a [u16],
@@ -11355,7 +11409,7 @@ impl<S: JitState> JitDriver<S> {
             .warm_state_ref_for_driver(jd_no)
             .and_then(|warm| warm.lookup_chain(green_key_hash))
         {
-            if cell.next.get().is_some() {
+            if !cell.next.is_end() {
                 return BackEdgeWarmth::Full;
             }
             if cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed) == green_key_hash {
@@ -11621,17 +11675,17 @@ impl<S: JitState> JitDriver<S> {
 
     /// Return the buffers [`Self::take_entry_scratch`] handed out.
     fn entry_scratch_out(&self, scratch: Box<EntryScratch>) {
-        self.entry_scratch.set(Some(scratch));
+        self.entry_scratch.put(scratch);
     }
 
-    fn take_exit_raw_scratch(&self) -> Vec<i64> {
-        let mut raw = self.exit_raw_scratch.take();
+    fn take_exit_raw_scratch(&self) -> Box<Vec<i64>> {
+        let mut raw = self.exit_raw_scratch.take().unwrap_or_default();
         raw.clear();
         raw
     }
 
-    fn exit_raw_scratch_out(&self, raw: Vec<i64>) {
-        self.exit_raw_scratch.set(raw);
+    fn exit_raw_scratch_out(&self, raw: Box<Vec<i64>>) {
+        self.exit_raw_scratch.put(raw);
     }
 
     /// The driver's static data, resolved once and then shared.
@@ -11707,14 +11761,14 @@ impl<S: JitState> JitDriver<S> {
     /// election. The template never sets `active_jitdriver_sd`, so
     /// `MetaInterp::virtualizable_info` would scan `jitdrivers_sd`.
     #[inline(always)]
-    fn this_driver_virtualizable_info(&self) -> Option<&VirtualizableInfo> {
+    fn this_driver_virtualizable_info(&self) -> Option<&std::sync::Arc<VirtualizableInfo>> {
         if let Some(Some(d)) = self.descriptor_cache.get() {
-            if let Some(info) = d.virtualizable_info.as_deref() {
+            if let Some(info) = d.virtualizable_info.as_ref() {
                 return Some(info);
             }
         }
         if let Some(d) = self.descriptor.as_ref() {
-            if let Some(info) = d.virtualizable_info.as_deref() {
+            if let Some(info) = d.virtualizable_info.as_ref() {
                 return Some(info);
             }
         }
@@ -11725,9 +11779,7 @@ impl<S: JitState> JitDriver<S> {
             .unwrap_or(self.portal_entry.jd_index);
         // SAFETY: `table` is read here and nothing below writes setup fields.
         let table = unsafe { self.meta_shared.staticdata.jitdrivers_sd.read() };
-        table
-            .get(idx)
-            .and_then(|jd| jd.virtualizable_info.as_deref())
+        table.get(idx).and_then(|jd| jd.virtualizable_info.as_ref())
     }
 
     fn live_values_match_descriptor(
@@ -11866,7 +11918,7 @@ impl<S: JitState> JitDriver<S> {
         virtualizable: Option<&JitDriverVar>,
         recording: *mut TraceAttempt<S>,
     ) -> bool {
-        let info = self.this_driver_virtualizable_info();
+        let info = self.this_driver_virtualizable_info().map(|info| &**info);
 
         // Descriptor-gated token-reset path — RPython
         // compile.py::sync_before_jit calls `vinfo.reset_vable_token(virt)`
@@ -12029,7 +12081,7 @@ impl<S: JitState> JitDriver<S> {
         let Some(virtualizable) = virtualizable else {
             return;
         };
-        let vinfo = self.this_driver_virtualizable_info();
+        let vinfo = self.this_driver_virtualizable_info().map(|info| &**info);
         state.sync_named_virtualizable_after_jit(meta, &virtualizable.name, vinfo);
     }
 
@@ -12079,8 +12131,10 @@ impl<S: JitState> JitDriver<S> {
         // The current attempt's elected `active_jitdriver_sd` names the one
         // driver slot (`warmspot.py jd.virtualizable_info = ...`); the
         // template has none elected and assigns every slot.
-        self.meta_current_or_shared_mut()
-            .set_virtualizable_info(info);
+        let elected = self
+            .current_meta()
+            .and_then(|meta| meta.active_jitdriver_sd);
+        self.meta_shared.set_virtualizable_info(elected, info);
         self.recapture_portal_vinfo();
     }
 
@@ -12144,9 +12198,6 @@ impl<S: JitState> JitDriver<S> {
     /// `f` receives `(green_key, descr_id, count)`.
     pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + Sync + 'static) {
         self.meta_shared.set_on_guard_failure(f);
-        // The hook is shared; each live attempt carries its own copy of the
-        // gate (`MetaInterp::new_for_attempt`).
-        self.for_each_live_attempt(|attempt| attempt.meta.enable_guard_failure_diag());
     }
 
     /// Set a callback for swallowed compilation panics.
@@ -12239,39 +12290,27 @@ impl<S: JitState> JitDriver<S> {
         self.meta_shared.is_force_token_armed(token)
     }
 
-    /// The thread's MetaInterp when this thread has an attempt, else the
-    /// driver template. Does not allocate (`warmstate.py bound_reached`
-    /// the MetaInterp is a stack local; idle compiled run has none).
+    /// The MetaInterp of this thread's attempt. Does not allocate one
+    /// (`warmstate.py bound_reached`: the MetaInterp is a stack local, and an
+    /// idle compiled run has none).
     #[inline]
-    fn meta_current_or_shared(&self) -> &MetaInterp<S::Meta> {
+    fn current_meta(&self) -> Option<&MetaInterp<S::Meta>> {
         let ptr = self.current_attempt_ptr_or_null();
-        if ptr.is_null() {
-            self.meta_shared.as_ref()
-        } else {
-            unsafe { &(*ptr).meta }
-        }
+        // SAFETY: a non-null answer is this thread's live attempt.
+        (!ptr.is_null()).then(|| unsafe { &*(*ptr).meta })
     }
 
-    /// Mutable counterpart of [`Self::meta_current_or_shared`].
+    /// What every attempt of this driver shares: the backend, `metainterp_sd`
+    /// and the warm states on `jitdrivers_sd`.
     #[inline]
-    fn meta_current_or_shared_mut(&mut self) -> &mut MetaInterp<S::Meta> {
-        let ptr = self.current_attempt_ptr_or_null();
-        if ptr.is_null() {
-            &mut *self.meta_shared
-        } else {
-            unsafe { &mut (*ptr).meta }
-        }
-    }
-
-    /// The MetaInterp every attempt of this driver is copied from, for the
-    /// handles all of them share: the backend, `metainterp_sd` and the warm
-    /// states on `jitdrivers_sd`. No trace runs on it, so its per-trace fields
-    /// say nothing about this thread's trace; [`Self::read_attempt`] does.
-    ///
-    /// Only `&mut self` methods write it, so the borrow is an ordinary one.
-    #[inline]
-    pub fn shared_meta(&self) -> &MetaInterp<S::Meta> {
+    pub fn shared_meta(&self) -> &crate::pyjitpl::MetaInterpShared {
         &self.meta_shared
+    }
+
+    /// The shared state, for a setup method that runs before the first attempt.
+    fn setup_shared(&mut self) -> &mut crate::pyjitpl::MetaInterpShared {
+        std::sync::Arc::get_mut(&mut self.meta_shared)
+            .expect("the shared MetaInterp state is written before the first attempt")
     }
 
     /// Get mutable access to the underlying MetaInterp.
@@ -13377,13 +13416,15 @@ impl<S: JitState> JitDriver<S> {
         // `maybe_compile_and_run` reads `warmrunnerdesc.jitcounter`
         // (`MetaInterpStaticData.jitcounter`), not
         // `jitdrivers_sd[jd_no].warmstate`.
-        let head = self.meta_shared.staticdata.jitcounter.lookup_chain(hash)?;
-        if head.jitdriver_sd == jd_index && head.comparekey(green_values, green_types) {
-            // SAFETY: the lookup and `comparekey` reach no safepoint.
-            return Some(unsafe { head.to_arc() });
+        // SAFETY: the walk and `comparekey` reach no safepoint.
+        unsafe {
+            let head = self.meta_shared.staticdata.jitcounter.lookup_chain(hash)?;
+            if head.jitdriver_sd == jd_index && head.comparekey(green_values, green_types) {
+                return Some(head.to_arc());
+            }
+            let next = head.next.get()?;
+            self.compiled_function_token_chain(next, green_values, green_types)
         }
-        let next = head.next.get()?;
-        self.compiled_function_token_chain(next, green_values, green_types)
     }
 
     #[inline(always)]
@@ -13396,9 +13437,13 @@ impl<S: JitState> JitDriver<S> {
 
     /// `maybe_compile_and_run`'s `cell = cell.next` walk after the head missed
     /// `isinstance` / `comparekey(*greenargs)`.
+    ///
+    /// # Safety
+    ///
+    /// The caller reached no safepoint since it loaded `next` from the chain.
     #[cold]
     #[inline(never)]
-    fn compiled_function_token_chain(
+    unsafe fn compiled_function_token_chain(
         &self,
         next: &BaseJitCell,
         green_values: &[i64],
@@ -13411,7 +13456,7 @@ impl<S: JitState> JitDriver<S> {
                 // SAFETY: the walk and `comparekey` reach no safepoint.
                 return Some(unsafe { c.to_arc() });
             }
-            cell = c.next.get();
+            cell = unsafe { c.next.get() };
         }
         None
     }
@@ -13998,29 +14043,8 @@ impl<S: JitState> JitDriver<S> {
 
     /// Actual key the last compile_loop stored under.
     pub fn last_compiled_key(&self) -> Option<u64> {
-        let ptr = self.current_attempt_ptr_or_null();
-        if !ptr.is_null() {
-            return unsafe { (*ptr).meta.last_compiled_key() };
-        }
-        self.meta_shared.last_compiled_key()
-    }
-
-    /// Owning loop token of the last successful loop/bridge artifact.
-    pub fn last_compiled_artifact_token(
-        &self,
-    ) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
-        let ptr = self.current_attempt_ptr_or_null();
-        if !ptr.is_null() {
-            return unsafe { (*ptr).meta.last_compiled_artifact_token() };
-        }
-        self.meta_shared.last_compiled_artifact_token()
-    }
-
-    pub fn clear_last_compiled_artifact_token(&self) {
-        self.tracing_session()
-            .attempt_mut()
-            .meta
-            .clear_last_compiled_artifact_token();
+        self.current_meta()
+            .and_then(|meta| meta.last_compiled_key())
     }
 
     /// warmstate.py:437-444 starting cell's green_key (the cell on which
@@ -14076,8 +14100,7 @@ impl<S: JitState> JitDriver<S> {
         // `jd.result_type` and the backend descrs live on the shared
         // staticdata; each live attempt carries a copy of the kind
         // (`MetaInterp::new_for_attempt`).
-        self.meta_shared.set_result_type(tp);
-        self.for_each_live_attempt(|attempt| attempt.meta.result_type = tp);
+        self.setup_shared().set_result_type(tp);
     }
 
     /// `warmspot.py` builds one `cpu` and hands it to `metainterp_sd`;
@@ -14085,8 +14108,7 @@ impl<S: JitState> JitDriver<S> {
     /// The template and every live attempt carry the copy, and
     /// `MetaInterp::new_for_attempt` copies it from the template.
     pub fn set_cpu(&mut self, cpu: std::sync::Arc<dyn crate::cpu::Cpu>) {
-        self.meta_shared.set_cpu(std::sync::Arc::clone(&cpu));
-        self.for_each_live_attempt(|attempt| attempt.meta.set_cpu(std::sync::Arc::clone(&cpu)));
+        self.setup_shared().set_cpu(cpu);
     }
 
     /// warmstate.py:385 — whether this driver's portal returns a raw int.
@@ -15779,10 +15801,9 @@ mod tests {
         let mut b = JitDriver::<CountingDoorState>::new(1);
         a.attempt_mut().meta.portal_call_depth.set(5);
         let a_meta = std::ptr::from_ref(a.attempt().meta.as_ref());
-        assert_eq!(
-            std::ptr::from_ref(&*b.read_attempt()),
-            std::ptr::from_ref(b.meta_shared.as_ref()),
-            "no attempt of b yet: b reads its template, not a's attempt"
+        assert!(
+            b.read_attempt().is_none(),
+            "no attempt of b yet: b does not read a's attempt"
         );
         b.attempt_mut().meta.portal_call_depth.set(7);
         let b_ptr = std::ptr::from_mut(b.attempt_mut());
@@ -15793,7 +15814,7 @@ mod tests {
         );
         assert_eq!(std::ptr::from_ref(a.attempt().meta.as_ref()), a_meta);
         assert_eq!(a.attempt().meta.portal_call_depth.get(), 5);
-        assert_eq!(a.read_attempt().portal_call_depth.get(), 5);
+        assert_eq!(a.read_attempt().unwrap().portal_call_depth.get(), 5);
         assert_eq!(std::ptr::from_mut(b.attempt_mut()), b_ptr);
 
         a.park_nested_trace();
@@ -15911,19 +15932,17 @@ mod tests {
         let driver = JitDriver::<CountingDoorState>::new(1);
         let panics =
             |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
-        // No attempt yet: the read is of the template and allocates none.
-        let template = driver.read_attempt();
+        // No attempt yet: a read allocates none.
+        assert!(driver.read_attempt().is_none());
         assert!(!driver.has_live_metainterp_attempt());
-        assert!(std::ptr::eq(&*template, driver.shared_meta()));
-        drop(template);
 
         let mut session = driver.tracing_session();
         session.meta_mut().portal_call_depth.set(3);
         assert!(panics(&|| drop(driver.read_attempt())));
         drop(session);
 
-        let first = driver.read_attempt();
-        let second = driver.read_attempt();
+        let first = driver.read_attempt().unwrap();
+        let second = driver.read_attempt().unwrap();
         assert_eq!(first.portal_call_depth.get(), 3);
         drop(first);
         assert!(panics(&|| drop(driver.tracing_session())));
@@ -16071,7 +16090,7 @@ mod tests {
                     let _gil = majit_gc::rgil::GilGuard::acquire();
                     let d = unsafe { &mut *(driver.0 as *mut JitDriver<CountingDoorState>) };
                     d.park_nested_trace();
-                    let addr = std::ptr::from_ref(&*d.read_attempt()) as usize;
+                    let addr = std::ptr::from_ref(&*d.read_attempt().unwrap()) as usize;
                     a_ready_tx.send(addr).unwrap();
                     addr
                 };
@@ -16079,7 +16098,10 @@ mod tests {
                 {
                     let _gil = majit_gc::rgil::GilGuard::acquire();
                     let d = unsafe { &mut *(driver.0 as *mut JitDriver<CountingDoorState>) };
-                    assert_eq!(std::ptr::from_ref(&*d.read_attempt()) as usize, addr);
+                    assert_eq!(
+                        std::ptr::from_ref(&*d.read_attempt().unwrap()) as usize,
+                        addr
+                    );
                     unsafe { d.restore_nested_trace() };
                 }
                 majit_gc::gc_sync::gc_thread_die();
@@ -16097,14 +16119,17 @@ mod tests {
                     let _gil = majit_gc::rgil::GilGuard::acquire();
                     let d = unsafe { &mut *(driver.0 as *mut JitDriver<CountingDoorState>) };
                     let _ = d.attempt();
-                    let b_addr = std::ptr::from_ref(&*d.read_attempt()) as usize;
+                    let b_addr = std::ptr::from_ref(&*d.read_attempt().unwrap()) as usize;
                     assert_ne!(b_addr, a_addr, "thread B must not reuse A's MetaInterp");
                     d.park_nested_trace();
-                    let nested = std::ptr::from_ref(&*d.read_attempt()) as usize;
+                    let nested = std::ptr::from_ref(&*d.read_attempt().unwrap()) as usize;
                     assert_ne!(nested, b_addr);
                     assert_ne!(nested, a_addr);
                     unsafe { d.restore_nested_trace() };
-                    assert_eq!(std::ptr::from_ref(&*d.read_attempt()) as usize, b_addr);
+                    assert_eq!(
+                        std::ptr::from_ref(&*d.read_attempt().unwrap()) as usize,
+                        b_addr
+                    );
                 }
                 majit_gc::gc_sync::gc_thread_die();
                 assert_eq!(majit_gc::threadlocal::current_trace_attempt(), 0);
@@ -16370,7 +16395,7 @@ mod tests {
                 raising_exception: true,
             })
         });
-        let attempt = driver.read_attempt();
+        let attempt = driver.read_attempt().unwrap();
         let pending = attempt
             .pending_abort_blackhole()
             .expect("Abort arm staged a convert image");
@@ -16414,7 +16439,7 @@ mod tests {
                 raising_exception: true,
             })
         });
-        let attempt = driver.read_attempt();
+        let attempt = driver.read_attempt().unwrap();
         let pending = attempt
             .pending_abort_blackhole()
             .expect("Abort arm staged a convert image");
@@ -16456,7 +16481,9 @@ mod tests {
             TraceAction::Abort
         });
         assert!(
-            driver.read_attempt().pending_abort_blackhole().is_none(),
+            driver
+                .read_attempt()
+                .is_none_or(|meta| meta.pending_abort_blackhole().is_none()),
             "FBW abort without a published latch must not convert MetaInterp.framestack"
         );
     }
@@ -16492,7 +16519,9 @@ mod tests {
             TraceAction::Abort
         });
         assert!(
-            driver.read_attempt().pending_abort_blackhole().is_none(),
+            driver
+                .read_attempt()
+                .is_none_or(|meta| meta.pending_abort_blackhole().is_none()),
             "panic abort must not stage interpret framestack as a blackhole"
         );
     }
@@ -18198,10 +18227,7 @@ mod tests {
             .warm_state_for_driver(0)
             .lookup_chain(colliding)
             .expect("the colliding hash must see the occupied slot");
-        assert!(
-            cell.next.get().is_none(),
-            "the bucket must be a single cell"
-        );
+        assert!(cell.next.is_end(), "the bucket must be a single cell");
         assert_eq!(
             cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
             occupant
@@ -18284,7 +18310,7 @@ mod tests {
             .warm_state_for_driver(0)
             .lookup_chain(key.get_uhash())
             .expect("disable_noninlinable_function_for_key installs a cell");
-        assert!(cell.next.get().is_none());
+        assert!(cell.next.is_end());
         assert_eq!(
             cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
             key.get_uhash()
@@ -18535,7 +18561,7 @@ mod tests {
                 cell.comparekey(&values, &types),
                 "JitCell(*greenargs) stores comparekey"
             );
-            assert!(cell.next.get().is_none(), "these greens own one cell");
+            assert!(cell.next.is_end(), "these greens own one cell");
         }
 
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(101));
@@ -18739,13 +18765,12 @@ mod tests {
             let cell = driver
                 .attempt()
                 .meta
-                .staticdata
-                .jitcounter
+                .warm_state_for_driver(0)
                 .lookup_chain(foreign_hash)
                 .expect("jd0 filed the slot head");
             assert_eq!(cell.jitdriver_sd, idx0);
             assert!(
-                cell.next.get().is_none(),
+                cell.next.is_end(),
                 "the isinstance miss is a lone head, not a chain"
             );
             assert!(
@@ -18908,12 +18933,11 @@ mod tests {
             let cell = driver
                 .attempt()
                 .meta
-                .staticdata
-                .jitcounter
+                .warm_state_for_driver(0)
                 .lookup_chain(hash)
                 .expect("slot occupied");
             assert!(
-                cell.next.get().is_some(),
+                !cell.next.is_end(),
                 "the two keys share one lookup_chain slot"
             );
         }
@@ -18996,11 +19020,10 @@ mod tests {
                 let cell = driver
                     .attempt()
                     .meta
-                    .staticdata
-                    .jitcounter
+                    .warm_state_for_driver(0)
                     .lookup_chain(occupant.get_uhash())
                     .expect("occupant filed the slot");
-                assert!(cell.next.get().is_none(), "fixture: a single occupant");
+                assert!(cell.next.is_end(), "fixture: a single occupant");
                 assert_eq!(
                     cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
                     occupant.get_uhash()
@@ -20351,7 +20374,7 @@ mod tests {
             .expect("the compiled cell has a procedure token");
         assert!(!result.is_finish, "expected the GuardFalse exit");
         let descr = result.descr_arc.as_ref().expect("guard exit descr");
-        let exit_values = MetaInterp::<()>::decode_exit_slots(
+        let exit_values = crate::pyjitpl::MetaInterpShared::decode_exit_slots(
             driver.meta_shared.backend(),
             result.deadframe.as_ref().expect("guard exit deadframe"),
             descr.as_fail_descr().expect("guard descr").fail_arg_types(),
@@ -20848,7 +20871,7 @@ mod tests {
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
         });
         driver.attempt_mut().meta.partial_trace =
-            Some(crate::pyjitpl::PartialTrace::new(Vec::new(), Vec::new()));
+            Some(crate::pyjitpl::PartialTrace::new(Vec::new(), Vec::new()).into());
         driver.attempt_mut().meta.retracing_from = Some(start);
         let calls = std::cell::Cell::new(0u32);
         driver.merge_point(|_meta, _sym| {
@@ -21651,7 +21674,7 @@ mod tests {
         let driver = JitDriver::<AutoVableState>::new(5);
         let info = driver
             .shared_meta()
-            .virtualizable_info()
+            .unelected_virtualizable_info()
             .expect("driver should auto-register __build_virtualizable_info");
         assert_eq!(info.token_offset, 24);
         assert_eq!(info.static_fields.len(), 1);
@@ -22511,7 +22534,7 @@ mod tests {
                 _: &mut (),
                 ctx: &mut crate::TraceCtx,
                 _: &crate::ResumeDataResult,
-                _: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+                _: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
                 _: &[i64],
                 _: &[Type],
                 _: &mut crate::BridgeVirtualCache<'_>,
@@ -22812,7 +22835,7 @@ mod tests {
                 _: &mut (),
                 _: &mut crate::TraceCtx,
                 _: &crate::ResumeDataResult,
-                _: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+                _: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
                 _: &[i64],
                 _: &[Type],
                 _: &mut crate::BridgeVirtualCache<'_>,
@@ -22832,7 +22855,7 @@ mod tests {
                 _: &mut (),
                 _: &mut crate::TraceCtx,
                 _: &crate::ResumeDataResult,
-                _: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+                _: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
                 _: &[i64],
                 _: &[Type],
                 _: &mut crate::BridgeVirtualCache<'_>,
@@ -23113,7 +23136,9 @@ mod tests {
              deadframe re-read; got {resume:?}"
         );
         assert!(
-            driver.read_attempt().pending_abort_blackhole().is_none(),
+            driver
+                .read_attempt()
+                .is_none_or(|meta| meta.pending_abort_blackhole().is_none()),
             "run_pending_abort_blackhole consumes the staged convert image"
         );
         assert!(!driver.is_tracing());
@@ -23285,7 +23310,9 @@ mod tests {
             "the rebuilt foreign-root register must survive portal-layout substitution"
         );
         assert!(
-            driver.read_attempt().pending_abort_blackhole().is_none(),
+            driver
+                .read_attempt()
+                .is_none_or(|meta| meta.pending_abort_blackhole().is_none()),
             "run_pending_abort_blackhole consumes the staged convert image"
         );
         assert!(!driver.is_tracing());
@@ -23449,7 +23476,9 @@ mod tests {
             "void_return Halt must finish as DoneWithThisFrame(None); got {resume:?}"
         );
         assert!(
-            driver.read_attempt().pending_abort_blackhole().is_none(),
+            driver
+                .read_attempt()
+                .is_none_or(|meta| meta.pending_abort_blackhole().is_none()),
             "run_pending_abort_blackhole consumes the staged convert image"
         );
         assert!(!driver.is_tracing());
@@ -23549,7 +23578,7 @@ mod tests {
         let value_i = consts.len() as i32;
         consts.push(majit_ir::Const::Int(value));
         fd.set_rd_consts(Some(consts));
-        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: None,
                 type_id: 1,
@@ -24091,7 +24120,7 @@ mod tests {
         let value_i = consts.len() as i32;
         consts.push(majit_ir::Const::Int(value));
         fd.set_rd_consts(Some(consts));
-        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VRawSliceInfo {
                 offset: 0,
                 fieldnums: vec![crate::resume::tag(0, crate::resume::TAGBOX).unwrap()],
@@ -24315,7 +24344,7 @@ mod tests {
         let storage = crate::resume::new_resume_storage(
             majit_ir::NumberingRef::from_bytes(&[]),
             consts,
-            vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: Some(size),
                 type_id: 1,
                 known_class: None,
@@ -24675,7 +24704,7 @@ mod tests {
                 _: &mut (),
                 _: &mut crate::TraceCtx,
                 _: &crate::ResumeDataResult,
-                _: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+                _: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
                 _: &[i64],
                 _: &[Type],
                 _: &mut crate::BridgeVirtualCache<'_>,
@@ -24691,7 +24720,7 @@ mod tests {
                 _: &mut (),
                 ctx: &mut crate::TraceCtx,
                 _: &crate::ResumeDataResult,
-                _: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+                _: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
                 _: &[i64],
                 _: &[Type],
                 _: &mut crate::BridgeVirtualCache<'_>,
@@ -25203,10 +25232,7 @@ mod tests {
                 .warm_state_for_driver(0)
                 .lookup_chain(green_key)
                 .expect("the temporary callback installed one cell");
-            assert!(
-                cell.next.get().is_none(),
-                "the fast path only owns a lone cell"
-            );
+            assert!(cell.next.is_end(), "the fast path only owns a lone cell");
             assert_eq!(
                 cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
                 green_key
@@ -25265,7 +25291,7 @@ mod tests {
             .warm_state_for_driver(0)
             .lookup_chain(green_key)
             .expect("the original cell is still the bucket");
-        assert!(cell.next.get().is_none());
+        assert!(cell.next.is_end());
         assert!(cell.is_tracing());
         assert!(
             cell.flags

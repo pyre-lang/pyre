@@ -10400,8 +10400,8 @@ impl CompiledLoop {
 /// that `attach_bridge` (`fail_descr_attach_bridge` below) published
 /// via `Arc::into_raw(Arc::new(bridge))`. `increment_strong_count`
 /// followed by `Arc::from_raw` produces an additional owning `Arc`
-/// without taking the original — the cell still holds the same raw
-/// pointer the descr's `Drop` reclaims.
+/// without taking the original — the cells keep every payload until
+/// the descr is dropped.
 pub(crate) fn fail_descr_bridge_ref(fd: &dyn FailDescr) -> Option<Arc<BridgeData>> {
     let ptr = fd.bridge_dispatch_load();
     if ptr.is_null() {
@@ -10425,6 +10425,10 @@ pub(crate) fn fail_descr_bridge_ref(fd: &dyn FailDescr) -> Option<Arc<BridgeData
 pub(crate) fn fail_descr_attach_bridge(fd: &dyn FailDescr, bridge: BridgeData) {
     let code_ptr = bridge.code_ptr as usize;
     let body_ptr = bridge.body_ptr as usize;
+    // Another thread can take each way into the bridge as soon as it is open,
+    // and what runs the bridge reads the payload.
+    let payload = Arc::into_raw(Arc::new(bridge)) as *mut ();
+    fd.bridge_dispatch_store(payload, drop_bridge_payload);
     // Host `execute_bridge` still dispatches through the cache cells.
     // In-code hits go through the patched trampoline (`adr_jump_offset`).
     fd.store_bridge_caches(code_ptr, body_ptr);
@@ -10432,11 +10436,6 @@ pub(crate) fn fail_descr_attach_bridge(fd: &dyn FailDescr, bridge: BridgeData) {
     // overwrite the recovery trampoline with a JMP to the bridge body.
     if fd.adr_jump_offset() != 0 {
         crate::stub::patch_jump_for_descr(fd, body_ptr);
-    }
-    let new_ptr = Arc::into_raw(Arc::new(bridge)) as *mut ();
-    let old_ptr = fd.bridge_dispatch_swap(new_ptr, drop_bridge_payload);
-    if !old_ptr.is_null() {
-        unsafe { drop(Arc::from_raw(old_ptr as *const BridgeData)) };
     }
 }
 

@@ -229,9 +229,8 @@ impl Eq for Const {}
 /// RPython stores one mutable list object on the guard and reference-shares it
 /// with copied descriptors and every resume-data reader.  Rust needs interior
 /// mutability because the stop-the-world GC root walker forwards the
-/// `Const::Ref` field after the pool has been shared.  The JIT and collector
-/// run under the same single-threaded/GIL contract; mutator access resumes
-/// only after collection has finished.
+/// `Const::Ref` field after the pool has been shared.  Every mutator is
+/// stopped then; mutator access resumes only after collection has finished.
 pub struct SharedConstPool {
     values: std::cell::UnsafeCell<Vec<Const>>,
     visited_generation: std::sync::atomic::AtomicU64,

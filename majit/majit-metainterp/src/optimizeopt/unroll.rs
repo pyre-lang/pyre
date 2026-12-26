@@ -3335,6 +3335,12 @@ impl Clone for ExportedState {
     }
 }
 
+impl crate::compiler_owned::Release for ExportedState {
+    fn release_thread_roots(&mut self) {
+        self.release_roots();
+    }
+}
+
 impl Drop for ExportedState {
     fn drop(&mut self) {
         self.release_roots();

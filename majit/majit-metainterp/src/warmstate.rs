@@ -72,19 +72,31 @@ impl AtomicJcFlags {
 pub struct CellLink(AtomicPtr<BaseJitCell>);
 
 impl CellLink {
-    /// The cell, good until the caller reaches a safepoint. A cell that was
-    /// removed keeps its link, so a thread that stands on it can go on; but the
-    /// link of a cell held across a safepoint must not be followed.
+    /// The cell. A cell that was removed keeps its link, so a thread that
+    /// stands on it can go on.
+    ///
+    /// # Safety
+    ///
+    /// The caller reaches no safepoint while it uses the reference: a removed
+    /// cell is dropped after the next minor collection. For the same reason it
+    /// reached none since it loaded the cell this link is in, even if it holds
+    /// that cell by an `Arc`. [`BaseJitCell::to_arc`] keeps the cell longer.
     #[inline(always)]
-    pub fn get(&self) -> Option<&BaseJitCell> {
-        // SAFETY: a removed cell is dropped only after a minor collection,
-        // which stops every thread that could have loaded this pointer.
+    pub(crate) unsafe fn get(&self) -> Option<&BaseJitCell> {
+        // SAFETY: a minor collection stops every thread that could have loaded
+        // this pointer, and the caller lets none happen.
         unsafe { self.0.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// Whether no cell follows.
+    #[inline(always)]
+    pub fn is_end(&self) -> bool {
+        self.0.load(Ordering::Acquire).is_null()
     }
 
     /// Put `cell` at the end of the chain, which this link is.
     pub(crate) fn append(&self, cell: Arc<BaseJitCell>) {
-        debug_assert!(self.get().is_none(), "not the end of the chain");
+        debug_assert!(self.is_end(), "not the end of the chain");
         self.0
             .store(Arc::into_raw(cell).cast_mut(), Ordering::Release);
     }
@@ -716,6 +728,11 @@ impl BaseJitCell {
             token: Self::_makeref(&loop_token),
             invalidated: Arc::clone(&loop_token.invalidated),
         }));
+        // A thread that finds a temporary token has to find the flag too, see
+        // `maybe_compile_and_run_decision`.
+        if tmp {
+            self.flags.insert(JcFlags::JC_TEMPORARY);
+        }
         let old = self.procedure_token.swap(new, Ordering::AcqRel);
         let old = (!old.is_null()).then(|| {
             // SAFETY: the cell owned the box, and the swap took it out.
@@ -726,13 +743,10 @@ impl BaseJitCell {
             replaced.push(old);
             token
         });
-        let old = old.flatten();
-        if tmp {
-            self.flags.insert(JcFlags::JC_TEMPORARY);
-        } else {
+        if !tmp {
             self.flags.remove(JcFlags::JC_TEMPORARY);
         }
-        old
+        old.flatten()
     }
 
     /// warmstate.py `has_seen_a_procedure_token`.
@@ -1437,6 +1451,12 @@ impl WarmEnterState {
             return (HotResult::NotHot, None);
         };
 
+        // Another thread can have attached a `compile_tmp_callback` token since
+        // the flags were read.
+        if cell.flags.get().contains(JcFlags::JC_TEMPORARY) {
+            return (tick_result(self, hash, increment), None);
+        }
+
         // warmstate.py maybe_compile_and_run: confirm_enter_jit before EnterJitAssembler.
         if matches!(confirm_at, ConfirmAt::Here)
             && !self.confirm_enter_jit_if_available(greenargs, green_types, reds)
@@ -1498,6 +1518,10 @@ impl WarmEnterState {
     }
 
     /// Set `JC_TRACING`, for the one thread that finds it clear.
+    ///
+    /// As in `bound_reached`, the token is not looked at again. When another
+    /// thread compiled the cell since the caller's decision, this one compiles
+    /// a second loop, which replaces the first (`redirect_call_assembler`).
     fn claim_cell_for_tracing(&self, cell: &BaseJitCell) -> bool {
         let before = cell
             .flags
@@ -2636,11 +2660,13 @@ impl WarmEnterState {
     /// leak: a cell whose token is not invalidated keeps running compiled code
     /// built under an assumption that has just been retracted.
     pub fn invalidate_all(&self) {
-        self.counter.for_each_cell(|cell| {
+        let invalidate = |cell: &BaseJitCell| {
             if let Some(token) = cell.seen_procedure_token() {
                 token.invalidate();
             }
-        });
+        };
+        // SAFETY: invalidating a token does not allocate in the GC.
+        unsafe { self.counter.for_each_cell(invalidate) };
     }
 
     // ── BaseJitCell state machine API ──
@@ -2988,7 +3014,7 @@ impl WarmEnterState {
     /// today" note above applies to the state counters only.
     pub fn get_stats(&self) -> JitStats {
         let mut stats = JitStats::default();
-        self.counter.for_each_cell(|cell| {
+        let count = |cell: &BaseJitCell| {
             stats.num_cells += 1;
             stats.num_pinned_refs += cell.retained_greens.len();
             let invalidated = cell
@@ -3007,7 +3033,9 @@ impl WarmEnterState {
             if cell.flags.get().contains(JcFlags::JC_DONT_TRACE_HERE) {
                 stats.num_disable_noninlinable_function += 1;
             }
-        });
+        };
+        // SAFETY: counting reaches no safepoint.
+        unsafe { self.counter.for_each_cell(count) };
         stats
     }
 
@@ -3212,8 +3240,10 @@ impl WarmEnterState {
         // (`cell = jitcounter.lookup_chain(hash)`). The owned `Arc`
         // that [`Self::lookup_chain`] clones is for callers that store
         // the cell; this arm only reads flags and upgrades the token.
-        if let Some(cell) = self.counter.lookup_chain(hash)
-            && cell.next.get().is_none()
+        //
+        // SAFETY: this arm reaches no safepoint.
+        if let Some(cell) = unsafe { self.counter.lookup_chain(hash) }
+            && cell.next.is_end()
             && cell.cell_bucket.load(Ordering::Relaxed) == hash
             && cell.jitdriver_sd == self.jitdriver_sd
         {
@@ -3266,12 +3296,13 @@ impl WarmEnterState {
         hash: u64,
         greenargs: Option<(&[i64], &[GreenType])>,
     ) -> DoorCell {
-        let Some(cell) = self.counter.lookup_chain(hash) else {
+        // SAFETY: this function reaches no safepoint.
+        let Some(cell) = (unsafe { self.counter.lookup_chain(hash) }) else {
             return DoorCell::Empty;
         };
         // A chained bucket needs comparekey and stays on `back_edge_internal`.
         // A lone cell is the tick arm only when this hash owns it.
-        if cell.next.get().is_some() {
+        if !cell.next.is_end() {
             return DoorCell::Occupied;
         }
         // `lookup_chain` returns the table-slot head. `_get_index` keeps
@@ -3339,10 +3370,11 @@ impl WarmEnterState {
         // would otherwise walk back for it; noting it here costs one compare
         // per chain node instead of a second traversal.
         let mut by_key: Option<&BaseJitCell> = None;
-        let mut cell = self.counter.lookup_chain(hash);
+        // SAFETY: the walk reaches no safepoint.
+        let mut cell = unsafe { self.counter.lookup_chain(hash) };
         while let Some(c) = cell {
             if c.jitdriver_sd != self.jitdriver_sd {
-                cell = c.next.get();
+                cell = unsafe { c.next.get() };
                 continue;
             }
             if let Some(cell_key) = c.cell_key() {
@@ -3356,7 +3388,7 @@ impl WarmEnterState {
                     by_key = Some(c);
                 }
             }
-            cell = c.next.get();
+            cell = unsafe { c.next.get() };
         }
         // `bucket_of(hash) == hash` says [`Self::cell_by_key`] would search
         // THIS slot for `hash`, so the walk above has already decided it: a key
@@ -3421,7 +3453,8 @@ impl WarmEnterState {
     fn cell_keys_at(&self, hash: u64) -> (usize, Option<u64>) {
         let mut count = 0;
         let mut first = None;
-        let mut cell = self.counter.lookup_chain(hash);
+        // SAFETY: the walk reaches no safepoint.
+        let mut cell = unsafe { self.counter.lookup_chain(hash) };
         while let Some(c) = cell {
             if c.jitdriver_sd == self.jitdriver_sd
                 && let Some(cell_key) = c.cell_key()
@@ -3432,7 +3465,7 @@ impl WarmEnterState {
                     first = Some(cell_key);
                 }
             }
-            cell = c.next.get();
+            cell = unsafe { c.next.get() };
         }
         (count, first)
     }
@@ -3452,10 +3485,8 @@ impl WarmEnterState {
     /// `comparekey`; this one hands back the slot as upstream does.
     #[inline]
     pub fn lookup_chain(&self, hash: u64) -> Option<Arc<BaseJitCell>> {
-        // SAFETY: the cell was just loaded from the table.
-        self.counter
-            .lookup_chain(hash)
-            .map(|cell| unsafe { cell.to_arc() })
+        // SAFETY: no safepoint is reached between the load and `to_arc`.
+        unsafe { self.counter.lookup_chain(hash).map(|cell| cell.to_arc()) }
     }
 
     /// `jitcounter.install_new_cell(hash, newcell)` (counter.py), reached
@@ -3522,13 +3553,14 @@ impl WarmEnterState {
         greenargs: &[i64],
         types: &[GreenType],
     ) -> Option<Arc<BaseJitCell>> {
-        let mut cell = self.counter.lookup_chain(hash);
+        // SAFETY: the walk reaches no safepoint.
+        let mut cell = unsafe { self.counter.lookup_chain(hash) };
         while let Some(c) = cell {
             if c.jitdriver_sd == self.jitdriver_sd && c.comparekey(greenargs, types) {
                 // SAFETY: the walk and `comparekey` reach no safepoint.
                 return Some(unsafe { c.to_arc() });
             }
-            cell = c.next.get();
+            cell = unsafe { c.next.get() };
         }
         None
     }
@@ -3608,8 +3640,9 @@ mod tests {
             });
             assert_eq!(started, 1, "round {round}");
             let mut filed = 0;
-            ws.counter
-                .for_each_cell(|cell| filed += cell.comparekey_matches(&key) as usize);
+            let count = |cell: &BaseJitCell| filed += cell.comparekey_matches(&key) as usize;
+            // SAFETY: counting reaches no safepoint.
+            unsafe { ws.counter.for_each_cell(count) };
             assert_eq!(filed, 1, "round {round}: one green key is one cell");
         }
     }
@@ -6936,7 +6969,8 @@ mod tests {
             .lookup_chain(bucket)
             .expect("bucket head exists after install");
         assert_eq!(&head.greens[..], &key_head_after_chain.values[..]);
-        let next = head.next.get().expect("chain has a second cell");
+        // SAFETY: this test starts no collection.
+        let next = unsafe { head.next.get() }.expect("chain has a second cell");
         assert_eq!(&next.greens[..], &key_chained.values[..]);
 
         // Fast path: lookup_chain_with_key(key_head_after_chain) finds
@@ -6973,11 +7007,7 @@ mod tests {
             JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED),
         );
         assert!(
-            ws.lookup_chain(hash)
-                .expect("installed")
-                .next
-                .get()
-                .is_none(),
+            ws.lookup_chain(hash).expect("installed").next.is_end(),
             "test needs a unique occupant"
         );
         let miss = (key_miss.values.as_slice(), key_miss.types.as_slice());
@@ -7084,11 +7114,7 @@ mod tests {
             JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED),
         );
         assert!(
-            ws.lookup_chain(hash)
-                .expect("installed")
-                .next
-                .get()
-                .is_none(),
+            ws.lookup_chain(hash).expect("installed").next.is_end(),
             "test needs a unique occupant"
         );
         let hit = (key_hit.values.as_slice(), key_hit.types.as_slice());
@@ -7193,7 +7219,7 @@ mod tests {
         );
         GreenRefPin::with(&key_hit, |__p, __l| ws.ensure_cell_for_key(__p, __l));
         let cell = ws.lookup_chain(hash).expect("installed");
-        assert!(cell.next.get().is_none(), "test needs a unique occupant");
+        assert!(cell.next.is_end(), "test needs a unique occupant");
         cell.flags.insert(JcFlags::JC_TRACING);
         let hit = (key_hit.values.as_slice(), key_hit.types.as_slice());
         let miss = (key_miss.values.as_slice(), key_miss.types.as_slice());
@@ -7973,18 +7999,15 @@ mod tests {
             "fixture requires a tokenless head, or a head-only sweep would pass"
         );
         assert!(
-            chain_head
-                .next
-                .get()
-                .is_some_and(|c| c.has_seen_a_procedure_token()),
+            // SAFETY: this test starts no collection.
+            unsafe { chain_head.next.get() }.is_some_and(|c| c.has_seen_a_procedure_token()),
             "fixture requires the token on the CHAINED cell"
         );
 
         // 1. the chained cell's weak handle upgrades to the planted token.
         assert!(
-            chain_head
-                .next
-                .get()
+            // SAFETY: this test starts no collection.
+            unsafe { chain_head.next.get() }
                 .and_then(|c| c.seen_procedure_token())
                 .is_some_and(|tok| Arc::ptr_eq(&tok, &chained_token)),
             "a token on a chained cell must be findable"
@@ -7993,7 +8016,8 @@ mod tests {
         // 2. invalidate_all — the correctness one.
         ws.invalidate_all();
         let head = ws.lookup_chain(bucket).expect("chain survives");
-        let chained = head.next.get().expect("chain survives invalidate_all");
+        // SAFETY: this test starts no collection.
+        let chained = unsafe { head.next.get() }.expect("chain survives invalidate_all");
         assert!(
             chained
                 .seen_procedure_token()
@@ -8057,10 +8081,8 @@ mod tests {
         let head = ws.lookup_chain(bucket).expect("bucket has a head");
         assert_eq!(&head.greens[..], &key_a.values[..]);
         assert!(head.is_tracing(), "head A carries the TRACING flag");
-        let chained = head
-            .next
-            .get()
-            .expect("chained tail exists after second install");
+        // SAFETY: this test starts no collection.
+        let chained = unsafe { head.next.get() }.expect("chained tail exists after second install");
         assert_eq!(&chained.greens[..], &key_b.values[..]);
         assert!(!chained.is_tracing(), "B is fresh");
 
@@ -8085,7 +8107,8 @@ mod tests {
             "head A's TRACING flag must persist across maybe_compile_with_key(&key_b)",
         );
         assert_eq!(&head_after.greens[..], &key_a.values[..]);
-        let chained_after = head_after.next.get().expect("chained tail still present");
+        // SAFETY: this test starts no collection.
+        let chained_after = unsafe { head_after.next.get() }.expect("chained tail still present");
         assert_eq!(&chained_after.greens[..], &key_b.values[..]);
         assert!(
             !chained_after.is_tracing(),
@@ -8651,7 +8674,7 @@ mod tests {
         while let Some(c) = cell {
             len += 1;
             // SAFETY: the walk reaches no safepoint.
-            cell = c.next.get().map(|next| unsafe { next.to_arc() });
+            cell = unsafe { c.next.get().map(|next| next.to_arc()) };
         }
         len
     }
@@ -8766,7 +8789,7 @@ mod tests {
     /// would instead resolve this hash to the resident's cell and read its
     /// procedure token — a compiled loop belonging to different greens.
     ///
-    /// Against a `head.next.get().is_none()` rule this reads `Some(resident_hash)`
+    /// Against a `head.next.is_end()` rule this reads `Some(resident_hash)`
     /// and `resolve_cell_key` returns the resident's key.
     #[test]
     fn a_hash_owning_no_cell_is_not_answered_with_a_slot_neighbours() {
@@ -8969,7 +8992,7 @@ mod tests {
         );
         assert!(
             ws.lookup_chain(minted)
-                .is_some_and(|head| head.next.get().is_some()),
+                .is_some_and(|head| !head.next.is_end()),
             "fixture: the bucket this hash names holds both keys' cells",
         );
 
@@ -9150,7 +9173,7 @@ mod tests {
         assert_eq!(ws.occupied_buckets(), 1, "fixture must build ONE bucket");
         assert!(
             ws.lookup_chain(bucket)
-                .is_some_and(|head| head.next.get().is_some()),
+                .is_some_and(|head| !head.next.is_end()),
             "fixture must build a TWO-cell chain, or it cannot tell the \
              implementations apart",
         );

@@ -107,6 +107,7 @@ pub mod box_trace;
 pub use box_trace::{ExceptionTraceResidual, register_exception_trace_residual};
 pub mod call_descr;
 pub(crate) mod compile;
+mod compiler_owned;
 pub mod counter;
 /// The `indexmap` this crate's public signatures are written against.
 ///
@@ -279,7 +280,7 @@ pub use pyjitpl::{
     ClosureRuntimeWithResolver, CompileOutcome, DetailedDriverRunOutcome, InlineDecision,
     JitCodeMachine, JitCodeRuntime, JitCodeSym, JitHookDebugInfo, JitHookInterface, JitHookOp,
     JitHookOpKind, JitHooks, JitStats, MIFrame, MIFrameStack, MergePointBanks, MetaInterp,
-    MetaInterpGlobalData, MetaInterpRef, MetaInterpStaticData, PortalGreenKey,
+    MetaInterpGlobalData, MetaInterpRef, MetaInterpShared, MetaInterpStaticData, PortalGreenKey,
     PrepareResumeFromFailure, SharedBlackholeInterpPool, SharedLiveness, StandaloneFrameStack,
     SwitchToBlackhole, SymbolicFnaddrPathResolver, build_state_field_snapshot, call_int_function,
     call_int_function_typed, call_ref_function, call_ref_function_typed, call_void_function,
@@ -2080,6 +2081,7 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     "unroll_free_retry_failed",
     "qmut_deps_simple_loop",
     "qmut_deps_entry_bridge",
+    // retired (`record_loop_or_bridge` registers the deps; index kept)
     "qmut_deps_blackhole_arm",
     // The second of the driver's two "close kept the trace alive, hand the
     // walk back" re-entries (`take_keep_tracing_after_close`). Its sibling has

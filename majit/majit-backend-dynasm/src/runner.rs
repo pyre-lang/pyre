@@ -3657,7 +3657,7 @@ impl Backend for DynasmBackend {
         // same `ResumeGuardDescr` Arc upstream targets.
         if let Some(clt) = token.compiled_loop_token() {
             compiled.fail_descrs.for_each_descr(|descr| {
-                if !descr.is_resume_guard() {
+                if !(descr.is_resume_guard() || descr.is_resume_guard_copied()) {
                     return;
                 }
                 if let Some(fd) = descr.as_fail_descr() {
@@ -4051,7 +4051,7 @@ impl Backend for DynasmBackend {
         // `is_resume_guard()` predicate (`compile.py:185`).
         if let Some(clt) = original_token.compiled_loop_token() {
             compiled.fail_descrs.for_each_descr(|descr| {
-                if !descr.is_resume_guard() {
+                if !(descr.is_resume_guard() || descr.is_resume_guard_copied()) {
                     return;
                 }
                 if let Some(fd) = descr.as_fail_descr() {

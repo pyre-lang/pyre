@@ -8,34 +8,17 @@
 //! `DynasmFailDescr` was retired; the cranelift counterpart was
 //! also retired once codegen-bound payload was lifted here.
 //!
-//! # Concurrency invariant (audited 2026-05-19)
+//! # Threads
 //!
-//! Several slots — `bridge_dispatch_cell` (`AtomicPtr<()>`), and
-//! `bridge_code_ptr_cache` / `bridge_body_ptr_cache` — are accessed
-//! through atomics so that JIT-baked machine code can read them without
-//! a Mutex.  The `Arc::into_raw` / `Arc::increment_strong_count` /
-//! `Arc::from_raw` protocol used on the dispatch cell has a textbook
-//! `load → retain` window that is unsafe under truly concurrent
-//! publishers or droppers.  The protocol relies on this invariant:
-//!
-//! - `bridge_dispatch_swap` and the corresponding readers all execute
-//!   on pyre's single JIT thread (RPython GIL parity).  All call paths
-//!   originate from `MetaInterp` / backend codegen, both serial.
-//! - `Drop::drop` for `BridgeDispatchCells` runs when the last `Arc<dyn
-//!   FailDescr>` is released; a reader inside `bridge_dispatch_load()`
-//!   necessarily holds such an `Arc` for the borrow lifetime, so drop
-//!   cannot interleave with the load → retain window.
-//! - The driver spawns no background thread at all.
-//!
-//! These three facts together close the race CodeRabbit and Codex
-//! flagged on PR #68 (Critical #6/#10/#13).  Any future change that
-//! introduces multi-threaded descr publishing or compilation MUST
-//! replace this protocol with a hazard-pointer / RCU scheme — atomics
-//! alone do not suffice.
+//! The thread that compiles fills a descr in before the code that names it is
+//! published. Every other thread only reads it. What changes later is atomic
+//! (`status`, `adr_jump_offset`, [`BridgeDispatchCells`]) or set once.
+//! JIT-baked machine code reads the bridge cells, so they take no lock. A
+//! bridge that another one replaces stays alive until the descr is dropped: a
+//! thread can have loaded its address.
 
 use std::any::Any;
 use std::cell::UnsafeCell;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -43,6 +26,7 @@ use majit_ir::{
     AccumInfo, Const, Descr, DescrRef, FailDescr, GuardPendingFieldEntry, HandleFailClass,
     PlainResumeGuardStorage, RdVirtualInfo, Type,
 };
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::CompiledLoopToken;
@@ -161,16 +145,16 @@ pub struct ResumeGuardDescr {
     /// `compile.py:855` `_attrs_ = ('rd_numb', 'rd_consts',
     /// 'rd_virtuals', 'rd_pendingfields', 'status')`.
     pub payload: RdPayload,
-    /// RPython history.py:127 rd_vector_info — no Mutex needed, single-threaded.
+    /// `history.py` `AbstractFailDescr.rd_vector_info` — written before the descr is published.
     pub vector_info: UnsafeCell<Option<Box<AccumInfo>>>,
     /// `compile.py` `descr.rd_loop_token = clt`. The strong edge is the one
     /// between the two GC objects (`fail_descr_cell`, `clt_cell`); a Rust
     /// holder of the descr reads the token through this slot, which must not
     /// keep the cycle alive.
-    pub rd_loop_token_clt: UnsafeCell<Option<Weak<CompiledLoopToken>>>,
+    pub rd_loop_token: RdLoopToken,
     /// `history.py` `AbstractFailDescr._attrs_ = ('adr_jump_offset',
     /// 'rd_locs', 'rd_loop_token', 'rd_vector_info')`.
-    pub adr_jump_offset: UnsafeCell<usize>,
+    pub adr_jump_offset: AtomicUsize,
     /// `history.py` `AbstractFailDescr._attrs_` `rd_locs`.
     pub rd_locs: UnsafeCell<majit_ir::RdLocs>,
     /// `compile.py` `AbstractResumeGuardDescr._attrs_ = ('status',)`.
@@ -206,6 +190,38 @@ pub struct ResumeGuardDescr {
     pub bridge: OnceLock<Box<BridgeDispatchCells>>,
 }
 
+/// `AbstractFailDescr.rd_loop_token`.
+///
+/// Codegen stamps it before the code that names the descr can run, and
+/// `compile.py record_loop_or_bridge` stamps the same token again after that.
+/// The second stamp stores nothing: another thread can be reading the slot.
+#[derive(Debug, Default)]
+pub struct RdLoopToken(UnsafeCell<Option<Weak<CompiledLoopToken>>>);
+
+impl RdLoopToken {
+    /// The stamp as `FailDescr::rd_loop_token_clt` hands it out.
+    pub fn as_any(&self) -> Option<&dyn Any> {
+        // SAFETY: see `set`.
+        unsafe { &*self.0.get() }
+            .as_ref()
+            .map(|weak| weak as &dyn Any)
+    }
+
+    pub fn set(&self, clt: Arc<dyn Any + Send + Sync>) {
+        let clt = clt
+            .downcast::<CompiledLoopToken>()
+            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
+        // SAFETY: only the thread that compiles stamps a descr, and a token
+        // other than the present one only before the descr is published.
+        let same = unsafe { &*self.0.get() }
+            .as_ref()
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&clt)));
+        if !same {
+            unsafe { *self.0.get() = Some(Arc::downgrade(&clt)) };
+        }
+    }
+}
+
 /// The backend's patch point for a guard that may grow a bridge.
 /// `history.py AbstractFailDescr._attrs_` gives it one word,
 /// `adr_jump_offset`, and `assembler.py patch_jump_for_descr` rewrites the
@@ -223,10 +239,18 @@ pub struct BridgeDispatchCells {
     /// Published bridge payload, type-erased: the concrete type lives in
     /// majit-backend-cranelift.  Null while no bridge is attached.
     dispatch: AtomicPtr<()>,
-    /// Cleanup the backend registers with its first `dispatch_swap`; `Drop`
-    /// hands it the surviving payload.
+    /// Payloads that `dispatch` named before.
+    replaced: Mutex<Vec<ReplacedPayload>>,
+    /// Cleanup the backend registers with its first `dispatch_store`; `Drop`
+    /// hands it the payloads.
     drop_fn: OnceLock<unsafe fn(*mut ())>,
 }
+
+#[derive(Debug)]
+struct ReplacedPayload(*mut ());
+
+// SAFETY: the payload is an `Arc` of a `Send + Sync` bridge.
+unsafe impl Send for ReplacedPayload {}
 
 impl BridgeDispatchCells {
     pub fn new() -> Box<Self> {
@@ -234,6 +258,7 @@ impl BridgeDispatchCells {
             code: AtomicUsize::new(0),
             body: AtomicUsize::new(0),
             dispatch: AtomicPtr::new(std::ptr::null_mut()),
+            replaced: Mutex::new(Vec::new()),
             drop_fn: OnceLock::new(),
         })
     }
@@ -263,43 +288,44 @@ impl BridgeDispatchCells {
         self.dispatch.load(Ordering::Acquire)
     }
 
-    /// Publish a payload and return the previous one.  A re-attach must
-    /// register the cleanup the first attach registered: `Drop` reclaims the
-    /// survivor through it, and a different destructor would type-pun the
-    /// payload.
-    pub fn dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        if let Some(existing) = self.drop_fn.get() {
-            assert_eq!(
-                *existing as usize, drop_fn as usize,
-                "bridge_dispatch_swap re-attach registered a different cleanup fn \
-                 for the same descr — payload type-shape must be stable across \
-                 re-attach (otherwise Drop would type-pun the survivor)",
-            );
-        } else {
-            let _ = self.drop_fn.set(drop_fn);
+    /// Publish a payload.  A re-attach must register the cleanup the first
+    /// attach registered: `Drop` reclaims the payloads through it, and a
+    /// different destructor would type-pun them.
+    pub fn dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        let existing = *self.drop_fn.get_or_init(|| drop_fn);
+        assert_eq!(
+            existing as usize, drop_fn as usize,
+            "bridge_dispatch_store re-attach registered a different cleanup fn \
+             for the same descr — payload type-shape must be stable across \
+             re-attach (otherwise Drop would type-pun the payloads)",
+        );
+        let old = self.dispatch.swap(new_ptr, Ordering::AcqRel);
+        if !old.is_null() {
+            self.replaced.lock().push(ReplacedPayload(old));
         }
-        self.dispatch.swap(new_ptr, Ordering::AcqRel)
     }
 }
 
 impl Drop for BridgeDispatchCells {
     fn drop(&mut self) {
-        let ptr = self.dispatch.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !ptr.is_null()
-            && let Some(drop_fn) = self.drop_fn.get()
-        {
-            // Safety: `drop_fn` was registered by the `dispatch_swap` that
-            // published `ptr`, and reclaims a payload of the shape it
-            // published.
-            unsafe { drop_fn(ptr) };
+        // A payload published with no cleanup registered is a backend bug;
+        // leak it rather than guess its type.
+        let Some(&drop_fn) = self.drop_fn.get() else {
+            return;
+        };
+        let current = ReplacedPayload(*self.dispatch.get_mut());
+        for ReplacedPayload(ptr) in self.replaced.get_mut().drain(..).chain([current]) {
+            if !ptr.is_null() {
+                // SAFETY: `drop_fn` was registered by the `dispatch_store`
+                // that published `ptr`, and reclaims a payload of the shape
+                // it published.
+                unsafe { drop_fn(ptr) };
+            }
         }
-        // else: a payload published with no cleanup registered is a backend
-        // bug; leak it rather than guess its type.
     }
 }
 
-// Safety: single-threaded JIT (RPython GIL parity).
-unsafe impl Send for ResumeGuardDescr {}
+// SAFETY: see "Threads" in the module documentation.
 unsafe impl Sync for ResumeGuardDescr {}
 
 impl Descr for ResumeGuardDescr {
@@ -312,7 +338,7 @@ impl Descr for ResumeGuardDescr {
     fn as_fail_descr(&self) -> Option<&dyn FailDescr> {
         Some(self)
     }
-    fn as_fail_descr_arc(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<dyn FailDescr>> {
+    fn as_fail_descr_arc(self: Arc<Self>) -> Option<Arc<dyn FailDescr>> {
         Some(self)
     }
     fn is_resume_guard(&self) -> bool {
@@ -328,10 +354,10 @@ impl Descr for ResumeGuardDescr {
             // `compile.py:844-846` mints a default-attributes object;
             // the `_attrs_` slots reset to their initial values when this
             // fresh descr reaches backend codegen.
-            adr_jump_offset: UnsafeCell::new(0),
+            adr_jump_offset: AtomicUsize::new(0),
             rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
             status: AtomicU64::new(0),
-            rd_loop_token_clt: UnsafeCell::new(None),
+            rd_loop_token: RdLoopToken::default(),
             bridge_declined_terminally: AtomicBool::new(false),
             back_edge_poll: AtomicBool::new(false),
             external_jump_target: OnceLock::new(),
@@ -406,22 +432,25 @@ impl FailDescr for ResumeGuardDescr {
     fn set_rd_consts_arc(&self, value: Option<Arc<majit_ir::SharedConstPool>>) {
         self.payload.set_rd_consts_arc(value)
     }
-    fn rd_virtuals(&self) -> Option<&[Rc<RdVirtualInfo>]> {
+    fn rd_virtuals(&self) -> Option<&[Arc<RdVirtualInfo>]> {
         self.payload.rd_virtuals()
     }
-    fn rd_virtuals_arc(&self) -> Option<Arc<[Rc<RdVirtualInfo>]>> {
+    fn rd_virtuals_arc(&self) -> Option<Arc<[Arc<RdVirtualInfo>]>> {
         self.payload.rd_virtuals_arc()
     }
-    fn set_rd_virtuals(&self, value: Option<Vec<Rc<RdVirtualInfo>>>) {
+    fn set_rd_virtuals(&self, value: Option<Vec<Arc<RdVirtualInfo>>>) {
         self.payload.set_rd_virtuals(value)
     }
-    fn set_rd_virtuals_arc(&self, value: Option<Arc<[Rc<RdVirtualInfo>]>>) {
+    fn set_rd_virtuals_arc(&self, value: Option<Arc<[Arc<RdVirtualInfo>]>>) {
         self.payload.set_rd_virtuals_arc(value)
     }
     fn shaped_virtuals_any(&self) -> Option<&dyn Any> {
         self.payload.shaped_virtuals_any()
     }
-    fn cache_shaped_virtuals(&self, value: Box<dyn Any>) -> Result<(), Box<dyn Any>> {
+    fn cache_shaped_virtuals(
+        &self,
+        value: Box<dyn Any + Send + Sync>,
+    ) -> Result<(), Box<dyn Any + Send + Sync>> {
         self.payload.cache_shaped_virtuals(value)
     }
     fn rd_pendingfields(&self) -> Option<&[GuardPendingFieldEntry]> {
@@ -437,10 +466,10 @@ impl FailDescr for ResumeGuardDescr {
         self.payload.set_rd_pendingfields_arc(value)
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.adr_jump_offset.get() }
+        self.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.adr_jump_offset.get() = offset };
+        self.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
         unsafe { &*self.rd_locs.get() }
@@ -466,14 +495,10 @@ impl FailDescr for ResumeGuardDescr {
         self.status.store(value, Ordering::Release);
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn Any> {
-        let cell = unsafe { &*self.rd_loop_token_clt.get() };
-        cell.as_ref().map(|weak| weak as &dyn Any)
+        self.rd_loop_token.as_any()
     }
     fn set_rd_loop_token_clt(&self, clt: Arc<dyn Any + Send + Sync>) {
-        let typed: Arc<CompiledLoopToken> = clt
-            .downcast::<CompiledLoopToken>()
-            .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.rd_loop_token_clt.get() = Some(Arc::downgrade(&typed)) };
+        self.rd_loop_token.set(clt)
     }
     fn is_back_edge_poll(&self) -> bool {
         self.back_edge_poll.load(Ordering::Relaxed)
@@ -493,8 +518,8 @@ impl FailDescr for ResumeGuardDescr {
     fn bridge_dispatch_load(&self) -> *mut () {
         ResumeGuardDescr::bridge_dispatch_load(self)
     }
-    fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        ResumeGuardDescr::bridge_dispatch_swap(self, new_ptr, drop_fn)
+    fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        ResumeGuardDescr::bridge_dispatch_store(self, new_ptr, drop_fn)
     }
 
     /// `assembler.py closing_jump` parity: external JUMP exits
@@ -532,10 +557,10 @@ pub fn make_resume_guard_descr_typed(types: Vec<Type>) -> DescrRef {
         types: UnsafeCell::new(ResumeGuardDescr::pack_fail_arg_types(types)),
         payload: RdPayload::empty(),
         vector_info: UnsafeCell::new(None),
-        adr_jump_offset: UnsafeCell::new(0),
+        adr_jump_offset: AtomicUsize::new(0),
         rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
         status: AtomicU64::new(0),
-        rd_loop_token_clt: UnsafeCell::new(None),
+        rd_loop_token: RdLoopToken::default(),
         bridge_declined_terminally: AtomicBool::new(false),
         back_edge_poll: AtomicBool::new(false),
         external_jump_target: OnceLock::new(),
@@ -610,10 +635,9 @@ impl ResumeGuardDescr {
             .map_or(std::ptr::null_mut(), |cells| cells.dispatch_load())
     }
 
-    /// Publish a bridge payload; returns the previous one for the backend
-    /// to reclaim.
-    pub fn bridge_dispatch_swap(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) -> *mut () {
-        self.bridge_cells().dispatch_swap(new_ptr, drop_fn)
+    /// Publish a bridge payload.
+    pub fn bridge_dispatch_store(&self, new_ptr: *mut (), drop_fn: unsafe fn(*mut ())) {
+        self.bridge_cells().dispatch_store(new_ptr, drop_fn)
     }
 }
 

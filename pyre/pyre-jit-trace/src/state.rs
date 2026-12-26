@@ -150,15 +150,6 @@ struct MetaInterpStaticData {
 /// that touch state any thread may share.
 struct CanonicalStaticData(majit_metainterp::MetaInterpStaticData);
 
-// SAFETY: the counter, the memory manager and the jitdrivers of this instance
-// hold `Rc`s, and no method below reads them or hands them out: the driver
-// traces with the staticdata of its own `MetaInterp`. What the methods do reach
-// is the indirect-call targets, `globaldata` behind its mutex, and the
-// process-wide descr registry.
-// TODO: remove both once `WarmEnterState` and the counter are shareable.
-unsafe impl Send for CanonicalStaticData {}
-unsafe impl Sync for CanonicalStaticData {}
-
 impl CanonicalStaticData {
     fn setup_indirectcalltargets(
         &mut self,
@@ -1788,10 +1779,7 @@ pub fn python_portal_bh_jitdrivers_sd(
             .first()
             .map(|jd| jd.mainjitcode_calldescr.extra_info.clone())
             .unwrap_or_default();
-        let orig_vinfo = table
-            .first()
-            .map(|jd| jd.virtualizable_info)
-            .unwrap_or(std::ptr::null());
+        let orig_vinfo = table.first().and_then(|jd| jd.virtualizable_info.clone());
         let jd0 = majit_metainterp::blackhole::BhJitDriverSd {
             result_type: majit_metainterp::blackhole::BhReturnType::Ref,
             portal_runner_ptr: Some(*PYTHON_PORTAL_BH_RUNNER.get().expect(
@@ -10037,7 +10025,7 @@ impl PyreJitState {
 /// caller. Returns the `RdVirtualInfo` behind the `Rc`, or `None` when the
 /// index is out of range or no virtuals were decoded.
 fn rd_virtual_at(
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     vidx: usize,
 ) -> Option<&majit_ir::RdVirtualInfo> {
     rd_virtuals.and_then(|v| v.get(vidx)).map(|rc| &**rc)
@@ -10153,7 +10141,7 @@ fn overlay_stream_ref_slots(
     values: &[&majit_ir::resumedata::RebuiltValue],
     registers_r: &mut [OpRef],
     concrete_r: &mut [majit_ir::Value],
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &majit_metainterp::ResumeDataResult,
     fail_values: &[i64],
     fail_types: &[Type],
@@ -10235,7 +10223,7 @@ pub(crate) fn recipe_consume_boxes_ref_at_color(recipe: &ReconstructRecipe, colo
 fn reconstruct_transparent_helper_recipe(
     ctx: &mut majit_metainterp::TraceCtx,
     frame: &majit_ir::resumedata::RebuiltFrame,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &majit_metainterp::ResumeDataResult,
     fail_values: &[i64],
     fail_types: &[Type],
@@ -10492,7 +10480,7 @@ pub(crate) fn recipe_is_helper_mi_frame(recipe: &ReconstructRecipe) -> bool {
 fn reconstruct_helper_mi_frame_recipe(
     ctx: &mut majit_metainterp::TraceCtx,
     frame: &majit_ir::resumedata::RebuiltFrame,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &majit_metainterp::ResumeDataResult,
     fail_values: &[i64],
     fail_types: &[Type],
@@ -10627,7 +10615,7 @@ fn reconstruct_helper_mi_frame_recipe(
 pub(crate) fn reconstruct_inline_recipe(
     ctx: &mut majit_metainterp::TraceCtx,
     frame: &majit_ir::resumedata::RebuiltFrame,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &majit_metainterp::ResumeDataResult,
     fail_values: &[i64],
     fail_types: &[Type],
@@ -11381,7 +11369,7 @@ fn decode_ref_color_bank(
     values: &[&majit_ir::resumedata::RebuiltValue],
     int_len: usize,
     ref_colors: &[u32],
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &majit_metainterp::ResumeDataResult,
     fail_values: &[i64],
     fail_types: &[Type],
@@ -11434,7 +11422,7 @@ fn bridge_decode_box(
     ctx: &mut majit_metainterp::TraceCtx,
     v: &majit_ir::resumedata::RebuiltValue,
     expected_kind: Type,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     resume_data: &majit_metainterp::ResumeDataResult,
     fail_values: &[i64],
     fail_types: &[Type],
@@ -11556,7 +11544,7 @@ fn bridge_decode_box(
 fn apply_bridge_prepare(
     ctx: &mut majit_metainterp::TraceCtx,
     resume_data: &majit_metainterp::ResumeDataResult,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     fail_types: &[Type],
     reader: &mut BridgeVirtualCache<'_>,
@@ -11589,7 +11577,7 @@ fn apply_bridge_prepare(
 fn prepare_bridge_pending_fields(
     ctx: &mut majit_metainterp::TraceCtx,
     resume_data: &majit_metainterp::ResumeDataResult,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     fail_types: &[Type],
     backend: &dyn majit_backend::Backend,
@@ -11747,7 +11735,7 @@ fn prepare_bridge_pending_fields(
 fn decode_tagged_concrete(
     tagged: i16,
     expected_kind: Type,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -11866,7 +11854,7 @@ fn bh_array_descr_from_descr(descr: &majit_ir::DescrRef) -> majit_jitcode::jitco
 fn decode_tagged_for_kind(
     tagged: i16,
     kind: Type,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -11904,7 +11892,7 @@ fn setfield_concrete_from_tagged(
     vidx: usize,
     fd: &majit_ir::FieldDescrInfo,
     fieldnum: i16,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -11969,7 +11957,7 @@ fn setarrayitem_concrete_from_tagged(
     arraydescr: &dyn majit_ir::descr::ArrayDescr,
     bh_descr: &majit_jitcode::jitcode::BhDescr,
     fieldnum: i16,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -12041,7 +12029,7 @@ fn setinteriorfield_concrete_from_tagged(
     index: usize,
     interior_descr: &dyn majit_ir::descr::Descr,
     fieldnum: i16,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -12180,7 +12168,7 @@ fn materialize_resumed_pyframe_block(
 /// bh_newstr, bh_newunicode, bh_call_i/r.
 fn materialize_concrete_virtual_ptr(
     vidx: usize,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -12602,7 +12590,7 @@ fn materialize_concrete_virtual_ptr(
 /// virtuals are INT virtuals (`VAbstractRawInfo.kind = INT`).
 fn materialize_concrete_virtual_int(
     vidx: usize,
-    rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
     fail_values: &[i64],
     num_failargs: i32,
     storage: Option<&std::sync::Arc<majit_metainterp::resume::ResumeStorage>>,
@@ -13169,7 +13157,7 @@ impl JitState for PyreJitState {
         _sym: &mut Self::Sym,
         ctx: &mut majit_metainterp::TraceCtx,
         resume_data: &majit_metainterp::ResumeDataResult,
-        rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+        rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
         fail_values: &[i64],
         fail_types: &[Type],
         reader: &mut BridgeVirtualCache<'_>,
@@ -13188,7 +13176,7 @@ impl JitState for PyreJitState {
         _sym: &mut Self::Sym,
         ctx: &mut majit_metainterp::TraceCtx,
         resume_data: &majit_metainterp::ResumeDataResult,
-        rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+        rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
         fail_values: &[i64],
         fail_types: &[Type],
         virtuals_cache: &mut BridgeVirtualCache<'_>,
@@ -13277,7 +13265,7 @@ impl JitState for PyreJitState {
         sym: &mut Self::Sym,
         ctx: &mut majit_metainterp::TraceCtx,
         resume_data: &majit_metainterp::ResumeDataResult,
-        rd_virtuals: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+        rd_virtuals: Option<&[std::sync::Arc<majit_ir::RdVirtualInfo>]>,
         fail_values: &[i64],
         fail_types: &[Type],
         virtuals_cache: &mut BridgeVirtualCache<'_>,
@@ -18711,17 +18699,17 @@ mod tests {
             majit_metainterp::resume::tag(value, majit_metainterp::resume::TAGINT)
                 .expect("small TAGINT is taggable")
         };
-        let named = std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawSliceInfo {
+        let named = std::sync::Arc::new(majit_ir::RdVirtualInfo::VRawSliceInfo {
             offset: 7,
             fieldnums: vec![tag_int(5)],
         });
-        let unnamed = std::rc::Rc::new(majit_ir::RdVirtualInfo::VRawSliceInfo {
+        let unnamed = std::sync::Arc::new(majit_ir::RdVirtualInfo::VRawSliceInfo {
             offset: 99,
             fieldnums: vec![tag_int(1)],
         });
         let virtuals = vec![
             named,
-            std::rc::Rc::new(majit_ir::RdVirtualInfo::Empty),
+            std::sync::Arc::new(majit_ir::RdVirtualInfo::Empty),
             unnamed,
         ];
         let pending = vec![majit_ir::GuardPendingFieldEntry {
@@ -18814,7 +18802,7 @@ mod tests {
                 majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGVIRTUAL)
                     .expect("small virtual index is taggable")
             };
-            let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+            let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
                 descr: Some(size_descr),
                 type_id: 0,
                 known_class: None,

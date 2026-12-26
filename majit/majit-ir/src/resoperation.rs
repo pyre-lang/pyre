@@ -1230,7 +1230,7 @@ pub trait BoxEnv {
         &self,
         _box: &Operand,
         _fieldnums: Vec<i16>,
-    ) -> Option<std::rc::Rc<RdVirtualInfo>> {
+    ) -> Option<std::sync::Arc<RdVirtualInfo>> {
         None
     }
     /// resume.py:504-505 `if vinfo.fieldnums is not fieldnums: memo.nvreused += 1`.

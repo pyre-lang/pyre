@@ -9,8 +9,7 @@
 //! compatibility.
 
 use parking_lot::Mutex;
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::Backend;
@@ -95,6 +94,21 @@ impl DescrContainer for dyn Backend + '_ {
     }
 }
 
+/// These descrs are shared by all the code, and other threads read `rd_locs`
+/// while one compiles. Each compilation that uses a descr stamps the same
+/// locations, so the first one stores them.
+fn store_rd_locs(slot: &OnceLock<majit_ir::RdLocs>, locs: majit_ir::RdLocs) {
+    let stored = slot.get_or_init(|| locs.clone());
+    assert_eq!(
+        *stored, locs,
+        "a shared descr has one location for its result"
+    );
+}
+
+fn load_rd_locs(slot: &OnceLock<majit_ir::RdLocs>) -> &[u16] {
+    slot.get().map_or(&[], |locs| locs.as_slice())
+}
+
 /// `compile.py` `class _DoneWithThisFrameDescr(AbstractFailDescr):
 /// final_descr = True`.
 ///
@@ -119,36 +133,32 @@ struct DoneWithThisFrameDescrBase {
     /// `history.py` `AbstractFailDescr._attrs_` `adr_jump_offset`.
     /// Stamped by `assembler.py:849 patch_pending_failure_recoveries`
     /// when the recovery stub gets a final address.  `0` until stamped.
-    adr_jump_offset: UnsafeCell<usize>,
+    adr_jump_offset: AtomicUsize,
     /// `history.py` `AbstractFailDescr._attrs_` `rd_locs`.  Written
     /// by `llsupport/assembler.py:279`.  Empty until codegen stamps it.
-    rd_locs: UnsafeCell<majit_ir::RdLocs>,
+    rd_locs: OnceLock<majit_ir::RdLocs>,
 }
-
-// Safety: single-threaded JIT (RPython GIL parity).
-unsafe impl Send for DoneWithThisFrameDescrBase {}
-unsafe impl Sync for DoneWithThisFrameDescrBase {}
 
 impl DoneWithThisFrameDescrBase {
     fn new(fail_arg_types: Vec<Type>) -> Self {
         Self {
             descr_index: AtomicI32::new(-1),
             fail_arg_types,
-            adr_jump_offset: UnsafeCell::new(0),
-            rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
+            adr_jump_offset: AtomicUsize::new(0),
+            rd_locs: OnceLock::new(),
         }
     }
     fn adr_jump_offset(&self) -> usize {
-        unsafe { *self.adr_jump_offset.get() }
+        self.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        unsafe { *self.adr_jump_offset.get() = offset };
+        self.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
-        unsafe { &*self.rd_locs.get() }
+        load_rd_locs(&self.rd_locs)
     }
     fn set_rd_locs(&self, locs: majit_ir::RdLocs) {
-        unsafe { *self.rd_locs.get() = locs };
+        store_rd_locs(&self.rd_locs, locs);
     }
 }
 
@@ -539,14 +549,10 @@ pub struct PropagateExceptionDescr {
     /// `assembler.py:849 patch_pending_failure_recoveries` when the
     /// `GUARD_NO_EXCEPTION` recovery stub at `compile.py:1141` is
     /// finalised.
-    adr_jump_offset: UnsafeCell<usize>,
+    adr_jump_offset: AtomicUsize,
     /// `history.py` `_attrs_` `rd_locs` — same inheritance path.
-    rd_locs: UnsafeCell<majit_ir::RdLocs>,
+    rd_locs: OnceLock<majit_ir::RdLocs>,
 }
-
-// Safety: single-threaded JIT (RPython GIL parity).
-unsafe impl Send for PropagateExceptionDescr {}
-unsafe impl Sync for PropagateExceptionDescr {}
 
 impl Default for PropagateExceptionDescr {
     fn default() -> Self {
@@ -558,8 +564,8 @@ impl PropagateExceptionDescr {
     pub fn new() -> Self {
         Self {
             descr_index: AtomicI32::new(-1),
-            adr_jump_offset: UnsafeCell::new(0),
-            rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
+            adr_jump_offset: AtomicUsize::new(0),
+            rd_locs: OnceLock::new(),
         }
     }
 }
@@ -623,19 +629,15 @@ impl FailDescr for PropagateExceptionDescr {
         HandleFailClass::Propagate
     }
     fn adr_jump_offset(&self) -> usize {
-        // Safety: single-threaded JIT (RPython GIL parity).
-        unsafe { *self.adr_jump_offset.get() }
+        self.adr_jump_offset.load(Ordering::Acquire)
     }
     fn set_adr_jump_offset(&self, offset: usize) {
-        // Safety: single-threaded JIT (RPython GIL parity).
-        unsafe { *self.adr_jump_offset.get() = offset };
+        self.adr_jump_offset.store(offset, Ordering::Release);
     }
     fn rd_locs(&self) -> &[u16] {
-        // Safety: single-threaded JIT (RPython GIL parity).
-        unsafe { &*self.rd_locs.get() }
+        load_rd_locs(&self.rd_locs)
     }
     fn set_rd_locs(&self, locs: majit_ir::RdLocs) {
-        // Safety: single-threaded JIT (RPython GIL parity).
-        unsafe { *self.rd_locs.get() = locs };
+        store_rd_locs(&self.rd_locs, locs);
     }
 }

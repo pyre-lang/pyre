@@ -30,8 +30,8 @@ static NEXT_ARENA_ID: AtomicU32 = AtomicU32::new(1);
 /// reachable after `compile_*` returns. This list is that reachability.
 /// Arena-minted ops are bump-allocated in this arena's chunks.
 ///
-/// Single-thread compile only. `TargetToken` already `unsafe impl Send
-/// + Sync` over `Rc`-carrying `ShortPreamble` (`history.rs` TargetToken).
+/// Only the thread that compiles uses an arena that a `TargetToken` keeps
+/// (`MetaInterp::lock_compilation`), and only it drops one.
 #[derive(Debug)]
 pub struct CompileArena {
     ops: RefCell<Vec<OpRc>>,
