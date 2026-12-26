@@ -122,6 +122,8 @@ assert client.owner is None
 owner = Owner()
 client.owner = owner
 assert client.owner is owner
+gc.collect()
+assert weakref.getweakrefcount(owner) == 1
 del owner
 gc.collect()
 assert client.owner is None

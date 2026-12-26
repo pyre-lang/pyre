@@ -3491,7 +3491,13 @@ def body_integer_literals(
     while pending:
         node, path = pending.pop()
         if isinstance(node, dict):
-            if any(key in node for key in ("Deduplicated", "Value", "Untagged")):
+            # The scrutinee of a `Switch` is `{"Value": operand}`, without an id.
+            shared = node.get("Value")
+            if (
+                "Deduplicated" in node
+                or "Untagged" in node
+                or (isinstance(shared, list) and type(shared[0]) is int)
+            ):
                 shape.append("@")
                 continue
             shape.append("{" + ",".join(node))

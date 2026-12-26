@@ -326,6 +326,7 @@ def run_target_integer_literals(engine) -> int:
                 "kind": {
                     "Switch": {
                         "data": {
+                            "scrutinee": {"Value": {"Const": literal(word)}},
                             "branches": [
                                 [{"Value": [first_id + 1, literal(word * 2 + 1)]}, 1],
                                 [{"Deduplicated": first_id}, 2],
@@ -430,7 +431,18 @@ def run_target_integer_literals(engine) -> int:
                     ]
                 ],
             ],
-            [2, [[f"{arm}/0/0", kind(17), kind(9)], [f"{arm}/1/0", kind(8), kind(4)]]],
+            [
+                2,
+                [
+                    [f"{arm}/0/0", kind(17), kind(9)],
+                    [f"{arm}/1/0", kind(8), kind(4)],
+                    [
+                        arm.removesuffix("branches") + "scrutinee/Value/Const",
+                        kind(8),
+                        kind(4),
+                    ],
+                ],
+            ],
         ]
         ok = rows == expected
         print(f"{'ok  ' if ok else 'FAIL'} layout sidecar records target-valued integer literals")

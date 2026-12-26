@@ -4,6 +4,7 @@
 //! `ssl.py`.  This module supplies its low-level primitives while the actual
 //! TLS engine lives in `pyre-native`, outside the translated interpreter.
 
+use pyre_interpreter::module::_weakref::interp__weakref::{dereference, weakref_type};
 use pyre_native::ssl::{
     CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED, PROTOCOL_TLS, PROTOCOL_TLS_CLIENT,
     PROTOCOL_TLS_SERVER, PROTOCOL_TLSV1, PROTOCOL_TLSV1_1, PROTOCOL_TLSV1_2, PROTOCOL_TLSV1_3,
@@ -589,9 +590,8 @@ fn allocate_ssl_socket(
     server_hostname: PyObjectRef,
     server_side: bool,
 ) -> PyObjectRef {
-    // Offsets into the pinned-root array below.  The weakref boxing further
-    // down rewrites one of these slots by position, so a reorder of the array
-    // has to move these constants with it.
+    // Offsets into the pinned-root array below, so a reorder of the array has
+    // to move these constants with it.
     const CONTEXT_SLOT: usize = 0;
     const SOCKET_SLOT: usize = 1;
     const INCOMING_SLOT: usize = 2;
@@ -608,11 +608,6 @@ fn allocate_ssl_socket(
         let _ = pyre_object::gc_roots::pin_root(value);
     }
     let first = pyre_object::gc_roots::shadow_stack_len() - pinned.len();
-    let rooted = { pyre_object::gc_roots::shadow_stack_get(first + SOCKET_SLOT) };
-    if !unsafe { is_none(rooted) } {
-        let weak = pyre_object::weakref::w_gc_weakref_box_new_or_strong(rooted);
-        pyre_object::gc_roots::shadow_stack_set(first + SOCKET_SLOT, weak);
-    }
     W_SSLSocket::allocate_stable(W_SSLSocket {
         ob: PyObject {
             ob_type: std::ptr::null(),
@@ -1590,7 +1585,7 @@ mod context_methods {
             let hostname = server_hostname;
             let session_roots = pyre_object::gc_roots::push_roots();
             let session_slot = session_roots.pin_roots(&[session.unwrap_or_else(w_none)]);
-            let (hostname, hostname_obj) =
+            let (hostname, mut hostname_obj) =
                 pyre_object::with_roots!(owner, socket => parse_server_hostname(hostname))?;
             if !server_side
                 && unsafe { pyre_native::ssl::context_check_hostname(self.backend) }
@@ -1611,10 +1606,15 @@ mod context_methods {
                     "Cannot create a client socket with a PROTOCOL_TLS_SERVER context",
                 ));
             }
+            // `weakref.ref(sock)`
+            let transport = pyre_object::with_roots!(owner, hostname_obj => pyre_interpreter::call::call_function_impl_result(
+                weakref_type(),
+                &[socket],
+            ))?;
             let mut connection = pyre_object::with_roots!(owner => allocate_ssl_socket(
                 std::ptr::null_mut(),
                 self as *const W_SSLContext as PyObjectRef,
-                socket,
+                transport,
                 w_none(),
                 w_none(),
                 hostname_obj,
@@ -1777,8 +1777,7 @@ mod ssl_socket_methods {
     }
 
     fn transport_socket(socket: &W_SSLSocket) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-        let value =
-            unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(socket.socket.get()) };
+        let value = dereference(socket.socket.get());
         if value.is_null() {
             Err(ssl_error("underlying socket has been collected"))
         } else {
@@ -1834,7 +1833,7 @@ mod ssl_socket_methods {
     /// transport socket, else the `_SSLSocket` itself. Null when the owner or
     /// the socket was set and neither is alive.
     ///
-    /// `_PySSL_msg_callback` and `_servername_callback` in `_ssl.c` choose in
+    /// `_PySSL_msg_callback` and `_servername_callback` (`_ssl.c` v3.15.1) choose in
     /// this order. `lib_pypy/_cffi_ssl` `_msg_callback` reads a `Socket`
     /// attribute that its `_SSLSocket` never has, so it skips the transport.
     fn callback_connection(socket: &W_SSLSocket) -> PyObjectRef {
@@ -1843,8 +1842,7 @@ mod ssl_socket_methods {
             if unsafe { is_none(reference) } {
                 continue;
             }
-            let value =
-                unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(reference) };
+            let value = dereference(reference);
             if !value.is_null() {
                 return value;
             }
@@ -2428,28 +2426,27 @@ mod ssl_socket_methods {
 
         #[getter]
         fn owner(&self) -> PyObjectRef {
-            let owner =
-                unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(self.owner.get()) };
+            let reference = self.owner.get();
+            if unsafe { is_none(reference) } {
+                return reference;
+            }
+            let owner = dereference(reference);
             if owner.is_null() { w_none() } else { owner }
         }
 
         #[setter]
         pub(super) fn set_owner(
             &self,
-            mut value: PyObjectRef,
+            value: PyObjectRef,
         ) -> Result<(), pyre_interpreter::PyError> {
-            // `_ssl__SSLSocket_owner_set_impl` stores the result of
+            // `_ssl__SSLSocket_owner_set_impl` (`_ssl.c` v3.15.1) stores the result of
             // `PyWeakref_NewRef` before it tests it, so a value that has no
             // weak reference, None included, raises TypeError and leaves the
             // socket without an owner. `lib_pypy/_cffi_ssl` clears the owner
             // for None and keeps it when `weakref.ref` raises.
             self.owner.set(w_none());
-            // `weakref.ref(value)`, for the error it raises.
-            pyre_object::with_roots!(value => pyre_interpreter::call::call_function_impl_result(
-                pyre_interpreter::module::_weakref::interp__weakref::weakref_type(),
-                &[value],
-            ))?;
-            let reference = pyre_object::weakref::w_gc_weakref_box_new_or_strong(value);
+            let reference =
+                pyre_interpreter::call::call_function_impl_result(weakref_type(), &[value])?;
             pyre_object::gc_hook::try_gc_write_barrier(
                 self as *const W_SSLSocket as pyre_object::gc_hook::GCREF,
             );

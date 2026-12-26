@@ -8,12 +8,15 @@
 # `key` enters compiled code while the recorder is open.  `walk` calls itself
 # through the assembler and appends to `log` on the way in and on the way out,
 # so a repeated region leaves extra entries.
+#
+# decay=0 so that a 32-minor JitCounter decay cannot land between two ticks of
+# these small thresholds; its place follows the allocation of each backend.
 try:
     import pypyjit
 except ImportError:
     pass
 else:
-    pypyjit.set_param("threshold=2,function_threshold=3,trace_eagerness=2")
+    pypyjit.set_param("threshold=2,function_threshold=3,trace_eagerness=2,decay=0")
 
 log = []
 
