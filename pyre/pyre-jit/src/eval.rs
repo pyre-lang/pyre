@@ -11322,12 +11322,12 @@ fn tuple_hash_function_entry_jit(
 
 /// Root the GC references among the jump arguments. [`refresh_close_live`]
 /// reads them back in the same order.
-fn publish_close_live(
-    close_live: &Option<Vec<majit_ir::Value>>,
+pub(crate) fn publish_close_live(
+    close_live: &[majit_ir::Value],
     roots: &gc_roots::RootScope,
 ) -> usize {
     let live_base = gc_roots::shadow_stack_len();
-    for value in close_live.iter().flatten() {
+    for value in close_live {
         if let majit_ir::Value::Ref(r) = *value {
             if r != majit_ir::GcRef::NO_CONCRETE {
                 let _ = roots.publish(&[r.0 as pyre_object::PyObjectRef]);
@@ -11338,16 +11338,13 @@ fn publish_close_live(
     live_base
 }
 
-fn refresh_close_live(
-    close_live: &mut Option<Vec<majit_ir::Value>>,
+pub(crate) fn refresh_close_live(
+    close_live: &mut [majit_ir::Value],
     roots: &gc_roots::RootScope,
     live_base: usize,
 ) {
-    let Some(live) = close_live.as_mut() else {
-        return;
-    };
     let mut k = 0usize;
-    for value in live.iter_mut() {
+    for value in close_live {
         if let majit_ir::Value::Ref(r) = *value {
             if r != majit_ir::GcRef::NO_CONCRETE {
                 *value = majit_ir::Value::Ref(majit_ir::GcRef(roots.get(live_base + k) as usize));
@@ -11613,9 +11610,13 @@ fn drive_tuple_hash_trace(
             // Jump-arg concretes stay rooted across `compile_loop`, which
             // can collect; re-read after it (`pyjitpl.py compile_loop`
             // reads `live_arg_boxes` after the compile).
-            let live_base = publish_close_live(&close_live, &roots);
+            let live_base = publish_close_live(close_live.as_deref().unwrap_or_default(), &roots);
             let outcome = meta.compile_loop(&jump_boxes);
-            refresh_close_live(&mut close_live, &roots, live_base);
+            refresh_close_live(
+                close_live.as_deref_mut().unwrap_or_default(),
+                &roots,
+                live_base,
+            );
             if majit_metainterp::majit_log_enabled() {
                 eprintln!("[tuple.hash] compile_loop outcome={outcome:?}");
             }
@@ -14598,15 +14599,23 @@ fn drive_sortkey_trace(
             // Jump-arg concretes stay rooted across `compile_loop`, which
             // can collect; re-read after it (`pyjitpl.py compile_loop`
             // reads `live_arg_boxes` after the compile).
-            let live_base = publish_close_live(&close_live, &roots);
+            let live_base = publish_close_live(close_live.as_deref().unwrap_or_default(), &roots);
             let outcome = meta.compile_loop(&jump_boxes);
-            refresh_close_live(&mut close_live, &roots, live_base);
+            refresh_close_live(
+                close_live.as_deref_mut().unwrap_or_default(),
+                &roots,
+                live_base,
+            );
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
                     if close_live.is_some() {
                         drop(tracing_session);
                         drop(driver);
-                        refresh_close_live(&mut close_live, &roots, live_base);
+                        refresh_close_live(
+                            close_live.as_deref_mut().unwrap_or_default(),
+                            &roots,
+                            live_base,
+                        );
                         if let Some(live) = close_live {
                             return sortkey_after_compiled(green_key, live);
                         }
@@ -14647,13 +14656,21 @@ fn drive_sortkey_trace(
                     // `live_arg_boxes` are the next merge reds; returning
                     // `KeepGoing` would wrap that slot again.
                     meta.abort_trace(false);
-                    refresh_close_live(&mut close_live, &roots, live_base);
+                    refresh_close_live(
+                        close_live.as_deref_mut().unwrap_or_default(),
+                        &roots,
+                        live_base,
+                    );
                     return sortkey_continue_from_close_live(close_live);
                 }
                 majit_metainterp::CompileOutcome::SwitchToBlackhole { reason } => {
                     meta.stage_abort_reason(reason);
                     meta.abort_trace(false);
-                    refresh_close_live(&mut close_live, &roots, live_base);
+                    refresh_close_live(
+                        close_live.as_deref_mut().unwrap_or_default(),
+                        &roots,
+                        live_base,
+                    );
                     return sortkey_continue_from_close_live(close_live);
                 }
             }
