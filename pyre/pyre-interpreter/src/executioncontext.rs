@@ -543,7 +543,7 @@ impl WRootFinalizerQueue {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cpyext"))]
     pub(crate) fn fq_address_for_test() -> usize {
         Self::fq_tag().fq
     }
@@ -3471,6 +3471,7 @@ fn action_flag_lock() -> pyre_object::objlock::ObjectLockGuard {
     unsafe { pyre_object::objlock::ObjectLockGuard::from_word(word) }
 }
 
+#[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
 pub(crate) fn action_flag_lock_after_fork_child() {
     ACTION_FLAG_LOCK.after_fork_child();
 }

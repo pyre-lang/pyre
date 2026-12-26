@@ -1545,17 +1545,27 @@ fn memoryview_setitem(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
                     "memoryview slice assignments are currently restricted to ndim = 1",
                 ));
             }
-            let (start, stop, step) =
-                crate::baseobjspace::normalize_slice(roots.get(base + 1), count)?;
+            let slice = roots.get(base + 1);
+            let (start, stop, step) = crate::sliceobject::slice_unpack(
+                pyre_object::w_slice_get_start(slice),
+                pyre_object::w_slice_get_stop(slice),
+                pyre_object::w_slice_get_step(slice),
+            )?;
+            let (start, _, step, slicelength) =
+                crate::sliceobject::slice_adjust_indices(start, stop, step, count);
             // `decode_index4` evaluates arbitrary slice-bound `__index__`
             // methods before the assignment touches the backing.
             let mv = roots.get(base);
             memoryview_check_released(mv)?;
-            let mut indices = Vec::new();
+            let mut indices = Vec::with_capacity(slicelength as usize);
             let mut i = start;
-            while (step > 0 && i < stop) || (step < 0 && i > stop) {
+            for n in 0..slicelength {
                 indices.push(i);
-                i += step;
+                // The index past the last one is not formed: `step` can be any
+                // Signed.
+                if n + 1 < slicelength {
+                    i += step;
+                }
             }
             return memoryview_copy_single(mv, &indices, isz, roots.get(base + 2));
         }

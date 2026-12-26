@@ -741,7 +741,7 @@ fn cast_const_float_uses_cvttsd2si_and_cvtsd2ss() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(48);
 

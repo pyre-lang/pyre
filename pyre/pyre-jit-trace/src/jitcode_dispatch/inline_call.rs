@@ -8011,7 +8011,6 @@ fn call_kw_recorded_receiver_box<Sym: WalkSym>(
 ) -> Result<Option<OpRef>, DispatchError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let recv_slot = _roots.pin_roots(&[receiver]);
-    let receiver = _roots.get(recv_slot);
     if let Some(bound) = bound_method {
         if bound.method_op.is_none() {
             return Ok(None);
@@ -27470,18 +27469,6 @@ fn inline_fnaddr_call_setup<Sym: WalkSym>(
         return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
     };
     inline_fnaddr_call_setup_from_jc(ctx, pc, &jc, int_args, ref_args, float_args)
-}
-
-fn inline_fnaddr_call_setup_binary_helper<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-    int_args: &[OpRef],
-    ref_args: &[OpRef],
-) -> Result<InlineFnaddrCall, DispatchError> {
-    let Some(jc) = super::specialize::binary_value_from_tag_jitcode() else {
-        return Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 });
-    };
-    inline_fnaddr_call_setup_from_jc(ctx, pc, &jc, int_args, ref_args, &[])
 }
 
 fn inline_fnaddr_call_setup_from_jc<Sym: WalkSym>(

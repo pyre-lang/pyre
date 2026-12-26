@@ -251,7 +251,7 @@ fn a_label_immediately_after_the_guard_is_at_least_five_bytes_later() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(5);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];

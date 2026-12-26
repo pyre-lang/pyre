@@ -1954,20 +1954,6 @@ pub(crate) fn clear_residual_pc_advanced<Sym: WalkSym>(ctx: &WalkContext<'_, '_,
     state.residual_dest_written = false;
 }
 
-/// Take back [`note_residual_pc_advanced`] for an attempt that declined before
-/// it ran a call. The op goes on by another route and writes its own result,
-/// so a later abort must not resume at this op. An earlier op's
-/// `unpopulated_residual_call_pc` stays.
-pub(crate) fn withdraw_residual_pc_advanced_in_state(state: &mut WalkFrameStateData) {
-    state.residual_call_pc = None;
-    state.residual_call_next_pc = None;
-    state.residual_dest_written = false;
-}
-
-pub(crate) fn withdraw_residual_pc_advanced<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) {
-    withdraw_residual_pc_advanced_in_state(&mut ctx.frame_state.borrow_mut());
-}
-
 /// Drop residual-call rewind state when control leaves the call via an
 /// exception edge (`pyjitpl.py` `finishframe_exception` moves `MIFrame.pc`
 /// to the `catch_exception` target). A raising call never populates its
@@ -15883,24 +15869,6 @@ mod tests {
             1134,
             "live/ must not drop the unpopulated CALL"
         );
-    }
-
-    /// A fold attempt that declined ran nothing, so the op's own route writes
-    /// the result and a later op's abort stays at that op.
-    #[test]
-    fn abort_latch_does_not_rewind_to_a_declined_attempt() {
-        let mut data = WalkFrameStateData {
-            residual_call_next_pc: Some(602),
-            residual_call_pc: Some(593),
-            ..WalkFrameStateData::default()
-        };
-        withdraw_residual_pc_advanced_in_state(&mut data);
-        assert_eq!(abort_latch_resume_pc_from_state(&data, 763), 763);
-
-        data.unpopulated_residual_call_pc = Some(500);
-        data.residual_call_pc = Some(593);
-        withdraw_residual_pc_advanced_in_state(&mut data);
-        assert_eq!(abort_latch_resume_pc_from_state(&data, 763), 500);
     }
 
     /// A raising residual CALL leaves via `catch_exception` without writing

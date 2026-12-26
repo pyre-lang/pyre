@@ -36,7 +36,7 @@ use majit_ir::{
 fn compile_and_run_int(opcode: OpCode, extra: Option<i64>, input: i64, token_id: u64) -> i64 {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(token_id as i64);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -67,7 +67,7 @@ fn compile_float(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(token_id as i64);
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
@@ -117,7 +117,7 @@ fn gc_world(token_id: u64) -> (GcWorld, JitCellToken) {
     let raw = gc.alloc_with_type(raw_tid, 16);
     let other = gc.alloc_with_type(other_tid, 16);
 
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
     backend.set_gc_allocator(Box::new(gc));
@@ -189,7 +189,7 @@ fn load_effective_address_folds_a_constant_base() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     for (token_id, base) in [(96i64, 0x1000i64), (97, 0x1234_5678_0000)] {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(token_id);
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -366,7 +366,7 @@ fn next_token_id() -> i64 {
 }
 
 fn fresh_backend() -> DynasmBackend {
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     backend
 }
@@ -402,7 +402,7 @@ fn compile_float_binop(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let i0 = inputargs[0].opref();
@@ -526,7 +526,7 @@ fn compile_float_cmp(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let i0 = inputargs[0].opref();
@@ -736,7 +736,7 @@ fn compile_may_force(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -820,7 +820,7 @@ fn guard_not_forced_2_constant_failarg_is_hole() {
     // still the spilled input, readable after `force`.
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -895,7 +895,7 @@ fn compile_cond_call_no_exception(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
         OpCode::CondCallN,
@@ -1036,7 +1036,7 @@ extern "C" fn cond_call_value_r_take() -> i64 {
 fn compile_fused_cond_call(func: i64) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -1066,7 +1066,7 @@ fn compile_unfused_cond_call(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -1099,7 +1099,7 @@ fn compile_cond_call_value(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(ty, 0)];
     let input = inputargs[0].opref();
@@ -1266,7 +1266,7 @@ fn compile_caller_saved_cond_call(
 ) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -1318,7 +1318,7 @@ fn compile_callee_saved_cond_call(
 ) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -1631,7 +1631,7 @@ fn compile_cond_call_three_extras(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let base = inputargs[0].opref();
@@ -1670,7 +1670,7 @@ fn compile_cond_call_value_three_extras(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -1777,7 +1777,7 @@ fn compile_eax_live_across_cond_call(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
         OpCode::CallI,
@@ -1920,7 +1920,7 @@ fn compile_guard_fail_with_float(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -2043,7 +2043,7 @@ fn compile_call(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let mut args = vec![rb(OpRef::const_int(func))];
     args.extend_from_slice(real_args);
@@ -2182,7 +2182,7 @@ fn call_singlefloat_movd_does_not_clobber_a_double_source() {
     // the previous call's result, so it sits in xmm0 and goes to xmm1,
     // while the singlefloat goes to xmm0. Installing the singlefloat first
     // would overwrite the double before the remap reads it.
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let neg = Op::new(
@@ -2278,7 +2278,7 @@ fn call_stack_arguments_from_frame_slots_and_constants() {
     // `ConstFloatLoc`s and a 64-bit immediate alike. `jump.py _move` stages
     // each memory source through the class's scratch register, except a
     // `ConstFloatLoc`, which `regalloc_immedmem2mem` stores as two `MOV32_si`.
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let mut inputargs: Vec<InputArgRc> = (0..6)
         .map(|i| InputArg::from_type_rc(Type::Float, i))
@@ -2348,7 +2348,7 @@ fn call_stack_arguments_from_frame_slots_and_constants() {
 
 fn finish_const_float_bits(value: f64, token_id: i64) -> u64 {
     let arena = CompileArena::new();
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(token_id);
     let finish = finish_of(OpRef::const_float(value), Type::Float, 0, &arena);
@@ -2502,7 +2502,7 @@ fn backend_with_call_assembler_layout() -> DynasmBackend {
     };
     let mut gc = majit_gc::collector::MiniMarkGC::new();
     let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     backend.set_gc_allocator(Box::new(gc));
     majit_backend_dynasm::register_jitframe_layout(majit_backend_dynasm::JitFrameLayoutInfo {
@@ -2772,7 +2772,7 @@ fn compile_release_gil(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
         OpCode::CallReleaseGilI,
@@ -2830,7 +2830,7 @@ fn call_release_gil_saves_last_error() {
     // area and rax survives around it.
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
         OpCode::CallReleaseGilI,
@@ -2874,7 +2874,7 @@ fn call_release_gil_saves_last_error_float_result() {
     // `GetLastError`; rax is not saved.
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let call = Op::new(
         OpCode::CallReleaseGilF,
@@ -2922,7 +2922,7 @@ fn op_at(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> Op
 }
 
 fn wb_backend(mut gc: MiniMarkGC) -> DynasmBackend {
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     // `setup_once` inside `attach_default_test_descrs` runs before MiniMark
     // is installed, so the helpers are built again at `compile_loop`.
     backend.set_gc_allocator(Box::new(majit_backend::jitframe::HostHeapGc));
@@ -3272,7 +3272,7 @@ fn write_barrier_cards_set_marks_one_bit() {
 fn compile_check_memory_error() -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -3538,7 +3538,7 @@ fn compile_guarded_loop(
 ) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -4851,7 +4851,7 @@ fn run_zero_array_at(nbytes: i64, start: i64, start_in_reg: bool, base_const: bo
         *slot = 0xBB;
     }
     let ptr = buf.as_mut_ptr() as usize;
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let base_value = (ptr as i64).wrapping_sub(bias);
     let mut inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
@@ -4960,7 +4960,7 @@ fn run_zero_array_variable_length(
     let length = if len_itemsize == 1 { items * 8 } else { items };
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
@@ -5197,7 +5197,7 @@ fn call_subtract_esp_aligned_passes_args() {
 fn compile_add_regs(lhs: i64, rhs: i64) -> i64 {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
@@ -5228,7 +5228,7 @@ fn compile_add_regs(lhs: i64, rhs: i64) -> i64 {
 fn compile_add_fresh(imm: i64, input: i64) -> (i64, i64) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -5344,7 +5344,7 @@ fn write_barrier_immediate_base_checks_the_flag_byte() {
                 assert!(hdr.has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
             }
         }
-        let mut backend = wb_backend(gc);
+        let backend = wb_backend(gc);
         let arena = CompileArena::new();
         let addr = old.0 as i64;
         let ops = vec![
@@ -5389,7 +5389,7 @@ fn finish_returns_ref_and_float() {
     let mut gc = MiniMarkGC::new();
     let tid = gc.register_type(majit_gc::TypeInfo::object(16));
     let obj = gc.alloc_with_type(tid, 16);
-    let mut backend = wb_backend(gc);
+    let backend = wb_backend(gc);
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let ops = vec![OpRc::new(finish_of(
@@ -5406,7 +5406,7 @@ fn finish_returns_ref_and_float() {
     assert!(backend.get_latest_descr(&frame).is_finish());
     assert_eq!(backend.get_ref_value(&frame, 0), obj);
 
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let ops = vec![OpRc::new(finish_of(
@@ -5432,7 +5432,7 @@ fn jump_to_another_loop_target_token() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let unresolved = make_loop_target_descr(next_token_id() as u64, false);
     let jump = Op::new(OpCode::Jump, &[]);
     jump.pos().set(OpRef::void_op(1));
@@ -6217,7 +6217,7 @@ fn compile_indirect_call(
 ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = fresh_backend();
+    let backend = fresh_backend();
     let token = JitCellToken::new(next_token_id());
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
@@ -6614,7 +6614,7 @@ fn uint_mul_high_with_every_operand_register() {
         for q in 0..N {
             let arena = CompileArena::new();
             let rb = |r| bound_operand_from_opref(r, &arena);
-            let mut backend = DynasmBackend::new();
+            let backend = DynasmBackend::new();
             backend.attach_default_test_descrs();
             let token = JitCellToken::new(next_token_id());
             let inputargs: Vec<InputArgRc> = (0..N as u32)
@@ -6688,7 +6688,7 @@ fn increment_debug_counter_increments_the_word() {
     let addr = &COUNTER as *const AtomicI64 as i64;
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(911);
     let inputargs: Vec<InputArgRc> = vec![];
@@ -6717,7 +6717,7 @@ fn removed_operation_reaching_the_backend_is_not_implemented() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
-    let mut backend = DynasmBackend::new();
+    let backend = DynasmBackend::new();
     backend.attach_default_test_descrs();
     let token = JitCellToken::new(912);
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];

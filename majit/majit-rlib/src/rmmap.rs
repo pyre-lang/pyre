@@ -21,6 +21,9 @@ pub use libc::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MS_SYNC, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use libc::MREMAP_MAYMOVE;
+
 #[cfg(target_vendor = "apple")]
 pub use libc::{MADV_FREE, MAP_HASSEMAPHORE, MAP_JIT, MAP_NOCACHE, MAP_NOEXTEND, MAP_NORESERVE};
 
@@ -81,6 +84,17 @@ crate::rffi::llexternal!(
     pub c_msync = "msync",
     [Ptr, libc::size_t, INT],
     INT,
+    compilation_info = ECI,
+    save_err = RFFI_SAVE_ERRNO
+);
+
+// `has_mremap`. `rmmap.external` saves no errno here; `resize` raises the
+// OSError of a failed call, so this one does.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+crate::rffi::llexternal!(
+    pub c_mremap = "mremap",
+    [Ptr, libc::size_t, libc::size_t, crate::rffi::ULONG],
+    Ptr,
     compilation_info = ECI,
     save_err = RFFI_SAVE_ERRNO
 );
@@ -173,6 +187,43 @@ mod tests {
             *ptr.cast::<u8>() = 0x5a;
             assert_eq!(*ptr.cast::<u8>(), 0x5a);
             assert_eq!(c_munmap_safe(ptr, len), 0);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn mremap_keeps_the_bytes_of_a_private_map() {
+        let page = page_size().max(4096);
+        let len = page * 2;
+        let ptr = unsafe {
+            c_mmap(
+                core::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(
+            ptr,
+            libc::MAP_FAILED,
+            "mmap errno {}",
+            crate::rposix::get_saved_errno()
+        );
+        unsafe {
+            *ptr.cast::<u8>() = 0x5a;
+            let newsize = page * 4;
+            let newptr = c_mremap(ptr, len, newsize, MREMAP_MAYMOVE as crate::rffi::ULONG);
+            assert_ne!(
+                newptr,
+                libc::MAP_FAILED,
+                "mremap errno {}",
+                crate::rposix::get_saved_errno()
+            );
+            assert_eq!(*newptr.cast::<u8>(), 0x5a);
+            assert_eq!(*newptr.cast::<u8>().add(page * 3), 0);
+            assert_eq!(c_munmap_safe(newptr, newsize), 0);
         }
     }
 }

@@ -5989,6 +5989,7 @@ fn init_socket_type(ns: pyre_object::PyObjectRef) {
                 let mut obj = args.first().copied().unwrap_or(pyre_object::PY_NULL);
                 let fd = pyre_object::with_roots!(obj => socket_fd(obj))?;
                 pyre_object::with_roots!(obj => socket_wait_readable(obj, fd))?;
+                #[cfg(unix)]
                 let family = pyre_object::with_roots!(obj => socket_get_attr_i64(obj, "_family"))
                     as libc::c_int;
                 #[cfg(unix)]

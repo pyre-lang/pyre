@@ -32,11 +32,6 @@ impl PosixMap {
     fn len(&self) -> usize {
         self.len
     }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
 }
 
 #[cfg(unix)]
@@ -256,8 +251,6 @@ struct NativeMMap {
     #[cfg(unix)]
     fd: Option<OwnedFd>,
     /// The `flags` the mapping was created with, as `mmap(2)` received them.
-    /// `mode` cannot stand in for it: a `MAP_PRIVATE` mapping that is not
-    /// writable resolves to the same `AccessMode::Read` as a shared one.
     /// `resize` needs the bit to reject expanding a shared anonymous mapping.
     /// `set_name` reads `MAP_ANONYMOUS` from the same word.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -272,6 +265,11 @@ struct NativeMMap {
     /// the mapping object under the same name.
     #[cfg(windows)]
     tagname: Vec<u16>,
+    /// The access the mapping was created with, which `access` alone does not
+    /// determine: `_ACCESS_DEFAULT` resolves to one of the others. `resize`
+    /// maps again with it. Numbering matches `MMAP_ACCESS_*`.
+    #[cfg(windows)]
+    mode: i64,
     trackfd: bool,
 }
 
@@ -295,12 +293,6 @@ pub struct W_MMap {
     backend: *mut NativeMMap,
     pos: i64,
     access: i64,
-    /// The protection the mapping was actually created with, which `access`
-    /// alone does not determine: `_ACCESS_DEFAULT` resolves against the
-    /// caller's `prot` (`rmmap.mmap`). `resize` remaps with it, where
-    /// `mremap` would have preserved it. Numbering matches `MMAP_ACCESS_*`
-    /// (`ACCESS_READ` 1, `ACCESS_WRITE` 2, `ACCESS_COPY` 3).
-    mode: i64,
     offset: i64,
     exports: i64,
 }
@@ -557,7 +549,10 @@ fn mmap_get_attr_i64(obj: pyre_object::PyObjectRef, key: &str) -> i64 {
                 .map_or(0, |m| m.len() as i64),
             "_pos" => this.pos,
             "_access" => this.access,
-            "_mode" => this.mode,
+            #[cfg(windows)]
+            "_mode" => (!this.backend.is_null())
+                .then(|| unsafe { (&*this.backend).mode })
+                .unwrap_or(MMAP_ACCESS_DEFAULT),
             #[cfg(unix)]
             "_fd" => (!this.backend.is_null())
                 .then(|| unsafe { (&*this.backend).fd.as_ref().map(|fd| fd.as_raw() as i64) })
@@ -595,7 +590,6 @@ fn mmap_set_attr(obj: pyre_object::PyObjectRef, key: &str, mut v: pyre_object::P
         match key {
             "_pos" => this.pos = value,
             "_access" => this.access = value,
-            "_mode" => this.mode = value,
             "_offset" => this.offset = value,
             "_exports" => this.exports = value,
             _ => {}
@@ -2087,14 +2081,10 @@ fn init_mmap_type(ns: pyre_object::PyObjectRef) {
 }
 
 /// `rmmap.MMap.resize` — `os.ftruncate` the backing fd (if any) to
-/// `offset + newsize`, then map again. There is no `mremap` here, so the
-/// mapping is re-created at the new size. A file-backed map is re-mapped
-/// from the fd already owned (no second `dup`); an anonymous map is remade
-/// and the surviving bytes copied. The new address is not exposed to Python.
-///
-/// Re-creating the mapping would grow a shared anonymous mapping, which
-/// `mremap` refuses on Linux (kernel bug 8691). The guard below keeps that
-/// refusal.
+/// `offset + newsize`, then `mremap`, which keeps the protection, the flags
+/// and the bytes of the mapping. `mremap` returns a mapping whose grown part
+/// is not backed when a shared anonymous mapping grows (kernel bug 8691), so
+/// that is refused below.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mmap_resize_mapping(
     mut obj: pyre_object::PyObjectRef,
@@ -2114,7 +2104,7 @@ fn mmap_resize_mapping(
             "mmap: can't expand a shared anonymous mapping on Linux",
         ));
     }
-    let mapped = if fd >= 0 {
+    if fd >= 0 {
         let rc = pyre_object::with_roots!(obj => unsafe {
             rmmap::c_ftruncate(fd, (offset as libc::off_t) + newsize as libc::off_t)
         });
@@ -2124,41 +2114,27 @@ fn mmap_resize_mapping(
                 "ftruncate",
             ));
         }
-        // `mremap` keeps the mapping's protection. Remap from the stored mode
-        // (`rmmap.mmap` access→prot), not from `_access`: a PROT_READ map and
-        // a shared writable map are different, and `MAP_FIXED` is not replayed.
-        let mode = pyre_object::with_roots!(obj => mmap_get_attr_i64(obj, "_mode"));
-        let (flags, prot) = if mode == MMAP_ACCESS_READ {
-            (rmmap::MAP_SHARED, rmmap::PROT_READ)
-        } else if mode == MMAP_ACCESS_COPY {
-            (rmmap::MAP_PRIVATE, rmmap::PROT_READ | rmmap::PROT_WRITE)
-        } else {
-            (rmmap::MAP_SHARED, rmmap::PROT_READ | rmmap::PROT_WRITE)
-        };
-        let ptr = pyre_object::with_roots!(obj => unsafe {
-            rmmap::c_mmap(
-                std::ptr::null_mut(),
-                newsize,
-                prot,
-                flags,
-                fd,
-                offset as libc::off_t,
-            )
-        });
-        if ptr == libc::MAP_FAILED {
-            return Err(pyre_interpreter::PyError::os_error_with_errno(
-                majit_rlib::rposix::get_saved_errno(),
-                "mmap",
-            ));
-        }
-        PosixMap {
-            ptr: ptr.cast(),
-            len: newsize,
-        }
-    } else {
-        pyre_object::with_roots!(obj => mmap_remake_anon(p, old_len, newsize))?
-    };
-    mmap_native(obj)?.mapped = Some(MappedObj::Mapped(mapped));
+    }
+    let ptr = pyre_object::with_roots!(obj => unsafe {
+        rmmap::c_mremap(
+            p.cast(),
+            old_len,
+            newsize,
+            rmmap::MREMAP_MAYMOVE as majit_rlib::rffi::ULONG,
+        )
+    });
+    if ptr == libc::MAP_FAILED {
+        return Err(pyre_interpreter::PyError::os_error_with_errno(
+            majit_rlib::rposix::get_saved_errno(),
+            "mremap",
+        ));
+    }
+    // The old range is gone, so the owner is updated in place: replacing it
+    // would unmap that range again.
+    if let Some(MappedObj::Mapped(mapped)) = mmap_native(obj)?.mapped.as_mut() {
+        mapped.ptr = ptr.cast();
+        mapped.len = newsize;
+    }
     Ok(())
 }
 
@@ -2167,7 +2143,7 @@ fn mmap_resize_mapping(
 /// old mapping first is required, not just tidy: `SetEndOfFile` fails with
 /// ERROR_USER_MAPPED_FILE while any view of the file is open.  An anonymous
 /// mapping has no file to extend, so it is remade and the surviving bytes
-/// copied, as on Linux.
+/// copied.
 ///
 /// [3.14-spec] For a mapping with no file, `rmmap.MMap.resize` runs the same
 /// `SetFilePointer`/`SetEndOfFile` on `INVALID_HANDLE_VALUE` and recreates the
@@ -2282,41 +2258,6 @@ fn mmap_remap_named(
     Ok(MappedObj::Named(named))
 }
 
-/// A resized anonymous mapping is a new `MAP_PRIVATE|MAP_ANONYMOUS` map
-/// holding the bytes that fit. Caller pins `obj` across this: `c_mmap`
-/// releases the GIL.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn mmap_remake_anon(
-    p: *mut u8,
-    old_len: usize,
-    newsize: usize,
-) -> Result<PosixMap, pyre_interpreter::PyError> {
-    let keep = old_len.min(newsize);
-    let old = unsafe { std::slice::from_raw_parts(p, keep) }.to_vec();
-    let ptr = unsafe {
-        rmmap::c_mmap(
-            std::ptr::null_mut(),
-            newsize,
-            rmmap::PROT_READ | rmmap::PROT_WRITE,
-            rmmap::MAP_PRIVATE | rmmap::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        return Err(pyre_interpreter::PyError::os_error_with_errno(
-            majit_rlib::rposix::get_saved_errno(),
-            "mmap",
-        ));
-    }
-    let mut mapped = PosixMap {
-        ptr: ptr.cast(),
-        len: newsize,
-    };
-    mapped.as_mut_slice()[..keep].copy_from_slice(&old);
-    Ok(mapped)
-}
-
 /// A resized anonymous mapping is a new mapping holding the bytes that fit.
 #[cfg(windows)]
 fn mmap_remake_anon(
@@ -2362,7 +2303,6 @@ fn mmap_new_object(
     cls: pyre_object::PyObjectRef,
     backend: NativeMMap,
     access: i64,
-    mode: i64,
     offset: i64,
 ) -> pyre_object::PyObjectRef {
     let backend = Box::into_raw(Box::new(backend));
@@ -2375,7 +2315,6 @@ fn mmap_new_object(
             backend,
             pos: 0,
             access,
-            mode,
             offset,
             exports: 0,
             lifeline: pyre_object::PY_NULL,
@@ -2482,9 +2421,6 @@ fn mmap_construct(
             ));
         }
     };
-    // `rmmap.mmap` stores a mode derived from the prot/flags actually passed
-    // to `c_mmap`: write+private is ACCESS_COPY, write+shared is ACCESS_WRITE,
-    // otherwise ACCESS_READ. `_access` still records the caller's argument.
     let real_fd = fd;
     if real_fd != -1 {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2532,15 +2468,6 @@ fn mmap_construct(
         }
         owned_fd = Some(OwnedFd(duped));
     }
-    let mode = if prot & rmmap::PROT_WRITE != 0 {
-        if flags & rmmap::MAP_PRIVATE != 0 {
-            MMAP_ACCESS_COPY
-        } else {
-            MMAP_ACCESS_WRITE
-        }
-    } else {
-        MMAP_ACCESS_READ
-    };
     let ptr = pyre_object::with_roots!(cls => unsafe {
         rmmap::c_mmap(
             std::ptr::null_mut(),
@@ -2571,7 +2498,6 @@ fn mmap_construct(
             trackfd,
         },
         access,
-        mode,
         offset,
     ))
 }
@@ -2758,12 +2684,12 @@ fn mmap_construct(
             mapped: Some(mapped),
             handle: owned_handle,
             tagname,
+            mode: mmap_access_mode(access) as i64,
             // No `trackfd` parameter on Windows; the object always owns the
             // handle it duplicated, so `resize()` is never disarmed.
             trackfd: true,
         },
         access,
-        mmap_access_mode(access) as i64,
         offset,
     ))
 }

@@ -455,11 +455,11 @@ impl MetaInterpStaticData {
         supplied: Option<std::sync::Arc<crate::PyJitCode>>,
     ) -> *const JitCode {
         self.reserve_build_time_index_space();
-        if let Some(payload) = supplied.as_ref() {
-            #[cfg(debug_assertions)]
-            if !payload.is_skeleton() {
-                debug_assert_python_jitcode_carries_wrapper(payload);
-            }
+        #[cfg(debug_assertions)]
+        if let Some(payload) = supplied.as_ref()
+            && !payload.is_skeleton()
+        {
+            debug_assert_python_jitcode_carries_wrapper(payload);
         }
         let raw_key = Self::canonical_code_key_opt(code).unwrap_or(0);
         if let Some(pos) = self.installed_jitcode_pos_for_raw_key(raw_key) {

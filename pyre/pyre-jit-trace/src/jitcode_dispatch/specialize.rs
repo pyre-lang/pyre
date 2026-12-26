@@ -7576,11 +7576,6 @@ const INT_INVERT_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "INT-INVERT-SUBWALK",
 };
 
-pub(crate) fn binary_value_from_tag_jitcode()
--> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
-    crate::jitcode_runtime::pathed_runtime_jitcode_cached(BINARY_OP_DESCENT.path)
-}
-
 /// The `binary_value_from_tag` wrapper leaf, not `binary_value_from_tag_inner`.
 ///
 /// The wrapper's entry `inline_call` of the inner is already the helper walk

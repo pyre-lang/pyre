@@ -2957,9 +2957,13 @@ fn copy_unwrapped_range<T: Copy>(
     }
     let mut out = Vec::with_capacity(length as usize);
     let mut index = start;
-    for _ in 0..length {
+    for n in 0..length {
         out.push(src[index as usize]);
-        index += step;
+        // The index past the last item is not formed: `step` can be any
+        // Signed.
+        if n + 1 < length {
+            index += step;
+        }
     }
     out
 }
