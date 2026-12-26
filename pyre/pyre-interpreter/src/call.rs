@@ -43,6 +43,25 @@ pub(crate) fn frame_into_generator_for_function(
     )
 }
 
+/// Residual-call ABI of [`frame_into_generator_for_function`].
+///
+/// A lowered graph carries the `FrameBox` as the `PyFrame` it names, so the
+/// call passes that one reference. The host handle that owns the frame is
+/// rebuilt here.
+#[inline(never)]
+pub extern "C" fn frame_into_generator_for_function_jit_abi(
+    frame: *mut PyFrame,
+    function: PyObjectRef,
+) -> i64 {
+    majit_ir::icf_identity!("call::frame_into_generator_for_function_jit_abi");
+    // SAFETY: the caller's frame was built by `FrameBox::new` and the call
+    // hands its ownership over.
+    let frame = unsafe { crate::pyframe::FrameBox::from_raw(frame) };
+    crate::jit_word_adapter::JitWordRet::into_reg(frame_into_generator_for_function(
+        frame, function,
+    ))
+}
+
 thread_local! {
     /// Most recent error swallowed by `call_function_impl` /
     /// `call_user_function_with_args`. These functions return a bare

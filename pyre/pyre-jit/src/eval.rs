@@ -11345,7 +11345,7 @@ fn tuple_hash_function_entry_jit(
 
 /// Root the GC references among the jump arguments. [`refresh_close_live`]
 /// reads them back in the same order.
-fn publish_close_live(
+pub(crate) fn publish_close_live(
     close_live: &Option<Vec<majit_ir::Value>>,
     roots: &gc_roots::RootScope,
 ) -> usize {
@@ -11361,7 +11361,7 @@ fn publish_close_live(
     live_base
 }
 
-fn refresh_close_live(
+pub(crate) fn refresh_close_live(
     close_live: &mut Option<Vec<majit_ir::Value>>,
     roots: &gc_roots::RootScope,
     live_base: usize,

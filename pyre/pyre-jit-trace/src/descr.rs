@@ -1285,14 +1285,41 @@ fn make_declared_simple_group(
     declared: &[majit_ir::descr::SimpleFieldDescrSpec],
     extra_gc_fielddescrs: &[Arc<dyn FieldDescr>],
 ) -> majit_ir::descr::SimpleDescrGroup {
+    make_declared_simple_group_if(
+        |spec| spec.is_gc_managed == is_gc_managed && spec.headerless == headerless,
+        index,
+        size,
+        type_id,
+        cache_key,
+        vtable,
+        is_gc_managed,
+        headerless,
+        is_immutable,
+        declared,
+        extra_gc_fielddescrs,
+    )
+}
+
+/// [`make_declared_simple_group`] with the storage half of the agreement
+/// spelled by the caller; the size and every declared row must agree always.
+fn make_declared_simple_group_if(
+    storage_agrees: impl FnOnce(&majit_jitcode::jitcode::BhSizeSpec) -> bool,
+    index: u32,
+    size: usize,
+    type_id: u32,
+    cache_key: u64,
+    vtable: usize,
+    is_gc_managed: bool,
+    headerless: bool,
+    is_immutable: bool,
+    declared: &[majit_ir::descr::SimpleFieldDescrSpec],
+    extra_gc_fielddescrs: &[Arc<dyn FieldDescr>],
+) -> majit_ir::descr::SimpleDescrGroup {
     let agreed = majit_ir::descr::struct_layout_absent(cache_key)
         .then(|| crate::jitcode_runtime::packed_parent_layout_for(cache_key))
         .flatten()
         .and_then(|spec| {
-            if spec.size != size
-                || spec.is_gc_managed != is_gc_managed
-                || spec.headerless != headerless
-            {
+            if spec.size != size || !storage_agrees(&spec) {
                 return None;
             }
             let mut rows = Vec::with_capacity(declared.len());
@@ -6068,10 +6095,19 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
 /// `quasiimmut.py get_mutate_field_name`). The cache_key is the
 /// crate-stripped STRUCT spelling `canonical_struct_name` yields for
 /// `pyre_object::mapdict::<Struct>` (`mapdict::Terminator` and siblings).
-/// SizeDescr is headerless (no vtable). `Terminator` / `PlainAttribute` /
-/// `UnboxedPlainAttribute` / `CachedAttributeHolder` / `CellFamily` are GC
-/// objects (`mapdict.py` / `nestedscope.py`); walker pins intern the object
-/// start.
+/// `Terminator` / `PlainAttribute` / `UnboxedPlainAttribute` /
+/// `CachedAttributeHolder` / `CellFamily` are GC objects (`mapdict.py` /
+/// `nestedscope.py`); walker pins intern the object start.
+///
+/// The SizeDescr is declared headerless. `llmodel.py
+/// protect_speculative_field` and `info.py StructPtrInfo.make_guards` compare
+/// a non-object STRUCT's tid for equality, and an `UnboxedPlainAttribute` read
+/// through its inlined `PlainAttribute` carries its own tid. The shipped
+/// record states the real storage, so that half of the agreement does not
+/// apply here. Its field list does: a map node is read through the descrs of
+/// every struct it inlines, and `info.py AbstractStructPtrInfo._fields` keys
+/// all of them by `get_index()`, which `heaptracker.py
+/// get_fielddescr_index_in` counts from the start of the object.
 fn make_mapdict_quasi_descr_group(
     struct_name: &str,
     cache_path: &str,
@@ -6140,7 +6176,8 @@ fn make_mapdict_quasi_descr_group(
             2,
         ),
     ];
-    make_declared_simple_group(
+    make_declared_simple_group_if(
+        |_| true,
         u32::MAX,
         size,
         0,
@@ -6321,21 +6358,21 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
     };
     let specs = vec![
         field(
+            "order",
+            core::mem::offset_of!(CachedAttributeHolder, order),
+            core::mem::size_of::<usize>(),
+            Type::Int,
+            false,
+            ArrayFlag::Unsigned,
+            0,
+        ),
+        field(
             "attr",
             attr_offset,
             core::mem::size_of::<usize>(),
             Type::Ref,
             true,
             ArrayFlag::Pointer,
-            0,
-        ),
-        field(
-            "typ",
-            typ_offset,
-            typ_size,
-            Type::Int,
-            true,
-            ArrayFlag::Unsigned,
             1,
         ),
         field(
@@ -6357,13 +6394,22 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             3,
         ),
         field(
+            "typ",
+            typ_offset,
+            typ_size,
+            Type::Int,
+            true,
+            ArrayFlag::Unsigned,
+            4,
+        ),
+        field(
             "mutate_typ",
             mutate_typ_offset,
             WORD,
             Type::Ref,
             false,
             ArrayFlag::Pointer,
-            4,
+            5,
         ),
         field(
             "mutate_typ_lock",
@@ -6372,7 +6418,7 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             Type::Ref,
             false,
             ArrayFlag::Pointer,
-            5,
+            6,
         ),
     ];
     make_declared_simple_group(
@@ -13354,9 +13400,39 @@ mod tests {
             assert_eq!(field_fd.field_size(), *field_size);
             assert_eq!(field_fd.field_type(), *field_type);
             assert_eq!(field_fd.field_key(), *key);
-            for (i, descr) in group.field_descrs.iter().enumerate() {
-                assert_eq!(descr.index_in_parent(), i, "{}", descr.field_key());
+            // `heaptracker.py get_fielddescr_index_in` counts from the start
+            // of the object, so a row's index is its place in the whole
+            // STRUCT, not in the declared subset.
+            let whole = crate::jitcode_runtime::packed_parent_layout_for(sd.cache_key())
+                .expect("shipped STRUCT record");
+            let listed = sd.all_fielddescrs();
+            assert_eq!(listed.len(), whole.all_fielddescrs.len(), "{key}");
+            for descr in &group.field_descrs {
+                let slot = descr.index_in_parent();
+                assert_eq!(
+                    whole.all_fielddescrs[slot].offset,
+                    descr.offset(),
+                    "{}",
+                    descr.field_key()
+                );
+                assert_eq!(listed[slot].offset(), descr.offset());
             }
+        }
+        // `AbstractAttribute` is the inlined prefix of a map node: its rows
+        // keep their index under every node, and no node field shares one.
+        let prefix = crate::jitcode_runtime::packed_parent_layout_for(majit_ir::descr::path_hash(
+            "mapdict::AbstractAttribute",
+        ))
+        .expect("AbstractAttribute STRUCT record")
+        .all_fielddescrs
+        .len();
+        for descr in [
+            terminator_allow_unboxing_descr(),
+            plain_attribute_ever_mutated_descr(),
+            unboxed_plain_attribute_ever_mutated_descr(),
+        ] {
+            let slot = descr.as_field_descr().unwrap().index_in_parent();
+            assert!(slot >= prefix, "slot {slot} aliases an inherited field");
         }
         assert!(mapdict_group_for_owner("Terminator").is_none());
         assert!(mapdict_group_for_owner("ullbc::Terminator").is_none());
