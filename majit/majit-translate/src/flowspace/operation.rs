@@ -1315,23 +1315,10 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
             let items: Vec<ConstValue> = args.iter().map(|&v| v.clone()).collect();
             return Some(ConstValue::Tuple(items));
         }
-        // RPython `Pow(PureOperation)` (operation.py) with
-        // arity 3 — `pyfunc = pow`. We fold only the int/int/None
-        // variant; float Pow / int-with-mod defer to runtime emit.
-        (OpKind::Pow, 3) => {
-            if let [
-                ConstValue::Int(base),
-                ConstValue::Int(exp),
-                ConstValue::None,
-            ] = args
-            {
-                if *exp < 0 {
-                    return None;
-                }
-                let e: u32 = (*exp).try_into().ok()?;
-                return base.checked_pow(e).map(ConstValue::Int);
-            }
-        }
+        // `constfold` has already turned an exception into a FlowingError.
+        (OpKind::Pow, _) => return const_pow(args).ok().flatten(),
+        (OpKind::GetItem, _) => return const_getitem(args).ok().flatten(),
+        (OpKind::Contains, _) => return const_contains(args).ok().flatten(),
         // RPython `GetAttr.constfold()` (operation.py).
         //
         // upstream shape:
@@ -2474,6 +2461,251 @@ fn dict_eq_const(
         })
 }
 
+/// What `pyfunc(*args)` does with constants: `Err` is the exception it
+/// raises, `Ok(None)` a result this port does not compute.
+type PyFuncResult = Result<Option<ConstValue>, String>;
+
+/// `base ** exp`, or `pow(base, exp, modulus)`, for `exp >= 0`.
+fn bigint_pow(base: &BigInt, exp: &BigInt, modulus: Option<&BigInt>) -> Option<BigInt> {
+    let zero = BigInt::from(0);
+    let two = BigInt::from(2);
+    let reduce = |n: BigInt| match modulus {
+        Some(modulus) => python_mod_bigint(&n, modulus),
+        None => Some(n),
+    };
+    let mut result = reduce(BigInt::from(1))?;
+    let mut square = reduce(base.clone())?;
+    let mut exp = exp.clone();
+    while exp > zero {
+        if &exp % &two != zero {
+            result = reduce(&result * &square)?;
+        }
+        exp = &exp / &two;
+        if exp > zero {
+            square = reduce(&square * &square)?;
+        }
+    }
+    Some(result)
+}
+
+/// `float.__pow__`.
+fn float_pow(x: f64, y: f64) -> Result<f64, String> {
+    if x == 0.0 && y < 0.0 && y.is_finite() {
+        return Err("ZeroDivisionError: 0.0 cannot be raised to a negative power".to_string());
+    }
+    if x < 0.0 && x.is_finite() && y.is_finite() && y.fract() != 0.0 {
+        return Err(
+            "ValueError: negative number cannot be raised to a fractional power".to_string(),
+        );
+    }
+    let z = x.powf(y);
+    if z.is_infinite() && x.is_finite() && y.is_finite() {
+        return Err("OverflowError: (34, 'Numerical result out of range')".to_string());
+    }
+    Ok(z)
+}
+
+/// `Pow.pyfunc = pow`. `can_overflow` is False for `Pow`, so a `long`
+/// result is a constant too.
+fn const_pow(args: &[&ConstValue]) -> PyFuncResult {
+    /// Past this, a power is left to the operation: the constant would be
+    /// larger than anything a graph can use.
+    const MAX_EXPONENT: u32 = 1 << 16;
+
+    let [w_base, w_exponent, w_mod] = args else {
+        return Ok(None);
+    };
+    let exponents = (integer_numeric(w_base), integer_numeric(w_exponent));
+    let (Some(base), Some(exp)) = exponents else {
+        let (Some(x), Some(y)) = (const_as_float(w_base), const_as_float(w_exponent)) else {
+            return Ok(None);
+        };
+        if !matches!(w_mod, ConstValue::None) {
+            return Err(
+                "TypeError: pow() 3rd argument not allowed unless all arguments are integers"
+                    .to_string(),
+            );
+        }
+        return float_pow(x, y).map(|z| Some(ConstValue::float(z)));
+    };
+    let is_int = |v: &ConstValue| {
+        matches!(
+            v,
+            ConstValue::Int(_) | ConstValue::Bool(_) | ConstValue::Long(_)
+        )
+    };
+    if !is_int(w_base) || !is_int(w_exponent) {
+        // `base_int.__pow__` widens an integer result.
+        if exp.is_negative() || !matches!(w_mod, ConstValue::None) {
+            return Ok(None);
+        }
+    }
+    let modulus = match w_mod {
+        ConstValue::None => None,
+        w_mod if is_int(w_mod) => integer_numeric(w_mod),
+        _ => return Ok(None),
+    };
+    if exp.is_negative() {
+        if modulus.is_some() {
+            return Err(
+                "TypeError: pow() 2nd argument cannot be negative when 3rd argument specified"
+                    .to_string(),
+            );
+        }
+        let (x, y) = (base.as_f64(), exp.as_f64());
+        if x.is_infinite() || y.is_infinite() {
+            return Err("OverflowError: long int too large to convert to float".to_string());
+        }
+        return float_pow(x, y).map(|z| Some(ConstValue::float(z)));
+    }
+    if modulus.as_ref().is_some_and(|modulus| modulus.is_zero()) {
+        return Err("ValueError: pow() 3rd argument cannot be 0".to_string());
+    }
+    let (base, exp) = (base.to_bigint(), exp.to_bigint());
+    let modulus = modulus.map(|modulus| modulus.to_bigint());
+    let one = BigInt::from(1);
+    let is_small_base = base <= one && base >= -&one;
+    if modulus.is_none() && !is_small_base && exp > BigInt::from(MAX_EXPONENT) {
+        return Ok(None);
+    }
+    let Some(result) = bigint_pow(&base, &exp, modulus.as_ref()) else {
+        return Ok(None);
+    };
+    if is_int(w_base) && is_int(w_exponent) {
+        return Ok(Some(match i64::try_from(&result) {
+            Ok(n) => ConstValue::Int(n),
+            Err(_) => ConstValue::Long(result),
+        }));
+    }
+    let (Some(base_type), Some(exp_type)) =
+        (const_integer_type(w_base), const_integer_type(w_exponent))
+    else {
+        return Ok(None);
+    };
+    let result = rint_long(result);
+    Ok(crate::rlib::rarithmetic::_widen(
+        base_type, exp_type, result,
+    ))
+}
+
+/// `dict.get(key)` of a constant dict, `Err` for a key without a hash.
+fn const_dict_lookup(
+    w_dict: &ConstValue,
+    w_key: &ConstValue,
+) -> Result<Option<ConstValue>, String> {
+    fn unhashable(w_key: &ConstValue) -> Option<&'static str> {
+        match w_key {
+            ConstValue::List(_) => Some("list"),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => Some("dict"),
+            ConstValue::Tuple(items) => items.iter().find_map(unhashable),
+            _ => None,
+        }
+    }
+    if let Some(name) = unhashable(w_key) {
+        return Err(format!("TypeError: unhashable type: '{name}'"));
+    }
+    fn lookup<'a>(
+        w_key: &ConstValue,
+        mut items: impl Iterator<Item = (&'a ConstValue, &'a ConstValue)>,
+    ) -> Option<ConstValue> {
+        items
+            .find(|(w_other, _)| item_eq_const(w_key, w_other))
+            .map(|(_, w_value)| w_value.clone())
+    }
+    Ok(match w_dict {
+        ConstValue::Dict(items) => match items.get(w_key) {
+            Some(w_value) => Some(w_value.clone()),
+            None => lookup(w_key, items.iter()),
+        },
+        ConstValue::ModuleDict(dict) => lookup(w_key, dict.items().iter().map(|(k, v)| (k, v))),
+        _ => None,
+    })
+}
+
+/// `operator.getitem(obj, index)`.
+fn const_getitem(args: &[&ConstValue]) -> PyFuncResult {
+    let [w_obj, w_index] = args else {
+        return Ok(None);
+    };
+    if let ConstValue::Dict(_) | ConstValue::ModuleDict(_) = w_obj {
+        return match const_dict_lookup(w_obj, w_index)? {
+            Some(w_value) => Ok(Some(w_value)),
+            None => Err(format!("KeyError: {w_index:?}")),
+        };
+    }
+    let (kind, length) = match w_obj {
+        ConstValue::ByteStr(s) => ("string", s.len()),
+        ConstValue::UniStr(s) => ("string", s.chars().count()),
+        ConstValue::Tuple(items) => ("tuple", items.len()),
+        ConstValue::List(items) => ("list", items.len()),
+        _ => return Ok(None),
+    };
+    let Some(index) = integer_numeric(w_index) else {
+        return match w_index {
+            ConstValue::Float(_)
+            | ConstValue::None
+            | ConstValue::ByteStr(_)
+            | ConstValue::UniStr(_)
+            | ConstValue::Tuple(_)
+            | ConstValue::List(_)
+            | ConstValue::Dict(_) => Err(format!("TypeError: {kind} indices must be integers")),
+            // `__index__` of an instance, or a slice.
+            _ => Ok(None),
+        };
+    };
+    let length_or_zero = if index.is_negative() { length } else { 0 };
+    let position = index
+        .as_i128()
+        .and_then(|index| usize::try_from(index + length_or_zero as i128).ok())
+        .filter(|position| *position < length);
+    let Some(position) = position else {
+        return Err(format!("IndexError: {kind} index out of range"));
+    };
+    Ok(match w_obj {
+        ConstValue::ByteStr(s) => Some(ConstValue::ByteStr(vec![s[position]])),
+        ConstValue::UniStr(s) => s
+            .chars()
+            .nth(position)
+            .map(|ch| ConstValue::UniStr(ch.to_string())),
+        ConstValue::Tuple(items) => Some(items[position].clone()),
+        ConstValue::List(items) => Some(items[position].clone()),
+        _ => None,
+    })
+}
+
+/// `operator.contains(seq, elem)`.
+fn const_contains(args: &[&ConstValue]) -> PyFuncResult {
+    let [w_seq, w_elem] = args else {
+        return Ok(None);
+    };
+    let found = match (w_seq, w_elem) {
+        (ConstValue::Dict(_) | ConstValue::ModuleDict(_), _) => {
+            const_dict_lookup(w_seq, w_elem)?.is_some()
+        }
+        (ConstValue::Tuple(items), _) => items.iter().any(|item| item_eq_const(item, w_elem)),
+        (ConstValue::List(items), _) => items.iter().any(|item| item_eq_const(item, w_elem)),
+        (ConstValue::ByteStr(s), ConstValue::ByteStr(sub)) => {
+            sub.is_empty() || s.windows(sub.len()).any(|window| window == sub.as_slice())
+        }
+        (ConstValue::UniStr(s), ConstValue::UniStr(sub)) => s.contains(sub.as_str()),
+        (
+            ConstValue::ByteStr(_) | ConstValue::UniStr(_),
+            ConstValue::Int(_)
+            | ConstValue::Bool(_)
+            | ConstValue::Float(_)
+            | ConstValue::None
+            | ConstValue::Tuple(_)
+            | ConstValue::List(_)
+            | ConstValue::Dict(_),
+        ) => {
+            return Err("TypeError: 'in <string>' requires string as left operand".to_string());
+        }
+        // One operand is decoded as ASCII, or the type has its own method.
+        _ => return Ok(None),
+    };
+    Ok(Some(ConstValue::Bool(found)))
+}
+
 /// Detect operation/argument combinations that RPython's
 /// `PureOperation.constfold` (operation.py) catches as
 /// `Exception` and re-raises as `FlowingError`. Returns
@@ -2514,6 +2746,9 @@ fn constfold_always_raises(kind: OpKind, args: &[&ConstValue]) -> Option<Flowing
         ))
     };
     match (kind, args) {
+        (OpKind::Pow, _) => const_pow(args).err().map(|e| make_err(&e)),
+        (OpKind::GetItem, _) => const_getitem(args).err().map(|e| make_err(&e)),
+        (OpKind::Contains, _) => const_contains(args).err().map(|e| make_err(&e)),
         // ZeroDivisionError on int /, //, %. upstream
         // `PureOperation.constfold` (operation.py) calls
         // `cls.pyfunc(*args)` and re-raises any `Exception` as
@@ -5557,18 +5792,112 @@ mod tests {
     }
 
     #[test]
-    fn constfold_pow_int_nomod() {
-        // `Pow(PureOperation)` arity 3, `pyfunc = pow`; default third
-        // arg is `Constant(None)` (operation.py:575).
-        let none = c(ConstValue::None);
+    fn constfold_pow() {
+        let none = || c(ConstValue::None);
+        let long = |n: BigInt| Some(ConstValue::Long(n));
+        let pow = |base, exp, modulus| fold(OpKind::Pow, vec![base, exp, modulus]);
+        assert_eq!(pow(ci(3), ci(4), none()), Some(ConstValue::Int(81)));
+        assert_eq!(pow(cb(true), ci(2), none()), Some(ConstValue::Int(1)));
+        assert_eq!(pow(ci(-2), ci(63), none()), Some(ConstValue::Int(i64::MIN)));
+        // `can_overflow = False`: a long result is folded.
+        assert_eq!(pow(ci(2), ci(64), none()), long(BigInt::from(1) << 64));
+        // A negative exponent gives a float.
+        assert_eq!(pow(ci(2), ci(-1), none()), Some(ConstValue::float(0.5)));
+        assert_eq!(pow(cf(2.0), ci(3), none()), Some(ConstValue::float(8.0)));
+        assert_eq!(pow(ci(4), cf(0.5), none()), Some(ConstValue::float(2.0)));
         assert_eq!(
-            fold(OpKind::Pow, vec![ci(3), ci(4), none.clone()]),
-            Some(ConstValue::Int(81))
+            pow(cf(f64::NAN), ci(0), none()),
+            Some(ConstValue::float(1.0))
         );
-        // Negative exponent → not an int result → decline fold.
-        assert_eq!(fold(OpKind::Pow, vec![ci(2), ci(-1), none.clone()]), None);
-        // Overflow → i64::checked_pow returns None → decline fold.
-        assert_eq!(fold(OpKind::Pow, vec![ci(2), ci(64), none]), None);
+        // The sign of `pow(x, y, z)` is the sign of `z`.
+        assert_eq!(pow(ci(2), ci(10), ci(7)), Some(ConstValue::Int(2)));
+        assert_eq!(pow(ci(2), ci(3), ci(-5)), Some(ConstValue::Int(-2)));
+        assert_eq!(pow(ci(-7), ci(3), ci(5)), Some(ConstValue::Int(2)));
+        assert_eq!(pow(ci(2), ci(3), ci(1)), Some(ConstValue::Int(0)));
+
+        for (args, exception) in [
+            (vec![ci(0), ci(-1), none()], "ZeroDivisionError"),
+            (vec![cf(-0.0), cf(-1.0), none()], "ZeroDivisionError"),
+            (vec![cf(-8.0), cf(0.5), none()], "ValueError"),
+            (vec![cf(1e308), cf(2.0), none()], "OverflowError"),
+            (vec![ci(2), ci(-1), ci(7)], "TypeError"),
+            (vec![ci(2), ci(3), ci(0)], "ValueError"),
+            (vec![cf(2.0), ci(3), ci(5)], "TypeError"),
+        ] {
+            assert_always_raises(OpKind::Pow, args, exception);
+        }
+    }
+
+    fn assert_always_raises(kind: OpKind, args: Vec<Hlvalue>, exception: &str) {
+        let err = HLOperation::new(kind, args.clone())
+            .constfold()
+            .expect_err("the operation always raises");
+        let expected = format!("always raises {exception}");
+        assert!(format!("{err:?}").contains(&expected), "{args:?}: {err:?}");
+    }
+
+    #[test]
+    fn constfold_getitem() {
+        let getitem = |obj, index| fold(OpKind::GetItem, vec![obj, index]);
+        let items = || vec![ConstValue::Int(10), ConstValue::byte_str("x")];
+        let dict = || {
+            let items = [
+                (ConstValue::Int(1), ConstValue::byte_str("one")),
+                (ConstValue::byte_str("k"), ConstValue::Int(2)),
+            ];
+            c(ConstValue::Dict(Arc::new(items.into_iter().collect())))
+        };
+        assert_eq!(getitem(cs("abc"), ci(1)), Some(ConstValue::byte_str("b")));
+        assert_eq!(getitem(cs("abc"), ci(-1)), Some(ConstValue::byte_str("c")));
+        assert_eq!(
+            getitem(c(ConstValue::UniStr("aé".to_string())), ci(1)),
+            Some(ConstValue::UniStr("é".to_string()))
+        );
+        assert_eq!(
+            getitem(c(ConstValue::Tuple(items())), cb(true)),
+            Some(ConstValue::byte_str("x"))
+        );
+        assert_eq!(
+            getitem(c(ConstValue::List(Arc::new(items()))), ci(-2)),
+            Some(ConstValue::Int(10))
+        );
+        assert_eq!(getitem(dict(), cs("k")), Some(ConstValue::Int(2)));
+        // `1 == True` with the same hash.
+        assert_eq!(getitem(dict(), cb(true)), Some(ConstValue::byte_str("one")));
+
+        for (obj, index, exception) in [
+            (cs("abc"), ci(3), "IndexError"),
+            (cs("abc"), ci(-4), "IndexError"),
+            (c(ConstValue::Tuple(items())), cs("x"), "TypeError"),
+            (dict(), ci(5), "KeyError"),
+            (dict(), c(ConstValue::List(Arc::new(items()))), "TypeError"),
+        ] {
+            assert_always_raises(OpKind::GetItem, vec![obj, index], exception);
+        }
+    }
+
+    #[test]
+    fn constfold_contains() {
+        let contains = |seq, elem| match fold(OpKind::Contains, vec![seq, elem]) {
+            Some(ConstValue::Bool(found)) => found,
+            other => panic!("contains folds to a bool, got {other:?}"),
+        };
+        let items = || vec![ConstValue::Int(1), ConstValue::byte_str("x")];
+        let dict = || {
+            let items = [(ConstValue::Int(1), ConstValue::None)];
+            c(ConstValue::Dict(Arc::new(items.into_iter().collect())))
+        };
+        assert!(contains(cs("abc"), cs("bc")));
+        assert!(contains(cs("abc"), cs("")));
+        assert!(!contains(cs("abc"), cs("cb")));
+        assert!(contains(c(ConstValue::Tuple(items())), cf(1.0)));
+        assert!(!contains(c(ConstValue::Tuple(items())), ci(2)));
+        assert!(contains(c(ConstValue::List(Arc::new(items()))), cs("x")));
+        assert!(contains(dict(), cb(true)));
+        assert!(!contains(dict(), cs("x")));
+        assert_always_raises(OpKind::Contains, vec![cs("abc"), ci(1)], "TypeError");
+        let unhashable = c(ConstValue::List(Arc::new(items())));
+        assert_always_raises(OpKind::Contains, vec![dict(), unhashable], "TypeError");
     }
 
     #[test]
