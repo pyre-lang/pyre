@@ -3536,77 +3536,78 @@ impl<'a> AssemblerARM64<'a> {
             // ── aarch64/opassembler.py _emit_op_gc_load_indexed ──
             // arglocs = [res_loc, base_loc, index_loc, imm(nsize), imm(ofs), imm(factor)]
             OpCode::GcLoadIndexedI | OpCode::GcLoadIndexedR | OpCode::GcLoadIndexedF => {
-                if let (Some(Loc::Reg(res)), Some(Loc::Reg(base)), Some(Loc::Reg(index))) =
+                let (Some(Loc::Reg(res)), Some(Loc::Reg(base)), Some(Loc::Reg(index))) =
                     (arglocs.first(), arglocs.get(1), arglocs.get(2))
-                {
-                    let nsize = match arglocs.get(3) {
-                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        // SAFETY: op's descr is not set or cleared while this view lives.
-                        _ => unsafe {
-                            op.with_array_descr(|ad| {
-                                let s = ad.item_size() as i64;
-                                if ad.is_item_signed() { -s } else { s }
-                            })
-                        }
-                        .unwrap_or(8),
-                    };
-                    // aarch64/opassembler.py:402 keeps `ofs_loc.value` at
-                    // the Signed word width; `_try_use_older_box` (rewrite.
-                    // py:383-387) may fold large displacements into the
-                    // offset immediate so the emitter handles the full
-                    // range via the check_imm_arg / materialize fallback.
-                    let ofs = match arglocs.get(4) {
-                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        _ => 0,
-                    };
-                    let factor = match arglocs.get(5) {
-                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        _ => 1,
-                    };
-                    self.emit_op_gcload_indexed_regalloc(base, index, res, ofs, factor, nsize);
-                }
+                else {
+                    panic!("gc_load_indexed operands must be registers: {arglocs:?}");
+                };
+                let nsize = match arglocs.get(3) {
+                    Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                    // SAFETY: op's descr is not set or cleared while this view lives.
+                    _ => unsafe {
+                        op.with_array_descr(|ad| {
+                            let s = ad.item_size() as i64;
+                            if ad.is_item_signed() { -s } else { s }
+                        })
+                    }
+                    .unwrap_or(8),
+                };
+                // `_emit_op_gc_load_indexed` keeps `ofs_loc.value` at the Signed
+                // word width; `_try_use_older_box` may fold large displacements
+                // into the offset immediate, so the emitter handles the full
+                // range through the check_imm_arg / materialize fallback.
+                let ofs = match arglocs.get(4) {
+                    Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                    _ => 0,
+                };
+                let factor = match arglocs.get(5) {
+                    Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                    _ => 1,
+                };
+                self.emit_op_gcload_indexed_regalloc(base, index, res, ofs, factor, nsize);
             }
             // ── aarch64/opassembler.py emit_op_gc_store_indexed ──
             // arglocs = [value_loc, base_loc, index_loc, imm(size), imm(ofs), imm(factor)]
             OpCode::GcStoreIndexed => {
-                if let (Some(value_loc), Some(Loc::Reg(base)), Some(Loc::Reg(index))) =
+                let (Some(value_loc), Some(Loc::Reg(base)), Some(Loc::Reg(index))) =
                     (arglocs.first(), arglocs.get(1), arglocs.get(2))
-                {
-                    let size = match arglocs.get(3) {
-                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value.unsigned_abs() as usize,
-                        _ => 8,
-                    };
-                    // aarch64/opassembler.py:385-392 keeps `ofs_loc.value`
-                    // at the Signed word width; large displacements folded
-                    // in via `_try_use_older_box` must not be truncated.
-                    let ofs = match arglocs.get(4) {
-                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        _ => 0,
-                    };
-                    let factor = match arglocs.get(5) {
-                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
-                        _ => 1,
-                    };
-                    // `emit_op_gc_store_indexed` then `_write_to_mem`: upstream
-                    // already has `value_loc` in a VFP / core register before it
-                    // overwrites `r.ip0` with `index + ofs`. This emitter still
-                    // materializes `ConstFloatLoc` here (`load_imm_float` →
-                    // `AssemblerARM64.load` into `r.ip0`), so the value must
-                    // land in d14 before `_gc_indexed_addr` writes `ip0`.
-                    let val_reg = match value_loc {
-                        Loc::Reg(r) => *r,
-                        Loc::Immed(i) | Loc::ImmedFloat(i) => {
-                            self.emit_mov_imm64(17, i.value);
-                            crate::regloc::RegLoc::new(17, false)
-                        }
-                        Loc::ConstFloat(c) => {
-                            self.load_imm_float(14, *c);
-                            crate::regloc::RegLoc::new(14, true)
-                        }
-                        _ => crate::regloc::RegLoc::new(17, false),
-                    };
-                    self.emit_op_gcstore_indexed_regalloc(base, index, &val_reg, ofs, factor, size);
-                }
+                else {
+                    panic!("gc_store_indexed operands must be registers: {arglocs:?}");
+                };
+                let size = match arglocs.get(3) {
+                    Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value.unsigned_abs() as usize,
+                    _ => 8,
+                };
+                // `emit_op_gc_store_indexed` keeps `ofs_loc.value` at the Signed
+                // word width; large displacements folded in through
+                // `_try_use_older_box` must not be truncated.
+                let ofs = match arglocs.get(4) {
+                    Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                    _ => 0,
+                };
+                let factor = match arglocs.get(5) {
+                    Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                    _ => 1,
+                };
+                // `emit_op_gc_store_indexed` then `_write_to_mem`: upstream
+                // already has `value_loc` in a VFP / core register before it
+                // overwrites `r.ip0` with `index + ofs`. This emitter still
+                // materializes `ConstFloatLoc` here (`load_imm_float` →
+                // `AssemblerARM64.load` into `r.ip0`), so the value must
+                // land in d14 before `_gc_indexed_addr` writes `ip0`.
+                let val_reg = match value_loc {
+                    Loc::Reg(r) => *r,
+                    Loc::Immed(i) | Loc::ImmedFloat(i) => {
+                        self.emit_mov_imm64(17, i.value);
+                        crate::regloc::RegLoc::new(17, false)
+                    }
+                    Loc::ConstFloat(c) => {
+                        self.load_imm_float(14, *c);
+                        crate::regloc::RegLoc::new(14, true)
+                    }
+                    _ => crate::regloc::RegLoc::new(17, false),
+                };
+                self.emit_op_gcstore_indexed_regalloc(base, index, &val_reg, ofs, factor, size);
             }
             // ── Control flow ──
             OpCode::Jump => {
@@ -8665,6 +8666,84 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A constant base or index of an indexed access is loaded into a register.
+    #[test]
+    fn gc_indexed_accepts_constant_base_and_index() {
+        const INDEX: i64 = 3;
+        let mut token_id = 10300;
+        for (const_base, const_index) in [(true, false), (false, true), (true, true)] {
+            let mut buf = [0x1111_1111_1111_1111i64; 8];
+            buf[INDEX as usize + 1] = 0x1234_5678_9ABC_DEF0;
+            let base = buf.as_mut_ptr() as i64;
+            let backend = DynasmBackend::new();
+            backend.attach_default_test_descrs();
+            let arena = CompileArena::new();
+            let operand = |opref| bound_operand_from_opref(opref, &arena);
+            let inputargs = vec![
+                InputArg::new_int_rc(0),
+                InputArg::new_int_rc(1),
+                InputArg::new_int_rc(2),
+            ];
+            let base_ref = if const_base {
+                OpRef::const_int(base)
+            } else {
+                OpRef::input_arg_int(0)
+            };
+            let index_ref = if const_index {
+                OpRef::const_int(INDEX)
+            } else {
+                OpRef::input_arg_int(1)
+            };
+            let load = Op::new(
+                OpCode::GcLoadIndexedI,
+                &[
+                    operand(base_ref),
+                    operand(index_ref),
+                    operand(OpRef::const_int(8)),
+                    operand(OpRef::const_int(8)),
+                    operand(OpRef::const_int(8)),
+                ],
+            );
+            load.pos().set(OpRef::int_op(3));
+            let store = Op::new(
+                OpCode::GcStoreIndexed,
+                &[
+                    operand(base_ref),
+                    operand(index_ref),
+                    operand(OpRef::input_arg_int(2)),
+                    operand(OpRef::const_int(8)),
+                    operand(OpRef::const_int(16)),
+                    operand(OpRef::const_int(8)),
+                ],
+            );
+            store.pos().set(OpRef::void_op(4));
+            let finish = Op::new(OpCode::Finish, &[operand(OpRef::int_op(3))]);
+            finish.pos().set(OpRef::void_op(5));
+            stamp_finish_descr(&finish);
+            let token = JitCellToken::new(token_id);
+            token_id += 1;
+            let ops = [OpRc::new(load), OpRc::new(store), OpRc::new(finish)];
+            rebind_trace_arg_boxes(&inputargs, &ops);
+            backend
+                .compile_loop(&inputargs, &ops, &token)
+                .expect("compile indexed constant trace");
+            let frame = backend.execute_token(
+                &token,
+                &[Value::Int(base), Value::Int(INDEX), Value::Int(-7)],
+            );
+            let mut expected = [0x1111_1111_1111_1111i64; 8];
+            expected[INDEX as usize + 1] = 0x1234_5678_9ABC_DEF0;
+            expected[INDEX as usize + 2] = -7;
+            let case = format!("const_base={const_base} const_index={const_index}");
+            assert_eq!(
+                backend.get_int_value(&frame, 0),
+                0x1234_5678_9ABC_DEF0,
+                "{case}"
+            );
+            assert_eq!(buf, expected, "{case}");
         }
     }
 
