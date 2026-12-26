@@ -736,8 +736,8 @@ pub fn diag_enabled() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("MAJIT_DIAG").is_some())
 }
 
-static PORTAL_CRN_HOOK: majit_gc::rgil::GilCell<std::cell::Cell<Option<fn(usize, usize) -> bool>>> =
-    majit_gc::rgil::GilCell::new(std::cell::Cell::new(None));
+static PORTAL_CRN_HOOK: majit_gc::hook_cell::FnPtrCell<fn(usize, usize) -> bool> =
+    majit_gc::hook_cell::FnPtrCell::new();
 
 /// Handle to the MetaInterp whose recorder owns `history.py RefFrontendOp._resref`.
 ///
@@ -811,47 +811,23 @@ impl FrontendResrefOwner {
     }
 }
 
-/// 1 while a `PORTAL_CRN_HOOK` is installed. When 0 (all normal runs),
-/// [`handle_portal_crn_hook`] returns `false` on one relaxed load without
-/// reaching the GIL-guarded hook cell.
-static PORTAL_CRN_HOOK_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// Install the process-global hook called when blackhole resume reaches
 /// `ContinueRunningNormally`. The hook receives `(target_pc, green_pc)` and
 /// returns true if the portal host handled the CRN itself.
 pub fn set_portal_crn_hook(hook: Option<fn(usize, usize) -> bool>) {
-    PORTAL_CRN_HOOK.with(|cell| {
-        let prev = cell.replace(hook);
-        match (prev.is_some(), hook.is_some()) {
-            (false, true) => {
-                PORTAL_CRN_HOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            (true, false) => {
-                PORTAL_CRN_HOOK_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    });
+    PORTAL_CRN_HOOK.set(hook);
 }
 
 #[inline(always)]
-pub(crate) fn has_portal_crn_hooks() -> bool {
-    PORTAL_CRN_HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+pub(crate) fn has_portal_crn_hook() -> bool {
+    PORTAL_CRN_HOOK.get().is_some()
 }
 
 #[inline]
 pub(crate) fn handle_portal_crn_hook(target_pc: usize, green_pc: usize) -> bool {
-    if !has_portal_crn_hooks() {
-        return false;
-    }
-    handle_portal_crn_hook_slow(target_pc, green_pc)
-}
-
-#[cold]
-#[inline(never)]
-fn handle_portal_crn_hook_slow(target_pc: usize, green_pc: usize) -> bool {
-    PORTAL_CRN_HOOK.with(|cell| cell.get().is_some_and(|hook| hook(target_pc, green_pc)))
+    PORTAL_CRN_HOOK
+        .get()
+        .is_some_and(|hook| hook(target_pc, green_pc))
 }
 
 pub fn log_jtet_enabled() -> bool {

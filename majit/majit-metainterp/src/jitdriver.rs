@@ -131,43 +131,30 @@ impl crate::pyjitpl::MetaInterpStaticData {
     ///
     /// `f` must not call
     /// [`crate::pyjitpl::MetaInterp::finish_setup_descrs_for_jitdrivers`], or
-    /// anything else that writes `bh_jitdrivers_sd`, nor run Python, release
-    /// the GIL, or re-enter the JIT. The closure receives a borrow into the
-    /// `bh_jitdrivers_sd` GilCell; writing `None` there would leave that
-    /// borrow dangling.
+    /// anything else that drops the table while setup is not finished.
     pub unsafe fn with_bh_jitdrivers_sd<R>(
         &self,
         f: impl FnOnce(&std::sync::Arc<[crate::blackhole::BhJitDriverSd]>) -> R,
     ) -> R {
-        let table_ptr = unsafe { (*self.bh_jitdrivers_sd.get()).as_ref() }
-            .map(|table| table as *const std::sync::Arc<[crate::blackhole::BhJitDriverSd]>);
-        if let Some(table_ptr) = table_ptr {
-            let table = unsafe { &*table_ptr };
-            debug_assert!(
-                self.with_jitdrivers_sd(|jds| {
-                    table.len() == jds.len()
-                        && table.iter().zip(jds.iter()).all(|(bh, jd)| {
-                            bh.portal_runner_ptr.map_or(0, |f| f as usize as i64)
-                                == jd.portal_runner_adr
-                                && bh.result_type as u8 == bh_return_type(jd.result_type) as u8
-                        })
-                }),
-                "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
-                 `finish_setup_descrs_for_jitdrivers`"
-            );
-            return f(table);
-        }
-        let built = build_bh_jitdrivers_sd(self);
-        unsafe {
-            *self.bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
-        }
-        f(&built)
+        let table =
+            unsafe { self.bh_jitdrivers_sd.read() }.get_or_init(|| build_bh_jitdrivers_sd(self));
+        debug_assert!(
+            self.with_jitdrivers_sd(|jds| {
+                table.len() == jds.len()
+                    && table.iter().zip(jds.iter()).all(|(bh, jd)| {
+                        bh.portal_runner_ptr.map_or(0, |f| f as usize as i64)
+                            == jd.portal_runner_adr
+                            && bh.result_type as u8 == bh_return_type(jd.result_type) as u8
+                    })
+            }),
+            "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
+             `finish_setup_descrs_for_jitdrivers`"
+        );
+        f(table)
     }
 
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn bh_jitdrivers_sd(&self) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-        // SAFETY: `Arc::clone` copies the table out of the GilCell; the
-        // borrow ends before this function returns.
+        // SAFETY: `Arc::clone` writes no setup field.
         unsafe { self.with_bh_jitdrivers_sd(std::sync::Arc::clone) }
     }
 
@@ -180,16 +167,9 @@ impl crate::pyjitpl::MetaInterpStaticData {
             &[crate::blackhole::BhJitDriverSd],
         ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]>,
     ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-        // SAFETY: GIL held; the borrow ends with the clone.
-        if let Some(table) = unsafe { (*self.entered_portal_bh_jitdrivers_sd.get()).as_ref() } {
-            return std::sync::Arc::clone(table);
-        }
-        let built = build(&self.bh_jitdrivers_sd());
-        // SAFETY: GIL held; no borrow of the cell is live.
-        unsafe {
-            *self.entered_portal_bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
-        }
-        built
+        // SAFETY: the borrow ends with the clone; `build` only reads the table.
+        let table = unsafe { self.entered_portal_bh_jitdrivers_sd.read() };
+        std::sync::Arc::clone(table.get_or_init(|| build(&self.bh_jitdrivers_sd())))
     }
 }
 
@@ -208,7 +188,6 @@ fn bh_return_type(result_type: majit_ir::Type) -> crate::blackhole::BhReturnType
 fn build_bh_jitdrivers_sd(
     metainterp_sd: &crate::pyjitpl::MetaInterpStaticData,
 ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-    // GilCell borrow ends before return; this map must not run Python, release the GIL, or re-enter the JIT.
     metainterp_sd.with_jitdrivers_sd(|jds| {
         jds.iter()
             .map(|jd| {
@@ -400,8 +379,7 @@ pub fn drive_single_frame_blackhole(
     }
 
     let mut bh = {
-        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        let mut builder = unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() };
+        let mut builder = metainterp_sd.blackholeinterpbuilder.lock();
         builder.debug_assert_cpu(cpu);
         for ((index, value), forwarded) in ref_roots.iter_mut().zip(&packed_ref_roots) {
             *value = *forwarded;
@@ -463,8 +441,10 @@ pub fn drive_single_frame_blackhole(
         virtualizable_ptr,
         abort_permanent_bail: bh.abort_permanent_bail,
     };
-    // SAFETY: GIL held; the guard is a statement temporary used only to recycle the interpreter and no other builder guard is live.
-    unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
+    metainterp_sd
+        .blackholeinterpbuilder
+        .lock()
+        .release_interp(bh);
     result
 }
 
@@ -2144,7 +2124,7 @@ pub struct TraceAttempt<S: JitState> {
     last_reader: std::cell::Cell<Option<&'static std::panic::Location<'static>>>,
     pub prev_live: *mut TraceAttempt<S>,
     pub next_live: *mut TraceAttempt<S>,
-    live_head: *mut *mut TraceAttempt<S>,
+    live_attempts: *const LiveAttempts<S>,
     /// Snapshot of `meta.staticdata.liveness_info`, refreshed only when
     /// `(identity, generation)` changes so guard-failure resume borrows
     /// `&[u8]` directly without taking `SharedLiveness`'s RwLock or
@@ -2169,8 +2149,7 @@ pub struct AttemptHeader {
     pub outer: *mut AttemptHeader,
     /// Identity of the `JitDriver` that linked this attempt: the address of
     /// its boxed live-attempt list, which stays put when the driver value
-    /// moves. Compared on the `attempt()` fast path so a GilCell read is not
-    /// required per access.
+    /// moves. Compared on the `attempt()` fast path without locking the list.
     owner: *const (),
     /// The linking thread's current-attempt word, which heads the chain this
     /// attempt sits on. A driver dropped on another thread unlinks the
@@ -2180,16 +2159,87 @@ pub struct AttemptHeader {
     _gc_aliased: majit_ir::GcAliased,
 }
 
+/// Every attempt linked to one [`JitDriver`], whatever thread traces it, so
+/// that the root walkers reach the MetaInterps `warmstate.py bound_reached`
+/// keeps as locals.
+///
+/// The lock covers the head and the `prev_live` / `next_live` links. A thread
+/// leaving the process unlinks its attempts outside the mutator registry, so
+/// stopping the mutators does not stop it, and the walkers lock as well. No
+/// holder allocates, runs Python or reaches a safepoint; a stopped mutator
+/// therefore never holds it.
+struct LiveAttempts<S: JitState> {
+    head: parking_lot::Mutex<*mut TraceAttempt<S>>,
+}
+
+impl<S: JitState> LiveAttempts<S> {
+    fn new() -> Self {
+        Self {
+            head: parking_lot::Mutex::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` is a live attempt no list holds.
+    unsafe fn link(&self, ptr: *mut TraceAttempt<S>) {
+        let mut head = self.head.lock();
+        unsafe {
+            (*ptr).prev_live = std::ptr::null_mut();
+            (*ptr).next_live = *head;
+            if !head.is_null() {
+                (**head).prev_live = ptr;
+            }
+        }
+        *head = ptr;
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` is a live attempt that [`Self::link`] put on this list, or that
+    /// [`Self::take_first`] took off it.
+    unsafe fn unlink(&self, ptr: *mut TraceAttempt<S>) {
+        let mut head = self.head.lock();
+        unsafe {
+            let prev = std::mem::replace(&mut (*ptr).prev_live, std::ptr::null_mut());
+            let next = std::mem::replace(&mut (*ptr).next_live, std::ptr::null_mut());
+            if !prev.is_null() {
+                (*prev).next_live = next;
+            } else if *head == ptr {
+                *head = next;
+            }
+            if !next.is_null() {
+                (*next).prev_live = prev;
+            }
+        }
+    }
+
+    /// Unlink and return the first attempt, or null when the list is empty.
+    fn take_first(&self) -> *mut TraceAttempt<S> {
+        let mut head = self.head.lock();
+        let first = *head;
+        if !first.is_null() {
+            // SAFETY: a linked attempt is live.
+            unsafe {
+                let next = std::mem::replace(&mut (*first).next_live, std::ptr::null_mut());
+                if !next.is_null() {
+                    (*next).prev_live = std::ptr::null_mut();
+                }
+                *head = next;
+            }
+        }
+        first
+    }
+}
+
 pub struct JitDriver<S: JitState> {
     /// Shared handles `MetaInterp::new_for_attempt` copies onto each thread's
     /// attempt. Never the MetaInterp a thread traces with (`warmstate.py`
     /// `bound_reached` constructs a local).
     meta_shared: Box<MetaInterp<S::Meta>>,
-    /// Process-wide list of live attempts. Boxed so the GilCell address is
-    /// stable across a `JitDriver` move (`build_jit_driver_pair` publishes a
-    /// local). Mutated only inside short methods that cannot run Python,
-    /// release the GIL, or re-enter the JIT.
-    live_attempts: Box<majit_gc::rgil::GilCell<*mut TraceAttempt<S>>>,
+    /// Process-wide list of live attempts. Boxed so its address is stable
+    /// across a `JitDriver` move (`build_jit_driver_pair` publishes a local).
+    live_attempts: Box<LiveAttempts<S>>,
     descriptor: Option<JitDriverStaticData>,
     /// Memoized [`Self::driver_descriptor_for`] answer.
     ///
@@ -2303,7 +2353,10 @@ unsafe fn release_thread_trace_attempt_chain(raw: *mut u8) {
 
 unsafe fn release_one_trace_attempt<S: JitState>(header: *mut AttemptHeader) {
     let ptr = header as *mut TraceAttempt<S>;
-    unsafe { unlink_live_attempt(ptr) };
+    let live_attempts = unsafe { (*ptr).live_attempts };
+    if !live_attempts.is_null() {
+        unsafe { (*live_attempts).unlink(ptr) };
+    }
     unsafe { drop(Box::from_raw(ptr)) };
 }
 
@@ -2327,25 +2380,6 @@ unsafe fn splice_out_of_thread_chain(target: *mut AttemptHeader) {
     }
 }
 
-unsafe fn unlink_live_attempt<S: JitState>(ptr: *mut TraceAttempt<S>) {
-    // GilCell mutation; this scope must not run Python, release the GIL, or re-enter the JIT.
-    let prev = unsafe { (*ptr).prev_live };
-    let next = unsafe { (*ptr).next_live };
-    let head = unsafe { (*ptr).live_head };
-    if !prev.is_null() {
-        unsafe { (*prev).next_live = next };
-    } else if !head.is_null() {
-        unsafe { *head = next };
-    }
-    if !next.is_null() {
-        unsafe { (*next).prev_live = prev };
-    }
-    unsafe {
-        (*ptr).prev_live = std::ptr::null_mut();
-        (*ptr).next_live = std::ptr::null_mut();
-    }
-}
-
 // Every struct an extra-root walker enters by address. `TraceAttempt` holds
 // `AttemptHeader` inline.
 majit_ir::assert_gc_aliased!(
@@ -2365,7 +2399,7 @@ majit_ir::assert_gc_aliased!(
 impl<S: JitState> TraceAttempt<S> {
     fn new_empty(
         meta: Box<MetaInterp<S::Meta>>,
-        live_head: *mut *mut TraceAttempt<S>,
+        live_attempts: *const LiveAttempts<S>,
         owner: *const (),
     ) -> Box<Self> {
         Box::new(Self {
@@ -2391,7 +2425,7 @@ impl<S: JitState> TraceAttempt<S> {
             last_reader: std::cell::Cell::new(None),
             prev_live: std::ptr::null_mut(),
             next_live: std::ptr::null_mut(),
-            live_head,
+            live_attempts,
             liveness_cache: crate::pyjitpl::LivenessCache::default(),
         })
     }
@@ -2633,14 +2667,9 @@ impl<S: JitState> JitDriver<S> {
         self.meta_current_or_shared().trace_meta().is_some()
     }
 
-    fn live_head_ptr(&self) -> *mut *mut TraceAttempt<S> {
-        // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
-        self.live_attempts.get()
-    }
-
     #[inline(always)]
     fn owner_id(&self) -> *const () {
-        &*self.live_attempts as *const majit_gc::rgil::GilCell<*mut TraceAttempt<S>> as *const ()
+        &*self.live_attempts as *const LiveAttempts<S> as *const ()
     }
 
     #[inline(always)]
@@ -2693,28 +2722,14 @@ impl<S: JitState> JitDriver<S> {
             return own;
         }
         let meta = self.meta_shared.new_for_attempt();
-        let mut boxed = TraceAttempt::new_empty(meta, self.live_head_ptr(), self.owner_id());
+        let mut boxed = TraceAttempt::new_empty(meta, &*self.live_attempts, self.owner_id());
         boxed.header.outer = majit_gc::threadlocal::current_trace_attempt() as *mut AttemptHeader;
         boxed.header.chain_word = majit_gc::threadlocal::current_trace_attempt_addr();
         let ptr = Box::into_raw(boxed);
-        self.link_live(ptr);
+        // SAFETY: `ptr` was allocated above.
+        unsafe { self.live_attempts.link(ptr) };
         majit_gc::threadlocal::set_current_trace_attempt(ptr as usize);
         ptr
-    }
-
-    fn link_live(&self, ptr: *mut TraceAttempt<S>) {
-        // GilCell mutation; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let head_cell = self.live_attempts.get();
-        let head = unsafe { *head_cell };
-        unsafe {
-            (*ptr).prev_live = std::ptr::null_mut();
-            (*ptr).next_live = head;
-            (*ptr).live_head = head_cell;
-            if !head.is_null() {
-                (*head).prev_live = ptr;
-            }
-            *head_cell = ptr;
-        }
     }
 
     /// Visit every attempt linked to this driver, on any thread.
@@ -2724,8 +2739,8 @@ impl<S: JitState> JitDriver<S> {
     /// `TraceAttempt`, `MetaInterp` and the structs the walkers enter below
     /// them carry `GcAliased`, which lets the two overlap.
     fn for_each_live_attempt(&self, mut f: impl FnMut(&mut TraceAttempt<S>)) {
-        // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let mut p = unsafe { *self.live_attempts.get() };
+        let head = self.live_attempts.head.lock();
+        let mut p = *head;
         while !p.is_null() {
             let next = unsafe { (*p).next_live };
             // SAFETY: a linked attempt is live. See above for the overlap with
@@ -2799,12 +2814,13 @@ impl<S: JitState> JitDriver<S> {
         let enclosing = self.ensure_attempt();
         let nested_meta = unsafe { (*enclosing).meta.new_for_attempt() };
         let mut nested =
-            TraceAttempt::new_empty(nested_meta, self.live_head_ptr(), self.owner_id());
+            TraceAttempt::new_empty(nested_meta, &*self.live_attempts, self.owner_id());
         nested.nested = true;
         nested.header.outer = majit_gc::threadlocal::current_trace_attempt() as *mut AttemptHeader;
         nested.header.chain_word = majit_gc::threadlocal::current_trace_attempt_addr();
         let ptr = Box::into_raw(nested);
-        self.link_live(ptr);
+        // SAFETY: `ptr` was allocated above.
+        unsafe { self.live_attempts.link(ptr) };
         majit_gc::threadlocal::set_current_trace_attempt(ptr as usize);
     }
 
@@ -2992,11 +3008,15 @@ impl<S: JitState> TracingSession<'_, S> {
     }
 }
 
-/// Take the GIL for a live-list mutation when this thread does not already
-/// hold it (`JitDriver` drop and thread-exit). No-op before `rgil::allocate`
-/// and when this thread already owns the word; the GIL is not recursive.
-fn live_list_gil_guard() -> Option<majit_gc::rgil::GilGuard> {
-    if !majit_gc::rgil::gil_is_initialized() || majit_gc::rgil::am_i_holding_the_gil() {
+/// Take the GIL to unlink attempts from other threads' chains when this
+/// thread does not already hold it (`JitDriver` drop). No-op before
+/// `rgil::allocate` and when this thread already owns the word; the GIL is not
+/// recursive.
+fn thread_chains_gil_guard() -> Option<majit_gc::rgil::GilGuard> {
+    if majit_gc::rgil::gil_disabled()
+        || !majit_gc::rgil::gil_is_initialized()
+        || majit_gc::rgil::am_i_holding_the_gil()
+    {
         None
     } else {
         Some(majit_gc::rgil::GilGuard::acquire())
@@ -3005,18 +3025,21 @@ fn live_list_gil_guard() -> Option<majit_gc::rgil::GilGuard> {
 
 impl<S: JitState> Drop for JitDriver<S> {
     fn drop(&mut self) {
-        // GilCell mutation; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let _gil = live_list_gil_guard();
-        let mut p = unsafe { *self.live_attempts.get() };
-        unsafe { *self.live_attempts.get() = std::ptr::null_mut() };
-        while !p.is_null() {
-            let next = unsafe { (*p).next_live };
+        // Another thread's chain may hold one of the attempts. Its owner must
+        // not change the chain meanwhile: hold the GIL, or stop the world.
+        let _gil = thread_chains_gil_guard();
+        let _stopped =
+            majit_gc::rgil::gil_disabled().then(majit_gc::gc_sync::quiesce_mutators_owned);
+        loop {
+            let p = self.live_attempts.take_first();
+            if p.is_null() {
+                return;
+            }
             // The attempt can sit on this thread's chain or on a thread
             // parked outside the GIL, with another driver's attempts around
             // it; unlink it from whichever chain linked it.
             unsafe { splice_out_of_thread_chain(p as *mut AttemptHeader) };
             unsafe { drop(Box::from_raw(p)) };
-            p = next;
         }
     }
 }
@@ -3363,7 +3386,7 @@ impl<S: JitState> JitDriver<S> {
         let confirm_enter_jit_ptr = Self::capture_confirm_enter_jit_ptr(&meta, 0);
         let mut driver = JitDriver {
             meta_shared: Box::new(meta),
-            live_attempts: Box::new(majit_gc::rgil::GilCell::new(std::ptr::null_mut())),
+            live_attempts: Box::new(LiveAttempts::new()),
             descriptor: None,
             descriptor_cache: std::sync::OnceLock::new(),
             merge_point_identity_reds: (0, 0, 0),
@@ -4058,9 +4081,8 @@ impl<S: JitState> JitDriver<S> {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "gc_box"))]
-/// Whether the process-global JIT has finished `install_jitframe_gc`.
-static JITFRAME_GC_INSTALLED: majit_gc::rgil::GilCell<core::cell::Cell<bool>> =
-    majit_gc::rgil::GilCell::new(core::cell::Cell::new(false));
+/// Completed when the process-global JIT has finished `install_jitframe_gc`.
+static JITFRAME_GC_INSTALLED: std::sync::Once = std::sync::Once::new();
 
 /// Install the smallest collector the interpreter's compiled tier needs.
 ///
@@ -4074,17 +4096,13 @@ static JITFRAME_GC_INSTALLED: majit_gc::rgil::GilCell<core::cell::Cell<bool>> =
 /// lets the process collector serve.
 #[cfg(all(not(target_arch = "wasm32"), feature = "gc_box"))]
 pub fn install_jitframe_gc<S: JitState>(driver: &mut JitDriver<S>) {
-    JITFRAME_GC_INSTALLED.with(|installed| {
-        if installed.get() {
-            return;
-        }
+    JITFRAME_GC_INSTALLED.call_once(|| {
         if !majit_gc::gc_sync::is_initialized() {
             let mut gc = majit_gc::collector::MiniMarkGC::new();
             crate::register_active_backend_jitframe_gc_type(&mut gc);
             majit_gc::gc_sync::store_singleton(Box::new(gc));
             driver.attempt().meta.backend_mut().install_gc_standalone();
         }
-        installed.set(true);
     });
 }
 
@@ -4716,15 +4734,12 @@ impl<S: JitState> TracingSession<'_, S> {
         }
 
         let cpu = self.attempt().meta.blackhole_cpu();
-        // SAFETY: GIL held; the guard is a statement temporary for debug_assert_cpu and no other builder guard is live.
-        unsafe {
-            self.attempt()
-                .meta
-                .staticdata
-                .blackholeinterpbuilder
-                .borrow_mut()
-        }
-        .debug_assert_cpu(cpu);
+        self.attempt()
+            .meta
+            .staticdata
+            .blackholeinterpbuilder
+            .lock()
+            .debug_assert_cpu(cpu);
         let outcome = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &self.attempt().meta.staticdata.blackholeinterpbuilder,
@@ -10335,10 +10350,10 @@ impl<S: JitState> JitDriver<S> {
             let all_liveness = staticdata.with_liveness_info(|shared| {
                 unsafe { &mut (*attempt).liveness_cache }.slice(shared)
             });
-            // SAFETY: GIL held; the builder is disjoint from the bh_jitdrivers_sd GilCell; the guard is dropped before resume_in_blackhole and no other builder guard is live.
-            let mut bh_builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
+            let mut bh_builder =
+                crate::pyjitpl::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
             #[cfg(debug_assertions)]
-            bh_builder.debug_assert_cpu(cpu);
+            bh_builder.with_builder(|builder| builder.debug_assert_cpu(cpu));
             // SAFETY: the closure only compares Arc identity of the
             // blackhole builder's table with the borrowed snapshot and, on
             // mismatch, copies it through `sync_bh_builder_jitdrivers_sd` →
@@ -10347,9 +10362,11 @@ impl<S: JitState> JitDriver<S> {
             // run Python, release the GIL, or re-enter the JIT.
             unsafe {
                 staticdata.with_bh_jitdrivers_sd(|jitdrivers_sd| {
-                    if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
-                        Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
-                    }
+                    bh_builder.with_builder(|builder| {
+                        if !std::sync::Arc::ptr_eq(&builder.jitdrivers_sd, jitdrivers_sd) {
+                            Self::sync_bh_builder_jitdrivers_sd(builder, jitdrivers_sd);
+                        }
+                    });
                 });
             }
             // SAFETY: `finish_setup` runs before any compiled code exists, so
@@ -10465,8 +10482,7 @@ impl<S: JitState> JitDriver<S> {
         state: &S,
     ) {
         let layout = state.state_field_layout();
-        // SAFETY: GIL held; the guard is a statement temporary that writes state_field_layout and no other builder guard is live.
-        unsafe { bh_builder_cell.borrow_mut() }.state_field_layout = layout;
+        bh_builder_cell.lock().state_field_layout = layout;
     }
 
     #[cold]
@@ -10503,14 +10519,11 @@ impl<S: JitState> JitDriver<S> {
     /// the portal runner, not through a MetaInterp; the builder is sd-level state.
     #[inline(always)]
     pub fn recycle_merge_point_args(&self, args: Box<ContinueRunningNormallyArgs>) {
-        // SAFETY: GIL held; the guard is a statement temporary for recycle_merge_point_args and no other builder guard is live.
-        unsafe {
-            self.meta_shared
-                .staticdata
-                .blackholeinterpbuilder
-                .borrow_mut()
-        }
-        .recycle_merge_point_args(args);
+        self.meta_shared
+            .staticdata
+            .blackholeinterpbuilder
+            .lock()
+            .recycle_merge_point_args(args);
     }
 
     #[cold]
@@ -10645,7 +10658,7 @@ impl<S: JitState> JitDriver<S> {
         let layout = state.state_field_layout();
         let identity = layout.has_no_scalar_identity() || layout.crn_reds_are_identity(args);
         if !S::CRN_RESTORE_CAN_COLLECT && identity {
-            if portal_rca_enabled() || crate::has_portal_crn_hooks() {
+            if portal_rca_enabled() || crate::has_portal_crn_hook() {
                 self.note_compiled_guard_crn(target_pc, args);
             }
             #[cfg(debug_assertions)]
@@ -10698,7 +10711,7 @@ impl<S: JitState> JitDriver<S> {
         if needs_roots && published {
             self.push_terminal_ref_roots();
         }
-        if portal_rca_enabled() || crate::has_portal_crn_hooks() {
+        if portal_rca_enabled() || crate::has_portal_crn_hook() {
             self.note_compiled_guard_crn(target_pc, args);
         }
         let args_root_depth = if needs_roots {
@@ -11670,8 +11683,8 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         let idx = descriptor.index.unwrap_or(self.portal_entry.jd_index);
-        // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let table = unsafe { &*self.meta_shared.staticdata.jitdrivers_sd.get() };
+        // SAFETY: `table` is read here and nothing below writes setup fields.
+        let table = unsafe { self.meta_shared.staticdata.jitdrivers_sd.read() };
         if let Some(info) = table.get(idx).and_then(|jd| jd.virtualizable_info.clone()) {
             descriptor.virtualizable_info = Some(info);
         }
@@ -11697,8 +11710,8 @@ impl<S: JitState> JitDriver<S> {
             .as_ref()
             .and_then(|d| d.index)
             .unwrap_or(self.portal_entry.jd_index);
-        // GilCell read; this scope must not run Python, release the GIL, or re-enter the JIT.
-        let table = unsafe { &*self.meta_shared.staticdata.jitdrivers_sd.get() };
+        // SAFETY: `table` is read here and nothing below writes setup fields.
+        let table = unsafe { self.meta_shared.staticdata.jitdrivers_sd.read() };
         table
             .get(idx)
             .and_then(|jd| jd.virtualizable_info.as_deref())

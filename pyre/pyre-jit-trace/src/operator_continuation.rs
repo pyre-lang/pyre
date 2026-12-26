@@ -103,6 +103,7 @@
 //! not rewind an effect the sub-walk already executed.
 
 use crate::PyJitCode;
+use crate::memo::Memo;
 use majit_metainterp::jitcode::{JitCallArg, JitCodeBuilder};
 
 /// Which operator tail a level plays.
@@ -501,9 +502,8 @@ pub extern "C" fn bh_funcrun_argerr(
     0
 }
 
-static LEVELS: majit_gc::rgil::GilCell<
-    std::cell::RefCell<[Option<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()]>,
-> = majit_gc::rgil::GilCell::new(std::cell::RefCell::new([None; OperatorTail::ALL.len()]));
+static LEVELS: [Memo<Option<(i32, usize, usize)>>; OperatorTail::ALL.len()] =
+    [const { Memo::new() }; OperatorTail::ALL.len()];
 
 #[cfg(test)]
 pub(crate) fn prepare_test_levels() {
@@ -519,15 +519,9 @@ pub(crate) fn prepare_test_levels() {
 /// exception-guard `-live-` (empty live), the coordinate a raising
 /// `bh_len_tail` resumes at.
 fn level(tail: OperatorTail) -> Option<(i32, usize, usize)> {
-    if let Some(cached) = LEVELS.with(|cell| cell.borrow()[tail.slot()]) {
-        return cached;
-    }
-    // Built outside the borrow: `install_codeless_jitcode` reaches
-    // `METAINTERP_SD`, and a nested borrow of this cell from there would
-    // panic.
-    let built = build(tail);
-    LEVELS.with(|cell| cell.borrow_mut()[tail.slot()] = Some(built));
-    built
+    // A second thread may build the level too. Its jitcode stays in the table
+    // without a user: every caller gets the level that was stored first.
+    *LEVELS[tail.slot()].get_or_init(|| build(tail))
 }
 
 /// The jitcode index of `tail`'s level, or `None` when it could not be built.
@@ -553,11 +547,9 @@ pub(crate) fn after_call_pc(tail: OperatorTail) -> Option<usize> {
 /// append that slot in every process that ever decodes a resume section,
 /// shifting the index space for programs that never inline a dunder.
 pub(crate) fn is_installed_level(index: i32) -> bool {
-    LEVELS.with(|cell| {
-        cell.borrow()
-            .iter()
-            .any(|slot| matches!(slot, Some(Some((installed, _, _))) if *installed == index))
-    })
+    LEVELS
+        .iter()
+        .any(|slot| matches!(slot.get(), Some(Some((installed, _, _))) if *installed == index))
 }
 
 fn ref_call_args(regs: &[u16]) -> Vec<JitCallArg> {

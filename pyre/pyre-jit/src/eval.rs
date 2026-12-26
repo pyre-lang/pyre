@@ -8973,9 +8973,7 @@ fn init_callbacks() {
             },
             drain_backend_jit_exc: crate::call_jit::drain_backend_jit_exc,
             walk_writer_jitcode_code_roots: |visitor| {
-                if let Some(writer) = crate::jit::codewriter::CodeWriter::existing() {
-                    writer.callcontrol().walk_jitcode_code_roots(visitor);
-                }
+                crate::jit::codewriter::CodeWriter::walk_jitcode_code_roots(visitor);
             },
         }));
         callbacks::init(cb);
@@ -15157,8 +15155,8 @@ fn publish_kind0_descrs_before_trace() {
 }
 
 /// `pyjitpl.py finish_setup`: opcode ids and `all_liveness` before a trace
-/// runs. `op_live` starts at `-1`. A later trace skips this once the
-/// shared staticdata already holds the ids.
+/// runs. `op_live` starts at `-1`. This is the last write to the shared
+/// staticdata: a later trace, on any thread, finds it finished.
 ///
 /// jd1's merge-point walk reads the ids while taking snapshots, and a
 /// tracing abort copies them into each `BlackholeInterpreter` so a
@@ -15168,29 +15166,28 @@ fn publish_kind0_descrs_before_trace() {
 fn install_build_time_liveness_before_trace(
     meta: &majit_metainterp::MetaInterp<crate::jit::state::PyreMeta>,
 ) {
-    if meta.staticdata.op_live() >= 0 {
-        return;
-    }
-    meta.install_liveness_from_build_parts(
-        pyre_jit_trace::jitcode_runtime::insns_opname_to_byte(),
-        pyre_jit_trace::jitcode_runtime::all_liveness(),
-    );
-    // `pyjitpl.py` `MetaInterpStaticData.finish_setup`:
-    // `self.callinfocollection = codewriter.callcontrol.callinfocollection`.
-    // `CallInfoCollection.add` overwrites, so a codewriter row replaces a
-    // walker seed for the same oopspec.
-    pyre_jit_trace::jitcode_runtime::add_codewriter_callinfo_rows(meta);
-    // `intern_liveness` publishes onto the process-global lock. Capture reads
-    // the clone of `staticdata` taken at trace start, so that field has to
-    // be the same lock. The baked bytes above are its prefix.
-    meta.adopt_published_liveness(pyre_jit_trace::state::liveness_handle());
-    // `pyjitpl.py` `finish_setup`: `BlackholeInterpBuilder(codewriter, self)`.
-    // Production `setup_insns` covers helper jitcodes and user-function
-    // bodies; FBW abort locks this one builder (`blackhole.py`
-    // `resume_in_blackhole`).
-    meta.install_blackhole_builder_constructor(
-        pyre_jit_trace::jitcode_runtime::build_pyre_production_bh_builder,
-    );
+    meta.staticdata.finish_setup_once(|| {
+        meta.install_liveness_from_build_parts(
+            pyre_jit_trace::jitcode_runtime::insns_opname_to_byte(),
+            pyre_jit_trace::jitcode_runtime::all_liveness(),
+        );
+        // `pyjitpl.py` `MetaInterpStaticData.finish_setup`:
+        // `self.callinfocollection = codewriter.callcontrol.callinfocollection`.
+        // `CallInfoCollection.add` overwrites, so a codewriter row replaces a
+        // walker seed for the same oopspec.
+        pyre_jit_trace::jitcode_runtime::add_codewriter_callinfo_rows(meta);
+        // `intern_liveness` publishes onto the process-global lock. Capture
+        // reads the clone of `staticdata` taken at trace start, so that field
+        // has to be the same lock. The baked bytes above are its prefix.
+        meta.adopt_published_liveness(pyre_jit_trace::state::liveness_handle());
+        // `pyjitpl.py` `finish_setup`: `BlackholeInterpBuilder(codewriter, self)`.
+        // Production `setup_insns` covers helper jitcodes and user-function
+        // bodies; FBW abort locks this one builder (`blackhole.py`
+        // `resume_in_blackhole`).
+        meta.install_blackhole_builder_constructor(
+            pyre_jit_trace::jitcode_runtime::build_pyre_production_bh_builder,
+        );
+    });
 }
 
 /// Eagerly register pyre-jit's hooks into pyre-interpreter so callers
@@ -24629,8 +24626,7 @@ mod tests {
         );
         assert_eq!(&bytes[..baked.len()], baked);
 
-        // SAFETY: test holds the GIL; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        let mut builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
+        let mut builder = staticdata.blackholeinterpbuilder.lock();
         builder.setup_cached_control_opcodes(
             staticdata.op_live(),
             staticdata.op_catch_exception(),

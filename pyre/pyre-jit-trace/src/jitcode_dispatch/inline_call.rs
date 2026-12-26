@@ -1997,15 +1997,14 @@ fn helper_resume_reaches_blocker_scan(
     };
     let blocked = match slot.blocker_cell(entry_array_len, scan_mode.memo_index()) {
         Some(cell) => {
-            *cell.get_or_init(|| helper_resume_mode_blocked(&pjc, pc, entry_array_len, scan_mode))
+            cell.get_or_init(|| helper_resume_mode_blocked(&pjc, pc, entry_array_len, scan_mode))
         }
         None => helper_resume_mode_blocked(&pjc, pc, entry_array_len, scan_mode),
     };
     if blocked {
         return true;
     }
-    *slot
-        .abort
+    slot.abort
         .get_or_init(|| helper_resume_abort_reachable(&pjc, jitcode_index, pc))
 }
 
@@ -2069,8 +2068,7 @@ pub(crate) fn helper_resume_can_reach_abort(jitcode_index: usize, pc: usize) -> 
     let Some(slot) = pjc.helper_resume_scan_at(pc) else {
         return true;
     };
-    *slot
-        .abort
+    slot.abort
         .get_or_init(|| helper_resume_abort_reachable(&pjc, jitcode_index, pc))
 }
 
@@ -2196,21 +2194,18 @@ fn abort_reachable_from_in(
 }
 
 /// `graphanalyze.py DependencyTracker.enter` / `leave_with` joins the
-/// facts of mutually recursive graphs before caching every member. The
-/// work stack is local; visitation and the completed memo belong to the
-/// PyJitCode whose body they describe, and `replace_with` resets both.
+/// facts of mutually recursive graphs before caching every member.
+/// `stack` is upstream's `current_stack`; a body's index is its position
+/// there. The completed memo belongs to the PyJitCode whose body it
+/// describes, and `replace_with` resets it.
 #[derive(Default)]
 struct HelperResumeComponents {
     stack: Vec<(std::sync::Arc<PyJitCode>, HelperResumeBodySummary)>,
-    next_index: usize,
 }
 
 impl HelperResumeComponents {
     fn visit(&mut self, payload: std::sync::Arc<PyJitCode>) -> usize {
-        let index = self.next_index;
-        self.next_index += 1;
-        let position = self.stack.len();
-        payload.helper_resume_component_index.set(Some(index));
+        let index = self.stack.len();
         self.stack
             .push((payload.clone(), HelperResumeBodySummary::default()));
         let mut lowlink = index;
@@ -2222,7 +2217,11 @@ impl HelperResumeComponents {
                 if let Some(summary) = callee.helper_resume_body_summary.get() {
                     return *summary;
                 }
-                if let Some(backedge) = callee.helper_resume_component_index.get() {
+                if let Some(backedge) = self
+                    .stack
+                    .iter()
+                    .position(|(member, _)| std::sync::Arc::ptr_eq(member, callee))
+                {
                     lowlink = lowlink.min(backedge);
                 } else {
                     let child_lowlink = self.visit(callee.clone());
@@ -2237,7 +2236,7 @@ impl HelperResumeComponents {
             },
             HelperResumeScan::Cfg,
         );
-        self.stack[position].1 = HelperResumeBodySummary {
+        self.stack[index].1 = HelperResumeBodySummary {
             blocked: scanned.body_not_walked
                 || scanned.has_reachable_abort
                 || scanned.blocker_effect_free.is_some()
@@ -2245,26 +2244,17 @@ impl HelperResumeComponents {
             may_execute_effect: scanned.may_execute_effect,
         };
         if lowlink == index {
-            let component = self.stack.split_off(position);
+            let component = self.stack.split_off(index);
             let mut joined = HelperResumeBodySummary::default();
             for (_, facts) in &component {
                 joined.blocked |= facts.blocked;
                 joined.may_execute_effect |= facts.may_execute_effect;
             }
             for (member, _) in component {
-                member.helper_resume_component_index.set(None);
-                assert!(member.helper_resume_body_summary.set(joined).is_ok());
+                member.helper_resume_body_summary.set(joined);
             }
         }
         lowlink
-    }
-}
-
-impl Drop for HelperResumeComponents {
-    fn drop(&mut self) {
-        for (member, _) in &self.stack {
-            member.helper_resume_component_index.set(None);
-        }
     }
 }
 
@@ -2701,7 +2691,7 @@ struct DescentSummaryNode {
 }
 
 impl DescentSummaryNode {
-    fn memo(&self) -> &crate::pyjitcode::DescentSummaryMemo {
+    fn memo(&self) -> &crate::memo::Memo<DescentBlockerSummary> {
         self.payload
             .descent_summary_memo(self.entry_len)
             .expect("bounded entry length")
@@ -2756,56 +2746,65 @@ impl DescentSummaryNode {
 /// Admission also distinguishes blockers before/after effects, so each SCC
 /// solves those transfer functions to a fixed point before publishing any
 /// answer. The existing conservative effect at a recursive edge is retained.
+/// `stack` is upstream's `current_stack`, with the facts found so far; a
+/// node's index is its position there.
 #[derive(Default)]
 struct DescentSummaryComponents {
-    stack: Vec<DescentSummaryNode>,
-    next_index: usize,
+    stack: Vec<(DescentSummaryNode, DescentBlockerSummary)>,
 }
 
 impl DescentSummaryComponents {
+    fn position(&self, node: &DescentSummaryNode) -> Option<usize> {
+        self.stack.iter().position(|(member, _)| {
+            member.entry_len == node.entry_len
+                && std::sync::Arc::ptr_eq(&member.payload, &node.payload)
+        })
+    }
+
     fn visit(&mut self, node: DescentSummaryNode) -> usize {
-        let index = self.next_index;
-        self.next_index += 1;
-        let position = self.stack.len();
-        node.memo().component_index.set(Some(index));
-        self.stack.push(node.clone());
+        let index = self.stack.len();
+        self.stack
+            .push((node.clone(), DescentBlockerSummary::default()));
         let mut lowlink = index;
         let mut self_edge = false;
         let summary = node.scan(|callee| {
-            if let Some(summary) = callee.memo().summary.get() {
+            if let Some(summary) = callee.memo().get() {
                 return *summary;
             }
-            if let Some(backedge) = callee.memo().component_index.get() {
+            if let Some(backedge) = self.position(&callee) {
                 lowlink = lowlink.min(backedge);
                 self_edge |= backedge == index;
-                let mut partial = callee.memo().partial.get();
+                let mut partial = self.stack[backedge].1;
                 partial.may_execute_effect = true;
                 return partial;
             }
+            let child = self.stack.len();
             let child_lowlink = self.visit(callee.clone());
-            if let Some(summary) = callee.memo().summary.get() {
-                *summary
+            if child_lowlink == child {
+                // The child closed its component and left the stack.
+                *callee.memo().get().expect("completed descent component")
             } else {
                 lowlink = lowlink.min(child_lowlink);
-                callee.memo().partial.get()
+                self.stack[child].1
             }
         });
-        node.memo().partial.set(summary);
+        self.stack[index].1 = summary;
         if lowlink == index {
-            if self_edge || self.stack.len() > position + 1 {
+            if self_edge || self.stack.len() > index + 1 {
                 loop {
                     let mut changed = false;
-                    for member in &self.stack[position..] {
-                        let previous = member.memo().partial.get();
+                    for position in index..self.stack.len() {
+                        let (member, previous) = self.stack[position].clone();
                         let next = member.scan(|callee| {
-                            callee.memo().summary.get().copied().unwrap_or_else(|| {
-                                assert!(callee.memo().component_index.get().is_some());
-                                callee.memo().partial.get()
+                            callee.memo().get().copied().unwrap_or_else(|| {
+                                let position =
+                                    self.position(&callee).expect("callee of this component");
+                                self.stack[position].1
                             })
                         });
                         let joined = previous.join(next);
                         if joined != previous {
-                            member.memo().partial.set(joined);
+                            self.stack[position].1 = joined;
                             changed = true;
                         }
                     }
@@ -2814,13 +2813,12 @@ impl DescentSummaryComponents {
                     }
                 }
             }
-            for member in &self.stack[position..] {
-                let summary = member.memo().partial.get();
-                assert!(member.memo().summary.set(summary).is_ok());
-                member.memo().component_index.set(None);
+            for (member, summary) in self.stack.split_off(index) {
+                member.memo().set(summary);
                 // Keep the runtime JitCode's existing derived-facts API in
                 // agreement, without holding an initializing OnceLock over
                 // recursive analysis.
+                let summary = *member.memo().get().expect("the summary was just stored");
                 match member.entry_len {
                     Some(len) => {
                         member
@@ -2833,17 +2831,8 @@ impl DescentSummaryComponents {
                     }
                 }
             }
-            self.stack.truncate(position);
         }
         lowlink
-    }
-}
-
-impl Drop for DescentSummaryComponents {
-    fn drop(&mut self) {
-        for node in &self.stack {
-            node.memo().component_index.set(None);
-        }
     }
 }
 
@@ -2855,15 +2844,11 @@ pub(super) fn descent_summary_for_payload(
         payload: payload.clone(),
         entry_len,
     };
-    if let Some(summary) = node.memo().summary.get() {
+    if let Some(summary) = node.memo().get() {
         return *summary;
     }
     DescentSummaryComponents::default().visit(node.clone());
-    *node
-        .memo()
-        .summary
-        .get()
-        .expect("completed descent component")
+    *node.memo().get().expect("completed descent component")
 }
 
 /// One reachable point of [`walk_descent_body`]'s dataflow.

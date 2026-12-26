@@ -15850,7 +15850,7 @@ fn run_orthodox_helper_subwalk_pinned<Sym: WalkSym>(
                 HelperReturn::CalleePrologue => 2,
             };
             let marker = if let Some(facts) = jc.payload.op_marker_facts_at(op_pc) {
-                *facts.collapsed_resume_marker[ret_idx].get_or_init(|| {
+                facts.collapsed_resume_marker[ret_idx].get_or_init(|| {
                     collapsed_resume_marker_for_helper(&jc.payload, op_pc, nested_entry.ret)
                 })
             } else {

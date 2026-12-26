@@ -19,7 +19,6 @@ pub use dispatch::{
 pub use dispatch::{eval_binop_f, eval_binop_i, eval_float_cmp, eval_unary_f, eval_unary_i};
 pub use frame::{MIFrame, MIFrameStack};
 
-use majit_gc::rgil::GilCell;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{
@@ -2405,7 +2404,7 @@ pub struct ActiveTraceSession<M: Clone> {
 /// A borrow of a driver's `jitdriver_sd.warmstate` that keeps its `Rc`.
 ///
 /// The state is reached through the process-global `jitdrivers_sd` table,
-/// whose GilCell borrow ends before the caller uses the state. Holding the
+/// whose borrow ends before the caller uses the state. Holding the
 /// owner keeps the state alive even if the table drops its slot meanwhile,
 /// as the reference a translated caller keeps does. `borrow` is declared
 /// first so it is released before `owner`.
@@ -3716,13 +3715,13 @@ impl<M: Clone> MetaInterp<M> {
     /// Push `token` as the innermost `warmstate.py execute_assembler`
     /// `loop_token` stack local.
     fn enter_execute(&self, token: &Arc<JitCellToken>) {
-        self.staticdata.push_executing_token(token);
+        push_executing_token(token);
     }
 
     /// Remove the matching executing token and record the run
     /// (`warmstate.py execute_assembler` `keep_loop_alive(loop_token)`).
     fn leave_execute(&self, token: &Arc<JitCellToken>) {
-        self.staticdata.remove_executing_token(token);
+        remove_executing_token(token);
         self.staticdata.memory_manager.keep_loop_alive(token);
     }
 
@@ -3747,19 +3746,17 @@ impl<M: Clone> MetaInterp<M> {
         });
         // `warmstate.py execute_assembler` holds `loop_token` as a stack
         // local through `func_execute_token`. MiniMark traces that local;
-        // `executing_tokens` is the same root.
-        self.staticdata.with_executing_tokens(|executing| {
-            for &p in executing {
-                if tokens.iter().any(|seen| std::ptr::eq(Arc::as_ptr(seen), p)) {
-                    continue;
-                }
-                // SAFETY: the execute caller holds its Arc until leave_execute.
-                let token = unsafe {
-                    Arc::increment_strong_count(p);
-                    Arc::from_raw(p)
-                };
-                tokens.push(token);
+        // `ExecutingTokens` is the same root.
+        for_each_executing_token(|p| {
+            if tokens.iter().any(|seen| std::ptr::eq(Arc::as_ptr(seen), p)) {
+                return;
             }
+            // SAFETY: the execute caller holds its Arc until leave_execute.
+            let token = unsafe {
+                Arc::increment_strong_count(p);
+                Arc::from_raw(p)
+            };
+            tokens.push(token);
         });
         // The bridge being traced holds its source loop's token as
         // `pyjitpl.py MetaInterp.resumekey_original_loop_token`, which the GC traces.
@@ -4913,8 +4910,7 @@ impl<M: Clone> MetaInterp<M> {
     /// and `setup_cached_control_opcodes(-1, …)` would store `BC_ABSENT`.
     fn bind_blackhole_builder_shared_fields(&self) {
         let cpu = self.blackhole_cpu();
-        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        let mut builder = unsafe { self.staticdata.blackholeinterpbuilder.borrow_mut() };
+        let mut builder = self.staticdata.blackholeinterpbuilder.lock();
         builder.set_cpu(cpu);
         if self.staticdata.op_live() >= 0 {
             builder.setup_cached_control_opcodes(
@@ -5029,7 +5025,6 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata.jitcodes_snapshot()
     }
 
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_jitcodes<R>(
         &self,
         f: impl FnOnce(&[std::sync::Arc<crate::jitcode::JitCode>]) -> R,
@@ -5038,8 +5033,7 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// Mutable access to one `jitdrivers_sd` slot, for the install-time wiring
-    /// `warmspot.py` performs on `jd`. GilCell borrow ends before return; `f`
-    /// must not run Python, release the GIL, or re-enter the JIT.
+    /// `warmspot.py` performs on `jd`.
     pub fn jitdriver_sd_mut<R>(
         &self,
         index: usize,
@@ -6278,9 +6272,6 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// pyjitpl.py `metainterp.staticdata.callinfocollection` accessor.
-    ///
-    /// GilCell borrow ends before return; nothing in it runs Python, releases
-    /// the GIL, or re-enters the JIT.
     pub fn callinfocollection(&self) -> Option<std::sync::Arc<majit_ir::CallInfoCollection>> {
         Some(self.staticdata.callinfocollection())
     }
@@ -6291,8 +6282,6 @@ impl<M: Clone> MetaInterp<M> {
     /// Walker-emitted oopspecs (`OS_STR_CONCAT` on `jit_ll_strconcat`)
     /// never pass the codewriter, so seed the table the resume decoder
     /// (`resume.py concat_strings`) reads.
-    /// GilCell borrow ends before return; nothing in it runs Python, releases
-    /// the GIL, or re-enters the JIT.
     pub fn ensure_oopspec_callinfo(
         &self,
         oopspec: majit_ir::OopSpecIndex,
@@ -6312,8 +6301,6 @@ impl<M: Clone> MetaInterp<M> {
     /// walker seed for the same oopspec cannot hide the residual's
     /// own calldescr. [`Self::ensure_oopspec_callinfo`] stays
     /// skip-if-present for oopspecs that never pass the codewriter.
-    /// GilCell borrow ends before return; nothing in it runs Python, releases
-    /// the GIL, or re-enters the JIT.
     pub fn add_oopspec_callinfo(
         &self,
         oopspec: majit_ir::OopSpecIndex,
@@ -6403,12 +6390,7 @@ impl<M: Clone> MetaInterp<M> {
         });
         // `build_bh_jitdrivers_sd` copies `virtualizable_info`, so the
         // memoised blackhole projection is stale after this write.
-        // GilCell borrow ends before return; this write must not run Python,
-        // release the GIL, or re-enter the JIT.
-        unsafe {
-            *self.staticdata.bh_jitdrivers_sd.get() = None;
-            *self.staticdata.entered_portal_bh_jitdrivers_sd.get() = None;
-        }
+        self.staticdata.clear_bh_jitdrivers_sd();
     }
 
     /// Get the active virtualizable info.
@@ -8412,9 +8394,9 @@ impl<M: Clone> MetaInterp<M> {
         let memory_manager = &self.staticdata.memory_manager;
         // Registers the callee's token like `enter_execute` (`warmstate.py execute_assembler` keeps `loop_token` live through `func_execute_token`).
         let execute_registered = |token: &Arc<JitCellToken>, reds: &[Value]| {
-            staticdata.push_executing_token(token);
+            push_executing_token(token);
             let result = backend.execute_token_raw(token, reds);
-            staticdata.remove_executing_token(token);
+            remove_executing_token(token);
             memory_manager.keep_loop_alive(token);
             result
         };
@@ -23480,68 +23462,28 @@ fn default_blackhole_builder() -> crate::blackhole::BlackholeInterpBuilder {
 
 /// `pyjitpl.py` `MetaInterpStaticData.blackholeinterpbuilder`.
 ///
-/// `finish_setup` assigns `BlackholeInterpBuilder(codewriter, self)` once.
+/// `finish_setup` assigns `BlackholeInterpBuilder(codewriter, self)` once, and
 /// `blackhole.py` `resume_in_blackhole` / `blackhole_from_resumedata` take
-/// that one builder. `acquire_interp` mutates `blackholeinterps` under the
-/// GIL (`blackhole.py` `BlackholeInterpBuilder.acquire_interp` /
-/// `release_interp`). Each `borrow_mut` covers only builder operations
-/// (`acquire_interp`, `release_interp`, `setup_jitdrivers_sd`,
-/// `blackhole_from_resumedata` chain construction). The caller must not run
-/// Python, release the GIL, or re-enter the JIT while the guard is live;
-/// nested borrows are checked in debug builds. `set_cpu` and
-/// `setup_cached_control_opcodes` run once at `MetaInterp::new` /
-/// `finish_setup`, matching `BlackholeInterpBuilder.__init__`. Drop the
-/// guard before `resume_mainloop` / `run` / a residual call so a nested
-/// resume on the same thread pops another interpreter off this same
-/// builder (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`).
+/// that one builder on every thread. The GIL makes its `acquire_interp` and
+/// `release_interp` atomic; the lock does here. It covers single builder
+/// operations: a holder must not allocate in the GC, run Python, release the
+/// GIL or re-enter the JIT, because a thread waiting for the lock counts as
+/// running and a collection would wait for it. A chain is built through
+/// [`SharedBlackholeInterpPool`], one acquire at a time, and
+/// `resume_mainloop` runs without the lock, so a nested resume pops another
+/// interpreter off this same builder.
 pub struct SharedBlackholeInterpBuilder {
-    inner: GilCell<crate::blackhole::BlackholeInterpBuilder>,
-    #[cfg(debug_assertions)]
-    borrowed: std::cell::Cell<bool>,
+    inner: parking_lot::Mutex<crate::blackhole::BlackholeInterpBuilder>,
     /// `BlackholeInterpBuilder(codewriter, self)`. `install_wired` uses this
     /// constructor; `pyjitpl.py MetaInterpStaticData.finish_setup` assigns it.
-    wire: std::cell::Cell<fn() -> crate::blackhole::BlackholeInterpBuilder>,
-}
-
-/// Guard from [`SharedBlackholeInterpBuilder::borrow_mut`].
-///
-/// GilCell borrow: do not run Python, release the GIL, or re-enter the JIT
-/// while this is live. Debug builds panic if a nested acquire is attempted
-/// before drop (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`).
-pub struct BlackholeInterpBuilderMut<'a> {
-    inner: &'a mut crate::blackhole::BlackholeInterpBuilder,
-    #[cfg(debug_assertions)]
-    flag: &'a std::cell::Cell<bool>,
-}
-
-impl std::ops::Deref for BlackholeInterpBuilderMut<'_> {
-    type Target = crate::blackhole::BlackholeInterpBuilder;
-
-    fn deref(&self) -> &Self::Target {
-        self.inner
-    }
-}
-
-impl std::ops::DerefMut for BlackholeInterpBuilderMut<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for BlackholeInterpBuilderMut<'_> {
-    fn drop(&mut self) {
-        self.flag.set(false);
-    }
+    wire: parking_lot::Mutex<fn() -> crate::blackhole::BlackholeInterpBuilder>,
 }
 
 impl Default for SharedBlackholeInterpBuilder {
     fn default() -> Self {
         Self {
-            inner: GilCell::new(default_blackhole_builder()),
-            #[cfg(debug_assertions)]
-            borrowed: std::cell::Cell::new(false),
-            wire: std::cell::Cell::new(default_blackhole_builder),
+            inner: parking_lot::Mutex::new(default_blackhole_builder()),
+            wire: parking_lot::Mutex::new(default_blackhole_builder),
         }
     }
 }
@@ -23564,50 +23506,23 @@ impl SharedBlackholeInterpBuilder {
     /// `install_blackhole_builder_constructor` call
     /// `bind_blackhole_builder_shared_fields`).
     fn install_wired(&self) {
-        let built = (self.wire.get())();
-        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        *unsafe { self.borrow_mut() } = built;
+        let wire = *self.wire.lock();
+        self.install(wire());
     }
 
     /// Install `wire` as the one `BlackholeInterpBuilder` constructor.
     /// `pyjitpl.py MetaInterpStaticData.finish_setup` assigns
     /// `BlackholeInterpBuilder(codewriter, self)` on the shared staticdata.
     pub fn install_constructor(&self, wire: fn() -> crate::blackhole::BlackholeInterpBuilder) {
-        self.wire.set(wire);
+        *self.wire.lock() = wire;
         self.install_wired();
     }
 
-    /// `resume_in_blackhole` reads `metainterp_sd.blackholeinterpbuilder`
-    /// as a field (`blackhole.py` `resume_in_blackhole`).
-    ///
-    /// # Safety
-    ///
-    /// The caller holds the GIL. No other `BlackholeInterpBuilderMut` from
-    /// this builder is alive while the returned guard is alive. Nested
-    /// borrows are asserted only in debug builds. The caller must not run
-    /// Python, release the GIL, or re-enter the JIT while the guard is
-    /// alive.
-    /// Drop the guard before `resume_mainloop` / `run` / any residual call:
-    /// `BlackholeInterpreter.__init__` already copied cpu/descrs/dispatch
-    /// off the builder. Nested resume uses a second `acquire_interp` after
-    /// that drop (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`).
-    pub unsafe fn borrow_mut(&self) -> BlackholeInterpBuilderMut<'_> {
-        #[cfg(debug_assertions)]
-        {
-            assert!(
-                !self.borrowed.get(),
-                "blackholeinterpbuilder borrow is held across a nested acquire"
-            );
-        }
-        // SAFETY: exclusivity is the caller's contract (see # Safety).
-        let inner = unsafe { &mut *self.inner.get() };
-        #[cfg(debug_assertions)]
-        self.borrowed.set(true);
-        BlackholeInterpBuilderMut {
-            inner,
-            #[cfg(debug_assertions)]
-            flag: &self.borrowed,
-        }
+    /// Lock the builder for one operation. See the type for what a holder must
+    /// not do; a second lock on the same thread deadlocks.
+    #[inline(always)]
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, crate::blackhole::BlackholeInterpBuilder> {
+        self.inner.lock()
     }
 
     /// `pyjitpl.py` `MetaInterpStaticData.finish_setup` assigns
@@ -23617,17 +23532,13 @@ impl SharedBlackholeInterpBuilder {
     /// Replaces the builder and drops any previously bound cpu. The
     /// owning MetaInterp rebinds through [`MetaInterp::install_blackhole_builder`].
     pub fn install(&self, builder: crate::blackhole::BlackholeInterpBuilder) {
-        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
-        *unsafe { self.borrow_mut() } = builder;
+        let replaced = std::mem::replace(&mut *self.lock(), builder);
+        drop(replaced);
     }
 }
 
-/// [`BlackholeInterpPool`](crate::blackhole::BlackholeInterpPool) adapter.
-/// Each `acquire_interp` / `release_interp` is a short `borrow_mut`
-/// on [`SharedBlackholeInterpBuilder`] (`blackhole.py`
-/// `BlackholeInterpBuilder.acquire_interp` / `release_interp` under the GIL).
-/// The borrow is not held across `resume_mainloop`, so a nested resume on
-/// this thread can acquire again.
+/// [`BlackholeInterpPool`](crate::blackhole::BlackholeInterpPool) adapter:
+/// each builder operation locks [`SharedBlackholeInterpBuilder`] for itself.
 pub struct SharedBlackholeInterpPool<'a> {
     shared: &'a SharedBlackholeInterpBuilder,
 }
@@ -23644,24 +23555,142 @@ impl crate::blackhole::BlackholeInterpPool for SharedBlackholeInterpPool<'_> {
         &mut self,
         f: impl FnOnce(&mut crate::blackhole::BlackholeInterpBuilder) -> R,
     ) -> R {
-        // SAFETY: GIL held; the guard is a statement temporary and ends before resume_mainloop.
-        f(&mut *unsafe { self.shared.borrow_mut() })
+        f(&mut self.shared.lock())
+    }
+}
+
+/// The `loop_token` stack locals of one thread's `warmstate.py
+/// execute_assembler` frames that are inside `func_execute_token`, innermost
+/// last. Entries borrow the execute caller's `Arc` and add no strong count.
+///
+/// MiniMark finds the locals on every thread's shadow stack. The list is
+/// thread-local for the same reason, and [`THREADS_EXECUTING_TOKENS`] is what
+/// lets a collection on one thread read the others.
+struct ExecutingTokens(Box<std::cell::UnsafeCell<Vec<*const JitCellToken>>>);
+
+/// The address of a live thread's [`ExecutingTokens`] list.
+struct ExecutingTokensPtr(*const std::cell::UnsafeCell<Vec<*const JitCellToken>>);
+
+// SAFETY: another thread dereferences it only under the contract of
+// `for_each_executing_token`, and the owner removes it before freeing the list.
+unsafe impl Send for ExecutingTokensPtr {}
+
+static THREADS_EXECUTING_TOKENS: parking_lot::Mutex<Vec<ExecutingTokensPtr>> =
+    parking_lot::Mutex::new(Vec::new());
+
+thread_local! {
+    static EXECUTING_TOKENS: ExecutingTokens = ExecutingTokens::new();
+}
+
+impl ExecutingTokens {
+    fn new() -> Self {
+        let tokens = Box::new(std::cell::UnsafeCell::new(Vec::new()));
+        THREADS_EXECUTING_TOKENS
+            .lock()
+            .push(ExecutingTokensPtr(&*tokens));
+        Self(tokens)
     }
 
-    /// `blackhole.py` `BlackholeInterpBuilder.acquire_interp` on the
-    /// GIL-serialised builder field.
-    #[inline(always)]
-    fn acquire_interp(&mut self) -> Box<crate::blackhole::BlackholeInterpreter> {
-        // SAFETY: GIL held; the guard is a statement temporary and ends before resume_mainloop.
-        unsafe { self.shared.borrow_mut() }.acquire_interp()
+    /// Runs `f` on this thread's list. `f` must not collect.
+    #[inline]
+    fn with<R>(f: impl FnOnce(&mut Vec<*const JitCellToken>) -> R) -> R {
+        debug_assert!(
+            executing_tokens_are_guarded(),
+            "a collection on another thread may read executing tokens",
+        );
+        // SAFETY: only the owner writes the list, and a collection reads it
+        // while the owner is parked or waits for the GIL, never inside `f`.
+        EXECUTING_TOKENS.with(|tokens| f(unsafe { &mut *tokens.0.get() }))
+    }
+}
+
+impl Drop for ExecutingTokens {
+    fn drop(&mut self) {
+        let own: *const _ = &*self.0;
+        THREADS_EXECUTING_TOKENS
+            .lock()
+            .retain(|tokens| !std::ptr::eq(tokens.0, own));
+    }
+}
+
+/// Whether no other thread can be inside [`ExecutingTokens::with`] while this
+/// one walks the lists, or the reverse.
+fn executing_tokens_are_guarded() -> bool {
+    use majit_gc::rgil;
+    !rgil::gil_is_initialized() || rgil::gil_disabled() || rgil::am_i_holding_the_gil()
+}
+
+/// Push `token` as this thread's innermost `loop_token` stack local.
+fn push_executing_token(token: &Arc<JitCellToken>) {
+    ExecutingTokens::with(|tokens| tokens.push(Arc::as_ptr(token)));
+}
+
+/// Remove `token`, whose `func_execute_token` returned.
+fn remove_executing_token(token: &Arc<JitCellToken>) {
+    ExecutingTokens::with(|tokens| {
+        // `warmstate.py execute_assembler`: `loop_token` is a stack local, so
+        // removal is stack-ordered; the innermost entry is the last one.
+        if tokens
+            .last()
+            .is_some_and(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
+        {
+            tokens.pop();
+        } else {
+            remove_executing_token_slow(tokens, token);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn remove_executing_token_slow(tokens: &mut Vec<*const JitCellToken>, token: &Arc<JitCellToken>) {
+    let pos = tokens
+        .iter()
+        .rposition(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
+        .expect("leave_execute: token not on ExecutingTokens");
+    tokens.remove(pos);
+}
+
+/// Visit every thread's executing tokens. The caller is a root walk: it holds
+/// the GIL, or it has stopped the world.
+fn for_each_executing_token(mut f: impl FnMut(*const JitCellToken)) {
+    debug_assert!(
+        !majit_gc::rgil::gil_disabled() || majit_gc::gc_sync::mutators_quiesced(),
+        "walking the executing tokens of running threads",
+    );
+    for tokens in THREADS_EXECUTING_TOKENS.lock().iter() {
+        // SAFETY: the owner is not inside `ExecutingTokens::with`, and it
+        // cannot free the list while this lock is held.
+        for &token in unsafe { &*(*tokens.0).get() } {
+            f(token);
+        }
+    }
+}
+
+/// A [`MetaInterpStaticData`] field that only setup writes.
+///
+/// `warmspot.py` fills `metainterp_sd` during translation and nothing
+/// assigns to these fields afterwards, so every thread reads them without a
+/// lock. Here setup runs in the process that traces and ends with
+/// [`MetaInterpStaticData::finish_setup_once`].
+pub struct SetupCell<T>(std::cell::UnsafeCell<T>);
+
+// SAFETY: the writers run before `finish_setup_once` completes, on the thread
+// that builds the driver or inside that `Once`. `setup_mut` refuses a write
+// after it, so what several threads read at the same time no longer changes.
+unsafe impl<T> Sync for SetupCell<T> {}
+
+impl<T> SetupCell<T> {
+    const fn new(value: T) -> Self {
+        Self(std::cell::UnsafeCell::new(value))
     }
 
-    /// `blackhole.py` `BlackholeInterpBuilder.release_interp` as
-    /// `_run_forever` invokes it on `blackholeinterp.builder`.
-    #[inline(always)]
-    fn release_interp(&mut self, interp: Box<crate::blackhole::BlackholeInterpreter>) {
-        // SAFETY: GIL held; the guard is a statement temporary and ends before resume_mainloop.
-        unsafe { self.shared.borrow_mut() }.release_interp(interp)
+    /// # Safety
+    ///
+    /// The reference must not be live across a setup write to this field.
+    #[inline]
+    pub(crate) unsafe fn read(&self) -> &T {
+        unsafe { &*self.0.get() }
     }
 }
 
@@ -23672,19 +23701,15 @@ impl crate::blackhole::BlackholeInterpPool for SharedBlackholeInterpPool<'_> {
 /// `callinfocollection`, `jitdrivers_sd`, `globaldata`); the remaining
 /// runtime knobs land in a future audit pass.
 pub struct MetaInterpStaticData {
+    /// Completed when [`Self::finish_setup_once`] has run. A [`SetupCell`]
+    /// takes no write after that.
+    setup: std::sync::Once,
     /// `WarmRunnerDesc.jitcounter`: the one timetable shared by every
     /// `WarmEnterState` and every fresh MetaInterp attempt.
     pub jitcounter: crate::counter::JitCounter,
     /// `WarmRunnerDesc.memory_manager`: process-wide compiled-loop lifetime
     /// state reached through `MetaInterpStaticData` by fresh attempts.
     pub memory_manager: crate::memmgr::MemoryManager,
-    /// The `loop_token` stack locals of the `warmstate.py execute_assembler`
-    /// frames that are currently inside `func_execute_token`, innermost last.
-    /// Frames from different MetaInterps interleave, so `leave_execute` removes
-    /// the matching entry rather than popping the top.
-    // Entries borrow the execute caller's Arc (`warmstate.py execute_assembler`
-    // loop_token stack local); the root list does not add a strong count.
-    executing_tokens: GilCell<Vec<*const JitCellToken>>,
     /// Box identity high-water OpRef. Process-wide: bridges of different loops
     /// get disjoint ranges (`opencoder.py TraceIterator.__init__`).
     next_global_opref: AtomicU32,
@@ -23695,17 +23720,17 @@ pub struct MetaInterpStaticData {
     /// Next jitlog / backend trace id. Process-wide counter.
     next_trace_id: AtomicU64,
     /// JIT hooks installed once at setup and read when loops/bridges compile.
-    hooks: GilCell<JitHooks>,
+    hooks: SetupCell<JitHooks>,
     /// Pyre-specific lifetime counters with no `Counters.*` slot.
     pub(crate) stats: JitStatsCounters,
     /// Non-`InvalidLoop` panics swallowed during compilation.
     internal_compile_panics: AtomicU32,
     /// info.py `ConstPtrInfo.getstrlen1(mode)` runtime hook.
-    string_length_resolver: GilCell<Option<crate::optimizeopt::info::StringLengthResolver>>,
+    string_length_resolver: SetupCell<Option<crate::optimizeopt::info::StringLengthResolver>>,
     /// info.py `ConstPtrInfo._unpack_str(mode)` runtime hook.
-    string_content_resolver: GilCell<Option<crate::optimizeopt::info::StringContentResolver>>,
+    string_content_resolver: SetupCell<Option<crate::optimizeopt::info::StringContentResolver>>,
     /// history.py `get_const_ptr_for_string(s)` runtime hook.
-    string_constant_alloc: GilCell<Option<crate::optimizeopt::info::StringConstantAllocator>>,
+    string_constant_alloc: SetupCell<Option<crate::optimizeopt::info::StringConstantAllocator>>,
     /// Entries into `make_enter_function`. `compile::must_compile` must
     /// not increment this.
     #[cfg(test)]
@@ -23714,7 +23739,7 @@ pub struct MetaInterpStaticData {
     /// structured-stats logger, enabled via MAJIT_STATS=1 or MAJIT_LOG=1.
     pub jitlog: parking_lot::Mutex<Option<crate::logger::Logger>>,
     /// pyjitpl.py `setup_insns(insns)` table — opcode-id ↔ name.
-    pub opcode_names: GilCell<Vec<String>>,
+    pub opcode_names: SetupCell<Vec<String>>,
     /// pyjitpl.py `opcode_implementations[opcode_id] = _get_opimpl_method`.
     ///
     /// Static `BC_*` bytes stay `None` and use `JitCodeMachine`'s
@@ -23722,9 +23747,9 @@ pub struct MetaInterpStaticData {
     /// (`record_quasiimmut_field/idd`, `getfield_raw_r/id>r`,
     /// `current_trace_length/>i`, `newstr`, `strsetitem`) store an
     /// `OPIMPL_TAG_*` filled once by [`Self::setup_insns`].
-    pub opcode_implementations: GilCell<Vec<Option<usize>>>,
+    pub opcode_implementations: SetupCell<Vec<Option<usize>>>,
     /// pyjitpl.py `setup_descrs(descrs)` — descriptor index table.
-    pub opcode_descrs: GilCell<Vec<u64>>,
+    pub opcode_descrs: SetupCell<Vec<u64>>,
     /// pyjitpl.py `setup_indirectcalltargets(indirectcalltargets)`.
     /// Stores runtime-adapter `Arc<JitCode>` references so
     /// `bytecode_for_address` can hand a hot copy back to
@@ -23735,7 +23760,7 @@ pub struct MetaInterpStaticData {
     /// self.indirectcalltargets: d[jitcode.fnaddr] = jitcode` at
     /// `pyjitpl.py`), but pyre has not yet switched this
     /// storage edge over to the canonical codewriter `JitCode`.
-    pub indirectcalltargets: GilCell<Vec<std::sync::Arc<crate::jitcode::JitCode>>>,
+    pub indirectcalltargets: SetupCell<Vec<std::sync::Arc<crate::jitcode::JitCode>>>,
     /// warmspot.py:281-282 `metainterp_sd.jitcodes = codewriter.make_jitcodes()`.
     ///
     /// The one flat jitcode table. `codewriter.py` stamps each entry with
@@ -23749,11 +23774,11 @@ pub struct MetaInterpStaticData {
     /// miss and `codewriter.py` numbers each entry as it drains. Indices
     /// are therefore append-only: published resume data bakes them
     /// (`resume.py`), so an entry's index must never be reassigned.
-    pub jitcodes: GilCell<std::sync::Arc<Vec<std::sync::Arc<crate::jitcode::JitCode>>>>,
+    pub jitcodes: SetupCell<std::sync::Arc<Vec<std::sync::Arc<crate::jitcode::JitCode>>>>,
     /// pyjitpl.py `setup_list_of_addr2name(list_of_addr2name)`.
     /// Pair-list of (fnaddr, name) for debug introspection.
-    pub _addr2name_keys: GilCell<Vec<usize>>,
-    pub _addr2name_values: GilCell<Vec<String>>,
+    pub _addr2name_keys: SetupCell<Vec<usize>>,
+    pub _addr2name_values: SetupCell<Vec<String>>,
     /// pyjitpl.py `op_live = insns.get('live/', -1)`.
     pub op_live: AtomicI32,
     /// pyjitpl.py `op_goto = insns.get('goto/L', -1)`.
@@ -23777,12 +23802,12 @@ pub struct MetaInterpStaticData {
     /// keeps seeing the appended records. The Python driver adopts the
     /// publisher's lock before that clone
     /// ([`MetaInterp::adopt_published_liveness`]).
-    pub liveness_info: GilCell<SharedLiveness>,
+    pub liveness_info: SetupCell<SharedLiveness>,
     /// pyjitpl.py `finish_setup(...)` populates this from
     /// `codewriter.callcontrol.callinfocollection`.
     /// Shared by every reader; an `add` copies on write, so a consumer that
     /// already holds the Arc keeps its snapshot.
-    pub callinfocollection: GilCell<std::sync::Arc<majit_ir::effectinfo::CallInfoCollection>>,
+    pub callinfocollection: SetupCell<std::sync::Arc<majit_ir::effectinfo::CallInfoCollection>>,
     /// pyjitpl.py `self.has_libffi_call =
     /// codewriter.callcontrol.has_libffi_call`.
     pub has_libffi_call: AtomicBool,
@@ -23795,7 +23820,7 @@ pub struct MetaInterpStaticData {
     /// `MetaInterpStaticData::register_jitdriver_sd` rather than the
     /// upstream `finish_setup(codewriter)` callback because pyre's
     /// codewriter pipeline is split across crates.
-    pub jitdrivers_sd: GilCell<Vec<crate::jitdriver::JitDriverStaticData>>,
+    pub jitdrivers_sd: SetupCell<Vec<crate::jitdriver::JitDriverStaticData>>,
     /// Blackhole projection of [`Self::jitdrivers_sd`], built on first use.
     ///
     /// `bhimpl_jit_merge_point`'s recursive-portal branch indexes
@@ -23810,13 +23835,14 @@ pub struct MetaInterpStaticData {
     /// path that appends a driver or rewrites a result kind already ends in,
     /// and by [`MetaInterp::set_virtualizable_info`], which this projection
     /// copies. `greenfield_info` is still not projected.
-    pub(crate) bh_jitdrivers_sd: GilCell<Option<std::sync::Arc<[crate::blackhole::BhJitDriverSd]>>>,
+    pub(crate) bh_jitdrivers_sd:
+        SetupCell<std::sync::OnceLock<std::sync::Arc<[crate::blackhole::BhJitDriverSd]>>>,
     /// [`Self::bh_jitdrivers_sd`] with the portal runner of an activation that
     /// is already entered. `get_portal_runner` (`blackhole.py`) indexes a
     /// prebuilt `jitdrivers_sd`, so this table is built once beside the other
     /// and dropped with it.
     pub(crate) entered_portal_bh_jitdrivers_sd:
-        GilCell<Option<std::sync::Arc<[crate::blackhole::BhJitDriverSd]>>>,
+        SetupCell<std::sync::OnceLock<std::sync::Arc<[crate::blackhole::BhJitDriverSd]>>>,
     /// pyjitpl.py `self.blackholeinterpbuilder = BlackholeInterpBuilder(codewriter, self)`
     /// (`finish_setup`). `blackhole.py` `resume_in_blackhole` takes
     /// `metainterp_sd.blackholeinterpbuilder`.
@@ -23828,7 +23854,7 @@ pub struct MetaInterpStaticData {
     /// `metainterp_sd` and every consumer (optimizer,
     /// resume rebuild, tracing-side `vrefinfo.tracing_*_residual_call`)
     /// reads it from there.
-    pub virtualref_info: GilCell<crate::virtualref::VirtualRefInfo>,
+    pub virtualref_info: SetupCell<crate::virtualref::VirtualRefInfo>,
     /// `compile.py` `make_and_attach_done_descrs(targets)`
     /// attaches these five singletons to every target.  RPython calls
     /// `make_and_attach_done_descrs([self, cpu])` at
@@ -23843,7 +23869,7 @@ pub struct MetaInterpStaticData {
     pub exit_frame_with_exception_descr_ref: Option<majit_ir::DescrRef>,
     /// `pyjitpl.py, 2283` `compile.PropagateExceptionDescr()` —
     /// one instance per MetaInterp, shared across jitdrivers.
-    pub propagate_exception_descr: GilCell<Option<majit_ir::DescrRef>>,
+    pub propagate_exception_descr: SetupCell<Option<majit_ir::DescrRef>>,
     /// pyjitpl.py `MetaInterpGlobalData`: lazy
     /// `addr2name` and `indirectcall_dict` caches.  Populated on first
     /// call to `bytecode_for_address` / `get_name_from_address`.
@@ -23877,7 +23903,7 @@ pub struct MetaInterpStaticData {
     /// Pyre stores the formatted line during `MetaInterp::new`, after
     /// the backend exists, instead of deriving it by Python module
     /// reflection.
-    pub jit_starting_line: GilCell<String>,
+    pub jit_starting_line: SetupCell<String>,
     /// Interpreter-owned setup hooks. `warmspot.py` fills
     /// `MetaInterpStaticData` once; pyre used to scatter the same
     /// pointers across process-global OnceLocks / atomics.
@@ -24011,6 +24037,35 @@ fn dynamic_opimpl_tag(key: &str) -> Option<usize> {
 }
 
 impl MetaInterpStaticData {
+    /// The end of `pyjitpl.py MetaInterpStaticData.finish_setup`: runs
+    /// `setup`, then refuses every later write to a [`SetupCell`].
+    ///
+    /// The first caller runs it and the others wait, so a thread that returns
+    /// from here reads complete tables. `setup` must not run Python, release
+    /// the GIL or allocate in the GC: a thread waiting here counts as running,
+    /// so a collection started by `setup` would wait for it forever.
+    pub fn finish_setup_once(&self, setup: impl FnOnce()) {
+        self.setup.call_once(setup);
+    }
+
+    /// The writer's side of a [`SetupCell`].
+    #[inline]
+    fn setup_mut<T>(&self, cell: &SetupCell<T>) -> *mut T {
+        assert!(
+            !self.setup.is_completed(),
+            "MetaInterpStaticData is written after finish_setup",
+        );
+        cell.0.get()
+    }
+
+    /// Drops the tables derived from `jitdrivers_sd`.
+    fn clear_bh_jitdrivers_sd(&self) {
+        unsafe {
+            *self.setup_mut(&self.bh_jitdrivers_sd) = std::sync::OnceLock::new();
+            *self.setup_mut(&self.entered_portal_bh_jitdrivers_sd) = std::sync::OnceLock::new();
+        }
+    }
+
     pub fn op_live(&self) -> i32 {
         self.op_live.load(Ordering::Relaxed)
     }
@@ -24066,34 +24121,28 @@ impl MetaInterpStaticData {
         self.has_libffi_call.store(value, Ordering::Relaxed);
     }
 
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_opcode_names<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
-        f(unsafe { &*self.opcode_names.get() })
+        f(unsafe { self.opcode_names.read() })
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_opcode_implementations<R>(&self, f: impl FnOnce(&[Option<usize>]) -> R) -> R {
-        f(unsafe { &*self.opcode_implementations.get() })
+        f(unsafe { self.opcode_implementations.read() })
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_jitcodes<R>(
         &self,
         f: impl FnOnce(&[std::sync::Arc<crate::jitcode::JitCode>]) -> R,
     ) -> R {
-        f(unsafe { &*self.jitcodes.get() }.as_slice())
+        f(unsafe { self.jitcodes.read() }.as_slice())
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn jitcode(&self, pos: usize) -> Option<std::sync::Arc<crate::jitcode::JitCode>> {
-        let table = unsafe { &*self.jitcodes.get() };
+        let table = unsafe { self.jitcodes.read() };
         table.get(pos).cloned()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn jitcodes_len(&self) -> usize {
-        let table = unsafe { &*self.jitcodes.get() };
+        let table = unsafe { self.jitcodes.read() };
         table.len()
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn push_jitcode(&self, jitcode: std::sync::Arc<crate::jitcode::JitCode>) {
-        let table = unsafe { &mut *self.jitcodes.get() };
+        let table = unsafe { &mut *self.setup_mut(&self.jitcodes) };
         // Copy-on-write: a reader still holding a `jitcodes_snapshot` keeps
         // the list it took; the registry only ever grows.
         std::sync::Arc::make_mut(table).push(jitcode)
@@ -24105,82 +24154,68 @@ impl MetaInterpStaticData {
     pub fn jitcodes_snapshot(
         &self,
     ) -> std::sync::Arc<Vec<std::sync::Arc<crate::jitcode::JitCode>>> {
-        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
-        std::sync::Arc::clone(unsafe { &*self.jitcodes.get() })
+        std::sync::Arc::clone(unsafe { self.jitcodes.read() })
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_jitdrivers_sd<R>(
         &self,
         f: impl FnOnce(&[crate::jitdriver::JitDriverStaticData]) -> R,
     ) -> R {
-        f(unsafe { &*self.jitdrivers_sd.get() })
+        f(unsafe { self.jitdrivers_sd.read() })
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_jitdrivers_sd_mut<R>(
         &self,
         f: impl FnOnce(&mut Vec<crate::jitdriver::JitDriverStaticData>) -> R,
     ) -> R {
-        f(unsafe { &mut *self.jitdrivers_sd.get() })
+        f(unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) })
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_jitdriver_sd<R>(
         &self,
         idx: usize,
         f: impl FnOnce(&crate::jitdriver::JitDriverStaticData) -> R,
     ) -> Option<R> {
-        let table = unsafe { &*self.jitdrivers_sd.get() };
+        let table = unsafe { self.jitdrivers_sd.read() };
         table.get(idx).map(f)
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_jitdriver_sd_mut<R>(
         &self,
         idx: usize,
         f: impl FnOnce(&mut crate::jitdriver::JitDriverStaticData) -> R,
     ) -> R {
-        let table = unsafe { &mut *self.jitdrivers_sd.get() };
+        let table = unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) };
         f(&mut table[idx])
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn jitdrivers_sd_len(&self) -> usize {
-        let table = unsafe { &*self.jitdrivers_sd.get() };
+        let table = unsafe { self.jitdrivers_sd.read() };
         table.len()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn jitdriver_sd(&self, idx: usize) -> Option<crate::jitdriver::JitDriverStaticData> {
         self.with_jitdriver_sd(idx, |jd| jd.clone())
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_liveness_info<R>(&self, f: impl FnOnce(&SharedLiveness) -> R) -> R {
-        f(unsafe { &*self.liveness_info.get() })
+        f(unsafe { self.liveness_info.read() })
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn liveness_info(&self) -> SharedLiveness {
-        let published = unsafe { &*self.liveness_info.get() };
+        let published = unsafe { self.liveness_info.read() };
         published.clone()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_liveness_info(&self, published: SharedLiveness) {
-        unsafe { *self.liveness_info.get() = published }
+        unsafe { *self.setup_mut(&self.liveness_info) = published }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn callinfocollection(&self) -> std::sync::Arc<majit_ir::effectinfo::CallInfoCollection> {
-        let cic = unsafe { &*self.callinfocollection.get() };
+        let cic = unsafe { self.callinfocollection.read() };
         std::sync::Arc::clone(cic)
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_callinfocollection_mut<R>(
         &self,
         f: impl FnOnce(&mut majit_ir::effectinfo::CallInfoCollection) -> R,
     ) -> R {
         f(std::sync::Arc::make_mut(unsafe {
-            &mut *self.callinfocollection.get()
+            &mut *self.setup_mut(&self.callinfocollection)
         }))
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_callinfocollection(&self, cic: majit_ir::effectinfo::CallInfoCollection) {
-        unsafe { *self.callinfocollection.get() = std::sync::Arc::new(cic) }
+        unsafe { *self.setup_mut(&self.callinfocollection) = std::sync::Arc::new(cic) }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn virtualref_info(&self) -> crate::virtualref::VirtualRefInfo {
         // SAFETY: the clone ends the borrow before return.
         unsafe { self.virtualref_info_ref() }.clone()
@@ -24192,77 +24227,35 @@ impl MetaInterpStaticData {
     /// that calls it, such as [`Self::finish_setup`]) while the returned
     /// reference is live.
     pub unsafe fn virtualref_info_ref(&self) -> &crate::virtualref::VirtualRefInfo {
-        unsafe { &*self.virtualref_info.get() }
+        unsafe { self.virtualref_info.read() }
     }
     /// `pyjitpl.py` `MetaInterpStaticData.finish_setup`
     /// `self.virtualref_info = codewriter.callcontrol.virtualref_info`.
     pub fn set_virtualref_info(&self, info: crate::virtualref::VirtualRefInfo) {
-        unsafe { *self.virtualref_info.get() = info }
+        unsafe { *self.setup_mut(&self.virtualref_info) = info }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn propagate_exception_descr(&self) -> Option<majit_ir::DescrRef> {
-        let descr = unsafe { &*self.propagate_exception_descr.get() };
+        let descr = unsafe { self.propagate_exception_descr.read() };
         descr.clone()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_propagate_exception_descr(&self, descr: Option<majit_ir::DescrRef>) {
-        unsafe { *self.propagate_exception_descr.get() = descr }
+        unsafe { *self.setup_mut(&self.propagate_exception_descr) = descr }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn jit_starting_line(&self) -> String {
-        let line = unsafe { &*self.jit_starting_line.get() };
+        let line = unsafe { self.jit_starting_line.read() };
         line.clone()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_jit_starting_line(&self, line: String) {
-        unsafe { *self.jit_starting_line.get() = line }
+        unsafe { *self.setup_mut(&self.jit_starting_line) = line }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn addr2name_pairs(&self) -> Vec<(u64, String)> {
-        let keys = unsafe { &*self._addr2name_keys.get() };
-        let values = unsafe { &*self._addr2name_values.get() };
+        let keys = unsafe { self._addr2name_keys.read() };
+        let values = unsafe { self._addr2name_values.read() };
         keys.iter()
             .copied()
             .map(|k| k as u64)
             .zip(values.iter().cloned())
             .collect()
-    }
-
-    /// GilCell borrow ends before return; this method must not run Python, release the GIL, or re-enter the JIT.
-    pub fn push_executing_token(&self, token: &Arc<JitCellToken>) {
-        let tokens = unsafe { &mut *self.executing_tokens.get() };
-        tokens.push(Arc::as_ptr(token));
-    }
-    /// GilCell borrow ends before return; this method must not run Python, release the GIL, or re-enter the JIT.
-    pub fn remove_executing_token(&self, token: &Arc<JitCellToken>) {
-        let tokens = unsafe { &mut *self.executing_tokens.get() };
-        // `warmstate.py execute_assembler`: `loop_token` is a stack local, so
-        // removal is stack-ordered; the innermost entry is the last one.
-        if tokens
-            .last()
-            .is_some_and(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
-        {
-            tokens.pop();
-            return;
-        }
-        Self::remove_executing_token_slow(tokens, token);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn remove_executing_token_slow(
-        tokens: &mut Vec<*const JitCellToken>,
-        token: &Arc<JitCellToken>,
-    ) {
-        let pos = tokens
-            .iter()
-            .rposition(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
-            .expect("leave_execute: token not on executing_tokens");
-        tokens.remove(pos);
-    }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
-    pub fn with_executing_tokens<R>(&self, f: impl FnOnce(&[*const JitCellToken]) -> R) -> R {
-        f(unsafe { &*self.executing_tokens.get() })
     }
 
     pub fn next_global_opref(&self) -> u32 {
@@ -24305,13 +24298,11 @@ impl MetaInterpStaticData {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_hooks<R>(&self, f: impl FnOnce(&JitHooks) -> R) -> R {
-        f(unsafe { &*self.hooks.get() })
+        f(unsafe { self.hooks.read() })
     }
-    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
     pub fn with_hooks_mut<R>(&self, f: impl FnOnce(&mut JitHooks) -> R) -> R {
-        f(unsafe { &mut *self.hooks.get() })
+        f(unsafe { &mut *self.setup_mut(&self.hooks) })
     }
     pub fn on_compile_loop(&self, green_key: u64, before: usize, after: usize, opcodes: &[OpCode]) {
         // Hold the hook across the call: it may release the GIL, and
@@ -24385,42 +24376,36 @@ impl MetaInterpStaticData {
             .is_some_and(|iface| iface.are_hooks_enabled())
     }
 
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn string_length_resolver(&self) -> Option<crate::optimizeopt::info::StringLengthResolver> {
-        unsafe { &*self.string_length_resolver.get() }.clone()
+        unsafe { self.string_length_resolver.read() }.clone()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_string_length_resolver(
         &self,
         resolver: crate::optimizeopt::info::StringLengthResolver,
     ) {
-        unsafe { *self.string_length_resolver.get() = Some(resolver) }
+        unsafe { *self.setup_mut(&self.string_length_resolver) = Some(resolver) }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn string_content_resolver(
         &self,
     ) -> Option<crate::optimizeopt::info::StringContentResolver> {
-        unsafe { &*self.string_content_resolver.get() }.clone()
+        unsafe { self.string_content_resolver.read() }.clone()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_string_content_resolver(
         &self,
         resolver: crate::optimizeopt::info::StringContentResolver,
     ) {
-        unsafe { *self.string_content_resolver.get() = Some(resolver) }
+        unsafe { *self.setup_mut(&self.string_content_resolver) = Some(resolver) }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn string_constant_alloc(
         &self,
     ) -> Option<crate::optimizeopt::info::StringConstantAllocator> {
-        unsafe { &*self.string_constant_alloc.get() }.clone()
+        unsafe { self.string_constant_alloc.read() }.clone()
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_string_constant_alloc(
         &self,
         alloc: crate::optimizeopt::info::StringConstantAllocator,
     ) {
-        unsafe { *self.string_constant_alloc.get() = Some(alloc) }
+        unsafe { *self.setup_mut(&self.string_constant_alloc) = Some(alloc) }
     }
 
     /// `call.py grab_initial_jitcodes` `jd.mainjitcode` for a `jitdrivers_sd`
@@ -24444,9 +24429,9 @@ impl MetaInterpStaticData {
         let loader = loader?;
         let jitcode = loader()?;
         jitcode.set_jitdriver_sd(index);
-        self.with_jitdriver_sd_mut(index, |jd| {
-            let _ = jd.mainjitcode_loaded.set(jitcode.clone());
-            jd.mainjitcode_loaded.get().cloned()
+        // The first read may come after `finish_setup_once`, from any thread.
+        self.with_jitdriver_sd(index, |jd| {
+            jd.mainjitcode_loaded.get_or_init(|| jitcode).clone()
         })
     }
 
@@ -24517,6 +24502,7 @@ impl MetaInterpStaticData {
         // on the backend's `CpuDescrAttachments` (see
         // `compile.rs::make_and_attach_done_descrs`).
         let mut sd = Self {
+            setup: std::sync::Once::new(),
             jitcounter: crate::warmstate::new_runner_jitcounter(),
             memory_manager: crate::warmstate::new_runner_memory_manager(),
             op_live: AtomicI32::new(-1),
@@ -24527,46 +24513,45 @@ impl MetaInterpStaticData {
             op_ref_return: AtomicI32::new(-1),
             op_float_return: AtomicI32::new(-1),
             op_void_return: AtomicI32::new(-1),
-            executing_tokens: GilCell::new(Vec::new()),
             next_global_opref: AtomicU32::new(0),
             compiled_graph_minor_scan_pending: AtomicBool::new(true),
             seen_target_token_store_epoch: AtomicU64::new(0),
             next_trace_id: AtomicU64::new(1),
-            hooks: GilCell::new(JitHooks::default()),
+            hooks: SetupCell::new(JitHooks::default()),
             stats: JitStatsCounters::default(),
             internal_compile_panics: AtomicU32::new(0),
-            string_length_resolver: GilCell::new(None),
-            string_content_resolver: GilCell::new(None),
-            string_constant_alloc: GilCell::new(None),
+            string_length_resolver: SetupCell::new(None),
+            string_content_resolver: SetupCell::new(None),
+            string_constant_alloc: SetupCell::new(None),
             #[cfg(test)]
             make_enter_function_calls: AtomicUsize::new(0),
             jitlog: parking_lot::Mutex::new(None),
-            opcode_names: GilCell::new(Vec::new()),
-            opcode_implementations: GilCell::new(Vec::new()),
-            opcode_descrs: GilCell::new(Vec::new()),
-            indirectcalltargets: GilCell::new(Vec::new()),
-            jitcodes: GilCell::new(std::sync::Arc::new(Vec::new())),
-            _addr2name_keys: GilCell::new(Vec::new()),
-            _addr2name_values: GilCell::new(Vec::new()),
-            liveness_info: GilCell::new(SharedLiveness::default()),
-            callinfocollection: GilCell::new(std::sync::Arc::new(
+            opcode_names: SetupCell::new(Vec::new()),
+            opcode_implementations: SetupCell::new(Vec::new()),
+            opcode_descrs: SetupCell::new(Vec::new()),
+            indirectcalltargets: SetupCell::new(Vec::new()),
+            jitcodes: SetupCell::new(std::sync::Arc::new(Vec::new())),
+            _addr2name_keys: SetupCell::new(Vec::new()),
+            _addr2name_values: SetupCell::new(Vec::new()),
+            liveness_info: SetupCell::new(SharedLiveness::default()),
+            callinfocollection: SetupCell::new(std::sync::Arc::new(
                 majit_ir::effectinfo::CallInfoCollection::default(),
             )),
             has_libffi_call: AtomicBool::new(false),
-            jitdrivers_sd: GilCell::new(Vec::new()),
-            bh_jitdrivers_sd: GilCell::new(None),
-            entered_portal_bh_jitdrivers_sd: GilCell::new(None),
+            jitdrivers_sd: SetupCell::new(Vec::new()),
+            bh_jitdrivers_sd: SetupCell::new(std::sync::OnceLock::new()),
+            entered_portal_bh_jitdrivers_sd: SetupCell::new(std::sync::OnceLock::new()),
             blackholeinterpbuilder: SharedBlackholeInterpBuilder::default(),
-            virtualref_info: GilCell::new(crate::virtualref::VirtualRefInfo::default()),
+            virtualref_info: SetupCell::new(crate::virtualref::VirtualRefInfo::default()),
             done_with_this_frame_descr_void: None,
             done_with_this_frame_descr_int: None,
             done_with_this_frame_descr_ref: None,
             done_with_this_frame_descr_float: None,
             exit_frame_with_exception_descr_ref: None,
-            propagate_exception_descr: GilCell::new(None),
+            propagate_exception_descr: SetupCell::new(None),
             globaldata: parking_lot::Mutex::new(MetaInterpGlobalData::default()),
             profiler: crate::jitprof::JitProfiler::default(),
-            jit_starting_line: GilCell::new(String::new()),
+            jit_starting_line: SetupCell::new(String::new()),
             host: HostHooks::default(),
         };
         // `pyjitpl.py` `finish_setup`:
@@ -24891,10 +24876,9 @@ impl MetaInterpStaticData {
             names[value as usize] = key.clone();
             implementations[value as usize] = dynamic_opimpl_tag(key);
         }
-        // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
-            *self.opcode_names.get() = names;
-            *self.opcode_implementations.get() = implementations;
+            *self.setup_mut(&self.opcode_names) = names;
+            *self.setup_mut(&self.opcode_implementations) = implementations;
         }
         // pyjitpl.py:2236-2243: cache opcode ids by upstream key string.
         let lookup = |key: &str| insns.get(key).map(|&v| v as i32).unwrap_or(-1);
@@ -24910,9 +24894,8 @@ impl MetaInterpStaticData {
 
     /// pyjitpl.py `setup_descrs(descrs)`.
     pub fn setup_descrs(&self, descrs: Vec<u64>) {
-        // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
-            *self.opcode_descrs.get() = descrs;
+            *self.setup_mut(&self.opcode_descrs) = descrs;
         }
     }
 
@@ -25104,9 +25087,8 @@ impl MetaInterpStaticData {
         // and appending the first real driver at 1 makes generated jdindex=0
         // resolve to a record without `portal_runner_adr`. Replace that shell
         // in place so codewriter and blackhole share the exact same numbering.
-        // GilCell borrow ends before return; this block must not run Python, release the GIL, or re-enter the JIT.
         let idx = {
-            let jitdrivers_sd = unsafe { &mut *self.jitdrivers_sd.get() };
+            let jitdrivers_sd = unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) };
             let replace_default = jitdrivers_sd.len() == 1
                 && jitdrivers_sd[0].index.is_none()
                 && jitdrivers_sd[0].portal_runner_adr == 0
@@ -25180,9 +25162,8 @@ impl MetaInterpStaticData {
 
     /// pyjitpl.py `setup_indirectcalltargets(indirectcalltargets)`.
     pub fn setup_indirectcalltargets(&self, targets: Vec<std::sync::Arc<crate::jitcode::JitCode>>) {
-        // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
-            *self.indirectcalltargets.get() = targets;
+            *self.setup_mut(&self.indirectcalltargets) = targets;
         }
         // Force a rebuild of the lazy lookup on next access.
         self.globaldata.lock().indirectcall_dict = None;
@@ -25192,9 +25173,8 @@ impl MetaInterpStaticData {
     /// a codewriter's drained jitcode list. Each entry must already carry its
     /// absolute index (`codewriter.py:68`).
     pub fn install_jitcodes(&self, jitcodes: Vec<std::sync::Arc<crate::jitcode::JitCode>>) {
-        // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
-            *self.jitcodes.get() = std::sync::Arc::new(jitcodes);
+            *self.setup_mut(&self.jitcodes) = std::sync::Arc::new(jitcodes);
         }
     }
 
@@ -25205,10 +25185,11 @@ impl MetaInterpStaticData {
 
     /// pyjitpl.py `setup_list_of_addr2name(list_of_addr2name)`.
     pub fn setup_list_of_addr2name(&self, list_of_addr2name: Vec<(usize, String)>) {
-        // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
-            *self._addr2name_keys.get() = list_of_addr2name.iter().map(|(k, _)| *k).collect();
-            *self._addr2name_values.get() = list_of_addr2name.into_iter().map(|(_, v)| v).collect();
+            *self.setup_mut(&self._addr2name_keys) =
+                list_of_addr2name.iter().map(|(k, _)| *k).collect();
+            *self.setup_mut(&self._addr2name_values) =
+                list_of_addr2name.into_iter().map(|(_, v)| v).collect();
         }
         self.globaldata.lock().addr2name = None;
     }
@@ -25266,14 +25247,9 @@ impl MetaInterpStaticData {
         cpu.set_propagate_exception_descr(exc_descr.clone());
         // The driver list just changed shape or result kind, so the blackhole
         // projection memoised beside it no longer describes these rows.
-        // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
-        unsafe {
-            *self.bh_jitdrivers_sd.get() = None;
-            *self.entered_portal_bh_jitdrivers_sd.get() = None;
-        }
+        self.clear_bh_jitdrivers_sd();
         // `pyjitpl.py:2274-2281` per-driver attachment.
-        // GilCell borrow ends before return; this loop must not run Python, release the GIL, or re-enter the JIT.
-        for jd in unsafe { &mut *self.jitdrivers_sd.get() } {
+        for jd in unsafe { &mut *self.setup_mut(&self.jitdrivers_sd) } {
             // `pyjitpl.py:2275-2279` `token = getattr(self,
             // 'done_with_this_frame_descr_%s' % name)`.
             let token = match jd.result_type {
@@ -25418,9 +25394,8 @@ impl MetaInterpStaticData {
         let mut gd = self.globaldata.lock();
         let dict = gd.addr2name.get_or_insert_with(|| {
             let mut d: crate::FxIndexMap<usize, String> = crate::FxIndexMap::default();
-            // GilCell borrow ends before return; this copy must not run Python, release the GIL, or re-enter the JIT.
-            let keys = unsafe { &*self._addr2name_keys.get() };
-            let values = unsafe { &*self._addr2name_values.get() };
+            let keys = unsafe { self._addr2name_keys.read() };
+            let values = unsafe { self._addr2name_values.read() };
             for (i, key) in keys.iter().enumerate() {
                 if let Some(value) = values.get(i) {
                     d.insert(*key, value.clone());
@@ -25455,9 +25430,8 @@ impl MetaInterpStaticData {
         fnaddress: usize,
     ) -> Option<std::sync::Arc<crate::jitcode::JitCode>> {
         let mut gd = self.globaldata.lock();
-        // GilCell borrow ends before return; this lookup must not run Python, release the GIL, or re-enter the JIT.
         bytecode_for_address_in_targets(
-            unsafe { &*self.indirectcalltargets.get() },
+            unsafe { self.indirectcalltargets.read() },
             &mut gd.indirectcall_dict,
             fnaddress,
             |jitcode| jitcode.fnaddr as usize,
@@ -26260,6 +26234,27 @@ mod metainterp_static_data_tests {
     use crate::jitcode::{JitCode, JitCodeBuilder};
     use crate::test_greens::{gk, portal_gk};
     use majit_jitcode::jitcode::JitCode as BuildJitCode;
+
+    /// A driver bound with a loader is decoded by the first trace, after the
+    /// static data stopped accepting writes.
+    #[test]
+    fn mainjitcode_is_loaded_after_setup_finished() {
+        static PORTAL: std::sync::LazyLock<std::sync::Arc<JitCode>> =
+            std::sync::LazyLock::new(|| std::sync::Arc::new(JitCodeBuilder::new().finish()));
+        let _test_gil = crate::test_gil();
+        let mut meta = MetaInterp::<()>::new(0);
+        meta.ensure_default_driver_sd();
+        meta.jitdriver_sd_mut(0, |jd| {
+            jd.mainjitcode = None;
+            jd.mainjitcode_loader = Some(|| Some(std::sync::Arc::clone(&PORTAL)));
+        })
+        .expect("the default driver is registered");
+        meta.staticdata.finish_setup_once(|| {});
+        for _ in 0..2 {
+            let loaded = meta.mainjitcode_of(0).expect("the loader yields a jitcode");
+            assert!(std::sync::Arc::ptr_eq(&loaded, &PORTAL));
+        }
+    }
 
     #[test]
     fn setup_snapshots_a_shared_effect_info_once() {
@@ -33768,7 +33763,7 @@ mod metainterp_static_data_tests {
         meta.install_blackhole_builder_constructor(empty);
         // SAFETY: test holds the GIL; the guard is a statement temporary and no other builder guard is live.
         assert!(
-            unsafe { meta.staticdata.blackholeinterpbuilder.borrow_mut() }.has_cpu(),
+            meta.staticdata.blackholeinterpbuilder.lock().has_cpu(),
             "install_blackhole_builder_constructor rebinds BlackholeInterpBuilder.cpu"
         );
     }
@@ -33849,8 +33844,7 @@ mod metainterp_static_data_tests {
         // opcode ids `setup_insns` just wrote. `acquire_interp` then
         // sees both without a per-resume rebind.
         {
-            // SAFETY: test holds the GIL; the guard is scoped to this block and no other builder guard is live.
-            let builder = unsafe { meta.staticdata.blackholeinterpbuilder.borrow_mut() };
+            let builder = meta.staticdata.blackholeinterpbuilder.lock();
             assert!(
                 builder.has_cpu(),
                 "MetaInterp::new binds BlackholeInterpBuilder.cpu"
@@ -34148,19 +34142,79 @@ mod tests {
     /// A resume that starts while another resume is running (a residual call
     /// re-entering the driver) acquires from the same builder.
     /// `blackhole.py` `acquire_interp` pops another interpreter; each
-    /// `borrow_mut` covers only that pop, so the nested resume does not panic.
+    /// lock covers only that pop, so the nested resume does not deadlock.
     #[test]
     fn nested_resume_acquires_from_the_same_builder() {
         let _test_gil = crate::test_gil();
         let sd = MetaInterpStaticData::new();
-        // SAFETY: test holds the GIL; each acquire_interp drops the guard before the next borrow.
-        let outer = unsafe { sd.blackholeinterpbuilder.borrow_mut() }.acquire_interp();
-        // SAFETY: test holds the GIL; the outer acquire guard has been dropped.
-        let nested = unsafe { sd.blackholeinterpbuilder.borrow_mut() }.acquire_interp();
-        // SAFETY: test holds the GIL; previous acquire guards have been dropped and no other builder guard is live.
-        let mut builder = unsafe { sd.blackholeinterpbuilder.borrow_mut() };
+        let outer = sd.blackholeinterpbuilder.lock().acquire_interp();
+        let nested = sd.blackholeinterpbuilder.lock().acquire_interp();
+        let mut builder = sd.blackholeinterpbuilder.lock();
         builder.release_interp(nested);
         builder.release_interp(outer);
+    }
+
+    /// Threads that resume at the same time take different interpreters from
+    /// the one builder, whichever thread pooled them last.
+    #[test]
+    fn concurrent_resumes_acquire_different_interpreters() {
+        let _test_gil = crate::test_gil();
+        struct Shared(SharedBlackholeInterpBuilder);
+        // SAFETY: the threads reach the builder through its lock only.
+        unsafe impl Sync for Shared {}
+        let shared = Shared(SharedBlackholeInterpBuilder::default());
+        std::thread::scope(|scope| {
+            for thread in 1..=4_i64 {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let shared = &shared.0;
+                    for round in 0..500 {
+                        let value = thread * 1000 + round;
+                        let mut outer = shared.lock().acquire_interp();
+                        let mut nested = shared.lock().acquire_interp();
+                        assert!(outer.rooted() && nested.rooted());
+                        outer.tmpreg_r = value;
+                        nested.tmpreg_r = -value;
+                        std::thread::yield_now();
+                        assert_eq!((outer.tmpreg_r, nested.tmpreg_r), (value, -value));
+                        shared.lock().release_interp(nested);
+                        shared.lock().release_interp(outer);
+                    }
+                });
+            }
+        });
+        let bh = shared.0.lock().acquire_interp();
+        assert!(bh.rooted());
+        assert_eq!(bh.tmpreg_r, 0);
+    }
+
+    /// A collection on one thread keeps the loops alive that the others run.
+    #[test]
+    fn executing_tokens_of_every_thread_are_walked() {
+        let _test_gil = crate::test_gil();
+        let listed = |token: &Arc<JitCellToken>| {
+            let mut found = false;
+            for_each_executing_token(|p| found |= std::ptr::eq(p, Arc::as_ptr(token)));
+            found
+        };
+        let token = Arc::new(JitCellToken::new(1_500_600));
+        let address = Arc::as_ptr(&token) as usize;
+        assert!(!listed(&token));
+        std::thread::scope(|scope| {
+            let (entered, wait_entered) = std::sync::mpsc::channel();
+            let (leave, wait_leave) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                EXECUTING_TOKENS.with(|tokens| {
+                    // SAFETY: the walking thread waits for `entered`.
+                    unsafe { &mut *tokens.0.get() }.push(address as *const JitCellToken);
+                });
+                entered.send(()).unwrap();
+                wait_leave.recv().unwrap();
+            });
+            wait_entered.recv().unwrap();
+            assert!(listed(&token));
+            leave.send(()).unwrap();
+        });
     }
 
     #[test]
@@ -34173,14 +34227,10 @@ mod tests {
         }
         let sd = MetaInterpStaticData::new();
         sd.blackholeinterpbuilder.install_constructor(marker);
-        // SAFETY: test holds the GIL; the guard is a statement temporary and no other builder guard is live.
-        assert_eq!(unsafe { sd.blackholeinterpbuilder.borrow_mut() }.op_live, 7);
-        // SAFETY: test holds the GIL; each acquire_interp drops the guard before the next borrow.
-        let outer = unsafe { sd.blackholeinterpbuilder.borrow_mut() }.acquire_interp();
-        // SAFETY: test holds the GIL; the outer acquire guard has been dropped.
-        let nested = unsafe { sd.blackholeinterpbuilder.borrow_mut() }.acquire_interp();
-        // SAFETY: test holds the GIL; previous acquire guards have been dropped and no other builder guard is live.
-        let mut builder = unsafe { sd.blackholeinterpbuilder.borrow_mut() };
+        assert_eq!(sd.blackholeinterpbuilder.lock().op_live, 7);
+        let outer = sd.blackholeinterpbuilder.lock().acquire_interp();
+        let nested = sd.blackholeinterpbuilder.lock().acquire_interp();
+        let mut builder = sd.blackholeinterpbuilder.lock();
         builder.release_interp(nested);
         builder.release_interp(outer);
     }
@@ -35818,7 +35868,7 @@ mod tests {
     /// `warmstate.py execute_assembler` holds `loop_token` as a stack local
     /// through `func_execute_token`. MiniMark traces that local even after
     /// `MemoryManager.next_generation` has dropped the token from
-    /// `alive_loops`; `executing_tokens` is that stack local. `leave_execute`
+    /// `alive_loops`; `ExecutingTokens` is that stack local. `leave_execute`
     /// then `keep_loop_alive`s the token, so the collector still sees it via
     /// `alive_loops`.
     #[test]

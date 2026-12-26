@@ -6106,10 +6106,8 @@ impl TraceCtx {
         if let Some(info) = self.virtualizable_info.as_ref() {
             return Some(info);
         }
-        // GilCell borrow lives as long as `&self`; the table is filled during
-        // setup and only read while tracing, which neither runs Python nor
-        // releases the GIL.
-        let jitdrivers_sd = unsafe { &*self.metainterp_sd.jitdrivers_sd.get() };
+        // SAFETY: setup fills the table; a trace only reads it.
+        let jitdrivers_sd = unsafe { self.metainterp_sd.jitdrivers_sd.read() };
         let mut infos = jitdrivers_sd
             .iter()
             .filter_map(|jd| jd.virtualizable_info.as_ref());

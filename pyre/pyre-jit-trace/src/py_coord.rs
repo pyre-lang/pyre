@@ -105,7 +105,7 @@ pub fn opcode_owner_py_pc(
 /// [`opcode_owner_py_pc`] from a populated payload.
 pub fn opcode_owner_py_pc_for_payload(payload: &crate::PyJitCode, jit_pc: usize) -> usize {
     if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
-        return *slot
+        return slot
             .opcode_owner_py_pc
             .get_or_init(|| opcode_owner_py_pc_for_payload_uncached(payload, jit_pc));
     }

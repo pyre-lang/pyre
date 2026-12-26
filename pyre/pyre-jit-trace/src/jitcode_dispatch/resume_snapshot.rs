@@ -95,7 +95,7 @@ pub(crate) fn after_pops_of_trailing_live(
     jit_pc: usize,
 ) -> Option<usize> {
     if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
-        return *slot
+        return slot
             .after_pops_of_trailing_live
             .get_or_init(|| after_pops_of_trailing_live_uncached(payload, jit_pc));
     }
@@ -262,7 +262,7 @@ pub(crate) fn after_pops_live_marker_in_opcode(
     jit_pc: usize,
 ) -> Option<usize> {
     if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
-        return *slot
+        return slot
             .after_pops_live_marker_in_opcode
             .get_or_init(|| after_pops_live_marker_in_opcode_uncached(payload, jit_pc));
     }
@@ -513,7 +513,7 @@ fn preceding_get_pop_dest_py(payload: &crate::PyJitCode, jit_pc: usize) -> Optio
 /// pop for `LOAD_FAST` entry.
 fn dest_owner_py_pc(payload: &crate::PyJitCode, jit_pc: usize) -> Option<usize> {
     if let Some(slot) = payload.op_marker_facts_at(jit_pc) {
-        return *slot
+        return slot
             .dest_owner_py_pc
             .get_or_init(|| dest_owner_py_pc_uncached(payload, jit_pc));
     }
