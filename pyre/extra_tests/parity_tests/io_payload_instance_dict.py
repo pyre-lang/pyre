@@ -59,4 +59,36 @@ print("pickle StringIO", restored.x, restored.getvalue(), type(restored).__name_
 
 fresh = io.BytesIO()
 print("fresh-id", fresh.__dict__ is fresh.__dict__, sorted(vars(fresh).items()))
+
+
+# The buffer `truncate()` empties was written earlier in the same iteration;
+# each write happens once.
+class PartialLines:
+    def __init__(self):
+        self.partial = io.StringIO(newline="")
+        self.lines = []
+
+    def push(self, data):
+        self.partial.write(data)
+        if "\n" not in data and "\r" not in data:
+            return
+        self.partial.seek(0)
+        parts = self.partial.readlines()
+        self.partial.seek(0)
+        self.partial.truncate()
+        if not parts[-1].endswith("\n"):
+            self.partial.write(parts.pop())
+        self.lines.extend(parts)
+
+
+def push_chunks(text, size):
+    pushed = PartialLines()
+    for start in range(0, len(text), size):
+        pushed.push(text[start : start + size])
+    return pushed.lines
+
+
+text = "ab\tc\r\nd\rb \t\na\rcd\r\n" * 700 + "\n"
+for size in (3, 4, 5, 7):
+    assert push_chunks(text, size) == text.splitlines(True), size
 print("OK")

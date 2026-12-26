@@ -6579,7 +6579,7 @@ fn register_helper_fn_pointers(
     );
     // `bh_unpack_sequence_fn` is the residual fallback of the
     // `unpack_sequence` HLOp.  For a non-list/tuple sequence it drives the
-    // iterator protocol (`runtime_ops::unpack_sequence_iterable` →
+    // iterator protocol (`baseobjspace::unpackiterable_unroll` →
     // `baseobjspace::iter`/`next`), so a user `__iter__`/`__next__` can run
     // Python and force the virtualizable → `CallFlavor::MayForce`, symmetric
     // with `unpack_ex_fn` and the `virtualizable_analyzer.analyze(op)` row of

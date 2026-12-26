@@ -5170,6 +5170,155 @@ pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObj
     }
 }
 
+/// The loop of `AbstractUnwrappedStrategy.getitems_copy` over one strategy's
+/// storage: `prevvalue` / `w_item` carry the last wrapped item, and an equal
+/// neighbour reuses the wrapper unless `$we_are_jitted`.
+///
+/// The storage is embedded in the list, so an item is read through `$obj`.
+/// `$root` is `prevvalue` for a storage of GC pointers.
+macro_rules! getitems_unroll_loop {
+    (
+        $obj:ident, $items:ident, $length:ident, $we_are_jitted:ident,
+        roots($($root:ident)?), $prevvalue:ident,
+        getitem($l:ident, $index:ident) $getitem:expr,
+        quick_cmp($item:ident) $quick_cmp:expr,
+        wrap $wrap:expr
+    ) => {{
+        let mut $prevvalue = {
+            let $l = &*($obj as *const W_ListObject);
+            let $index = 0usize;
+            $getitem
+        };
+        let mut w_item = crate::with_roots!($obj, $items $(, $root)? => $wrap);
+        if w_item.is_null() {
+            return std::ptr::null_mut();
+        }
+        items_block_set_ref($items as *mut ItemsBlock, 0, w_item);
+        let mut $index = 1usize;
+        while $index < $length {
+            let $item = {
+                let $l = &*($obj as *const W_ListObject);
+                $getitem
+            };
+            if $we_are_jitted || !$quick_cmp {
+                $prevvalue = $item;
+                w_item = crate::with_roots!($obj, $items $(, $root)? => $wrap);
+                if w_item.is_null() {
+                    return std::ptr::null_mut();
+                }
+            }
+            items_block_set_ref($items as *mut ItemsBlock, $index, w_item);
+            $index += 1;
+        }
+    }};
+}
+
+/// `W_ListObject.getitems_unroll`: "Returns a fixed-size list of all items
+/// after wrapping them. The JIT will fully unroll this function."
+///
+/// `length` is the length the caller read. `we_are_jitted` is
+/// `jit.we_are_jitted()`: a trace wraps every item, the interpreter reuses the
+/// wrapper of an equal neighbour. While `gil_ready` is 0 no other thread
+/// exists and the items are read without the list lock.
+///
+/// Null is a refused allocation, left pending, or a list another thread
+/// shortened after `length` was read.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject` of `length` items.
+#[majit_macros::unroll_safe]
+pub unsafe fn w_list_getitems_unroll(
+    mut obj: PyObjectRef,
+    length: usize,
+    we_are_jitted: bool,
+) -> *mut ItemsBlock {
+    let mut items = crate::with_roots!(obj => ll_new_items_array(length as i64) as PyObjectRef);
+    if items.is_null() {
+        return std::ptr::null_mut();
+    }
+    if length == 0 {
+        return items as *mut ItemsBlock;
+    }
+    if crate::gil_ready::gil_ready_word() != 0 {
+        let mut index = 0usize;
+        while index < length {
+            let w_item = match crate::with_roots!(obj, items => w_list_getitem(obj, index as i64)) {
+                Some(w_item) => w_item,
+                None => return std::ptr::null_mut(),
+            };
+            items_block_set_ref(items as *mut ItemsBlock, index, w_item);
+            index += 1;
+        }
+        return items as *mut ItemsBlock;
+    }
+    match (*(obj as *const W_ListObject)).strategy {
+        ListStrategy::Empty | ListStrategy::Size => return std::ptr::null_mut(),
+        // `BaseRangeListStrategy._getitems_range`.
+        ListStrategy::SimpleRange | ListStrategy::Range => {
+            let (start, step) = range_list_start_step(&*(obj as *const W_ListObject));
+            let mut i = start;
+            let mut n = 0usize;
+            while n < length {
+                let w_item = crate::with_roots!(items => w_int_new(i));
+                if w_item.is_null() {
+                    return std::ptr::null_mut();
+                }
+                items_block_set_ref(items as *mut ItemsBlock, n, w_item);
+                i += step;
+                n += 1;
+            }
+        }
+        // `ObjectListStrategy.getitems_unroll`: `storage[:]`.
+        ListStrategy::Object => {
+            let list = &*(obj as *const W_ListObject);
+            let mut index = 0usize;
+            while index < length {
+                items_block_set_ref(
+                    items as *mut ItemsBlock,
+                    index,
+                    ll_list_obj_getitem_fast(list, index),
+                );
+                index += 1;
+            }
+        }
+        ListStrategy::Integer => getitems_unroll_loop!(
+            obj, items, length, we_are_jitted, roots(), prevvalue,
+            getitem(l, index) ll_list_int_getitem_fast(l, index),
+            quick_cmp(item) (item == prevvalue),
+            wrap w_int_new(prevvalue)
+        ),
+        ListStrategy::IntOrFloat => getitems_unroll_loop!(
+            obj, items, length, we_are_jitted, roots(), prevvalue,
+            getitem(l, index) ll_list_int_getitem_fast(l, index),
+            quick_cmp(item) (item == prevvalue),
+            wrap if int_or_float_is_int(prevvalue) {
+                w_int_new(int_or_float_decode_int(prevvalue))
+            } else {
+                w_float_new(f64::from_bits(prevvalue as u64))
+            }
+        ),
+        ListStrategy::Float => getitems_unroll_loop!(
+            obj, items, length, we_are_jitted, roots(), prevvalue,
+            getitem(l, index) ll_list_float_getitem_fast(l, index),
+            quick_cmp(item) (item.to_bits() == prevvalue.to_bits()),
+            wrap w_float_new(prevvalue)
+        ),
+        ListStrategy::Bytes => getitems_unroll_loop!(
+            obj, items, length, we_are_jitted, roots(prevvalue), prevvalue,
+            getitem(l, index) ll_list_bytes_getitem_fast(l, index) as PyObjectRef,
+            quick_cmp(item) std::ptr::eq(item, prevvalue),
+            wrap w_bytes_from_block(prevvalue as *const _)
+        ),
+        ListStrategy::Ascii => getitems_unroll_loop!(
+            obj, items, length, we_are_jitted, roots(prevvalue), prevvalue,
+            getitem(l, index) ll_list_ascii_getitem_fast(l, index) as PyObjectRef,
+            quick_cmp(item) std::ptr::eq(item, prevvalue),
+            wrap w_str_from_storage(prevvalue as *mut _)
+        ),
+    }
+    items as *mut ItemsBlock
+}
+
 /// `rlist.py` `ll_getitem`'s unsigned miss, without the negative wrap.
 /// A negative cursor fails the same test: `r_uint(index) >= r_uint(length)`.
 #[inline(always)]

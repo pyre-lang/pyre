@@ -171,6 +171,31 @@ def unpack_sources():
             raise AssertionError("unpacked %r" % (value,))
 
 
+class Yielding:
+    def __init__(self, *items):
+        self.items = items
+
+    def __iter__(self):
+        for item in self.items:
+            yield item
+
+
+def unpack_fresh_iterators():
+    """The iterator is born in the loop that drains it."""
+    total = 0
+    for i in range(N):
+        a, b = Yielding(i, 1)
+        c, d = map(abs, (-i, b))
+        e, f = [c, d]
+        assert a == c == e == i and b == d == f == 1
+        try:
+            a, b = Yielding(*range(i % 4))
+            total += b
+        except ValueError:
+            total += 10
+    assert total == N // 4 * (1 + 10 * 3), total
+
+
 def unpack_lengths():
     """Tuples of each arity, unpacked in the loop that built them."""
     total = 0
@@ -297,6 +322,7 @@ def pair_type_dispatch():
 produced_pairs()
 index_guards()
 unpack_sources()
+unpack_fresh_iterators()
 unpack_lengths()
 starred()
 starred_length_hint()

@@ -18824,8 +18824,11 @@ pub fn unpackiterable(
         // `_unpackiterable_known_length` is `@jit.dont_look_inside`; the
         // list it returns is copied here (`lst_w[:]`) so the caller gets a
         // resizable `Vec`.
-        let w_list = _unpackiterable_known_length(w_iterator, expected_length as usize)?;
-        Ok(drain_collect_items(w_list))
+        let expected_length = expected_length as usize;
+        let items = _unpackiterable_known_length(w_iterator, expected_length)?;
+        Ok((0..expected_length)
+            .map(|index| unsafe { pyre_object::object_array::items_block_get_ref(items, index) })
+            .collect())
     }
 }
 
@@ -20163,8 +20166,8 @@ fn build_default_pick_builtin_module() -> PyObjectRef {
 fn _unpackiterable_known_length(
     w_iterator: PyObjectRef,
     expected_length: usize,
-) -> Result<PyObjectRef, crate::PyError> {
-    _unpackiterable_known_length_jitlook(w_iterator, expected_length)
+) -> Result<*mut pyre_object::ItemsBlock, crate::PyError> {
+    _unpackiterable_known_length_jitlook(w_iterator, w_iterator, expected_length)
 }
 
 /// pypy/interpreter/baseobjspace.py `_unpackiterable_known_length_jitlook`.
@@ -20172,40 +20175,43 @@ fn _unpackiterable_known_length(
 /// [`unpackiterable`] goes through [`_unpackiterable_known_length`] so the
 /// JIT does not look inside that caller.
 ///
-/// Returns a `W_List` (one residual word), matching RPython's interp-level
-/// list.  Callers that still need a `Vec` convert with [`drain_collect_items`]
-/// outside the unrolled body.
+/// `w_iterable` is only read by the length error, which names the length of
+/// an exact dict ([`unpack_length_error`]).
 #[majit_macros::unroll_safe]
 fn _unpackiterable_known_length_jitlook(
-    w_iterator: PyObjectRef,
+    mut w_iterable: PyObjectRef,
+    mut w_iterator: PyObjectRef,
     expected_length: usize,
-) -> Result<PyObjectRef, crate::PyError> {
-    // Each `next` runs the iterator's `__next__`, so every loop turn is a
-    // collection point.  Accumulate into a rooted `W_List` the same way
-    // `_unpackiterable_unknown_length` does; a plain `Vec` is scanned by no
-    // root walker.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let root_base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_iterator);
-    let _ = pyre_object::gc_roots::pin_root(
-        pyre_object::listobject::w_list_new_object_with_sizehint(expected_length as i64),
-    );
-    let iterator = || pyre_object::gc_roots::shadow_stack_get(root_base);
-    let items_slot = root_base + 1;
-    let mut count = 0usize;
+) -> Result<*mut pyre_object::ItemsBlock, crate::PyError> {
+    // `items = [None] * expected_length`. Each `next` runs the iterator's
+    // `__next__`, so every turn is a collection point for all three.
+    let mut items = pyre_object::with_roots!(w_iterable, w_iterator => unsafe {
+        pyre_object::object_array::ll_new_items_array(expected_length as i64) as PyObjectRef
+    });
+    if items.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    let mut idx = 0usize;
     loop {
-        match next(iterator()) {
+        match pyre_object::with_roots!(w_iterable, w_iterator, items => next(w_iterator)) {
             Ok(w_item) => {
-                if count == expected_length {
-                    return Err(crate::PyError::value_error(format!(
-                        "too many values to unpack (expected {expected_length})",
-                    )));
+                if idx == expected_length {
+                    return Err(unpack_length_error(w_iterable, expected_length, idx + 1));
                 }
-                unsafe { drain_append_at(items_slot, w_item) };
-                count += 1;
+                unsafe {
+                    pyre_object::object_array::items_block_set_ref(
+                        items as *mut pyre_object::ItemsBlock,
+                        idx,
+                        w_item,
+                    )
+                };
+                idx += 1;
             }
             Err(e) => {
-                let (stop, e) = e.matches_stop_iteration_keep();
+                let mut w_exc = e.as_raw() as PyObjectRef;
+                let (stop, e) = pyre_object::with_roots!(w_iterable, items, w_exc => {
+                    crate::PyError::from_raw(w_exc).matches_stop_iteration_keep()
+                });
                 if stop {
                     break;
                 }
@@ -20213,30 +20219,54 @@ fn _unpackiterable_known_length_jitlook(
             }
         }
     }
-    if count < expected_length {
-        return Err(crate::PyError::value_error(format!(
-            "not enough values to unpack (expected {expected_length}, got {got})",
-            got = count,
-        )));
+    if idx < expected_length {
+        return Err(unpack_length_error(w_iterable, expected_length, idx));
     }
-    Ok(pyre_object::gc_roots::shadow_stack_get(items_slot))
+    Ok(items as *mut pyre_object::ItemsBlock)
 }
 
 /// pypy/interpreter/baseobjspace.py `unpackiterable_unroll`.
 ///
 /// Like [`unpackiterable`], but for a known `expected_length` that should
 /// unroll when JITted.  Calls [`_unpackiterable_known_length_jitlook`]
-/// directly.
+/// directly and returns its fixed-size array.
 pub fn unpackiterable_unroll(
-    w_iterable: PyObjectRef,
+    mut w_iterable: PyObjectRef,
     expected_length: usize,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_iterable);
-    let w_iterator = iter(pyre_object::gc_roots::shadow_stack_get(iterable_slot))?;
-    let w_list = _unpackiterable_known_length_jitlook(w_iterator, expected_length)?;
-    Ok(drain_collect_items(w_list))
+) -> Result<*mut pyre_object::ItemsBlock, crate::PyError> {
+    let w_iterator = pyre_object::with_roots!(w_iterable => iter(w_iterable))?;
+    _unpackiterable_known_length_jitlook(w_iterable, w_iterator, expected_length)
+}
+
+/// The two `oefmt(space.w_ValueError, ...)` of `_wrap_expected_length` and
+/// `_unpackiterable_known_length_jitlook`.
+///
+/// [3.15-spec] `_PyEval_UnpackIterableStackRef` adds the total for an exact
+/// tuple, list or dict with excess items (`test_unpack.py`); PyPy names only
+/// the expected count.
+#[majit_macros::dont_look_inside]
+fn unpack_length_error(w_iterable: PyObjectRef, expected: usize, got: usize) -> crate::PyError {
+    if got < expected {
+        return crate::PyError::value_error(format!(
+            "not enough values to unpack (expected {expected}, got {got})"
+        ));
+    }
+    let total = unsafe {
+        if pyre_object::is_exact_tuple(w_iterable) {
+            w_tuple_len(w_iterable)
+        } else if pyre_object::is_exact_list(w_iterable) {
+            pyre_object::listobject::w_list_len(w_iterable)
+        } else if is_exact_type(w_iterable, &pyre_object::DICT_TYPE) {
+            pyre_object::w_dict_len(w_iterable)
+        } else {
+            0
+        }
+    };
+    crate::PyError::value_error(if total > expected {
+        format!("too many values to unpack (expected {expected}, got {total})")
+    } else {
+        format!("too many values to unpack (expected {expected})")
+    })
 }
 
 /// pypy/interpreter/baseobjspace.py:1159-1163 base default + the
@@ -20693,18 +20723,63 @@ pub fn fixedview(
     w_iterable: PyObjectRef,
     expected_length: isize,
 ) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    // `StdObjSpace.fixedview_unroll` is this call with `unroll=True`.
-    // `@specialize.arg(3)` keeps the two arms apart.
-    fixedview_impl::<false>(w_iterable, expected_length)
+    fixedview_impl(w_iterable, expected_length)
 }
 
-/// pypy/objspace/std/objspace.py `fixedview_unroll`.
-/// `assert expected_length >= 0`; `fixedview(..., unroll=True)`.
+/// pypy/objspace/std/objspace.py `fixedview_unroll`:
+/// `StdObjSpace.fixedview` specialized (`@specialize.arg(3)`) on
+/// `unroll=True`. The result is the fixed-size array itself; the caller must
+/// not write to it, because a tuple answers its own `wrappeditems`.
 pub fn fixedview_unroll(
-    w_iterable: PyObjectRef,
+    mut w_obj: PyObjectRef,
     expected_length: usize,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    fixedview_impl::<true>(w_iterable, expected_length as isize)
+) -> Result<*mut pyre_object::ItemsBlock, crate::PyError> {
+    unsafe {
+        // The `__iter__` lookup of a tuple subclass can collect.
+        if is_tuple(w_obj)
+            && pyre_object::with_roots!(w_obj => {
+                builtin_iter_replacement(w_obj, &pyre_object::TUPLE_TYPE)
+            })
+            .is_none()
+        {
+            let items = pyre_object::with_roots!(w_obj => {
+                pyre_object::tupleobject::w_tuple_tolist(w_obj)
+            });
+            if items.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            let length = w_tuple_len(w_obj);
+            if length != expected_length {
+                return Err(unpack_length_error(w_obj, expected_length, length));
+            }
+            return Ok(items);
+        }
+        if pyre_object::is_exact_list(w_obj) {
+            let length = pyre_object::listobject::w_list_len(w_obj);
+            if length != expected_length {
+                return Err(unpack_length_error(w_obj, expected_length, length));
+            }
+            if majit_rlib::jit::isconstant(&expected_length) {
+                let _ = majit_metainterp::jit::promote(length);
+            }
+            let items = pyre_object::with_roots!(w_obj => {
+                pyre_object::listobject::w_list_getitems_unroll(
+                    w_obj,
+                    length,
+                    majit_metainterp::jit::we_are_jitted(),
+                )
+            });
+            if items.is_null() {
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                let length = pyre_object::listobject::w_list_len(w_obj);
+                return Err(unpack_length_error(w_obj, expected_length, length));
+            }
+            return Ok(items);
+        }
+    }
+    unpackiterable_unroll(w_obj, expected_length)
 }
 
 fn fixedview_length_error(expected: isize, got: isize) -> crate::PyError {
@@ -20717,14 +20792,13 @@ fn fixedview_length_error(expected: isize, got: isize) -> crate::PyError {
     }
 }
 
-/// `StdObjSpace.fixedview`: tuple `tolist`, exact-list `getitems_unroll` /
-/// `getitems_fixedsize`, then `unpackiterable_unroll` / `unpackiterable`.
-///
-/// `@specialize.arg(3)` is the const `UNROLL`. A constant expected length
+/// `StdObjSpace.fixedview` specialized (`@specialize.arg(3)`) on
+/// `unroll=False`: tuple `tolist`, exact-list `getitems_fixedsize`, then
+/// `unpackiterable`. A constant expected length
 /// promotes the list length (`jit.isconstant` / `jit.promote`). `tolist` and
 /// `getitems_*` are the existing storage snapshots; `make_sure_not_resized`
 /// is the returned `Vec`.
-fn fixedview_impl<const UNROLL: bool>(
+fn fixedview_impl(
     w_obj: PyObjectRef,
     expected_length: isize,
 ) -> Result<Vec<PyObjectRef>, crate::PyError> {
@@ -20753,7 +20827,7 @@ fn fixedview_impl<const UNROLL: bool>(
             if majit_rlib::jit::isconstant(&expected_length) {
                 let _ = majit_metainterp::jit::promote(length);
             }
-            // `getitems_unroll` and `getitems_fixedsize` both snapshot storage.
+            // `getitems_fixedsize` snapshots storage.
             // `AbstractUnwrappedStrategy.getitems_copy` skips wrapper reuse
             // while `jit.we_are_jitted()`. Wrap failure stays pending and the
             // snapshot is empty; fetch before treating that as a real empty list.
@@ -20767,11 +20841,7 @@ fn fixedview_impl<const UNROLL: bool>(
             return Ok(items);
         }
     }
-    let w_obj = current();
-    if UNROLL {
-        return unpackiterable_unroll(w_obj, expected_length.max(0) as usize);
-    }
-    unpackiterable(w_obj, expected_length)
+    unpackiterable(current(), expected_length)
 }
 
 /// `pypy/objspace/std/objspace.py` `StdObjSpace.listview_no_unpack`.
@@ -28166,6 +28236,11 @@ pub(crate) fn contains_slot(
     sequence_contains(haystack, needle)
 }
 
+/// [3.15-spec] `__contains__ = None` raises "'C' object is not a container" ↔
+/// `descroperation.py contains` calls the `None` and raises "'NoneType' object
+/// is not callable"; evidence: v3.15.0 `Objects/typeobject.c
+/// slot_sq_contains`, measured for `object` and the eight builtin container
+/// bases.
 fn not_container_error(obj: PyObjectRef) -> PyError {
     PyError::type_error(format!("'{}' object is not a container", unsafe {
         obj_type_name(obj)
@@ -29315,10 +29390,57 @@ mod tests {
         crate::typedef::init_typeobjects();
         let list = w_list_new(vec![w_int_new(10_000), w_int_new(10_000)]);
         let items = fixedview_unroll(list, 2).expect("int list");
-        assert_eq!(items.len(), 2);
+        let item = |index| unsafe { pyre_object::object_array::items_block_get_ref(items, index) };
+        assert_eq!(
+            unsafe { pyre_object::object_array::items_block_capacity(items) },
+            2
+        );
         assert!(
-            std::ptr::eq(items[0], items[1]),
+            std::ptr::eq(item(0), item(1)),
             "exact-list arm must reuse the storage wrapper"
+        );
+    }
+
+    /// `fixedview_unroll`: one array per receiver shape, and the length error
+    /// names the total only for an exact tuple, list or dict.
+    #[test]
+    fn fixedview_unroll_receiver_arms_and_length_errors() {
+        crate::typedef::init_typeobjects();
+        let unpack = |w_obj, expected: usize| -> Result<Vec<i64>, String> {
+            match fixedview_unroll(w_obj, expected) {
+                Ok(items) => Ok((0..expected)
+                    .map(|index| unsafe {
+                        w_int_get_value(pyre_object::object_array::items_block_get_ref(
+                            items, index,
+                        ))
+                    })
+                    .collect()),
+                Err(e) => Err(e.message_text().to_string()),
+            }
+        };
+        let ints = |values: &[i64]| values.iter().map(|&v| w_int_new(v)).collect::<Vec<_>>();
+        for make in [w_tuple_new, w_list_new] {
+            assert_eq!(unpack(make(ints(&[1, 2, 3])), 3), Ok(vec![1, 2, 3]));
+            assert_eq!(unpack(make(ints(&[1, 2])), 2), Ok(vec![1, 2]));
+            assert_eq!(unpack(make(vec![]), 0), Ok(vec![]));
+            assert_eq!(
+                unpack(make(ints(&[1])), 2),
+                Err("not enough values to unpack (expected 2, got 1)".to_string())
+            );
+            assert_eq!(
+                unpack(make(ints(&[1, 2, 3])), 2),
+                Err("too many values to unpack (expected 2, got 3)".to_string())
+            );
+        }
+        let cursor = || iter(w_list_new(ints(&[4, 5]))).expect("list iterator");
+        assert_eq!(unpack(cursor(), 2), Ok(vec![4, 5]));
+        assert_eq!(
+            unpack(cursor(), 3),
+            Err("not enough values to unpack (expected 3, got 2)".to_string())
+        );
+        assert_eq!(
+            unpack(cursor(), 1),
+            Err("too many values to unpack (expected 1)".to_string())
         );
     }
 

@@ -23842,6 +23842,56 @@ fn execute_may_force_via_hook(
     Ok((exec, born))
 }
 
+/// A value-returning may-force call in a looked-inside helper may have run
+/// arbitrary code without entering a user frame (`W_Map.next_w` over a
+/// builtin). A later guard of the helper must not resume at the CALL and run
+/// it again (`numbered_helper_chain_has_effect`).
+#[test]
+fn may_force_residual_in_a_numbered_helper_counts_as_an_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let allboxes = [
+        tc.const_int(pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64),
+        tc.const_int(40),
+        tc.const_int(2),
+    ];
+    let descr = make_call_descr(
+        1,
+        vec![Type::Int, Type::Int],
+        Type::Int,
+        majit_ir::ExtraEffect::RandomEffects,
+    );
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut level = numbered_helper_level(vec![numbered_helper_parent(1, 0)]);
+    level.entry_heap_writing_effects = fbw_heap_writing_effect_count();
+    session.borrow_mut().framestack.push(level);
+    let mut mode = test_fbw_mode();
+    mode.inline_subwalk = true;
+    mode.transparent_helper_subwalk = true;
+    mode.allow_numbered_may_force = true;
+    let mut wc = WalkContext {
+        fbw_mode: mode,
+        is_authoritative_executor: true,
+        ..test_walk_context(&mut tc, &session)
+    };
+    assert!(!super::resume_snapshot::numbered_helper_chain_has_effect(
+        &session.borrow()
+    ));
+    let (exec, _) = execute_may_force_via_hook(
+        &mut wc,
+        &allboxes,
+        &descr,
+        descr.as_call_descr().expect("SimpleCallDescr"),
+        0,
+        true,
+    )
+    .expect("the residual executes");
+    assert!(matches!(exec, ResidualExecOutcome::Executed(_)));
+    assert!(super::resume_snapshot::numbered_helper_chain_has_effect(
+        &session.borrow()
+    ));
+}
+
 #[test]
 fn elidable_or_memoryerror_call_executes_and_stamps_its_result() {
     let _test_gil = crate::TestGilGuard::acquire();

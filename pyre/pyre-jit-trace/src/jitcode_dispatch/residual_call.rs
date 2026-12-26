@@ -8781,6 +8781,22 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         // and the bridge drain consult before `try_adopt_blackhole`.
         fbw_bump_executed_effect("residual");
         fbw_bump_heap_writing_effect("residual");
+    } else if helper != majit_ir::RuntimeHelperKind::ForIterNext
+        && !provably_side_effect_free
+        && !is_idempotent_gc_barrier
+        && !writes_gc_liveness_root_only
+        && may_force_needs_helper_frame_resume(ctx, call_opcode, call_descr, func_ptr as i64)
+    {
+        // `residual_call_refused_up_front` admits these only when the post-call
+        // guards resume in the helper, because the call may have run arbitrary
+        // code. A native `next` (`W_Map.next_w` over a builtin) returns a value
+        // and enters no user frame, so neither signal above sees it; uncounted,
+        // a later guard of the helper resumed at the CALL and ran `next` again.
+        // This is the guard-resume odometer alone. The opaque call may equally
+        // be a read (`w_array_bytes`), and the executed-effect odometer makes a
+        // declined sub-walk abandon the walk instead of residualizing its own
+        // CALL, which replays every effect applied before that CALL.
+        fbw_bump_heap_writing_effect("may_force_in_helper");
     }
     match exec_result {
         Ok(mut result_i64) => {
