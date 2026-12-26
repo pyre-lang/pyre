@@ -338,83 +338,8 @@ pub fn sleep(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
             args.len()
         )));
     }
-    // `timeutils.py timestamp_w` — reduce the argument to an integer
-    // number of nanoseconds. A float scales then `math.ceil`s, with an
-    // `ovfcheck_float_to_longlong` overflow guard and a NaN ValueError; an
-    // int (or bool, an int subclass) takes `bigint_w().tolonglong()` and
-    // multiplies by 10**9 under the same overflow guard; anything else is a
-    // TypeError.
-    const SECS_TO_NS: i64 = 1_000_000_000;
     let mut w_secs = args[0];
-    let timeout_ns: i64 = unsafe {
-        // [3.15-spec] ours ↔ `timeutils.py timestamp_w`: both overflow paths
-        // raise "timestamp out of range for C PyTime_t" and NaN raises
-        // "Invalid value NaN (not a number)". v3.15.0 `pytime.c`
-        // `pytime_from_object`: the index branch calls `pytime_overflow` when
-        // `PyLong_AsLongLong` or `pytime_mul` overflows; the float branch
-        // raises the NaN message before `pytime_from_double`, which calls
-        // `pytime_overflow` on range. test_time.py
-        // `test_FromSecondsObject_float_overflow_message` asserts the float
-        // overflow message; parity_tests/time_sleep_timestamp_conversion_errors.py
-        // asserts all three against the pinned oracle.
-        let overflow = |_w_secs: PyObjectRef| {
-            crate::PyError::overflow_error("timestamp out of range for C PyTime_t")
-        };
-        // `None` when the nanoseconds fall outside `_PyTime_t`; the caller
-        // raises the OverflowError.
-        let float_to_ns = |secs: f64| -> Result<Option<i64>, crate::PyError> {
-            if secs.is_nan() {
-                return Err(crate::PyError::value_error(
-                    "Invalid value NaN (not a number)",
-                ));
-            }
-            // `rarithmetic.ovfcheck_float_to_longlong` bounds.
-            let result_float = (secs * SECS_TO_NS as f64).ceil();
-            Ok((-9223372036854776832.0..9223372036854775296.0)
-                .contains(&result_float)
-                .then_some(result_float as i64))
-        };
-        if is_float(w_secs) {
-            float_to_ns(floatobject::w_float_get_value(w_secs))?.ok_or_else(|| overflow(w_secs))?
-        } else if is_bool(w_secs) {
-            // `is_int` is true for a bool (`BOOL_TYPE`), so test `is_bool` first.
-            (boolobject::w_bool_get_value(w_secs) as i64)
-                .checked_mul(SECS_TO_NS)
-                .ok_or_else(|| overflow(w_secs))?
-        } else if is_int(w_secs) {
-            w_int_get_value(w_secs)
-                .checked_mul(SECS_TO_NS)
-                .ok_or_else(|| overflow(w_secs))?
-        } else if pyre_object::pyobject::is_long(w_secs) {
-            let big = pyre_object::longobject::w_long_get_value(w_secs);
-            pyre_object::with_roots!(w_secs => {
-                i64::try_from(big).map_err(|_| overflow(w_secs))
-            })?
-            .checked_mul(SECS_TO_NS)
-            .ok_or_else(|| overflow(w_secs))?
-        } else if pyre_object::with_roots!(w_secs => crate::builtins::index_check(w_secs)) {
-            // `pytime_from_object`: `PyIndex_Check` takes `PyLong_AsLongLong`
-            // (`space.index`), so a huge int overflows rather than rounding
-            // through float. An object with only `__int__` still uses `float_w`.
-            pyre_object::with_roots!(w_secs => {
-                let mut indexed = crate::baseobjspace::space_index(w_secs)?;
-                match pyre_object::with_roots!(w_secs, indexed => crate::baseobjspace::int_w(indexed))
-                {
-                    Ok(secs) => secs
-                        .checked_mul(SECS_TO_NS)
-                        .ok_or_else(|| overflow(w_secs)),
-                    Err(err) if err.kind == crate::PyErrorKind::OverflowError => {
-                        Err(overflow(w_secs))
-                    }
-                    Err(err) => Err(err),
-                }
-            })?
-        } else {
-            // `pytime_from_object` falls through to `PyFloat_AsDouble`.
-            let secs = pyre_object::with_roots!(w_secs => crate::baseobjspace::float_w(w_secs))?;
-            float_to_ns(secs)?.ok_or_else(|| overflow(w_secs))?
-        }
-    };
+    let timeout_ns = pyre_object::with_roots!(w_secs => super::timeutils::timestamp_w(w_secs))?;
     // `interp_time.py` — `if not (timeout >= 0)`.
     if timeout_ns < 0 {
         return Err(crate::PyError::value_error(

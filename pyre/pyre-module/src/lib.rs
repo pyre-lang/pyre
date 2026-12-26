@@ -179,8 +179,6 @@ pub fn all_immortal_w_class_only_descriptors()
         #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
         <module::select::interp_select::Poll as PyreClassPyTypeOf>::DESCRIPTOR,
         #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
-        <module::select::interp_kqueue::W_Kqueue as PyreClassPyTypeOf>::DESCRIPTOR,
-        #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
         <module::select::interp_kevent::W_Kevent as PyreClassPyTypeOf>::DESCRIPTOR,
     ]
 }
@@ -242,7 +240,11 @@ fn hook_cdata_is_function_pointer(obj: pyre_object::PyObjectRef) -> bool {
     }
 }
 
-fn hook_cffi_finalizer_kind(obj: pyre_object::PyObjectRef) -> Option<bool> {
+fn hook_finalizer_kind(obj: pyre_object::PyObjectRef) -> Option<bool> {
+    #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
+    if module::select::interp_kqueue::W_Kqueue::from_obj(obj).is_some() {
+        return Some(false);
+    }
     #[cfg(all(
         feature = "host_env",
         not(feature = "sandbox"),
@@ -262,7 +264,12 @@ fn hook_cffi_finalizer_kind(obj: pyre_object::PyObjectRef) -> Option<bool> {
     }
 }
 
-fn hook_run_cffi_finalize(obj: pyre_object::PyObjectRef) {
+fn hook_run_finalize(obj: pyre_object::PyObjectRef) {
+    #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
+    if let Some(w_kqueue) = module::select::interp_kqueue::W_Kqueue::from_obj(obj) {
+        w_kqueue._finalize_();
+        return;
+    }
     #[cfg(all(
         feature = "host_env",
         not(feature = "sandbox"),
@@ -398,10 +405,10 @@ pub fn register() {
             },
             publish_fnaddrs: publish_optional_fnaddrs,
             publish_static_ref_addrs: publish_optional_static_ref_addrs,
-            cffi_finalizer_kind: hook_cffi_finalizer_kind,
+            finalizer_kind: hook_finalizer_kind,
             cdata_is_function_pointer: hook_cdata_is_function_pointer,
             ctype_size_qmut: hook_ctype_size_qmut,
-            run_cffi_finalize: hook_run_cffi_finalize,
+            run_finalize: hook_run_finalize,
             close_cffi_fileobj: hook_close_cffi_fileobj,
             load_cffi1_module: hook_load_cffi1_module,
             ctypes_buffer_view: hook_ctypes_buffer_view,
@@ -512,6 +519,8 @@ fn module_gc_types() -> Vec<pyre_interpreter::importing::ModuleGcType> {
     module::_csv::gc_types(&mut types);
     #[cfg(all(any(unix, windows), feature = "host_env", not(feature = "sandbox")))]
     module::_ctypes::gc_types(&mut types);
+    #[cfg(all(target_os = "macos", feature = "host_env", not(feature = "sandbox")))]
+    module::select::interp_kqueue::gc_types(&mut types);
     types
 }
 

@@ -673,12 +673,8 @@ pub fn maybe_register_user_finalizer(obj: PyObjectRef) {
 /// Only ever a hint, so a build with no collector behind it drops the call and
 /// the finalizer runs — the same answer a collector without the flag gives.
 ///
-/// `W_Root.may_unregister_rpython_finalizer` — the same hint behind a
-/// `hasuserdel` guard — has no pyre caller: every module that reaches it
-/// upstream (`_socket`, `zlib`, `select.epoll`/`kqueue`, `_cffi_backend`)
-/// registers no finalizer here, so there is nothing for it to withhold.  `_io`
-/// wants the other guard and carries its own
-/// (`_io::maybe_unregister_rpython_finalizer_io`).
+/// `_io` wants another guard than [`may_unregister_rpython_finalizer`] and
+/// carries its own (`_io::maybe_unregister_rpython_finalizer_io`).
 // `rgc.py`'s `may_ignore_finalizer` carries `@jit.dont_look_inside`.  Its
 // collector hook is runtime state, so the translated trace must retain one
 // residual call instead of reading the process-global hook while translating.
@@ -687,6 +683,17 @@ pub fn maybe_register_user_finalizer(obj: PyObjectRef) {
 #[majit_macros::dont_look_inside_cannot_raise]
 pub fn may_ignore_finalizer(obj: PyObjectRef) {
     pyre_object::gc_hook::try_gc_ignore_finalizer(obj);
+}
+
+/// `W_Root.may_unregister_rpython_finalizer` — if there is no user-defined
+/// `__del__` method, pass the hint "don't call any finalizer" to `rgc`.
+pub fn may_unregister_rpython_finalizer(obj: PyObjectRef) {
+    let Some(w_type) = crate::typedef::r#type(obj) else {
+        return;
+    };
+    if !unsafe { pyre_object::w_type_get_hasuserdel(w_type.as_ptr()) } {
+        may_ignore_finalizer(obj);
+    }
 }
 
 /// Shared execution context for all frames in one interpreter run.
@@ -4206,15 +4213,6 @@ impl UserDelAction {
             unsafe { crate::builtins::memoryview_finalize(current()) };
             return;
         }
-        if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some(calls_python) = (hooks.cffi_finalizer_kind)(current())
-        {
-            if calls_python && !self.begin_finalizer(current()) {
-                return;
-            }
-            (hooks.run_cffi_finalize)(current());
-            return;
-        }
         if pyre_object::generator::AsyncGenASend::from_obj(current()).is_some()
             || pyre_object::generator::AsyncGenAThrow::from_obj(current()).is_some()
         {
@@ -4277,42 +4275,51 @@ impl UserDelAction {
         let _ = pyre_object::gc_roots::pin_root(w_type.as_ptr());
         let type_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let w_type = || pyre_object::gc_roots::shadow_stack_get(type_slot);
-        let Some(w_del) = (unsafe { crate::baseobjspace::lookup_in_type(w_type(), "__del__") })
-        else {
-            return;
-        };
-        if !self.begin_finalizer(current()) {
-            return;
+        if let Some(w_del) = unsafe { crate::baseobjspace::lookup_in_type(w_type(), "__del__") } {
+            if !self.begin_finalizer(current()) {
+                return;
+            }
+            // `__del__` runs arbitrary Python, so it can collect and move the
+            // callable that the error report names; publish it and read it back
+            // the way `current()` does for the receiver.
+            let _ = pyre_object::gc_roots::pin_root(w_del);
+            let del_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+            let del = || pyre_object::gc_roots::shadow_stack_get(del_slot);
+            // pyre's combined helper cannot distinguish get-vs-call errors;
+            // report through the call arm of `_call_finalizer`.
+            if let Err(error) = unsafe {
+                crate::baseobjspace::get_and_call_function(del(), current(), w_type(), &[])
+            } {
+                let mut error = error;
+                let err_slot = error.pin(&_roots);
+                // PyPy `_call_finalizer` passes an empty `where` and
+                // the `__del__` descriptor to `write_unraisable`.  Python 3.14's
+                // `_PyErr_FormatUnraisable` gives this finalizer case a more
+                // specific hook message; 3.14 is pyre's compatibility target
+                // when its observable result differs from PyPy's.
+                let del_repr = unsafe { crate::display::py_repr_wtf8(del()) }
+                    .unwrap_or_else(|_| rustpython_wtf8::Wtf8Buf::from_string("<?>".to_string()));
+                let where_desc =
+                    crate::display::wtf8_format!("while calling deallocator ", del_repr);
+                error.reload(&_roots, err_slot);
+                error.clone().write_unraisable_with_traceback(
+                    self.base.space,
+                    &where_desc,
+                    pyre_object::w_none(),
+                    true,
+                    rustpython_wtf8::Wtf8::new(""),
+                );
+            }
         }
-        // `__del__` runs arbitrary Python, so it can collect and move the
-        // callable that the error report names; publish it and read it back
-        // the way `current()` does for the receiver.
-        let _ = pyre_object::gc_roots::pin_root(w_del);
-        let del_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-        let del = || pyre_object::gc_roots::shadow_stack_get(del_slot);
-        // pyre's combined helper cannot distinguish get-vs-call errors;
-        // report through the call arm (executioncontext.py:680-690).
-        if let Err(error) =
-            unsafe { crate::baseobjspace::get_and_call_function(del(), current(), w_type(), &[]) }
+        // Call the RPython-level `_finalize_()` method, after the app-level
+        // `__del__`.
+        if let Some(hooks) = crate::importing::optional_module_hooks()
+            && let Some(calls_python) = (hooks.finalizer_kind)(current())
         {
-            let mut error = error;
-            let err_slot = error.pin(&_roots);
-            // PyPy executioncontext.py:680-690 passes an empty `where` and
-            // the `__del__` descriptor to `write_unraisable`.  Python 3.14's
-            // `_PyErr_FormatUnraisable` gives this finalizer case a more
-            // specific hook message; 3.14 is pyre's compatibility target
-            // when its observable result differs from PyPy's.
-            let del_repr = unsafe { crate::display::py_repr_wtf8(del()) }
-                .unwrap_or_else(|_| rustpython_wtf8::Wtf8Buf::from_string("<?>".to_string()));
-            let where_desc = crate::display::wtf8_format!("while calling deallocator ", del_repr);
-            error.reload(&_roots, err_slot);
-            error.clone().write_unraisable_with_traceback(
-                self.base.space,
-                &where_desc,
-                pyre_object::w_none(),
-                true,
-                rustpython_wtf8::Wtf8::new(""),
-            );
+            if calls_python && !self.begin_finalizer(current()) {
+                return;
+            }
+            (hooks.run_finalize)(current());
         }
     }
 }
