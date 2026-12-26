@@ -292,7 +292,7 @@ pub fn binary_value_from_tag_inner(
         return Err(null_operand_error("binary operation"));
     }
     // Same `StdObjSpaceFrame` patches as [`binary_value`]: this is the
-    // graph `try_walker_orthodox_binary_op` descends, so the type tests
+    // graph BINARY_OP's `inline_call` enters, so the type tests
     // have to live here or traces still walk `space.add`.  `frame.py`
     // `build_frame` patches the opcode itself (`BINARY_ADD`, `INPLACE_ADD`,
     // `BINARY_SUBTRACT`, `INPLACE_SUBTRACT`, `BINARY_SUBSCR`), so the tag
@@ -344,8 +344,8 @@ pub fn binary_value_from_tag_inner(
 }
 
 /// `inline(never)` is load-bearing: rustc otherwise folds this body into its
-/// one-call wrapper and the codewriter never mints the graph a trace descends
-/// (`specialize.rs try_walker_orthodox_binary_op`).
+/// one-call wrapper and the codewriter never mints the graph BINARY_OP's
+/// `inline_call` enters.
 #[inline(never)]
 pub fn binary_value_from_tag(
     a: PyObjectRef,
@@ -378,10 +378,9 @@ pub fn compare_value_from_tag_inner(
     if a.is_null() || b.is_null() {
         return Err(null_operand_error("comparison"));
     }
-    // Do not pin here: this body is the graph `CompareOpDescent` walks
-    // (`compare_value_from_tag`). A `dont_look_inside` pin at the head
-    // blocks that descent and is what doubled guard_failures / dropped
-    // `compare_op_descent`. The MayForce C ABI copies are published in
+    // Do not pin here: COMPARE_OP and CONTAINS_OP `inline_call` this body,
+    // and a `dont_look_inside` pin at the head would be a residual call in
+    // every trace. The MayForce C ABI copies are published in
     // `jit_compare_value_from_tag` only.
     // CONTAINS_OP routes through the compare-residual machinery.
     // `a` is the needle, `b` the container (flatten lowers the args

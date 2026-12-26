@@ -4937,21 +4937,6 @@ pub fn instance_w_type_descr() -> DescrRef {
     w_class_descr()
 }
 
-/// Field descriptor for `W_IntRangeIterator.current` (i64, signed).
-pub fn range_iter_current_descr() -> DescrRef {
-    field_descr_from_group(&RANGE_ITER_DESCR_GROUP, 0)
-}
-
-/// Field descriptor for `W_IntRangeIterator.remaining` (i64, signed).
-pub fn range_iter_remaining_descr() -> DescrRef {
-    field_descr_from_group(&RANGE_ITER_DESCR_GROUP, 1)
-}
-
-/// Field descriptor for `W_IntRangeIterator.step` (i64, signed).
-pub fn range_iter_step_descr() -> DescrRef {
-    field_descr_from_group(&RANGE_ITER_DESCR_GROUP, 2)
-}
-
 /// Field descriptor for `W_IntRangeStepOneIterator.current` (i64, signed).
 pub fn range_iter_step_one_current_descr() -> DescrRef {
     field_descr_from_group(&RANGE_ITER_STEP_ONE_DESCR_GROUP, 0)

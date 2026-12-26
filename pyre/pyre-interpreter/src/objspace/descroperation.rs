@@ -1870,6 +1870,7 @@ unsafe fn as_float(obj: PyObjectRef) -> f64 {
 /// conversion.  The bracket closes before the overflow check, whose early
 /// return then carries no root cleanup.  At most one operand is a long, so
 /// the check order cannot choose between two errors.
+#[majit_macros::always_inline_try]
 unsafe fn float_operands(a: PyObjectRef, b: PyObjectRef) -> Result<(f64, f64), PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.base();
@@ -4806,7 +4807,7 @@ unsafe fn needs_set_binop_dispatch_unless_exact(a: PyObjectRef, b: PyObjectRef) 
 /// [`pyre_object::class_word_is_exact_builtin`] tail, reached only when the
 /// typeptr alone ([`pyre_object::typeptr_is_exact_builtin`]) did not decide.
 #[inline]
-unsafe fn is_exact_builtin_instance_promoted(a: PyObjectRef) -> bool {
+pub(crate) unsafe fn is_exact_builtin_instance_promoted(a: PyObjectRef) -> bool {
     if pyre_object::tagged_int::CAN_BE_TAGGED && pyre_object::tagged_int::is_tagged_int(a) {
         return true;
     }
@@ -6956,12 +6957,6 @@ pub(crate) fn float_pow_impl(x: f64, y: f64) -> PyResult {
     }
 }
 
-/// Host predicate for the float `**` descent: a raising `_pow` arm is not
-/// descended (same rule as a zero divisor on `_float_truediv`).
-pub fn float_pow_would_raise(x: f64, y: f64) -> bool {
-    float_pow_inner(x, y).is_err()
-}
-
 /// Left shift dispatch (`<<` operator).
 
 pub fn lshift(mut a: PyObjectRef, mut b: PyObjectRef) -> PyResult {
@@ -7311,10 +7306,10 @@ pub(crate) fn xor_impl(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> 
 /// `compare_slot_rest` is the same split for non-int layouts.
 pub fn compare(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> PyResult {
     // Do not pin at the head: `pin_roots` is `dont_look_inside`, and a
-    // residual on the walked `int < int` path blocks `compare_op_descent`
-    // and doubles guard-failures. The MayForce C ABI copies are published
-    // in `jit_compare_value_from_tag`; the override arm below publishes
-    // only when `try_compare_override` can collect.
+    // residual on the traced `int < int` path would force the frame. The
+    // MayForce C ABI copies are published in `jit_compare_value_from_tag`;
+    // the override arm below publishes only when `try_compare_override` can
+    // collect.
     // `_make_comparison_impl`: only `__eq__`/`__ne__` have `left == right`,
     // so only they take the same-type shortcut.
     unsafe {

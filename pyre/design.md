@@ -408,17 +408,14 @@ it skips the builtin.
 
 ### 3.8 The fold layer: hand-written compensation for an opaque objspace
 
-As of 2026-12-25, pyre records traces through **34** `try_walker_specialize_*`
-functions — **31** in `jitcode_dispatch/specialize.rs` and **3** in
+As of 2026-12-26, pyre records traces through **32** `try_walker_specialize_*`
+functions — **29** in `jitcode_dispatch/specialize.rs` and **3** in
 `inline_call.rs` (`instance_iter`, `instance_next`, `generator_next`) —
-described by the **37** rows of `SPEC_FOLD_ROWS` (down from 63 functions /
+described by the **32** rows of `SPEC_FOLD_ROWS` (down from 63 functions /
 70 rows on 2026-09-27; one fold can back several rows, and row-less folds
-exist). **Two** of those rows are not folds at all: the labels ending in `_descent` — `binary_op_descent` and
-`compare_op_descent` — carry a row only so they can be suppressed and A/B'd
-like the fold they replaced (`subscr_tuple_descent` and `builtin_len_descent`
-have since retired). Both remaining `_descent` rows are orthodox sub-walks
-through `try_walker_orthodox_*` entries. Counting them as debt overstates it by
-two; the net hand-written fold count is **35**. Nothing in this charter named
+exist). The rows that only named an orthodox sub-walk (the labels ending in
+`_descent`) have since retired: BINARY_OP, COMPARE_OP and CONTAINS_OP enter
+their helper body through `inline_call`. Nothing in this charter named
 that layer before 2026-08-26, which is itself the finding: it is the largest
 single adaptation in the tree.
 
@@ -428,19 +425,18 @@ Every command below is quoted as it must be typed.
 
 * Rows — select the complete `spec_folds!` invocation by its symbol boundaries:
   `sed -n '/^spec_folds! {/,/^}/p' pyre/pyre-jit-trace/src/jitcode_dispatch/diag.rs | rg -cF '=> ("'`
-  answers **41**; replacing the final matcher with `rg -cF '_descent"'` answers
-  the **2** descent rows. A fixed line range is invalid here: the previous range
+  answers **32**. A fixed line range is invalid here: the previous range
   ended before the macro did and published a stale count.
   `-F` is load-bearing: without it the `(` is an unclosed regex group and
   `rg` exits 2 rather than counting.
 * Definitions — `rg -c` reports one count *per file*, so sum the matches
   instead:
-  `rg -o 'fn try_walker_specialize_' pyre/ majit/ -g '*.rs' | wc -l` answers **37**.
+  `rg -o 'fn try_walker_specialize_' pyre/ majit/ -g '*.rs' | wc -l` answers **32**.
   The descent entries are a separate population:
-  `rg -o 'fn try_walker_orthodox_' pyre/ majit/ -g '*.rs' | wc -l` answers **41**
+  `rg -o 'fn try_walker_orthodox_' pyre/ majit/ -g '*.rs' | wc -l` answers **36**
   (up from 18).
 * Corpus — `ls pyre/bench/synth/*.py | wc -l`. Non-recursive **on purpose**:
-  it answers **654** (up from 560). A recursive walk also sweeps archived
+  it answers **664** (up from 560). A recursive walk also sweeps archived
   subdirectories and over-counts the active corpus. Do not "fix" this to a
   recursive `find`.
 
@@ -464,7 +460,6 @@ favour of the ported optimizer" — is not available as stated. Group by group:
 | frame / execution-context introspection | none at any layer; PyPy forces the virtualizable instead |
 | function-object construction | none |
 | callee inlining (`instance_next`, `kwonly_defaults_inline`) | none as a pass; `MIFrame.opimpl_inline_call` reaches the callee by tracing into it |
-| `_descent` rows — not folds | the descent itself (2 orthodox sub-walks: `binary_op_descent`, `compare_op_descent`) |
 
 The groups are explanatory, not a second manually maintained census. Their
 boundaries contain judgement calls (`set_add_method` may be read as a call or
