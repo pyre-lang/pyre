@@ -16790,6 +16790,41 @@ impl CallControl {
         binding
     }
 
+    /// Binding of a function constant used as a value (`rpbc.py`
+    /// `FunctionReprBase.convert_desc` -> `rtyper.getcallable`).
+    ///
+    /// The word leaves the trace: compiled Rust code calls it through the
+    /// field or argument it lands in, so it is the function's own entry
+    /// ([`majit_ir::helper_fnaddr::NATIVE_ENTRY_SUFFIX`]). A call through a
+    /// loaded pointer maps it back to the word-ABI entry
+    /// (`majit_ir::helper_fnaddr::word_entry`).
+    ///
+    /// A host row of a graph that does not raise is the function itself, or a
+    /// wrapper with the same words, and is kept.
+    pub(crate) fn fnaddr_value_binding_for_target(&self, target: &CallTarget) -> FnAddrBinding {
+        let binding = self.fnaddr_binding_for_target(target);
+        let raises = self
+            .fn_const_canonical_path(target)
+            .and_then(|path| self.function_graphs.get(&path))
+            .is_some_and(|graph| graph.exceptiontransformed);
+        if !binding.symbolic && !raises {
+            return binding;
+        }
+        let native = CallPath::from_segments(
+            format!(
+                "{}{}",
+                binding.path,
+                majit_ir::helper_fnaddr::NATIVE_ENTRY_SUFFIX
+            )
+            .split("::"),
+        );
+        FnAddrBinding {
+            addr: symbolic_fnaddr_for_path(&native),
+            path: native.canonical_key(),
+            symbolic: true,
+        }
+    }
+
     fn fnaddr_binding_for_target_inner(&self, target: &CallTarget) -> FnAddrBinding {
         let from_table = |path: CallPath| self.fnaddr_binding_for_path(&path);
 
@@ -39457,6 +39492,20 @@ mod tests {
                 .instance_args,
             ["DictB"]
         );
+    }
+
+    /// The value of a function constant is the function's own entry; the
+    /// target of a call is its word-ABI entry.
+    #[test]
+    fn function_value_and_call_target_bind_distinct_symbols() {
+        let cc = CallControl::new();
+        let value = CallTarget::function_path([crate::model::FN_CONST_HEAD, "m", "getitem"]);
+        let called = cc.fnaddr_binding_for_target(&value);
+        let stored = cc.fnaddr_value_binding_for_target(&value);
+        assert_eq!(called.path, "m::getitem");
+        assert_eq!(stored.path, "m::getitem$native");
+        assert!(called.symbolic && stored.symbolic);
+        assert_ne!(called.addr, stored.addr);
     }
 
     #[test]

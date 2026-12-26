@@ -166,8 +166,14 @@ pub use majit_jitcode::artifacts::CompiledJitDriver;
 /// graph lowers to, and the LLBC signature.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SymbolicFnaddrTarget {
-    /// `CallPath::canonical_key()`, exactly the string in `symbolic_fnaddr_paths`.
+    /// `CallPath::canonical_key()`: the string in `symbolic_fnaddr_paths`,
+    /// without the suffix [`Self::native_entry`] stands for.
     pub path: String,
+    /// The symbol is the function's own entry
+    /// (`majit_ir::helper_fnaddr::NATIVE_ENTRY_SUFFIX`): the published
+    /// address is the function, not an adapter.
+    #[serde(default)]
+    pub native_entry: bool,
     /// Word-ABI string (`"ww>w"`-style) from the recorded
     /// [`LoweredSignature`], or `CallControl::calldescr_abi_for_path` when that
     /// mint missed.

@@ -18,6 +18,65 @@
 //! through [`PREBUILT_CLASS_STATICS`]. An `Atomic*` static publishes a
 //! nullary getter through [`HELPER_FNADDRS`] instead.
 
+/// Suffix of the symbol naming a function's own entry point.
+///
+/// `lltype.py getfunctionptr(graph)` is one address, used both as the target
+/// of a call and as a value stored in a field. A Rust function that returns a
+/// `Result` or takes a multiword parameter has two: the word-ABI adapter a
+/// residual call runs, published under the graph's path, and the function
+/// itself, which is what compiled Rust code calls through a stored pointer.
+/// A function constant used as a value names the second one.
+pub const NATIVE_ENTRY_SUFFIX: &str = "$native";
+
+/// The graph path of a [`NATIVE_ENTRY_SUFFIX`] symbol, `None` for any other.
+pub fn native_entry_base(path: &str) -> Option<&str> {
+    path.strip_suffix(NATIVE_ENTRY_SUFFIX)
+}
+
+/// `(function entry, word-ABI entry)`, sorted by the first.
+static NATIVE_ENTRIES: std::sync::OnceLock<Vec<(i64, i64)>> = std::sync::OnceLock::new();
+
+/// Pair every published [`NATIVE_ENTRY_SUFFIX`] row with the row of its base
+/// path. A row whose base is unpublished has no word-ABI entry.
+pub fn native_entry_pairs(
+    rows: &[(&'static str, i64)],
+    by_path: impl Fn(&str) -> Option<i64>,
+) -> Vec<(i64, i64)> {
+    let mut pairs: Vec<(i64, i64)> = rows
+        .iter()
+        .filter_map(|&(path, native)| {
+            let word = by_path(native_entry_base(path)?)?;
+            (word != native).then_some((native, word))
+        })
+        .collect();
+    pairs.sort_unstable();
+    // Two functions the linker folded onto one address behave alike, so
+    // either adapter serves both.
+    pairs.dedup_by_key(|pair| pair.0);
+    pairs
+}
+
+/// Install the pairs [`word_entry`] answers from. The first install wins.
+pub fn set_native_entries(pairs: Vec<(i64, i64)>) {
+    let _ = NATIVE_ENTRIES.set(pairs);
+}
+
+/// The word-ABI entry of the function whose own entry is `addr`.
+pub fn word_entry_of_native(addr: i64) -> Option<i64> {
+    let pairs = NATIVE_ENTRIES.get()?;
+    pairs
+        .binary_search_by_key(&addr, |pair| pair.0)
+        .ok()
+        .map(|index| pairs[index].1)
+}
+
+/// Address a residual call of `addr` runs: a function pointer loaded from a
+/// field is the function's own entry. Elidable: the pairs never change once
+/// installed, so a trace may record it as a pure call.
+pub extern "C" fn word_entry(addr: i64) -> i64 {
+    word_entry_of_native(addr).unwrap_or(addr)
+}
+
 /// A fieldless enum a residual call passes as its discriminant word.
 /// # Safety: `from_discriminant` must return a valid value for every
 /// discriminant of `Self`; implement it only through the derive.
@@ -1235,5 +1294,28 @@ mod fixed_list_tests {
     fn a_fixed_list_argument_with_another_length_is_refused() {
         let mut block = [3i64, 10, 11, 12];
         unsafe { fixed_list_ref::<i64, 2>(block.as_mut_ptr() as i64) };
+    }
+}
+
+#[cfg(test)]
+mod native_entry_tests {
+    use super::native_entry_pairs;
+
+    #[test]
+    fn a_native_row_pairs_with_the_row_of_its_base_path() {
+        let rows = [
+            ("m::f$native", 30),
+            ("m::f", 3),
+            ("m::unpublished_word$native", 40),
+            ("m::plain", 5),
+            ("m::g$native", 20),
+            ("m::g", 2),
+        ];
+        let by_path = |path: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == path)
+                .map(|(_, addr)| *addr)
+        };
+        assert_eq!(native_entry_pairs(&rows, by_path), [(20, 2), (30, 3)]);
     }
 }

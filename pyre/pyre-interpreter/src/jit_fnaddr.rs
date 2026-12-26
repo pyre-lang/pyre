@@ -8978,6 +8978,10 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     merge_macro_helper_fnaddrs(&mut entries, &abi_unsound_arguments);
 
     let by_path = fnaddr_path_index(&entries);
+    majit_ir::helper_fnaddr::set_native_entries(majit_ir::helper_fnaddr::native_entry_pairs(
+        &entries,
+        |path| by_path.get(path).copied(),
+    ));
     JitTraceFnaddrTables {
         rows: entries,
         abi_unsound_arguments,

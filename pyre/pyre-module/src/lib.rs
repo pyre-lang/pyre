@@ -620,7 +620,7 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
     ))]
     {
         use majit_rlib::jit_libffi;
-        use module::_cffi_backend::{cdataobj, ctypefunc, ctypeprim, misc};
+        use module::_cffi_backend::{cdataobj, ctypefunc, ctypeprim, ctypeptr, misc};
         single(
             entries,
             "pyre_interpreter::module::_cffi_backend::cdataobj::raw_malloc_varsize_char",
@@ -934,6 +934,41 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
                 "pyre_module::module::_cffi_backend::cdataobj::raw_write_ptr",
                 cdataobj::raw_write_ptr as *const (),
             ),
+            (
+                "pyre_interpreter::module::_cffi_backend::misc::copy_string_to_raw",
+                "pyre_module::module::_cffi_backend::misc::copy_string_to_raw",
+                misc::copy_string_to_raw as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::misc::write_string_as_charp",
+                "pyre_module::module::_cffi_backend::misc::write_string_as_charp",
+                misc::write_string_as_charp as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                "pyre_module::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                ctypeptr::process_str_from_offset_in_bytes as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::misc::write_raw_longdouble_data",
+                "pyre_module::module::_cffi_backend::misc::write_raw_longdouble_data",
+                misc::write_raw_longdouble_data as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_contains",
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_contains",
+                ctypeptr::open_files_contains as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_add",
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_add",
+                ctypeptr::open_files_add as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_remove",
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_remove",
+                ctypeptr::open_files_remove as *const (),
+            ),
         ] {
             single(entries, interp, fnptr);
             single(entries, module, fnptr);
@@ -994,6 +1029,46 @@ mod tests {
                 "pyre_module::module::_cffi_backend::cdataobj::raw_write_ptr",
                 "pyre_interpreter::module::_cffi_backend::cdataobj::raw_write_ptr",
                 crate::module::_cffi_backend::cdataobj::raw_write_ptr as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::misc::copy_string_to_raw",
+                "pyre_interpreter::module::_cffi_backend::misc::copy_string_to_raw",
+                crate::module::_cffi_backend::misc::copy_string_to_raw as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::misc::write_string_as_charp",
+                "pyre_interpreter::module::_cffi_backend::misc::write_string_as_charp",
+                crate::module::_cffi_backend::misc::write_string_as_charp as *const () as usize
+                    as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes",
+                crate::module::_cffi_backend::ctypeptr::process_str_from_offset_in_bytes
+                    as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::misc::write_raw_longdouble_data",
+                "pyre_interpreter::module::_cffi_backend::misc::write_raw_longdouble_data",
+                crate::module::_cffi_backend::misc::write_raw_longdouble_data as *const () as usize
+                    as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_contains",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_contains",
+                crate::module::_cffi_backend::ctypeptr::open_files_contains as *const () as usize
+                    as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_add",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_add",
+                crate::module::_cffi_backend::ctypeptr::open_files_add as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_remove",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_remove",
+                crate::module::_cffi_backend::ctypeptr::open_files_remove as *const () as usize
+                    as i64,
             ),
         ];
         for (module_key, interpreter_key, fallback) in cases {

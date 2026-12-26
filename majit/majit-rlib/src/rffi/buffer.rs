@@ -51,7 +51,9 @@ pub struct OutOfRange {
 /// `lltype.malloc(..., flavor='raw')` raises `MemoryError`.
 pub fn str2charp(s: &[u8], track_allocation: bool) -> Result<CCHARP, MemoryError> {
     let _ = track_allocation;
-    let bytes = s.len().checked_add(1).ok_or(MemoryError)?;
+    let Some(bytes) = s.len().checked_add(1) else {
+        return Err(MemoryError);
+    };
     unsafe {
         let array = raw_malloc_or_memory_error(bytes)?.cast::<super::CHAR>();
         copy_string_to_raw(s, array, s.len());

@@ -338,6 +338,46 @@ pub fn raw_memcopy_opaque(source: usize, dest: usize, size: usize) {
     }
 }
 
+/// `rstr.py copy_string_to_raw`: `length` characters of a `bytes` object,
+/// from `srcstart`, into raw memory. The JIT must pass the object itself:
+/// in traced code the character pointer of a string is the string, so an
+/// address computed there names its header.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn copy_string_to_raw(w_bytes: PyObjectRef, dst: usize, srcstart: usize, length: usize) {
+    let src = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr().add(srcstart), dst as *mut u8, length);
+    }
+}
+
+/// `misc.py write_string_as_charp`: a null-terminated buffer holding the
+/// characters of a `bytes` object goes into the exchange slot, and the flag
+/// before the slot says the call must free it. `@jit.dont_look_inside`: the
+/// buffer, the flag and the store are one step for the JIT. False when the
+/// buffer cannot be allocated.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn write_string_as_charp(target: usize, w_bytes: PyObjectRef) -> bool {
+    write_chars_as_charp(target, w_bytes, 0)
+}
+
+/// `rffi.get_nonmovingbuffer_ll_final_null` for the characters from `start`
+/// on, in its copying case: the collector may move the string and there is no
+/// pin.
+pub(super) fn write_chars_as_charp(target: usize, w_bytes: PyObjectRef, start: usize) -> bool {
+    let length = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) }.len() - start;
+    let buf = super::cdataobj::raw_malloc_varsize_char(length + 1);
+    if buf == 0 {
+        return false;
+    }
+    copy_string_to_raw(w_bytes, buf, start, length);
+    raw_write_u8(buf + length, 0);
+    unsafe {
+        super::ctypefunc::set_mustfree_flag(target as *mut u8, super::ctypefunc::MUSTFREE_FREE)
+    };
+    super::cdataobj::raw_write_ptr(target, buf);
+    true
+}
+
 /// `misc.py read_raw_long_data`.
 ///
 /// # Safety
@@ -465,10 +505,13 @@ pub unsafe fn read_raw_longdouble_data(target: *const u8) -> f64 {
     unsafe { pyre_cffi_read_long_double(target.cast::<c_char>()) }
 }
 
-/// `misc.py write_raw_longdouble_data` widened from a `double`.
+/// `misc.py write_raw_longdouble_data` widened from a `double`. The JIT has
+/// no `long double` kind (`policy.py contains_unsupported_variable_type`), so
+/// it calls this function instead of looking inside.
 ///
 /// # Safety
 /// `target` must point at `sizeof(long double)` writable bytes.
+#[majit_macros::dont_look_inside]
 pub unsafe fn write_raw_longdouble_data(target: *mut u8, source: f64) {
     unsafe { pyre_cffi_write_long_double(target.cast::<c_char>(), source) }
 }

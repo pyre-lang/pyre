@@ -180,7 +180,7 @@
       "live": [
         "w_ob"
       ],
-      "line": 225,
+      "line": 232,
       "col": 15
     },
     {
@@ -195,7 +195,7 @@
       "live": [
         "w_value"
       ],
-      "line": 487,
+      "line": 498,
       "col": 23
     },
     {
@@ -210,7 +210,22 @@
       "live": [
         "w_cdata"
       ],
-      "line": 558,
+      "line": 566,
+      "col": 15
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_cffi_backend/ctypeptr.rs",
+      "func": "pyre_module::module::_cffi_backend::ctypeptr::accept_movable_str",
+      "func_key": "pyre_module::module::_cffi_backend::ctypeptr::accept_movable_str",
+      "fn_ident": "accept_movable_str",
+      "impl_self": null,
+      "segment": "item_of",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_ob"
+      ],
+      "line": 735,
       "col": 15
     },
     {
@@ -225,7 +240,7 @@
       "live": [
         "w_init"
       ],
-      "line": 779,
+      "line": 792,
       "col": 15
     },
     {
@@ -300,7 +315,7 @@
       "live": [
         "w_ob"
       ],
-      "line": 693,
+      "line": 736,
       "col": 11
     },
     {
@@ -315,7 +330,7 @@
       "live": [
         "w_filename"
       ],
-      "line": 803,
+      "line": 846,
       "col": 40
     },
     {

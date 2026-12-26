@@ -12164,7 +12164,7 @@ fn debug_assert_constant_slot_untouched(index: usize, num_regs: usize, who: &str
 /// An address that is not a callable code pointer is not a finish.
 fn require_callable_fnaddr(bh: &mut BlackholeInterpreter, func: i64) -> Result<i64, DispatchError> {
     if is_callable_fnaddr(func) {
-        return Ok(func);
+        return Ok(majit_ir::helper_fnaddr::word_entry(func));
     }
     Err(reject_unresolved_call(bh, func))
 }

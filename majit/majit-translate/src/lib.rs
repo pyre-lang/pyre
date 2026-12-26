@@ -948,7 +948,10 @@ fn symbolic_fnaddr_targets_from(
 ) -> Vec<pipeline::SymbolicFnaddrTarget> {
     paths
         .iter()
-        .map(|(_, path)| {
+        .map(|(_, symbol)| {
+            // A function's own entry is the same graph's declaration.
+            let native_base = majit_ir::helper_fnaddr::native_entry_base(symbol);
+            let path = native_base.unwrap_or(symbol);
             let call_path = crate::parse::CallPath::from_segments(path.split("::"));
             let call_path = call_control.resolve_symbolic_fnaddr_path(&call_path);
             let lowered = call_control.symbolic_signature_for_path(path);
@@ -1099,7 +1102,8 @@ fn symbolic_fnaddr_targets_from(
                 })
                 .unwrap_or_default();
             pipeline::SymbolicFnaddrTarget {
-                path: path.clone(),
+                path: path.to_string(),
+                native_entry: native_base.is_some(),
                 abi,
                 lowered,
                 exception_transformed,

@@ -87,10 +87,17 @@ pub unsafe fn measure_length_32(ptr: *const u8, maxlen: i64) -> Result<i64, PyEr
 
 /// `wchar_helper.py utf8_size_as_char16`.
 pub fn utf8_size_as_char16(value: &Wtf8) -> i64 {
-    value
-        .code_points()
-        .map(|point| if point.to_u32() > 0xffff { 2 } else { 1 })
-        .sum()
+    // Counts one per code point, or two if it is greater than 0xffff. The
+    // high nibble of each byte says which: a continuation byte counts none.
+    const TABLE: [i64; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 2];
+    let bytes = value.as_bytes();
+    let mut result = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        result += TABLE[(bytes[i] >> 4) as usize];
+        i += 1;
+    }
+    result
 }
 
 /// `wchar_helper.py utf8_to_char32`.

@@ -5428,6 +5428,55 @@ fn residual_fnaddr_is_not_executable(addr: usize) -> bool {
         || pyre_interpreter::is_abi_unsound_result_residual(addr)
 }
 
+/// Funcbox operand of a `residual_call_*`.
+///
+/// A pointer loaded from a field is the function's own entry; the residual
+/// call needs the word-ABI one (`majit_ir::helper_fnaddr::word_entry`).
+/// `handle_regular_indirect_call` has promoted the pointer, so its entry is a
+/// Constant too. `handle_residual_indirect_call` leaves the pointer red: the
+/// compiled call may meet another function than the traced one, so the
+/// conversion is recorded.
+fn read_funcptr_reg<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<OpRef, DispatchError> {
+    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let traced = match ctx.trace_ctx.box_value(funcptr) {
+        Some(majit_ir::Value::Int(addr)) => Some((addr, majit_ir::helper_fnaddr::word_entry(addr))),
+        _ => None,
+    };
+    if funcptr.is_constant() {
+        return Ok(match traced {
+            Some((addr, word)) if word != addr => ctx.trace_ctx.const_int(word),
+            _ => funcptr,
+        });
+    }
+    let convert = majit_ir::helper_fnaddr::word_entry as *const ();
+    let effect = majit_ir::EffectInfo::new(
+        majit_ir::ExtraEffect::ElidableCannotRaise,
+        majit_ir::OopSpecIndex::None,
+    );
+    Ok(match traced {
+        Some((addr, word)) => ctx.trace_ctx.call_typed_with_effect_pure(
+            OpCode::CallI,
+            convert,
+            &[funcptr],
+            &[Type::Int],
+            Type::Int,
+            effect,
+            &[
+                majit_ir::Value::Int(convert as usize as i64),
+                majit_ir::Value::Int(addr),
+            ],
+            majit_ir::Value::Int(word),
+        ),
+        None => ctx
+            .trace_ctx
+            .call_int_typed_with_effect(convert, &[funcptr], &[Type::Int], effect),
+    })
+}
+
 /// Write the traced frame's locals region out before a residual that reads it
 /// through a live `FrameLocalsProxy`.
 ///
@@ -11976,7 +12025,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // Clear at the arm entry so declined/folded paths uphold the same
     // invariant as the concrete-execution success arm.
     ctx.clear_last_exc_value();
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_funcptr_reg(code, op, ctx)?;
     let (mut r_args, arg_width) = read_ref_var_list(code, op, 1, ctx)?;
     let descr_offset = 1 + arg_width;
     let descr_index = decode_descr_index(code, op, descr_offset);
@@ -13302,7 +13351,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     if !preserve_last_exc_for_handler {
         clear_walk_exception(ctx);
     }
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_funcptr_reg(code, op, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (mut r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let descr_offset = 1 + i_width + r_width;
@@ -14689,7 +14738,7 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     // execute_varargs (pyjitpl.py) clear_exception at every
     // residual-call entry; see dispatch_residual_call_iRd_kind.
     ctx.clear_last_exc_value();
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_funcptr_reg(code, op, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let (f_args, f_width) = read_float_var_list(code, op, 1 + i_width + r_width, ctx)?;

@@ -8,7 +8,7 @@
 use pyre_interpreter::PyError;
 use pyre_object::PyObjectRef;
 use std::collections::HashSet;
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
 use super::cdataobj::{self, W_CData};
@@ -179,10 +179,17 @@ pub(crate) fn initializer_unicode_too_long(ct: &W_CType, n: i64) -> PyObjectRef 
     .to_exc_object()
 }
 
-/// `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
+/// The `oefmt` of `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
 #[majit_macros::dont_look_inside]
 pub(crate) fn bool_array_not_zero_or_one() -> PyObjectRef {
     PyError::value_error("an array of _Bool can only contain \\x00 or \\x01").to_exc_object()
+}
+
+/// The `oefmt` of `W_CTypePointer._prepare_pointer_call_argument`'s
+/// `ovfcheck`.
+#[majit_macros::dont_look_inside]
+pub(crate) fn array_size_overflow() -> PyObjectRef {
+    PyError::overflow_error("array size would overflow a ssize_t").to_exc_object()
 }
 
 /// `W_CTypeArray.convert_from_object`.
@@ -220,7 +227,7 @@ pub unsafe fn array_convert_from_object(
 pub unsafe fn convert_array_from_object(
     ct: &W_CType,
     cdata: *mut u8,
-    w_ob: PyObjectRef,
+    mut w_ob: PyObjectRef,
 ) -> Result<(), PyError> {
     let item = item_of(ct)?;
     if unsafe { pyre_object::pyobject::is_list(w_ob) || pyre_object::pyobject::is_tuple(w_ob) } {
@@ -257,12 +264,17 @@ pub unsafe fn convert_array_from_object(
         if ct.length >= 0 && n > ct.length {
             return Err(unsafe { PyError::from_exc_object(initializer_string_too_long(ct, n)) });
         }
-        if item.kind == ctypeobj::KIND_PRIM_BOOL && s.iter().any(|&c| c > 1) {
-            return Err(unsafe { PyError::from_exc_object(bool_array_not_zero_or_one()) });
+        if item.kind == ctypeobj::KIND_PRIM_BOOL {
+            // The slice is taken inside: the bracket may move `w_ob`.
+            unsafe {
+                pyre_object::with_roots!(w_ob => must_be_string_of_zero_or_one(
+                    pyre_object::bytesobject::w_bytes_data(w_ob)
+                ))?
+            };
         }
         unsafe {
             // `copy_string_to_raw` — residual memcpy of the initializer.
-            misc::raw_memcopy_opaque(s.as_ptr() as usize, cdata as usize, s.len());
+            misc::copy_string_to_raw(w_ob, cdata as usize, 0, s.len());
             if n != ct.length {
                 cdata.offset(n as isize).write(0);
             }
@@ -483,15 +495,11 @@ pub fn new_array_length(
             return Ok((w_value, s.len() as i64 + 1));
         }
         if pyre_object::unicodeobject::is_str(w_value) {
-            let value = pyre_object::w_str_get_wtf8(w_value);
             let item = item_of(ct)?;
-            let length: i64 = if item.size == 2 {
-                value
-                    .code_points()
-                    .map(|p| if p.to_u32() > 0xFFFF { 2 } else { 1 })
-                    .sum()
+            let length = if item.size == 2 {
+                super::wchar_helper::utf8_size_as_char16(pyre_object::w_str_get_wtf8(w_value))
             } else {
-                value.code_points().count() as i64
+                pyre_object::unicodeobject::w_str_len(w_value) as i64
             };
             return Ok((w_value, length + 1));
         }
@@ -685,22 +693,12 @@ pub unsafe fn pointer_convert_argument_from_object(
         if ct.has(ctypeobj::CTypeFlags::ACCEPT_STR)
             && let Some(offset) = super::func::OffsetInBytes::from_obj(w_ob)
         {
-            // `process_str_from_offset_in_bytes` would hand C the string's
-            // own characters. The collector may move the bytes and there is
-            // no non-moving pin, so this is that function's copy arm: the
-            // tail from `offset`, null-terminated, freed after the call.
-            let value = unsafe { pyre_object::bytesobject::w_bytes_data(offset.w_bytes) };
-            let tail = usize::try_from(offset.offset)
-                .ok()
-                .and_then(|start| value.get(start..))
-                .unwrap_or(&[]);
-            let buf = cdataobj::raw_alloc(tail.len() as i64 + 1, false)?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(tail.as_ptr(), buf as *mut u8, tail.len());
-                (buf as *mut u8).add(tail.len()).write(0);
-                cdata.cast::<usize>().write_unaligned(buf);
+            if !process_str_from_offset_in_bytes(cdata as usize, offset.w_bytes, offset.offset) {
+                return Err(PyError::new(
+                    pyre_interpreter::PyErrorKind::MemoryError,
+                    "out of memory",
+                ));
             }
-            unsafe { set_mustfree_flag(cdata, MUSTFREE_FREE) };
             return Ok(true);
         }
         if ct.has(ctypeobj::CTypeFlags::ACCEPT_STR)
@@ -720,45 +718,60 @@ pub unsafe fn pointer_convert_argument_from_object(
         unsafe { pointer_convert_from_object(ct, cdata, w_ob)? };
     }
     unsafe { set_mustfree_flag(cdata, result) };
-    // `convert_argument_from_object` answers with the flag itself, and the
-    // caller widens the cleanup window to any non-zero one.
-    Ok(result != MUSTFREE_NOTHING)
+    // `MUSTFREE_FILE` leaves nothing to do after the call.
+    Ok(result == MUSTFREE_FREE)
 }
 
 /// `W_CTypePointer.accept_movable_str`.
 ///
 /// # Safety
 /// As [`pointer_convert_argument_from_object`].
+#[pyre_macros::gc_roots]
 unsafe fn accept_movable_str(
     ct: &W_CType,
     cdata: *mut u8,
-    w_ob: PyObjectRef,
+    mut w_ob: PyObjectRef,
 ) -> Result<bool, PyError> {
-    use super::ctypefunc::{MUSTFREE_FREE, set_mustfree_flag};
-
-    let value = unsafe { pyre_object::bytesobject::w_bytes_data(w_ob) };
-    if item_of(ct)?.kind == ctypeobj::KIND_PRIM_BOOL {
-        must_be_string_of_zero_or_one(value)?;
+    let item = item_of(ct)?;
+    if item.kind == ctypeobj::KIND_PRIM_BOOL {
+        unsafe {
+            pyre_object::with_roots!(w_ob => must_be_string_of_zero_or_one(
+                pyre_object::bytesobject::w_bytes_data(w_ob)
+            ))?
+        };
     }
-    let buf = cdataobj::raw_alloc(value.len() as i64 + 1, false)?;
-    unsafe {
-        // `misc.py write_string_as_charp` is `@jit.dont_look_inside`; the
-        // copy is its opaque half, taken because the collector may move the
-        // bytes and there is no non-moving pin.
-        misc::raw_memcopy_opaque(value.as_ptr() as usize, buf, value.len());
-        (buf as *mut u8).add(value.len()).write(0);
-        cdataobj::raw_write_ptr(cdata as usize, buf);
-        set_mustfree_flag(cdata, MUSTFREE_FREE);
+    if !misc::write_string_as_charp(cdata as usize, w_ob) {
+        return Err(PyError::new(
+            pyre_interpreter::PyErrorKind::MemoryError,
+            "out of memory",
+        ));
     }
     Ok(true)
 }
 
-/// `W_CTypePointer._must_be_string_of_zero_or_one`.
+/// `W_CTypePointer.process_str_from_offset_in_bytes`. Upstream hands C the
+/// string's own characters when they cannot move or can be pinned; there is no
+/// pin here, so the characters from `offset` on are always copied. False when
+/// the buffer cannot be allocated.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub(crate) fn process_str_from_offset_in_bytes(
+    cdata: usize,
+    w_bytes: PyObjectRef,
+    offset: i64,
+) -> bool {
+    let length = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) }.len();
+    let start = usize::try_from(offset).map_or(length, |start| start.min(length));
+    misc::write_chars_as_charp(cdata, w_bytes, start)
+}
+
+/// `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
 fn must_be_string_of_zero_or_one(value: &[u8]) -> Result<(), PyError> {
-    if value.iter().any(|&c| c > 1) {
-        return Err(PyError::value_error(
-            "an array of _Bool can only contain \\x00 or \\x01",
-        ));
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] > 1 {
+            return Err(unsafe { PyError::from_exc_object(bool_array_not_zero_or_one()) });
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -785,14 +798,10 @@ unsafe fn prepare_pointer_call_argument(
             // From a string, we add the null terminator.
             pyre_object::bytesobject::w_bytes_data(w_init).len() as i64 + 1
         } else if pyre_object::unicodeobject::is_str(w_init) {
-            let value = pyre_object::w_str_get_wtf8(w_init);
-            let n: i64 = if item.size == 2 {
-                value
-                    .code_points()
-                    .map(|p| if p.to_u32() > 0xFFFF { 2 } else { 1 })
-                    .sum()
+            let n = if item.size == 2 {
+                super::wchar_helper::utf8_size_as_char16(pyre_object::w_str_get_wtf8(w_init))
             } else {
-                value.code_points().count() as i64
+                pyre_object::unicodeobject::w_str_len(w_init) as i64
             };
             n + 1
         } else if ct.has(ctypeobj::CTypeFlags::FILE_PTR) {
@@ -813,10 +822,9 @@ unsafe fn prepare_pointer_call_argument(
     } else {
         return Ok(MUSTFREE_NOTHING);
     };
-    let datasize = length
-        .checked_mul(itemsize)
-        .filter(|&n| n >= 0)
-        .ok_or_else(|| PyError::overflow_error("array size would overflow a ssize_t"))?;
+    let Some(datasize) = length.checked_mul(itemsize) else {
+        return Err(unsafe { PyError::from_exc_object(array_size_overflow()) });
+    };
     let init_roots = pyre_object::gc_roots::push_roots();
     let init_slot = init_roots.base();
     let _ = init_roots.pin_root(w_init);
@@ -854,14 +862,19 @@ majit_rlib::rffi::llexternal!(
     majit_rlib::rffi::INT
 );
 
-unsafe extern "C" {
+majit_rlib::rffi::llexternal!(
     #[cfg_attr(windows, link_name = "_dup")]
-    #[cfg_attr(not(windows), link_name = "dup")]
-    fn rffi_dup(fd: c_int) -> c_int;
+    pub rffi_dup = "dup",
+    [majit_rlib::rffi::INT],
+    majit_rlib::rffi::INT,
+    save_err = majit_rlib::rffi::RFFI_SAVE_ERRNO
+);
+majit_rlib::rffi::llexternal!(
     #[cfg_attr(windows, link_name = "_close")]
-    #[cfg_attr(not(windows), link_name = "close")]
-    fn rffi_close(fd: c_int) -> c_int;
-}
+    pub rffi_close = "close",
+    [majit_rlib::rffi::INT],
+    majit_rlib::rffi::INT
+);
 
 /// The slot `W_IOBase.cffi_fileobj` is here: the address `fdopen` returned,
 /// as an ordinary integer.
@@ -881,6 +894,23 @@ fn lock_open_files() -> std::sync::MutexGuard<'static, HashSet<usize>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The set and its lock are host library objects with no graph to look
+/// inside, so each use of them is one opaque call.
+#[majit_macros::dont_look_inside]
+pub(crate) fn open_files_contains(address: usize) -> bool {
+    lock_open_files().contains(&address)
+}
+
+#[majit_macros::dont_look_inside]
+pub(crate) fn open_files_add(address: usize) {
+    lock_open_files().insert(address);
+}
+
+#[majit_macros::dont_look_inside]
+pub(crate) fn open_files_remove(address: usize) {
+    lock_open_files().remove(&address);
+}
+
 /// The C `FILE` this stream already holds, if it holds one this module made.
 fn held_file(w_fileobj: PyObjectRef) -> Option<usize> {
     let w_held = pyre_interpreter::baseobjspace::getdictvalue_native(w_fileobj, CFFI_FILEOBJ_SLOT)?;
@@ -888,7 +918,11 @@ fn held_file(w_fileobj: PyObjectRef) -> Option<usize> {
         return None;
     }
     let address = unsafe { pyre_object::intobject::w_int_get_value(w_held) } as usize;
-    lock_open_files().contains(&address).then_some(address)
+    if open_files_contains(address) {
+        Some(address)
+    } else {
+        None
+    }
 }
 
 /// `W_CTypePointer.prepare_file` — a stream answers with the C `FILE` over
@@ -921,20 +955,30 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
     if fd < 0 {
         return Err(PyError::value_error("file has no OS file descriptor"));
     }
-    let w_mode = pyre_interpreter::baseobjspace::getattr_str(roots.get(file_slot), "mode")?;
-    let mode_slot = fd_slot + 1;
-    let _ = roots.pin_root(w_mode);
-    let mode = pyre_interpreter::baseobjspace::text_w(roots.get(mode_slot))?;
-    let mode = CString::new(mode.as_bytes())
-        .map_err(|_| PyError::value_error("embedded null character"))?;
-
     // `os.dup` — the C `FILE` gets a descriptor of its own, so closing either
     // side leaves the other usable.
     let fd = unsafe { rffi_dup(fd as c_int) };
     if fd < 0 {
-        return Err(PyError::os_error_with_errno(errno(), "dup failed"));
+        return Err(PyError::os_error_with_errno(
+            majit_rlib::rposix::get_saved_errno(),
+            "dup failed",
+        ));
     }
-    let llf = unsafe { rffi_fdopen(fd, mode.as_ptr() as majit_rlib::rffi::CCHARP) };
+    let w_mode = pyre_interpreter::baseobjspace::getattr_str(roots.get(file_slot), "mode")?;
+    let mode_slot = fd_slot + 1;
+    let _ = roots.pin_root(w_mode);
+    let mode = pyre_interpreter::baseobjspace::text_w(roots.get(mode_slot))?;
+    let ll_mode = match majit_rlib::rffi::str2charp(mode.as_bytes(), true) {
+        Ok(ll_mode) => ll_mode,
+        Err(e) => {
+            return Err(pyre_interpreter::error::get_converted_unexpected_exception(
+                pyre_object::PY_NULL,
+                &e,
+            ));
+        }
+    };
+    let llf = unsafe { rffi_fdopen(fd, ll_mode) };
+    unsafe { majit_rlib::rffi::free_charp(ll_mode, true) };
     if llf.is_null() {
         let saved = majit_rlib::rposix::get_saved_errno();
         unsafe { rffi_close(fd) };
@@ -943,7 +987,7 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
     unsafe { rffi_setbuf(llf, std::ptr::null_mut()) };
 
     let address = llf as usize;
-    lock_open_files().insert(address);
+    open_files_add(address);
     let handle_slot = mode_slot + 1;
     let _ = roots.pin_root(pyre_object::w_int_new(address as i64));
     pyre_interpreter::baseobjspace::setdictvalue(
@@ -960,16 +1004,11 @@ pub fn close_cffi_fileobj(mut w_fileobj: PyObjectRef) {
     let Some(address) = pyre_object::with_roots!(w_fileobj => held_file(w_fileobj)) else {
         return;
     };
-    lock_open_files().remove(&address);
+    open_files_remove(address);
     let _ = pyre_interpreter::baseobjspace::setdictvalue(
         w_fileobj,
         CFFI_FILEOBJ_SLOT,
         pyre_object::w_none(),
     );
     unsafe { rffi_fclose(address as FILEP) };
-}
-
-/// `rposix.get_saved_errno()`.
-fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }

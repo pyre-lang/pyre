@@ -441,8 +441,9 @@ pub fn ll_vec_newlist_hint_i(lengthhint: usize) -> Vec<usize> {
 
 /// `lltypesystem/rlist.py ll_newlist`: `length` slots. Each slot is zero
 /// until the caller writes it, and `length` is already the list length.
-/// No `newlist(length)` oopspec: the result is a raw `Vec` header (kind
-/// int), and that rewrite emits GC `new_array_clear` into a ref bank.
+/// The oopspec takes `_handle_raw_resizable_list_call`, which leaves an
+/// integer buffer unfilled, as `opimpl_newlist` does.
+#[majit_macros::oopspec("newlist(length)")]
 pub fn ll_vec_newlist_i(length: usize) -> Vec<usize> {
     let mut l = Vec::with_capacity(length);
     unsafe {
@@ -1014,8 +1015,9 @@ pub fn ll_vec_newemptylist_r() -> Vec<GCREF> {
 
 /// `lltypesystem/rlist.py ll_newlist`: `length` slots. Each slot is null
 /// until the caller writes it, and `length` is already the list length.
-/// No `newlist(length)` oopspec: the result is a raw `Vec` header (kind
-/// int), and that rewrite emits GC `new_array_clear` into a ref bank.
+/// The oopspec takes `_handle_raw_resizable_list_call`, which allocates a
+/// pointer buffer zero-filled (`opimpl_newlist`, `is_array_of_pointers`).
+#[majit_macros::oopspec("newlist(length)")]
 pub fn ll_vec_newlist_r(length: usize) -> Vec<GCREF> {
     let mut l = Vec::with_capacity(length);
     unsafe {
@@ -1594,8 +1596,9 @@ pub fn ll_vec_newemptylist_f() -> Vec<f64> {
 
 /// `lltypesystem/rlist.py ll_newlist`: `length` slots. Each slot is `0.0`
 /// until the caller writes it, and `length` is already the list length.
-/// No `newlist(length)` oopspec: the result is a raw `Vec` header (kind
-/// int), and that rewrite emits GC `new_array_clear` into a ref bank.
+/// The oopspec takes `_handle_raw_resizable_list_call`, which leaves a
+/// float buffer unfilled, as `opimpl_newlist` does.
+#[majit_macros::oopspec("newlist(length)")]
 pub fn ll_vec_newlist_f(length: usize) -> Vec<f64> {
     let mut l = Vec::with_capacity(length);
     unsafe {

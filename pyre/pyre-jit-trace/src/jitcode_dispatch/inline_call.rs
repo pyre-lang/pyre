@@ -4104,6 +4104,33 @@ pub(crate) fn summarize_body_blockers_resume_fnaddr(
     )
 }
 
+/// [`summarize_body_blockers_resume`] with the body's descr pool, which a
+/// `switch` reads its targets from.
+#[cfg(test)]
+pub(crate) fn summarize_body_blockers_resume_in(
+    resume_pc: usize,
+    code: &[u8],
+    num_regs_i: usize,
+    constants_i: &[i64],
+    descr_refs: &[DescrRef],
+) -> DescentBlockerSummary {
+    summarize_body_blockers_from(
+        Some(resume_pc),
+        code,
+        num_regs_i,
+        constants_i,
+        |_, _, _| None,
+        &mut |_, _| true,
+        &mut |_| false,
+        &mut |index| switch_targets_for_body(descr_refs, index),
+        &[],
+        &mut |_| None,
+        descr_refs,
+        HelperResumeScan::Cfg,
+        None,
+    )
+}
+
 /// [`summarize_body_blockers`] with the two hooks the diagnostic needs.
 ///
 /// `on_blocker` is told each blocker and whether an effect had been applied
@@ -4630,6 +4657,10 @@ fn summarize_body_blockers_from(
             promoted_i: promoted_i.clone(),
         };
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
+        // The resume pc can sit inside the arm a promoted value took. Which
+        // arm that is stays unknown here, so every arm is followed until the
+        // resume pc is reached; the ops walked on the way report no blocker.
+        let before_resume = resume_pc.is_some() && !resumed;
         // `handle_exception_in_frame` (`blackhole.py`) jumps to the
         // `catch_exception` after a raising instruction. Cfg seeds that
         // edge from every raising predecessor; remaining-body
@@ -4736,7 +4767,9 @@ fn summarize_body_blockers_from(
                             }
                         }
                         Some(false) => push!(points, work, d.next_pc, state),
-                        None if goto_if_promoted_eq_unknown(code, &d, &known_i, &promoted_i) => {
+                        None if !before_resume
+                            && goto_if_promoted_eq_unknown(code, &d, &known_i, &promoted_i) =>
+                        {
                             // Promoted-unknown eq/ne: do not OR-join both
                             // successors. Tracing records one arm after
                             // `implement_guard_value`.
@@ -4792,7 +4825,7 @@ fn summarize_body_blockers_from(
                         }
                         None => {}
                     }
-                } else if disc_promoted {
+                } else if disc_promoted && !before_resume {
                     if !fallthrough_unreachable {
                         push!(points, work, d.next_pc, state);
                     }
