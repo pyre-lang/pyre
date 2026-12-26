@@ -8973,9 +8973,7 @@ fn init_callbacks() {
             },
             drain_backend_jit_exc: crate::call_jit::drain_backend_jit_exc,
             walk_writer_jitcode_code_roots: |visitor| {
-                if let Some(writer) = crate::jit::codewriter::CodeWriter::existing() {
-                    writer.callcontrol().walk_jitcode_code_roots(visitor);
-                }
+                crate::jit::codewriter::CodeWriter::walk_jitcode_code_roots(visitor);
             },
         }));
         callbacks::init(cb);

@@ -9052,43 +9052,66 @@ impl CodeWriter {
     /// is live.
     #[allow(clippy::mut_from_ref)]
     pub fn callcontrol(&self) -> &mut super::call::CallControl {
-        // SAFETY: `CodeWriter` is only accessed via `instance()` which
-        // returns a thread-local reference; all callers execute on the
-        // owning thread.
+        // SAFETY: the one shared writer is reached through the guard of
+        // `instance()`, so every caller executes on the thread that holds it.
         unsafe { &mut *self.callcontrol.get() }
     }
 
-    /// Access the process-wide single `CodeWriter` — analog of the
-    /// single `codewriter` owned by `warmspot.py:245-281` for the
-    /// lifetime of the JIT.
+    /// The one `CodeWriter` of the process (`warmspot.py` `self.codewriter`),
+    /// held until the guard drops.
     ///
-    /// Implemented as a per-thread singleton: pyre's JIT currently runs
-    /// one interpreter per thread and function pointers in `Self` are
-    /// `Sync`, so a thread-local provides the RPython "one CodeWriter
-    /// per warmspot" invariant without a global lock.
-    pub fn instance() -> &'static CodeWriter {
-        with_codewriter_slot(|cell| {
-            let cw = cell.get_or_init(CodeWriter::new);
-            unsafe { &*(cw as *const CodeWriter) }
-        })
+    /// RPython runs `make_jitcodes` before any thread starts. Here a graph is
+    /// compiled when it is first traced, so a thread keeps the writer for one
+    /// whole compilation, and takes it again inside that. The lock comes
+    /// before those of `ASSEMBLER_STATE` and the trace-side staticdata.
+    pub fn instance() -> parking_lot::ReentrantMutexGuard<'static, CodeWriter> {
+        // `new` allocates no GC object, so a thread that waits for it does not
+        // hold up a collection.
+        lock_codewriter(INSTANCE.get_or_init(|| parking_lot::ReentrantMutex::new(Self::new())))
     }
 
-    /// The codewriter when this thread has already built one.
+    /// [`Self::instance`] when some thread has already built the writer.
     ///
     /// `instance` decodes the build-time liveness stream inside
     /// `Assembler::resuming_build_time_liveness`. The frame-shape gate runs
     /// on every Python call, including a process that never traces, so it
     /// must not be what constructs the writer.
-    pub fn existing() -> Option<&'static CodeWriter> {
-        with_codewriter_slot(|cell| cell.get().map(|cw| unsafe { &*(cw as *const CodeWriter) }))
+    pub fn existing() -> Option<parking_lot::ReentrantMutexGuard<'static, CodeWriter>> {
+        INSTANCE.get().map(lock_codewriter)
+    }
+
+    /// [`super::call::CallControl::walk_jitcode_code_roots`] on the one writer,
+    /// for a collection. The thread that compiles can be the one collecting,
+    /// or stopped at a safepoint with the lock held, so this takes no lock.
+    pub fn walk_jitcode_code_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+        if let Some(writer) = INSTANCE.get() {
+            // SAFETY: no other thread runs during a collection, and the
+            // compiling thread holds no `callcontrol()` borrow across an
+            // allocation.
+            unsafe { &*writer.data_ptr() }
+                .callcontrol()
+                .walk_jitcode_code_roots(visitor);
+        }
     }
 }
 
-fn with_codewriter_slot<R>(f: impl FnOnce(&std::cell::OnceCell<CodeWriter>) -> R) -> R {
-    static INSTANCE: majit_gc::rgil::GilCell<std::cell::OnceCell<CodeWriter>> =
-        majit_gc::rgil::GilCell::new(std::cell::OnceCell::new());
-    // SAFETY: `GilCell::get` verifies the GIL ownership contract.
-    f(unsafe { &*INSTANCE.get() })
+static INSTANCE: std::sync::OnceLock<parking_lot::ReentrantMutex<CodeWriter>> =
+    std::sync::OnceLock::new();
+
+// SAFETY: the raw pointers in `CallControl` are keys and code objects pinned
+// for the life of the process; nothing in the writer belongs to one thread.
+unsafe impl Send for CodeWriter {}
+
+/// Compiling allocates, so its holder can stop at a safepoint. A waiter
+/// therefore leaves the running mutators, and the GIL, while it blocks.
+fn lock_codewriter(
+    writer: &'static parking_lot::ReentrantMutex<CodeWriter>,
+) -> parking_lot::ReentrantMutexGuard<'static, CodeWriter> {
+    if let Some(guard) = writer.try_lock() {
+        return guard;
+    }
+    let _blocked = majit_gc::gc_sync::before_external_block();
+    writer.lock()
 }
 
 /// Upper bound on the constant-pool slots one code-object constant can
@@ -20502,13 +20525,14 @@ fn function_entry_green_pc(code: &CodeObject) -> Option<usize> {
 /// installed result. A false result declines the portal and leaves execution
 /// in the interpreter.
 pub fn register_portal_jitdriver(code: &pyre_interpreter::CodeObject, w_code: *const ()) -> bool {
-    let writer = CodeWriter::instance();
     let code_ptr = code as *const pyre_interpreter::CodeObject;
-    // Nursery `PyCode`: pin across the compiled-arc lookup / stamp /
-    // `get_jitcode` (`gctransform/shadowstack.py` `push_roots`).
+    // Nursery `PyCode`: pin across the wait for the writer, the compiled-arc
+    // lookup / stamp / `get_jitcode` (`gctransform/shadowstack.py`
+    // `push_roots`).
     let roots = pyre_object::gc_roots::push_roots();
     let w_slot = roots.base();
     let _ = roots.pin_root(w_code as pyre_object::PyObjectRef);
+    let writer = CodeWriter::instance();
     // `call.py get_jitcode` / `self.jitcodes[graph]` after the one
     // `codewriter.py make_jitcodes` drain. RPython runs that drain once at
     // warmspot; a later `compile_and_run_once` of the same portal only looks
@@ -20687,11 +20711,12 @@ pub fn compile_jitcode_for_callee(
     code: &pyre_interpreter::CodeObject,
     w_code: *const (),
 ) -> Vec<std::sync::Arc<PyJitCode>> {
-    let writer = CodeWriter::instance();
-    // Nursery `PyCode`: pin across `get_jitcode` (`gctransform/shadowstack.py`).
+    // Nursery `PyCode`: pin across the wait for the writer and `get_jitcode`
+    // (`gctransform/shadowstack.py`).
     let roots = pyre_object::gc_roots::push_roots();
     let w_slot = roots.base();
     let _ = roots.pin_root(w_code as pyre_object::PyObjectRef);
+    let writer = CodeWriter::instance();
     // call.py `get_jitcode(graph)` — insert skeleton if missing and
     // queue the graph for the drain. Stamp `payload.w_code` at enqueue
     // from the wrapper the caller already holds.
@@ -20752,7 +20777,10 @@ fn compile_jitcode_via_raw_code(
         "ensure_trace_jitcode_for_w_code: w_code's embedded code pointer must match raw_code",
     );
     let code = unsafe { &*raw_code };
-    if let Some(existing) = CodeWriter::instance()
+    let writer = CodeWriter::instance();
+    // Waiting for the writer can collect.
+    let w_code = roots.get(w_slot) as *const ();
+    if let Some(existing) = writer
         .callcontrol()
         .find_compiled_jitcode_arc(code as *const _)
     {
@@ -20762,14 +20790,14 @@ fn compile_jitcode_via_raw_code(
 
     // Stamp the owner PyCode on the skeleton at `get_jitcode` enqueue,
     // before the drain.
-    let _ = CodeWriter::instance()
+    let _ = writer
         .callcontrol()
         .get_jitcode(code, roots.get(w_slot) as *const ());
     let drained = compile_jitcode_for_callee(code, roots.get(w_slot) as *const ());
     if !drained.is_empty() {
         pyre_jit_trace::state::install_jitcodes(drained);
     }
-    let found = CodeWriter::instance()
+    let found = writer
         .callcontrol()
         .find_compiled_jitcode_arc(code as *const _);
     drop(roots);
@@ -20955,6 +20983,29 @@ mod tests {
         );
         let ticker = super::action_ticker_word_descr();
         assert!(!Arc::ptr_eq(&a, &ticker));
+    }
+
+    /// The thread that holds the writer needs the GIL to go on, so a thread
+    /// waiting for the writer must not keep it.
+    #[test]
+    fn waiting_for_the_writer_releases_the_gil() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let held = CodeWriter::instance();
+        let (about_to_wait, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _test_gil = crate::TestGilGuard::acquire();
+            about_to_wait.send(()).unwrap();
+            drop(CodeWriter::instance());
+        });
+        {
+            let _blocked = majit_gc::gc_sync::before_external_block();
+            waiting.recv().unwrap();
+            // Rejoining takes the GIL the waiter holds until it blocks.
+        }
+        assert!(!waiter.is_finished());
+        drop(held);
+        let _blocked = majit_gc::gc_sync::before_external_block();
+        waiter.join().unwrap();
     }
 
     #[test]
