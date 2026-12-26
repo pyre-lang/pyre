@@ -1,7 +1,8 @@
-# pyre-check: max-pypy-ratio=30
-# Readings 7.8x-18.8x (Linux 7.8x-18.3x, macOS 11.9x-16.0x; Windows 33.4x
-# once); the floor, a fourth of the ceiling, sits under the fastest. pypy exec
-# is ~0.05s, so the reading moves with it.
+# pyre-check: max-pypy-ratio=18
+# Readings on dynasm and cranelift since #2931, which took pyre from about
+# 0.42s to 0.28s here: Linux 5.1x-12.6x, macOS 7.4x-10.5x. The floor, a fourth
+# of the ceiling, sits under the fastest. pypy exec is ~0.05s, so the reading
+# moves with it.
 # A list item stored just before an `append` that grows the list.
 #
 # `lst[k] = v` stays a lazy SETARRAYITEM_GC in the optimizer, and the
