@@ -2216,11 +2216,16 @@ impl Drop for ActiveStandardVirtualizable {
     }
 }
 
-/// `abort/` and `abort/>r` both bail the trace out. The ref-result form
-/// is what the assembler emits when the unsupported op still owns an SSA
-/// result (`insns.rs` `BC_ABORT_RESULT_R`).
+/// `abort/`, `abort/>r` and `abort/>i` all bail the trace out. The result
+/// forms are what the assembler emits when the unsupported op still owns an
+/// SSA result (`insns.rs` `BC_ABORT_RESULT_R`, `BC_ABORT_RESULT_I`).
 fn trace_abort_bytecode(bytecode: u8) -> bool {
-    bytecode == jitcode::insns::BC_ABORT || bytecode == jitcode::insns::BC_ABORT_RESULT_R
+    matches!(
+        bytecode,
+        jitcode::insns::BC_ABORT
+            | jitcode::insns::BC_ABORT_RESULT_R
+            | jitcode::insns::BC_ABORT_RESULT_I
+    )
 }
 
 impl<'mi, S, R> JitCodeMachine<'mi, S, R>
@@ -6738,28 +6743,6 @@ where
     S: JitCodeSym,
     R: JitCodeRuntime,
 {
-    trace_jitcode_from_merge_point_in_framestack(
-        ctx, frames, sym, jitcode, header_pc, runtime, green_args, red_args,
-    )
-}
-
-/// `MetaInterp._interpret` keeps every inline frame on the metainterpreter.
-/// A residual can collect after invalidating the heap cache, so its caller's
-/// register boxes must remain reachable through that same owner.
-pub fn trace_jitcode_from_merge_point_in_framestack<S, R>(
-    ctx: &mut TraceCtx,
-    frames: &mut MIFrameStack,
-    sym: &mut S,
-    jitcode: &JitCode,
-    header_pc: usize,
-    runtime: &R,
-    green_args: &[(JitArgKind, i64)],
-    red_args: &[(JitArgKind, OpRef, i64)],
-) -> TraceAction
-where
-    S: JitCodeSym,
-    R: JitCodeRuntime,
-{
     if refuse_reachable_symbolic_residuals(jitcode) {
         return TraceAction::Abort;
     }
@@ -6783,6 +6766,9 @@ where
     let action = machine.run_to_end(ctx, sym, runtime);
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
+    // `_create_segmented_trace_and_blackhole` raises `SwitchToBlackhole` as
+    // well: it is "at a really arbitrary place", so its frames are finished
+    // in the blackhole like those of any other cancelled walk.
     publish_walk_abort_handoff_from_frames(ctx, &action, frames, last_exc_value);
     action
 }
@@ -7506,10 +7492,13 @@ mod tests {
     }
 
     #[test]
-    fn ref_result_abort_bails_the_trace_like_abort() {
+    fn result_aborts_bail_the_trace_like_abort() {
         let _test_gil = crate::test_gil();
         assert!(super::trace_abort_bytecode(
             majit_jitcode::insns::BC_ABORT_RESULT_R
+        ));
+        assert!(super::trace_abort_bytecode(
+            majit_jitcode::insns::BC_ABORT_RESULT_I
         ));
         assert!(super::trace_abort_bytecode(majit_jitcode::insns::BC_ABORT));
         assert!(!super::trace_abort_bytecode(
@@ -9668,7 +9657,7 @@ mod tests {
         let jitcode = builder.finish();
         let action = meta
             .with_trace_ctx_and_framestack(|ctx, frames, _, _, _, _, _, _| {
-                trace_jitcode_from_merge_point_in_framestack(
+                trace_jitcode_from_merge_point(
                     ctx,
                     frames,
                     &mut sym,
@@ -9743,7 +9732,7 @@ mod tests {
             let reds = [(JitArgKind::Ref, string_box, string)];
             let action = if from_merge_point {
                 let mut standalone = StandaloneFrameStack::new();
-                trace_jitcode_from_merge_point_in_framestack(
+                trace_jitcode_from_merge_point(
                     &mut ctx,
                     &mut standalone.frames,
                     &mut sym,

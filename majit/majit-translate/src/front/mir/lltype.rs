@@ -21824,6 +21824,13 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     {
         return frame_anchor::JIT_FRAME_PTR_FIELD.to_string();
     }
+    // `FrameBox` is the `PyFrame` instance (`pyframe.py` `PyFrame.run`
+    // keeps `self`), so a field that holds one is that pointer. The host
+    // handle's own size would lay it out as an inline struct the GC does
+    // not trace.
+    if frame_box::erased_tyref_lowering(ty, llbc).is_some() {
+        return frame_anchor::JIT_FRAME_PTR_FIELD.to_string();
+    }
     // A borrow of a fieldless enum is the tag word
     // (`tyref_to_value_type` / `tyref_is_borrowed_fieldless_enum_free`).
     // Spell it as the discriminant scalar before the reference arm, which

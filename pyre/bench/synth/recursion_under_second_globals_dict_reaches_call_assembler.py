@@ -19,7 +19,18 @@
 # cranelift and wasm then record three loops, 17 bridges and 3993 guard
 # failures. PyPy records one loop for these two namespaces (five bridges
 # in the measured oracle).
+#
+# decay=0 so a 200-tick guard window cannot straddle a 32-minor JitCounter
+# decay: with the decay on, 16 KiB more nursery moves wasm between 1277 and
+# 1285 guard failures.
 import types
+
+try:
+    import pypyjit
+except ImportError:
+    pass
+else:
+    pypyjit.set_param("decay=0")
 
 SRC = """
 def fib(n):

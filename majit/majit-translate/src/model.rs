@@ -297,6 +297,24 @@ pub struct ResultBranchPayloads {
 pub struct CallTargetDecl {
     pub id: u64,
     pub identity: GraphIdentity,
+    pub call_abi: CallSiteAbi,
+}
+
+/// What one direct call passes and takes back where the declared Rust
+/// signature does not say it.
+///
+/// `call.py CallControl.getcalldescr` compares the call op with the callee's
+/// `FUNC`. A callee whose body has no graph has no `FUNC` of its own, so the
+/// front end records what it made of the call on the call itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct CallSiteAbi {
+    /// The call takes the `Ok` payload back and leaves on `LastException`
+    /// (`exceptiontransform.py ExceptionTransformer.create_exception_handling`,
+    /// `graph.exceptiontransformed`).
+    pub exceptiontransformed: bool,
+    /// Source arguments passed as the `MutRef<T>` cell of an exclusive
+    /// borrow, in ascending order.
+    pub cell_args: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -573,7 +591,11 @@ impl CallTarget {
         match &mut self {
             CallTarget::Method { fun_decl_id, .. }
             | CallTarget::FunctionPath { fun_decl_id, .. } => {
-                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl { id, identity }));
+                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl {
+                    id,
+                    identity,
+                    call_abi: CallSiteAbi::default(),
+                }));
             }
             _ => {}
         }
@@ -594,6 +616,31 @@ impl CallTarget {
         }
     }
 
+    /// What this call passes and takes back. The default for a callee no
+    /// FunDecl was stamped on.
+    pub fn call_abi(&self) -> CallSiteAbi {
+        match self {
+            CallTarget::Method { fun_decl_id, .. }
+            | CallTarget::FunctionPath { fun_decl_id, .. } => fun_decl_id
+                .as_ref()
+                .map(|decl| decl.call_abi.clone())
+                .unwrap_or_default(),
+            _ => CallSiteAbi::default(),
+        }
+    }
+
+    /// Mutable [`Self::call_abi`]. `None` for a callee no FunDecl was
+    /// stamped on.
+    pub fn call_abi_mut(&mut self) -> Option<&mut CallSiteAbi> {
+        match self {
+            CallTarget::Method { fun_decl_id, .. }
+            | CallTarget::FunctionPath { fun_decl_id, .. } => fun_decl_id
+                .as_mut()
+                .map(|decl| &mut std::sync::Arc::make_mut(decl).call_abi),
+            _ => None,
+        }
+    }
+
     /// Stamp `identity.decl` onto this callee (`FunctionDesc.cachedgraph`).
     pub fn with_graph_identity(mut self, identity: GraphIdentity) -> Self {
         let Some(id) = identity.decl else {
@@ -602,7 +649,11 @@ impl CallTarget {
         match &mut self {
             CallTarget::Method { fun_decl_id, .. }
             | CallTarget::FunctionPath { fun_decl_id, .. } => {
-                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl { id, identity }));
+                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl {
+                    id,
+                    identity,
+                    call_abi: CallSiteAbi::default(),
+                }));
             }
             _ => {}
         }

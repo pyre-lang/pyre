@@ -13,6 +13,7 @@
 //! source parameter. Rust source parameter count is not compared to the ABI
 //! string.
 
+use crate::front::mir::frame_box::is_frame_box_path;
 use crate::model::{LoweredSignature, SourceParamSlot};
 use crate::pipeline::{SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape};
 
@@ -178,6 +179,11 @@ pub enum ResultConversion {
     /// holds identity and does not drop that ref. Do not clone (a second
     /// strong ref the cache never reclaims) and do not `from_raw` here.
     ArcHandle,
+    /// `FrameBox` as the `PyFrame` it lowers to
+    /// (`front::mir::frame_box`). `baseobjspace.py` `createframe` returns
+    /// the frame itself; the adapter releases the host handle with
+    /// `FrameBox::into_instance`.
+    FrameInstance,
     /// Fat slice/`str`/`Wtf8` return: the data pointer is the result word;
     /// length is stored through the trailing `ret_len_slot` (`rvec.py`
     /// `ll_slice_len_slot_store`, `majit-macros` pair return).
@@ -483,7 +489,7 @@ fn is_owned_heap_adt(ty: &TyShape) -> bool {
 
 /// Record/struct ADT that `RecordRepr` mallocs. Option/Result/list/STR/Arc
 /// have their own conversions; a `Box`/`Mutex` return is not a GC shell.
-fn is_record_adt(ty: &TyShape) -> bool {
+pub(crate) fn is_record_adt(ty: &TyShape) -> bool {
     match ty {
         TyShape::Adt { path, .. }
             if path != OPTION_PATH
@@ -541,6 +547,11 @@ pub fn record_result_is_drop_unowned(ty: &TyShape) -> bool {
         TyShape::Adt { path, .. } if is_record_adt(ty) => drop_unowned_record_leaf(adt_leaf(path)),
         _ => false,
     }
+}
+
+/// The host handle a lowered graph holds as the `PyFrame` pointer.
+pub(crate) fn is_frame_box_adt(ty: &TyShape) -> bool {
+    matches!(ty, TyShape::Adt { path, .. } if is_frame_box_path(path))
 }
 
 /// Record argument whose native `Drop` would free storage the GC shell still
@@ -895,6 +906,11 @@ fn rtyped_instance(ty: &TyShape, shape: RtypedShape) -> Result<ResultConversion,
 /// Payload of an interned Option/Result/tuple. Uses the payload's own
 /// representation, not the outer calldescr class (the shell is a GCREF).
 fn classify_rtyped_payload(ty: &TyShape) -> Result<ResultConversion, &'static str> {
+    // `ResultConversion::FrameInstance` hands a frame back only as the whole
+    // result. No shell field carries one.
+    if is_frame_box_adt(ty) {
+        return Err("ret-shape");
+    }
     if let Some(inner) = option_inner(ty) {
         if is_option_niche_payload(inner) {
             return Ok(ResultConversion::OptionNiche);
@@ -1964,6 +1980,7 @@ fn result_abi_char(result: &ResultConversion) -> char {
         | ResultConversion::VecHeader
         | ResultConversion::StringToStr { .. }
         | ResultConversion::ArcHandle
+        | ResultConversion::FrameInstance
         | ResultConversion::SliceOut { .. }
         | ResultConversion::FatDynOut
         | ResultConversion::RtypedInstance { .. } => 'w',
@@ -2099,6 +2116,9 @@ fn classify_result(ty: &TyShape, class: char) -> Result<ResultConversion, &'stat
         t if is_record_adt(t) && is_word_result_class(class) => {
             if record_result_is_drop_unowned(t) {
                 return Err("ret-shape");
+            }
+            if is_frame_box_adt(t) {
+                return Ok(ResultConversion::FrameInstance);
             }
             rtyped_instance(t, RtypedShape::Record)
         }
@@ -5429,6 +5449,43 @@ mod tests {
             }
         );
         assert_eq!(result_reject_detail(&ty), "aggregate");
+    }
+
+    /// `baseobjspace.py` `createframe` returns the `PyFrame`: a `FrameBox`
+    /// result is that pointer, never a record shell of the handle's fields.
+    #[test]
+    fn frame_box_result_is_the_frame_instance() {
+        let plan_for = |path: &str| {
+            plan_adapter(&target(
+                ">w",
+                decl(Vec::new(), adt_leaf_ty(path), false),
+                LoweredSignature {
+                    args: Vec::new(),
+                    result: 'r',
+                    exception_transformed: false,
+                    source_params: Some(Vec::new()),
+                },
+                false,
+            ))
+            .expect("plan")
+            .result
+        };
+        assert_eq!(
+            plan_for("pyre_interpreter::pyframe::FrameBox"),
+            ResultConversion::FrameInstance
+        );
+        assert!(matches!(
+            plan_for("other::FrameBox"),
+            ResultConversion::RtypedInstance { .. }
+        ));
+        let frame = || adt_leaf_ty("pyre_interpreter::pyframe::FrameBox");
+        let pyerror = adt_leaf_ty("pyre_interpreter::error::PyError");
+        for carrier in [
+            TyShape::adt("core::option::Option", vec![frame()]),
+            TyShape::adt("core::result::Result", vec![frame(), pyerror]),
+        ] {
+            assert_eq!(classify_result(&carrier, 'r'), Err("ret-shape"));
+        }
     }
 
     fn reject_drop_unowned_record(path: &str, intern_owner: &str) {

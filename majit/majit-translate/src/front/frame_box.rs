@@ -33,7 +33,7 @@ use super::{LowerError, defining_assign, type_decl_ref_adt_id};
 const LEAF: &str = "FrameBox";
 const PARENT: &str = "pyframe";
 
-pub(super) fn is_frame_box_path(path: &str) -> bool {
+pub(crate) fn is_frame_box_path(path: &str) -> bool {
     let Some((parent, leaf)) = path.rsplit_once("::") else {
         return false;
     };
@@ -371,6 +371,17 @@ mod tests {
         );
         let (llbc, ty) = named_struct_ty(&["pyframe", "FrameBox"]);
         assert_eq!(erased_tyref_lowering(&ty, &llbc), want);
+        assert_eq!(
+            super::super::lltype::tyref_to_field_layout_string(
+                &ty,
+                &llbc,
+                &Default::default(),
+                &Default::default(),
+                None,
+            ),
+            super::super::frame_anchor::JIT_FRAME_PTR_FIELD,
+            "a field that holds the handle is the frame pointer",
+        );
         let (llbc, ty) = named_struct_ty(&["other", "FrameBox"]);
         assert_eq!(erased_tyref_lowering(&ty, &llbc), None);
         let (llbc, ty) = named_struct_ty(&["pyre_interpreter", "pyframe", "FrameLocalsRoot"]);

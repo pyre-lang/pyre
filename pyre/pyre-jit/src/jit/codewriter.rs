@@ -7965,28 +7965,6 @@ fn filter_liveness_in_place(
                         .collect()
                 })
                 .unwrap_or_default();
-            // `get_list_of_active_boxes` (`pyjitpl.py`) reads the marker
-            // AFTER the call when `after_residual_call`. The surviving
-            // operand-stack slots live at `semantic_fallthrough_pc` (CALL
-            // pops args then pushes the result); the runtime inverts
-            // through `after_residual_fallthrough_py_pc` at that same
-            // coordinate. Call-entry slots would restore the popped args.
-            let after_call_frame_live: std::collections::BTreeSet<u16> = if after_residual_call {
-                pcdep_color_slots
-                    .get(pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(
-                        code, py_pc,
-                    ))
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter(|&&(b, _, _)| b == 1)
-                            .map(|&(_, color, _)| color)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                std::collections::BTreeSet::new()
-            };
             let forced_live: std::collections::BTreeSet<u16> = {
                 let mut s: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
                 // Portal red args (`interp_jit.py PyPyJitDriver.reds`
@@ -8045,15 +8023,13 @@ fn filter_liveness_in_place(
                 }
             } else if after_residual_call {
                 // Mid-opcode live-after (`jtransform.py handle_residual_call`
-                // then `liveness.py compute_liveness`). Opcode-start frame
-                // colors stay out; `get_list_of_active_boxes` names the
-                // call result and the portal reds stay force-alive
-                // (`liveness.py` extra `-live-` args). CALL's leftover
-                // operand-stack values (append / self) are frame-live at
-                // the fallthrough coordinate but SSA-backward-DEAD there;
-                // `after_call_frame_live` names them so the guard snapshot
-                // does not leave the slot `OpRef::NONE`.
-                for &idx in after_call_frame_live.union(&forced_live) {
+                // then `liveness.py compute_liveness`): what is read after
+                // the call and nothing else. `get_list_of_active_boxes`
+                // names the call result and the portal reds stay force-alive
+                // (`liveness.py` extra `-live-` args). A frame slot of some
+                // other PC can have no box here: the opcode's last call may
+                // sit on its exception edge, before any value was pushed.
+                for &idx in &forced_live {
                     if !pc_live_r.contains(&idx) {
                         pc_live_r.push(idx);
                     }
@@ -8189,7 +8165,7 @@ fn filter_liveness_in_place(
         // of one PC share the single `marker_pcdep[py_pc]` entry, and the
         // runtime inverts a resume color through the PC's own coloring.
         if after_residual_call {
-            // Trailing `-live-` colors are the fallthrough slots
+            // The frame resumes at the fallthrough slots
             // (`semantic_fallthrough_pc`); invert through that coloring,
             // not the CALL-entry map. Publish beside `marker_pcdep` so
             // CALL-entry inversion stays on the leading marker.
@@ -23142,12 +23118,12 @@ mod tests {
     }
 
     /// After a residual CALL, `get_list_of_active_boxes` (`pyjitpl.py`)
-    /// reads the trailing `-live-`. Frame-live leftover stack slots
-    /// (append/self plus the call result) sit at
-    /// `semantic_fallthrough_pc`; SSA-backward liveness keeps only the
-    /// result. Re-add the fallthrough colors, not the call-entry ones.
+    /// reads the trailing `-live-`, which holds what backward liveness
+    /// (`liveness.py`) found plus the call result. The frame slots of the
+    /// fallthrough PC and of the call entry are not read there; a color
+    /// among them may have no box yet.
     #[test]
-    fn filter_liveness_after_call_readds_fallthrough_stack_colors() {
+    fn filter_liveness_after_call_adds_the_result_and_no_frame_slot() {
         let code = compile_exec("a(next(it))\n").expect("source must compile");
         let live_vars = pyre_jit_trace::state::liveness_for(&code as *const _);
         let mut scan_state = pyre_interpreter::OpArgState::default();
@@ -23219,23 +23195,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            refs.is_superset(&std::collections::BTreeSet::from([10, 11, 12])),
-            "after-call Ref bank must name fallthrough stack colors, got {refs:?}"
-        );
-        assert!(
-            refs.is_disjoint(&std::collections::BTreeSet::from([1, 2, 3, 4, 5])),
-            "after-call Ref bank must not restore call-entry extra slots, got {refs:?}"
+        assert_eq!(
+            refs,
+            std::collections::BTreeSet::from([12]),
+            "only the call result is live after the call"
         );
         let after_map: std::collections::BTreeSet<(u8, u16, u16)> =
             after_call_pcdep[call_pc].iter().copied().collect();
         assert!(
-            after_map.is_superset(&std::collections::BTreeSet::from([
-                (1, 10, 0),
-                (1, 11, 1),
-                (1, 12, 2),
-            ])),
-            "after-call pcdep must invert through fallthrough slots, got {after_map:?}"
+            after_map.contains(&(1, 12, 2)),
+            "after-call pcdep must invert the result through the fallthrough slots, got {after_map:?}"
         );
         assert!(
             after_map
@@ -24128,6 +24097,10 @@ mod tests {
     #[test]
     fn jump_absolute_reads_getcode_and_is_being_profiled_before_loop_header() {
         let _test_gil = crate::TestGilGuard::acquire();
+        // `emit_jump_absolute_tick` omits the tick while neither word is
+        // published.
+        let _flag = pyre_interpreter::executioncontext::SpaceActionFlag::new();
+        majit_ir::eval_breaker_word::publish_addr();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );

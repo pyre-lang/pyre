@@ -543,6 +543,11 @@ impl<'a> Lowering<'a> {
         if self.tyref_scalar_flexible_gcarray_item(dest_ty).is_some() {
             return None;
         }
+        if let Some(cast) = self.struct_item_gcarray_ptr_null_cast(dest_ty) {
+            let bb_id = self.emit_bb(mir_bb);
+            let res = self.graph.push_niche_null(bb_id, Some(&cast));
+            return Some((bb_id, res));
+        }
         let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves) else {
             return None;
         };
@@ -672,6 +677,30 @@ impl<'a> Lowering<'a> {
         (majit_ir::descr::is_object_gcarray_items_block(&root)
             || type_spelling_is_fixed_object_array(&root))
         .then_some((root.clone(), ValueType::Ref(Some(root))))
+    }
+
+    /// Dest restore of `null_mut()` / `null()` whose dest is a declared
+    /// GcArray wrapper of an inlined non-GC struct (`rordereddict.py`
+    /// `DICTENTRYARRAY`). `lltype.nullptr(DICTENTRYARRAY)` is
+    /// `SomePtr(GcArray(DICTENTRY))`, the annotation `project_cast_root`
+    /// gives this root and the live array carries. The wrapper is not a
+    /// class, so a spelled `ptr_null_constant` of it is a classdef-less
+    /// Instance, which absorbs that pointer at the join.
+    fn struct_item_gcarray_ptr_null_cast(&self, dest_ty: &TyRef) -> Option<(String, ValueType)> {
+        if !tyref_is_raw_pointer(dest_ty, self.llbc) {
+            return None;
+        }
+        let root = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves)?;
+        let (_, items_ty) =
+            crate::annotator::bookkeeper::gcarray_wrapper_items_field(&root, self.struct_fields)?;
+        let (item, 0) = shaped_array_parts(&items_ty)? else {
+            return None;
+        };
+        crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(
+            self.struct_fields?,
+            item,
+        )
+        .then(|| (root.clone(), ValueType::Ref(Some(root))))
     }
 
     /// `core::ptr::null_mut` / `null` whose dest is a declared two-field

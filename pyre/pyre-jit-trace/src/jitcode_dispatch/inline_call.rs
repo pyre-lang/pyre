@@ -28723,13 +28723,24 @@ struct SubWalkDriver<'a, Sym: WalkSym> {
     frames: Vec<Box<SubWalkFrame<'a, Sym>>>,
     exchange: SubWalkExchange<'a, Sym>,
     metainterp: Option<MetaInterpRef<'a, crate::state::PyreMeta>>,
+    /// Effect odometers and trace position at the root frame's CALL, the
+    /// latest point an enclosing walk can cut back to.
+    entry_effect_count: usize,
+    entry_heap_writing: usize,
+    entry_trace_position: majit_metainterp::recorder::TracePosition,
 }
 
 impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
-    fn new(root: Box<SubWalkFrame<'a, Sym>>) -> Self {
+    fn new(
+        root: Box<SubWalkFrame<'a, Sym>>,
+        entry_trace_position: majit_metainterp::recorder::TracePosition,
+    ) -> Self {
         let next_frame_id = root.id + 1;
         let metainterp = root.metainterp;
         let mut driver = Self {
+            entry_effect_count: fbw_executed_effect_count(),
+            entry_heap_writing: fbw_heap_writing_effect_count(),
+            entry_trace_position,
             frames: Vec::with_capacity(2),
             metainterp,
             exchange: SubWalkExchange {
@@ -28811,6 +28822,42 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
     /// `MetaInterp.popframe`.
     fn pop_frame(&mut self) -> Box<SubWalkFrame<'a, Sym>> {
         self.frames.pop().expect("completed sub-walk frame missing")
+    }
+
+    /// Whether `error` in the last frame unwinds every frame of this driver
+    /// with no enclosing CALL left to record as a residual.
+    ///
+    /// A parent that resumes by dest-write does not re-run its CALL: `drive`
+    /// drops all frames, except for an unlowered op under
+    /// `ResidualFallback`. The walk around the driver may then residualize
+    /// the root frame's CALL, which an unrewindable effect since that CALL
+    /// rules out, as does an exception-edge helper on the way
+    /// ([`super::helper_abort_has_no_residual_route`]). The walk ends, and
+    /// `run_blackhole_interp_to_cancel_tracing` (`pyjitpl.py`) continues
+    /// from the live framestack.
+    fn child_abort_closes_residual_routes(&self, error: &DispatchError) -> bool {
+        let [.., parent, _child] = self.frames.as_slice() else {
+            return false;
+        };
+        let parent_reruns_call = match parent.resume_residual_by_dest_write {
+            ResidualDestWrite::No => true,
+            ResidualDestWrite::ResidualFallback => matches!(
+                error,
+                DispatchError::AbortMarkerReached { .. }
+                    | DispatchError::OrthodoxSubWalkTraceUnsupported { .. }
+            ),
+            ResidualDestWrite::PerformCall | ResidualDestWrite::PortalCall => false,
+        };
+        !parent_reruns_call
+            && (fbw_unrewindable_since(
+                self.entry_effect_count,
+                self.entry_trace_position,
+                self.entry_heap_writing,
+            ) || self.frames.iter().any(|frame| {
+                super::helper_abort_has_no_residual_route(
+                    frame.fbw_mode.transparent_helper_jitcode_index,
+                )
+            }))
     }
 
     /// Drop every live sub-walk frame. `SwitchToBlackhole` /
@@ -29771,10 +29818,13 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         .is_some_and(|frame| frame.resolved_tail.is_some());
                     if !has_resolved_tail
                         && let Err(ref error) = result
+                        && let residual_routes_closed =
+                            self.child_abort_closes_residual_routes(error)
                         && try_latch_effectful_helper_child_abort(
                             &mut self.frames,
                             trace_ctx,
                             error,
+                            residual_routes_closed,
                         )
                     {
                         self.unwind_all_frames(false, trace_ctx);
@@ -30520,6 +30570,24 @@ pub(crate) fn arm_test_helper_unjournaled_then_abort(index: usize, abort_pc: usi
     }));
 }
 
+/// Bump an unjournaled residual in `bump_index` before its first step, then
+/// abort in its callee `abort_index`, which applied nothing itself.
+#[cfg(test)]
+pub(crate) fn arm_test_helper_unjournaled_then_callee_abort(
+    bump_index: usize,
+    abort_index: usize,
+    abort_pc: usize,
+) {
+    set_test_helper_arm(Some(TestHelperArm {
+        bump_index: Some(bump_index),
+        bump_kind: TestHelperEffectKind::UnjournaledResidual,
+        bump_when: TestHelperEffectWhen::BeforeWalk,
+        abort_index: Some(abort_index),
+        abort_pc: Some(abort_pc),
+        abort_error_pc: None,
+    }));
+}
+
 /// Bump an unjournaled residual on `abort_index`'s aborting step, then
 /// fail that step with a `DispatchError` whose `stop_pc` is
 /// `abort_error_pc` rather than the executing op.
@@ -30878,12 +30946,16 @@ pub(crate) fn maybe_test_helper_step_abort(
 /// (`blackhole.py`) copy `metainterp.framestack` while the frames are
 /// live. The child's `walk` Err arm is the orthodox site; this runs
 /// before `pop_frame` when that arm left no image and residualizing the
-/// parent CALL would re-apply an unrewindable effect. `exchange.ancestor_frames`
-/// is already null here, so splice the `self.frames` prefix directly.
+/// parent CALL would re-apply an unrewindable effect, or when no CALL of
+/// this driver can be residualized any more
+/// ([`SubWalkDriver::child_abort_closes_residual_routes`]).
+/// `exchange.ancestor_frames` is already null here, so splice the
+/// `self.frames` prefix directly.
 fn try_latch_effectful_helper_child_abort<'a, Sym: WalkSym>(
     frames: &mut [Box<SubWalkFrame<'a, Sym>>],
     trace_ctx: &mut TraceCtx,
     error: &DispatchError,
+    residual_routes_closed: bool,
 ) -> bool {
     if abort_blackhole_latched() || error.is_clean_decline() {
         return false;
@@ -30907,7 +30979,9 @@ fn try_latch_effectful_helper_child_abort<'a, Sym: WalkSym>(
     let Some(pre_fold_pos) = parent.suspend_trace_position else {
         return false;
     };
-    if !fbw_unrewindable_since(effects_at_call, pre_fold_pos, heap_at_call) {
+    if !residual_routes_closed
+        && !fbw_unrewindable_since(effects_at_call, pre_fold_pos, heap_at_call)
+    {
         return false;
     }
     let (ancestors, child_slice) = frames.split_at_mut(n - 1);
@@ -32993,7 +33067,7 @@ mod subwalk_checkpoint_tests {
             &trace_ctx,
             BinopRewindInlineGuard::enter(&session, 0),
         )));
-        let mut driver = SubWalkDriver::new(operator);
+        let mut driver = SubWalkDriver::new(operator, position_before);
         let enter = |trace_ctx: &mut TraceCtx| {
             let one = trace_ctx.const_int(1);
             trace_ctx.record_op(OpCode::IntAdd, &[one, one]);
@@ -33082,7 +33156,7 @@ mod subwalk_checkpoint_tests {
             };
             let mut operator = paused_frame(&session, &lookup, code, None);
             operator.protocol_cont = Some(Box::new(cont));
-            let mut driver = SubWalkDriver::new(operator);
+            let mut driver = SubWalkDriver::new(operator, trace_ctx.get_trace_position());
             driver.push_frame(paused_frame(
                 &session,
                 &lookup,
@@ -33114,7 +33188,10 @@ mod subwalk_checkpoint_tests {
         let lookup = |_index: usize| None;
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut trace_ctx = TraceCtx::for_test_types(&[Type::Ref]);
-        let mut driver = SubWalkDriver::new(paused_frame(&session, &lookup, code, None));
+        let mut driver = SubWalkDriver::new(
+            paused_frame(&session, &lookup, code, None),
+            trace_ctx.get_trace_position(),
+        );
         driver.push_frame(paused_frame(&session, &lookup, code, None));
         let refused = DispatchError::BinopRewindCommitRefused { pc: 7 };
         assert_eq!(
@@ -34373,7 +34450,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
 
     let descent_journal_before = fbw_store_journal_len();
     let descent_unjournaled_before = fbw_has_unjournaled_effect();
-    let mut driver = SubWalkDriver::new(frame);
+    let mut driver = SubWalkDriver::new(frame, ctx.trace_ctx.get_trace_position());
     let _driver_guard = SubWalkDriverGuard::install(&mut driver.exchange);
     let result = driver.drive(ctx.trace_ctx);
     match result {

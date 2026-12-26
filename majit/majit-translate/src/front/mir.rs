@@ -6862,8 +6862,7 @@ fn prepare_unstructured_body(
     always_inline: &std::collections::HashSet<String>,
 ) -> Unstructured {
     clear_unreachable_blocks(llbc, &mut body);
-    elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
-    elaborate_moved_out_drops(llbc, &mut body);
+    elaborate_drops(llbc, &mut body);
     shadow_stack_erase::erase_or_keep_with_root_stack(fd, body, llbc, root_stack, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
     })
@@ -12875,8 +12874,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
             ))
         })?,
     };
-    elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
-    elaborate_moved_out_drops(llbc, &mut u);
+    elaborate_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
     let root_stack = RootStackState::new(llbc);
     let u = shadow_stack_erase::erase_or_keep_with_root_stack(fd, u, llbc, &root_stack, &|cfd| {
@@ -13094,8 +13092,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
             fd.item_meta.name_path_str()
         ))
     })?;
-    elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
-    elaborate_moved_out_drops(llbc, &mut u);
+    elaborate_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
     let u =
         shadow_stack_erase::erase_or_keep_with_root_stack(fd, u, llbc, root_stack_state, &|cfd| {

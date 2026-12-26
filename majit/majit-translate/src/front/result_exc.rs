@@ -21477,7 +21477,17 @@ fn narrow_call_result_ty(
     // unwraps both, and `CallControl.getcalldescr` checks the op's bank
     // against the family's FUNC.RESULT (the Ok payload).
     match &mut op.kind {
-        OpKind::Call { result_ty, .. } | OpKind::IndirectCall { result_ty, .. } => {
+        OpKind::Call {
+            target, result_ty, ..
+        } => {
+            *result_ty = payload_ty;
+            // The callee may turn out to have no graph to read
+            // `exceptiontransformed` off, so the call says it too.
+            if let Some(call_abi) = target.call_abi_mut() {
+                call_abi.exceptiontransformed = true;
+            }
+        }
+        OpKind::IndirectCall { result_ty, .. } => {
             *result_ty = payload_ty;
         }
         _ => {}

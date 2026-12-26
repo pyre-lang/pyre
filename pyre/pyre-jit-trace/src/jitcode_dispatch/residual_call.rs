@@ -9347,13 +9347,65 @@ fn executing_py_pc(payload: &crate::pyjitcode::PyJitCodePayload, jit_pc: usize) 
             .unwrap_or_else(|| {
                 crate::py_coord::containing_py_pc_for_jitcode_pc(&payload.metadata, jit_pc)
             });
-    // A source region can start at trivia or an EXTENDED_ARG prefix. Match
-    // dispatch_bytecode's last_instr store, which names the real opcode;
-    // this is an executing coordinate, not a guard-resume coordinate.
     let Some(code) = (unsafe { payload.code_ptr.as_ref() }) else {
         return py_pc;
     };
-    super::skip_python_trivia_forward(code, py_pc as usize) as u32
+    dispatched_py_pc(code, py_pc)
+}
+
+/// The `last_instr` that `dispatch_bytecode` stores for the opcode dispatched
+/// at `next_instr`: past inline cache units, at the opcode an EXTENDED_ARG
+/// prefix belongs to.
+///
+/// NOT_TAKEN, NOP and RESUME are dispatched like any other opcode, and
+/// `run_trace_func` reports them. This is an executing coordinate; a guard
+/// resume coordinate skips them (`skip_python_trivia_forward`).
+pub(super) fn dispatched_py_pc(code: &pyre_interpreter::CodeObject, next_instr: u32) -> u32 {
+    let start = pyre_interpreter::dispatch_pc_past_caches(code, next_instr as usize);
+    match pyre_interpreter::decode_instruction_forward_pc(code, start) {
+        usize::MAX => next_instr,
+        opcode_pc => opcode_pc as u32,
+    }
+}
+
+#[test]
+fn dispatched_coordinate_names_the_no_op_opcodes() {
+    use pyre_interpreter::Instruction;
+    let _test_gil = crate::TestGilGuard::acquire();
+    let code = pyre_interpreter::compile_exec(
+        "def f(n, m):\n    s = 0\n    for i in range(n):\n        s += i\n        if i == m:\n            g()\n    return s\n",
+    )
+    .expect("test code should compile");
+    let code = code
+        .constants
+        .iter()
+        .find_map(|constant| match constant {
+            pyre_interpreter::ConstantData::Code { code } => Some(&**code),
+            _ => None,
+        })
+        .expect("function code constant");
+    let mut not_taken = 0;
+    let mut cached = 0;
+    for pc in 0..code.instructions.len() {
+        let Some((instruction, _)) = pyre_interpreter::decode_instruction_at(code, pc) else {
+            continue;
+        };
+        let got = dispatched_py_pc(code, pc as u32) as usize;
+        match instruction {
+            Instruction::Cache => {
+                cached += 1;
+                assert_eq!(got, pyre_interpreter::dispatch_pc_past_caches(code, pc));
+                assert!(got > pc);
+            }
+            Instruction::ExtendedArg => assert!(got > pc),
+            _ => assert_eq!(got, pc, "{instruction:?} is dispatched at its own pc"),
+        }
+        if matches!(instruction, Instruction::NotTaken) {
+            not_taken += 1;
+            assert_ne!(super::skip_python_trivia_forward(code, pc), pc);
+        }
+    }
+    assert!(not_taken > 0 && cached > 0);
 }
 
 #[test]

@@ -34295,11 +34295,18 @@ fn data_tuple_option_as_mut_payload_reaches_the_call_as_the_existing_cell() {
     );
 
     let OpKind::Call {
-        args: consume_args, ..
+        target: consume_target,
+        args: consume_args,
+        ..
     } = &ops[consume_idx].kind
     else {
         panic!("consume op");
     };
+    assert_eq!(
+        consume_target.call_abi().cell_args,
+        [0],
+        "the call names the argument it passes as a cell"
+    );
     let consume_err = consume_args
         .first()
         .and_then(LinkArg::as_variable)
@@ -53669,8 +53676,37 @@ fn null_mut_of_fixed_object_array_recasts_list_root() {
     assert_null_mut_recasts_object_gcarray("FixedObjectArray", ["len", "_items"]);
 }
 
+/// `null_mut::<GcEntries>()` is `lltype.nullptr(DICTENTRYARRAY)`: the ITEM is
+/// an inlined struct, the wrapper is not a class, and a NULL arm unions with
+/// the live `SomePtr(GcArray(DICTENTRY))` (`rordereddict.py`).
+#[test]
+fn null_mut_of_struct_item_gcarray_recasts_array_root() {
+    let usize_ty = interior_usize();
+    let entry = interior_struct(
+        1,
+        &["rordereddict_entries", "Entry"],
+        &[("key", interior_i64()), ("f_hash", interior_u64())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let block = interior_struct(
+        0,
+        &["rordereddict_entries", "GcEntries"],
+        &[
+            ("length", usize_ty),
+            ("items", interior_array_zero(interior_adt(1))),
+        ],
+        8,
+        &[0, 8],
+        false,
+    );
+    assert_null_mut_recasts_gcarray("GcEntries", |funs| {
+        llbc_with_declared_gc("fixture", vec![block, entry], funs, &[0])
+    });
+}
+
 fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
-    use crate::model::{CallTarget, OpKind, ValueType};
     let usize_ty = interior_usize();
     let pyobj = interior_struct(
         1,
@@ -53689,6 +53725,18 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
         &[0, 8],
         false,
     );
+    assert_null_mut_recasts_gcarray(leaf, |funs| {
+        llbc_with_types("fixture", vec![block, pyobj], funs)
+    });
+}
+
+/// `null_mut()` of a pointer to type 0 is an unspelled null recast onto that
+/// GcArray's root.
+fn assert_null_mut_recasts_gcarray(
+    leaf: &str,
+    llbc: impl FnOnce(Vec<serde_json::Value>) -> majit_charon_reader::Llbc,
+) {
+    use crate::model::{CallTarget, OpKind, ValueType};
     let ptr = interior_raw_mut(interior_adt(0));
     let caller = interior_caller(
         "null_items_block_ptr",
@@ -53706,7 +53754,7 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
         ],
     );
     let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], ptr);
-    let llbc = llbc_with_types("fixture", vec![block, pyobj], vec![caller, null_mut]);
+    let llbc = llbc(vec![caller, null_mut]);
     let graph = lower_interior(&llbc, "null_items_block_ptr");
     let ops: Vec<_> = graph
         .blocks
@@ -53731,7 +53779,7 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
         OpKind::Call { args, .. } => {
             assert!(
                 args.is_empty(),
-                "ItemsBlock null_mut stays unspelled so dest recast can project SomeList, got {args:?}"
+                "{leaf} null_mut stays unspelled so the recast names the array, got {args:?}"
             );
         }
         other => panic!("expected null_mut call, got {other:?}"),
@@ -53739,21 +53787,19 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
     let recast = ops
         .iter()
         .find(|op| crate::model::cast_instance_of(&op.kind, null_var).is_some())
-        .unwrap_or_else(|| {
-            panic!("dest-list null_mut must recast onto the ItemsBlock pointee; ops={ops:?}")
-        });
+        .unwrap_or_else(|| panic!("null_mut must recast onto {leaf}; ops={ops:?}"));
     let root = crate::model::cast_instance_root(&recast.kind).expect("recast names a root");
     assert_eq!(
         root.rsplit("::").next(),
         Some(leaf),
-        "recast root must be the object GcArray pointee"
+        "recast root must be the GcArray pointee"
     );
     match &recast.kind {
         OpKind::Call { result_ty, .. } => {
             assert_eq!(
                 result_ty,
                 &ValueType::Ref(Some(root.to_string())),
-                "ItemsBlock recast is dest-list Ref, got {result_ty:?}"
+                "{leaf} recast is a Ref of its root, got {result_ty:?}"
             );
         }
         other => panic!("expected recast call, got {other:?}"),
@@ -53766,7 +53812,7 @@ fn assert_null_mut_recasts_object_gcarray(leaf: &str, fields: [&str; 2]) {
             } => segments.last().map(String::as_str) != Some("cast_int_to_ptr"),
             _ => true,
         }),
-        "object ItemsBlock must not take the TypedItemsBlock GcArray nullptr; ops={ops:?}"
+        "{leaf} must not take the scalar GcArray nullptr; ops={ops:?}"
     );
 }
 

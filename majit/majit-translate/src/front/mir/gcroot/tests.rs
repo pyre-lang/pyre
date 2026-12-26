@@ -712,14 +712,12 @@ fn rust_vec_drop_after_store_into_struct_does_not_free() {
     );
 }
 
-/// Mixed init at a `Vec` Drop is a drop-flag case: leave the Drop,
-/// decline `maybe-initialised`, emit no free.
-#[test]
-fn rust_vec_drop_maybe_initialised_declines_without_free() {
+/// `if cond { sink(v) }` before the scope-exit `Drop` of `v`, whose block
+/// starts with `join_statements`.
+fn maybe_init_vec_llbc(name: &str, join_statements: Vec<serde_json::Value>) -> Llbc {
     let vec_ty = owned_vec_ty();
     let unit = owned_vec_unit_ty();
     let cond_ty = serde_json::json!({"Scalar": "Bool"});
-    let name = "drop_maybe_init_vec";
     let sink = mir_json::call(
         mir_json::fun(2, mir_json::no_generics()),
         serde_json::json!([{"Move": owned_vec_place(2, &vec_ty)}]),
@@ -727,7 +725,7 @@ fn rust_vec_drop_maybe_initialised_declines_without_free() {
         4,
         6,
     );
-    let llbc = owned_vec_drop_llbc(
+    owned_vec_drop_llbc(
         name,
         1,
         vec![
@@ -747,15 +745,34 @@ fn rust_vec_drop_maybe_initialised_declines_without_free() {
             ),
             owned_vec_block(vec![], sink),
             owned_vec_block(vec![], serde_json::json!({"Goto": {"target": 4}})),
-            owned_vec_block(vec![], owned_vec_drop(2, &vec_ty, 5, 6)),
+            owned_vec_block(join_statements, owned_vec_drop(2, &vec_ty, 5, 6)),
             owned_vec_return_unit(&unit),
             owned_vec_block(vec![], serde_json::json!("UnwindResume")),
         ],
         vec![],
         vec![],
+    )
+}
+
+/// Mixed init at a `Vec` Drop is a drop-flag case. When the paths meet in a
+/// block that also computes something, that block is not copied: leave the
+/// Drop, decline `maybe-initialised`, emit no free.
+#[test]
+fn rust_vec_drop_maybe_initialised_declines_without_free() {
+    let unit = owned_vec_unit_ty();
+    let name = "drop_maybe_init_vec";
+    let llbc = maybe_init_vec_llbc(
+        name,
+        vec![serde_json::json!({
+            "span": owned_vec_span(),
+            "kind": {"Assign": [
+                owned_vec_place(0, &unit),
+                {"Aggregate": ["Tuple", []]}
+            ]}
+        })],
     );
     let mut body = llbc.local_fn(name).unwrap().unstructured().unwrap();
-    super::elaborate_moved_out_drops(&llbc, &mut body);
+    super::elaborate_drops(&llbc, &mut body);
     assert!(
         drop_term_is_drop(&body, &llbc, 4),
         "maybe-init Drop is left unlowered"
@@ -772,6 +789,30 @@ fn rust_vec_drop_maybe_initialised_declines_without_free() {
         !owned_vec_has_free(&graph),
         "maybe-init must not free: {leaves:?}"
     );
+}
+
+/// The same drop flag at a scope-exit ladder: the arm that moved the `Vec`
+/// out takes its own copy of the ladder block, so the other arm frees the
+/// header exactly once.
+#[test]
+fn rust_vec_drop_moved_out_on_one_arm_frees_on_the_other() {
+    let name = "drop_one_arm_vec";
+    let llbc = maybe_init_vec_llbc(name, vec![]);
+    let mut body = llbc.local_fn(name).unwrap().unstructured().unwrap();
+    super::elaborate_drops(&llbc, &mut body);
+    assert_eq!(body.body().len(), 8, "one ladder block is copied");
+    assert!(drop_term_is_drop(&body, &llbc, 4));
+    assert_eq!(
+        super::vec_init_at_drop(&body, &llbc, 4, 2),
+        super::VecInit::Init
+    );
+    assert!(drop_term_is_goto(&body, &llbc, 7));
+    let graph = crate::test_support::lower_function(&llbc, name).expect("lower drop_one_arm_vec");
+    let frees = owned_vec_leaves(&graph)
+        .iter()
+        .filter(|leaf| leaf.starts_with("ll_vec_free"))
+        .count();
+    assert_eq!(frees, 1);
 }
 
 #[test]
@@ -3925,6 +3966,26 @@ fn an_explicit_drop_of_a_root_guard_is_its_bracket_close() {
         Ok(TermKind::Call { .. })
     ));
     assert_eq!(drop_place(&u, 3), Some((2, 4)));
+
+    // `elaborate_drops` first gives the arm that closed the guard its own
+    // copy of the join, so each arm runs the destructor exactly once.
+    let mut u = llbc.fn_by_id(5).unwrap().unstructured().unwrap();
+    super::elaborate_drops(&llbc, &mut u);
+    assert_eq!(u.body().len(), 6, "one ladder block is copied");
+    assert_eq!(u.body()[2].statements.len(), 0);
+    assert_eq!(drop_place(&u, 2), Some((2, 5)));
+    assert!(matches!(
+        u.body()[5].term_ref(&llbc),
+        Ok(TermKind::Goto { target }) if *target == 4
+    ));
+    assert_eq!(drop_place(&u, 3), Some((2, 4)));
+    assert!(matches!(
+        u.body()[1].term_ref(&llbc),
+        Ok(TermKind::Switch {
+            targets: majit_charon_reader::ullbc::SwitchTargets::If(2, 3),
+            ..
+        })
+    ));
 
     // The bracket closes every pin `operands` makes, so its caller sees
     // no change to the root stack.

@@ -6,8 +6,11 @@
 # result is wider than one register must run from its jitcode body. An object the
 # trace allocated must hold every field already stored into it: the operator
 # BINARY_OP decoded, for one. An exception the trace caught must still be there
-# for the handler that reads it next.
+# for the handler that reads it next. A raise whose traceback entry the trace
+# cannot record must not run the calls before it again.
 """A trace abort hands over finished calls, stored fields and the caught exception."""
+
+import re._parser as sre_parse
 
 try:
     import pypyjit
@@ -88,6 +91,39 @@ def run(limit):
         assert ns["pull"](seq) == seq, (limit, i)
 
 
+def parse(pattern):
+    # `_escape` reads eight digits off the tokenizer, catches the ValueError of
+    # `chr`, and raises. Read again, the tokenizer has no digit left.
+    source = sre_parse.Tokenizer(pattern)
+    out = []
+    while True:
+        this = source.next
+        if this is None:
+            break
+        source.get()
+        if this[0] == "\\":
+            out.append(sre_parse._escape(source, this, None))
+        else:
+            out.append(this)
+    return out
+
+
+def raise_after_calls():
+    if pypyjit is not None:
+        pypyjit.set_param("threshold=3,function_threshold=9,trace_eagerness=1")
+    assert parse("abcdef") == list("abcdef")
+    for i in range(12):
+        try:
+            parse(r"a\U00110000b")
+        except sre_parse.error as e:
+            assert (e.msg, e.pos) == ("bad escape \\U00110000", 1), (i, e.msg, e.pos)
+        else:
+            raise AssertionError(i)
+    if pypyjit is not None:
+        pypyjit.set_param("default")
+
+
+raise_after_calls()
 for limit in range(4, 260, 2):
     run(limit)
 if pypyjit is not None:

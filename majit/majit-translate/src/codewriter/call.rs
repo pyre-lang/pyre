@@ -26,9 +26,9 @@ use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, HostCall};
 use crate::jitcode::{BhCallDescr, CallResultErasedKey};
 use crate::model::{
-    CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph,
-    GraphIdentity, IndirectFamilyKey, InputParam, InstanceFlags, LinkArg, LoweredSignature, OpKind,
-    SourceParamSlot, SpaceOperation, secondary_entry_roots,
+    CallSiteAbi, CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn,
+    FunctionGraph, GraphIdentity, IndirectFamilyKey, InputParam, InstanceFlags, LinkArg,
+    LoweredSignature, OpKind, SourceParamSlot, SpaceOperation, secondary_entry_roots,
 };
 use crate::parse::{CallPath, GraphSpecialization};
 use crate::policy::JitPolicy;
@@ -6228,6 +6228,55 @@ struct ArrayIntern {
     keys: Vec<u64>,
 }
 
+/// The residual calls minted so far for one symbolic path whose funcobj had
+/// no graph.
+///
+/// `call.py CallControl.getcalldescr` raises when a call op and the callee's
+/// `FUNC` differ. Without a graph the calls are the only statement of that
+/// `FUNC`, so they have to agree with each other.
+/// `symbolic_fnaddr_targets_from` raises when they do not, for a path that
+/// names a function an adapter is generated for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum GraphlessCalls {
+    /// No such call: the graph answers.
+    #[default]
+    None,
+    Agree(GraphlessCall),
+    /// The first two calls that differ.
+    Disagree(Box<[GraphlessCall; 2]>),
+}
+
+/// What `getcalldescr` compares with `FUNC.ARGS` and `FUNC.RESULT`, plus what
+/// the lowered types do not say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GraphlessCall {
+    /// Register classes of the non-void arguments.
+    arg_classes: String,
+    result_type: char,
+    pub(crate) abi: CallSiteAbi,
+}
+
+impl GraphlessCalls {
+    fn merge_from(&mut self, other: Self) {
+        match (&*self, other) {
+            (_, Self::None) | (Self::Disagree(_), _) => {}
+            (Self::Agree(mine), Self::Agree(theirs)) if *mine == theirs => {}
+            (Self::Agree(mine), Self::Agree(theirs)) => {
+                *self = Self::Disagree(Box::new([mine.clone(), theirs]));
+            }
+            (_, other) => *self = other,
+        }
+    }
+}
+
+/// One row of [`CallControl::symbolic_fnaddr_signatures`].
+#[derive(Debug, Clone)]
+struct SymbolicFnaddrSignature {
+    path: String,
+    signature: LoweredSignature,
+    graphless_calls: GraphlessCalls,
+}
+
 pub struct CallControl {
     /// Registered graphs, keyed by call path through a funcobj-identity
     /// indirection so alias spellings share one `FunctionGraph` (and thus
@@ -6669,7 +6718,7 @@ pub struct CallControl {
     symbolic_fnaddr_identities: std::cell::RefCell<Vec<(String, crate::model::GraphIdentity)>>,
     /// Symbolic fnaddr path → lowered calldescr ABI, recorded at the
     /// same mint sites (`get_jitcode` / `handle_residual_call`).
-    symbolic_fnaddr_signatures: std::cell::RefCell<Vec<(String, LoweredSignature)>>,
+    symbolic_fnaddr_signatures: std::cell::RefCell<Vec<SymbolicFnaddrSignature>>,
     /// Harvested foreign-opaque residual (`ForeignOpaqueMethodExternal`)
     /// for every method on a foreign **opaque** ADT owner
     /// (`malachite_bigint::bigint::BigInt`, …).  `impl_method_owner`
@@ -14815,7 +14864,12 @@ impl CallControl {
         if symbolic {
             self.record_symbolic_fnaddr_identity(&reloc_path, self.graph_identity_for_path(&path));
             if let Some(signature) = self.lowered_signature_for_path(&path) {
-                self.record_symbolic_fnaddr_signature(&reloc_path, signature, false);
+                self.record_symbolic_fnaddr_signature(
+                    &reloc_path,
+                    signature,
+                    false,
+                    GraphlessCalls::None,
+                );
             }
         }
         let arc = std::sync::Arc::new(shell);
@@ -17678,11 +17732,23 @@ impl CallControl {
         path: &str,
         signature: LoweredSignature,
         overwrite_calldescr: bool,
+        graphless_calls: GraphlessCalls,
     ) {
         let mut rows = self.symbolic_fnaddr_signatures.borrow_mut();
-        match rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path)) {
-            Ok(i) => rows[i].1.merge_from(&signature, overwrite_calldescr),
-            Err(i) => rows.insert(i, (path.to_string(), signature)),
+        match rows.binary_search_by(|row| row.path.as_str().cmp(path)) {
+            Ok(i) => {
+                let row = &mut rows[i];
+                row.signature.merge_from(&signature, overwrite_calldescr);
+                row.graphless_calls.merge_from(graphless_calls);
+            }
+            Err(i) => rows.insert(
+                i,
+                SymbolicFnaddrSignature {
+                    path: path.to_string(),
+                    signature,
+                    graphless_calls,
+                },
+            ),
         }
     }
 
@@ -17704,14 +17770,30 @@ impl CallControl {
             descriptor.result_type,
             false,
         );
-        if let Some(graph_path) = self.target_to_path(target)
-            && let Some(graph) = self.function_graphs.get(&graph_path)
-        {
-            signature.exception_transformed = graph.exceptiontransformed;
-            signature.source_params = cheap_source_params(&graph, &self.raw_alloc_flavor_structs);
-        }
+        let graph = self
+            .target_to_path(target)
+            .and_then(|graph_path| self.function_graphs.get(&graph_path));
+        let graphless_calls = match graph {
+            Some(graph) => {
+                signature.exception_transformed = graph.exceptiontransformed;
+                signature.source_params =
+                    cheap_source_params(&graph, &self.raw_alloc_flavor_structs);
+                GraphlessCalls::None
+            }
+            // `graph.exceptiontransformed` and the graph's inputargs are
+            // not there to read. The call carries both.
+            None => {
+                let call_abi = target.call_abi();
+                signature.exception_transformed = call_abi.exceptiontransformed;
+                GraphlessCalls::Agree(GraphlessCall {
+                    arg_classes: descriptor.arg_classes.clone(),
+                    result_type: descriptor.result_type,
+                    abi: call_abi,
+                })
+            }
+        };
         self.record_symbolic_fnaddr_identity(path, self.graph_identity_for_target(target, path));
-        self.record_symbolic_fnaddr_signature(path, signature, true);
+        self.record_symbolic_fnaddr_signature(path, signature, true, graphless_calls);
     }
 
     fn lowered_signature_for_path(&self, path: &CallPath) -> Option<LoweredSignature> {
@@ -17795,9 +17877,18 @@ impl CallControl {
     /// Lowered calldescr ABI recorded at JitCode / residual mint.
     pub(crate) fn symbolic_signature_for_path(&self, path: &str) -> Option<LoweredSignature> {
         let rows = self.symbolic_fnaddr_signatures.borrow();
-        rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path))
+        rows.binary_search_by(|row| row.path.as_str().cmp(path))
             .ok()
-            .map(|i| rows[i].1.clone())
+            .map(|i| rows[i].signature.clone())
+    }
+
+    /// What the residual calls of `path` pass and take back, for a funcobj
+    /// that had no graph when they were minted.
+    pub(crate) fn graphless_calls_for_path(&self, path: &str) -> GraphlessCalls {
+        let rows = self.symbolic_fnaddr_signatures.borrow();
+        rows.binary_search_by(|row| row.path.as_str().cmp(path))
+            .map(|i| rows[i].graphless_calls.clone())
+            .unwrap_or_default()
     }
 
     /// Mutable access for `warmspot.py rewrite_jit_merge_point`, which
@@ -39415,6 +39506,292 @@ mod tests {
             );
             assert_eq!(recorded.owner_source_file.as_deref(), Some("src/mod_a.rs"));
         }
+    }
+
+    /// How one caller of [`graphless_target`] uses the call's result.
+    #[cfg(feature = "mir-frontend")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum GraphlessCaller {
+        /// `f(x)?`: the front end peels the `Result` off the call.
+        Peels,
+        /// The call result stays the `Result` value.
+        KeepsResult,
+    }
+
+    /// The declaration behind the path of [`graphless_target_declared`].
+    #[cfg(feature = "mir-frontend")]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum GraphlessDecl {
+        /// An item of the extracted crate.
+        Local,
+        /// An item of another crate, such as `alloc`.
+        Foreign,
+        /// A front-end marker, which names no function.
+        Missing,
+    }
+
+    #[cfg(feature = "mir-frontend")]
+    fn graphless_target(
+        leaf: &str,
+        output: crate::pipeline::TyShape,
+        output_runs_drop: bool,
+        cell_args: &[usize],
+        callers: &[GraphlessCaller],
+    ) -> crate::pipeline::SymbolicFnaddrTarget {
+        graphless_target_declared(
+            GraphlessDecl::Local,
+            leaf,
+            output,
+            output_runs_drop,
+            cell_args,
+            callers,
+        )
+    }
+
+    /// The published row of `leaf(err: &mut PyError) -> output`, a FunDecl
+    /// with no registered graph, after `callers` were transformed.
+    #[cfg(feature = "mir-frontend")]
+    fn graphless_target_declared(
+        declared: GraphlessDecl,
+        leaf: &str,
+        output: crate::pipeline::TyShape,
+        output_runs_drop: bool,
+        cell_args: &[usize],
+        callers: &[GraphlessCaller],
+    ) -> crate::pipeline::SymbolicFnaddrTarget {
+        use crate::pipeline::TyShape;
+        let identity = GraphIdentity {
+            owner_artifact: "graphless_fixture".into(),
+            decl: Some(7),
+            ..GraphIdentity::default()
+        };
+        let mut cc = CallControl::new();
+        for caller in callers {
+            let mut target = CallTarget::function_path(["graphless_fixture", leaf])
+                .with_graph_identity(identity.clone());
+            target
+                .call_abi_mut()
+                .expect("a FunDecl was stamped")
+                .cell_args = cell_args.to_vec();
+            let mut graph = FunctionGraph::new("graphless_caller");
+            let start = graph.startblock;
+            let arg = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+            graph.push_inputarg_var(start, arg.clone());
+            let result = graph
+                .push_op_var(
+                    start,
+                    OpKind::Call {
+                        target,
+                        args: crate::model::call_args(vec![arg]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .expect("call result");
+            graph.set_goto(start, graph.returnblock, vec![result.clone()]);
+            if *caller == GraphlessCaller::Peels {
+                crate::front::result_exc::rewire_result_exc_call_sites(
+                    &mut graph,
+                    &[(result, None, ValueType::Ref(None))],
+                    true,
+                    crate::ErrorCarrierSpec::default(),
+                    &mut [],
+                )
+                .expect("a tail forward is rewired");
+            }
+            let config = crate::jtransform::GraphTransformConfig::default();
+            let _ = crate::jtransform::Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+        }
+        let path = format!("graphless_fixture::{leaf}");
+        let paths: Vec<(i64, String)> = symbolic_fnaddr_paths_snapshot()
+            .into_iter()
+            .filter(|(_, minted)| *minted == path)
+            .collect();
+        assert_eq!(paths.len(), 1, "one symbolic address for {path}");
+        let mut rows = vec![crate::CollectedSymbolicDecl {
+            path,
+            artifact: "graphless_fixture".into(),
+            def_id: Some(7),
+            site: None,
+            decl: crate::pipeline::SymbolicTargetDecl {
+                public: true,
+                is_local: declared == GraphlessDecl::Local,
+                is_generic: false,
+                is_method: false,
+                is_unsafe: false,
+                inputs: vec![TyShape::Ref {
+                    mutable: true,
+                    sized: true,
+                    pointee: Box::new(TyShape::adt("pyre_interpreter::error::PyError", Vec::new())),
+                }],
+                inputs_copy: Vec::new(),
+                output,
+                impl_self_ty: None,
+                impl_trait: None,
+                impl_type_argc: 0,
+                owner_source_file: None,
+                owner_module_path: None,
+                registered_external: false,
+                registered_external_owner: None,
+                leaves_caller_roots: false,
+            },
+            is_local: declared == GraphlessDecl::Local,
+            output_runs_drop,
+        }];
+        rows.retain(|_| declared != GraphlessDecl::Missing);
+        let decls = crate::SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        crate::symbolic_fnaddr_targets_from(&paths, &cc, &decls)
+            .pop()
+            .expect("one row")
+    }
+
+    #[cfg(feature = "mir-frontend")]
+    fn gcref_result_of(err: &str) -> crate::pipeline::TyShape {
+        use crate::pipeline::TyShape;
+        let gcref = TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(TyShape::adt("pyre_object::pyobject::PyObject", Vec::new())),
+        };
+        TyShape::adt(
+            "core::result::Result",
+            vec![gcref, TyShape::adt(err, Vec::new())],
+        )
+    }
+
+    /// A callee whose body the front end declined has no graph to read
+    /// `exceptiontransformed` off. Its callers still take the `Ok` payload
+    /// back, and the adapter returns that.
+    #[cfg(feature = "mir-frontend")]
+    #[test]
+    fn a_graphless_pyerror_result_callee_plans_the_result_its_callers_peel() {
+        use crate::codewriter::fnaddr_publication::{ResultConversion, plan_adapter};
+        let target = graphless_target(
+            "peeled",
+            gcref_result_of("pyre_interpreter::error::PyError"),
+            false,
+            &[],
+            &[GraphlessCaller::Peels, GraphlessCaller::Peels],
+        );
+        assert_eq!(target.abi.as_deref(), Some("w>w"));
+        assert!(target.exception_transformed);
+        assert_eq!(
+            plan_adapter(&target).map(|plan| plan.result),
+            Ok(ResultConversion::ExceptionTransformed {
+                ok: Box::new(ResultConversion::GcRef),
+                class: 'r',
+            })
+        );
+    }
+
+    /// An adapter raises `PyError` alone. Another `Err` has no such exit.
+    #[cfg(feature = "mir-frontend")]
+    #[test]
+    fn a_graphless_foreign_error_result_callee_stays_rejected() {
+        use crate::codewriter::fnaddr_publication::plan_adapter;
+        let target = graphless_target(
+            "foreign_error",
+            gcref_result_of("graphless_fixture::OtherErr"),
+            false,
+            &[],
+            &[GraphlessCaller::Peels],
+        );
+        assert_eq!(plan_adapter(&target), Err("ret-shape"));
+    }
+
+    /// `call.py getcalldescr` raises when a call and the callee's `FUNC`
+    /// differ. Two calls that differ cannot both match it.
+    #[cfg(feature = "mir-frontend")]
+    #[test]
+    fn a_graphless_callee_its_callers_disagree_on_raises() {
+        for (leaf, callers) in [
+            (
+                "peeled_then_kept",
+                [GraphlessCaller::Peels, GraphlessCaller::KeepsResult],
+            ),
+            (
+                "kept_then_peeled",
+                [GraphlessCaller::KeepsResult, GraphlessCaller::Peels],
+            ),
+        ] {
+            let raised = std::panic::catch_unwind(|| {
+                graphless_target(
+                    leaf,
+                    gcref_result_of("pyre_interpreter::error::PyError"),
+                    false,
+                    &[],
+                    &callers,
+                )
+            })
+            .expect_err(leaf);
+            let message = raised.downcast_ref::<String>().expect("a formatted panic");
+            assert!(message.contains(leaf), "{message}");
+        }
+    }
+
+    /// Each call through a marker has a `FUNC` of its own, and a foreign
+    /// item gets no adapter whose `FUNC` its calls would state.
+    #[cfg(feature = "mir-frontend")]
+    #[test]
+    fn graphless_calls_that_state_no_adapter_signature_may_disagree() {
+        use crate::codewriter::fnaddr_publication::plan_adapter;
+        let callers = [GraphlessCaller::Peels, GraphlessCaller::KeepsResult];
+        let target_of = |declared, leaf| {
+            graphless_target_declared(
+                declared,
+                leaf,
+                gcref_result_of("pyre_interpreter::error::PyError"),
+                false,
+                &[],
+                &callers,
+            )
+        };
+        let marker = target_of(GraphlessDecl::Missing, "marker");
+        assert_eq!(plan_adapter(&marker), Err("no-decl"));
+        let foreign = target_of(GraphlessDecl::Foreign, "foreign_item");
+        assert!(foreign.decl.is_some_and(|decl| !decl.is_local));
+    }
+
+    /// The adapter's shadow stack bracket pops what a guard record pinned,
+    /// and nothing drops the native value.
+    #[cfg(feature = "mir-frontend")]
+    #[test]
+    fn a_graphless_callee_returning_a_guard_record_stays_rejected() {
+        use crate::codewriter::fnaddr_publication::plan_adapter;
+        use crate::pipeline::TyShape;
+        let output = || {
+            TyShape::adt(
+                "core::result::Result",
+                vec![
+                    TyShape::adt("graphless_fixture::Lease", Vec::new()),
+                    TyShape::adt("pyre_interpreter::error::PyError", Vec::new()),
+                ],
+            )
+        };
+        let callers = [GraphlessCaller::Peels];
+        let target = graphless_target("plain_record", output(), false, &[], &callers);
+        assert!(plan_adapter(&target).is_ok());
+        let target = graphless_target("guard_record", output(), true, &[], &callers);
+        assert_eq!(plan_adapter(&target), Err("no-abi"));
+    }
+
+    /// `&mut PyError` reaches a callee as the `MutRef<PyError>` cell. The
+    /// graph's inputarg says so when there is a graph.
+    #[cfg(feature = "mir-frontend")]
+    #[test]
+    fn a_graphless_callee_takes_the_cells_its_callers_pass() {
+        let output = || gcref_result_of("pyre_interpreter::error::PyError");
+        let callers = [GraphlessCaller::Peels];
+        let target = graphless_target("takes_cell", output(), false, &[0], &callers);
+        assert_eq!(target.cell_args, [true]);
+        let target = graphless_target("takes_handle", output(), false, &[], &callers);
+        assert!(target.cell_args.is_empty());
     }
 
     #[test]

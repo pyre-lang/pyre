@@ -332,6 +332,13 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "decode_instruction_forward_dispatch",
         "pyopcode.py dispatch_bytecode EXTENDED_ARG loop (pc+packed one walk)",
     ),
+    // Bounded by the widest inline-cache region of the instruction set.
+    // `dispatch_bytecode` reads `next_instr` past nothing but the opcode, so
+    // the loop belongs to the same `@jit.unroll_safe` step.
+    (
+        "dispatch_pc_past_caches",
+        "pyopcode.py dispatch_bytecode next_instr (inline cache units)",
+    ),
     // `ctypefunc.py W_CTypeFunc._call` carries `@jit.unroll_safe`, and the two
     // halves it is split into here both take it: the body that converts the
     // arguments into the libffi exchange buffer, and the `finally` that

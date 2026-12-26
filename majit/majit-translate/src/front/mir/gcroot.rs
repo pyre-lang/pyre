@@ -2786,10 +2786,7 @@ impl<'a> RootStackAnalyzer<'a> {
                     &const_generics,
                 ) {
                     Some(mut body) => {
-                        elaborate_explicit_root_closes(self.llbc, &mut body, &|reg| {
-                            regular_call_name_path(reg, self.llbc)
-                        });
-                        elaborate_moved_out_drops(self.llbc, &mut body);
+                        elaborate_drops(self.llbc, &mut body);
                         self.analyze_body(&body, seen)
                     }
                     None => {
@@ -2803,10 +2800,7 @@ impl<'a> RootStackAnalyzer<'a> {
             }
             None => match fd.unstructured_owned() {
                 Some(mut body) => {
-                    elaborate_explicit_root_closes(self.llbc, &mut body, &|reg| {
-                        regular_call_name_path(reg, self.llbc)
-                    });
-                    elaborate_moved_out_drops(self.llbc, &mut body);
+                    elaborate_drops(self.llbc, &mut body);
                     self.analyze_body(&body, seen)
                 }
                 // A tagged but unreadable drop body used to take the body-less
@@ -7537,6 +7531,11 @@ pub fn erased_root_bracket_guards(
     root_stack_state: &RootStackState,
 ) -> Vec<usize> {
     let llbc = context.llbc;
+    // `elaborate_drops` runs before the erasure and only adds blocks, so
+    // the local indices stay the caller's.
+    let mut elaborated = body.clone();
+    elaborate_drops(llbc, &mut elaborated);
+    let body = &elaborated;
     // A body the scalar replacement rewrote keeps no bracket at all.
     // The lowering erases after splicing the `always_inline` helpers
     // (`erase_or_keep`); answer for the same body. A splice appends the
@@ -10280,6 +10279,167 @@ pub(in crate::front::mir) fn vec_init_at_drop(
     let entry = vec_local_entry_bits(body, llbc, local, &dropped);
     let bits = vec_init_bits_at_term(body, bb, local, entry.get(bb).copied().unwrap_or(0));
     vec_init_from_bits(bits)
+}
+
+/// rustc's drop elaboration (`rustc_mir_transform::elaborate_drops`), which
+/// the artefact's MIR predates, over a body about to be erased, lowered or
+/// analyzed.
+pub(in crate::front::mir) fn elaborate_drops(llbc: &Llbc, body: &mut Unstructured) {
+    split_conditional_drops(llbc, body);
+    elaborate_explicit_root_closes(llbc, body, &|reg| regular_call_name_path(reg, llbc));
+    elaborate_moved_out_drops(llbc, body);
+}
+
+/// A `Drop` of `place` whose lowering depends on whether the place still
+/// holds its value: a `Vec` header free, a user destructor, a root-bracket
+/// close or an object-lock release. A type the lowering erases emits nothing
+/// on either path.
+fn drop_reads_init_state(place: &Place, glue: &RegularCall, llbc: &Llbc) -> bool {
+    if owner_root_guard::tyref_is_erased_drop(&place.ty, llbc)
+        || rbigint_gc_root::tyref_is_erased_drop(&place.ty, llbc)
+        || frame_anchor::tyref_is_erased_drop(&place.ty, llbc)
+        || frame_box::erased_tyref_lowering(&place.ty, llbc).is_some()
+        || tyref_is_error_carrier(&place.ty, llbc)
+    {
+        return false;
+    }
+    tyref_is_owned_vec(&place.ty, llbc)
+        || tyref_has_local_user_drop(&place.ty, llbc)
+        || tyref_contains_root_scope(&place.ty, llbc)
+        || drop_lowers_as_glue_call(place, glue, llbc)
+        || drop_place_is_object_lock_guard(place, llbc)
+}
+
+/// A block of a scope-exit ladder: storage markers, then a `Drop` or a
+/// `Goto`. Copying one duplicates no computation and defines no local twice.
+fn is_scope_exit_block(body: &Unstructured, llbc: &Llbc, bb: usize) -> bool {
+    let block = &body.body()[bb];
+    block.statements.iter().all(|stmt| {
+        matches!(
+            stmt.stmt_kind_ref(),
+            Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_))
+        )
+    }) && matches!(
+        block.term_ref(llbc),
+        Ok(TermKind::Drop { .. } | TermKind::Goto { .. })
+    )
+}
+
+/// The open half of `elaborate_drops`: a `Drop` reached both with the local
+/// moved out and with it live. rustc tests a drop flag there. The flag is
+/// constant on each edge into the scope-exit ladder, so the paths that moved
+/// the local out get their own copy of the ladder blocks up to the `Drop`,
+/// where it is a `Goto`; the original keeps the paths that must run the
+/// destructor.
+///
+/// Only ladder blocks ([`is_scope_exit_block`]) are copied. A `Drop` whose
+/// paths meet before the ladder keeps its mixed state, which the lowering
+/// declines.
+fn split_conditional_drops(llbc: &Llbc, body: &mut Unstructured) {
+    // Each round separates one set of edges. The bound covers a body whose
+    // ladder forks on many locals at once; past it the remaining drops keep
+    // their mixed state.
+    let max_blocks = body.body().len().saturating_mul(2);
+    while body.body().len() < max_blocks {
+        let Some(split) = find_conditional_drop_split(llbc, body) else {
+            return;
+        };
+        let copy = body.body().len() as u64;
+        let blocks = body.body_mut();
+        let mut block = blocks[split.join].clone();
+        if let Some(target) = split.goto {
+            block.set_terminator_kind(serde_json::json!({"Goto": {"target": target}}));
+        }
+        blocks.push(block);
+        for pred in split.moved_out_preds {
+            blocks[pred].redirect_edges(split.join as u64, copy);
+        }
+    }
+}
+
+struct ConditionalDropSplit {
+    join: usize,
+    /// Predecessors of `join` that leave the local moved out.
+    moved_out_preds: Vec<usize>,
+    /// Set when `join` is the block of the `Drop` itself: its target.
+    goto: Option<u64>,
+}
+
+fn find_conditional_drop_split(llbc: &Llbc, body: &Unstructured) -> Option<ConditionalDropSplit> {
+    let forward = forward_reachable_mask(llbc, body);
+    let mut dropped: Option<Vec<Option<u64>>> = None;
+    let mut preds: Option<Vec<Vec<usize>>> = None;
+    let mut entry_of: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+    for (drop_bb, bb) in body.body().iter().enumerate() {
+        if !forward[drop_bb] {
+            continue;
+        }
+        let Ok(TermKind::Drop {
+            place,
+            fn_ptr,
+            target,
+            ..
+        }) = bb.term_ref(llbc)
+        else {
+            continue;
+        };
+        let PlaceKind::Local(local) = place.kind else {
+            continue;
+        };
+        if !drop_reads_init_state(place, fn_ptr, llbc) || !is_scope_exit_block(body, llbc, drop_bb)
+        {
+            continue;
+        }
+        let local = local as usize;
+        let dropped = dropped.get_or_insert_with(|| block_dropped_locals(body, llbc));
+        let entry = entry_of
+            .entry(local)
+            .or_insert_with(|| vec_local_entry_bits(body, llbc, local, dropped));
+        if vec_init_from_bits(entry[drop_bb]) != VecInit::Maybe {
+            continue;
+        }
+        let preds = preds.get_or_insert_with(|| {
+            let mut preds = vec![Vec::new(); body.body().len()];
+            for from in (0..body.body().len()).filter(|&from| forward[from]) {
+                for to in model_successors(body, llbc, from) {
+                    if !preds[to].contains(&from) {
+                        preds[to].push(from);
+                    }
+                }
+            }
+            preds
+        });
+        // Walk up the ladder to the join where the moved-out paths enter.
+        let mut seen = vec![drop_bb];
+        let mut work = vec![drop_bb];
+        while let Some(join) = work.pop() {
+            let mut moved_out_preds = Vec::new();
+            for &pred in &preds[join] {
+                let mut bits = vec_init_bits_at_term(body, pred, local, entry[pred]);
+                if let Ok(term) = body.body()[pred].term_ref(llbc) {
+                    bits = vec_transfer_term(bits, term, local, dropped[pred]);
+                }
+                match vec_init_from_bits(bits) {
+                    VecInit::Uninit => moved_out_preds.push(pred),
+                    VecInit::Maybe
+                        if !seen.contains(&pred) && is_scope_exit_block(body, llbc, pred) =>
+                    {
+                        seen.push(pred);
+                        work.push(pred);
+                    }
+                    VecInit::Init | VecInit::Maybe => {}
+                }
+            }
+            if !moved_out_preds.is_empty() {
+                return Some(ConditionalDropSplit {
+                    join,
+                    moved_out_preds,
+                    goto: (join == drop_bb).then_some(*target),
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Charon keeps the scope-end `Drop` that rustc's drop elaboration

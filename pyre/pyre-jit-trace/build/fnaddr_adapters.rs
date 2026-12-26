@@ -1952,6 +1952,7 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
         | ResultConversion::VecToGcList { .. }
         | ResultConversion::VecHeader
         | ResultConversion::ArcHandle
+        | ResultConversion::FrameInstance
         | ResultConversion::SliceOut { .. }
         | ResultConversion::FatDynOut
         | ResultConversion::ExceptionTransformed { .. } => None,
@@ -3351,6 +3352,9 @@ fn emit_result_reg(
         }
         ResultConversion::ArcHandle => {
             out.push_str("std::sync::Arc::into_raw(value) as usize as i64");
+        }
+        ResultConversion::FrameInstance => {
+            out.push_str("value.into_instance() as usize as i64");
         }
         ResultConversion::StringToStr { .. } => {
             // rstr `STR` (`rstr.py mallocstr` / `alloc_utf8_payload`), not a
@@ -6903,8 +6907,8 @@ mod tests {
     #[test]
     fn rtyped_inline_struct_without_nested_layout_is_rejected() {
         let target = record_target(
-            "pyre_interpreter::pyframe::snapshot",
-            adt_ty("pyre_interpreter::pyframe::FrameBox"),
+            "pyre_interpreter::call::inline_guard",
+            adt_ty("pyre_interpreter::call::InlineGuard"),
         );
         let plan = plan_adapter(&target).expect("plan");
         let layouts = vec![size_spec(
@@ -6912,15 +6916,15 @@ mod tests {
             40,
             vec![
                 field_spec(
-                    "pyframe::FrameBox.owner_root",
+                    "call::InlineGuard.owner_root",
                     0,
                     24,
                     ArrayFlag::Struct,
                     false,
                 ),
-                field_spec("pyframe::FrameBox.ptr", 24, 8, ArrayFlag::Pointer, false),
+                field_spec("call::InlineGuard.ptr", 24, 8, ArrayFlag::Pointer, false),
                 field_spec(
-                    "pyframe::FrameBox.borrowed",
+                    "call::InlineGuard.borrowed",
                     32,
                     1,
                     ArrayFlag::Unsigned,
@@ -6932,6 +6936,18 @@ mod tests {
             attach_rtyped_layouts(&plan.result, &layouts),
             Err("rtyped-inline-struct")
         );
+    }
+
+    /// `baseobjspace.py` `createframe` returns the `PyFrame`: the adapter
+    /// hands back that pointer and allocates no shell for the handle.
+    #[test]
+    fn frame_box_result_is_released_to_the_frame_pointer() {
+        let src = emit_result(adt_ty("pyre_interpreter::pyframe::FrameBox"), &[]);
+        assert!(
+            src.contains("value.into_instance() as usize as i64"),
+            "{src}"
+        );
+        assert!(!src.contains("rtyped_alloc"), "{src}");
     }
 
     #[test]

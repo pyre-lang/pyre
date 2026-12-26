@@ -3564,6 +3564,18 @@ impl BasicBlock {
         self.term_cache = OnceLock::new();
     }
 
+    /// Point every edge of the terminator that enters block `from` at block
+    /// `to` instead, the unwind edge included.
+    pub fn redirect_edges(&mut self, from: u64, to: u64) {
+        let mut kind = self.terminator.kind_value().clone();
+        for_each_term_kind_block_index(&mut kind, &mut |slot| {
+            if slot.as_u64() == Some(from) {
+                *slot = Value::from(to);
+            }
+        });
+        self.set_terminator_kind(kind);
+    }
+
     /// Replace the terminator kind without keeping the parsed tree; `kind_value` parses it again
     /// on demand.
     fn set_terminator_kind_raw(&mut self, kind: &Value) {

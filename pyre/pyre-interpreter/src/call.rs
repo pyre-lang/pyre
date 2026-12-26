@@ -19,12 +19,6 @@ use crate::{
 /// `function.py:131/214/231 new_frame.run(self.name, self.qualname)`.
 /// Generator creation must capture the function's writable metadata rather
 /// than lazily rereading the immutable code object's names.
-///
-/// Residual: `into_generator_named` walks `capture_coroutine_origin`
-/// (`vec::into_iter::IntoIter::map` is not a registered graph) and
-/// `Option::map` closures. Generator construction is off the CALL_KW
-/// hot path (`PyCode.funcrun` only takes this arm for `CO_GENERATOR`).
-#[majit_macros::dont_look_inside]
 pub(crate) fn frame_into_generator_for_function(
     frame: crate::pyframe::FrameBox,
     function: PyObjectRef,

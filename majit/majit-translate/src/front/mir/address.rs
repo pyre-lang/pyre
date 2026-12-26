@@ -3003,6 +3003,7 @@ impl<'a> Lowering<'a> {
             }
             plan
         };
+        let cell_args: Vec<usize> = plan.iter().map(|(index, ..)| *index).collect();
         let mut copies = Vec::new();
         let mut replacements = Vec::new();
         for (index, root, class) in plan {
@@ -3043,11 +3044,14 @@ impl<'a> Lowering<'a> {
                 GcMutRefArg::CellPlace(_) => {}
             }
         }
-        let OpKind::Call { args, .. } = op_kind else {
+        let OpKind::Call { target, args, .. } = op_kind else {
             return Ok(copies);
         };
         for (index, cell) in replacements {
             args[index] = LinkArg::Value(cell);
+        }
+        if let Some(call_abi) = target.call_abi_mut() {
+            call_abi.cell_args = cell_args;
         }
         Ok(copies)
     }

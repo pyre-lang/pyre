@@ -1716,6 +1716,70 @@ pub(crate) fn reload_live_topframeref_after_blackhole_drive(
     }
 }
 
+/// Run `drive` (`blackhole.py convert_and_run_from_pyjitpl`) with the Python
+/// frame of each framestack level: a level publishes its frame as
+/// `topframeref` while it runs, and `finish_blackhole_level` ends it.
+///
+/// `per_frame` holds `(frame, stack base)` per level, outermost first. The
+/// frames are rooted here, so read them after the last call that can collect
+/// (`hooks.on_abort` in `aborted_tracing`).
+pub(crate) fn with_python_blackhole_levels<R>(
+    ec: *mut pyre_interpreter::PyExecutionContext,
+    per_frame: Vec<(i64, usize)>,
+    drive: impl FnOnce(
+        &[(i64, usize)],
+        &dyn Fn(i64),
+        &dyn Fn(i64, majit_metainterp::blackhole::LevelExit) -> Option<i64>,
+    ) -> R,
+) -> R {
+    let mut frame_ptrs: Vec<i64> = per_frame.iter().map(|&(ptr, _)| ptr).collect();
+    let _frame_ptr_roots = pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut frame_ptrs);
+    // The collector rewrites these words behind the borrow checker's back.
+    let rooted = frame_ptrs.as_ptr();
+    let levels = frame_ptrs.len();
+    // SAFETY: `frame_ptrs` keeps its buffer until this function returns, and
+    // `level` is below its length.
+    let frame_at = |level: usize| unsafe { rooted.add(level).read_volatile() };
+    let set_topframeref = |frame_ptr: i64| {
+        if ec.is_null() || frame_ptr == 0 {
+            return;
+        }
+        unsafe {
+            (*ec).set_topframeref(frame_ptr as *mut PyFrame);
+        }
+    };
+    // `pyframe.py execute_frame` `insert_stack_check_here` charges each
+    // interpreter activation. Levels below the root were entered by the walk,
+    // so the drive charges them here. Guards left when the drive returns early
+    // drop by RAII. The key is the live frame GCREF, stored through
+    // `enter_recursive_frame`'s Ref path (`executioncontext.py` has no
+    // accounted slot; pyre stores the claim like `topframeref`).
+    let level_recursion = std::cell::RefCell::new(
+        (1..levels)
+            .map(frame_at)
+            .filter(|&frame_ptr| frame_ptr != 0)
+            .map(|frame_ptr| {
+                pyre_interpreter::call::enter_recursive_frame(frame_ptr as *const PyFrame)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let finish_level = |frame_ptr: i64, exit: majit_metainterp::blackhole::LevelExit| {
+        let portal_frame = if levels == 0 { 0 } else { frame_at(0) };
+        let replaced =
+            pyre_jit_trace::state::finish_blackhole_level(frame_ptr, portal_frame, ec, exit);
+        if frame_ptr != 0 {
+            level_recursion.borrow_mut().pop();
+        }
+        replaced
+    };
+    let per_frame: Vec<(i64, usize)> = per_frame
+        .iter()
+        .enumerate()
+        .map(|(level, &(_, stack_base))| (frame_at(level), stack_base))
+        .collect();
+    drive(&per_frame, &set_topframeref, &finish_level)
+}
+
 /// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` for the Python
 /// portal: convert the abort framestack with the recursive-portal runner
 /// and each level's own red frame.
@@ -1724,7 +1788,7 @@ fn run_python_portal_abort_blackhole(
     jit_state: &mut pyre_jit_trace::state::PyreJitState,
     env: &pyre_jit_trace::state::PyreEnv,
 ) -> Option<majit_metainterp::jitexc::PortalResume> {
-    let mut per_frame = {
+    let per_frame = {
         let attempt = driver.read_attempt();
         let pending = attempt.pending_abort_blackhole()?;
         if let Some(banks) = pending.abort_banks.as_deref() {
@@ -1749,58 +1813,22 @@ fn run_python_portal_abort_blackhole(
             per_frame
         }
     };
-    let mut frame_ptrs: Vec<i64> = per_frame.iter().map(|&(ptr, _)| ptr).collect();
-    let _frame_ptr_roots = pyre_jit_trace::trace::ResumeRefSliceRoots::arm(&mut frame_ptrs);
-    for (slot, &ptr) in per_frame.iter_mut().zip(frame_ptrs.iter()) {
-        slot.0 = ptr;
-    }
     let jitdrivers_sd =
         pyre_jit_trace::state::python_portal_bh_jitdrivers_sd(&driver.shared_meta().staticdata);
     let ec =
         pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
-    let set_topframeref = |frame_ptr: i64| {
-        if ec.is_null() || frame_ptr == 0 {
-            return;
-        }
-        unsafe {
-            (*ec).set_topframeref(frame_ptr as *mut PyFrame);
-        }
-    };
-    // `pyframe.py execute_frame` `insert_stack_check_here` charges each
-    // interpreter activation. Levels below the root were minted by the walker;
-    // `eval.rs` `run_blackhole_interp_to_cancel_tracing` charges them for the
-    // drive. Guards left when the drive returns early drop by RAII. The key
-    // is the live frame GCREF after the publish above, stored through
-    // `enter_recursive_frame`'s Ref path.
-    let level_recursion = std::cell::RefCell::new(
-        per_frame
-            .iter()
-            .skip(1)
-            .filter(|&&(frame_ptr, _)| frame_ptr != 0)
-            .map(|&(frame_ptr, _)| {
-                pyre_interpreter::call::enter_recursive_frame(frame_ptr as *const PyFrame)
-            })
-            .collect::<Vec<_>>(),
-    );
-    let portal_frame = per_frame.first().map(|&(p, _)| p).unwrap_or(0);
-    let finish_level = |frame_ptr: i64, exit: majit_metainterp::blackhole::LevelExit| {
-        let replaced =
-            pyre_jit_trace::state::finish_blackhole_level(frame_ptr, portal_frame, ec, exit);
-        if frame_ptr != 0 {
-            level_recursion.borrow_mut().pop();
-        }
-        replaced
-    };
     let root_brackets = driver.take_pending_abort_root_brackets();
     let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
-    let resume = driver.run_pending_abort_blackhole_configured(
-        jit_state,
-        env,
-        Some(jitdrivers_sd),
-        Some(per_frame.as_slice()),
-        Some(&set_topframeref as &dyn Fn(i64)),
-        Some(&finish_level as &dyn Fn(i64, majit_metainterp::blackhole::LevelExit) -> Option<i64>),
-    );
+    let resume = with_python_blackhole_levels(ec, per_frame, |per_frame, on_enter, on_leave| {
+        driver.run_pending_abort_blackhole_configured(
+            jit_state,
+            env,
+            Some(jitdrivers_sd),
+            Some(per_frame),
+            Some(on_enter),
+            Some(on_leave),
+        )
+    });
     drop(reopened);
     reload_live_topframeref_after_blackhole_drive(ec);
     resume

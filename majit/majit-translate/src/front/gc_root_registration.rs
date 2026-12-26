@@ -600,6 +600,15 @@ fn follow_to_local_aggregate(
                     _,
                     Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. },
                 )) => match &place.kind {
+                    // A `FrameAnchor` is the frame word its constructor took,
+                    // so it is as local as that argument.
+                    PlaceKind::Local(anchor)
+                        if super::frame_anchor::tyref_is_anchor(&place.ty, llbc) =>
+                    {
+                        unique_anchor_frame_arg(body, llbc, *anchor as usize).is_some_and(|frame| {
+                            follow_to_local_aggregate(frame, body, llbc, defs, depth + 1, visiting)
+                        })
+                    }
                     PlaceKind::Local(_) => ends_at_local_aggregate(place, body, llbc),
                     // `&raw mut (*p)` / `&mut *p`: the Deref is a reborrow of a
                     // pointer temporary. Follow `p`; a heap pointer or argument
@@ -616,14 +625,22 @@ fn follow_to_local_aggregate(
                         && ty_is_pointer(dest_ty, llbc)
                         && follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
                 }
+                // Charon spells a pointer cast as a unary operator.
+                Some(StmtKind::Assign(dest, Rvalue::UnaryOp(kind, next)))
+                    if kind.get("Cast").is_some() =>
+                {
+                    ty_is_pointer(&dest.ty, llbc)
+                        && super::operand_tyref(next).is_some_and(|src| ty_is_pointer(src, llbc))
+                        && follow_to_local_aggregate(next, body, llbc, defs, depth + 1, visiting)
+                }
                 _ => false,
             }
         }
         // Unique Call dest of a pointer type whose receiver is a
-        // `FrameBox`: the handle is the frame word (`frame_box`), so the
-        // pointer read out of it is that livevar. Follow the receiver; an
-        // argument or heap-held handle still fails
-        // `ends_at_local_aggregate`.
+        // `FrameBox` or a `FrameAnchor`: the handle is the frame word
+        // (`frame_box`, `frame_anchor`), so the pointer read out of it is
+        // that livevar. Follow the receiver; a borrowed or heap-held
+        // handle still fails `ends_at_local_aggregate`.
         UniqueLocalDef::Call { bb } => {
             let first = body
                 .body()
@@ -634,6 +651,8 @@ fn follow_to_local_aggregate(
                         call.args.first().filter(|first| {
                             super::operand_tyref(first)
                                 .is_some_and(|ty| super::frame_box::tyref_is_frame_box(ty, llbc))
+                                || super::frame_anchor::classify(call, llbc)
+                                    == Some(super::frame_anchor::Op::Live)
                         })
                     }
                     _ => None,
@@ -654,12 +673,26 @@ fn ends_at_local_aggregate(place: &Place, body: &Unstructured, llbc: &Llbc) -> b
     };
     let base = base as usize;
     let arg_count = body.locals.arg_count as usize;
-    base > arg_count
-        && body
-            .locals
-            .locals
-            .get(base)
-            .is_some_and(|local| !ty_is_pointer(&local.ty, llbc))
+    body.locals.locals.get(base).is_some_and(|local| {
+        // A by-value `FrameBox` argument is the frame GCREF itself, a
+        // livevar of this graph like any other Ref argument.
+        !ty_is_pointer(&local.ty, llbc)
+            && (base > arg_count || super::frame_box::tyref_is_frame_box(&local.ty, llbc))
+    })
+}
+
+/// The frame argument of the unique `FrameAnchor` constructor that defines
+/// local `anchor`.
+fn unique_anchor_frame_arg<'a>(
+    body: &'a Unstructured,
+    llbc: &Llbc,
+    anchor: usize,
+) -> Option<&'a Operand> {
+    let call = super::defining_call_ref(llbc, body, anchor)?;
+    if super::frame_anchor::classify(call, llbc) != Some(super::frame_anchor::Op::New) {
+        return None;
+    }
+    call.args.first()
 }
 
 pub(in crate::front::mir) fn drop_method_id(llbc: &Llbc, adt_id: u64) -> Option<u64> {

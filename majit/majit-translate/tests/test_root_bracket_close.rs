@@ -2413,10 +2413,14 @@ fn finish_for_call_erases_the_frame_locals_root_registration() {
     }
 }
 
-/// A guard over a heap frame pointer (`into_raw` / `as_mut_ptr`) is not
-/// a scalar-replaced local aggregate. The opener stays in the jitcode.
+/// `into_generator_named` takes the `FrameBox` by value and reads the frame
+/// back through a `FrameAnchor`: the word is a livevar of the graph
+/// (`pyframe.py` `initialize_as_generator`), so no root op reaches the
+/// jitcode. Its MemoryError path spells `drop(_root); drop(_frame_roots)`
+/// before the scope-exit `Drop`s of the same two guards, which the other
+/// return path still has to run.
 #[test]
-fn into_generator_named_keeps_heap_frame_root_registration() {
+fn into_generator_named_erases_its_frame_roots() {
     let llbc = interpreter_llbc();
     let ids = frame_locals_root_new_ids(llbc);
     assert!(
@@ -2426,9 +2430,38 @@ fn into_generator_named_keeps_heap_frame_root_registration() {
     let graph = lower_named(llbc, "into_generator_named");
     assert_eq!(
         calls_to_frame_locals_root_new(&graph, &ids),
-        1,
-        "into_generator_named must keep the heap-pointer FrameLocalsRoot::new"
+        0,
+        "into_generator_named still calls FrameLocalsRoot::new"
     );
+    for leaf in [
+        "push_roots",
+        "pin_root",
+        "shadow_stack_get",
+        "root_scope_close",
+        "root_scope_close_word",
+        "register_frame_locals_slot",
+        "unregister_frame_locals_slot",
+        "drop",
+    ] {
+        assert_eq!(
+            calls_to(&graph, leaf),
+            0,
+            "into_generator_named still calls {leaf}"
+        );
+    }
+    assert!(
+        graph.notes.is_empty(),
+        "into_generator_named must lower without a decline: {:?}",
+        graph.notes
+    );
+    // The erasure is decided on the body whose conditional drops are split,
+    // so the guards of the source body owe no close either.
+    let owed = with_linked_lowering(llbc, |context| {
+        let fd = fun_decl_named(llbc, "into_generator_named");
+        let body = fd.unstructured().expect("into_generator_named body");
+        owed_closes(context, llbc, fd, &body, &RootStackState::new(llbc))
+    });
+    assert_eq!(owed, 0, "an erased guard is counted as an unclosed bracket");
 }
 
 /// `do_call` `n == 1` pins `args_w[0]` with `base()` + `pin_root` + `get(base)`.

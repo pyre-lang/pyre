@@ -5611,6 +5611,26 @@ pub(crate) fn helper_abort_resume_pc(
     None
 }
 
+/// Whether this helper's caller has no residual route for its CALL while an
+/// effect that no journal undoes already stands in the walk.
+///
+/// An ordinary helper answers for its own CALL: with nothing unrewindable
+/// applied since its entry, the caller cuts it and records the CALL as a
+/// residual. The exception-edge helpers
+/// ([`is_operation_error_access_directly_jitcode`]) have no such route, since
+/// a residual call cannot pass the unforced virtualizable, so their caller
+/// propagates the error to the walk's end. What counts there is the whole
+/// walk: an entry replay would re-apply a heap-writing residual that ran
+/// before this CALL. `run_blackhole_interp_to_cancel_tracing` (`pyjitpl.py`)
+/// converts the frames where they stand.
+///
+/// [`is_operation_error_access_directly_jitcode`]:
+///     crate::jitcode_runtime::is_operation_error_access_directly_jitcode
+pub(crate) fn helper_abort_has_no_residual_route(helper_index: Option<usize>) -> bool {
+    helper_index.is_some_and(crate::jitcode_runtime::is_operation_error_access_directly_jitcode)
+        && fbw_heap_writing_effect_count() > 0
+}
+
 /// Whether the walk Err arm may stage an abort image for `error`.
 ///
 /// `LoopBearingCalleeInlineUnsupported { blackhole_required: false }`
@@ -6005,7 +6025,9 @@ pub fn walk<Sym: WalkSym>(
                 // re-apply an unrewindable effect (`do_residual_call` is the
                 // look-inside decline / failed `perform_call` path).
                 let effects_moved = fbw_executed_effect_count() != effects_at_step;
-                let helper_call_unrewindable = match (
+                let helper_call_unrewindable = helper_abort_has_no_residual_route(
+                    ctx.fbw_mode.transparent_helper_jitcode_index,
+                ) || match (
                     ctx.fbw_mode.transparent_helper_effects_at_entry,
                     ctx.fbw_mode.transparent_helper_trace_at_entry,
                     ctx.fbw_mode.transparent_helper_heap_writing_at_entry,

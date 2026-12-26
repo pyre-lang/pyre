@@ -8297,7 +8297,7 @@ impl<M: Clone> MetaInterp<M> {
         green_args: &[(crate::jitcode::JitArgKind, i64)],
         red_args: &[(crate::jitcode::JitArgKind, OpRef, i64)],
     ) -> Option<crate::TraceAction> {
-        self.with_trace_ctx_and_framestack(
+        let action = self.with_trace_ctx_and_framestack(
             |ctx, frames, target, decision, exec_i, exec_r, exec_f, exec_v| {
                 let runtime = ClosureRuntimeWithResolver::new(
                     |_pc| 0,
@@ -8308,11 +8308,35 @@ impl<M: Clone> MetaInterp<M> {
                     exec_f,
                     exec_v,
                 );
-                dispatch::trace_jitcode_from_merge_point_in_framestack(
+                dispatch::trace_jitcode_from_merge_point(
                     ctx, frames, sym, jitcode, header_pc, &runtime, green_args, red_args,
                 )
             },
-        )
+        )?;
+        Some(self.raise_if_trace_too_long(action))
+    }
+
+    /// `pyjitpl.py MetaInterp._interpret`:
+    ///
+    /// ```python
+    /// self.framestack[-1].run_one_step()
+    /// self.blackhole_if_trace_too_long()
+    /// ```
+    ///
+    /// `run_to_end` stops after the overflowing step with `Abort`, because
+    /// the bookkeeping needs the warmstate it does not hold.
+    /// `blackhole_if_trace_too_long` does that bookkeeping
+    /// (`prepare_trace_segmenting` / `disable_noninlinable_function`) and
+    /// raises `SwitchToBlackhole(ABORT_TOO_LONG)`, whichever driver's merge
+    /// point the walk started from.
+    fn raise_if_trace_too_long(&mut self, action: crate::TraceAction) -> crate::TraceAction {
+        if matches!(action, crate::TraceAction::Abort)
+            && self.blackhole_if_trace_too_long().is_some()
+        {
+            crate::TraceAction::SwitchToBlackhole(SwitchToBlackhole::too_long())
+        } else {
+            action
+        }
     }
 
     /// Split the borrows of `MetaInterp`'s history, frame stack and warmstate.
@@ -8439,12 +8463,7 @@ impl<M: Clone> MetaInterp<M> {
         };
         // recursive-call recursive-portal inline decision, sharing
         // `decide_recursive_inline` with `should_inline_core` so the
-        // dispatch-side and metainterp-side decisions cannot drift.  The
-        // `should_disable` (`dont_trace_here` → `disable_noninlinable_function`)
-        // side-effect is deferred: it needs `&mut warm_state` (unavailable
-        // under this split-borrow) and only matters once a producer makes
-        // this path reachable, so it is wired with the producer slice; the
-        // decision itself is identical with or without it.
+        // dispatch-side and metainterp-side decisions cannot drift.
         let recursive_decision = |jd_index: usize,
                                   green_values: &[i64],
                                   inline_depth: usize,
@@ -8458,7 +8477,7 @@ impl<M: Clone> MetaInterp<M> {
             // one: `decide_recursive_inline` exists to keep this decision and
             // that resolver from drifting, which they would if one asked the
             // celltable about a cell the other never looked at.
-            let warm_state = Self::jd_warmstate(staticdata, jd_index);
+            let mut warm_state = Self::jd_warmstate(staticdata, jd_index);
             let pin = crate::warmstate::GreenRefPin::pin_slices(green_values, &spec);
             let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
             pin.reload(&mut live);
@@ -8475,13 +8494,19 @@ impl<M: Clone> MetaInterp<M> {
             let callee_compiled = pending_green_key == Some(green_key)
                 || warm_state.get_compiled(green_key).is_some();
             let can_inline = warm_state.can_inline_callable(green_key);
-            let (decision, _should_disable) = decide_recursive_inline(
+            let (decision, should_disable) = decide_recursive_inline(
                 callee_compiled,
                 can_inline,
                 inline_depth,
                 recursive_depth,
                 warm_state.max_unroll_recursion() as usize,
             );
+            if should_disable {
+                // `_opimpl_recursive_call`:
+                // `warmrunnerstate.dont_trace_here(greenboxes)`.
+                pin.reload(&mut live);
+                warm_state.disable_noninlinable_function_for_key(&pin, &mut live);
+            }
             decision
         };
         // recursive-call concrete recursive-callee execution: run the compiled loop
@@ -8613,24 +8638,7 @@ impl<M: Clone> MetaInterp<M> {
         // consult other cells.
         self.last_exc_value.set(last_exc_value);
         self.class_of_last_exc_is_const = last_exc_class_is_const;
-        // pyjitpl.py `_interpret`:
-        //
-        //     self.framestack[-1].run_one_step()
-        //     self.blackhole_if_trace_too_long()
-        //
-        // `run_to_end` stops after the overflowing step with `Abort`.
-        // `blackhole_if_trace_too_long` is the raise
-        // `SwitchToBlackhole(ABORT_TOO_LONG)` (`prepare_trace_segmenting` /
-        // `disable_noninlinable_function`). `_compile_and_run_once` then
-        // `except SwitchToBlackhole`.
-        let action = if matches!(action, crate::TraceAction::Abort) {
-            match self.blackhole_if_trace_too_long() {
-                Some(_) => crate::TraceAction::SwitchToBlackhole(SwitchToBlackhole::too_long()),
-                None => action,
-            }
-        } else {
-            action
-        };
+        let action = self.raise_if_trace_too_long(action);
         // pyjitpl.py `_compile_and_run_once` `except SwitchToBlackhole`:
         // `run_blackhole_interp_to_cancel_tracing` reads `self.framestack`.
         // Stamp `MIFrame.pc` so `copy_data_from_miframe` resumes where the
@@ -8687,16 +8695,8 @@ impl<M: Clone> MetaInterp<M> {
     /// control-flow exception. Their registers already have the JitCode ABI;
     /// no source-PC mapping or state-field register reconstruction is needed.
     ///
-    /// `per_frame` / `on_enter_level` / `on_leave_level` are the pyre
-    /// `virtualizable_ptr` plumbing that
-    /// `blackhole.py convert_and_run_from_pyjitpl` does not need: upstream
-    /// `_copy_data_from_miframe` copies each MIFrame's own registers, and
-    /// `bhimpl_getfield_vable_*` reads the struct operand from those
-    /// registers. Our `virtualizable_ptr` is a separate field used only by
-    /// traceback recording and `executioncontext.py enter`/`leave`. Passing
-    /// `None` assigns the portal vable to every level, so a cancelled
-    /// inlined callee would mark the caller's frame finished and publish
-    /// the caller as `topframeref`.
+    /// A caller whose per-level arguments come from the framestack runs the two
+    /// halves itself and reads them in between.
     pub fn run_blackhole_interp_to_cancel_tracing<P: crate::blackhole::BlackholeInterpPool>(
         &mut self,
         stb: SwitchToBlackhole,
@@ -8705,9 +8705,28 @@ impl<M: Clone> MetaInterp<M> {
         on_enter_level: Option<&dyn Fn(i64)>,
         on_leave_level: Option<&dyn Fn(i64, crate::blackhole::LevelExit) -> Option<i64>>,
     ) -> crate::jitexc::JitException {
-        let ctx = self.tracing.as_mut().expect("cancelling a live trace");
+        let raising_exception = stb.raising_exception;
+        self.abort_tracing_to_blackhole(stb.reason);
+        self.convert_and_run_from_pyjitpl(
+            raising_exception,
+            builder,
+            per_frame,
+            on_enter_level,
+            on_leave_level,
+        )
+    }
+
+    /// The `self.aborted_tracing(stb.reason)` half of
+    /// `pyjitpl.py run_blackhole_interp_to_cancel_tracing`. The framestack
+    /// stays, with every register box holding its value.
+    ///
+    /// `hooks.on_abort` runs in here and can collect, so a frame pointer read
+    /// before this call may be stale after it.
+    pub fn abort_tracing_to_blackhole(&mut self, reason: i32) {
         assert!(
-            !ctx.abort_after_panic && !ctx.symbolic_residual_abort,
+            self.tracing
+                .as_ref()
+                .is_none_or(|ctx| !ctx.abort_after_panic && !ctx.symbolic_residual_abort),
             "a failed JitCode instruction has no executable blackhole continuation"
         );
         // `MIFrame.pc` upstream is the next instruction after operand decode.
@@ -8739,32 +8758,21 @@ impl<M: Clone> MetaInterp<M> {
             top.jitcode.name
         );
         top.pc = top.code_cursor;
-        // `pyjitpl.py run_blackhole_interp_to_cancel_tracing(stb)` reads the
-        // caught `SwitchToBlackhole`, not a side slot.
-        let reason = stb.reason;
-        let raising_exception = stb.raising_exception;
-        ctx.synchronize_virtualizable_after_guard_failure();
-        let vable = ctx.virtualizable_heap_ptr().map_or(0, |ptr| ptr as i64);
+        // Rewrite non-const register boxes to inline Consts while the
+        // recorder is still alive so `_copy_data_from_miframe` can read
+        // `getint()` / `getref_base()` after `abort_trace_history` drops it.
+        // A compiled segment already consumed the recorder;
+        // `compile_segment_for_blackhole` took the same state before that.
+        self.capture_blackhole_state();
         // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` is
         // `aborted_tracing(reason)` then `convert_and_run_from_pyjitpl`.
         // `blackhole_if_trace_too_long` already ran when the trace crossed
         // the limit; calling it again bumps `trace_next_iteration` and
         // `JC_DONT_TRACE_HERE` a second time.
-        let vinfo = self.virtualizable_info();
-        let last_exc_value = self.last_exc_value.get();
         self.pending_abort_reason.set(None);
         // This is the runner: `convert_and_run_from_pyjitpl` below consumes
         // the framestack, so no later abort may stage it for another.
         self.interpret_framestack_for_abort = false;
-        self.interpret_abort_virtualizable = None;
-        // Rewrite non-const register boxes to inline Consts while the
-        // recorder is still alive so `_copy_data_from_miframe` can read
-        // `getint()` / `getref_base()` after `abort_trace_history` drops it.
-        if let Some(ctx) = self.tracing.as_ref() {
-            for frame in self.framestack.get_mut().frames.iter_mut() {
-                frame.freeze_values_into_const_boxes(ctx);
-            }
-        }
         // The blackhole below runs residual calls, and one of them may reach
         // `warmstate.py bound_reached`, whose MetaInterp is another object.
         // `compile_and_run_once` / `handle_guard_failure` close the profiler
@@ -8773,6 +8781,37 @@ impl<M: Clone> MetaInterp<M> {
         // one instead of handing it this MetaInterp.
         self.abort_trace_history(false);
         self.aborted_tracing(reason);
+    }
+
+    /// `blackhole.py convert_and_run_from_pyjitpl` on the framestack that
+    /// [`Self::abort_tracing_to_blackhole`] left.
+    ///
+    /// `per_frame` / `on_enter_level` / `on_leave_level` are the pyre
+    /// `virtualizable_ptr` plumbing that
+    /// `blackhole.py convert_and_run_from_pyjitpl` does not need: upstream
+    /// `_copy_data_from_miframe` copies each MIFrame's own registers, and
+    /// `bhimpl_getfield_vable_*` reads the struct operand from those
+    /// registers. Our `virtualizable_ptr` is a separate field used only by
+    /// traceback recording and `executioncontext.py enter`/`leave`. Passing
+    /// `None` assigns the portal vable to every level, so a cancelled
+    /// inlined callee would mark the caller's frame finished and publish
+    /// the caller as `topframeref`.
+    pub fn convert_and_run_from_pyjitpl<P: crate::blackhole::BlackholeInterpPool>(
+        &mut self,
+        raising_exception: bool,
+        builder: &mut P,
+        per_frame: Option<&[(i64, usize)]>,
+        on_enter_level: Option<&dyn Fn(i64)>,
+        on_leave_level: Option<&dyn Fn(i64, crate::blackhole::LevelExit) -> Option<i64>>,
+    ) -> crate::jitexc::JitException {
+        let vinfo = self.virtualizable_info();
+        // `walk_active_trace_refs` visits both of these where they are, so
+        // they are current after a collection in `hooks.on_abort`.
+        let last_exc_value = self.last_exc_value.get();
+        let (_, vable) = self
+            .interpret_abort_virtualizable
+            .take()
+            .expect("cancelling a live trace");
         // `blackhole.py convert_and_run_from_pyjitpl` copies every live
         // frame (`perform_call` has already run `setup_call`).
         let mut framestack = std::mem::replace(
@@ -11829,6 +11868,27 @@ impl<M: Clone> MetaInterp<M> {
         self.finish_and_compile(finish_args, finish_arg_types, exit_with_exception)
     }
 
+    /// The exception that leaves `target_token = compile.compile_trace(...)`
+    /// followed by `if target_token is not token: compile.giveup()`
+    /// (`pyjitpl.py compile_done_with_this_frame`) when no bridge was
+    /// attached. A `SwitchToBlackhole` raised inside `compile_trace`
+    /// (`opencoder.py tracing_done`) keeps its own reason; `giveup()` answers
+    /// for a `None` return.
+    fn compile_trace_failure(&self, outcome: CompileOutcome) -> SwitchToBlackhole {
+        let raised = match outcome {
+            CompileOutcome::SwitchToBlackhole { reason } => Some(reason),
+            CompileOutcome::Aborted => self.take_pending_abort_reason(),
+            CompileOutcome::Cancelled | CompileOutcome::Compiled { .. } => None,
+        };
+        match raised {
+            Some(reason) => SwitchToBlackhole {
+                reason,
+                raising_exception: false,
+            },
+            None => SwitchToBlackhole::giveup(),
+        }
+    }
+
     fn compile_trace_inner(
         &mut self,
         green_key: u64,
@@ -11837,6 +11897,8 @@ impl<M: Clone> MetaInterp<M> {
         finish_descr: Option<majit_ir::DescrRef>,
         entry_bridge: Option<u64>,
     ) -> CompileOutcome {
+        // Only this call's own give-up decides the reason the caller accounts.
+        self.pending_abort_reason.set(None);
         self.remember_compiled_graph_write();
         let _snapshot_guard = CompileSnapshotRootsGuard::new(
             &mut self.compile_snapshot_refs,
@@ -13286,7 +13348,14 @@ impl<M: Clone> MetaInterp<M> {
         if !self.interpret_framestack_for_abort || self.framestack.get_mut().is_empty() {
             return;
         }
-        let Some(ctx) = self.compile_tracing.as_ref() else {
+        self.capture_blackhole_state();
+    }
+
+    /// What `blackhole.py convert_and_run_from_pyjitpl` reads through the
+    /// recorder: each register box's value and the virtualizable. Nothing is
+    /// taken when the recorder is already gone.
+    fn capture_blackhole_state(&mut self) {
+        let Some(ctx) = self.tracing.as_ref().or(self.compile_tracing.as_ref()) else {
             return;
         };
         ctx.synchronize_virtualizable_after_guard_failure();
@@ -14635,6 +14704,25 @@ impl<M: Clone> MetaInterp<M> {
         self.attach_procedure_with_redirect_on_driver(jd_no, green_key, None, install_token);
     }
 
+    /// `pyjitpl.py _create_segmented_trace_and_blackhole` from the recorded
+    /// FINISH on, for a walk whose frames are on `self.framestack`: compile
+    /// the segment, then return the `SwitchToBlackhole` it raises
+    /// (`ABORT_SEGMENTED_TRACE`, or what `compile.giveup()` raised).
+    ///
+    /// The compile consumes the recorder and can collect, so the state the
+    /// blackhole reads is taken first and stays where
+    /// `walk_active_trace_refs` visits it.
+    pub fn compile_segment_for_blackhole(&mut self) -> SwitchToBlackhole {
+        self.capture_blackhole_state();
+        self.compile_segmented_trace_prefix();
+        SwitchToBlackhole {
+            reason: self
+                .take_pending_abort_reason()
+                .unwrap_or(counters::ABORT_SEGMENTED_TRACE),
+            raising_exception: false,
+        }
+    }
+
     /// `pyjitpl.py _create_segmented_trace_and_blackhole` compile half.
     ///
     /// Compile the prefix while History is still live. The caller then
@@ -14663,6 +14751,28 @@ impl<M: Clone> MetaInterp<M> {
             .assertion_error_typeptr
             .map_or(0, |f| f());
         let exception_box = OpRef::const_int(typeptr);
+        // `compile_trace(metainterp, resumekey, [exception_box])`, then
+        // `if target_token is not token: compile.giveup()`. The attempt goes
+        // on into the blackhole, so nothing here tears it down:
+        // `compile_finish_from_active_session` would drop the frames the
+        // blackhole finishes.
+        if let Some(bridge_key) = self.bridge_info().map(|bridge| bridge.green_key) {
+            let token = self
+                .staticdata
+                .exit_frame_with_exception_descr_ref
+                .clone()
+                .unwrap_or_else(|| crate::make_finish_fail_descr_typed(vec![Type::Int], true));
+            match self.compile_trace_finish(bridge_key, &[exception_box], true, token) {
+                CompileOutcome::Compiled { .. } => {
+                    self.stage_abort_reason(counters::ABORT_SEGMENTED_TRACE)
+                }
+                failed => {
+                    crate::mc_diag_bump(49);
+                    self.stage_abort_reason(self.compile_trace_failure(failed).reason);
+                }
+            }
+            return;
+        }
         let green_key = self.tracing.as_ref().map(|ctx| ctx.green_key);
         let result = self.compile_finish_from_active_session(
             &[exception_box],
@@ -18770,9 +18880,8 @@ impl<M: Clone> MetaInterp<M> {
     /// walker implements this gate independently
     /// (`pyre-jit-trace/src/jitcode_dispatch/inline_call.rs`).  Kept as the
     /// metainterp-side home of the whole `_opimpl_recursive_call` decision —
-    /// including the `dont_trace_here` side effect that the `recursive_decision`
-    /// closure defers until its producer slice is wired, and the not-tracing arm
-    /// no other caller of `decide_recursive_inline` models.  A census that finds
+    /// including the not-tracing arm no other caller of
+    /// `decide_recursive_inline` models.  A census that finds
     /// no callers here has found a retention decision, not dead weight.
     pub fn should_inline(&mut self, callee_key: u64, callee_raw: (usize, usize)) -> InlineDecision {
         // Extract inline-relevant info from ctx before calling impl
@@ -21343,26 +21452,10 @@ impl<M: Clone> MetaInterp<M> {
                     self.clear_pending_abort();
                     Ok(())
                 }
-                CompileOutcome::Cancelled => {
-                    // pyjitpl.py compile_done_with_this_frame /
-                    // compile_exit_frame_with_exception:
-                    //   target_token = compile.compile_trace(...)
-                    //   if target_token is not token: compile.giveup()
-                    // compile_trace returns None on InvalidLoop or a
-                    // non-final optimize; None is not the FINISH descr.
+                failed => {
                     self.abort_trace_live(false);
                     crate::mc_diag_bump(49);
-                    Err(SwitchToBlackhole::giveup())
-                }
-                // pyjitpl.py:3220/:3245 `compile.giveup()` per
-                // `rpython/jit/metainterp/compile.py` →
-                // `SwitchToBlackhole(Counters.ABORT_BRIDGE)`.  The
-                // bridge FINISH path shares the same giveup reason as
-                // the root FINISH path.
-                CompileOutcome::Aborted | CompileOutcome::SwitchToBlackhole { .. } => {
-                    self.abort_trace_live(false);
-                    crate::mc_diag_bump(49);
-                    Err(SwitchToBlackhole::giveup())
+                    Err(self.compile_trace_failure(failed))
                 }
             };
         }
@@ -28661,8 +28754,17 @@ mod metainterp_static_data_tests {
             "recursive_call_v/iIRFIRF",
             crate::jitcode::insns::BC_RECURSIVE_CALL_VOID,
         )]);
-        let _ = meta.run_blackhole_interp_to_cancel_tracing(
-            SwitchToBlackhole::bad_loop(),
+        // The caller reads a level's frame out of its registers. They hold the
+        // values only once `aborted_tracing` has run.
+        let portal_red = |meta: &mut MetaInterp<()>| {
+            meta.framestack.get_mut().frames[0].int_value_for_blackhole(1)
+        };
+        assert_eq!(portal_red(&mut meta), Some(0));
+        meta.abort_tracing_to_blackhole(SwitchToBlackhole::bad_loop().reason);
+        assert_eq!(portal_red(&mut meta), Some(40));
+        assert_eq!(meta.framestack.get_mut().len(), 2);
+        let _ = meta.convert_and_run_from_pyjitpl(
+            /* raising_exception */ false,
             &mut builder,
             Some(&per_frame),
             Some(&on_enter),
@@ -30532,6 +30634,97 @@ mod metainterp_static_data_tests {
                 .should_force_finish_tracing(key.get_uhash()),
             "driver 0 must not receive the secondary loop's JC_FORCE_FINISH"
         );
+    }
+
+    /// `pyjitpl.py MetaInterp._interpret` calls `blackhole_if_trace_too_long`
+    /// after every `run_one_step`, for every driver. An overflowing walk from
+    /// a secondary driver's merge point raises `ABORT_TOO_LONG` and marks
+    /// that driver's cell, so the next trace of the loop is segmented
+    /// (`warmstate.py bound_reached` `force_finish_trace`).
+    #[test]
+    fn overflowing_merge_point_walk_segments_the_next_trace_of_its_driver() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::JitArgKind;
+        struct Sym;
+        impl crate::JitCodeSym for Sym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+        }
+
+        let mut meta = MetaInterp::<()>::new(0);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let mut second = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("i", Type::Int)]);
+        second.portal_runner_adr = portal_runner_helper as *const () as i64;
+        second.index = Some(1);
+        meta.register_jitdriver_sd(first);
+        let idx1 = meta.register_jitdriver_sd(second.clone());
+        assert_eq!(idx1, 1);
+        meta.finish_setup_descrs_for_jitdrivers();
+
+        let key = gk(0x5ea);
+        let second = Arc::new(second);
+        let start = |meta: &mut MetaInterp<()>| {
+            let pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+            let action = meta.force_start_tracing(
+                key.get_uhash(),
+                pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                Some(Arc::clone(&second)),
+                &[Value::Int(1)],
+            );
+            assert!(matches!(action, crate::BackEdgeAction::StartedTracing));
+        };
+        start(&mut meta);
+        assert!(!meta.force_finish_trace);
+        meta.trace_ctx().unwrap().set_trace_limit(0);
+
+        let mut builder = crate::jitcode::JitCodeBuilder::new();
+        builder.jit_merge_point(1, &[], &[], &[], &[0], &[], &[]);
+        builder.record_binop_i(1, OpCode::IntAdd, 0, 0);
+        builder.int_return(1);
+        let jitcode = builder.finish();
+        let action = meta.trace_from_merge_point(
+            &mut Sym,
+            &jitcode,
+            0,
+            &[],
+            &[(JitArgKind::Int, OpRef::input_arg_typed(0, Type::Int), 1)],
+        );
+        assert!(
+            matches!(
+                action,
+                Some(crate::TraceAction::SwitchToBlackhole(stb))
+                    if stb == SwitchToBlackhole::too_long()
+            ),
+            "{action:?}"
+        );
+        assert!(
+            meta.adopt_aborted_framestack(),
+            "the blackhole finishes the frames the walk stopped in"
+        );
+        assert!(
+            meta.warm_state_for_driver(idx1)
+                .should_force_finish_tracing(key.get_uhash())
+        );
+        assert!(
+            !meta
+                .warm_state_for_driver(0)
+                .should_force_finish_tracing(key.get_uhash())
+        );
+
+        meta.abort_trace_live(false);
+        start(&mut meta);
+        assert!(meta.force_finish_trace, "the retry finishes as a segment");
     }
 
     /// pyjitpl.py `_opimpl_recursive_call` reads
@@ -37107,6 +37300,104 @@ mod tests {
         meta.clear_trace_session();
     }
 
+    /// A guard-origin bridge being traced, with one portal frame that returns
+    /// twice its int argument (40).
+    fn start_bridge_with_portal_frame() -> MetaInterp<()> {
+        use crate::jitcode::{JitArgKind, JitCodeBuilder};
+        let mut meta = MetaInterp::<()>::new(1);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let green_key = gk(0x5eb);
+        start_hash_trace(&mut meta, &green_key, &[1]);
+        let sum = {
+            let ctx = meta.trace_ctx().expect("should be tracing");
+            let i0 = OpRef::input_arg_int(0);
+            let c1 = ctx.const_int(1);
+            let sum = ctx.record_op(OpCode::IntAdd, &[i0, c1]);
+            let g = ctx.record_guard(OpCode::GuardTrue, &[i0]);
+            ctx.capture_snapshot_for_last_guard(&[sum], 0, 0);
+            ctx.set_fail_args(g, &[sum]);
+            sum
+        };
+        let jump_boxes = jump_boxes_from_recorder(&mut meta, &[sum]);
+        meta.compile_loop(&jump_boxes);
+        let origin_token = meta
+            .get_procedure_token(green_key.get_uhash())
+            .expect("compiled origin token");
+        let descr_arc = crate::jitdriver::compiled_token_guard_descr(origin_token.as_ref(), 0);
+        descr_arc
+            .as_fail_descr()
+            .unwrap()
+            .set_rd_loop_token_clt(origin_token.compiled_loop_token_expect());
+        assert!(meta.start_retrace(descr_arc.clone(), green_key.get_uhash(), &[40]));
+
+        let mut portal = JitCodeBuilder::new();
+        portal.record_binop_i(1, OpCode::IntAdd, 0, 0);
+        portal.int_return(1);
+        let portal = portal.finish();
+        portal.set_index(0);
+        portal.set_jitdriver_sd(0);
+        meta.seed_root_portal_frame(
+            Arc::new(portal),
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 40)],
+        );
+        meta
+    }
+
+    /// `pyjitpl.py _create_segmented_trace_and_blackhole` compiles the bridge
+    /// and then raises `SwitchToBlackhole` with `self.framestack` as the walk
+    /// left it: `run_blackhole_interp_to_cancel_tracing` finishes those frames.
+    #[test]
+    fn segmented_bridge_compile_keeps_the_frames_the_blackhole_finishes() {
+        let _test_gil = crate::test_gil();
+        let mut meta = start_bridge_with_portal_frame();
+
+        let stb = meta.compile_segment_for_blackhole();
+        assert_eq!(stb.reason, counters::ABORT_SEGMENTED_TRACE);
+        assert_eq!(meta.get_stats().bridges_compiled, 1);
+        assert_eq!(meta.framestack.get_mut().len(), 1);
+        let mut builder = crate::blackhole::build_inline_call_only_bh_builder(&[]);
+        let outcome =
+            meta.run_blackhole_interp_to_cancel_tracing(stb, &mut builder, None, None, None);
+        assert!(
+            matches!(
+                outcome,
+                crate::jitexc::JitException::DoneWithThisFrameInt(80)
+            ),
+            "{outcome:?}"
+        );
+        assert!(!meta.has_live_metainterp_attempt());
+    }
+
+    /// `opencoder.py tracing_done` raises `SwitchToBlackhole(ABORT_TOO_LONG)`
+    /// through `compile.compile_trace`, so `compile.giveup()` is not reached
+    /// and the abort is not counted as `ABORT_BRIDGE`.
+    #[test]
+    fn a_bridge_whose_trace_overflows_keeps_the_too_long_reason() {
+        let _test_gil = crate::test_gil();
+        fn overflow(meta: &mut MetaInterp<()>) {
+            let sd = std::sync::Arc::clone(&meta.staticdata);
+            let ctx = meta.trace_ctx().expect("the bridge is being traced");
+            ctx.recorder.attach_byte_buffer(sd);
+            ctx.recorder.append_out_of_range_int();
+        }
+
+        let mut meta = start_bridge_with_portal_frame();
+        meta.begin_trace_session(());
+        overflow(&mut meta);
+        let stb = meta
+            .compile_finish_from_active_session(&[OpRef::const_int(1)], vec![Type::Int], false)
+            .expect_err("an overflowing trace attaches no bridge");
+        assert_eq!(stb.reason, counters::ABORT_TOO_LONG);
+        assert!(meta.take_pending_abort_reason().is_none());
+
+        let mut meta = start_bridge_with_portal_frame();
+        overflow(&mut meta);
+        let stb = meta.compile_segment_for_blackhole();
+        assert_eq!(stb.reason, counters::ABORT_TOO_LONG);
+        assert_eq!(meta.get_stats().bridges_compiled, 0);
+        meta.clear_trace_session();
+    }
+
     /// `compile.py ResumeGuardDescr.compile_and_attach` attaches the
     /// bridge to `metainterp.resumekey_original_loop_token`
     /// (`resumedescr.rd_loop_token.loop_token_wref()` from
@@ -38233,6 +38524,60 @@ mod tests {
             22,
             "walker recursive_target reads targetjitdriver_sd.warmstate"
         );
+    }
+
+    /// `pyjitpl.py _opimpl_recursive_call` marks the callee with
+    /// `dont_trace_here(greenboxes)` once it is on the stack
+    /// `max_unroll_recursion` times, so that it is traced separately.
+    #[test]
+    fn recursive_decision_at_the_unroll_bound_sets_dont_trace_here() {
+        let _test_gil = crate::test_gil();
+        let mut meta = MetaInterp::<()>::new(10);
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![("pc", Type::Int)], vec![]);
+        jd.index = Some(0);
+        assert_eq!(meta.register_jitdriver_sd(jd), 0);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let bound = meta.warm_state_for_driver(0).max_unroll_recursion() as usize;
+
+        let key = gk(778);
+        let action = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+            meta.force_start_tracing(
+                key.get_uhash(),
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                None,
+                &[],
+            )
+        };
+        assert!(matches!(action, BackEdgeAction::StartedTracing));
+        let callee = gk(55);
+        let mut decide = |recursive_depth: usize| {
+            let decision = meta
+                .with_trace_ctx_and_token_resolver(
+                    |_ctx,
+                     _target,
+                     recursive_decision,
+                     _exec,
+                     _exec_ref,
+                     _exec_float,
+                     _exec_void| {
+                        recursive_decision(0, &[55], recursive_depth, recursive_depth)
+                    },
+                )
+                .expect("trace is active");
+            let can_inline = meta
+                .warm_state_for_driver(0)
+                .can_inline_callable(callee.get_uhash());
+            (decision, can_inline)
+        };
+        let (decision, can_inline) = decide(bound - 1);
+        assert!(matches!(decision, InlineDecision::Inline));
+        assert!(can_inline, "the bound is not reached yet");
+        let (decision, can_inline) = decide(bound);
+        assert!(!matches!(decision, InlineDecision::Inline));
+        assert!(!can_inline, "the bound hit sets JC_DONT_TRACE_HERE");
     }
 
     #[test]

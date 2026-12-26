@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::tool::algo::unionfind::UnionFind;
+use crate::translator::backendopt::graphanalyze::{Dependency, DependencyTracker};
 use majit_charon_reader::ullbc::{
     BasicBlock, CallFunc, CallKind, FunId, Operand, Place, PlaceKind, ProjectionElem, Rvalue,
     StmtKind, SwitchTargets, TermKind, TyRef, TypeDeclKind, Unstructured,
@@ -2420,7 +2422,7 @@ pub fn scan(
     // Drop glue is a property of the type, not of the local that holds it.
     // One answer per hash-cons id is reused across every body in the artefact.
     let drop_owners = explicit_drop_owners(llbc);
-    let mut drop_memo: HashMap<u64, bool> = HashMap::new();
+    let mut drop_memo = UserDropMemo::new();
     for fd in llbc.iter_local_fns() {
         let id = fd.def_id;
         if !reach.contains(&id) {
@@ -3735,7 +3737,7 @@ fn transfer_term(
     metadata_fns: &HashSet<u64>,
     llbc: &majit_charon_reader::Llbc,
     drop_owners: &HashSet<u64>,
-    drop_memo: &mut HashMap<u64, bool>,
+    drop_memo: &mut UserDropMemo,
 ) {
     match t {
         TermKind::Call { call, .. } => {
@@ -3838,18 +3840,73 @@ fn ty_body<'a>(
     }
 }
 
+/// Answers of [`ty_may_run_user_drop`] by the hash-cons id of a closed type,
+/// so two instantiations of one ADT do not share an answer. It is not keyed
+/// by a local. Types that hold each other share one answer
+/// (`graphanalyze.py` `DependencyTracker`): the answer found for one of them
+/// while another is still being looked at is not final.
+struct UserDropMemo {
+    seen: DependencyTracker<bool, u64>,
+    analyzed: UnionFind<u64, Dependency<bool>>,
+}
+
+impl UserDropMemo {
+    fn new() -> Self {
+        Self {
+            seen: DependencyTracker::new(),
+            analyzed: UnionFind::new(|_: &u64| Dependency::new(false)),
+        }
+    }
+
+    /// The answer recorded for `id`, or `None` when the caller has to find
+    /// it and hand it to [`Self::leave_with`].
+    fn enter(&mut self, id: u64) -> Option<bool> {
+        if self.seen.enter(id, &mut self.analyzed) {
+            None
+        } else {
+            Some(self.seen.get_cached_result(id, &mut self.analyzed))
+        }
+    }
+
+    fn leave_with(&mut self, id: u64, answer: bool) {
+        self.seen.leave_with(id, answer, &mut self.analyzed);
+    }
+}
+
+/// [`ty_may_run_user_drop`] for a caller outside this pass, over one
+/// artefact.
+pub(crate) struct UserDropQuery<'a> {
+    llbc: &'a majit_charon_reader::Llbc,
+    owners: HashSet<u64>,
+    memo: UserDropMemo,
+}
+
+impl<'a> UserDropQuery<'a> {
+    pub(crate) fn new(llbc: &'a majit_charon_reader::Llbc) -> Self {
+        Self {
+            llbc,
+            owners: explicit_drop_owners(llbc),
+            memo: UserDropMemo::new(),
+        }
+    }
+
+    /// Whether dropping a value of the type expression `ty` can run a
+    /// `Drop` impl. A type this artefact cannot resolve counts.
+    pub(crate) fn may_run(&mut self, ty: &serde_json::Value) -> bool {
+        value_may_run_user_drop(ty, self.llbc, &self.owners, &mut self.memo, &[], &[], 0)
+    }
+}
+
 /// Whether dropping `ty` can run a user `Drop` impl.
 ///
 /// `subst` binds type variables of `ty`; `outer` binds type variables that
 /// occur inside those arguments. A generic parameter with no binding, a
 /// trait object, a missing decl, or a walk deeper than 16 types counts.
-/// The memo is the hash-cons id of a closed type, so two instantiations of
-/// one ADT do not share an answer. It is not keyed by a local.
 fn ty_may_run_user_drop(
     ty: &TyRef,
     llbc: &majit_charon_reader::Llbc,
     owners: &HashSet<u64>,
-    memo: &mut HashMap<u64, bool>,
+    memo: &mut UserDropMemo,
     subst: &[serde_json::Value],
     outer: &[serde_json::Value],
     depth: usize,
@@ -3857,20 +3914,16 @@ fn ty_may_run_user_drop(
     let closed = subst.is_empty() && outer.is_empty();
     let key = if closed { ty_id(ty) } else { None };
     if let Some(id) = key
-        && let Some(answer) = memo.get(&id)
+        && let Some(answer) = memo.enter(id)
     {
-        return *answer;
-    }
-    if let Some(id) = key {
-        // A cycle of closed types has no user destructor of its own.
-        memo.insert(id, false);
+        return answer;
     }
     let answer = match ty_body(ty, llbc) {
         Some(body) => value_may_run_user_drop(body, llbc, owners, memo, subst, outer, depth),
         None => true,
     };
     if let Some(id) = key {
-        memo.insert(id, answer);
+        memo.leave_with(id, answer);
     }
     answer
 }
@@ -3879,7 +3932,7 @@ fn value_may_run_user_drop(
     node: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
     owners: &HashSet<u64>,
-    memo: &mut HashMap<u64, bool>,
+    memo: &mut UserDropMemo,
     subst: &[serde_json::Value],
     outer: &[serde_json::Value],
     depth: usize,
@@ -3889,57 +3942,45 @@ fn value_may_run_user_drop(
     }
     let closed = subst.is_empty() && outer.is_empty();
     let mut node = node;
-    let mut memo_id = None;
-    let mut peeled = false;
-    for _ in 0..24 {
-        if let Some(id) = node.get("Deduplicated").and_then(serde_json::Value::as_u64) {
-            if closed {
-                if let Some(answer) = memo.get(&id).copied() {
-                    if let Some(outer_id) = memo_id {
-                        memo.insert(outer_id, answer);
+    let mut entered = Vec::new();
+    let answer = 'answer: {
+        for _ in 0..24 {
+            if let Some(id) = node.get("Deduplicated").and_then(serde_json::Value::as_u64) {
+                if closed {
+                    if let Some(answer) = memo.enter(id) {
+                        break 'answer answer;
                     }
-                    return answer;
+                    entered.push(id);
                 }
-                memo.insert(id, false);
-                memo_id = Some(id);
-            }
-            match llbc.dedup_body(id) {
-                Some(body) => node = body,
-                None => {
-                    if let Some(id) = memo_id {
-                        memo.insert(id, true);
-                    }
-                    return true;
+                match llbc.dedup_body(id) {
+                    Some(body) => node = body,
+                    None => break 'answer true,
                 }
+                continue;
             }
-            continue;
-        }
-        if let Some(pair) = node.get("Value").and_then(serde_json::Value::as_array)
-            && pair.len() == 2
-        {
-            if closed
-                && memo_id.is_none()
-                && let Some(id) = pair[0].as_u64()
+            if let Some(pair) = node.get("Value").and_then(serde_json::Value::as_array)
+                && pair.len() == 2
             {
-                if let Some(answer) = memo.get(&id).copied() {
-                    return answer;
+                if closed
+                    && entered.is_empty()
+                    && let Some(id) = pair[0].as_u64()
+                {
+                    if let Some(answer) = memo.enter(id) {
+                        break 'answer answer;
+                    }
+                    entered.push(id);
                 }
-                memo.insert(id, false);
-                memo_id = Some(id);
+                node = &pair[1];
+                continue;
             }
-            node = &pair[1];
-            continue;
+            break 'answer type_node_may_run_user_drop(
+                node, llbc, owners, memo, subst, outer, depth,
+            );
         }
-        peeled = true;
-        break;
-    }
-    let answer = if peeled {
-        type_node_may_run_user_drop(node, llbc, owners, memo, subst, outer, depth)
-    } else {
         true
     };
-    if let Some(id) = memo_id {
-        memo.insert(id, answer);
+    for id in entered.into_iter().rev() {
+        memo.leave_with(id, answer);
     }
     answer
 }
@@ -3948,7 +3989,7 @@ fn type_node_may_run_user_drop(
     node: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
     owners: &HashSet<u64>,
-    memo: &mut HashMap<u64, bool>,
+    memo: &mut UserDropMemo,
     subst: &[serde_json::Value],
     outer: &[serde_json::Value],
     depth: usize,
@@ -4004,7 +4045,7 @@ fn adt_may_run_user_drop(
     adt: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
     owners: &HashSet<u64>,
-    memo: &mut HashMap<u64, bool>,
+    memo: &mut UserDropMemo,
     enclosing: &[serde_json::Value],
     depth: usize,
 ) -> bool {

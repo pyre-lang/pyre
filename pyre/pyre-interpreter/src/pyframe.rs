@@ -1601,14 +1601,9 @@ pub struct PyFrame {
     pub w_builtin: PyObjectRef,
 }
 
-/// GC type id for `PyFrame`. Reserved ahead of any callsite that allocates
-/// frames through `NewWithVtable` / `New` in trace IR — the GC consults
-/// the registered `TypeInfo` to write the type tag into the header. Today
-/// every `PyFrame` is heap-allocated outside the nursery (`std::alloc`
-/// + a leaked `Box`) and roots are visited by the custom walker
-/// (`pyre-interpreter::eval::walk_pyframe_roots`); this id is therefore
-/// metadata-only at registration time.
-/// `emit_new_pyframe_inline_self_recursive` will be the first writer.
+/// GC type id for `PyFrame`: the header type of a frame that `FrameBox::new`
+/// or trace IR (`NewWithVtable`) allocates in the nursery. Such a frame moves
+/// at a minor collection.
 ///
 /// Asserts the same id is returned by `gc.register_type(...)` so any
 /// drift panics on startup.
@@ -2294,6 +2289,18 @@ impl FrameBox {
         drop(self.owner_root.take());
         std::mem::forget(self);
         ptr
+    }
+
+    /// The frame itself, which is what a handle lowers to: an instance is
+    /// its pointer (`rclass.py` `InstanceRepr`), whoever owns it. An owned
+    /// frame is released as by [`Self::into_raw`]; a [`Self::non_owning`]
+    /// one stays with its owner.
+    pub fn into_instance(self) -> *mut PyFrame {
+        if self.borrowed {
+            self.frame_ptr()
+        } else {
+            self.into_raw()
+        }
     }
 
     /// Extra translated livevar on an already-owned GC frame.
@@ -8734,6 +8741,7 @@ x = 7
             assert_eq!(borrowed.last_instr, 42);
             drop(borrowed);
         }
+        assert_eq!(super::FrameBox::non_owning(ptr).into_instance(), ptr);
         assert_eq!(owned.last_instr, 42);
         owned.last_instr = 7;
         assert_eq!(owned.last_instr, 7);

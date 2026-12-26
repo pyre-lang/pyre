@@ -1563,9 +1563,9 @@ pub(crate) fn walker_inline_guard_resumes_in_callee<Sym: WalkSym>(
 /// unrelated opcode (the `bytecode_only_trace` arm lays out after the last
 /// opcode body). The green is the first Int green of the head's
 /// `jit_merge_point` and stays in that register across the whole head.
-/// Trivia-normalized like the executing coordinate the per-opcode
-/// `last_instr` store names. `None` outside the head or when the register
-/// holds no concrete value.
+/// The value is the executing coordinate the per-opcode `last_instr` store
+/// names (`dispatched_py_pc`); a resume coordinate normalizes it further.
+/// `None` outside the head or when the register holds no concrete value.
 pub(crate) fn dispatch_head_py_pc<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     pjc: &crate::pyjitcode::PyJitCodePayload,
@@ -1589,8 +1589,8 @@ pub(crate) fn dispatch_head_py_pc<Sym: WalkSym>(
             _ => return None,
         },
     };
-    let next_instr = usize::try_from(next_instr).ok()?;
-    Some(skip_python_trivia_forward(code, next_instr) as u32)
+    let next_instr = u32::try_from(next_instr).ok()?;
+    Some(super::residual_call::dispatched_py_pc(code, next_instr))
 }
 
 /// `capture_resumedata(after_residual_call=True)` (`pyjitpl.py`) reads

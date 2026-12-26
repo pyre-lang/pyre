@@ -185,6 +185,8 @@ pub struct SymbolicFnaddrTarget {
     #[serde(default)]
     pub lowered: Option<LoweredSignature>,
     /// The graph's `exceptiontransformed`: its `Result<T, E>` return was peeled to `T`.
+    /// For a funcobj without a graph, whether its calls take the peeled `T` back
+    /// ([`crate::model::CallSiteAbi`]).
     pub exception_transformed: bool,
     /// The LLBC function declaration whose name path equals `path`,
     /// or `<local crate>::<path>` for exactly one local crate root. `None` when there is none or more than one.
@@ -196,7 +198,8 @@ pub struct SymbolicFnaddrTarget {
     pub decl_path: Option<String>,
     /// Word arguments whose graph input is the caller-owned GC cell used for
     /// an exclusive borrow. This is graph ABI, not Rust declaration ABI:
-    /// `getfunctionptr(graph)` accepts the graph's own inputargs.
+    /// `getfunctionptr(graph)` accepts the graph's own inputargs. For a funcobj
+    /// without a graph its calls say it ([`crate::model::CallSiteAbi`]).
     #[serde(default)]
     pub cell_args: Vec<bool>,
     /// `(parameter, words)` of each parameter that is a parent pointer in

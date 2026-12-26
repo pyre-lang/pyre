@@ -273,6 +273,7 @@ where
         table[jitcode::insns::BC_RERAISE as usize] = Self::opimpl_reraise;
         table[jitcode::insns::BC_ABORT as usize] = Self::opimpl_abort;
         table[jitcode::insns::BC_ABORT_RESULT_R as usize] = Self::opimpl_abort;
+        table[jitcode::insns::BC_ABORT_RESULT_I as usize] = Self::opimpl_abort;
         table[jitcode::insns::BC_ABORT_PERMANENT as usize] = Self::opimpl_abort_permanent;
         table[jitcode::insns::BC_NEW_ARRAY as usize] = Self::opimpl_new_array;
         table[jitcode::insns::BC_NEW_ARRAY_CLEAR as usize] = Self::opimpl_new_array;
@@ -9655,13 +9656,14 @@ where
         bytecode: u8,
     ) -> TraceAction {
         debug_assert!(trace_abort_bytecode(bytecode));
-        // `abort/>r` is the same bailout as `abort/` (`handler_abort_result_marker_r`).
+        // `abort/>r` and `abort/>i` are the same bailout as `abort/`
+        // (`handler_abort_result_marker_r`, `handler_abort_result_marker_i`).
         // The destination byte is not consumed: the frame is left
         // immediately, matching the blackhole handler.
-        self.log_bytecode_abort(if bytecode == jitcode::insns::BC_ABORT {
-            "BC_ABORT"
-        } else {
-            "BC_ABORT_RESULT_R"
+        self.log_bytecode_abort(match bytecode {
+            jitcode::insns::BC_ABORT => "BC_ABORT",
+            jitcode::insns::BC_ABORT_RESULT_R => "BC_ABORT_RESULT_R",
+            _ => "BC_ABORT_RESULT_I",
         });
         // A helper's `BC_ABORT` is a compile-time "this path cannot
         // be traced". The reconstructed registers that reached it
