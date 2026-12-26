@@ -2595,10 +2595,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// `rffi.cast(CArrayPtr(T), p)` of a GC / erased byte pointer onto a
-    /// raw scalar address (`*mut i64`, `*mut f64`). `__cast_address_intrinsic`
-    /// (`p as *mut u8`) answers classdef-less `SomeInstance`; `ann_direct_ptradd`
-    /// needs `SomePtr` (`lltype.py` `ann_direct_ptradd`, `rffi.py` `ptradd`).
-    /// `cast_ptr_to_int` then `cast_int_to_ptr` is that cast (`lltype.py`).
+    /// raw scalar address (`*mut i64`, `*mut f64`). A GC pointer annotates as
+    /// `SomeInstance`; `ann_direct_ptradd` needs `SomePtr` (`lltype.py`
+    /// `ann_direct_ptradd`, `rffi.py` `ptradd`). `cast_ptr_to_int` then
+    /// `cast_int_to_ptr` is that cast (`lltype.py`).
     pub(in crate::front::mir) fn emit_rffi_cast_to_raw_scalar_ptr(
         &mut self,
         bb_id: BlockId,
@@ -6815,6 +6815,17 @@ impl<'a> Lowering<'a> {
                 &crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Char,
             );
         }
+        // `rbuiltin.py` `gen_cast`: a raw `Ptr` ORIG (`rffi.CCHARP` /
+        // `VOIDP`) is Ptr → Ptr (`rffi.cast`). `history.py` `getkind`
+        // `'int'` is the register bank, not ORIG.
+        if orig_lltype_is_ptr(&ptr) {
+            return emit_rffi_cast(
+                &mut self.graph,
+                bb_id,
+                ptr,
+                (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone(),
+            );
+        }
         if self.var_is_int_kind(&ptr) {
             emit_cast_int_to_ccharp(&mut self.graph, bb_id, ptr)
         } else {
@@ -6845,6 +6856,17 @@ impl<'a> Lowering<'a> {
             && !ptr.concretetype().as_ref().is_some_and(lltype_is_ccharp)
         {
             let bb_id = self.emit_bb(mir_bb);
+            if self.var_is_gc_ref_value(&ptr) {
+                return self.emit_gc_ref_as_ccharp(mir_bb, ptr);
+            }
+            if orig_lltype_is_ptr(&ptr) {
+                return emit_rffi_cast(
+                    &mut self.graph,
+                    bb_id,
+                    ptr,
+                    (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone(),
+                );
+            }
             emit_cast_int_to_ccharp(&mut self.graph, bb_id, ptr)
         } else {
             self.ensure_window_ccharp(mir_bb, ptr)
@@ -6865,6 +6887,17 @@ impl<'a> Lowering<'a> {
             return ptr;
         }
         let bb_id = self.emit_bb(mir_bb);
+        if self.var_is_gc_ref_value(&ptr) {
+            return self.emit_gc_ref_as_ccharp(mir_bb, ptr);
+        }
+        if orig_lltype_is_ptr(&ptr) {
+            return emit_rffi_cast(
+                &mut self.graph,
+                bb_id,
+                ptr,
+                (*crate::translator::rtyper::lltypesystem::rffi::CCHARP).clone(),
+            );
+        }
         emit_cast_int_to_ccharp(&mut self.graph, bb_id, ptr)
     }
 
@@ -7000,11 +7033,10 @@ impl<'a> Lowering<'a> {
     /// place, and a residual whose `CallKind` is not `FunId::Regular`
     /// still has that place.
     ///
-    /// A GC-ref actual (`cast_ptr_to_adr` / `__cast_address_intrinsic`)
-    /// stays that Address: `<*mut u8>::add` inside an items-base accessor
-    /// aliases to the header, and converting it to CCHARP would make the
-    /// return arm Int beside a GC `null_mut`. Window callees that return
-    /// `Vec<u8>` (`charpsize2str`) still `rffi.cast` the header.
+    /// A GC-ref actual stays the GC header inside an items-base accessor:
+    /// `<*mut u8>::add` there aliases to it, and converting it to CCHARP
+    /// would make the return arm Int beside a GC `null_mut`. Window callees
+    /// that return `Vec<u8>` (`charpsize2str`) still `rffi.cast` the header.
     pub(in crate::front::mir) fn coerce_ccharp_call_args(
         &mut self,
         mir_bb: usize,
@@ -7730,8 +7762,7 @@ impl<'a> Lowering<'a> {
                     self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                 }
                 Some(ValueType::Ref(_)) => {
-                    let bb_id = self.emit_bb(mir_bb);
-                    push_address_to_unsigned(&mut self.graph, bb_id, args[0].clone())
+                    self.emit_gen_cast_ptr_to_unsigned(mir_bb, args[0].clone())
                 }
                 _ => args[0].clone(),
             };
@@ -7754,14 +7785,7 @@ impl<'a> Lowering<'a> {
                     self.retype_word(mir_bb, args[0].clone(), &ty, &ValueType::Unsigned)
                 }
                 Some(ValueType::Ref(_)) => {
-                    let bb_id = self.emit_bb(mir_bb);
-                    let (retype, ptr) =
-                        push_ptr_to_unsigned_cast(&mut self.graph, bb_id, args[0].clone());
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(ptr.clone()),
-                        kind: retype,
-                    });
-                    ptr
+                    self.emit_gen_cast_ptr_to_unsigned(mir_bb, args[0].clone())
                 }
                 _ => args[0].clone(),
             };

@@ -2186,6 +2186,21 @@ fn raw_ptr_annotation_incoming(result: &Variable, kind: &OpKind) -> Option<Incom
                 result, args, result_ty,
             ))))
         }
+        // `llmemory.py` `ann_cast_adr_to_ptr(s, s_type)`: `SomePtr(s_type.const)`.
+        OpKind::Call { target, args, .. }
+            if matches!(
+                target.path_segments().as_deref(),
+                Some([.., "llmemory", "cast_adr_to_ptr"])
+            ) && let Some(LinkArg::Const(c)) = args.get(1)
+                && let ConstValue::LowLevelType(ll) = &c.value
+                && let crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(
+                    ptr_ty,
+                ) = ll.as_ref() =>
+        {
+            Some(Incoming::Annotation(Rc::new(SomeValue::Ptr(SomePtr::new(
+                (**ptr_ty).clone(),
+            )))))
+        }
         OpKind::Call { target, .. } if is_get_raw_address_of_string(target) => {
             Some(ccharp_someptr_incoming())
         }
