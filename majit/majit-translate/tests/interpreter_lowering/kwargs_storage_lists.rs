@@ -1,9 +1,6 @@
-//! `KwargsDictStrategy::length` is `kwargs_storage(w_dict).0.len()`.
-//!
-//! A one-word-item `Vec` field is the three-word header in the parent
-//! (`rlist.py` LIST `("length", Signed)`). The `.len()` must be a
-//! `VecFieldPart::Len` getfield of that parent, not `ll_vec_length` of
-//! the first header word (the data pointer) plus `raw_load` at +16.
+//! `KwargsDictStrategy` storage is a `tuple2` of two `rlist.py` LISTs
+//! (`kwargsdict.py get_empty_storage`): reading one is a `getfield` of the
+//! tuple, then `length` / `items` of the list.
 
 use crate::common;
 
@@ -34,8 +31,7 @@ fn graph_calls_gcarray_copy(graph: &FunctionGraph) -> bool {
     })
 }
 
-/// `&kwargs_storage(obj).0` is a Vec field borrow, not a slice Deref that
-/// copies through `gcarray_from_pyobject_vec`.
+/// `keys_w[i]` reads the item in place, not a copy of the list.
 #[test]
 fn kwargs_key_at_does_not_copy_through_gcarray() {
     let llbc = object_llbc();
@@ -49,72 +45,50 @@ fn kwargs_key_at_does_not_copy_through_gcarray() {
     }
 }
 
-fn is_ll_vec_length(target: &CallTarget) -> bool {
-    match target {
-        CallTarget::FunctionPath { segments, .. } => segments.last().is_some_and(|leaf| {
-            leaf == "ll_vec_length_r" || leaf == "ll_vec_length_i" || leaf == "ll_vec_length_f"
-        }),
-        _ => false,
-    }
-}
-
+/// `len(self.unerase(w_dict.dstorage)[0])`: `tuple.item0`, then `l.length`.
 #[test]
-fn kwargs_length_reads_the_inline_len_word() {
+fn kwargs_length_reads_the_list_length_field() {
     let llbc = object_llbc();
-    let graph = lower_function(llbc, "kwargsdict::<Impl>::length")
-        .expect("lower kwargsdict::<Impl>::length");
-    if let Ok(path) = std::env::var("DUMP_KWARGS_LENGTH") {
-        std::fs::write(&path, graph.dump()).expect("write kwargs length dump");
+    for name in [
+        "w_dict_kwargs_len",
+        "_orig_kwargs_getitem_correct_indirection",
+    ] {
+        let graph = lower_function(llbc, name).unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        assert!(
+            reads_field(&graph, &["__pos_0", "0"]),
+            "{name} must read the first list of the tuple\n{}",
+            graph.dump()
+        );
+        assert_defined_link_args(&graph);
     }
-    assert_inline_len_of_pos0(&graph);
+    let graph = lower_function(llbc, "rlist::ll_length").expect("lower rlist::ll_length");
+    assert!(
+        reads_field(&graph, &["length"]),
+        "ll_length is a getfield of `length`\n{}",
+        graph.dump()
+    );
 }
 
-/// `kwargs_getitem_correct_indirection` is `for i in 0..keys_w.len()`.
-/// The Len retarget must keep the whole-field `__pos_0` read: that field
-/// also feeds the index (`retarget_fat_operand` keeps a shared fat
-/// field whole for the same reason).
+/// `([], [])` is two `ll_newemptylist` calls and one `tuple2` constructor.
 #[test]
-fn kwargs_getitem_keeps_the_whole_field_and_reads_len() {
-    let llbc = object_llbc();
-    let graph = lower_function(llbc, "_orig_kwargs_getitem_correct_indirection")
-        .expect("lower _orig_kwargs_getitem_correct_indirection");
-    if let Ok(path) = std::env::var("DUMP_KWARGS_GETITEM") {
-        std::fs::write(&path, graph.dump()).expect("write kwargs getitem dump");
-    }
-    assert_inline_len_of_pos0(&graph);
-    assert_whole_field_of_pos0(&graph);
-    assert_defined_link_args(&graph);
-}
-
-/// `KwargsDictStorage::default` is `(Vec::new(), Vec::new())`.
-/// `core::tuple::<Impl>::default` is not in CallRegistry; the front
-/// end emits `TupleRepr.newtuple`: a shaped Tuple constructor plus
-/// one setfield per empty `vec::Vec::new`.
-#[test]
-fn kwargs_get_empty_storage_is_newtuple_of_empty_vecs() {
+fn kwargs_get_empty_storage_is_newtuple_of_two_empty_lists() {
     let llbc = object_llbc();
     let graph = lower_function(llbc, "kwargsdict::<Impl>::get_empty_storage")
         .expect("lower kwargsdict::<Impl>::get_empty_storage");
-    if let Ok(path) = std::env::var("DUMP_KWARGS_GET_EMPTY_STORAGE") {
-        std::fs::write(&path, graph.dump()).expect("write kwargs get_empty_storage dump");
-    }
     let ops: Vec<_> = graph
         .blocks
         .iter()
         .flat_map(|block| block.operations.iter())
         .collect();
-    let tuple_default_calls = ops
+    let empty_lists = ops
         .iter()
         .filter(|op| {
             matches!(
                 &op.kind,
-                OpKind::Call { target, .. } if is_core_tuple_default_call(target)
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("ll_newemptylist")
             )
         })
-        .count();
-    let newtuples = ops
-        .iter()
-        .filter(|op| matches!(&op.kind, OpKind::NewTuple { .. }))
         .count();
     let tuple_ctors = ops
         .iter()
@@ -128,47 +102,21 @@ fn kwargs_get_empty_storage_is_newtuple_of_empty_vecs() {
             )
         })
         .count();
-    let pos_writes = ops
+    assert_eq!(empty_lists, 2, "{}", graph.dump());
+    assert_eq!(tuple_ctors, 1, "{}", graph.dump());
+}
+
+fn reads_field(graph: &FunctionGraph, names: &[&str]) -> bool {
+    graph
+        .blocks
         .iter()
-        .filter(|op| {
+        .flat_map(|block| block.operations.iter())
+        .any(|op| {
             matches!(
                 &op.kind,
-                OpKind::FieldWrite { field, .. }
-                    if field.name == "__pos_0" || field.name == "__pos_1"
+                OpKind::FieldRead { field, .. } if names.contains(&field.name.as_str())
             )
         })
-        .count();
-    let vec_news = ops
-        .iter()
-        .filter(|op| matches!(&op.kind, OpKind::Call { target, .. } if is_vec_new_call(target)))
-        .count();
-    assert_eq!(
-        tuple_default_calls,
-        0,
-        "tuple Default must not remain a residual CallRegistry miss\n{}",
-        graph.dump()
-    );
-    assert_eq!(
-        newtuples,
-        0,
-        "raw NewTuple must not survive; TupleRepr.newtuple is ctor + setfield\n{}",
-        graph.dump()
-    );
-    assert!(
-        tuple_ctors > 0,
-        "empty kwargs storage is a shaped Tuple constructor\n{}",
-        graph.dump()
-    );
-    assert!(
-        pos_writes >= 2,
-        "each tuple item is a setfield of the empty vec\n{}",
-        graph.dump()
-    );
-    assert!(
-        vec_news >= 2,
-        "each tuple element default is the RustVecRepr NewEmpty helper\n{}",
-        graph.dump()
-    );
 }
 
 /// `gc_alloc_nursery_storage_box` is one `dont_look_inside` body
@@ -342,82 +290,6 @@ fn gc_alloc_nursery_storage_box_inst_gets_substituted_return_token() {
         subject.return_type.as_deref(),
         Some("ref"),
         "substituted kwargs storage is ref; names={names:?}"
-    );
-}
-
-fn is_core_tuple_default_call(target: &CallTarget) -> bool {
-    match target {
-        CallTarget::FunctionPath { segments, .. } => {
-            segments.join("::") == "core::tuple::<Impl>::default"
-        }
-        _ => false,
-    }
-}
-
-/// The `RustVecRepr` `NewEmpty` helper an ordinary `Vec::new()` of
-/// one-word items lowers to (`rust_vec_std_call`), not the `newlist`
-/// spelling `vec::Vec::new`.
-fn is_vec_new_call(target: &CallTarget) -> bool {
-    match target {
-        CallTarget::FunctionPath { segments, .. } => matches!(
-            majit_ir::rvec::vec_helper_for_path(&segments.join("::")),
-            Some((majit_ir::rvec::VecOp::NewEmpty, _))
-        ),
-        _ => false,
-    }
-}
-
-fn assert_inline_len_of_pos0(graph: &FunctionGraph) {
-    let ops = graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter());
-    let mut len_reads = 0usize;
-    let mut ll_vec_length = 0usize;
-    for op in ops {
-        match &op.kind {
-            OpKind::FieldRead { field, .. }
-                if field.vec_part == Some(VecFieldPart::Len)
-                    && (field.name == "__pos_0" || field.name == "0") =>
-            {
-                len_reads += 1;
-            }
-            OpKind::Call { target, .. } if is_ll_vec_length(target) => {
-                ll_vec_length += 1;
-            }
-            _ => {}
-        }
-    }
-    assert!(
-        len_reads > 0,
-        "kwargs length must read the parent+len word (`rlist.ll_length`)\n{}",
-        graph.dump()
-    );
-    assert_eq!(
-        ll_vec_length,
-        0,
-        "kwargs length must not call ll_vec_length of the first Vec word\n{}",
-        graph.dump()
-    );
-}
-
-fn assert_whole_field_of_pos0(graph: &FunctionGraph) {
-    let kept = graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. }
-                    if (field.name == "__pos_0" || field.name == "0")
-                        && field.vec_part.is_none()
-            )
-        });
-    assert!(
-        kept,
-        "getitem must keep the whole-field `__pos_0` read for later index/gcarray\n{}",
-        graph.dump()
     );
 }
 

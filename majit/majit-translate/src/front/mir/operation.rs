@@ -10520,7 +10520,7 @@ impl<'a> Lowering<'a> {
     /// instantiation suffix, stays the result type too.
     ///
     /// A GCREF source recast onto a tuple or list container is
-    /// `KwargsDictStrategy.copy` unerase (`kwargsdict.py`):
+    /// the `KwargsDictStrategy` unerase (`kwargsdict.py`):
     /// `lltype.cast_opaque_ptr` from GCREF to the tuple of two lists.
     /// Aliasing would leave `SomePtr(GCREF)` for a later `dstorage[0]`
     /// getitem (`rtuple.py` `rtype_getitem`). Named-struct dests keep
@@ -11310,7 +11310,7 @@ impl<'a> Lowering<'a> {
         // GC → `annlowlevel.py` `cast_instance_to_gcref` /
         // `lltype.py` `cast_opaque_ptr`; raw → `rffi.py` `cast` /
         // `lltype.py` `force_cast`. Run before the `Ref` gate so a
-        // classdef-less raw pointer (`*mut (Vec, Vec)` kwargs storage)
+        // classdef-less raw pointer (`*mut (Vec, Vec)`)
         // still annotates `lltype_to_annotation(GCREF)` (`SomePtr`).
         // GCREF→GCREF stays an alias (`same_as`). An int source is
         // `cast_int_to_ptr`, not this erase.

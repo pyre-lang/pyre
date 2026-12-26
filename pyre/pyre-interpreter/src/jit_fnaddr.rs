@@ -6329,6 +6329,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::ll_list_obj_resize_hint_really",
         pyre_object::listobject::__majit_call_target_ll_list_obj_resize_hint_really,
     );
+    cp3!(
+        &mut entries,
+        "pyre_object::rlist::ll_list_resize_hint_really",
+        pyre_object::rlist::__majit_call_target_ll_list_resize_hint_really,
+    );
     cpa3!(
         &mut entries,
         "pyre_object::listobject::ll_list_int_resize_hint_really",
@@ -10624,21 +10629,6 @@ mod fnaddr_alias {
         Some((crate_seg, name))
     }
 
-    /// rustc `type_name` omits default type arguments; Charon `spec_type_name`
-    /// writes them. After `residual_inst_suffix` those two renderer spellings
-    /// of one type differ by the encoded `,alloc::alloc::Global` of `Vec`'s
-    /// default allocator — the kwargs payload is `KwargsDictStorage` =
-    /// `(Vec<PyObjectRef>, Vec<PyObjectRef>)`. Stripping that default leaves
-    /// one residual-inst leaf, so `extends` accepts the pair as two spellings
-    /// of the same monomorph.
-    fn residual_inst_spelling(path: &str) -> std::borrow::Cow<'_, str> {
-        const GLOBAL: &str = "_Malloc_Calloc_CGlobal";
-        if !path.contains(GLOBAL) {
-            return std::borrow::Cow::Borrowed(path);
-        }
-        std::borrow::Cow::Owned(path.replace(GLOBAL, ""))
-    }
-
     /// `elidable_promote` renames the body to `_orig_<name>_unlikely_name`
     /// and publishes that spelling on the same trampoline as `<name>`
     /// (`rlib/jit.py` `_orig_func_unlikely_name`).
@@ -10740,10 +10730,8 @@ mod fnaddr_alias {
     pub(super) fn are_alias_spellings(a: &str, b: &str) -> bool {
         let a_elidable = elidable_body_spelling(a);
         let b_elidable = elidable_body_spelling(b);
-        let a_residual = residual_inst_spelling(a_elidable.as_ref());
-        let b_residual = residual_inst_spelling(b_elidable.as_ref());
-        let a_norm = look_inside_iff_trampoline_spelling(a_residual.as_ref());
-        let b_norm = look_inside_iff_trampoline_spelling(b_residual.as_ref());
+        let a_norm = look_inside_iff_trampoline_spelling(a_elidable.as_ref());
+        let b_norm = look_inside_iff_trampoline_spelling(b_elidable.as_ref());
         let a = a_norm.as_ref();
         let b = b_norm.as_ref();
         if let (Some((crate_a, sym_a)), Some((crate_b, sym_b))) =

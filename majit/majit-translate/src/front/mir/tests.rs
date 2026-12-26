@@ -1252,7 +1252,7 @@ fn classed_gc_ptr_as_gcref_emits_cast_instance_to_gcref() {
 /// `*mut (Vec<T>, Vec<T>) as *mut GCREFOpaque` is a raw pointer to GCREF
 /// (`rffi.py` `cast` / `lltype.py` `force_cast`). The tuple pointee is not
 /// `GcType`; `cast_opaque_ptr` / `annlowlevel.py` `cast_instance_to_gcref`
-/// take a GC pointer only. `KwargsDictStorage` is that tuple alias.
+/// take a GC pointer only.
 #[test]
 fn tuple_storage_ptr_as_gcref_emits_rffi_cast() {
     let span = fixture_span();
@@ -44099,7 +44099,7 @@ fn kwargs_storage_unerase_emits_cast_instance() {
         roots
             .iter()
             .any(|root| majit_ir::descr::is_shaped_tuple_name(root)),
-        "kwargs_storage unerase must emit Tuple<Vec,Vec> marker; roots={roots:?}"
+        "kwargs_storage unerase must emit the tuple marker; roots={roots:?}"
     );
 }
 
@@ -106294,31 +106294,34 @@ fn kwargs_setitem_range_index_is_int_kind() {
     let graph =
         crate::test_support::lower_function(llbc, "_orig_kwargs_setitem_correct_indirection")
             .expect("lower _orig_kwargs_setitem_correct_indirection");
-    let writes: Vec<_> = graph_ops(&graph)
+    let accesses: Vec<_> = graph_ops(&graph)
         .into_iter()
         .filter_map(|op| match &op.kind {
-            OpKind::ArrayWrite { index, .. } | OpKind::ArrayRead { index, .. } => {
-                Some(index.clone())
-            }
+            OpKind::ArrayWrite { index, .. } => Some((true, index.clone())),
+            OpKind::ArrayRead { index, .. } => Some((false, index.clone())),
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } if segments.last().is_some_and(|leaf| {
-                leaf.starts_with("ll_vec_setitem") || leaf.starts_with("ll_vec_getitem")
-            }) =>
+            } if segments
+                .last()
+                .is_some_and(|leaf| leaf == "ll_setitem_fast" || leaf == "ll_getitem_fast") =>
             {
-                args.get(1).and_then(LinkArg::as_variable).cloned()
+                let is_store = segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "ll_setitem_fast");
+                let index = args.get(1).and_then(LinkArg::as_variable)?;
+                Some((is_store, index.clone()))
             }
             _ => None,
         })
         .collect();
     assert!(
-        !writes.is_empty(),
-        "values_w[i] = w_value must index the vec; {}",
+        accesses.iter().any(|(is_store, _)| *is_store),
+        "values_w[i] = w_value must store into the list; {}",
         graph.dump()
     );
-    for index in writes {
+    for (_, index) in accesses {
         let origins = array_index_origin_ops(&graph, &index);
         assert!(
             !origins.is_empty(),

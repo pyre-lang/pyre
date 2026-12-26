@@ -11966,7 +11966,7 @@ fn gcref_field_cast_to_tuple_graph_annotates_sometuple_and_pos0_list() {
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
 
-    // Multi-word Vec items project to SomeList. Production kwargs
+    // Multi-word Vec items project to SomeList.
     // `Vec<*mut PyObject>` is one-word and projects to SomeRustVec
     // (`rust_vec_item_kind_for_spelling`); the lowering tests above
     // keep that spelling.

@@ -65,6 +65,7 @@ pub mod quasiimmut;
 pub mod rbuilder;
 pub mod rdict;
 pub mod rint;
+pub mod rlist;
 pub mod rordereddict;
 pub mod rordereddict_entries;
 pub mod rstring;

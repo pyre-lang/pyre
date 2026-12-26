@@ -2645,6 +2645,19 @@ pub fn collect_keyword_args(
                 && pyre_object::is_exact_type(w_key, &pyre_object::STR_TYPE)
         } && setitem_kwargs_dict(w_kwds, w_key, w_value);
         if !stored {
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            // The helper can collect: read the three words again.
+            let w_kwds = pyre_object::gc_roots::shadow_stack_get(kwds_slot);
+            let w_key = unsafe {
+                (&*(pyre_object::gc_roots::shadow_stack_get(names_gc_slot)
+                    as *mut pyre_object::FixedObjectArray))[i]
+            };
+            let w_value = unsafe {
+                (&*(pyre_object::gc_roots::shadow_stack_get(values_gc_slot)
+                    as *mut pyre_object::FixedObjectArray))[i]
+            };
             setitem_kwargs_dict_general(w_kwds, w_key, w_value)?;
         }
         i += 1;
@@ -2682,7 +2695,15 @@ fn collect_keyword_args_vec(
                 && pyre_object::is_exact_type(w_key, &pyre_object::STR_TYPE)
         } && setitem_kwargs_dict(w_kwds, w_key, w_value);
         if !stored {
-            setitem_kwargs_dict_general(w_kwds, w_key, w_value)?;
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            // The helper can collect: read the three words again.
+            setitem_kwargs_dict_general(
+                pyre_object::gc_roots::shadow_stack_get(kwds_slot),
+                pyre_object::gc_roots::shadow_stack_get(names_base + i),
+                pyre_object::gc_roots::shadow_stack_get(values_base + i),
+            )?;
         }
     }
     Ok(())
@@ -2693,13 +2714,14 @@ fn collect_keyword_args_vec(
 /// `w_key` is an exact str (`kwargsdict.py KwargsDictStrategy.setitem`
 /// `is_correct_type` arm / `_setitem_correct_indirection`). Looking
 /// inside `W_DictMultiObject.setitem` still aborts (classdef-less
-/// `dstrategy.imp`); the residual is `dont_look_inside_cannot_raise`
-/// because that store does not re-enter Python (`call.py getcalldescr`
-/// `cannot_raise_effect_info()`). One-word `bool` so the residual ABI
-/// can record the call. `false` means the helper stored nothing at the
-/// `_setitem_correct_indirection` size threshold, so the caller stores
-/// through [`setitem_kwargs_dict_general`].
-#[majit_macros::dont_look_inside_cannot_raise]
+/// `dstrategy.imp`). An append can raise MemoryError, so the residual
+/// can raise (`call.py getcalldescr` `EF_CAN_RAISE`). One-word `bool` so
+/// the residual ABI can record the call. `false` means the helper stored
+/// nothing: either MemoryError is pending, which the caller raises, or
+/// the dict is at the `_setitem_correct_indirection` size threshold and
+/// the caller stores through [`setitem_kwargs_dict_general`]. Can
+/// collect; the caller roots the three words.
+#[majit_macros::dont_look_inside]
 pub(crate) fn setitem_kwargs_dict(
     w_kwds: PyObjectRef,
     w_key: PyObjectRef,
@@ -4856,6 +4878,41 @@ mod tests {
         let err =
             parse_err_with_refused_type(pyre_object::unicodeobject::W_UNICODE_GC_TYPE_ID, &sig);
         assert_eq!(err.kind, crate::PyErrorKind::MemoryError);
+    }
+
+    /// `_collect_keyword_args`: a refused append raises MemoryError and stores nothing.
+    #[test]
+    fn collect_keyword_args_returns_memory_error_when_an_append_is_refused() {
+        let (result, len) = with_refused_type(
+            pyre_object::object_array::PY_OBJECT_ARRAY_GC_TYPE_ID,
+            || {
+                (
+                    Arguments::with_kw(
+                        &[],
+                        &[pyre_object::w_str_new("a")],
+                        &[pyre_object::w_int_new(1)],
+                    )
+                    .unwrap(),
+                    pyre_object::dictmultiobject::w_dict_new_kwargs(),
+                )
+            },
+            |(arguments, dict)| {
+                (
+                    collect_keyword_args(
+                        arguments.keyword_names_w_gc,
+                        arguments.keywords_w_gc,
+                        dict,
+                        &[-1; KWDS_MAPPING_CAP],
+                        0,
+                        false,
+                    ),
+                    unsafe { pyre_object::w_dict_len(dict) },
+                )
+            },
+        );
+        let err = result.expect_err("the append malloc must fail");
+        assert_eq!(err.kind, crate::PyErrorKind::MemoryError);
+        assert_eq!(len, 0);
     }
 }
 

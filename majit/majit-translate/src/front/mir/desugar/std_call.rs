@@ -9342,9 +9342,7 @@ impl<'a> Lowering<'a> {
     /// calls `T::clone`. A tuple is `build_clone_shim`
     /// (`CloneShimBuilder`): bitwise when the tuple type is `Copy`,
     /// otherwise `tuple_like_shim` calls `Clone::clone` on every field.
-    /// `KwargsDictStrategy.copy` builds the list case with
-    /// `self.erase((keys_w[:], values_w[:]))` (`kwargsdict.py`), `space.newtuple`
-    /// of the copied lists. Anything else stays residual.
+    /// Anything else stays residual.
     pub(in crate::front::mir) fn try_lower_trait_clone(
         &mut self,
         mir_bb: usize,

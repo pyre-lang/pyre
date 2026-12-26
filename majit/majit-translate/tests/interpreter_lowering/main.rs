@@ -20,7 +20,7 @@ mod fixed_list_as_slice;
 mod gc_root_type_ids;
 mod getitem_slot_string_not_str;
 mod import_mir;
-mod kwargs_length_inline_vec;
+mod kwargs_storage_lists;
 mod not_rpython_boundaries;
 mod range_iter_lower;
 mod raw_scalar_call_result;

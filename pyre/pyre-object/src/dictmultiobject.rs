@@ -1784,8 +1784,7 @@ impl W_DictMultiObject for W_DictObject {
 /// reference.
 ///
 /// Residual (`@dont_look_inside`, `rlib/jit.py`), the shape of mapdict's
-/// `instance_write_barrier`: the box's entries live in Rust `Vec`s that only
-/// the box's custom trace walks, so a store into them is not a
+/// `instance_write_barrier`: a store into the box's entries is not a
 /// `setfield_gc` / `setarrayitem_gc` the backend rewrite can put
 /// `COND_CALL_GC_WB` in front of. The header-flag test below is GC code,
 /// which jitcode never contains.
@@ -4339,6 +4338,10 @@ unsafe fn w_dict_store_checked_inner(
     if strategy_is(dstrategy, &crate::kwargsdict::kwargs_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
             strategy.setitem(obj, key, value);
+            // `keys_w.append` / `values_w.append` can be refused.
+            if take_dict_key_error() {
+                return Err(DictKeyError);
+            }
             return Ok(());
         }
         crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
@@ -4455,7 +4458,11 @@ pub unsafe fn w_dict_setdefault_checked(
         // `object_key_for` path after the switch and consume a failing
         // `__hash__` instead of propagating it.
         if crate::is_exact_type(key, &crate::STR_TYPE) {
-            return Ok(strategy.setdefault(obj, key, value));
+            let w_result = strategy.setdefault(obj, key, value);
+            if take_dict_key_error() {
+                return Err(DictKeyError);
+            }
+            return Ok(w_result);
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);

@@ -4272,9 +4272,8 @@ fn emit_function_path_high_level_op(
             // One-word `Vec::new` is the RustVec header (`emit_vec_new`
             // already rewrites to `ll_vec_newemptylist_*`). A residual
             // `vec::Vec::new` whose result is that stamped header must
-            // annotate as `SomeRustVec`: kwargs storage is a Tuple of
-            // those headers, and `List ∪ RustVec` has no union arm
-            // (`llannotation.py`).
+            // annotate as `SomeRustVec`: `List ∪ RustVec` has no union
+            // arm (`llannotation.py`).
             if let Some(header) = op.result.as_ref().and_then(|var| var.concretetype())
                 && let Some(item) =
                     crate::translator::rtyper::rrustvec::rust_vec_item_lltype(&header)

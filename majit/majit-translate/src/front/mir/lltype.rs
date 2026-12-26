@@ -16030,9 +16030,8 @@ pub(in crate::front::mir) fn raw_ptr_pointee_class_root_with(
 /// (`lltype.nullptr(ARRAY)`).  Rust's corresponding owner can be a
 /// `*mut Vec<T>` field, which otherwise enters the annotator as a
 /// classdef-less pointer and cannot union with the `SomeList` produced when
-/// the array is allocated.  A `*const (Vec<T>, Vec<T>)` is the kwargs
-/// unerase dest (`KwargsDictStrategy.copy` `unerase` /
-/// `lltype.cast_opaque_ptr`): Charon spells the builtin tuple as `(A,B)`,
+/// the array is allocated.  A `*const (Vec<T>, Vec<T>)` is an unerase dest
+/// (`lltype.cast_opaque_ptr`): Charon spells the builtin tuple as `(A,B)`,
 /// while FieldRead owners and `is_shaped_tuple_name` use `Tuple<A,B>`.
 /// Return the same rendered container spelling
 /// `Bookkeeper::project_struct_field_type` / `project_shaped_tuple`

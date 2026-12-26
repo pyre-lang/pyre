@@ -955,20 +955,6 @@ unsafe fn identity_dict_storage_custom_trace(
     storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
 }
 
-/// `kwargsdict.py` traces both `keys_w` and `values_w` as `list[W_Root]`.
-unsafe fn kwargs_dict_storage_custom_trace(
-    obj_addr: usize,
-    f: &mut dyn FnMut(*mut majit_ir::GcRef),
-) {
-    let storage = &mut *(obj_addr as *mut pyre_object::kwargsdict::KwargsDictStorage);
-    for slot in storage.0.iter_mut() {
-        f(slot as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-    }
-    for slot in storage.1.iter_mut() {
-        f(slot as *mut pyre_object::PyObjectRef as *mut majit_ir::GcRef);
-    }
-}
-
 /// `rerased.new_erasing_pair("integer")`: only values are GC refs.
 unsafe fn int_dict_storage_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
     let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::IntDictStorage);
@@ -5477,13 +5463,21 @@ fn build_gc() -> Box<MiniMarkGC> {
         >,
         pyre_object::identitydict::set_identity_dict_storage_gc_type_id,
     );
-    register_traced_storage_box::<pyre_object::kwargsdict::KwargsDictStorage>(
-        &mut gc,
-        &pyre_object::kwargsdict::KWARGS_DICT_STORAGE_GC_TYPE_ID_CELL,
-        kwargs_dict_storage_custom_trace,
-        pyre_object::gc_storage::storage_box_destructor::<pyre_object::kwargsdict::KwargsDictStorage>,
-        pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id,
+    // `kwargsdict.py get_empty_storage`: the `tuple2` of `keys_w` and `values_w`.
+    let kwargs_dict_storage_tid = gc.get_type_id(
+        GcTypeKey::of(&pyre_object::kwargsdict::KWARGS_DICT_STORAGE_GC_TYPE_ID_CELL),
+        || {
+            TypeInfo::with_gc_ptrs(
+                std::mem::size_of::<pyre_object::kwargsdict::KwargsDictStorage>(),
+                vec![
+                    std::mem::offset_of!(pyre_object::kwargsdict::KwargsDictStorage, 0),
+                    std::mem::offset_of!(pyre_object::kwargsdict::KwargsDictStorage, 1),
+                ],
+            )
+        },
     );
+    pyre_object::kwargsdict::KWARGS_DICT_STORAGE_GC_TYPE_ID_CELL.set(kwargs_dict_storage_tid);
+    pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(kwargs_dict_storage_tid);
     // Module-dict `dstorage`, holder and owner storage boxes. The traced
     // `ModuleDictStorage` box walks value slots; the strategy box traces
     // `version` (a GC `VersionTag` pointer); the holder traces `owner`.
@@ -5825,20 +5819,17 @@ fn build_gc() -> Box<MiniMarkGC> {
     pyre_object::rbuilder::set_stringpiece_gc_type_id(stringpiece_tid);
     let _ = pyre_jit_trace::descr::stringpiece_size_descr();
 
-    // Resizable rlist.py LIST header. Live exception `args_w` is the fixed
-    // GcArray (`FixedSizeListRepr`); this registration stays so later tids
-    // keep their numbers.
+    // `rlist.py` `ListRepr` LIST header.
     let rlist_tid = gc.get_type_id(
-        GcTypeKey::of(&pyre_object::interp_exceptions::RLIST_GC_TYPE_ID_CELL),
+        GcTypeKey::of(&pyre_object::rlist::RLIST_GC_TYPE_ID_CELL),
         || {
             TypeInfo::with_gc_ptrs(
-                pyre_object::interp_exceptions::RLIST_SIZE,
-                vec![pyre_object::interp_exceptions::RLIST_ITEMS_OFFSET],
+                pyre_object::rlist::RLIST_SIZE,
+                vec![pyre_object::rlist::RLIST_ITEMS_OFFSET],
             )
         },
     );
-    pyre_object::interp_exceptions::RLIST_GC_TYPE_ID_CELL.set(rlist_tid);
-    pyre_object::interp_exceptions::set_rlist_gc_type_id(rlist_tid);
+    pyre_object::rlist::RLIST_GC_TYPE_ID_CELL.set(rlist_tid);
     let _ = pyre_jit_trace::descr::rlist_size_descr();
 
     // gateway.py interp2app is an internal prebuilt W_Root, not an

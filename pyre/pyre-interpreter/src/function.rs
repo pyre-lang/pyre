@@ -59,7 +59,8 @@ unsafe fn function_list_contains_null(arr: *mut FixedObjectArray) -> bool {
 ///
 /// `W_TupleObject.tolist` returns `self.wrappeditems`, so an array-backed
 /// tuple shares its block. The arity-2 specialised tuples build a list, which
-/// allocates and can collect.
+/// allocates and can collect. Null with MemoryError pending is a refused
+/// allocation.
 ///
 /// A tuple subclass is read by its stored items too. `StdObjSpace.fixedview`
 /// calls an overridden `__iter__` instead (`_uses_tuple_iter`);
@@ -84,8 +85,14 @@ pub unsafe fn function_fixedview(w_seq: PyObjectRef) -> *mut FixedObjectArray {
         let roots = pyre_object::gc_roots::push_roots();
         let seq_slot = roots.pin_roots(&[w_seq]);
         let first = pyre_object::w_tuple_getitem(roots.get(seq_slot), 0).unwrap_or(PY_NULL);
+        if first.is_null() {
+            return std::ptr::null_mut();
+        }
         let first_slot = roots.pin_roots(&[first]);
         let second = pyre_object::w_tuple_getitem(roots.get(seq_slot), 1).unwrap_or(PY_NULL);
+        if second.is_null() {
+            return std::ptr::null_mut();
+        }
         pyre_object::alloc_mro_block_young_gc(&[roots.get(first_slot), second])
     }
 }

@@ -7972,8 +7972,13 @@ pub fn dict_method_popitem(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         if pyre_object::w_dict_len(dict) == 0 {
             return Err(crate::PyError::key_error("popitem(): dictionary is empty"));
         }
-        let (k, v) = pyre_object::dictmultiobject::w_dict_popitem(dict)
-            .ok_or_else(|| crate::PyError::key_error("popitem(): dictionary is empty"))?;
+        let popped = pyre_object::dictmultiobject::w_dict_popitem(dict);
+        // A storage list that could not shrink has dropped its last item.
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let (k, v) =
+            popped.ok_or_else(|| crate::PyError::key_error("popitem(): dictionary is empty"))?;
         let _roots = pyre_object::gc_roots::push_roots();
         let pair_slot = pyre_object::gc_roots::pin_roots(&[k, v]);
         let k = pyre_object::gc_roots::shadow_stack_get(pair_slot);

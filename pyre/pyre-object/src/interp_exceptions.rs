@@ -785,43 +785,6 @@ pub fn exception_extended_gc_type_id() -> u32 {
     W_EXCEPTION_EXTENDED_GC_TYPE_ID
 }
 
-/// rlist.py `LIST = GcStruct("list", ("length", Signed), ("items", Ptr(ITEMARRAY)))`.
-///
-/// Not what `W_BaseException.args_w` stores. That field is a
-/// `FixedSizeListRepr` (`GcArray`). This header stays registered so the
-/// type ids published after it do not move.
-#[repr(C)]
-pub struct RList {
-    pub length: i64,
-    pub items: *mut crate::object_array::ItemsBlock,
-}
-
-pub const RLIST_SIZE: usize = std::mem::size_of::<RList>();
-pub const RLIST_LENGTH_OFFSET: usize = std::mem::offset_of!(RList, length);
-pub const RLIST_ITEMS_OFFSET: usize = std::mem::offset_of!(RList, items);
-
-/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for rlist `LIST`.
-pub static RLIST_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell = crate::lltype::TypeIdCell::auto();
-
-static RLIST_GC_TYPE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-pub fn set_rlist_gc_type_id(tid: u32) {
-    debug_assert_ne!(tid, 0, "0 is the unpublished sentinel");
-    RLIST_GC_TYPE_ID.store(tid, std::sync::atomic::Ordering::Release);
-}
-
-#[majit_macros::dont_look_inside]
-pub fn rlist_gc_type_id() -> u32 {
-    RLIST_GC_TYPE_ID.load(std::sync::atomic::Ordering::Acquire)
-}
-
-impl crate::lltype::GcType for RList {
-    fn type_id() -> u32 {
-        rlist_gc_type_id()
-    }
-    const SIZE: usize = RLIST_SIZE;
-}
-
 /// Record an old→young edge when a `W_BaseException` slot
 /// (`W_BASE_EXCEPTION_GC_PTR_OFFSETS`) is overwritten after allocation.
 /// No-op while the exception still lives in the nursery; once it is
@@ -4041,8 +4004,6 @@ mod tests {
             W_EXCEPTION_EXTENDED_SIZE > W_BASE_EXCEPTION_SIZE,
             "extended layout must be larger than the slim base"
         );
-        assert_eq!(RLIST_SIZE, 16);
-        assert_eq!(RLIST_ITEMS_OFFSET, 8);
     }
 
     #[test]
