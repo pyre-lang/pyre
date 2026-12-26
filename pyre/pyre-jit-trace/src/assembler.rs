@@ -19,8 +19,6 @@
 //! `rpython/jit/metainterp/pyjitpl.py`
 //! (`self.liveness_info = "".join(asm.all_liveness)`).
 
-use std::cell::RefCell;
-
 use indexmap::IndexMap;
 
 /// RPython `assembler.py:19-32` `Assembler.__init__`.
@@ -118,25 +116,35 @@ pub(crate) fn liveness_positions_of(
 }
 
 /// Pyre-local analog of the one `Assembler` held by RPython's `CodeWriter`.
-/// Access is serialized by the GIL.
-pub(crate) static ASSEMBLER_STATE: majit_gc::rgil::GilCell<
-    std::cell::LazyCell<RefCell<AssemblerState>>,
-> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| {
-    RefCell::new(AssemblerState::new())
-}));
+///
+/// Its lock is taken before the one of `METAINTERP_SD`. A holder must not
+/// allocate in the GC, run Python or release the GIL.
+pub(crate) static ASSEMBLER_STATE: std::sync::LazyLock<parking_lot::RwLock<AssemblerState>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(AssemblerState::new()));
+
+/// Counts the writes to [`ASSEMBLER_STATE`]. `state::ensure_finish_setup`
+/// compares it with the version `METAINTERP_SD` was built from.
+pub(crate) static ASSEMBLER_VERSION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Announce a write. Takes the locked state so that the version changes
+/// together with it.
+pub(crate) fn bump_assembler_version(_locked: &mut AssemblerState) {
+    ASSEMBLER_VERSION.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
 
 /// Save the assembler before a test can publish a synthetic opcode table.
 #[cfg(test)]
 pub(crate) fn test_snapshot() -> AssemblerState {
-    ASSEMBLER_STATE.with(|cell| cell.borrow().clone())
+    ASSEMBLER_STATE.read().clone()
 }
 
 /// Ordinary append-only interns survive tests, including cached continuation
 /// levels. A fixture that replaces the table must give the original back.
 #[cfg(test)]
 pub(crate) fn test_restore_if_replaced(previous: AssemblerState) {
-    let replaced = ASSEMBLER_STATE.with(|cell| {
-        let mut current = cell.borrow_mut();
+    {
+        let mut current = ASSEMBLER_STATE.write();
         let extends = current.insns.len() >= previous.insns.len()
             && current
                 .insns
@@ -145,14 +153,12 @@ pub(crate) fn test_restore_if_replaced(previous: AssemblerState) {
                 .eq(previous.insns.iter())
             && current.all_liveness.starts_with(&previous.all_liveness);
         if extends {
-            return false;
+            return;
         }
         *current = previous;
-        true
-    });
-    if replaced {
-        crate::state::test_refresh_finish_setup();
+        bump_assembler_version(&mut current);
     }
+    crate::state::test_refresh_finish_setup();
 }
 
 /// Snapshot the process-global `AssemblerState.all_liveness`.
@@ -160,22 +166,22 @@ pub(crate) fn test_restore_if_replaced(previous: AssemblerState) {
 /// `rpython/jit/codewriter/assembler.py:29` exposes `all_liveness` as
 /// a public attribute on the `Assembler` so `pyjitpl.py:2264` can
 /// publish it via `self.liveness_info = "".join(asm.all_liveness)`.
-/// Returns a copy so the `RefCell` borrow does not escape.
+/// Returns a copy so the lock is not held by the caller.
 pub fn all_liveness_snapshot() -> Vec<u8> {
-    ASSEMBLER_STATE.with(|r| r.borrow().all_liveness.clone())
+    ASSEMBLER_STATE.read().all_liveness.clone()
 }
 
 /// Snapshot the process-global `AssemblerState.all_liveness_length`.
 /// Mirrors `rpython/jit/codewriter/assembler.py:30`.
 pub fn all_liveness_length() -> usize {
-    ASSEMBLER_STATE.with(|r| r.borrow().all_liveness_length)
+    ASSEMBLER_STATE.read().all_liveness_length
 }
 
 /// Snapshot the process-global `AssemblerState.num_liveness_ops`.
 /// Mirrors `rpython/jit/codewriter/assembler.py:32` — incremented
 /// once per `-live-` insn during assembly.
 pub fn num_liveness_ops() -> usize {
-    ASSEMBLER_STATE.with(|r| r.borrow().num_liveness_ops)
+    ASSEMBLER_STATE.read().num_liveness_ops
 }
 
 /// Publish the writer-side `Assembler`'s latest snapshot to the
@@ -218,8 +224,8 @@ pub fn publish_state_from(
     all_liveness_length: usize,
     num_liveness_ops: usize,
 ) {
-    let liveness_changed = ASSEMBLER_STATE.with(|r| {
-        let mut asm = r.borrow_mut();
+    {
+        let mut asm = ASSEMBLER_STATE.write();
         let extends = token != 0
             && asm.synced_with.is_some_and(|synced| {
                 synced.token == token
@@ -259,15 +265,14 @@ pub fn publish_state_from(
             insns_len: insns.len(),
             all_liveness_len: all_liveness.len(),
         });
-        liveness_changed
-    });
-    // Unchanged bytes are already what `liveness_info` holds: this writer's
-    // previous publish installed them, and `intern_liveness`, the only other
-    // producer, clears `synced_with`.
-    if liveness_changed {
-        crate::state::publish_liveness_info(all_liveness.to_vec());
+        // Unchanged bytes are already what `liveness_info` holds: this writer's
+        // previous publish installed them, and `intern_liveness`, the only other
+        // producer, clears `synced_with`.
+        if liveness_changed {
+            crate::state::publish_liveness_info(all_liveness.to_vec());
+        }
+        bump_assembler_version(&mut asm);
     }
-    crate::state::invalidate_finish_setup();
 }
 
 #[cfg(test)]
@@ -288,21 +293,19 @@ mod tests {
             "the build-time drain produced no liveness bytes; \
              `liveness.bin` is empty or failed to deserialize"
         );
-        super::ASSEMBLER_STATE.with(|r| {
-            let asm = r.borrow();
-            assert_eq!(
-                asm.all_liveness_length,
-                asm.all_liveness.len(),
-                "`assembler.py:30 all_liveness_length` must track the buffer"
-            );
-            assert!(
-                asm.all_liveness.starts_with(build_time),
-                "AssemblerState::new must resume the build-time buffer \
-                 (len {} vs build-time len {})",
-                asm.all_liveness.len(),
-                build_time.len(),
-            );
-        });
+        let asm = super::ASSEMBLER_STATE.read();
+        assert_eq!(
+            asm.all_liveness_length,
+            asm.all_liveness.len(),
+            "`assembler.py:30 all_liveness_length` must track the buffer"
+        );
+        assert!(
+            asm.all_liveness.starts_with(build_time),
+            "AssemblerState::new must resume the build-time buffer \
+             (len {} vs build-time len {})",
+            asm.all_liveness.len(),
+            build_time.len(),
+        );
     }
 
     /// `assembler.py` writes `len(live_i)` where `live_i` is the set

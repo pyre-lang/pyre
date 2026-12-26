@@ -3335,7 +3335,6 @@ fn helper_resume_recursive_components_memoise_every_member() {
         );
         for (index, payload) in &nodes {
             assert_eq!(payload.helper_resume_body_summary.get(), Some(&expected));
-            assert_eq!(payload.helper_resume_component_index.get(), None);
             assert_eq!(
                 super::inline_call::helper_resume_reaches_blocker(*index, 0, None),
                 blocked
@@ -3362,14 +3361,7 @@ fn helper_resume_recursive_components_memoise_every_member() {
             }
             for (_, payload) in &nodes {
                 if entry.is_none() || forward_r0 {
-                    assert!(
-                        payload
-                            .descent_summary_memo(entry)
-                            .unwrap()
-                            .summary
-                            .get()
-                            .is_some()
-                    );
+                    assert!(payload.descent_summary_memo(entry).unwrap().get().is_some());
                 }
             }
         }

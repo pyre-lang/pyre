@@ -839,20 +839,15 @@ fn finish_trace_namespace_dependency(meta: &mut MetaInterp<PyreMeta>) {
 /// walk decline that must skip future walks of the same entry. This set is
 /// intentionally narrow: transient walker capability gaps return a plain
 /// abort and rely on the normal hotness/abort machinery.
-static FBW_DECLINED_KEYS: std::sync::LazyLock<
-    majit_gc::rgil::GilCell<std::cell::RefCell<std::collections::HashSet<u64>>>,
-> = std::sync::LazyLock::new(|| {
-    majit_gc::rgil::GilCell::new(std::cell::RefCell::new(std::collections::HashSet::new()))
-});
+static FBW_DECLINED_KEYS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<u64>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn fbw_declined(key: u64) -> bool {
-    FBW_DECLINED_KEYS.with(|s| s.borrow().contains(&key))
+    FBW_DECLINED_KEYS.lock().contains(&key)
 }
 
 pub(crate) fn fbw_decline(key: u64) {
-    FBW_DECLINED_KEYS.with(|s| {
-        s.borrow_mut().insert(key);
-    });
+    FBW_DECLINED_KEYS.lock().insert(key);
 }
 
 fn p2_drain_abort() -> TraceAction {
@@ -7645,10 +7640,10 @@ fn loop_body_abort_permanent_pc(w_code: *const (), start_pc: usize) -> Option<us
     };
     let memo = pjc
         .loop_body_abort_permanent
-        .get_or_init(|| (0..n).map(|_| std::cell::OnceCell::new()).collect());
+        .get_or_init(|| (0..n).map(|_| crate::memo::WordMemo::new()).collect());
     match memo.get(start_pc) {
         Some(slot) => {
-            *slot.get_or_init(|| scan_loop_body_abort_permanent_pc(w_code, &pjc, start_pc))
+            slot.get_or_init(|| scan_loop_body_abort_permanent_pc(w_code, &pjc, start_pc))
         }
         None => scan_loop_body_abort_permanent_pc(w_code, &pjc, start_pc),
     }
@@ -8136,7 +8131,7 @@ fn loop_inlines_abort_permanent_callee(
         let n = (&*raw_code).instructions.len();
         let memo = pjc
             .loop_body_referenced_roots
-            .get_or_init(|| (0..n).map(|_| std::cell::OnceCell::new()).collect());
+            .get_or_init(|| (0..n).map(|_| crate::memo::Memo::new()).collect());
         let computed;
         let roots = match memo.get(start_pc) {
             Some(slot) => {
