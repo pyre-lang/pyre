@@ -31227,11 +31227,31 @@ fn residual_call_refused_up_front_numbered(
     regs_i: &[OpRef],
     call_opcode: majit_ir::OpCode,
 ) -> Option<(&'static str, i64, i64)> {
+    let descr = make_call_descr(90, vec![], Type::Int, majit_ir::ExtraEffect::RandomEffects);
+    residual_call_refused_up_front_numbered_descr(
+        session,
+        helper_index,
+        post_call_pc,
+        pending_result,
+        regs_i,
+        call_opcode,
+        &descr,
+    )
+}
+
+fn residual_call_refused_up_front_numbered_descr(
+    session: &std::cell::RefCell<WalkSession>,
+    helper_index: u32,
+    post_call_pc: usize,
+    pending_result: Option<(char, usize)>,
+    regs_i: &[OpRef],
+    call_opcode: majit_ir::OpCode,
+    descr: &majit_ir::DescrRef,
+) -> Option<(&'static str, i64, i64)> {
     let mut tc = fresh_trace_ctx();
     let addr = pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64;
     let funcbox = tc.const_int(addr);
     let allboxes = [funcbox];
-    let descr = make_call_descr(90, vec![], Type::Int, majit_ir::ExtraEffect::RandomEffects);
     let call_descr = descr.as_call_descr().expect("CallDescr");
     let regs_r: Vec<OpRef> = Vec::new();
     let mut wc = WalkContext {
@@ -31255,6 +31275,64 @@ fn residual_call_refused_up_front_numbered(
         post_call_pc,
         pending_result,
     )
+}
+
+/// `handle_residual_call` emits no `-live-` after a call that cannot raise.
+/// No guard follows it, so the helper's first effect needs only a remaining
+/// body the blackhole can run. A call that can raise needs the marker for its
+/// `GUARD_NO_EXCEPTION`.
+#[test]
+fn first_effect_without_a_trailing_live_is_admitted_when_it_cannot_raise() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = test_outer_resume_jitcode_index();
+    let python_index = install_python_resume_jitcode();
+    let live_off = crate::state::intern_liveness(&[], &[], &[]).expect("live window");
+    let live = crate::state::op_live();
+    let mut code = vec![live, (live_off & 0xff) as u8, (live_off >> 8) as u8];
+    let call_pc = code.len();
+    let call = *insns_opname_to_byte()
+        .get("residual_call_r_v/iRd")
+        .expect("`residual_call_r_v/iRd` must be in insns table");
+    code.extend([call, 0, 0, 0, 0]);
+    let post_call_pc = code.len();
+    code.extend(void_return());
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("first_effect_helper");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([0_usize, call_pc, post_call_pc].into_iter().collect()),
+        ..Default::default()
+    });
+    let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
+        std::sync::Arc::new(runtime_jc),
+        std::ptr::null(),
+        false,
+    ));
+    let helper_index = crate::state::install_codeless_jitcode(payload) as u32;
+    let mut level = numbered_helper_level(vec![numbered_helper_parent(python_index, 0)]);
+    level.entry_heap_writing_effects = fbw_heap_writing_effect_count();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    session.borrow_mut().framestack.push(level);
+    for (effect, refused) in [
+        (majit_ir::ExtraEffect::CannotRaise, false),
+        (majit_ir::ExtraEffect::CanRaise, true),
+    ] {
+        let descr = make_call_descr(91, vec![], Type::Void, effect);
+        let answer = residual_call_refused_up_front_numbered_descr(
+            &session,
+            helper_index,
+            post_call_pc,
+            None,
+            &[],
+            majit_ir::OpCode::CallN,
+            &descr,
+        );
+        assert_eq!(
+            matches!(answer, Some(("effect-before-unlowered-op", _, 0))),
+            refused,
+            "{effect:?}: {answer:?}"
+        );
+        assert_eq!(answer.is_some(), refused, "{effect:?}: {answer:?}");
+    }
 }
 
 /// `helper_may_force_resumes_in_frame` admits a numbered chain only when
