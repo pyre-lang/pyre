@@ -53004,7 +53004,7 @@ fn gcarray_item_addr_of_items_cast_is_interior_pointer() {
     );
 }
 
-fn c_void_opaque_decl(def_id: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn c_void_opaque_decl(def_id: u64) -> serde_json::Value {
     serde_json::json!({
         "def_id": def_id,
         "item_meta": fixture_item_meta(ident_path(&["core", "ffi", "c_void"])),
@@ -53012,7 +53012,7 @@ fn c_void_opaque_decl(def_id: u64) -> serde_json::Value {
     })
 }
 
-fn c_void_adt(id: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn c_void_adt(id: u64) -> serde_json::Value {
     serde_json::json!({
         "Adt": {
             "id": id,
@@ -110573,9 +110573,12 @@ fn fnptr_field_constructor_alias_eq_lowers_int_guard_and_ict() {
     assert_fnptr_field_lowers_int_guard_and_ict("call_eq_fn", "eq_fn");
 }
 
-/// `concretetype` of the operand of every `lltype.cast_ptr_to_int` in `graph`.
-fn cast_ptr_to_int_operands(
+/// `concretetype` of the last operand of every `<module>.<name>` cast in
+/// `graph`: `lltype.cast_ptr_to_int(ptr)` or `rffi.cast(TGT, value)`.
+fn cast_operands(
     graph: &crate::model::FunctionGraph,
+    module: &str,
+    name: &str,
 ) -> Vec<Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>> {
     graph
         .blocks
@@ -110586,11 +110589,9 @@ fn cast_ptr_to_int_operands(
                 target: crate::model::CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } if segments
-                .last()
-                .is_some_and(|leaf| leaf == "cast_ptr_to_int") =>
-            {
-                Some(args[0].as_variable().and_then(|arg| arg.concretetype()))
+            } if matches!(segments.as_slice(), [.., m, n] if m == module && n == name) => {
+                let operand = args.last().and_then(|arg| arg.as_variable());
+                Some(operand.and_then(|arg| arg.concretetype()))
             }
             _ => None,
         })
@@ -110598,9 +110599,8 @@ fn cast_ptr_to_int_operands(
 }
 
 /// `libc::malloc` returns `void *` (`rffi.VOIDP`). The call result is stamped
-/// with that `Ptr`, and `.cast::<u8>()` takes its address with
-/// `cast_ptr_to_int`, so the extern stub must annotate `SomePtr`:
-/// `rtype_cast_ptr_to_int` rejects an integer operand.
+/// with that `Ptr`, and `.cast::<u8>()` is one `rffi.cast` to `CCHARP`
+/// (`rbuiltin.py` `gen_cast`), so the extern stub must annotate `SomePtr`.
 #[test]
 fn extern_void_ptr_result_is_the_voidp_its_callers_cast() {
     use crate::translator::rtyper::lltypesystem::rffi::VOIDP;
@@ -110626,7 +110626,8 @@ fn extern_void_ptr_result_is_the_voidp_its_callers_cast() {
     );
     let graph = crate::test_support::lower_function(rlib, "majit_rlib::rffi::buffer::raw_malloc")
         .expect("lower raw_malloc");
-    let operands = cast_ptr_to_int_operands(&graph);
+    assert_eq!(cast_operands(&graph, "lltype", "cast_ptr_to_int"), []);
+    let operands = cast_operands(&graph, "rffi", "cast");
     assert!(
         !operands.is_empty() && operands.iter().all(|ty| *ty == Some((*VOIDP).clone())),
         "operands={operands:?} graph={}",
@@ -110650,7 +110651,7 @@ fn sre_get_code_window_of_a_raw_field_has_no_cast_ptr_to_int() {
     )
     .expect("lower get_code");
     assert_eq!(
-        cast_ptr_to_int_operands(&graph),
+        cast_operands(&graph, "lltype", "cast_ptr_to_int"),
         [],
         "graph={}",
         graph.dump()

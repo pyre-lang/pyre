@@ -7280,12 +7280,12 @@ impl<'a> Transformer<'a> {
             } if unop_name == "cast_ptr_to_adr" => {
                 self.rewrite_op_cast_ptr_to_adr(operand, op.result.clone())
             }
-            OpKind::UnaryOp {
-                op: unop_name,
-                operand,
-                ..
-            } if unop_name == "cast_adr_to_int" => {
-                RewriteResult::Identity(resolve_alias(operand, &self.aliases))
+            // `jtransform.py rewrite_operation`: `_rewrite_ops` has neither
+            // operation.
+            OpKind::UnaryOp { op: unop_name, .. }
+                if matches!(unop_name.as_str(), "cast_adr_to_int" | "cast_adr_to_ptr") =>
+            {
+                panic!("the JIT doesn't support the operation {op:?} in {graph_name:?}")
             }
             // `jtransform.py rewrite_op_cast_ptr_to_int`: keep a GC
             // operand as `cast_ptr_to_int/r>i`. A non-Ref operand is
@@ -14471,10 +14471,13 @@ impl<'a> Transformer<'a> {
             if is_llmemory_cast_path(segments, "cast_ptr_to_adr") && args.len() == 1 {
                 return self.rewrite_op_cast_ptr_to_adr(&args[0], op.result.clone());
             }
-            // No `rewrite_op_cast_adr_to_int`: Address is already `'int'`.
-            // The 1-arg host call is mode `"emulated"` (`rtype_cast_adr_to_int`).
-            if is_llmemory_cast_path(segments, "cast_adr_to_int") && !args.is_empty() {
-                return RewriteResult::Identity(resolve_alias(&args[0], &self.aliases));
+            // `_rewrite_ops` has neither operation (host Call spelling of the
+            // genops `rbuiltin.py` `rtype_cast_adr_to_int` /
+            // `rtype_cast_adr_to_ptr` emit).
+            if is_llmemory_cast_path(segments, "cast_adr_to_int")
+                || is_llmemory_cast_path(segments, "cast_adr_to_ptr")
+            {
+                panic!("the JIT doesn't support the operation {op:?} in {graph_name:?}");
             }
             if is_lltype_cast_path(segments, "direct_ptradd") && args.len() == 2 {
                 let rewritten = self.rewrite_op_direct_ptradd(op, args, result_ty, graph);
@@ -53511,7 +53514,6 @@ mod tests {
     fn unary_cast_int_aliases() {
         for (graph_name, op) in [
             ("cast_ptr_to_adr_unop_raw", "cast_ptr_to_adr"), // identity, like the host Call
-            ("cast_adr_to_int_unop", "cast_adr_to_int"),
             ("unary_cast_raw_to_int", "cast_ptr_to_int"), // rewrite_op_cast_ptr_to_int implicit None; Call form is lltype_cast_ptr_to_int_of_int_aliases
         ] {
             let config = GraphTransformConfig::default();
@@ -53534,39 +53536,76 @@ mod tests {
         }
     }
 
-    /// Address is kind `'int'`; `cast_adr_to_int` aliases the operand.
+    /// `_rewrite_ops` has neither `cast_adr_to_int` nor `cast_adr_to_ptr`.
+    /// The host Call form and the UnaryOp genop are both refused.
     #[test]
-    fn llmemory_cast_adr_to_int_aliases() {
+    fn llmemory_casts_from_address_are_unsupported() {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rffi::VOIDP;
         let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_adr_to_int");
-        let adr = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "lltypesystem",
-            "llmemory",
-            "cast_adr_to_int",
-        ]);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![adr.clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&adr),
-            &ValueType::Int,
-            "cast_adr_to_int",
-            &mut graph,
-        ) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, adr),
-            _ => panic!("expected Identity alias"),
+        for (name, result_ll, result_kind, result_ty) in [
+            (
+                "cast_adr_to_int",
+                LowLevelType::Signed,
+                ConcreteType::Signed,
+                ValueType::Int,
+            ),
+            (
+                "cast_adr_to_ptr",
+                (*VOIDP).clone(),
+                ConcreteType::Signed,
+                ValueType::Int,
+            ),
+            (
+                "cast_adr_to_ptr",
+                GCREF.clone(),
+                ConcreteType::GcRef,
+                ValueType::Ref(None),
+            ),
+        ] {
+            let mut graph = FunctionGraph::new(name);
+            let adr = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let result = graph.alloc_value_var_with_type(result_kind);
+            result.set_concretetype(Some(result_ll.clone()));
+            let mut args = vec![LinkArg::from(adr.clone())];
+            if name == "cast_adr_to_ptr" {
+                args.push(ConstValue::LowLevelType(Box::new(result_ll)).into());
+            }
+            let call = OpKind::Call {
+                target: CallTarget::function_path([
+                    "rpython",
+                    "rtyper",
+                    "lltypesystem",
+                    "llmemory",
+                    name,
+                ]),
+                args,
+                result_ty: result_ty.clone(),
+            };
+            let unary = OpKind::UnaryOp {
+                op: name.into(),
+                operand: adr.clone(),
+                result_ty,
+            };
+            for kind in [call, unary] {
+                let op = SpaceOperation {
+                    result: Some(result.clone()),
+                    kind,
+                };
+                let rewritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut graph = graph.clone();
+                    Transformer::new(&config).rewrite_operation(&op, name, &mut graph);
+                }));
+                let message = rewritten
+                    .expect_err("rewrite_operation must refuse the operation")
+                    .downcast::<String>()
+                    .expect("a formatted panic message");
+                assert!(
+                    message.starts_with("the JIT doesn't support the operation"),
+                    "{message}"
+                );
+            }
         }
     }
 

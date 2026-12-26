@@ -10931,9 +10931,11 @@ impl<'a> Lowering<'a> {
 
     /// Source to CCHARP / VOIDP / VOIDPP (`rbuiltin.py` `gen_cast`).
     /// ORIG is `v_value.concretetype`: same Ptr aliases; Ptr → different Ptr
-    /// is `rffi.cast`; Primitive → Ptr is `cast_int_to_ptr`
-    /// (`lltype.py` `ann_cast_int_to_ptr`). A GC `'ref'` source of `*u8`
-    /// is [`Self::emit_gc_ref_as_ccharp`].
+    /// is `rffi.cast`; Address → Ptr is `cast_adr_to_ptr`; Primitive → Ptr is
+    /// `cast_int_to_ptr` (`lltype.py` `ann_cast_int_to_ptr`). A GC `'ref'`
+    /// source is `cast_ptr_to_int` then `cast_int_to_ptr`:
+    /// `rewrite_op_force_cast` (`jtransform.py`) takes no GC source with a raw
+    /// result. For `*u8` that is [`Self::emit_gc_ref_as_ccharp`].
     pub(in crate::front::mir) fn try_emit_int_to_c_ptr(
         &mut self,
         mir_bb: usize,
@@ -10959,9 +10961,13 @@ impl<'a> Lowering<'a> {
             return Some(self.emit_gc_ref_as_ccharp(mir_bb, arg));
         }
         let bb_id = self.emit_bb(mir_bb);
-        if orig_lltype_is_ptr(&arg) || self.var_is_gc_ref_value(&arg) {
+        let arg = if self.var_is_gc_ref_value(&arg) {
+            push_cast_ptr_to_int(&mut self.graph, bb_id, arg)
+        } else if orig_lltype_is_ptr(&arg) {
             return Some(emit_rffi_cast(&mut self.graph, bb_id, arg, dest_ll));
-        }
+        } else {
+            arg
+        };
         if tyref_is_raw_u8_ptr(dest_ty, self.llbc) {
             return Some(emit_cast_int_to_ccharp(&mut self.graph, bb_id, arg));
         }
@@ -10976,8 +10982,9 @@ impl<'a> Lowering<'a> {
     /// `rewrite_op_cast_pointer` → `same_as`); the overlay `Ptr`'s `_gckind`
     /// is the source pointee's (`lltype.py` `castable`). A flavor-raw `Ref`
     /// (`flavor_raw_pointer_class_root`) stays Raw. A raw `Ptr` ORIG
-    /// (`rffi.CCHARP`) is Ptr → Ptr (`rffi.cast`). A Primitive is 2-arg
-    /// `cast_int_to_ptr` of a raw overlay (`ann_cast_int_to_ptr`).
+    /// (`rffi.CCHARP`) is Ptr → Ptr (`rffi.cast`). An `Address` is
+    /// `cast_adr_to_ptr`. A Primitive is 2-arg `cast_int_to_ptr` of a raw
+    /// overlay (`ann_cast_int_to_ptr`).
     pub(in crate::front::mir) fn emit_dest_overlay_cast(
         &mut self,
         bb_id: BlockId,
@@ -11092,8 +11099,9 @@ impl<'a> Lowering<'a> {
 
     /// Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). `rbuiltin.py` `gen_cast`:
     /// ORIG == TGT is identity; Ptr → different Ptr is a new dest-typed
-    /// result (`rffi.cast` / `cast_pointer`); Primitive → Ptr is
-    /// `cast_int_to_ptr`. The source variable keeps its own concretetype.
+    /// result (`rffi.cast` / `cast_pointer`); Address → Ptr is
+    /// `cast_adr_to_ptr`; Primitive → Ptr is `cast_int_to_ptr`. The source
+    /// variable keeps its own concretetype.
     pub(in crate::front::mir) fn bind_raw_u8_dest(
         &mut self,
         mir_bb: usize,
@@ -12385,6 +12393,13 @@ impl<'a> Lowering<'a> {
                 ..
             }
         )
+    }
+
+    /// `rbuiltin.py` `gen_cast`: ORIG is a `Primitive`. A raw `Ptr`
+    /// (`rffi.CCHARP`) and an `Address` are int-banked too, but convert
+    /// through `cast_ptr_to_int` / `cast_adr_to_int`.
+    pub(in crate::front::mir) fn orig_is_integer(&self, var: &Variable) -> bool {
+        self.var_is_int_kind(var) && !orig_lltype_is_ptr(var) && !orig_lltype_is_address(var)
     }
 
     /// True when `var` is already the CCHARP int word: the producer
@@ -22253,9 +22268,42 @@ fn emit_dest_typed_cast_pointer(
     result
 }
 
+/// `llmemory.cast_adr_to_ptr(adr, PTRTYPE)` of a raw `PTRTYPE`: `rbuiltin.py`
+/// `gen_cast` of an `Address` ORIG to a `Ptr`. `getkind` of the address and of
+/// the raw `Ptr` is `'int'` (`history.py`).
+fn emit_cast_adr_to_ptr(
+    graph: &mut FunctionGraph,
+    bb_id: BlockId,
+    adr: Variable,
+    ptr_ty: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+) -> Variable {
+    use crate::flowspace::model::ConstValue;
+    let raw = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    raw.set_concretetype(Some(ptr_ty.clone()));
+    graph.block_mut(bb_id).operations.push(SpaceOperation {
+        result: Some(raw.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::function_path([
+                "rpython",
+                "rtyper",
+                "lltypesystem",
+                "llmemory",
+                "cast_adr_to_ptr",
+            ]),
+            args: vec![
+                crate::model::LinkArg::from(adr),
+                crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ptr_ty))),
+            ],
+            result_ty: ValueType::Int,
+        },
+    });
+    raw
+}
+
 /// `lltype.cast_int_to_ptr(PTRTYPE, int)` (`lltype.py` `ann_cast_int_to_ptr`).
 /// Same 2-arg shape as [`emit_rffi_cast_to_carray_ptr`]; dest is the overlay
-/// `Ptr`. Raw `Ptr` `getkind` is `'int'` (`history.py`).
+/// `Ptr`. Raw `Ptr` `getkind` is `'int'` (`history.py`). An `Address` ORIG is
+/// [`emit_cast_adr_to_ptr`].
 pub(in crate::front::mir) fn emit_dest_typed_cast_int_to_ptr(
     graph: &mut FunctionGraph,
     bb_id: BlockId,
@@ -22263,6 +22311,9 @@ pub(in crate::front::mir) fn emit_dest_typed_cast_int_to_ptr(
     ptr_ty: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> Variable {
     use crate::flowspace::model::ConstValue;
+    if orig_lltype_is_address(&addr) {
+        return emit_cast_adr_to_ptr(graph, bb_id, addr, ptr_ty);
+    }
     let addr = address_word(graph, bb_id, addr);
     let raw = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
     raw.set_concretetype(Some(ptr_ty.clone()));
@@ -22310,29 +22361,12 @@ pub(in crate::front::mir) fn emit_cast_int_to_carray_ptr(
     addr: Variable,
     item: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> Variable {
-    use crate::flowspace::model::ConstValue;
-    let addr = address_word(graph, bb_id, addr);
-    let ptr_ty = lltype_for_direct_ptradd_pointer(None, item);
-    let raw = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-    raw.set_concretetype(Some(ptr_ty.clone()));
-    graph.block_mut(bb_id).operations.push(SpaceOperation {
-        result: Some(raw.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::function_path([
-                "rpython",
-                "rtyper",
-                "lltypesystem",
-                "lltype",
-                "cast_int_to_ptr",
-            ]),
-            args: vec![
-                crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ptr_ty))),
-                crate::model::LinkArg::from(addr),
-            ],
-            result_ty: ValueType::Int,
-        },
-    });
-    raw
+    emit_dest_typed_cast_int_to_ptr(
+        graph,
+        bb_id,
+        addr,
+        lltype_for_direct_ptradd_pointer(None, item),
+    )
 }
 
 /// `cast_int_to_ptr(CCHARP, int)` so a window data word is `CCHARP` rather
