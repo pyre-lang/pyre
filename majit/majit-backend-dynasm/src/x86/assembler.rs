@@ -6422,9 +6422,12 @@ impl<'a> Assembler386<'a> {
         new_addr: *const u8,
     ) {
         let _patching = majit_gc::gc_sync::quiesce_for_code_patch();
+        // `mc.JMP(imm(follow_jump(target)))`: a new loop that is itself
+        // redirected is skipped.
+        let target = super::callbuilder::follow_jump(new_addr as i64);
         codebuf::with_writable(old_addr as *mut u8, 16, || {
             let old_ptr = old_addr as *mut u8;
-            let offset = new_addr as isize - (old_addr as isize + 5);
+            let offset = target as isize - (old_addr as isize + 5);
             if offset >= i32::MIN as isize && offset <= i32::MAX as isize {
                 unsafe {
                     *old_ptr = 0xE9;
@@ -6434,7 +6437,7 @@ impl<'a> Assembler386<'a> {
                 unsafe {
                     *old_ptr = 0x49;
                     *old_ptr.add(1) = 0xBB;
-                    (old_ptr.add(2) as *mut u64).write_unaligned(new_addr as u64);
+                    (old_ptr.add(2) as *mut u64).write_unaligned(target as u64);
                     *old_ptr.add(10) = 0x41;
                     *old_ptr.add(11) = 0xFF;
                     *old_ptr.add(12) = 0xE3;
