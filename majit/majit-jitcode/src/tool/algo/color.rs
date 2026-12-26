@@ -1,115 +1,79 @@
 //! Chordal graph coloring helper from `rpython/tool/algo/color.py`.
 
-use std::hash::BuildHasherDefault;
-
-use indexmap::IndexSet;
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::FxHashMap;
 
 /// Nodes are compiler-internal identities — a flow-graph `Variable`, a jitcode
 /// variable id — and upstream hashes them by object identity, so a probe there
 /// is a pointer read.  `std`'s default `RandomState` runs SipHash-1-3 over the
-/// key instead, and the chordal walk probes the adjacency of every node once
-/// per node.  Iteration order is not observable: `getnodes` orders from the
-/// `_all_nodes` insertion list, and the adjacency sets are only ever tested
-/// for membership or folded into an order-independent accumulator.
+/// key instead.  Nothing iterates these tables.
 type HashMap<K, V> = FxHashMap<K, V>;
-type HashSet<T> = FxHashSet<T>;
 
-/// `color.py` `DependencyGraph.neighbours` (`{node: set}`). Compact index is
-/// assigned in `add_node` order so a dict keyed by a dense insertion key is a
-/// Vec of per-node sets.
+/// One value of `color.py` `DependencyGraph.neighbours`: the set of a node's
+/// neighbours, by position in `_all_nodes`.
 ///
-/// The public surface matches a `HashMap<N, HashSet<N>>` at the call sites
-/// (`get` / `get_mut` / `contains_key` / `insert` / `remove` / `&self`
-/// iteration): `majit-translate` `regalloc.rs` reads
-/// `dg.neighbours.get(&w0).is_some_and(|ns| ns.contains(&v0))`.
-#[derive(Debug, Clone)]
-pub struct NeighbourMap<N: Eq + std::hash::Hash + Clone> {
-    index: HashMap<N, usize>,
-    sets: Vec<HashSet<N>>,
-    keys: Vec<N>,
-    live: Vec<bool>,
+/// A graph has far more edges than nodes and `coalesce` rewrites whole sets,
+/// so the set is a bitmap.  Only the non-zero words are kept, sorted by word
+/// number: most nodes interfere with nodes added next to them, and a full
+/// bitmap per node would grow with the square of the node count.
+#[derive(Debug, Clone, Default)]
+struct NodeSet {
+    words: Vec<(u32, u64)>,
 }
 
-impl<N: Eq + std::hash::Hash + Clone> Default for NeighbourMap<N> {
-    fn default() -> Self {
-        Self {
-            index: HashMap::default(),
-            sets: Vec::new(),
-            keys: Vec::new(),
-            live: Vec::new(),
+impl NodeSet {
+    fn split(i: usize) -> (u32, u64) {
+        ((i / 64) as u32, 1 << (i % 64))
+    }
+
+    /// Where word `w` is, or where it would go.
+    fn find(&self, w: u32) -> Result<usize, usize> {
+        // Nodes are numbered as they are added, so the last word is the one
+        // asked for most.
+        match self.words.last() {
+            Some(&(last, _)) if last == w => Ok(self.words.len() - 1),
+            Some(&(last, _)) if last > w => self.words.binary_search_by_key(&w, |&(n, _)| n),
+            _ => Err(self.words.len()),
         }
     }
-}
 
-impl<N: Eq + std::hash::Hash + Clone> NeighbourMap<N> {
-    pub fn get(&self, k: &N) -> Option<&HashSet<N>> {
-        let i = *self.index.get(k)?;
-        Some(&self.sets[i])
-    }
-
-    pub fn get_mut(&mut self, k: &N) -> Option<&mut HashSet<N>> {
-        let i = *self.index.get(k)?;
-        Some(&mut self.sets[i])
-    }
-
-    pub fn contains_key(&self, k: &N) -> bool {
-        self.index.contains_key(k)
-    }
-
-    pub fn insert(&mut self, k: N, set: HashSet<N>) -> Option<HashSet<N>> {
-        if let Some(&i) = self.index.get(&k) {
-            return Some(std::mem::replace(&mut self.sets[i], set));
+    fn insert_word(&mut self, w: u32, bits: u64) {
+        match self.find(w) {
+            Ok(at) => self.words[at].1 |= bits,
+            Err(at) => self.words.insert(at, (w, bits)),
         }
-        let i = self.sets.len();
-        self.index.insert(k.clone(), i);
-        self.keys.push(k);
-        self.sets.push(set);
-        self.live.push(true);
-        None
     }
 
-    pub fn remove(&mut self, k: &N) -> Option<HashSet<N>> {
-        let i = self.index.remove(k)?;
-        self.live[i] = false;
-        Some(std::mem::take(&mut self.sets[i]))
+    fn insert(&mut self, i: usize) {
+        let (w, bit) = Self::split(i);
+        self.insert_word(w, bit);
     }
-}
 
-/// Iterator over live `(node, neighbour-set)` pairs in `add_node` order.
-pub struct NeighbourMapIter<'a, N> {
-    keys: &'a [N],
-    sets: &'a [HashSet<N>],
-    live: &'a [bool],
-    pos: usize,
-}
-
-impl<'a, N> Iterator for NeighbourMapIter<'a, N> {
-    type Item = (&'a N, &'a HashSet<N>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.pos < self.live.len() {
-            let i = self.pos;
-            self.pos += 1;
-            if self.live[i] {
-                return Some((&self.keys[i], &self.sets[i]));
+    fn remove(&mut self, i: usize) {
+        let (w, bit) = Self::split(i);
+        if let Ok(at) = self.find(w) {
+            self.words[at].1 &= !bit;
+            if self.words[at].1 == 0 {
+                self.words.remove(at);
             }
         }
-        None
     }
-}
 
-impl<'a, N: Eq + std::hash::Hash + Clone> IntoIterator for &'a NeighbourMap<N> {
-    type Item = (&'a N, &'a HashSet<N>);
-    type IntoIter = NeighbourMapIter<'a, N>;
+    fn contains(&self, i: usize) -> bool {
+        let (w, bit) = Self::split(i);
+        self.find(w).is_ok_and(|at| self.words[at].1 & bit != 0)
+    }
 
-    fn into_iter(self) -> Self::IntoIter {
-        NeighbourMapIter {
-            keys: &self.keys,
-            sets: &self.sets,
-            live: &self.live,
-            pos: 0,
-        }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().flat_map(|&(w, bits)| {
+            let mut rest = bits;
+            std::iter::from_fn(move || {
+                (rest != 0).then(|| {
+                    let bit = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    w as usize * 64 + bit
+                })
+            })
+        })
     }
 }
 
@@ -133,7 +97,10 @@ impl<'a, N: Eq + std::hash::Hash + Clone> IntoIterator for &'a NeighbourMap<N> {
 #[derive(Debug, Clone)]
 pub struct DependencyGraph<N: Eq + std::hash::Hash + Clone> {
     _all_nodes: Vec<N>,
-    pub neighbours: NeighbourMap<N>,
+    /// Position of each node in `_all_nodes`.
+    index: HashMap<N, usize>,
+    /// `neighbours[v]`, at `v`'s position; `None` once `coalesce` popped `v`.
+    neighbours: Vec<Option<NodeSet>>,
 }
 
 impl<N: Eq + std::hash::Hash + Clone> Default for DependencyGraph<N> {
@@ -146,94 +113,106 @@ impl<N: Eq + std::hash::Hash + Clone> DependencyGraph<N> {
     pub fn new() -> Self {
         Self {
             _all_nodes: Vec::new(),
-            neighbours: NeighbourMap::default(),
+            index: HashMap::default(),
+            neighbours: Vec::new(),
         }
     }
 
+    /// Position of `v`, which must be a node of the graph (`neighbours[v]`
+    /// raises KeyError otherwise).
+    fn position(&self, v: &N) -> usize {
+        let i = *self.index.get(v).expect("node used before add_node");
+        assert!(
+            self.neighbours[i].is_some(),
+            "DependencyGraph node was coalesced away"
+        );
+        i
+    }
+
+    fn neighbours_at(&mut self, i: usize) -> &mut NodeSet {
+        self.neighbours[i]
+            .as_mut()
+            .expect("DependencyGraph node was coalesced away")
+    }
+
     pub fn add_node(&mut self, v: N) {
-        if !self.neighbours.contains_key(&v) {
-            self._all_nodes.push(v.clone());
-            self.neighbours.insert(v, HashSet::default());
+        match self.index.entry(v) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                self.neighbours[*at.get()].get_or_insert_default();
+            }
+            std::collections::hash_map::Entry::Vacant(at) => {
+                self._all_nodes.push(at.key().clone());
+                at.insert(self.neighbours.len());
+                self.neighbours.push(Some(NodeSet::default()));
+            }
         }
     }
 
     pub fn add_edge(&mut self, v1: N, v2: N) {
         assert!(v1 != v2);
         // `neighbours[v1].add(v2)`: an absent key is a KeyError.
-        for (node, neighbour) in [(&v1, &v2), (&v2, &v1)] {
-            self.neighbours
-                .get_mut(node)
-                .expect("add_edge before add_node")
-                .insert(neighbour.clone());
-        }
+        let (i1, i2) = (self.position(&v1), self.position(&v2));
+        self.neighbours_at(i1).insert(i2);
+        self.neighbours_at(i2).insert(i1);
     }
 
-    /// `for n in others: add_edge(n, center)` without re-probing `center`'s
-    /// bucket on every neighbour (`color.py` `DependencyGraph.add_edge`).
+    /// `for n in others: add_edge(n, center)`, looking `center` up once.
+    /// `center` itself is skipped.
     pub fn add_star_edges(&mut self, center: N, others: impl IntoIterator<Item = N>) {
-        let others: Vec<N> = others.into_iter().filter(|n| *n != center).collect();
-        {
-            let ns = self
-                .neighbours
-                .get_mut(&center)
-                .expect("DependencyGraph node must exist");
-            ns.reserve(others.len());
-            for n in &others {
-                ns.insert(n.clone());
+        let c = self.position(&center);
+        let mut center_neighbours = std::mem::take(self.neighbours_at(c));
+        for n in others {
+            let i = self.position(&n);
+            if i != c {
+                center_neighbours.insert(i);
+                self.neighbours_at(i).insert(c);
             }
         }
-        for n in others {
-            self.neighbours
-                .get_mut(&n)
-                .expect("DependencyGraph node must exist")
-                .insert(center.clone());
-        }
+        *self.neighbours_at(c) = center_neighbours;
     }
 
     /// RPython: `color.py::DependencyGraph.coalesce(vold, vnew)`.
     /// Folds `vold`'s adjacency list into `vnew` and removes `vold`.
     /// Used by `RegAllocator.coalesce_variables` after a successful
     /// union so the chordal coloring sees a single combined node.
-    ///
-    /// Upstream `neighbours[vnew].add(n)` for each former neighbour of
-    /// `vold`; the port reserves `vnew`'s set once then rewrites each `n`.
     pub fn coalesce(&mut self, vold: N, vnew: N) {
-        let old_neighbours = self
-            .neighbours
-            .remove(&vold)
-            .expect("DependencyGraph.coalesce: old node must exist");
-        {
-            let new_neighbours = self
-                .neighbours
-                .get_mut(&vnew)
-                .expect("DependencyGraph.coalesce: new node must exist");
-            new_neighbours.reserve(old_neighbours.len());
-            for n in &old_neighbours {
-                assert!(vnew != *n);
-                new_neighbours.insert(n.clone());
-            }
+        let (old, new) = (self.position(&vold), self.position(&vnew));
+        let old_neighbours = self.neighbours[old].take().expect("position checked it");
+        assert!(old != new && !old_neighbours.contains(new));
+        for n in old_neighbours.iter() {
+            let n_neighbours = self.neighbours_at(n);
+            n_neighbours.remove(old);
+            n_neighbours.insert(new);
         }
-        for n in old_neighbours {
-            let n_neighbours = self
-                .neighbours
-                .get_mut(&n)
-                .expect("DependencyGraph.coalesce: neighbour node must exist");
-            n_neighbours.remove(&vold);
-            n_neighbours.insert(vnew.clone());
+        let new_neighbours = self.neighbours_at(new);
+        for &(w, bits) in &old_neighbours.words {
+            new_neighbours.insert_word(w, bits);
         }
     }
 
     /// RPython: `regalloc.py` `v0 not in dg.neighbours[w0]`.
     /// Returns true iff there is an interference edge between `v1` and `v2`.
     pub fn has_edge(&self, v1: &N, v2: &N) -> bool {
-        self.neighbours.get(v1).is_some_and(|ns| ns.contains(v2))
+        let (Some(&i1), Some(&i2)) = (self.index.get(v1), self.index.get(v2)) else {
+            return false;
+        };
+        self.neighbours[i1]
+            .as_ref()
+            .is_some_and(|neighbours| neighbours.contains(i2))
+    }
+
+    /// `getnodes()` by position.
+    fn live_positions(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        (0..self._all_nodes.len()).filter(|&i| self.neighbours[i].is_some())
+    }
+
+    fn neighbours_of(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.neighbours[i].iter().flat_map(NodeSet::iter)
     }
 
     pub fn getnodes(&self) -> Vec<N> {
-        self._all_nodes
-            .iter()
-            .filter(|v| self.neighbours.contains_key(*v))
-            .cloned()
+        self.live_positions()
+            .map(|i| self._all_nodes[i].clone())
             .collect()
     }
 
@@ -253,37 +232,39 @@ impl<N: Eq + std::hash::Hash + Clone> DependencyGraph<N> {
     /// next `sigma` into a second pair of buffers that are then swapped in, so
     /// a step allocates nothing.
     ///
-    /// The items of `sigma` are positions in `getnodes()`.  `x in neighb` is
+    /// The items of `sigma` are positions in `_all_nodes`.  `x in neighb` is
     /// answered from `marked[x]`, the step at which `x` was last entered as a
-    /// neighbour of the popped node, so a step looks up the popped node's
+    /// neighbour of the popped node, so a step walks the popped node's
     /// neighbours once instead of probing its neighbour set for every
     /// remaining node.
     pub fn lexicographic_order(&self) -> Vec<N> {
-        let nodes: IndexSet<N, BuildHasherDefault<FxHasher>> =
-            self.getnodes().into_iter().collect();
-        if nodes.is_empty() {
+        self.lexicographic_positions()
+            .into_iter()
+            .map(|i| self._all_nodes[i].clone())
+            .collect()
+    }
+
+    /// `lexicographic_order()` by position.
+    fn lexicographic_positions(&self) -> Vec<usize> {
+        let mut sigma_items: Vec<usize> = self.live_positions().rev().collect();
+        if sigma_items.is_empty() {
             return Vec::new();
         }
-        let mut marked: Vec<usize> = vec![usize::MAX; nodes.len()];
-        let mut sigma_items: Vec<usize> = (0..nodes.len()).rev().collect();
+        let mut result = Vec::with_capacity(sigma_items.len());
+        let mut marked: Vec<usize> = vec![usize::MAX; self._all_nodes.len()];
         let mut sigma_lens: Vec<usize> = vec![sigma_items.len()];
         let mut new_items: Vec<usize> = Vec::with_capacity(sigma_items.len());
         let mut new_lens: Vec<usize> = Vec::new();
         let mut s2: Vec<usize> = Vec::new();
-        let mut result = Vec::with_capacity(nodes.len());
         while !sigma_lens.is_empty() && sigma_lens[0] != 0 {
             // `v = sigma[0].pop()`: the popped item is left out of the
             // first list when it is split below.
-            let v = &nodes[sigma_items[sigma_lens[0] - 1]];
+            let v = sigma_items[sigma_lens[0] - 1];
             let step = result.len();
-            if let Some(neighb) = self.neighbours.get(v) {
-                for n in neighb {
-                    if let Some(x) = nodes.get_index_of(n) {
-                        marked[x] = step;
-                    }
-                }
+            for x in self.neighbours_of(v) {
+                marked[x] = step;
             }
-            result.push(v.clone());
+            result.push(v);
             new_items.clear();
             new_lens.clear();
             let mut start = 0;
@@ -320,44 +301,40 @@ impl<N: Eq + std::hash::Hash + Clone> DependencyGraph<N> {
     /// Assumes the graph is chordal, as upstream does.
     pub fn size_of_largest_clique(&self) -> usize {
         let mut result = 0;
-        let mut seen = HashSet::default();
-        for v in self.lexicographic_order() {
-            let mut num = 1;
-            if let Some(neighbours) = self.neighbours.get(&v) {
-                for n in neighbours {
-                    if seen.contains(n) {
-                        num += 1;
-                    }
-                }
-            }
+        let mut seen = vec![false; self._all_nodes.len()];
+        for v in self.lexicographic_positions() {
+            let num = 1 + self.neighbours_of(v).filter(|&n| seen[n]).count();
             result = result.max(num);
-            seen.insert(v);
+            seen[v] = true;
         }
         result
     }
 
     /// RPython: `DependencyGraph.find_node_coloring()`.
-    /// Uses `HashSet<usize>` — no color limit (fixes u64 overflow).
+    /// `forbidden[c]` is the last step whose node had a neighbour of color
+    /// `c`, standing for bit `c` of upstream's `forbidden` long, so the number
+    /// of colors is not limited by a word size.
     pub fn find_node_coloring(&self) -> HashMap<N, usize> {
-        let mut result = HashMap::default();
-        // Emptied per node rather than rebuilt.
-        let mut forbidden: HashSet<usize> = HashSet::default();
-        for v in self.lexicographic_order() {
-            forbidden.clear();
-            if let Some(neighbours) = self.neighbours.get(&v) {
-                for n in neighbours {
-                    if let Some(&color) = result.get(n) {
-                        forbidden.insert(color);
-                    }
-                }
+        let order = self.lexicographic_positions();
+        let mut colors: Vec<Option<usize>> = vec![None; self._all_nodes.len()];
+        let mut forbidden: Vec<usize> = Vec::new();
+        for (step, &v) in order.iter().enumerate() {
+            for color in self.neighbours_of(v).filter_map(|n| colors[n]) {
+                forbidden[color] = step;
             }
-            let mut num = 0;
-            while forbidden.contains(&num) {
-                num += 1;
+            let num = forbidden
+                .iter()
+                .position(|&last| last != step)
+                .unwrap_or(forbidden.len());
+            if num == forbidden.len() {
+                forbidden.push(usize::MAX);
             }
-            result.insert(v, num);
+            colors[v] = Some(num);
         }
-        result
+        order
+            .into_iter()
+            .filter_map(|v| Some((self._all_nodes[v].clone(), colors[v]?)))
+            .collect()
     }
 }
 
@@ -378,6 +355,19 @@ mod tests {
         dg.add_edge('b', 'e');
         dg.add_edge('e', 'c');
         dg
+    }
+
+    fn assert_neighbours_differ<N: Eq + std::hash::Hash + Clone + std::fmt::Debug>(
+        dg: &DependencyGraph<N>,
+        coloring: &HashMap<N, usize>,
+    ) {
+        for v1 in dg.getnodes() {
+            for v2 in dg.getnodes() {
+                if dg.has_edge(&v1, &v2) {
+                    assert_ne!(coloring[&v1], coloring[&v2], "{v1:?} and {v2:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -420,11 +410,7 @@ mod tests {
         values.sort();
         values.dedup();
         assert_eq!(values, vec![0, 1, 2]);
-        for (v1, v2s) in &dg.neighbours {
-            for v2 in v2s {
-                assert_ne!(coloring[v1], coloring[v2]);
-            }
-        }
+        assert_neighbours_differ(&dg, &coloring);
     }
 
     #[test]
@@ -444,14 +430,121 @@ mod tests {
             assert!(dg.has_edge(&0, &x));
         }
         dg.coalesce(1, 2);
-        assert!(!dg.neighbours.contains_key(&1));
+        assert!(!dg.getnodes().contains(&1));
         assert!(dg.has_edge(&0, &2));
         let coloring = dg.find_node_coloring();
         assert_eq!(coloring.len(), 7);
-        for (v1, v2s) in &dg.neighbours {
-            for v2 in v2s {
-                assert_ne!(coloring[v1], coloring[v2]);
+        assert_neighbours_differ(&dg, &coloring);
+    }
+
+    /// `color.py` transcribed onto plain sets, to compare the bitmap against.
+    #[derive(Default)]
+    struct SetGraph {
+        all_nodes: Vec<u32>,
+        neighbours: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>>,
+    }
+
+    impl SetGraph {
+        fn add_node(&mut self, v: u32) {
+            if !self.neighbours.contains_key(&v) {
+                self.all_nodes.push(v);
+                self.neighbours.insert(v, Default::default());
             }
+        }
+
+        fn add_edge(&mut self, a: u32, b: u32) {
+            self.neighbours.get_mut(&a).unwrap().insert(b);
+            self.neighbours.get_mut(&b).unwrap().insert(a);
+        }
+
+        fn coalesce(&mut self, vold: u32, vnew: u32) {
+            for n in self.neighbours.remove(&vold).unwrap() {
+                let ns = self.neighbours.get_mut(&n).unwrap();
+                ns.remove(&vold);
+                ns.insert(vnew);
+                self.neighbours.get_mut(&vnew).unwrap().insert(n);
+            }
+        }
+
+        fn getnodes(&self) -> Vec<u32> {
+            let live = |v: &&u32| self.neighbours.contains_key(*v);
+            self.all_nodes.iter().filter(live).copied().collect()
+        }
+
+        fn lexicographic_order(&self) -> Vec<u32> {
+            let mut order = Vec::new();
+            let mut sigma = vec![self.getnodes().into_iter().rev().collect::<Vec<_>>()];
+            while sigma.first().is_some_and(|s| !s.is_empty()) {
+                let v = sigma[0].pop().unwrap();
+                order.push(v);
+                sigma = sigma
+                    .into_iter()
+                    .flat_map(|s| {
+                        let (s1, s2): (Vec<_>, Vec<_>) =
+                            s.into_iter().partition(|x| self.neighbours[&v].contains(x));
+                        [s1, s2]
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            order
+        }
+
+        fn find_node_coloring(&self) -> HashMap<u32, usize> {
+            let mut result = HashMap::default();
+            for v in self.lexicographic_order() {
+                let taken: Vec<usize> = self.neighbours[&v]
+                    .iter()
+                    .filter_map(|n| result.get(n).copied())
+                    .collect();
+                let num = (0..).find(|c| !taken.contains(c)).unwrap();
+                result.insert(v, num);
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn matches_plain_sets_through_random_edges_and_coalesces() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        for round in 0..60 {
+            let n = 2 + rand(300);
+            let mut dg = DependencyGraph::new();
+            let mut sets = SetGraph::default();
+            // Node values unrelated to the order they are added in.
+            let value = |i: u32| (i * 7919) % 100_003;
+            for i in 0..n {
+                dg.add_node(value(i));
+                sets.add_node(value(i));
+                // Neighbours added next to the node, and one far away.
+                let mut others: Vec<u32> = (0..rand(12)).map(|_| i - rand(i.min(20) + 1)).collect();
+                others.push(rand(i + 1));
+                others.retain(|&o| o != i);
+                dg.add_star_edges(value(i), others.iter().map(|&o| value(o)));
+                for o in others {
+                    sets.add_edge(value(i), value(o));
+                }
+            }
+            for _ in 0..n {
+                let live = sets.getnodes();
+                let a = live[rand(live.len() as u32) as usize];
+                let b = live[rand(live.len() as u32) as usize];
+                assert_eq!(dg.has_edge(&a, &b), sets.neighbours[&a].contains(&b));
+                if a != b && !dg.has_edge(&a, &b) {
+                    dg.coalesce(a, b);
+                    sets.coalesce(a, b);
+                    assert!(!dg.has_edge(&a, &b));
+                }
+            }
+            assert_eq!(dg.getnodes(), sets.getnodes(), "round {round}");
+            assert_eq!(dg.lexicographic_order(), sets.lexicographic_order());
+            assert_eq!(dg.find_node_coloring(), sets.find_node_coloring());
         }
     }
 }

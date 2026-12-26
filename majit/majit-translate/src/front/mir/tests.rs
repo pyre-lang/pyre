@@ -110328,7 +110328,13 @@ fn extern_void_ptr_result_is_the_voidp_its_callers_cast() {
         rlib,
         &std::collections::HashSet::new(),
         crate::ErrorCarrierSpec::default(),
-        |fd| fd.is_extern() && fd.item_meta.name_path_str() == "libc::unix::malloc",
+        |fd| {
+            fd.is_extern()
+                && matches!(
+                    fd.item_meta.name_path_str(),
+                    "libc::unix::malloc" | "libc::windows::malloc"
+                )
+        },
         false,
         &std::collections::HashSet::new(),
         None,
