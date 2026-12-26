@@ -619,11 +619,10 @@ pub(crate) struct MapCollectSite {
     /// Item kind when `Vec<U>` is a one-word header. `None` keeps the GC
     /// list `vec::Vec::{new,push}`.
     pub rust_vec_kind: Option<majit_ir::rvec::VecItemKind>,
-    /// AST spelling of the `Vec<U>` item (`usize`, `u32`, …). The header
-    /// lltype follows this spelling (`rint.py` `unsigned_repr` is only
-    /// the machine-word unsigned). `call_result_ty` is Unsigned for every
-    /// unsigned width.
-    pub rust_vec_item_spelling: Option<String>,
+    /// Header lltype of that `Vec<U>`. Its item follows the spelling of `U`
+    /// (`rint.py` `unsigned_repr` is only the machine-word unsigned).
+    /// `call_result_ty` is Unsigned for every unsigned width.
+    pub rust_vec_header: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
 }
 
 /// A recognized `Iterator::any(it, f)` / `Iterator::all(it, f)`
@@ -1514,10 +1513,7 @@ fn vec_helper_target(op: majit_ir::rvec::VecOp, kind: majit_ir::rvec::VecItemKin
 /// `r_uint` (`rint.py` `unsigned_repr`); a narrower unsigned stays
 /// signed in the header, matching every other `Vec<T>` of that item.
 fn stamp_collect_rust_vec(var: &Variable, site: &MapCollectSite) {
-    let Some(kind) = site.rust_vec_kind else {
-        return;
-    };
-    if var.has_concretetype() {
+    if site.rust_vec_kind.is_none() || var.has_concretetype() {
         return;
     }
     if let Some(header) = site.result_var.concretetype()
@@ -1526,10 +1522,7 @@ fn stamp_collect_rust_vec(var: &Variable, site: &MapCollectSite) {
         var.set_concretetype(Some(header));
         return;
     }
-    var.set_concretetype(Some(crate::front::mir::rust_vec_header_lltype(
-        kind,
-        site.rust_vec_item_spelling.as_deref(),
-    )));
+    var.set_concretetype(site.rust_vec_header.clone());
 }
 
 fn vec_new_call(result: Variable, kind: Option<majit_ir::rvec::VecItemKind>) -> SpaceOperation {
@@ -3687,7 +3680,7 @@ mod tests {
             call_result_ty: ValueType::Ref(None),
             inner_item_ty: ValueType::Int,
             rust_vec_kind: None,
-            rust_vec_item_spelling: None,
+            rust_vec_header: None,
         }
     }
 
@@ -4478,7 +4471,7 @@ mod tests {
         site.fn_item_segments = Some(vec!["test".into(), "pin_slot".into()]);
         site.call_result_ty = ValueType::Unsigned;
         site.rust_vec_kind = Some(VecItemKind::Int);
-        site.rust_vec_item_spelling = Some("usize".into());
+        site.rust_vec_header = Some(int_vec_header("usize"));
         let nexts = rewire_map_collect_sites(&mut g, &[site]);
         assert_eq!(nexts.len(), 1, "usize map.collect must fold");
         assert_eq!(
@@ -4513,7 +4506,7 @@ mod tests {
         let mut site = collect_site(collected);
         site.call_result_ty = ValueType::Unsigned;
         site.rust_vec_kind = Some(VecItemKind::Int);
-        site.rust_vec_item_spelling = Some("usize".into());
+        site.rust_vec_header = Some(int_vec_header("usize"));
         let nexts = rewire_map_collect_sites(&mut g, &[site]);
         assert_eq!(nexts.len(), 1, "closure usize map.collect must fold");
         let header = g
@@ -4536,6 +4529,15 @@ mod tests {
         );
     }
 
+    fn int_vec_header(item: &str) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+        crate::front::mir::rust_vec_header_lltype(
+            majit_ir::rvec::VecItemKind::Int,
+            Some(item),
+            None,
+            &Default::default(),
+        )
+    }
+
     /// `call_result_ty` is Unsigned for every unsigned width; the header
     /// follows the Vec's real item (`rint.py` `unsigned_repr` is only the
     /// machine-word unsigned).
@@ -4547,11 +4549,11 @@ mod tests {
         let mut site = collect_site(var.clone());
         site.call_result_ty = ValueType::Unsigned;
         site.rust_vec_kind = Some(kind);
-        site.rust_vec_item_spelling = Some("u32".into());
+        site.rust_vec_header = Some(int_vec_header("u32"));
         stamp_collect_rust_vec(&var, &site);
         assert_eq!(
             var.concretetype(),
-            Some(crate::front::mir::rust_vec_header_lltype(kind, Some("u32"))),
+            Some(int_vec_header("u32")),
             "Vec<u32> header follows the u32 item, not the Unsigned guess"
         );
 
@@ -4559,14 +4561,11 @@ mod tests {
         let mut site = collect_site(var.clone());
         site.call_result_ty = ValueType::Unsigned;
         site.rust_vec_kind = Some(kind);
-        site.rust_vec_item_spelling = Some("usize".into());
+        site.rust_vec_header = Some(int_vec_header("usize"));
         stamp_collect_rust_vec(&var, &site);
         assert_eq!(
             var.concretetype(),
-            Some(crate::front::mir::rust_vec_header_lltype(
-                kind,
-                Some("usize")
-            )),
+            Some(int_vec_header("usize")),
             "Vec<usize> header stays the machine-word unsigned"
         );
     }

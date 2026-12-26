@@ -5635,6 +5635,29 @@ pub(in crate::front::mir) fn borrowed_pointee_is_raw_enum(
         )
 }
 
+/// `path<args>` of the ADT node `node` declared at `path`.
+///
+/// `rlist.py` `ListRepr` keeps `item_repr.lowleveltype`, the whole pointee
+/// type: two declarations that share a leaf, or two instantiations of one
+/// declaration, are different types.
+pub(in crate::front::mir) fn instantiated_decl_spelling(
+    node: &serde_json::Value,
+    path: &str,
+    llbc: &Llbc,
+) -> String {
+    let args = node
+        .as_object()
+        .and_then(|obj| obj.get("Adt"))
+        .and_then(serde_json::Value::as_object)
+        .map(|adt| render_adt_type_args(adt, llbc, 0, no_tombstoned_leaves()))
+        .unwrap_or_default();
+    if args.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}<{}>", args.join(","))
+    }
+}
+
 /// Class-root leaf of the Raw pointee behind one pointer word.
 ///
 /// [`adt_node_class_root_with`] declines `core` / `std` / `alloc` heads that

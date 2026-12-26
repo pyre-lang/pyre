@@ -12256,7 +12256,7 @@ fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
     }))
     .unwrap();
     let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
-    let lowering = inputs.lowering(&llbc, &body, "fixture");
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}).into());
     let ptr_ty = lowering
         .dest_overlay_ptr_lltype(&dest, GcKind::Raw)
@@ -12268,6 +12268,33 @@ fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
         panic!("overlay TO is Struct, got {:?}", ptr.TO);
     };
     assert_eq!(st._gckind, GcKind::Raw);
+
+    // With a layout, the pointer constant is the `Ptr` a value of that type
+    // is annotated with, not a second Struct built from the declaration.
+    let owner = "libffi_sys::ffi_cif";
+    let (layouts, _ids) = crate::test_support::raw_layout_table_for(&[owner]);
+    let mut registry = crate::front::StructFieldRegistry::default();
+    registry.fields.insert(
+        owner.to_string(),
+        vec![
+            ("abi".into(), "i64".into()),
+            ("arg_types".into(), "*mut *mut ffi_type".into()),
+            ("rtype".into(), "*mut ffi_type".into()),
+        ],
+    );
+    registry.raw_word_owners.insert(owner.to_string());
+    let registered = crate::annotator::bookkeeper::raw_struct_ptr_lltype_from_layout(
+        Some(&registry),
+        &layouts,
+        owner,
+    );
+    assert!(registered.is_some());
+    lowering.struct_fields = Some(&registry);
+    lowering.struct_layouts = layouts;
+    assert_eq!(
+        lowering.dest_overlay_ptr_lltype(&dest, GcKind::Raw),
+        registered
+    );
 }
 
 #[test]
@@ -16858,6 +16885,7 @@ fn closure_args_tuple_items_join_the_cell_set() {
         &program_oopspec,
         None,
         None,
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )
@@ -18642,6 +18670,7 @@ fn moved_closure_args_tuple_keeps_mut_ref_cell_projection() {
         &program_oopspec,
         None,
         None,
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )
@@ -19339,6 +19368,7 @@ fn moved_generic_closure_args_tuple_keeps_mut_ref_cell_projection() {
         &program_oopspec,
         None,
         None,
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )

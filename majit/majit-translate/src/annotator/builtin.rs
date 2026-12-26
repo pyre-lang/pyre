@@ -5213,6 +5213,28 @@ mod tests {
         );
     }
 
+    /// The items of a `Vec<*mut T>` of a raw struct are `SomePtr` of the
+    /// registered struct, an int-kinded word.
+    #[test]
+    fn raw_struct_pointer_vec_item_is_the_registered_ptrtype() {
+        let (bk, _ids) = raw_mapped_obj_bk();
+        let s_ptr = bk
+            .raw_struct_ptr_annotation("mmap::MappedObj")
+            .expect("raw struct ptr");
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut mmap::MappedObj>")
+        else {
+            panic!("Vec<*mut T> must be SomeRustVec");
+        };
+        assert_eq!(*s_vec.s_item, s_ptr);
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Int));
+
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut pyobject::PyObject>")
+        else {
+            panic!("Vec<PyObjectRef> must be SomeRustVec");
+        };
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Ref));
+    }
+
     /// `lltype.nullptr(T)` of a flavor-raw class (`_alloc_flavor_ = raw`)
     /// is a nullable `SomeInstance` of that classdef, not `SomePtr`.
     /// `raw_struct_ptr_annotation` is storage-raw only.

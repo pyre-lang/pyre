@@ -2667,7 +2667,7 @@ fn cached_vtype_ll_struct(
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
     let layout = cpu.struct_layout_for(vtype)?;
     if vtype.contains('<') {
-        layout.ll_struct_by_args.borrow().get(vtype).cloned()
+        layout.instantiated_ll_struct(vtype)
     } else {
         layout.ll_struct.borrow().clone()
     }
@@ -6859,6 +6859,36 @@ pub struct StructLayout {
     >,
 }
 
+impl StructLayout {
+    /// Key of `ll_struct_by_args`: the argument list and any variant tail of
+    /// `name`. The head only spells the owner of this layout, and two
+    /// spellings of one owner are one Struct.
+    fn instantiation_key(name: &str) -> &str {
+        name.find('<').map_or("", |start| &name[start..])
+    }
+
+    /// The Struct built for the instantiation `name` spells.
+    pub(crate) fn instantiated_ll_struct(
+        &self,
+        name: &str,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
+        self.ll_struct_by_args
+            .borrow()
+            .get(Self::instantiation_key(name))
+            .cloned()
+    }
+
+    pub(crate) fn set_instantiated_ll_struct(
+        &self,
+        name: &str,
+        st: crate::translator::rtyper::lltypesystem::lltype::Struct,
+    ) {
+        self.ll_struct_by_args
+            .borrow_mut()
+            .insert(Self::instantiation_key(name).to_string(), st);
+    }
+}
+
 /// The `struct_layouts` map, shared with the annotator bookkeeper so a
 /// raw-pointer seed reads the same `StructLayout` records the codewriter
 /// registered. The built `lltype.Struct` lives on each record's `ll_struct`.
@@ -8915,8 +8945,8 @@ impl CallControl {
         let Some(layout) = layout else {
             return false;
         };
-        if let Some(s) = layout.ll_struct_by_args.borrow().get(owner) {
-            return crate::codewriter::heaptracker::is_immutable_struct(s);
+        if let Some(s) = layout.instantiated_ll_struct(owner) {
+            return crate::codewriter::heaptracker::is_immutable_struct(&s);
         }
         layout
             .ll_struct

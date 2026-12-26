@@ -970,6 +970,21 @@ pub(crate) fn raw_struct_ptr_from_layout(
     Some(crate::translator::rtyper::llannotation::lltype_to_annotation(ptr))
 }
 
+/// `Ptr` of the raw struct `class_root`, the lowleveltype of
+/// [`raw_struct_ptr_from_layout`]. The table is filled before the first body
+/// is lowered, so a pointer constant in a graph and the annotation of a
+/// value of that type are the one `Ptr` (`lltype.py` `LowLevelType.__eq__`).
+pub(crate) fn raw_struct_ptr_lltype_from_layout(
+    registry: Option<&crate::front::StructFieldRegistry>,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    class_root: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    match raw_struct_ptr_from_layout(registry?, layouts, class_root)? {
+        super::model::SomeValue::Ptr(s_ptr) => Some(s_ptr.ll_ptrtype.into()),
+        _ => None,
+    }
+}
+
 /// Interned `Ptr(Struct raw)` of a harvested storage-raw enum base.
 ///
 /// `derive_subject_inputcells` seeds `&CStruct` (`rffi.py` `CStruct`)
@@ -1408,10 +1423,7 @@ fn owner_ll_container_with_gckind(
         .expect("registry struct gckind matches its ForwardReference");
     if cache {
         if generic {
-            layout
-                .ll_struct_by_args
-                .borrow_mut()
-                .insert(name.to_string(), st.clone());
+            layout.set_instantiated_ll_struct(name, st.clone());
         } else {
             *layout.ll_struct.borrow_mut() = Some(st.clone());
         }
@@ -1434,7 +1446,7 @@ fn cached_ll_struct(
     name: &str,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
     if name.contains('<') {
-        layout.ll_struct_by_args.borrow().get(name).cloned()
+        layout.instantiated_ll_struct(name)
     } else {
         layout.ll_struct.borrow().clone()
     }
@@ -8072,8 +8084,9 @@ impl Bookkeeper {
     /// Signedness is the item lltype, not the register kind. `usize` and
     /// `u64` are `SomeInteger(unsigned=True)` (`rint.py` `unsigned_repr`,
     /// the type `descr.py` `get_type_flag` reads as FLAG_UNSIGNED).
-    /// `isize` and `i64` stay signed. Float and reference items still come
-    /// from `SomeRustVec::for_kind`.
+    /// `isize` and `i64` stay signed. A pointer to a raw struct is
+    /// `SomePtr`. Float and GC reference items still come from
+    /// `SomeRustVec::for_kind`.
     pub fn project_rust_vec(&self, ty: &str) -> Option<SomeValue> {
         use majit_ir::rvec::VecItemKind;
         let kind =
@@ -8086,9 +8099,23 @@ impl Bookkeeper {
                     false, unsigned,
                 )))
             }
-            VecItemKind::Float | VecItemKind::Ref => super::model::SomeRustVec::for_kind(kind),
+            VecItemKind::Ref => match self.raw_struct_ptr_vec_item(ty) {
+                Some(s_item) => super::model::SomeRustVec::new(s_item),
+                None => super::model::SomeRustVec::for_kind(kind),
+            },
+            VecItemKind::Float => super::model::SomeRustVec::for_kind(kind),
         };
         Some(SomeValue::RustVec(s_vec))
+    }
+
+    /// `SomePtr` item of a `Vec<*mut T>` / `Vec<*const T>` spelling whose `T`
+    /// is a registered raw struct. `None` for a GC pointee.
+    fn raw_struct_ptr_vec_item(&self, ty: &str) -> Option<SomeValue> {
+        let item = majit_ir::rvec::vec_item_spelling(ty)?.trim();
+        let pointee = item
+            .strip_prefix("*mut ")
+            .or_else(|| item.strip_prefix("*const "))?;
+        self.raw_struct_ptr_annotation(pointee.trim())
     }
 
     /// Stored raw pointers (`*mut T` / `*const T`) and the `PyObjectRef`

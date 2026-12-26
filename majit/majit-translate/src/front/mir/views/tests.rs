@@ -428,8 +428,13 @@ fn one_word_copy_struct_vec_projection_is_unsigned_int() {
         Some("Vec<usize>")
     );
     assert_eq!(
-        super::rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item)),
-        super::rust_vec_header_lltype(VecItemKind::Int, Some("usize")),
+        super::rust_vec_header_lltype(
+            proj.kind,
+            Some(&proj.annotation_item),
+            None,
+            &Default::default()
+        ),
+        super::rust_vec_header_lltype(VecItemKind::Int, Some("usize"), None, &Default::default()),
     );
     let slice = serde_json::json!({
         "Ref": ["'_", { "Slice": [one_word_item_ty(), null] }, "Shared"]
@@ -2216,10 +2221,82 @@ fn stamp_rust_vec_header_replaces_kind_collapsed_signed() {
     let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
     let var = Variable::new();
     var.set_concretetype(Some(LowLevelType::Signed));
-    super::stamp_rust_vec_header(&var, &ty, &llbc);
+    super::stamp_rust_vec_header(&var, &ty, &llbc, None, &Default::default());
     let ct = var.concretetype().expect("RustVec header");
     assert_eq!(getkind(&ct), ConcreteType::Signed);
     assert_eq!(rust_vec_item_kind(&ct), Some(VecItemKind::Int));
+}
+
+/// The item of a `Vec<*mut T>` header is the registered `Ptr` of `T`
+/// (`rlist.py` `ListRepr` keeps `item_repr.lowleveltype`). Two declarations
+/// that share the path below the crate, and two instantiations of one
+/// declaration, are different items.
+#[test]
+fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
+    use crate::annotator::bookkeeper::raw_struct_ptr_lltype_from_layout;
+    use crate::flowspace::model::Variable;
+    use crate::front::mir::tests::{
+        i64_ty, named_adt, type_decl_struct, usize_ty, vec_decl_json, vec_of,
+    };
+    use crate::translator::rtyper::rrustvec::rust_vec_lltype;
+
+    let paths = ["a::ffi::S", "b::ffi::S"];
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [
+            vec_decl_json(),
+            type_decl_struct(1, &["a", "ffi", "S"], vec![]),
+            type_decl_struct(2, &["b", "ffi", "S"], vec![]),
+        ]}),
+    );
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    llbc.register_raw_struct_paths(paths.map(String::from));
+    let (layouts, _ids) = crate::test_support::raw_layout_table_for(&paths);
+    let mut registry = crate::front::StructFieldRegistry::default();
+    for path in paths {
+        registry
+            .fields
+            .insert(path.to_string(), vec![("word".into(), "isize".into())]);
+        registry.raw_word_owners.insert(path.to_string());
+    }
+
+    let mut headers = Vec::new();
+    for (def_id, args, spelling) in [
+        (1, vec![], "a::ffi::S"),
+        (2, vec![], "b::ffi::S"),
+        (1, vec![i64_ty()], "a::ffi::S<i64>"),
+        (1, vec![usize_ty()], "a::ffi::S<usize>"),
+    ] {
+        let item = serde_json::json!({"RawPtr": [named_adt(def_id, args), "Mut"]});
+        let ty = TyRef::Other(vec_of(item).into());
+        assert_eq!(
+            super::tyref_rust_vec_projection(&ty, &llbc).map(|proj| proj.annotation_item),
+            Some(format!("*mut {spelling}"))
+        );
+        let registered = raw_struct_ptr_lltype_from_layout(Some(&registry), &layouts, spelling)
+            .expect("a raw struct with a layout has a registered Ptr");
+        let var = Variable::new();
+        super::stamp_rust_vec_header(&var, &ty, &llbc, Some(&registry), &layouts);
+        let header = var.concretetype().expect("RustVec header");
+        assert_eq!(header, rust_vec_lltype(&registered), "{spelling}");
+        assert!(
+            !headers.contains(&header),
+            "{spelling} is a type of its own"
+        );
+        headers.push(header);
+    }
+
+    let layout = layouts
+        .borrow()
+        .get(&majit_ir::descr::StructId::from_canonical("a::ffi::S"))
+        .cloned()
+        .expect("fixture layout");
+    assert!(layout.instantiated_ll_struct("ffi::S<i64>").is_some());
+    assert_eq!(
+        layout.instantiated_ll_struct("ffi::S<i64>"),
+        layout.instantiated_ll_struct("a::ffi::S<i64>")
+    );
+    assert_eq!(layout.instantiated_ll_struct("a::ffi::S<f64>"), None);
 }
 
 /// A GC pointer already on the cell is not a kind-collapsed integer.
@@ -2234,7 +2311,7 @@ fn stamp_rust_vec_header_keeps_existing_gc_pointer() {
     let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
     let var = Variable::new();
     var.set_concretetype(Some((*OBJECTPTR).clone()));
-    super::stamp_rust_vec_header(&var, &ty, &llbc);
+    super::stamp_rust_vec_header(&var, &ty, &llbc, None, &Default::default());
     assert_eq!(var.concretetype().as_ref(), Some(&*OBJECTPTR));
     assert_eq!(rust_vec_item_kind(&var.concretetype().unwrap()), None);
 }
@@ -2279,7 +2356,7 @@ fn stamp_rust_vec_header_force_replaces_gc_pointer() {
     let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
     let var = Variable::new();
     var.set_concretetype(Some((*OBJECTPTR).clone()));
-    super::stamp_rust_vec_header_force(&var, &ty, &llbc);
+    super::stamp_rust_vec_header_force(&var, &ty, &llbc, None, &Default::default());
     let ct = var.concretetype().expect("RustVec header");
     assert_eq!(getkind(&ct), ConcreteType::Signed);
     assert_eq!(rust_vec_item_kind(&ct), Some(VecItemKind::Int));

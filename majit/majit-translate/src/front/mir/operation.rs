@@ -10243,6 +10243,8 @@ impl<'a> Lowering<'a> {
         cast.set_concretetype(Some(rust_vec_header_lltype(
             proj.kind,
             Some(&proj.annotation_item),
+            self.struct_fields,
+            &self.struct_layouts,
         )));
         Some(cast)
     }
@@ -10811,18 +10813,34 @@ impl<'a> Lowering<'a> {
         let TypeDeclKind::Struct(_) = &decl.kind else {
             return None;
         };
-        self.raw_struct_ptr_lltype(decl, gckind)
+        let owner = instantiated_decl_spelling(node, decl.item_meta.name_path_str(), self.llbc);
+        self.raw_struct_ptr_lltype(&owner, decl, gckind)
     }
 
     /// `Ptr(Struct)` of a storage-raw overlay (`lltype.py`
     /// `ann_cast_int_to_ptr`). Shared by dest overlay (`*const MapNode`)
     /// and a pointer-niche Option whose payload is `&RawStruct`.
+    ///
+    /// `owner` spells the pointee with its arguments. A raw struct with a
+    /// layout is the registered Struct. The declared fields stand for a
+    /// struct that has none, and for a pointer the caller keeps `'gc'`.
     pub(in crate::front::mir) fn raw_struct_ptr_lltype(
         &self,
+        owner: &str,
         decl: &TypeDecl,
         gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, Struct};
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, Struct};
+        if gckind == GcKind::Raw
+            && let Some(registered) =
+                crate::annotator::bookkeeper::raw_struct_ptr_lltype_from_layout(
+                    self.struct_fields,
+                    &self.struct_layouts,
+                    owner,
+                )
+        {
+            return Some(registered);
+        }
         let TypeDeclKind::Struct(fields) = &decl.kind else {
             return None;
         };
@@ -10867,7 +10885,7 @@ impl<'a> Lowering<'a> {
         option_ty: &TyRef,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
         let payload = self.payload_storage_raw_payload(option_ty)?;
-        let decl = self.payload_storage_raw_pointee_decl(option_ty)?;
+        let (owner, decl) = self.payload_storage_raw_pointee_decl(option_ty)?;
         match &decl.kind {
             TypeDeclKind::Enum(_) => {
                 if !ty_is_raw_address(
@@ -10888,6 +10906,7 @@ impl<'a> Lowering<'a> {
                 crate::annotator::bookkeeper::raw_enum_base_ptr_lltype(self.struct_fields?, &name)
             }
             TypeDeclKind::Struct(_) => self.raw_struct_ptr_lltype(
+                &owner,
                 decl,
                 crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
             ),
@@ -10902,7 +10921,9 @@ impl<'a> Lowering<'a> {
         crate::front::result_exc::tyref_option_payload(option_ty, self.llbc)
     }
 
-    fn payload_storage_raw_pointee_decl(&self, option_ty: &TyRef) -> Option<&TypeDecl> {
+    /// Declared raw pointee of a pointer-niche Option, with its spelling
+    /// ([`instantiated_decl_spelling`]).
+    fn payload_storage_raw_pointee_decl(&self, option_ty: &TyRef) -> Option<(String, &TypeDecl)> {
         let payload = self.payload_storage_raw_payload(option_ty)?;
         let payload_node = tyref_node(&payload, self.llbc)?;
         let pointee_cow = one_level_pointer_pointee(payload_node, self.llbc)?;
@@ -10920,7 +10941,8 @@ impl<'a> Lowering<'a> {
         if type_decl_is_fieldless_enum(decl, self.llbc) {
             return None;
         }
-        Some(decl)
+        let owner = instantiated_decl_spelling(adt, decl.item_meta.name_path_str(), self.llbc);
+        Some((owner, decl))
     }
 
     /// Declared pointee of a pointer-niche Option is a raw `Struct`
@@ -10931,7 +10953,7 @@ impl<'a> Lowering<'a> {
         option_ty: &TyRef,
     ) -> bool {
         self.payload_storage_raw_pointee_decl(option_ty)
-            .is_some_and(|decl| matches!(decl.kind, TypeDeclKind::Struct(_)))
+            .is_some_and(|(_, decl)| matches!(decl.kind, TypeDeclKind::Struct(_)))
     }
 
     /// `lltype.py` `cast_int_to_ptr` returns `nullptr(PTRTYPE.TO)` for 0;

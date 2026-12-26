@@ -14923,13 +14923,13 @@ fn lower_unstructured_body(
             program_oopspec,
             value_type_by_id,
             Some(struct_fields),
+            struct_layouts.clone(),
             input_bindings.clone(),
             binding_graphs,
         )?;
         constructed.set(true);
         lo.fn_id = fd.def_id;
         lo.cache_leaf = cache_leaf.clone();
-        lo.struct_layouts = struct_layouts.clone();
         lo.inline_variant_fields = inline_variant_fields;
         lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
         if builder_mode {
