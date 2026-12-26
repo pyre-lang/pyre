@@ -12109,7 +12109,7 @@ impl<S: JitState> JitDriver<S> {
     /// Set a callback for loop compilation events.
     pub fn set_on_compile_loop(
         &mut self,
-        f: impl Fn(u64, usize, usize, &[majit_ir::OpCode]) + Send + 'static,
+        f: impl Fn(u64, usize, usize, &[majit_ir::OpCode]) + Send + Sync + 'static,
     ) {
         self.attempt_mut().meta.set_on_compile_loop(f);
     }
@@ -12122,14 +12122,14 @@ impl<S: JitState> JitDriver<S> {
     /// distinguishes a bridge that was built from one that was passed over.
     /// Upstream `JitHookInterface.after_compile_bridge(debug_info)` receives
     /// the fail descr.
-    pub fn set_on_compile_bridge(&mut self, f: impl Fn(u64, usize, usize) + Send + 'static) {
+    pub fn set_on_compile_bridge(&mut self, f: impl Fn(u64, usize, usize) + Send + Sync + 'static) {
         self.attempt_mut().meta.set_on_compile_bridge(f);
     }
 
     /// Set a callback for guard failure events.
     ///
     /// `f` receives `(green_key, descr_id, count)`.
-    pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + 'static) {
+    pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + Sync + 'static) {
         self.meta_shared.set_on_guard_failure(f);
         // The hook is shared; each live attempt carries its own copy of the
         // gate (`MetaInterp::new_for_attempt`).
@@ -12141,7 +12141,7 @@ impl<S: JitState> JitDriver<S> {
     /// `f` receives `(green_key)`. The tally this mirrors lives on the driver
     /// and is otherwise readable only through [`Self::get_stats`], which a
     /// process-global reader cannot window.
-    pub fn set_on_internal_compile_panic(&mut self, f: impl Fn(u64) + Send + 'static) {
+    pub fn set_on_internal_compile_panic(&mut self, f: impl Fn(u64) + Send + Sync + 'static) {
         self.attempt_mut().meta.set_on_internal_compile_panic(f);
     }
 
@@ -12153,13 +12153,13 @@ impl<S: JitState> JitDriver<S> {
     /// this file serve other front ends and do not fire it yet, so a zero count
     /// is evidence only for a consumer whose entries all go through the back
     /// edge.
-    pub fn set_on_compiled_entry(&mut self, f: impl Fn(u64, usize) + Send + 'static) {
+    pub fn set_on_compiled_entry(&mut self, f: impl Fn(u64, usize) + Send + Sync + 'static) {
         self.attempt_mut().meta.set_on_compiled_entry(f);
     }
 
     /// Set a callback for trace abort events. `f` receives `(green_key, permanent)`
     /// where `permanent` is true when the abort disables the key permanently.
-    pub fn set_on_trace_abort(&mut self, f: impl Fn(u64, bool) + Send + 'static) {
+    pub fn set_on_trace_abort(&mut self, f: impl Fn(u64, bool) + Send + Sync + 'static) {
         self.attempt_mut().meta.set_on_trace_abort(f);
     }
 

@@ -3058,19 +3058,19 @@ pub struct JitHooks {
     /// other. Kinds rather than whole operations because a gate wants to ask
     /// shape questions (`Jump` present? `GuardAlwaysFails` absent?) and the
     /// full `Op` carries a `ResumeGuardDescr` whose `Debug` is enormous.
-    pub on_compile_loop: Option<std::sync::Arc<dyn Fn(u64, usize, usize, &[OpCode]) + Send>>,
+    pub on_compile_loop: Option<std::sync::Arc<dyn Fn(u64, usize, usize, &[OpCode]) + Send + Sync>>,
     /// Called when a bridge is compiled. Args: (green_key, descr_id, num_ops).
     /// Upstream `JitHookInterface.after_compile_bridge(debug_info)` receives
     /// the fail descr.
-    pub on_compile_bridge: Option<std::sync::Arc<dyn Fn(u64, usize, usize) + Send>>,
+    pub on_compile_bridge: Option<std::sync::Arc<dyn Fn(u64, usize, usize) + Send + Sync>>,
     /// Called on guard failure. Args: (green_key, descr_id, count).
-    pub on_guard_failure: Option<std::sync::Arc<dyn Fn(u64, usize, u32) + Send>>,
+    pub on_guard_failure: Option<std::sync::Arc<dyn Fn(u64, usize, u32) + Send + Sync>>,
     /// Called when tracing starts. Args: (green_key).
-    pub on_trace_start: Option<std::sync::Arc<dyn Fn(u64) + Send>>,
+    pub on_trace_start: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
     /// Called when tracing is aborted. Args: (green_key, permanent).
-    pub on_trace_abort: Option<std::sync::Arc<dyn Fn(u64, bool) + Send>>,
+    pub on_trace_abort: Option<std::sync::Arc<dyn Fn(u64, bool) + Send + Sync>>,
     /// Called when compilation (loop or bridge) fails. Args: (green_key, error_message).
-    pub on_compile_error: Option<std::sync::Arc<dyn Fn(u64, &str) + Send>>,
+    pub on_compile_error: Option<std::sync::Arc<dyn Fn(u64, &str) + Send + Sync>>,
     /// Called when a call is about to ENTER compiled code. Args: (green_key, target_pc).
     ///
     /// The other hooks all describe the artifact POPULATION — what was traced,
@@ -3086,7 +3086,7 @@ pub struct JitHooks {
     /// compiled body runs, so a count of these is a count of entries, not of
     /// attempts.  It is a callback tally like the compile hooks, not a
     /// population: it only rises.
-    pub on_compiled_entry: Option<std::sync::Arc<dyn Fn(u64, usize) + Send>>,
+    pub on_compiled_entry: Option<std::sync::Arc<dyn Fn(u64, usize) + Send + Sync>>,
     /// Called when a compilation panic is swallowed and the JIT is silently
     /// disabled for that trace. Args: (green_key).
     ///
@@ -3095,7 +3095,7 @@ pub struct JitHooks {
     /// not counting this. This is the unrecoverable one — the trace is gone
     /// and the untraced tier answers for it, which no other hook reports and
     /// which every other counter stays plausible through.
-    pub on_internal_compile_panic: Option<std::sync::Arc<dyn Fn(u64) + Send>>,
+    pub on_internal_compile_panic: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
     /// `rpython/rlib/jit.py` `JitHookInterface` implementation registered by
     /// the host interpreter (`pypy/module/pypyjit/hooks.py` `PyPyJitIface`).
     pub jit_hook_iface: Option<std::sync::Arc<dyn JitHookInterface>>,
@@ -6693,7 +6693,7 @@ impl<M: Clone> MetaInterp<M> {
     /// Set a callback for loop compilation events.
     pub fn set_on_compile_loop(
         &mut self,
-        f: impl Fn(u64, usize, usize, &[OpCode]) + Send + 'static,
+        f: impl Fn(u64, usize, usize, &[OpCode]) + Send + Sync + 'static,
     ) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_compile_loop = Some(std::sync::Arc::new(f)));
@@ -6701,14 +6701,14 @@ impl<M: Clone> MetaInterp<M> {
 
     /// Set a callback for bridge compilation events.
     /// `f` receives `(green_key, descr_id, num_ops)`.
-    pub fn set_on_compile_bridge(&mut self, f: impl Fn(u64, usize, usize) + Send + 'static) {
+    pub fn set_on_compile_bridge(&mut self, f: impl Fn(u64, usize, usize) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_compile_bridge = Some(std::sync::Arc::new(f)));
     }
 
     /// Set a callback for guard failure events.
     /// `f` receives `(green_key, descr_id, count)`.
-    pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + 'static) {
+    pub fn set_on_guard_failure(&mut self, f: impl Fn(u64, usize, u32) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_guard_failure = Some(std::sync::Arc::new(f)));
         self.enable_guard_failure_diag();
@@ -6722,19 +6722,19 @@ impl<M: Clone> MetaInterp<M> {
 
     /// Set a callback fired immediately before a call enters compiled code.
     /// `f` receives `(green_key, target_pc)`.
-    pub fn set_on_compiled_entry(&mut self, f: impl Fn(u64, usize) + Send + 'static) {
+    pub fn set_on_compiled_entry(&mut self, f: impl Fn(u64, usize) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_compiled_entry = Some(std::sync::Arc::new(f)));
     }
 
     /// Set a callback for trace start events.
-    pub fn set_on_trace_start(&mut self, f: impl Fn(u64) + Send + 'static) {
+    pub fn set_on_trace_start(&mut self, f: impl Fn(u64) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_trace_start = Some(std::sync::Arc::new(f)));
     }
 
     /// Set a callback for trace abort events.
-    pub fn set_on_trace_abort(&mut self, f: impl Fn(u64, bool) + Send + 'static) {
+    pub fn set_on_trace_abort(&mut self, f: impl Fn(u64, bool) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_trace_abort = Some(std::sync::Arc::new(f)));
     }
@@ -6984,13 +6984,13 @@ impl<M: Clone> MetaInterp<M> {
     /// `f` receives `(green_key)`. See
     /// [`JitHooks::on_internal_compile_panic`] for why the error hook below
     /// cannot stand in for it.
-    pub fn set_on_internal_compile_panic(&mut self, f: impl Fn(u64) + Send + 'static) {
+    pub fn set_on_internal_compile_panic(&mut self, f: impl Fn(u64) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_internal_compile_panic = Some(std::sync::Arc::new(f)));
     }
 
     /// Set a callback for compilation error events (loop or bridge).
-    pub fn set_on_compile_error(&mut self, f: impl Fn(u64, &str) + Send + 'static) {
+    pub fn set_on_compile_error(&mut self, f: impl Fn(u64, &str) + Send + Sync + 'static) {
         self.staticdata
             .with_hooks_mut(|hooks| hooks.on_compile_error = Some(std::sync::Arc::new(f)));
     }
@@ -23678,7 +23678,8 @@ pub struct SetupCell<T>(std::cell::UnsafeCell<T>);
 // SAFETY: the writers run before `finish_setup_once` completes, on the thread
 // that builds the driver or inside that `Once`. `setup_mut` refuses a write
 // after it, so what several threads read at the same time no longer changes.
-unsafe impl<T> Sync for SetupCell<T> {}
+// `T: Sync` covers what a shared reference to the value can still change.
+unsafe impl<T: Sync> Sync for SetupCell<T> {}
 
 impl<T> SetupCell<T> {
     const fn new(value: T) -> Self {
