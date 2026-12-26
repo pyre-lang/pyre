@@ -616,6 +616,13 @@ fn branch_adt_ty(def_id: u64, args: &[serde_json::Value]) -> TyRef {
 }
 
 fn branch_graph(payloads: crate::model::ResultBranchPayloads) -> FunctionGraph {
+    branch_graph_on("core::result::Result", payloads)
+}
+
+fn branch_graph_on(
+    receiver_root: &str,
+    payloads: crate::model::ResultBranchPayloads,
+) -> FunctionGraph {
     let mut graph = FunctionGraph::new("result_branch_payload");
     let entry = graph.startblock;
     let operand = graph
@@ -625,7 +632,7 @@ fn branch_graph(payloads: crate::model::ResultBranchPayloads) -> FunctionGraph {
         .push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::method("branch", Some("core::result::Result".into()))
+                target: CallTarget::method("branch", Some(receiver_root.into()))
                     .with_branch_payloads(payloads),
                 args: vec![LinkArg::Value(operand)],
                 result_ty: ValueType::Ref(Some("core::ops::control_flow::ControlFlow".into())),
@@ -1017,6 +1024,7 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         "Break layout {break_row:?}"
     );
     let payloads = crate::model::ResultBranchPayloads {
+        result_owner: None,
         ok: super::adt_variant_payload_type(&result_ty, "Ok", &llbc, &tombstoned, &gc, &raw, None),
         err: super::adt_variant_payload_type(
             &result_ty,
@@ -1649,6 +1657,7 @@ fn enum_variant_vec_u8_payload_gets_two_field_layout_and_owner_id() {
     );
 
     let payloads = crate::model::ResultBranchPayloads {
+        result_owner: None,
         ok: super::adt_variant_payload_type(&result_ty, "Ok", &llbc, &tombstoned, &gc, &raw, None),
         err: super::adt_variant_payload_type(
             &result_ty,
@@ -2034,6 +2043,47 @@ fn result_branch_break_of_infallible_result_builds_err() {
         err_owners.iter().any(|owner| owner == &write_owner),
         "Err ctor owner_path must be the Break payload Result, got {err_owners:?} want {write_owner}"
     );
+}
+
+/// A `?` on a local `Result` names its receiver by the bare leaf. The stamped
+/// owner identifies the type; without one the leaf could be any enum.
+#[test]
+fn result_branch_match_takes_the_owner_from_the_stamp() {
+    let owner = "core::result::Result<(),PyError>";
+    let is_branch = |op: &SpaceOperation| {
+        matches!(
+            &op.kind,
+            OpKind::Call { target: CallTarget::Method { name, .. }, .. } if name == "branch"
+        )
+    };
+    for (stamped, lowered) in [(Some(owner), true), (None, false)] {
+        let mut graph = branch_graph_on(
+            "Result",
+            crate::model::ResultBranchPayloads {
+                result_owner: stamped.map(str::to_string),
+                err: Some(ValueType::Ref(None)),
+                break_ty: Some(ValueType::Ref(None)),
+                ..Default::default()
+            },
+        );
+        super::lower_result_branch_to_control_flow(&mut graph);
+        let ops: Vec<&SpaceOperation> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .collect();
+        assert_eq!(!ops.iter().any(|op| is_branch(op)), lowered);
+        let discriminant_owners: Vec<Option<&str>> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant" => {
+                    Some(field.owner_root.as_deref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(discriminant_owners, stamped.map(Some).as_slice());
+    }
 }
 
 #[test]
@@ -9140,34 +9190,23 @@ fn collapse_fmt_chains_multi_eliminates_cross_block_local_tuple() {
 }
 
 #[test]
-fn dict_strategy_ref_imp_layout_is_dyn_fat() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let (_, _, fields, _, _, attrs, _, _) = super::derive_program_metadata(
+fn dict_strategy_layout_is_one_class_word() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let (_, _, fields, _, _, _, _, _) = super::derive_program_metadata(
         llbc,
         &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
         super::no_immutable_fields(),
         &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
         &[],
     );
-    let spelling = ["dictmultiobject::DictStrategyRef", "DictStrategyRef"]
-        .iter()
-        .find_map(|owner| fields.field_type(owner, "imp"))
-        .expect("DictStrategyRef.imp layout row");
-    assert!(
-        crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(spelling),
-        "DictStrategyRef.imp must be two_word_fat_struct, got {spelling:?}"
-    );
-    let attr_rows = attrs
-        .get("dictmultiobject::DictStrategyRef")
-        .expect("DictStrategyRef FORCE attrs");
-    assert!(
-        attr_rows.iter().any(|(name, _)| name == "imp"),
-        "FORCE attrs include imp: {attr_rows:?}"
-    );
+    let owner = "dictstrategy::DictStrategy";
+    let spelling = fields
+        .field_type(owner, "typeptr")
+        .expect("strategy class word");
+    assert!(spelling.contains("DictStrategyVTable"), "{spelling}");
+    for absent in ["imp", "kind", "owner"] {
+        assert!(fields.field_type(owner, absent).is_none());
+    }
 }
 
 #[test]
@@ -10489,7 +10528,9 @@ fn module_dict_strategy_getitem_str_self_names_class_root() {
         .iter_local_fns()
         .filter(|fd| {
             let p = fd.item_meta.name_path();
-            p.contains("celldict") && p.ends_with("getitem_str")
+            p.contains("celldict")
+                && !p.contains("::module_dict_class::")
+                && p.ends_with("getitem_str")
         })
         .collect();
     assert!(
@@ -15120,6 +15161,13 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
             assert!(leftover.is_empty(), "{leaf} jtransform: {leftover:?}");
             if leaf == "root_stack_slot_raw" {
                 let ops = graph_ops(&lowered);
+                // `Cell::get` of the field takes no address, so no scoped
+                // cell is malloc'd and freed around the read.
+                let calls = ops
+                    .iter()
+                    .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                    .count();
+                assert_eq!(calls, 0, "{:?}", dump_graph_ops(&lowered));
                 let reads_field = ops.iter().any(|op| {
                     matches!(&op.kind, OpKind::FieldRead { field, ty, .. }
                         if field.name == "root_stack_slot"
@@ -15138,6 +15186,31 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
         }
         assert!(found, "harvested {module}::{leaf}");
     }
+}
+
+/// A raw-flavored class table is a raw pointer whether or not the host
+/// lists its address (`rclass.py getgcflavor`): the class comparison pairs
+/// two int-kinded words, not a word and an object.
+#[test]
+fn harvested_raw_static_without_a_host_address_is_int_kinded() {
+    let program = harvest_functions(&["dictmultiobject"], &["w_module_dict_is_object_strategy"]);
+    let func = program
+        .functions
+        .iter()
+        .find(|func| harvested_leaf(&func.name) == "w_module_dict_is_object_strategy")
+        .expect("harvested w_module_dict_is_object_strategy");
+    let graph = func.lazy_graph().get().expect("lowered graph");
+    let kinds: Vec<_> = graph_ops(graph)
+        .iter()
+        .filter(|op| matches!(op.kind, crate::model::OpKind::ConstRefAddr(_)))
+        .map(|op| crate::model::FunctionGraph::concretetype_of(op.result.as_ref().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [crate::model::ConcreteType::Signed],
+        "{:?}",
+        dump_graph_ops(graph)
+    );
 }
 
 /// `rstack.py stack_check` stays out of jitcodes (`driver.py`

@@ -73,64 +73,60 @@ fn is_map_err_call(kind: &OpKind) -> bool {
     }
 }
 
-/// `(result, call is the block's last op)`.
-fn map_err_call_results(graph: &FunctionGraph) -> Vec<(Variable, bool)> {
-    let mut results = Vec::new();
-    for block in &graph.blocks {
-        let n = block.operations.len();
-        for (index, op) in block.operations.iter().enumerate() {
-            if is_map_err_call(&op.kind)
-                && let Some(result) = op.result.clone()
-            {
-                results.push((result, index + 1 == n));
-            }
-        }
-    }
-    results
+/// A recorded site with the operands of its call.
+///
+/// `result_exc` gives the call a fresh result once the shell becomes an
+/// exception edge (`remint_call_as_payload`), so `result_var` stops naming
+/// it. The operands stay: `(receiver, mapper)` finds the call afterwards.
+pub(crate) struct BoundMapErrSite {
+    site: ResultMapErrSite,
+    args: Vec<LinkArg>,
+}
+
+/// Bind each recorded site to its call while `result_var` still names it. A
+/// site with no call left was on an arm simplify dropped.
+pub(crate) fn bind_result_map_err_sites(
+    graph: &FunctionGraph,
+    sites: Vec<ResultMapErrSite>,
+) -> Vec<BoundMapErrSite> {
+    sites
+        .into_iter()
+        .filter_map(|site| {
+            let args = map_err_calls(graph)
+                .find_map(|(result, args)| (result == &site.result_var).then(|| args.to_vec()))?;
+            Some(BoundMapErrSite { site, args })
+        })
+        .collect()
+}
+
+/// `(result, operands)` of every `map_err` call.
+fn map_err_calls(graph: &FunctionGraph) -> impl Iterator<Item = (&Variable, &[LinkArg])> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| is_map_err_call(&op.kind))
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { args, .. } => Some((op.result.as_ref()?, args.as_slice())),
+            _ => None,
+        })
 }
 
 pub(crate) fn rewire_result_map_err_sites(
     graph: &mut FunctionGraph,
-    sites: &[ResultMapErrSite],
+    sites: Vec<BoundMapErrSite>,
 ) -> usize {
-    let calls = map_err_call_results(graph);
-    // Simplify rewrites the call's result variable after the site was
-    // recorded. When every recorded variable is gone, bind sites to the
-    // surviving calls. Prefer calls that are still the block's last op:
-    // an inlined helper can leave a second `map_err` mid-block.
-    let stale = sites
-        .iter()
-        .all(|site| !calls.iter().any(|(result, _)| result == &site.result_var));
-    let tail: Vec<&Variable> = calls
-        .iter()
-        .filter(|(_, is_tail)| *is_tail)
-        .map(|(result, _)| result)
-        .collect();
-    let all: Vec<&Variable> = calls.iter().map(|(result, _)| result).collect();
-    let binders: Option<&[&Variable]> = if stale && sites.len() == tail.len() {
-        Some(tail.as_slice())
-    } else if stale && sites.len() == all.len() {
-        Some(all.as_slice())
-    } else {
-        None
-    };
-    let rebound: Vec<ResultMapErrSite> = if let Some(binders) = binders {
-        sites
-            .iter()
-            .zip(binders)
-            .map(|(site, result)| {
-                let mut site = site.clone();
-                site.result_var = (*result).clone();
-                site
-            })
-            .collect()
-    } else {
-        sites.to_vec()
-    };
-    rebound
-        .iter()
-        .filter(|site| rewire_one(graph, site).is_ok())
-        .count()
+    let mut rewritten = 0;
+    for BoundMapErrSite { mut site, args } in sites {
+        let Some(result) = map_err_calls(graph).find_map(|(result, call_args)| {
+            (result == &site.result_var || call_args == args).then(|| result.clone())
+        }) else {
+            continue;
+        };
+        site.result_var = result;
+        rewritten += usize::from(rewire_one(graph, &site).is_ok());
+    }
+    rewritten
 }
 
 fn rewire_one(graph: &mut FunctionGraph, site: &ResultMapErrSite) -> Result<(), String> {
@@ -641,11 +637,131 @@ mod tests {
             let mut site = fixture_site(result);
             site.closure_env_is_trivially_dropless = true;
             let before = format!("{graph:?}");
-            let rewritten = rewire_result_map_err_sites(&mut graph, &[site]);
+            let rewritten = rewire_sites(&mut graph, vec![site]);
             assert_eq!(rewritten, usize::from(defect == "none"), "{defect}");
             let unchanged = format!("{graph:?}") == before;
             assert_eq!(unchanged, defect != "none", "{defect}");
         }
+    }
+
+    fn rewire_sites(graph: &mut FunctionGraph, sites: Vec<ResultMapErrSite>) -> usize {
+        let bound = bind_result_map_err_sites(graph, sites);
+        rewire_result_map_err_sites(graph, bound)
+    }
+
+    /// `parse(a).map_err(f)?; parse(b).map_err(g)?`: the sites are recorded
+    /// in lowering order, which is not block order, and `result_exc` has
+    /// given both calls a fresh result. Each Err arm calls its own mapper.
+    #[test]
+    fn reminted_sites_keep_their_own_mapper_whatever_the_recording_order() {
+        let mut graph = FunctionGraph::new("map_err_two_sites_fixture");
+        let mut block = graph.startblock;
+        let mut sites = Vec::new();
+        for mapper in ["fixture::first", "fixture::second"] {
+            let receiver = graph.push_op_var(block, OpKind::ConstInt(1), true).unwrap();
+            let env = graph
+                .push_op_var(
+                    block,
+                    OpKind::New {
+                        owner: mapper.into(),
+                        owner_id: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            let result = graph
+                .push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::method("map_err", Some("Result".into())),
+                        args: crate::model::call_args(vec![receiver, env]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            let (normal, _) = graph.create_block_with_arg_vars(1);
+            let etype = graph.alloc_value_var();
+            let evalue = graph.alloc_value_var();
+            let mut exceptional = crate::model::Link::new_mixed(
+                vec![
+                    LinkArg::Value(etype.clone()),
+                    LinkArg::Value(evalue.clone()),
+                ],
+                graph.exceptblock,
+                Some(crate::model::exception_exitcase()),
+            );
+            exceptional.last_exception = Some(LinkArg::Value(etype));
+            exceptional.last_exc_value = Some(LinkArg::Value(evalue));
+            graph.set_control_flow_metadata(
+                block,
+                Some(crate::model::ExitSwitch::LastException),
+                vec![
+                    crate::model::Link::new_mixed(
+                        vec![LinkArg::Value(result.clone())],
+                        normal,
+                        None,
+                    ),
+                    exceptional,
+                ],
+            );
+            let mut site = fixture_site(result);
+            site.closure_env_is_trivially_dropless = true;
+            site.call_once_owner = mapper.into();
+            sites.push(site);
+            block = normal;
+        }
+        graph.set_return(block, None);
+        sites.reverse();
+        let shells: Vec<Variable> = sites.iter().map(|site| site.result_var.clone()).collect();
+        let bound = bind_result_map_err_sites(&graph, sites);
+        for shell in &shells {
+            let payload = shell.copy();
+            for block in &mut graph.blocks {
+                for op in &mut block.operations {
+                    if op.result.as_ref() == Some(shell) {
+                        op.result = Some(payload.clone());
+                    }
+                }
+                for arg in block.exits.iter_mut().flat_map(|link| &mut link.args) {
+                    if arg.as_variable() == Some(shell) {
+                        *arg = LinkArg::Value(payload.clone());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(rewire_result_map_err_sites(&mut graph, bound), 2);
+
+        let mut checked = Vec::new();
+        for block in &graph.blocks {
+            let Some(env) = block.operations.iter().find_map(|op| match &op.kind {
+                OpKind::New { owner, .. } => Some(owner.clone()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let called: Vec<String> = block
+                .exits
+                .iter()
+                .flat_map(|link| &graph.blocks[link.target.0].operations)
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call {
+                        target:
+                            CallTarget::Method {
+                                name,
+                                receiver_root: Some(root),
+                                ..
+                            },
+                        ..
+                    } if name == "call_once" => Some(root.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(called, std::slice::from_ref(&env));
+            checked.push(env);
+        }
+        assert_eq!(checked, ["fixture::first", "fixture::second"]);
     }
 
     fn fixture_site(result_var: Variable) -> ResultMapErrSite {
@@ -749,7 +865,7 @@ mod tests {
 
         let mut site = fixture_site(result);
         site.closure_env_is_trivially_dropless = true;
-        assert_eq!(rewire_result_map_err_sites(&mut graph, &[site]), 1);
+        assert_eq!(rewire_sites(&mut graph, vec![site]), 1);
 
         let err_arm = graph
             .blocks
@@ -831,7 +947,7 @@ mod tests {
 
         let mut site = fixture_site(result);
         site.closure_env_is_trivially_dropless = true;
-        assert_eq!(rewire_result_map_err_sites(&mut graph, &[site]), 1);
+        assert_eq!(rewire_sites(&mut graph, vec![site]), 1);
 
         let err_arm = graph
             .blocks

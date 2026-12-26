@@ -110,6 +110,9 @@ pub struct LlbcFnCatalogEntry {
     /// `Result`), or an items-base accessor, whose native result points past
     /// the header of the array its graph returns.
     pub(crate) ret_lacks_instance_word: bool,
+    /// Leading type parameters that belong to the trait of a provided
+    /// method: `Self` and the trait's own. `0` for every other FunDecl.
+    pub(crate) trait_type_argc: usize,
 }
 
 /// Return side of a catalogued FunDecl.
@@ -193,9 +196,23 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
             args_pack_instance_bits,
             borrows_a_word,
             ret_lacks_instance_word,
+            trait_type_argc: provided_method_trait_type_argc(fd),
         });
     }
     entries
+}
+
+/// Clause 0 of a provided method's binder is the trait predicate on `Self`,
+/// and its type arguments head the method's own (`FunctionDesc.cachedgraph`
+/// keys the copy per class by them).
+fn provided_method_trait_type_argc(fd: &FunDecl) -> usize {
+    if !fd.is_trait_default() {
+        return 0;
+    }
+    fd.generics
+        .as_ref()
+        .and_then(|generics| generics.trait_clauses.first())
+        .map_or(0, |trait_self| trait_self.types.len())
 }
 
 fn decl_is_method(fd: &FunDecl) -> bool {
@@ -546,7 +563,11 @@ pub(crate) fn collect_residual_shim_targets(
         let Some(entry) = entry else {
             continue;
         };
-        let rust_path = instantiated_callable_path(&entry.callable_path, &generic_rust_args);
+        let rust_path = instantiated_callable_path(
+            &entry.callable_path,
+            entry.trait_type_argc,
+            &generic_rust_args,
+        );
         let subst = |ty: &str| substitute_type_vars(ty, &generic_rust_args);
         let arg_rust_types_subst = entry
             .arg_rust_types
@@ -891,20 +912,38 @@ fn residual_template_leaf(last: &str) -> String {
     }
 }
 
-fn instantiated_callable_path(callable: &str, generic_rust_args: &[String]) -> String {
+/// The Rust item an instance names. The first `trait_type_argc` arguments of
+/// a provided trait method are `Self` and the trait's own, which UFCS spells
+/// as `<Self as Trait<..>>::method`; the rest instantiate the function.
+fn instantiated_callable_path(
+    callable: &str,
+    trait_type_argc: usize,
+    generic_rust_args: &[String],
+) -> String {
     if generic_rust_args.is_empty() {
         return rust_source_callable_path(callable);
     }
-    let template = split_instance_path(callable).0;
-    format!(
-        "{}::<{}>",
-        rust_source_callable_path(&template),
-        generic_rust_args
-            .iter()
-            .map(|ty| rust_source_callable_path(ty))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
+    let template = rust_source_callable_path(&split_instance_path(callable).0);
+    let args: Vec<String> = generic_rust_args
+        .iter()
+        .map(|ty| rust_source_callable_path(ty))
+        .collect();
+    let with_args = |item: &str, sep: &str, args: &[String]| {
+        if args.is_empty() {
+            item.to_string()
+        } else {
+            format!("{item}{sep}<{}>", args.join(", "))
+        }
+    };
+    let (trait_args, fn_args) = args.split_at(trait_type_argc.min(args.len()));
+    let item = match (trait_args.split_first(), template.rsplit_once("::")) {
+        (Some((self_ty, trait_args)), Some((trait_path, method))) => format!(
+            "<{self_ty} as {}>::{method}",
+            with_args(trait_path, "", trait_args)
+        ),
+        _ => template,
+    };
+    with_args(&item, "::", fn_args)
 }
 
 /// Spell `path` as compilable Rust source. Each `::` segment that is a
@@ -2436,6 +2475,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2484,6 +2524,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2544,6 +2585,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_interpreter::pyopcode::NamespaceOpcodeHandler::load_global_value".into(),
             lookup_path: "pyre_interpreter::eval::<Impl>::<impl pyre_interpreter::pyopcode::NamespaceOpcodeHandler<pyre_interpreter::pyframe::PyFrame>>::load_global_value".into(),
             callable_path: "<pyre_interpreter::pyframe::PyFrame as pyre_interpreter::pyopcode::NamespaceOpcodeHandler>::load_global_value".into(),
@@ -2598,6 +2640,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_interpreter::error::PyError::async".into(),
             lookup_path: "pyre_interpreter::error::PyError::async".into(),
             callable_path: "pyre_interpreter::error::PyError::async".into(),
@@ -2739,6 +2782,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_object::function::w_method_new".into(),
             lookup_path: "pyre_object::function::w_method_new".into(),
             callable_path: "pyre_object::function::w_method_new".into(),
@@ -2786,6 +2830,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             lookup_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
             callable_path: "majit_rlib::lltypesystem::rvec::ll_slice_copy".into(),
@@ -2833,6 +2878,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             lookup_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
             callable_path: "pyre_interpreter::call::builtin_code_call_positional".into(),
@@ -2922,6 +2968,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             lookup_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
             callable_path: "pyre_interpreter::pyopcode::decode_instruction_forward_dispatch".into(),
@@ -2988,6 +3035,7 @@ mod tests {
                 args_pack_instance_bits: Vec::new(),
                 borrows_a_word: false,
                 ret_lacks_instance_word: false,
+                trait_type_argc: 0,
                 path: "owner::one_elem_tuple_result".into(),
                 lookup_path: "owner::one_elem_tuple_result".into(),
                 callable_path: "owner::one_elem_tuple_result".into(),
@@ -3008,6 +3056,7 @@ mod tests {
                 args_pack_instance_bits: Vec::new(),
                 borrows_a_word: false,
                 ret_lacks_instance_word: false,
+                trait_type_argc: 0,
                 path: "owner::one_elem_tuple_arg".into(),
                 lookup_path: "owner::one_elem_tuple_arg".into(),
                 callable_path: "owner::one_elem_tuple_arg".into(),
@@ -3065,6 +3114,7 @@ mod tests {
             args_pack_instance_bits: vec![arg],
             borrows_a_word: false,
             ret_lacks_instance_word: ret,
+            trait_type_argc: 0,
         };
         let unsupported = |arg_ty, ret_ty, entry| {
             let descrs = HashMap::from([(
@@ -3110,6 +3160,7 @@ mod tests {
             args_pack_instance_bits: vec![false],
             borrows_a_word: false,
             ret_lacks_instance_word: true,
+            trait_type_argc: 0,
         };
         let unsupported = |item: &str| {
             let path = residual_instance_callpath(base.clone(), &[item.to_string()]);
@@ -3182,9 +3233,9 @@ mod tests {
                 );
             }
         }
-        // `&self` of a zero-field strategy instance is a real pointer.
+        // `&self` of a strategy instance is a real pointer.
         assert!(!borrows(
-            "<pyre_object::dictmultiobject::ObjectDictStrategy as pyre_object::dictmultiobject::DictStrategy>::copy"
+            "<pyre_object::dictmultiobject::ObjectDictStrategy as pyre_object::dictmultiobject::DictStrategyMethods>::copy"
         ));
     }
 
@@ -3211,6 +3262,7 @@ mod tests {
                 args_pack_instance_bits: vec![false, false],
                 borrows_a_word,
                 ret_lacks_instance_word: false,
+                trait_type_argc: 0,
             };
             let descrs = HashMap::from([(
                 path.clone(),
@@ -3733,6 +3785,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_interpreter::eval::<Impl>::call_kw".into(),
             lookup_path: path.canonical_key(),
             callable_path:
@@ -3768,6 +3821,26 @@ mod tests {
         assert!(!targets[0].unsupported_type);
     }
 
+    /// `Self` of a provided trait method is not a turbofish argument of the
+    /// method: the instance is the UFCS item, and only the method's own
+    /// arguments follow it.
+    #[test]
+    fn a_provided_trait_method_instance_is_a_ufcs_item() {
+        let args = |tys: &[&str]| tys.iter().map(|ty| ty.to_string()).collect::<Vec<_>>();
+        for (argc, instance, expected) in [
+            (1, args(&["m::S"]), "<m::S as m::Tr>::copy"),
+            (2, args(&["m::S", "i64"]), "<m::S as m::Tr<i64>>::copy"),
+            (1, args(&["m::S", "i64"]), "<m::S as m::Tr>::copy::<i64>"),
+            (0, args(&["m::S"]), "m::Tr::copy::<m::S>"),
+            (1, args(&[]), "m::Tr::copy"),
+        ] {
+            assert_eq!(
+                instantiated_callable_path("m::Tr::copy", argc, &instance),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn collect_names_a_generic_instance_from_turbofish() {
         let path = CallPath::from_segments([
@@ -3787,6 +3860,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: "pyre_interpreter::shared_opcode::pop_n".into(),
             lookup_path: "shared_opcode::pop_n".into(),
             callable_path: "pyre_interpreter::shared_opcode::pop_n".into(),

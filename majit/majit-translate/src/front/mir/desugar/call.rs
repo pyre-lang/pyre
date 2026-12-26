@@ -5423,7 +5423,7 @@ impl<'a> Lowering<'a> {
                 }
                 // Builder-mode ctor. In the canonical builder-form lowering, the
                 // single definition of a builder-mode accumulator is a
-                // constructor call ([`single_def_is_str_builder_ctor`],
+                // constructor call ([`single_def_str_builder_ctor`],
                 // required on top of the owned single-def rule in
                 // [`is_fresh_str_builder`]).  That call mints the
                 // `StringBuilder` once via the `__majit_stringbuilder_new`
@@ -14203,6 +14203,14 @@ impl<'a> Lowering<'a> {
                 let path = fd.item_meta.name_path();
                 let leaf = path.rsplit("::").next().unwrap_or("fn");
                 return Some((spec_segments(self.llbc, fd, leaf), None));
+            }
+            // The override a provided method reaches through `self` when the
+            // impl is in a crate that depends on this one
+            // (`apply_published_trait_impls`). That crate registers its body
+            // under this path.
+            if fd.published_impl_method {
+                let leaf = crate::front::clause_spec::harvest_leaf(fd);
+                return Some((spec_segments(self.llbc, fd, &leaf), None));
             }
             return self.opaque_nullary_impl_target(fd);
         }

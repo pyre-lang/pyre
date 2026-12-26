@@ -258,3 +258,6 @@ pub use generated_root::*;
 #[allow(unsafe_op_in_unsafe_fn, unused_imports, unused_variables)]
 mod trace_helpers;
 pub use trace_helpers::*;
+
+#[cfg(all(test, feature = "dynasm", not(target_arch = "wasm32")))]
+mod headered_strategy_tests;

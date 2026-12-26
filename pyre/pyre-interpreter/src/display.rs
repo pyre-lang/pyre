@@ -184,11 +184,12 @@ unsafe fn dunder_returned_non_string(
 pub(crate) unsafe fn dunder_must_return(
     obj: PyObjectRef,
     name: &str,
-    result: PyObjectRef,
+    mut result: PyObjectRef,
     expected: &str,
 ) -> crate::PyError {
+    let receiver = pyre_object::with_roots!(result => type_fully_qualified_name_of(obj));
     crate::PyError::type_error(wtf8_format!(
-        type_fully_qualified_name_of(obj),
+        receiver,
         ".",
         name,
         "() must return a ",

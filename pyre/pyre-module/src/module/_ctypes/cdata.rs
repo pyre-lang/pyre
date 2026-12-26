@@ -1300,7 +1300,7 @@ fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
     else {
         return "B".to_string();
     };
-    let items = if unsafe { pyre_object::is_tuple(fields) } {
+    let fields = if unsafe { pyre_object::is_tuple(fields) } {
         (0..unsafe { pyre_object::w_tuple_len(fields) } as i64)
             .filter_map(|i| unsafe { pyre_object::w_tuple_getitem(fields, i) })
             .collect::<Vec<_>>()
@@ -1311,9 +1311,14 @@ fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
     } else {
         return "B".to_string();
     };
+    // The descriptor lookups below can collect, and a native `Vec` is not a
+    // root area, so each pass reads its field back out of a slot.
+    let field_roots = pyre_object::gc_roots::push_roots();
+    let fields_base = field_roots.pin_roots(&fields);
     let mut format = String::from("T{");
     let mut last_end = 0usize;
-    for field in items {
+    for i in 0..fields.len() {
+        let field = field_roots.get(fields_base + i);
         let Some(name_obj) = (unsafe { pyre_object::w_tuple_getitem(field, 0) }) else {
             continue;
         };
@@ -1327,19 +1332,22 @@ fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
         else {
             continue;
         };
-        let Some(descr) = (unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, name) })
+        // The borrow is into the `str` payload; the name is written out after
+        // the lookups below.
+        let name = name.to_string();
+        let Some(descr) = (unsafe { pyre_interpreter::baseobjspace::lookup_in_type(cls, &name) })
         else {
             continue;
         };
-        let dd = pyre_object::with_roots!(cls, field_type => pyre_interpreter::baseobjspace::getdict_native(descr));
-        let integer = |key: &str| {
+        let mut dd = pyre_object::with_roots!(cls, field_type => pyre_interpreter::baseobjspace::getdict_native(descr));
+        let integer = |dd: PyObjectRef, key: &str| {
             unsafe { pyre_object::w_dict_getitem_str(dd, key) }
                 .filter(|value| unsafe { pyre_object::is_int(*value) })
                 .map(|value| unsafe { pyre_object::w_int_get_value(value) }.max(0) as usize)
                 .unwrap_or(0)
         };
-        let offset = integer("byte_offset");
-        let size = integer("byte_size");
+        let offset = pyre_object::with_roots!(cls, field_type, dd => integer(dd, "byte_offset"));
+        let size = pyre_object::with_roots!(cls, field_type => integer(dd, "byte_size"));
         let padding = offset.saturating_sub(last_end);
         if padding > 0 {
             if padding != 1 {
@@ -1363,7 +1371,7 @@ fn struct_pep3118_format(mut cls: PyObjectRef) -> String {
             &pyre_object::with_roots!(cls => ctype_pep3118_format(field_type, Some(big))),
         );
         format.push(':');
-        format.push_str(name);
+        format.push_str(&name);
         format.push(':');
         last_end = last_end.max(offset.saturating_add(size));
     }
@@ -1662,7 +1670,7 @@ fn store_reference_target(anchor: PyObjectRef, base_key: &str) -> Option<(usize,
     let mut composite_key = base_key.to_string();
     loop {
         root = pyre_object::gc_roots::shadow_stack_get(root_slot);
-        let mut d = pyre_interpreter::baseobjspace::getdict_native(root);
+        let d = pyre_interpreter::baseobjspace::getdict_native(root);
         if d.is_null() {
             return None;
         }
@@ -1670,9 +1678,12 @@ fn store_reference_target(anchor: PyObjectRef, base_key: &str) -> Option<(usize,
             && unsafe { pyre_object::is_int(index) }
         {
             composite_key.push(':');
-            let text = pyre_object::with_roots!(d => unsafe { pyre_object::w_int_get_value(index) }.to_string());
-            composite_key.push_str(&text);
+            composite_key.push_str(&unsafe { pyre_object::w_int_get_value(index) }.to_string());
         }
+        // The lookup can collect: reach the dict again from the rooted object.
+        let d = pyre_interpreter::baseobjspace::getdict_native(
+            pyre_object::gc_roots::shadow_stack_get(root_slot),
+        );
         match unsafe { pyre_object::w_dict_getitem_str(d, BBASE_KEY) } {
             Some(base) if !base.is_null() && !unsafe { pyre_object::is_none(base) } => {
                 root = base;

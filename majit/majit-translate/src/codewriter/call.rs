@@ -16033,6 +16033,45 @@ impl CallControl {
                 self.get_jitcode(&path);
             }
         }
+        // `BaseInliner.inline_all` removes call sites, not externally used
+        // function pointers. The split opcode codewriter requests helpers
+        // through the bound-address registry after this prepass has finished;
+        // those requests cannot call `CallControl.get_jitcode` at runtime.
+        // Keep their marked entry bodies, as for the helper seeds above,
+        // while still splicing every translated direct caller normally.
+        let mut inline_entries: Vec<_> = self
+            .candidate_graphs
+            .iter()
+            .filter(|path| {
+                self.function_graphs.get(path).is_some_and(|graph| {
+                    !graph.func.close_stack
+                        && graph
+                            .hints
+                            .iter()
+                            .any(|hint| hint == "always_inline" || hint == "always_inline_try")
+                })
+            })
+            .filter(|path| {
+                self.function_graphs.alias_paths(path).iter().any(|alias| {
+                    let origin = access_directly_origin_path(alias);
+                    let origin = origin.as_ref().unwrap_or(alias);
+                    let key = origin.canonical_key();
+                    // `getfunctionptr(graph)` names the same funcobj
+                    // whether an impl owner is one segment or the host
+                    // registry has split its embedded path separators.
+                    self.has_function_fnaddr(origin)
+                        || self
+                            .function_fnaddrs
+                            .keys()
+                            .any(|bound| bound.canonical_key() == key)
+                })
+            })
+            .cloned()
+            .collect();
+        inline_entries.sort_by_key(CallPath::display_name);
+        for path in inline_entries {
+            self.get_jitcode(&path);
+        }
     }
 
     /// RPython: `CallControl.enum_pending_graphs()` (call.py).
@@ -26905,6 +26944,57 @@ mod tests {
         cc.find_all_graphs(&mut crate::policy::DefaultJitPolicy::new());
         assert!(!cc.is_candidate(&wrapper));
         assert!(cc.policy_declined_callees.contains(&wrapper));
+    }
+
+    #[test]
+    fn bound_marked_entries_survive_without_a_translated_call_site() {
+        let mut cc = CallControl::new();
+        let mut entries = Vec::new();
+        for (name, hint, bound, candidate) in [
+            ("strict", "always_inline", true, true),
+            ("try", "always_inline_try", true, true),
+            ("unbound", "always_inline", false, true),
+            ("unmarked", "", true, true),
+            ("outside", "always_inline", true, false),
+        ] {
+            let path = CallPath::from_segments(["fixture", name]);
+            let mut graph = FunctionGraph::new(name);
+            graph.hints.push(hint.into());
+            graph.set_return(graph.startblock, None);
+            cc.register_function_graph(path.clone(), graph);
+            if bound {
+                cc.register_function_fnaddr(path.clone(), 0x1234);
+            }
+            if candidate {
+                cc.add_candidate_graph(path.clone());
+            }
+            entries.push((path, bound && candidate && !hint.is_empty()));
+        }
+        cc.grab_initial_jitcodes();
+        for (path, expected) in entries {
+            assert_eq!(cc.jitcodes().contains_key(&path), expected, "{path:?}");
+        }
+        assert_eq!(cc.jitcodes().len(), 2);
+    }
+
+    #[test]
+    fn marked_access_direct_entry_uses_its_origins_address_binding() {
+        let mut cc = CallControl::new();
+        let origin = CallPath::from_segments(["fixture", "Owner<param::T>", "entry"]);
+        let identity = CallPath::from_segments(["fixture", "<Impl>", "entry"]);
+        let path = access_directly_path(&identity);
+        let mut graph = FunctionGraph::new("entry");
+        graph.hints.push("always_inline".into());
+        graph.set_return(graph.startblock, None);
+        cc.register_function_graph(path.clone(), graph);
+        cc.function_graphs
+            .share_path(access_directly_path(&origin), &path);
+        cc.register_macro_helper_trace_fnaddr(&origin.canonical_key(), 0x1234);
+        assert!(!cc.has_function_fnaddr(&origin));
+        assert!(!cc.has_function_fnaddr(&identity));
+        cc.add_candidate_graph(path.clone());
+        cc.grab_initial_jitcodes();
+        assert!(cc.jitcodes().contains_key(&path));
     }
 
     /// Production BFS (`helper_roots` empty) seeds the builtin-wrapper PBC
@@ -39318,6 +39408,7 @@ mod tests {
             args_pack_instance_bits: Vec::new(),
             borrows_a_word: false,
             ret_lacks_instance_word: false,
+            trait_type_argc: 0,
             path: key.clone(),
             lookup_path: key.clone(),
             callable_path: key.clone(),

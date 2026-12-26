@@ -159,6 +159,10 @@ pub struct FunDecl {
     /// only when [`FunDecl::unstructured`] is `None`.
     #[serde(skip)]
     pub returns_rooted_value: std::sync::atomic::AtomicBool,
+    /// Set on a declaration [`crate::Llbc::append_foreign_decls`] added: the
+    /// body is in the artefact that owns the impl.
+    #[serde(skip)]
+    pub published_impl_method: bool,
     /// Shared `Instantiated` skip_binder, built once from [`ItemMeta::instantiation`].
     #[serde(skip)]
     instantiation: OnceLock<Option<Arc<Value>>>,

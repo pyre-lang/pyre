@@ -1,13 +1,9 @@
 //! Graph inlining utility — substitute Call ops with callee body graphs.
 //!
-//! **Note:** RPython's codewriter does NOT inline callee bodies into callers.
-//! Instead, `jtransform.py` rewrites `direct_call` to `inline_call_*`
-//! (referencing the callee's JitCode) and the meta-interpreter descends
-//! into callee JitCode at runtime.
-//!
-//! This module provides graph-level body splicing for use cases where
-//! actual body expansion is needed (e.g. analysis, testing). It is NOT
-//! part of the RPython-orthodox codewriter pipeline.
+//! `WarmRunnerDesc.prejit_optimizations_minimal_inline` expands marked
+//! graphs before codewriting. This adapter splices the legacy graph IR;
+//! the typed flowspace IR uses `translator::backendopt::inline` directly.
+//! Remaining calls become `inline_call_*` in `jtransform`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,6 +57,104 @@ struct InlineSite {
     block_id: BlockId,
     op_index: usize,
     callee: FunctionGraph,
+}
+
+/// Whether every translated caller splices this graph: `inline.py
+/// always_inline`, minus a `_dont_inline_` function and one whose compiled
+/// body has to run.
+pub(crate) fn marked_for_inlining(graph: &FunctionGraph) -> bool {
+    !graph.func.dont_inline
+        && crate::codewriter::policy::compiled_body_decline(graph).is_none()
+        && graph
+            .hints
+            .iter()
+            .any(|h| h == "always_inline" || h == "always_inline_try")
+}
+
+/// Legacy-IR counterpart of `inline.py auto_inlining` with threshold 0.01.
+/// `prepare` supplies the caller's post-rtyper projection of a callee;
+/// copying that projection preserves types without modifying its shared
+/// operation-index bindings. The full 32.4-threshold heuristic is disabled.
+pub(crate) fn inline_marked_graph(
+    graph: &mut FunctionGraph,
+    cc: &mut CallControl,
+    prepare: &mut impl FnMut(&FunctionGraph, &crate::parse::CallPath, &mut CallControl) -> FunctionGraph,
+) -> usize {
+    fn recursive(
+        g: &FunctionGraph,
+        target: &crate::model::GraphKey,
+        cc: &CallControl,
+        seen: &mut Vec<crate::model::GraphKey>,
+    ) -> bool {
+        let key = g.graph_key();
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+        g.iterblocks()
+            .into_iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| {
+                let OpKind::Call { target: call, .. } = &op.kind else {
+                    return false;
+                };
+                let Some((_, callee)) = cc.target_to_path_and_graph(call) else {
+                    return false;
+                };
+                marked_for_inlining(&callee)
+                    && (&callee.graph_key() == target || recursive(&callee, target, cc, seen))
+            })
+    }
+    let mut count = 0;
+    loop {
+        let site = graph.iterblocks().into_iter().find_map(|block| {
+            block
+                .operations
+                .iter()
+                .enumerate()
+                .find_map(|(op_index, op)| {
+                    let OpKind::Call { target, .. } = &op.kind else {
+                        return None;
+                    };
+                    let (path, callee) = cc.target_to_path_and_graph(target)?;
+                    // `BaseInliner.inline_once` refuses exception-guarded sites
+                    // until guarded exception rewiring is available in this IR.
+                    if !marked_for_inlining(&callee)
+                        || (matches!(block.exitswitch, Some(ExitSwitch::LastException))
+                            && op_index + 1 == block.operations.len()
+                            && !propagates_exception(block, graph.exceptblock))
+                        || callee.graph_key() == graph.graph_key()
+                        || recursive(&callee, &callee.graph_key(), cc, &mut Vec::new())
+                    {
+                        return None;
+                    }
+                    Some(InlineSite {
+                        block_id: block.id,
+                        op_index,
+                        callee: prepare(&callee, &path, cc),
+                    })
+                })
+        });
+        let Some(site) = site else {
+            break;
+        };
+        inline_call_site(graph, site);
+        count += 1;
+    }
+    count
+}
+
+/// A lowered Result tail can spell an unhandled exception as a catch followed
+/// by the identical raise. `BaseInliner.rewire_exceptblock_no_guard` handles
+/// this through the caller's exceptblock, without an exception matcher.
+fn propagates_exception(block: &crate::model::Block, exceptblock: BlockId) -> bool {
+    block.canraise() && block.exits.len() == 2 && block.exits[0].exitcase.is_none() && {
+        let link = &block.exits[1];
+        link.target == exceptblock
+            && link.args.len() == 2
+            && link.last_exception.as_ref() == link.args.first()
+            && link.last_exc_value.as_ref() == link.args.get(1)
+    }
 }
 
 /// Find all Call ops in the graph where `CallControl` says `Regular`.
@@ -127,8 +221,21 @@ fn inline_call_site(
     // `Block.exits` as the single CFG source of truth, so they move
     // together with the ops they guard into the merge block.
     let after_ops: Vec<SpaceOperation> = block.operations[op_index + 1..].to_vec();
-    let after_exitswitch = block.exitswitch.clone();
-    let after_exits = block.exits.clone();
+    // `Inliner.do_inline` leaves only the normal exit in the afterblock.
+    // For a propagation-only guard, copied callee exceptions already target
+    // the caller's exceptblock via `rewire_exceptblock_no_guard` below.
+    let propagation =
+        op_index + 1 == block.operations.len() && propagates_exception(block, graph.exceptblock);
+    let after_exitswitch = if propagation {
+        None
+    } else {
+        block.exitswitch.clone()
+    };
+    let after_exits = if propagation {
+        vec![block.exits[0].clone()]
+    } else {
+        block.exits.clone()
+    };
     // `Inliner.do_inline` captures `original_passon_vars` from the link
     // `unsimplify.split_block` builds: every caller value the after-block
     // still uses. `Inliner.passon_vars` then copies that list onto each
@@ -139,7 +246,7 @@ fn inline_call_site(
     graph.blocks[block_id.0].operations.truncate(op_index);
 
     // Remap callee values and blocks
-    let value_map = remap_callee_values(graph, &callee);
+    let value_map = remap_callee_values(&callee);
     let block_map = remap_callee_blocks(graph, &callee);
 
     // Create merge block for after-call ops
@@ -159,6 +266,10 @@ fn inline_call_site(
             // after-call ops and exit metadata so the phi-node-style
             // merge carries the callee's return value forward.
             let merge_inputarg_var = arg_vars[0].clone();
+            *merge_inputarg_var.concretetype.borrow_mut() =
+                original_result_var.concretetype.borrow().clone();
+            *merge_inputarg_var.annotation.borrow_mut() =
+                original_result_var.annotation.borrow().clone();
             let remapped_after_ops =
                 remap_value_in_ops(&after_ops, &original_result_var, &merge_inputarg_var);
             graph.blocks[id.0].operations = remapped_after_ops;
@@ -213,6 +324,10 @@ fn inline_call_site(
         let new_ops: Vec<SpaceOperation> = callee_block
             .operations
             .iter()
+            // `BaseInliner.copy_block` binds formals through inputargs.
+            // Legacy Input declarations must not become definitions in a
+            // caller block after `join_blocks` has substituted those formals.
+            .filter(|op| !matches!(op.kind, OpKind::Input { .. }))
             .map(|op| remap_op(op, &value_map))
             .collect();
         graph.blocks[new_block_id.0].operations = new_ops;
@@ -443,24 +558,22 @@ fn rewire_copied_exceptblock(
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
 fn remap_callee_values(
-    graph: &mut FunctionGraph,
     callee: &FunctionGraph,
 ) -> HashMap<crate::flowspace::model::Variable, crate::flowspace::model::Variable> {
     let mut map: HashMap<crate::flowspace::model::Variable, crate::flowspace::model::Variable> =
         HashMap::new();
-    // Collect all Variables used in the callee
+    // `BaseInliner.get_new_name` uses `Variable.copy`, retaining types
+    // and annotations on independent variable cells.
     for block in &callee.blocks {
         for var in block.inputargs.iter() {
-            map.entry(var.clone())
-                .or_insert_with(|| graph.alloc_value_var());
+            map.entry(var.clone()).or_insert_with(|| var.copy());
         }
         for op in &block.operations {
             if let Some(result) = op.result.as_ref() {
-                map.entry(result.clone())
-                    .or_insert_with(|| graph.alloc_value_var());
+                map.entry(result.clone()).or_insert_with(|| result.copy());
             }
             for var in op_variable_refs(&op.kind) {
-                map.entry(var).or_insert_with(|| graph.alloc_value_var());
+                map.entry(var.clone()).or_insert_with(|| var.copy());
             }
         }
         // Upstream `rpython/flowspace/model.py getvariables`
@@ -475,26 +588,27 @@ fn remap_callee_values(
         for link in &block.exits {
             for arg in &link.args {
                 if let Some(var) = arg.as_variable() {
-                    map.entry(var.clone())
-                        .or_insert_with(|| graph.alloc_value_var());
+                    map.entry(var.clone()).or_insert_with(|| var.copy());
                 }
             }
             if let Some(arg) = &link.last_exception
                 && let Some(var) = arg.as_variable()
             {
-                map.entry(var.clone())
-                    .or_insert_with(|| graph.alloc_value_var());
+                map.entry(var.clone()).or_insert_with(|| var.copy());
             }
             if let Some(arg) = &link.last_exc_value
                 && let Some(var) = arg.as_variable()
             {
-                map.entry(var.clone())
-                    .or_insert_with(|| graph.alloc_value_var());
+                map.entry(var.clone()).or_insert_with(|| var.copy());
             }
         }
-        if let Some(crate::model::ExitSwitch::Value(cond)) = &block.exitswitch {
-            map.entry(cond.clone())
-                .or_insert_with(|| graph.alloc_value_var());
+        let switch_vars = match &block.exitswitch {
+            Some(ExitSwitch::Value(cond)) => std::slice::from_ref(cond),
+            Some(ExitSwitch::Fused { args, .. }) => args.as_slice(),
+            Some(ExitSwitch::LastException) | None => &[],
+        };
+        for var in switch_vars {
+            map.entry(var.clone()).or_insert_with(|| var.copy());
         }
     }
     map
@@ -2125,6 +2239,142 @@ mod tests {
         g
     }
 
+    fn calling_graph(name: &str, target: &str) -> FunctionGraph {
+        let mut graph = FunctionGraph::new(name);
+        let entry = graph.startblock;
+        let result = graph.push_op_var(
+            entry,
+            OpKind::Call {
+                target: CallTarget::function_path([target]),
+                args: vec![],
+                result_ty: ValueType::Int,
+            },
+            true,
+        );
+        graph.set_return(entry, result);
+        graph
+    }
+
+    #[test]
+    fn minimal_inline_expands_marked_nonleaf_and_keeps_unmarked_calls() {
+        let mut callee = calling_graph("marked", "unmarked");
+        callee.hints.push("always_inline".into());
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
+        cc.register_function_graph(
+            CallPath::from_segments(["unmarked"]),
+            FunctionGraph::new("unmarked"),
+        );
+        cc.find_all_graphs_for_tests();
+        let mut caller = calling_graph("caller", "marked");
+        assert_eq!(
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()),
+            1
+        );
+        let calls: Vec<_> = caller
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| {
+                if let OpKind::Call { target, .. } = &op.kind {
+                    Some(target.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(calls, [CallTarget::function_path(["unmarked"])]);
+    }
+
+    #[test]
+    fn minimal_inline_refuses_recursive_dont_inline_noted_and_guarded_sites() {
+        for mode in ["recursive", "dont_inline", "compiled_body", "guarded"] {
+            let mut callee = calling_graph(
+                "marked",
+                if mode == "recursive" {
+                    "marked"
+                } else {
+                    "unknown"
+                },
+            );
+            callee.hints.push("always_inline".into());
+            callee.func.dont_inline = mode == "dont_inline";
+            if mode == "compiled_body" {
+                callee
+                    .notes
+                    .push(crate::decline::ADDRESS_PAIR_WITHOUT_REPR.to_string());
+            }
+            let mut cc = CallControl::new();
+            cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
+            cc.find_all_graphs_for_tests();
+            let mut caller = calling_graph("caller", "marked");
+            if mode == "guarded" {
+                caller.blocks[caller.startblock.0].exitswitch = Some(ExitSwitch::LastException);
+            }
+            assert_eq!(
+                inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()),
+                0,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_variable_copy_preserves_type_without_sharing_cells() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let mut callee = FunctionGraph::new("typed");
+        let v = callee.alloc_value_var();
+        v.set_concretetype(Some(LowLevelType::Signed));
+        callee.blocks[callee.startblock.0].inputargs.push(v.clone());
+        let copies = remap_callee_values(&callee);
+        let copy = &copies[&v];
+        assert_ne!(copy, &v);
+        assert_eq!(*copy.concretetype.borrow(), *v.concretetype.borrow());
+        copy.set_concretetype(Some(LowLevelType::Bool));
+        assert_eq!(*v.concretetype.borrow(), Some(LowLevelType::Signed));
+    }
+
+    #[test]
+    fn minimal_inline_propagates_the_callee_exception_pair_without_a_handler() {
+        use crate::model::{Link, LinkArg};
+        let mut callee = FunctionGraph::new("raises");
+        callee.hints.push("always_inline".into());
+        callee.set_raise(callee.startblock, "");
+        let expected = callee.blocks[callee.startblock.0].exits[0].args.clone();
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["raises"]), callee);
+        cc.find_all_graphs_for_tests();
+        let mut caller = calling_graph("caller", "raises");
+        let etype = LinkArg::Value(caller.alloc_value_var());
+        let evalue = LinkArg::Value(caller.alloc_value_var());
+        let mut except = Link::new_mixed(
+            vec![etype.clone(), evalue.clone()],
+            caller.exceptblock,
+            Some(crate::model::exception_exitcase()),
+        );
+        except.last_exception = Some(etype);
+        except.last_exc_value = Some(evalue);
+        let normal = caller.blocks[caller.startblock.0].exits[0].clone();
+        caller.set_control_flow_metadata(
+            caller.startblock,
+            Some(ExitSwitch::LastException),
+            vec![normal, except],
+        );
+        assert_eq!(
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()),
+            1
+        );
+        let raised: Vec<_> = caller
+            .iterblocks()
+            .into_iter()
+            .flat_map(|b| &b.exits)
+            .filter(|l| l.target == caller.exceptblock)
+            .collect();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].args, expected);
+        assert!(caller.iterblocks().iter().all(|b| !b.canraise()));
+    }
+
     #[test]
     fn inline_single_call() {
         // Caller: fn caller() { v = Call("callee", [base]); Return v }
@@ -2180,6 +2430,16 @@ mod tests {
             .flat_map(|b| &b.operations)
             .any(|op| matches!(&op.kind, OpKind::Call { .. }));
         assert!(!has_call, "Call op should be replaced by inlined body");
+        assert_eq!(
+            caller
+                .iterblocks()
+                .into_iter()
+                .flat_map(|b| &b.operations)
+                .filter(|op| matches!(op.kind, OpKind::Input { .. }))
+                .count(),
+            1,
+            "only the caller's formal declaration remains"
+        );
     }
 
     #[test]

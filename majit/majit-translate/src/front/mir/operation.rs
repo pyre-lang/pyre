@@ -14157,17 +14157,13 @@ impl<'a> Lowering<'a> {
         // The length is still the fat metadata word.
         let constants_box = field_name == majit_charon_reader::ullbc::positional_field_name(0)
             && (owner_root == "Constants" || owner_root.ends_with("::Constants"));
-        // `SetStrategyRef::deref` / `DictStrategyRef::deref` is
-        // `self.imp` (`&dyn SetStrategy` / `&dyn DictStrategy`).
+        // `SetStrategyRef::deref` reads `self.imp` (`&dyn SetStrategy`).
         // The caller reads `method_*` off that returned word as
         // the vtable. Trait-impl paths render as `<Impl>::deref`,
         // so the field's owner is what identifies the read. The
         // data word is the unit strategy; the vtable is next.
         let dyn_vtable = field_name == "imp"
-            && (owner_root == "SetStrategyRef"
-                || owner_root.ends_with("::SetStrategyRef")
-                || owner_root == "DictStrategyRef"
-                || owner_root.ends_with("::DictStrategyRef"))
+            && (owner_root == "SetStrategyRef" || owner_root.ends_with("::SetStrategyRef"))
             && (tyref_is_dyn_pointer(&field_ty, self.llbc)
                 || tyref_is_dyn_pointer(&place_ty, self.llbc));
         // The ITEM recast and the general harvested-field recast use
@@ -17604,7 +17600,7 @@ impl<'a> Lowering<'a> {
                 // (`bookkeeper.py Bookkeeper.immutablevalue`).
                 // A `FnPtrCell<F>` static (`global_hook!`) or a
                 // `OnceLock<T>` static (`oncelock_fn_static!`,
-                // `define_prebuilt_dict_strategy_ref`) is a prebuilt
+                // `define_prebuilt_dict_strategy`) is a prebuilt
                 // constant (`bookkeeper.py Bookkeeper.immutablevalue`).
                 // The refs row is the initialized payload, not the
                 // container (`cache.py Cache.getorbuild` specialize:memo,
@@ -17626,7 +17622,7 @@ impl<'a> Lowering<'a> {
                 // int-kinded, so the ConstRefAddr result is Address.
                 //
                 // Any other refs-row `OnceLock<T>` (`OnceLock<usize>`
-                // singletons: `define_prebuilt_dict_strategy_ref`,
+                // singletons: `define_prebuilt_dict_strategy`,
                 // `w_none`) is the prebuilt GC object itself; there is
                 // never an integer stage. Leave the result typed as the
                 // ordinary refs-row ConstRefAddr (Unknown): the adapter
@@ -17700,8 +17696,12 @@ impl<'a> Lowering<'a> {
                 // `signed`/`char`/… access types). `descr.py
                 // get_type_flag` of a raw `Ptr` is `FLAG_UNSIGNED`, so
                 // the instance pointer is int-kinded.
+                // A static the host does not list keeps its declaration's
+                // identity (`immutable_static_addr_op`) and the same kind.
                 if tyref_is_raw_alloc_flavor(&place_ty, self.llbc, &self.raw_alloc_flavor_structs)
-                    && let Some(op @ OpKind::ConstRefAddr(_)) = self.static_addr_op(&segments)
+                    && let Some(op @ OpKind::ConstRefAddr(_)) = self
+                        .static_addr_op(&segments)
+                        .or_else(|| self.immutable_static_addr_op(id))
                 {
                     let bb_id = self.emit_bb(mir_bb);
                     let raw = self
@@ -20117,9 +20117,13 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(None);
         };
-        let trait_path = vtable_path
-            .strip_suffix("::{vtable}")
-            .unwrap_or(&vtable_path);
+        // `ClassRepr.getclsfield` also reads typed method fields from an
+        // ordinary class table. Only rustc's trait-vtable container names a
+        // dyn family; other containers use `FunctionReprBase.call`'s field
+        // family even when their field names start with `method_`.
+        let Some(trait_path) = vtable_path.strip_suffix("::{vtable}") else {
+            return Ok(None);
+        };
         let Some(trait_root) = trait_path.rsplit("::").next().map(str::to_string) else {
             return Ok(None);
         };

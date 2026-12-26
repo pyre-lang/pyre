@@ -181,10 +181,19 @@ pub(crate) fn install_applevel_builtins() {
     // share.  MixedModule._load_lazily replaces only the lazy placeholder;
     // a published function, a user replacement, or an absent name stay.
     // No remaining placeholder needs neither delete nor store.
-    let sorted_placeholder = crate::module_ns_get(builtins, "sorted")
-        .is_some_and(|binding| is_placeholder(binding, "sorted"));
-    let sum_placeholder =
-        crate::module_ns_get(builtins, "sum").is_some_and(|binding| is_placeholder(binding, "sum"));
+    let _roots = pyre_object::gc_roots::push_roots();
+    let builtins_slot = pyre_object::gc_roots::pin_roots(&[builtins, w_builtin]);
+    let w_builtin_slot = builtins_slot + 1;
+    let sorted_placeholder = crate::module_ns_get(
+        pyre_object::gc_roots::shadow_stack_get(builtins_slot),
+        "sorted",
+    )
+    .is_some_and(|binding| is_placeholder(binding, "sorted"));
+    let sum_placeholder = crate::module_ns_get(
+        pyre_object::gc_roots::shadow_stack_get(builtins_slot),
+        "sum",
+    )
+    .is_some_and(|binding| is_placeholder(binding, "sum"));
     if !sorted_placeholder && !sum_placeholder {
         return;
     }
@@ -192,15 +201,10 @@ pub(crate) fn install_applevel_builtins() {
     // slot in `ObjectMutableCell`.  Delete first so the insert is
     // `StoreBare` — MixedModule._load_lazily writes the applevel
     // BuiltinFunction once, and LOAD_GLOBAL then folds to ConstPtr.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let builtins_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(builtins);
     let sorted_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(handles[SORTED] as PyObjectRef);
     let sum_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(handles[SUM] as PyObjectRef);
-    let w_builtin_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_builtin);
     if sorted_placeholder {
         publish_one(
             builtins_slot,

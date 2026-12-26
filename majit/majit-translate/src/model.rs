@@ -265,8 +265,13 @@ pub use majit_jitcode::rclass::ImmutableRank;
 /// `ensure_enum_variant_instance_layout` registered for those variants
 /// (`rclass.py` `getinstancerepr`); the match writes every field op
 /// against that id.
+///
+/// `result_owner` is the receiver's own `Result` instantiation. The call's
+/// `receiver_root` can be the bare leaf `Result`, which names no type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct ResultBranchPayloads {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_owner: Option<String>,
     pub ok: Option<ValueType>,
     pub err: Option<ValueType>,
     pub continue_ty: Option<ValueType>,
@@ -1626,8 +1631,8 @@ pub enum OpKind {
     /// SpaceOp reaches the assembler.
     ConstNone,
     /// Process-wide singleton pointer that must be materialised in the
-    /// ref bank (e.g. PyPy `space.fromcache(DictStrategy)` singletons
-    /// represented by pyre's Rust `pub static *_DICT_STRATEGY` values).
+    /// ref bank (e.g. the `space.fromcache(StrategyCls)` instances a
+    /// `static *_DICT_STRATEGY_REF` cell holds).
     ConstRefAddr(i64),
     /// An identity-bearing symbolic constant — pyre's model-graph
     /// carrier for RPython's `CDefinedIntSymbolic` singletons

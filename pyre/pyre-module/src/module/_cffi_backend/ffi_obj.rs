@@ -368,11 +368,15 @@ fn ffi_bad_type(w_ffi: PyObjectRef, input_text: &str) -> PyError {
 /// `W_FFIObject.parse_string_to_type`.
 #[pyre_macros::gc_roots]
 pub fn parse_string_to_type(
-    w_ffi: PyObjectRef,
+    mut w_ffi: PyObjectRef,
     string: &str,
     consider_fn_as_fnptr: bool,
 ) -> Result<PyObjectRef, PyError> {
-    if let Some(x) = dict_string_type(ffi_arg(w_ffi)?, string) {
+    let cached = pyre_object::with_roots!(w_ffi => match ffi_arg(w_ffi) {
+        Ok(ffi) => Ok(dict_string_type(ffi, string)),
+        Err(error) => Err(error),
+    })?;
+    if let Some(x) = cached {
         if ctypeobj::ctype_at(x).is_some() {
             return Ok(x);
         }
@@ -441,7 +445,9 @@ pub fn ffi_type(
             pyre_object::with_roots!(w_ffi => pyre_interpreter::baseobjspace::text_w(w_x))?
                 .to_string();
         let consider = accept & CONSIDER_FN_AS_FNPTR != 0;
-        if let Some(found) = get_string_to_type(w_ffi, &string, consider)? {
+        if let Some(found) =
+            pyre_object::with_roots!(w_ffi => get_string_to_type(w_ffi, &string, consider))?
+        {
             return Ok(found);
         }
         return parse_string_to_type(w_ffi, &string, consider);

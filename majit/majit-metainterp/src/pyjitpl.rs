@@ -4572,16 +4572,18 @@ impl<M: Clone> MetaInterp<M> {
     /// once per live Ref register on every collection, so a recorder-sized
     /// mark array made each collection while tracing cost
     /// (live registers) x (trace length).
-    pub fn forward_frontend_resref(&self, opref: OpRef, visitor: &mut dyn FnMut(&mut GcRef)) {
-        let trace_ctx = self.tracing.as_ref().or(self.compile_tracing.as_ref());
-        let Some(trace_ctx) = trace_ctx else {
-            return;
-        };
-        if opref.is_constant() || opref.is_none() {
-            return;
+    fn forward_frontend_resrefs(
+        trace_ctx: &TraceCtx,
+        seeds: impl IntoIterator<Item = OpRef>,
+        visitor: &mut dyn FnMut(&mut GcRef),
+    ) {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut live_boxes = Vec::new();
+        for opref in seeds {
+            if !opref.is_constant() && !opref.is_none() && visited.insert(opref.raw()) {
+                live_boxes.push(opref);
+            }
         }
-        let mut visited = std::collections::BTreeSet::from([opref.raw()]);
-        let mut live_boxes = vec![opref];
         let mut i = 0;
         while i < live_boxes.len() {
             let op = live_boxes[i];
@@ -4593,6 +4595,29 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
         }
+    }
+
+    pub fn forward_frontend_resref(&self, opref: OpRef, visitor: &mut dyn FnMut(&mut GcRef)) {
+        let trace_ctx = self.tracing.as_ref().or(self.compile_tracing.as_ref());
+        let Some(trace_ctx) = trace_ctx else {
+            return;
+        };
+        Self::forward_frontend_resrefs(trace_ctx, [opref], visitor);
+    }
+
+    /// `heapcache.py CacheEntry` owns its key/value Boxes independently of
+    /// `MIFrame.registers_r`. A native jitcode walk replaces the regular
+    /// framestack root publication, but the same heapcache owner remains live.
+    pub fn forward_heapcache_resrefs(&self, visitor: &mut dyn FnMut(&mut GcRef)) {
+        let trace_ctx = self.tracing.as_ref().or(self.compile_tracing.as_ref());
+        let Some(trace_ctx) = trace_ctx else {
+            return;
+        };
+        let mut boxes = Vec::new();
+        trace_ctx
+            .heap_cache
+            .for_each_cached_box(|op| boxes.push(op));
+        Self::forward_frontend_resrefs(trace_ctx, boxes, visitor);
     }
 
     /// GC walker for ConstPtr GcRefs from snapshot maps during
@@ -6150,6 +6175,7 @@ impl<M: Clone> MetaInterp<M> {
                 ));
             }
         } else {
+            ctx.initial_inputarg_consts.reserve(vable_values.len());
             for value in &vable_values {
                 let opref = ctx.recorder.record_input_arg(value.get_type());
                 // history.py/268/314 — Const{Int,Float,Ptr}.value
@@ -34006,6 +34032,31 @@ mod metainterp_static_data_tests {
                 .unwrap(),
             &info
         ));
+    }
+
+    #[test]
+    fn set_virtualizable_info_drops_both_blackhole_driver_tables() {
+        let _test_gil = crate::test_gil();
+        // `blackhole.py` reads `metainterp_sd.jitdrivers_sd[jdindex]` in
+        // place, so a rebound `jd.virtualizable_info` is visible to the next
+        // resume. The rows cast for the blackhole hold the pointer by value.
+        let mut meta = MetaInterp::<()>::new(0);
+        let vinfos = |meta: &MetaInterp<()>| {
+            let open = meta
+                .staticdata
+                .entered_portal_bh_jitdrivers_sd(|rows| rows.into());
+            [
+                meta.staticdata.bh_jitdrivers_sd()[0].virtualizable_info,
+                open[0].virtualizable_info,
+            ]
+        };
+        let first = std::sync::Arc::new(crate::virtualizable::VirtualizableInfo::new(0));
+        meta.set_virtualizable_info(first.clone());
+        assert_eq!(vinfos(&meta), [std::sync::Arc::as_ptr(&first); 2]);
+
+        let second = std::sync::Arc::new(crate::virtualizable::VirtualizableInfo::new(0));
+        meta.set_virtualizable_info(second.clone());
+        assert_eq!(vinfos(&meta), [std::sync::Arc::as_ptr(&second); 2]);
     }
 
     #[test]

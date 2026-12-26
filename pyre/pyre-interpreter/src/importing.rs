@@ -2607,10 +2607,13 @@ fn fix_up_source_module_spec(
 ) -> Result<bool, crate::PyError> {
     use pyre_object::gc_roots::{pin_root, push_roots, shadow_stack_get, shadow_stack_len};
 
-    let Some(ext) = pyre_object::with_roots!(ns => importlib_bootstrap_external_module()) else {
+    let Some(mut ext) = pyre_object::with_roots!(ns => importlib_bootstrap_external_module())
+    else {
         return Ok(false);
     };
-    let Some(w_name) = (unsafe { pyre_object::w_dict_getitem_str(ns, "__name__") }) else {
+    let Some(w_name) = pyre_object::with_roots!(ns, ext => unsafe {
+        pyre_object::w_dict_getitem_str(ns, "__name__")
+    }) else {
         return Ok(false);
     };
 
@@ -3905,7 +3908,7 @@ pub(crate) fn sys_modules_finditem_w(dict: PyObjectRef, w_name: PyObjectRef) -> 
 #[majit_macros::dont_look_inside_cannot_raise]
 pub(crate) fn sys_modules_finditem_str_exact(
     dict: PyObjectRef,
-    w_name: PyObjectRef,
+    mut w_name: PyObjectRef,
 ) -> PyObjectRef {
     let strategy = unsafe { pyre_object::dictmultiobject::w_module_dict_strategy_or_null(dict) };
     if !strategy.is_null() {
@@ -3919,16 +3922,9 @@ pub(crate) fn sys_modules_finditem_str_exact(
         return pyre_object::PY_NULL;
     };
     let hash = unsafe { pyre_object::w_str_hash_memoized(w_name) };
-    if majit_metainterp::jit::we_are_jitted() {
-        let key_str = unsafe { pyre_object::unicodeobject::w_str_storage(w_name) };
-        return unsafe {
-            pyre_object::dictmultiobject::w_dict_get_strategy(dict)
-                .getitem_str_hashed(dict, key_str, hash)
-        };
-    }
-    match unsafe {
+    match pyre_object::with_roots!(w_name => unsafe {
         pyre_object::dictmultiobject::w_dict_getitem_str_checked_hashed(dict, key, hash)
-    } {
+    }) {
         Ok(Some(m)) if !m.is_null() => m,
         Ok(_) => pyre_object::PY_NULL,
         Err(_) => {
@@ -5148,7 +5144,11 @@ fn exec_code_module(
     // call so callers that hand in a pre-built globals object (future
     // `_imp.exec_dynamic`-style entry) still inherit the builtins
     // pointer with no surprises.
-    if unsafe { pyre_object::w_dict_getitem_str(w_globals, "__builtins__") }.is_none() {
+    if pyre_object::with_roots!(w_code, w_globals => unsafe {
+        pyre_object::w_dict_getitem_str(w_globals, "__builtins__")
+    })
+    .is_none()
+    {
         let mut w_builtin =
             pyre_object::with_roots!(w_code, w_globals => crate::baseobjspace::space_builtin());
         if !w_builtin.is_null() {
@@ -5191,12 +5191,20 @@ fn exec_code_module(
         // `_bootstrap_external.py:_fix_up_module`.
         if !pyre_object::with_roots!(w_code, w_globals => fix_up_source_module_spec(w_globals, p, cpathname))?
         {
-            if unsafe { pyre_object::w_dict_getitem_str(w_globals, "__loader__") }.is_none() {
+            if pyre_object::with_roots!(w_code, w_globals => unsafe {
+                pyre_object::w_dict_getitem_str(w_globals, "__loader__")
+            })
+            .is_none()
+            {
                 pyre_object::with_roots!(w_code, w_globals => unsafe {
                     pyre_object::w_dict_setitem_str(w_globals, "__loader__", pyre_object::w_none());
                 });
             }
-            if unsafe { pyre_object::w_dict_getitem_str(w_globals, "__spec__") }.is_none() {
+            if pyre_object::with_roots!(w_code, w_globals => unsafe {
+                pyre_object::w_dict_getitem_str(w_globals, "__spec__")
+            })
+            .is_none()
+            {
                 pyre_object::with_roots!(w_code, w_globals => unsafe {
                     pyre_object::w_dict_setitem_str(w_globals, "__spec__", pyre_object::w_none());
                 });
@@ -5291,8 +5299,10 @@ impl AppleveldefNamespace for PyObjectRef {
 /// `mixedmodule.py _load_lazily`: a plain `Function` placed directly in a
 /// mixed-module dict becomes `BuiltinFunction` (no `__get__`). Classes and
 /// every other object are stored as they are.
-fn applevel_module_value(ns: PyObjectRef, name: &str, value: PyObjectRef) -> PyObjectRef {
-    let Some(w_module) = (unsafe { pyre_object::w_dict_getitem_str(ns, "__name__") }) else {
+fn applevel_module_value(ns: PyObjectRef, name: &str, mut value: PyObjectRef) -> PyObjectRef {
+    let Some(w_module) = pyre_object::with_roots!(value => unsafe {
+        pyre_object::w_dict_getitem_str(ns, "__name__")
+    }) else {
         return value;
     };
     if !unsafe { pyre_object::py_type_check(value, &crate::function::FUNCTION_TYPE) } {
@@ -5675,7 +5685,7 @@ fn load_source_module(
     let cpathname = timestamp_cpathname.as_deref();
     #[cfg(feature = "sandbox")]
     let cpathname: Option<&rustpython_wtf8::Wtf8> = None;
-    if let Err(e) = exec_code_module(
+    if let Err(mut e) = exec_code_module(
         roots.get(code_slot),
         roots.get(globals_slot),
         execution_context,
@@ -5683,7 +5693,9 @@ fn load_source_module(
         cpathname,
         cache_key.is_some(),
     ) {
+        let error_slot = e.pin(&roots);
         remove_sys_module(modulename);
+        e.reload(&roots, error_slot);
         return Err(e);
     }
 
@@ -5714,7 +5726,7 @@ fn load_source_module(
     if modulename == "_frozen_importlib"
         && importlib_bootstrap_needs_install()
         && let Some(loaded) = check_sys_modules(modulename)
-        && let Err(e) = install_importlib_bootstrap(loaded, execution_context)
+        && let Err(mut e) = install_importlib_bootstrap(loaded, execution_context)
     {
         // Unwind the partial install: `dunder_import` routes through
         // `_bootstrap.__import__` whenever `_frozen_importlib` is
@@ -5724,8 +5736,10 @@ fn load_source_module(
         // import with no file finder installed. Dropping the frozen
         // names keeps the native importer authoritative, the minimal-
         // importer role the boot sequence already documents.
+        let error_slot = e.pin(&roots);
         remove_sys_module("_frozen_importlib");
         remove_sys_module("_frozen_importlib_external");
+        e.reload(&roots, error_slot);
         return Err(e);
     }
 
@@ -5796,10 +5810,10 @@ fn install_importlib_bootstrap(
     let origname = pyre_object::w_str_new_managed("importlib._bootstrap");
     let origname_slot = shadow_stack_len();
     let _ = pin_root(origname);
-    let w_dict = unsafe { pyre_object::w_module_get_w_dict(shadow_stack_get(module_slot)) };
+    let mut w_dict = unsafe { pyre_object::w_module_get_w_dict(shadow_stack_get(module_slot)) };
     if !w_dict.is_null() {
         unsafe {
-            pyre_object::w_dict_delitem_str(w_dict, "__file__");
+            pyre_object::with_roots!(w_dict => pyre_object::w_dict_delitem_str(w_dict, "__file__"));
             pyre_object::w_dict_delitem_str(w_dict, "__cached__");
         }
     }
@@ -6434,7 +6448,7 @@ fn absolute_import(
         // is what selects the `except ImportError` arm that calls
         // `_bootstrap._setup(sys, _imp)`.  Do not turn that sentinel back
         // into the source module.
-        if sys_modules_blocks(frozen) {
+        if pyre_object::with_roots!(w_fromlist => sys_modules_blocks(frozen)) {
             return Err(import_halted(modulename));
         }
         if let Some(cached) = pyre_object::with_roots!(w_fromlist => check_sys_modules(frozen)) {
@@ -6478,10 +6492,12 @@ fn absolute_import(
         // `load_part`, which answers the cache and cannot be asked afterwards.
         let was_cached =
             pyre_object::with_roots!(w_fromlist => modules_cached(&full_name)).is_some();
+        let parent_unused = parent_slot.is_some()
+            && (was_cached || pyre_object::with_roots!(w_fromlist => modules_block(&full_name)));
         let parent_live = parent_slot.map(|slot| loop_roots.get(slot));
         let parent_dirs = match parent_live {
             None => None,
-            Some(_) if was_cached || modules_block(&full_name) => None,
+            Some(_) if parent_unused => None,
             Some(mut parent_mod) => {
                 if pyre_object::with_roots!(parent_mod, w_fromlist => crate::baseobjspace::findattr_result(parent_mod, "__path__"))?.is_none() {
                     let parent_name = join_module_name(&parts[..level]);
@@ -6899,7 +6915,7 @@ pub fn module_is_package_no_callback(mut w_module: PyObjectRef) -> Option<bool> 
     if dict.is_null() {
         return None;
     }
-    match dict_getitem_str_no_callback(dict, "__path__")? {
+    match pyre_object::with_roots!(w_type => dict_getitem_str_no_callback(dict, "__path__"))? {
         None => {
             if pyre_object::with_roots!(w_module, w_type => unsafe {
                 crate::baseobjspace::lookup_in_type(
@@ -8674,7 +8690,7 @@ pub(crate) fn handle_fromlist(
             shadow_stack_get(x_slot),
             Wtf8::new(""),
         )?);
-        if let Err(err) = absolute_import(&from_name, pyre_object::PY_NULL, execution_context) {
+        if let Err(mut err) = absolute_import(&from_name, pyre_object::PY_NULL, execution_context) {
             // Backwards-compatibility dictates we ignore failed imports
             // triggered by fromlist for modules that don't exist:
             // `exc.name == from_name and sys.modules.get(from_name,
@@ -8683,8 +8699,13 @@ pub(crate) fn handle_fromlist(
             // `None` block.
             if err.kind != crate::PyErrorKind::ModuleNotFoundError
                 || !error_names_module(&err, &from_name)
-                || modules_block(&from_name)
             {
+                return Err(err);
+            }
+            let error_slot = err.pin(&_item_roots);
+            let blocked = modules_block(&from_name);
+            err.reload(&_item_roots, error_slot);
+            if blocked {
                 return Err(err);
             }
         }
@@ -8965,7 +8986,9 @@ fn is_exact_stdlib_module_spec(mut w_spec: PyObjectRef) -> bool {
     if dict.is_null() {
         return false;
     }
-    let Some(Some(spec_type)) = dict_getitem_str_no_callback(dict, "ModuleSpec") else {
+    let Some(Some(spec_type)) =
+        pyre_object::with_roots!(w_spec => dict_getitem_str_no_callback(dict, "ModuleSpec"))
+    else {
         return false;
     };
     if spec_type.is_null() {

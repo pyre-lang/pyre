@@ -4693,8 +4693,14 @@ pub fn call_with_kwargs_in_ctx_impl(
 
         // For user functions: resolve kwargs to parameter slots
         {
-            let w_code = unsafe { crate::getcode(current_callable()) };
-            let code = unsafe { &*(crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef)) };
+            // Live to the frame construction below: the defaults lookup can run
+            // a key's `__eq__`, and `w_tuple_new` / `store_collected_keyword`
+            // allocate.
+            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
+            let w_code = pyre_object::gc_roots::pin_root(unsafe {
+                crate::getcode(current_callable()) as PyObjectRef
+            });
+            let code = unsafe { &*(crate::w_code_get_ptr(w_code)) };
             let total_params = (code.arg_count + code.kwonlyarg_count) as usize;
             let n_pos_params = code.arg_count as usize;
             let has_varkw = code.flags.contains(crate::CodeFlags::VARKEYWORDS);
@@ -4885,10 +4891,6 @@ pub fn call_with_kwargs_in_ctx_impl(
                     format_missing_err(&fname, &missing_positional, true),
                 )));
             }
-            // The defaults lookup can run a key's `__eq__`, and `w_tuple_new` /
-            // `store_collected_keyword` allocate; pin `w_code` across them.
-            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_code);
             // [3.15-spec] `Python/ceval.c initialize_locals` raises
             // `missing_arguments` for positionals before it reads
             // `func_kwdefaults`, so the fill below follows that raise, as in

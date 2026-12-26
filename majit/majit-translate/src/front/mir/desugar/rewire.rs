@@ -4254,29 +4254,30 @@ pub(in crate::front::mir) fn lower_result_branch_to_control_flow(graph: &mut Fun
             let CallTarget::Method {
                 name,
                 receiver_root,
+                branch_payloads,
                 ..
             } = target
             else {
                 continue;
             };
-            if crate::front::clause_spec::template_callable_leaf(name) != "branch"
-                || !receiver_root
-                    .as_deref()
-                    .is_some_and(crate::front::result_exc::owner_is_core_result)
-            {
+            if crate::front::clause_spec::template_callable_leaf(name) != "branch" {
                 continue;
             }
+            // The stamp comes from the receiver's type; `receiver_root` may be
+            // the bare leaf `Result`.
+            let Some(result_owner) = branch_payloads
+                .as_ref()
+                .and_then(|payloads| payloads.result_owner.clone())
+                .or_else(|| receiver_root.clone())
+                .filter(|owner| crate::front::result_exc::owner_is_core_result(owner))
+            else {
+                continue;
+            };
             let Some(operand) = args.first().and_then(LinkArg::as_variable).cloned() else {
                 continue;
             };
             let Some(result) = op.result.clone() else {
                 continue;
-            };
-            let payloads = match target {
-                CallTarget::Method {
-                    branch_payloads, ..
-                } => branch_payloads.clone(),
-                _ => None,
             };
             sites.push((
                 bi,
@@ -4284,10 +4285,8 @@ pub(in crate::front::mir) fn lower_result_branch_to_control_flow(graph: &mut Fun
                 operand,
                 result,
                 result_ty.clone(),
-                receiver_root
-                    .clone()
-                    .unwrap_or_else(|| "core::result::Result".to_string()),
-                payloads,
+                result_owner,
+                branch_payloads.clone(),
             ));
         }
     }

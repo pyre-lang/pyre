@@ -1,5 +1,4 @@
-//! `w_dict_lookup`'s `DictStrategy::getitem` reads `method_getitem` from
-//! the vtable word of `DictStrategyRef.imp`, not from the data pointer.
+//! Thin class-word dict dispatch and the retained fat-pointer set dispatch.
 
 use crate::common;
 
@@ -21,6 +20,57 @@ use majit_translate::model::{
 
 fn object_llbc() -> &'static Llbc {
     load_llbc(OBJECT_LLBC)
+}
+
+fn strategy_method_graph(method: &str) -> FunctionGraph {
+    let llbc = object_llbc();
+    let suffix = format!("::{method}");
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| {
+            let path = fd.item_meta.name_path_str();
+            path.starts_with("pyre_object::dictstrategy::") && path.ends_with(&suffix)
+        })
+        .unwrap_or_else(|| panic!("DictStrategy::{method}"));
+    with_shared_lowering(llbc, |ctx| {
+        majit_translate::front::mir::lower_fun_decl(ctx, fd)
+    })
+    .unwrap_or_else(|error| panic!("DictStrategy::{method}: {error}"))
+}
+
+fn assert_header_vtable_read(graph: &FunctionGraph, method: &str) {
+    let llbc = object_llbc();
+    let mut cc = CallControl::new();
+    cc.set_struct_fields(with_shared_lowering(llbc, |ctx| {
+        ctx.struct_field_registry()
+    }));
+    // `STRUCT._immutable_field` is the rank stored on the owner's layout.
+    let ranks = majit_translate::front::llbc_hints::harvest_immutable_fields_from_llbcs(
+        std::slice::from_ref(llbc),
+    );
+    for (owner, fields) in &ranks {
+        for (name, rank) in fields {
+            cc.set_layout_field_rank(owner, name, *rank);
+        }
+    }
+    let transformed = Transformer::new(&GraphTransformConfig::default())
+        .with_callcontrol(&mut cc)
+        .transform(graph);
+    let ops: Vec<_> = transformed
+        .graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .collect();
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op.kind, OpKind::GuardClass { .. }))
+            .count(),
+        1,
+        "{}",
+        transformed.graph.dump()
+    );
+    assert!(ops.iter().any(|op| matches!(&op.kind, OpKind::FieldRead { field, pure: true, .. } if field.name == method)), "{}", transformed.graph.dump());
 }
 
 fn assert_vtable_reads(graph: &FunctionGraph, method_name: &str) {
@@ -78,10 +128,10 @@ fn is_cast_int_to_ptr(kind: &OpKind) -> bool {
 }
 
 #[test]
-fn w_dict_lookup_reads_getitem_from_the_vtable_word() {
+fn w_set_clear_reads_method_from_fat_metadata() {
     let llbc = object_llbc();
-    let graph = lower_function(llbc, "w_dict_lookup").expect("lower w_dict_lookup");
-    assert_vtable_reads(&graph, "method_getitem");
+    let graph = lower_function(llbc, "w_set_clear").expect("lower w_set_clear");
+    assert_vtable_reads(&graph, "method_clear");
 }
 
 fn call_leaf_name(target: &CallTarget) -> Option<&str> {
@@ -273,9 +323,8 @@ fn reaches_dyn_metadata_word(
 #[test]
 fn w_dict_getitem_str_hashed_assembles_with_vtable_word() {
     let llbc = object_llbc();
-    let graph =
-        lower_function(llbc, "w_dict_getitem_str_hashed").expect("lower w_dict_getitem_str_hashed");
-    assert_vtable_reads(&graph, "method_getitem_str_hashed");
+    let graph = strategy_method_graph("getitem_str_hashed");
+    assert_header_vtable_read(&graph, "method_getitem_str_hashed");
     // `join_blocks` renames the indirect call's `hash_` onto the link arg.
     // That arg has to stay defined after the fat-dyn splice, or liveness
     // panics while assembling this graph.
@@ -313,9 +362,8 @@ fn has_cast_int_to_ptr(graph: &FunctionGraph) -> bool {
 
 #[test]
 fn w_dict_store_has_no_cast_int_to_ptr_of_vtable_word() {
-    let llbc = object_llbc();
-    let graph = lower_function(llbc, "w_dict_store").expect("lower w_dict_store");
-    assert_vtable_reads(&graph, "method_setitem");
+    let graph = strategy_method_graph("setitem");
+    assert_header_vtable_read(&graph, "method_setitem");
     assert!(
         !has_cast_int_to_ptr(&graph),
         "leftover FatVtable users are the DATA word (Ref), not CastIntToPtr of FatMeta\n{}",
@@ -489,9 +537,9 @@ fn first_indirect_call<'a>(
 /// (RPython `DictStrategy` instance). The ZST impl keeps that same
 /// first inputarg so the `indirect_call` family is one FUNC type.
 #[test]
-fn w_dict_len_indirect_call_receiver_kind_matches_zst_length_self() {
+fn dict_length_receiver_kind_matches_concrete_strategy_self() {
     let llbc = object_llbc();
-    let caller = lower_function(llbc, "w_dict_len").expect("lower w_dict_len");
+    let caller = strategy_method_graph("length");
     let callee = lower_function(llbc, "kwargsdict::<Impl>::length")
         .expect("lower kwargsdict::<Impl>::length");
     if let Ok(path) = std::env::var("DUMP_W_DICT_LEN") {
@@ -514,10 +562,10 @@ fn w_dict_len_indirect_call_receiver_kind_matches_zst_length_self() {
         family.is_some_and(|key| {
             matches!(
                 key,
-                IndirectFamilyKey::DynTrait {
-                    trait_root,
-                    method_name
-                } if trait_root.contains("DictStrategy") && method_name == "length"
+                IndirectFamilyKey::FnPtrField {
+                    struct_path,
+                    field_name
+                } if struct_path.ends_with("DictStrategyVTable") && field_name == "method_length"
             )
         }),
         "IndirectCall family must be DictStrategy::length, got {family:?}\n{}",
@@ -609,83 +657,21 @@ fn w_dict_len_indirect_call_receiver_kind_matches_zst_length_self() {
     }
 }
 
-/// `w_dict_get_strategy` is a field read of stored fat `DictStrategyRef.imp`
-/// (`W_DictMultiObject.get_strategy`). The return is the pair ABI
-/// (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+/// `W_DictMultiObject.get_strategy` returns one GC instance reference.
 #[test]
-fn w_dict_get_strategy_returns_fat_pair_from_imp_field() {
-    let llbc = object_llbc();
-    let graph = lower_function(llbc, "w_dict_get_strategy")
-        .unwrap_or_else(|err| panic!("lower w_dict_get_strategy: {err}"));
-    let inputs: Vec<_> = graph
-        .block(graph.startblock)
-        .operations
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::Input { name, param, .. } => Some((name.as_str(), *param)),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        inputs.iter().any(|(name, _)| *name == "ret_len_slot"),
-        "fat-dyn return takes a trailing metadata slot; inputs={inputs:?}\n{}",
-        graph.dump()
-    );
-    let mut saw_fat_data = false;
-    let mut saw_fat_meta = false;
-    let mut saw_meta_store = false;
-    for block in &graph.blocks {
-        for op in &block.operations {
-            match &op.kind {
-                OpKind::FieldRead { field, .. }
-                    if field.name == "imp" && field.vec_part == Some(VecFieldPart::FatData) =>
-                {
-                    saw_fat_data = true;
-                }
-                OpKind::FieldRead { field, ty, .. }
-                    if field.name == "imp"
-                        && field.vec_part == Some(VecFieldPart::FatMeta)
-                        && *ty == ValueType::Int =>
-                {
-                    saw_fat_meta = true;
-                }
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments.last().map(String::as_str) == Some("ll_dyn_meta_slot_store") => {
-                    saw_meta_store = true;
-                }
-                _ => {}
-            }
+fn w_dict_get_strategy_returns_one_instance_reference() {
+    let graph = lower_function(object_llbc(), "w_dict_get_strategy").expect("dict strategy getter");
+    for op in graph.blocks.iter().flat_map(|b| &b.operations) {
+        if let OpKind::Input { name, .. } = &op.kind {
+            assert_ne!(name, "ret_len_slot");
+        }
+        if let OpKind::FieldRead { field, .. } = &op.kind {
+            assert!(field.vec_part.is_none());
+        }
+        if let OpKind::Call { target, .. } = &op.kind {
+            assert!(!call_leaf_name(target).is_some_and(is_pair_slot_helper));
         }
     }
-    assert!(
-        saw_fat_data && saw_fat_meta && saw_meta_store,
-        "getter must load imp as {{FatData, FatMeta}} and store the vtable word; \
-         data={saw_fat_data} meta={saw_fat_meta} store={saw_meta_store}\n{}",
-        graph.dump()
-    );
-    let segments: Vec<String> = graph.name.split("::").map(str::to_string).collect();
-    let path = majit_translate::CallPath::from_segments(segments);
-    let mut callcontrol = majit_translate::codewriter::call::CallControl::new();
-    callcontrol.set_struct_fields(with_shared_lowering(llbc, |ctx| {
-        ctx.struct_field_registry()
-    }));
-    callcontrol.register_function_graph(path.clone(), graph.clone());
-    let mut codewriter = majit_translate::codewriter::codewriter::CodeWriter::new();
-    let jitcode = std::sync::Arc::new(majit_translate::codewriter::jitcode::JitCode::new(
-        "w_dict_get_strategy",
-    ));
-    let cfg = majit_translate::GraphTransformConfig::default();
-    codewriter.transform_graph_to_jitcode(
-        &graph,
-        &path,
-        &mut callcontrol,
-        &cfg,
-        &jitcode,
-        false,
-        0,
-    );
 }
 
 fn producer(graph: &FunctionGraph, var_id: u64) -> Option<(BlockId, &SpaceOperation)> {
@@ -857,7 +843,7 @@ fn mir_identity_dict_setitem_declares_void_and_indirect_residual_is_void() {
         .iter()
         .find(|function| {
             function.name == "setitem"
-                && function.trait_root.as_deref() == Some("DictStrategy")
+                && function.trait_root.as_deref() == Some("DictStrategyMethods")
                 && function
                     .self_ty_root
                     .as_deref()

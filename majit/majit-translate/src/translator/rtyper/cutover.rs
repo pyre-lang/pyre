@@ -5186,7 +5186,8 @@ fn source_graph_func(graph: &LegacyGraph) -> GraphFunc {
     } else {
         AlwaysInline::Absent
     };
-    func._dont_inline_ = graph.func.dont_inline;
+    func._dont_inline_ =
+        graph.func.dont_inline || crate::codewriter::policy::compiled_body_decline(graph).is_some();
     // `specialize.py default_specialize` and `jtransform` read these off
     // `funcdesc.pyobj` (`GraphFunc`). The legacy graph already projected
     // the source attributes onto `graph.func` (`FuncEffects`); copy them,
@@ -8628,6 +8629,9 @@ fn wrap_cached_pygraph(
         .and_then(|pyobj| pyobj.user_function())
         .cloned()
         .unwrap_or_else(|| source_graph_func(legacy));
+    // pygraph.py `PyGraph.__init__`: `self.func = func`. `inline.py
+    // always_inline` reads the attribute off the graph.
+    graph.borrow_mut().func = Some(func.clone());
     Rc::new(PyGraph {
         graph: graph.clone(),
         func,
@@ -13886,6 +13890,8 @@ pub(crate) fn dual_gate_outcome_from_cache(
         // (`annrpython.py` annotate / `rtyper.py` specialize already
         // ran). `take` so freeze/make_jitcodes do not keep a second
         // owner of `value_to_var` / `block_map` / constant tables.
+        // A marked graph is read once more per caller it is spliced into
+        // (`inline.py auto_inlining`), so its tables stay.
         let (has_subject, pygraph, rtype_skipped) = {
             let tp = call_registry.two_phase();
             match tp.subjects.get(&path) {
@@ -13912,6 +13918,14 @@ pub(crate) fn dual_gate_outcome_from_cache(
         } else {
             let mut tp = call_registry.two_phase();
             match tp.subjects.get_mut(&path) {
+                Some(subj) if crate::inline::marked_for_inlining(legacy) => Ok((
+                    subj.graph.clone(),
+                    subj.value_to_var.clone(),
+                    subj.value_to_var_candidates.clone(),
+                    subj.constant_concretetypes.clone(),
+                    subj.constant_hlvalues.clone(),
+                    subj.block_map.clone(),
+                )),
                 Some(subj) => Ok((
                     subj.graph.clone(),
                     std::mem::take(&mut subj.value_to_var),
@@ -16060,6 +16074,45 @@ mod tests {
         );
     }
 
+    /// Every caller of a marked graph splices it (`inline.py
+    /// auto_inlining`), and each splice reads the graph's rtyped types.
+    #[test]
+    fn a_marked_graph_publishes_its_types_to_every_caller() {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let path = crate::parse::CallPath {
+            segments: vec!["owner".into(), "marked".into()],
+            specialization: crate::parse::GraphSpecialization::Regular,
+        };
+        let mut graph = LegacyGraph::new("marked");
+        graph.hints.push("always_inline".into());
+        let arg = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "value".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, arg.clone());
+        graph.set_return(graph.startblock, Some(arg));
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        graphs.insert(path.clone(), graph.clone());
+        run_two_phase_prepass(&registry, &HashSet::from([path.clone()]), &graphs, &[]);
+        for reader in ["its own JitCode", "a caller", "another caller"] {
+            let outcome = dual_gate_outcome_from_cache(&graph, &registry, &graphs, &path)
+                .expect("publish reads the cache");
+            assert!(
+                matches!(outcome, DualGateOutcome::Match { .. }),
+                "{reader}: {outcome:?}"
+            );
+        }
+    }
+
     /// Harvest DISPLAY drain and FunDecl identity BFS must share one
     /// prepass subject (`call.py CallControl.get_jitcode` keys
     /// `self.jitcodes` on the graph object).
@@ -16373,6 +16426,11 @@ mod tests {
             desc.record_access_directly_graph_from(provided)
                 .expect("seed (AccessDirect, None)")
         };
+        assert_eq!(
+            cached.graph.borrow().func.as_ref().map(|func| func.id),
+            Some(cached.func.id),
+            "the graph carries its function (`PyGraph.__init__`)"
+        );
         let start_before = cached.graph.borrow().startblock.clone();
         let bkey_before = crate::flowspace::model::BlockKey::of(&start_before);
         let (ann, _) = registry.ensure_session().expect("session");

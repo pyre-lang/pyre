@@ -1175,7 +1175,7 @@ pyre_interpreter::py_module! {
                 ],
             )
         };
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "new") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "new") }) {
             function = pyre_object::with_roots!(ns => wrap_hash_factory(function, 1));
             pyre_interpreter::__pyre_store!(ns, "new", function);
         }
@@ -1193,24 +1193,24 @@ pyre_interpreter::py_module! {
             "openssl_shake_128",
             "openssl_shake_256",
         ] {
-            if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, name) } {
+            if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, name) }) {
                 function = pyre_object::with_roots!(ns => wrap_hash_factory(function, 1));
                 pyre_interpreter::__pyre_store!(ns, name, function);
             }
         }
         let extra_ns_slot = pyre_object::gc_roots::shadow_stack_len();
         ns = pyre_object::gc_roots::pin_root(ns);
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "hmac_new") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "hmac_new") }) {
             function = pyre_interpreter::gateway::function_set_null_positional_defaults(function, 2);
             ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
             pyre_interpreter::__pyre_store!(ns, "hmac_new", function);
         }
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "pbkdf2_hmac") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "pbkdf2_hmac") }) {
             function = pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1);
             ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
             pyre_interpreter::__pyre_store!(ns, "pbkdf2_hmac", function);
         }
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "scrypt") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "scrypt") }) {
             function = pyre_object::with_roots!(ns => pyre_interpreter::function_set_kwonly_defaults!(
                 function,
                 "maxmem" => pyre_object::w_int_new(0),
@@ -1222,7 +1222,7 @@ pyre_interpreter::py_module! {
         // `lib_pypy._hashlib.HMAC` class.  CPython 3.14's `_hashlib.HMAC`
         // rejects use as a base; retain the PyPy class relationship and
         // suppress only that per-type public capability.
-        let hmac = pyre_interpreter::module_ns_get(ns, "HMAC").expect("_hashlib.HMAC installed");
+        let hmac = pyre_object::with_roots!(ns => pyre_interpreter::module_ns_get(ns, "HMAC")).expect("_hashlib.HMAC installed");
         unsafe { pyre_object::w_type_suppress_cpython_basetype(hmac) };
         let _roots = gc_roots::push_roots();
         // `w_dict_new`, `setitem` and `w_dict_proxy_new` collect: keep ns in a slot.

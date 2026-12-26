@@ -547,21 +547,25 @@ pyre_interpreter::py_module! {
         // The app classes close over the two engine entry points. Install
         // them only after the macro has populated those functions in the
         // module, as PyPy's MixedModule does before evaluating app-level defs.
-        let encode = unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_encode") }
-            .expect("_multibytecodec._encode is installed");
-        let decode = unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_decode") }
-            .expect("_multibytecodec._decode is installed");
-        let encode_stateful = unsafe {
+        let mut encode = pyre_object::with_roots!(ns => unsafe {
+            pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_encode")
+        })
+        .expect("_multibytecodec._encode is installed");
+        let mut decode = pyre_object::with_roots!(ns, encode => unsafe {
+            pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_decode")
+        })
+        .expect("_multibytecodec._decode is installed");
+        let mut encode_stateful = pyre_object::with_roots!(ns, encode, decode => unsafe {
             pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_encode_stateful")
-        }
+        })
         .expect("_multibytecodec._encode_stateful is installed");
-        let decode_stateful = unsafe {
+        let mut decode_stateful = pyre_object::with_roots!(ns, encode, decode, encode_stateful => unsafe {
             pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_decode_stateful")
-        }
+        })
         .expect("_multibytecodec._decode_stateful is installed");
-        let initial_state = unsafe {
+        let initial_state = pyre_object::with_roots!(ns, encode, decode, encode_stateful, decode_stateful => unsafe {
             pyre_object::dictmultiobject::w_dict_getitem_str(ns, "_initial_state")
-        }
+        })
         .expect("_multibytecodec._initial_state is installed");
         pyre_interpreter::importing::appleveldef_install_seeded(
             ns,

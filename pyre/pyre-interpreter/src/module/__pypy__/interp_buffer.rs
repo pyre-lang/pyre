@@ -323,11 +323,11 @@ impl W_PickleBuffer {
     /// Fortran-contiguous buffer qualifies: the bytes are still one run, and
     /// what `raw()` promises is the physical order, not the logical one.
     fn raw(&self) -> Result<PyObjectRef, PyError> {
-        let w_obj = self.w_obj;
+        let mut w_obj = self.w_obj;
         if unsafe { pyre_object::is_none(w_obj) } {
             return Err(released_error());
         }
-        let mv_type = memoryview_type()
+        let mv_type = pyre_object::with_roots!(w_obj => memoryview_type())
             .ok_or_else(|| PyError::runtime_error("memoryview type unavailable"))?;
         let mut mv = crate::baseobjspace::call_function(mv_type, &[w_obj]);
         if mv.is_null() {

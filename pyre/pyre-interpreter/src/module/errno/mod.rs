@@ -42,8 +42,6 @@ pyre_interpreter::py_module! {
             crate::__pyre_store!(ns, "errorcode", roots.get(errorcode_slot));
         }
         let mut store = |name: &str, value: i64| {
-            let mut ns = roots.get(extra_ns_slot);
-            crate::__pyre_store!(ns, name, pyre_object::w_int_new(value));
             // Call arguments evaluate left to right, so the key and the value
             // are built first: reading the dict slot inline with them would
             // read it before those allocations and hand over a pre-move word.
@@ -55,6 +53,11 @@ pyre_interpreter::py_module! {
             let name_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new(name));
             unsafe {
+                pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
+                    roots.get(extra_ns_slot),
+                    name,
+                    pyre_object::gc_roots::shadow_stack_get(code_slot),
+                );
                 pyre_object::w_dict_store(
                     roots.get(errorcode_slot),
                     pyre_object::gc_roots::shadow_stack_get(code_slot),

@@ -13420,7 +13420,7 @@ fn harvest_inherited_dyn_impl_methods(llbc: &Llbc) -> Vec<(String, String, Strin
     out
 }
 
-fn inherited_trait_method_name(
+pub(in crate::front::mir) fn inherited_trait_method_name(
     llbc: &Llbc,
     td: &majit_charon_reader::TraitDecl,
     i: usize,
@@ -13434,7 +13434,7 @@ fn inherited_trait_method_name(
         })
 }
 
-fn impl_method_is_inherited_default(
+pub(in crate::front::mir) fn impl_method_is_inherited_default(
     llbc: &Llbc,
     td: &majit_charon_reader::TraitDecl,
     methods: &[Option<majit_charon_reader::ImplMethod>],

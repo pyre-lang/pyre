@@ -6958,7 +6958,7 @@ unsafe fn mapdict_strategy_unerase(w_dict: PyObjectRef) -> PyObjectRef {
 /// `w_dict` must be a `W_DictObject` whose strategy is [`MapDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
-    use pyre_object::dictmultiobject::DictStrategy;
+    use pyre_object::dictmultiobject::DictStrategyMethods;
     // A `dict` moves and `get_empty_storage` allocates, so the wrapper is
     // published before the new storage is built: a `&mut` taken beforehand
     // would write both fields to the pre-move address. The instance does not
@@ -6979,7 +6979,7 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
     pyre_object::with_objlock!(instance_lock; w_obj => {
         // dict_w = strategy.unerase(strategy.get_empty_storage()); set_strategy(Object);
         // w_dict.dstorage = strategy.erase(dict_w).
-        let dstorage = pyre_object::dictmultiobject::OBJECT_DICT_STRATEGY.get_empty_storage();
+        let dstorage = pyre_object::dictmultiobject::ObjectDictStrategy::cached().get_empty_storage();
         let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
         let dict = unsafe {
             &mut *(pyre_object::gc_roots::shadow_stack_get(dict_slot) as *mut pyre_object::W_DictObject)
@@ -7011,7 +7011,7 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
 /// `w_dict` must be a `W_DictObject` whose strategy is [`MapDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
-    use pyre_object::dictmultiobject::DictStrategy;
+    use pyre_object::dictmultiobject::DictStrategyMethods;
     let _roots = pyre_object::gc_roots::push_roots();
     let dict_slot = pyre_object::gc_roots::pin_roots(&[w_dict]);
     let w_obj =
@@ -7022,7 +7022,7 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
     // (`write_terminator`); the acquire is reentrant.
     let mut w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     pyre_object::with_objlock!(instance_lock; w_obj => {
-        let dstorage = pyre_object::dictmultiobject::UNICODE_DICT_STRATEGY.get_empty_storage();
+        let dstorage = pyre_object::dictmultiobject::UnicodeDictStrategy::cached().get_empty_storage();
         let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
         let dict = unsafe {
             &mut *(pyre_object::gc_roots::shadow_stack_get(dict_slot) as *mut pyre_object::W_DictObject)
@@ -7049,7 +7049,11 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
 /// `__dict__` adopts. `dstorage` erases the backing `W_ObjectObject`
 /// (mapdict.py), so every routed get/set/del/iter funnels into the
 /// instance's mapdict map+storage. `_obj_getdict` installs this view.
-pub struct MapDictStrategy;
+#[repr(C)]
+pub struct MapDictStrategy {
+    pub base: pyre_object::dictmultiobject::DictStrategy,
+}
+pyre_object::dict_strategy_class!(map_dict_class, MapDictStrategy);
 
 // mapdict.py:310: allow_unboxing remains true on this shared terminator. A
 // type conflict in holder_pick_attr consequently freezes unboxing for every
@@ -7107,21 +7111,16 @@ pub fn make_instance_dict() -> PyObjectRef {
     _obj_getdict(pyre_object::gc_roots::shadow_stack_get(fake_slot))
 }
 
-/// `space.fromcache(MapDictStrategy)` process-wide singleton — same `&'static`
-/// ZST contract as [`pyre_object::dictmultiobject::OBJECT_DICT_STRATEGY`].
-pub static MAP_DICT_STRATEGY: MapDictStrategy = MapDictStrategy;
-
-pyre_object::define_prebuilt_dict_strategy_ref!(
+// `space.fromcache(MapDictStrategy)`.
+pyre_object::define_prebuilt_dict_strategy!(
     MAP_DICT_STRATEGY_REF,
     map_dict_strategy_ref,
-    pyre_object::dictmultiobject::StrategyKind::Map,
-    &MAP_DICT_STRATEGY,
-    DYN_IMPL_MapDictStrategy_canonical_dyn
+    MapDictStrategy,
+    map_dict_class
 );
 
-pyre_object::register_dyn_impl_vtable!(DYN_IMPL_MapDictStrategy, MapDictStrategy, DictStrategy);
 #[majit_macros::icf_distinct_methods]
-impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
+impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
     fn strategy_kind(&self) -> pyre_object::dictmultiobject::StrategyKind {
         pyre_object::dictmultiobject::StrategyKind::Map
     }
@@ -7285,7 +7284,7 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
         let dict_slot = pyre_object::gc_roots::pin_roots(&[w_dict, w_key]);
         let key_slot = dict_slot + 1;
         self.switch_to_object_strategy(pyre_object::gc_roots::shadow_stack_get(dict_slot));
-        pyre_object::dictmultiobject::OBJECT_DICT_STRATEGY.delitem(
+        pyre_object::dictmultiobject::ObjectDictStrategy::cached().delitem(
             pyre_object::gc_roots::shadow_stack_get(dict_slot),
             pyre_object::gc_roots::shadow_stack_get(key_slot),
         )
@@ -7373,7 +7372,7 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
 
     /// mapdict.py `copy`.
     unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
-        use pyre_object::dictmultiobject::DictStrategy;
+        use pyre_object::dictmultiobject::DictStrategyMethods;
 
         // Both dicts move, and every step after the receiver arrives collects:
         // the copy and its storage are allocated, materialising the items boxes
@@ -7387,7 +7386,7 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
         let dict_slot = pyre_object::gc_roots::pin_roots(&[w_dict]);
         let copy_slot = pyre_object::gc_roots::pin_roots(&[pyre_object::w_dict_new_with(
             pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
-            pyre_object::dictmultiobject::UNICODE_DICT_STRATEGY.get_empty_storage(),
+            pyre_object::dictmultiobject::UnicodeDictStrategy::cached().get_empty_storage(),
         )]);
         let items = instance_node_dict_items(mapdict_strategy_unerase(
             pyre_object::gc_roots::shadow_stack_get(dict_slot),
@@ -8465,7 +8464,7 @@ mod tests {
 
     #[test]
     fn map_dict_strategy_routes_through_instance() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         unsafe {
             // Back the strategy with a real instance whose terminator is
             // pre-installed (ensure_mapdict_initialized is then a no-op, no
@@ -8483,54 +8482,86 @@ mod tests {
                 obj_ref as pyre_object::gc_hook::GCREF,
             );
 
-            assert_eq!(MAP_DICT_STRATEGY.strategy_kind(), StrategyKind::Map);
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 2);
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().strategy_kind(),
+                StrategyKind::Map
+            );
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                2
+            );
 
             // getitem_str + getitem(text key) both reach the map; a missing key
             // and the never-equal short-circuit return PY_NULL.
             assert_eq!(
-                MAP_DICT_STRATEGY.getitem_str(w_dict, sk("x")),
+                MapDictStrategy::cached().getitem_str(w_dict, sk("x")),
                 sentinel(0x11)
             );
             let w_key_y = pyre_object::w_str_new("y");
-            assert_eq!(MAP_DICT_STRATEGY.getitem(w_dict, w_key_y), sentinel(0x22));
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().getitem(w_dict, w_key_y),
+                sentinel(0x22)
+            );
             let w_key_z = pyre_object::w_str_new("z");
-            assert!(MAP_DICT_STRATEGY.getitem(w_dict, w_key_z).is_null());
+            assert!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached()
+                    .getitem(w_dict, w_key_z)
+                    .is_null()
+            );
 
             // keys / items / values in insertion order.
-            let keys = MAP_DICT_STRATEGY.w_keys(w_dict);
+            let keys = crate::objspace::std::mapdict::MapDictStrategy::cached().w_keys(w_dict);
             assert_eq!(keys.len(), 2);
             assert_eq!(pyre_object::w_str_get_wtf8(keys[0]), "x");
             assert_eq!(pyre_object::w_str_get_wtf8(keys[1]), "y");
-            let items = MAP_DICT_STRATEGY.items(w_dict);
+            let items = crate::objspace::std::mapdict::MapDictStrategy::cached().items(w_dict);
             assert_eq!(items.len(), 2);
             assert_eq!(pyre_object::w_str_get_wtf8(items[0].0), "x");
             assert_eq!(items[0].1, sentinel(0x11));
             assert_eq!(pyre_object::w_str_get_wtf8(items[1].0), "y");
             assert_eq!(items[1].1, sentinel(0x22));
             assert_eq!(
-                MAP_DICT_STRATEGY.values(w_dict),
+                crate::objspace::std::mapdict::MapDictStrategy::cached().values(w_dict),
                 vec![sentinel(0x11), sentinel(0x22)]
             );
 
             // setitem_str grows; delitem(text) shrinks the backing instance.
-            MAP_DICT_STRATEGY.setitem_str(w_dict, sk("z"), sentinel(0x33));
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 3);
+            MapDictStrategy::cached().setitem_str(w_dict, sk("z"), sentinel(0x33));
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                3
+            );
             let w_key_x = pyre_object::w_str_new("x");
-            assert!(MAP_DICT_STRATEGY.delitem(w_dict, w_key_x));
-            assert!(MAP_DICT_STRATEGY.getitem_str(w_dict, sk("x")).is_null());
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 2);
+            assert!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().delitem(w_dict, w_key_x)
+            );
+            assert!(
+                MapDictStrategy::cached()
+                    .getitem_str(w_dict, sk("x"))
+                    .is_null()
+            );
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                2
+            );
 
             // clear drops every DICT entry.
-            MAP_DICT_STRATEGY.clear(w_dict);
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 0);
-            assert!(MAP_DICT_STRATEGY.getitem_str(w_dict, sk("y")).is_null());
+            crate::objspace::std::mapdict::MapDictStrategy::cached().clear(w_dict);
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                0
+            );
+            assert!(
+                MapDictStrategy::cached()
+                    .getitem_str(w_dict, sk("y"))
+                    .is_null()
+            );
         }
     }
 
     #[test]
     fn map_dict_strategy_popitem_preserves_surrogate_node_name() {
-        use pyre_object::dictmultiobject::DictStrategy;
+        use pyre_object::dictmultiobject::DictStrategyMethods;
 
         unsafe {
             // Install the surrogate-named attribute last so the DICT search
@@ -8555,27 +8586,49 @@ mod tests {
                 map_dict_strategy_ref(),
                 obj_ref as pyre_object::gc_hook::GCREF,
             );
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 2);
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                2
+            );
 
-            let (w_sur_key, w_sur_value) = MAP_DICT_STRATEGY.popitem(w_dict).unwrap();
+            let (w_sur_key, w_sur_value) = crate::objspace::std::mapdict::MapDictStrategy::cached()
+                .popitem(w_dict)
+                .unwrap();
             assert_eq!(pyre_object::w_str_get_wtf8(w_sur_key), &*sur);
             assert_eq!(w_sur_value, sentinel(0x55));
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 1);
-            assert!(MAP_DICT_STRATEGY.getitem(w_dict, w_sur_key).is_null());
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                1
+            );
+            assert!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached()
+                    .getitem(w_dict, w_sur_key)
+                    .is_null()
+            );
             assert_eq!(instance_node_getdictvalue(obj_ref, &sur), None);
 
-            let (w_ascii_key, w_ascii_value) = MAP_DICT_STRATEGY.popitem(w_dict).unwrap();
+            let (w_ascii_key, w_ascii_value) =
+                crate::objspace::std::mapdict::MapDictStrategy::cached()
+                    .popitem(w_dict)
+                    .unwrap();
             assert_eq!(pyre_object::w_str_get_wtf8(w_ascii_key), "ascii");
             assert_eq!(w_ascii_value, sentinel(0x44));
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 0);
-            assert!(MAP_DICT_STRATEGY.getitem_str(w_dict, sk("ascii")).is_null());
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                0
+            );
+            assert!(
+                MapDictStrategy::cached()
+                    .getitem_str(w_dict, sk("ascii"))
+                    .is_null()
+            );
             assert_eq!(instance_node_getdictvalue(obj_ref, wn("ascii")), None);
         }
     }
 
     #[test]
     fn make_instance_dict_uses_shared_fake_carriers() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
 
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
@@ -8588,7 +8641,10 @@ mod tests {
                     .strategy_kind(),
                 StrategyKind::Map
             );
-            assert_eq!(MAP_DICT_STRATEGY.length(first), 0);
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(first),
+                0
+            );
 
             // `Object.getdict` stores the wrapper in its SPECIAL slot, so a
             // second lookup must preserve wrapper identity.
@@ -8642,7 +8698,7 @@ mod tests {
             );
 
             // A non-str write devolves while retaining previous string keys.
-            MAP_DICT_STRATEGY.setitem(
+            crate::objspace::std::mapdict::MapDictStrategy::cached().setitem(
                 first,
                 pyre_object::w_int_new(7),
                 pyre_object::w_str_new("v"),
@@ -8680,7 +8736,7 @@ mod tests {
             let devolved_dict = make_instance_dict();
             let kept = pyre_object::w_str_new("kept-value");
             pyre_object::w_dict_setitem_str(devolved_dict, "kept", kept);
-            MAP_DICT_STRATEGY.setitem(
+            crate::objspace::std::mapdict::MapDictStrategy::cached().setitem(
                 devolved_dict,
                 pyre_object::w_int_new(8),
                 pyre_object::w_str_new("devolve"),
@@ -8699,7 +8755,7 @@ mod tests {
 
     #[test]
     fn map_dict_strategy_switch_to_object_materialises() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         crate::test_hooks::install_hash_hook();
         unsafe {
             let term = boxed_dict_terminator();
@@ -8713,10 +8769,14 @@ mod tests {
                 map_dict_strategy_ref(),
                 obj_ref as pyre_object::gc_hook::GCREF,
             );
-            assert_eq!(MAP_DICT_STRATEGY.length(w_dict), 2);
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w_dict),
+                2
+            );
 
             // A non-str key forces switch_to_object_strategy → materialise.
-            MAP_DICT_STRATEGY.switch_to_object_strategy(w_dict);
+            crate::objspace::std::mapdict::MapDictStrategy::cached()
+                .switch_to_object_strategy(w_dict);
 
             // The dict is now ObjectDictStrategy and holds the two str attrs.
             let dict = &*(w_dict as *const pyre_object::W_DictObject);
@@ -8744,7 +8804,7 @@ mod tests {
 
     #[test]
     fn map_dict_strategy_switch_to_text_materialises() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         crate::test_hooks::install_hash_hook();
         unsafe {
             let term = boxed_dict_terminator();
@@ -8906,7 +8966,7 @@ mod tests {
 
     #[test]
     fn instance_dict_wrapper_in_special_slot_not_instance_dict() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         // An instance's `__dict__` wrapper is stored in the
         // mapdict "dict" SPECIAL slot (mapdict.py `_obj_getdict`). Repeated
         // access returns the same wrapper, and the SPECIAL slot is excluded
@@ -8930,15 +8990,25 @@ mod tests {
             // a DICT attribute is visible in the view; the SPECIAL "dict" slot
             // (storing the wrapper) is excluded from the view.
             assert!(instance_node_setdictvalue(obj_ref, wn("x"), sentinel(0x1)));
-            assert_eq!(MAP_DICT_STRATEGY.length(w1), 1);
-            assert_eq!(MAP_DICT_STRATEGY.getitem_str(w1, sk("x")), sentinel(0x1));
-            assert!(MAP_DICT_STRATEGY.getitem_str(w1, sk("dict")).is_null());
+            assert_eq!(
+                crate::objspace::std::mapdict::MapDictStrategy::cached().length(w1),
+                1
+            );
+            assert_eq!(
+                MapDictStrategy::cached().getitem_str(w1, sk("x")),
+                sentinel(0x1)
+            );
+            assert!(
+                MapDictStrategy::cached()
+                    .getitem_str(w1, sk("dict"))
+                    .is_null()
+            );
         }
     }
 
     #[test]
     fn obj_getdict_rebuilds_the_view_when_the_dict_slot_reads_null() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         // mapdict.py `if w_dict is not None` — RPython's `read` answers
         // None both for an absent slot and for one holding None, and both mean
         // "build the view".  Surfacing the null instead makes `getdict` report
@@ -9000,7 +9070,7 @@ mod tests {
 
     #[test]
     fn instance_custom_trace_and_wrapper_cover_devolved_values() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         // UAF-prevention case: once an instance devolves (>= LIMIT DICT attrs,
         // mapdict.py), its materialised DICT values move into the
         // wrapper's own backing storage and leave the instance storage. The
@@ -9053,7 +9123,7 @@ mod tests {
 
     #[test]
     fn write_terminator_devolves_at_limit_map_attributes() {
-        use pyre_object::dictmultiobject::{DictStrategy, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategyMethods, StrategyKind};
         crate::test_hooks::install_hash_hook();
         unsafe {
             // mapdict.py: the (LIMIT_MAP_ATTRIBUTES)th DICT write on a

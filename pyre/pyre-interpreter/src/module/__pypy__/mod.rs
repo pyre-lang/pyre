@@ -355,12 +355,12 @@ crate::py_module! {
     extra_init: |ns| {
         let extra_ns_slot = pyre_object::gc_roots::shadow_stack_len();
         ns = pyre_object::gc_roots::pin_root(ns);
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "move_to_end") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "move_to_end") }) {
             function = crate::gateway::function_set_null_positional_defaults(function, 1);
             ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
             crate::__pyre_store!(ns, "move_to_end", function);
         }
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "newmemoryview") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "newmemoryview") }) {
             function = crate::gateway::function_set_null_positional_defaults(function, 2);
             ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
             crate::__pyre_store!(ns, "newmemoryview", function);
@@ -374,7 +374,7 @@ crate::py_module! {
         // reassign `__pypy__.identity_dict`, keyed so attribute access cannot
         // reach it.  `objects_in_repr` builds its recursion guard from this
         // snapshot, matching PyPy's direct `W_IdentityDict` construction.
-        if let Some(mut ty) = crate::module_ns_get(ns, "identity_dict") {
+        if let Some(mut ty) = pyre_object::with_roots!(ns => crate::module_ns_get(ns, "identity_dict")) {
             crate::__pyre_store!(ns, CANONICAL_IDENTITY_DICT_KEY, ty);
         }
     }

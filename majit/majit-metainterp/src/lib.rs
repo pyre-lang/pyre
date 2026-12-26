@@ -751,9 +751,11 @@ static PORTAL_CRN_HOOK: majit_gc::rgil::GilCell<std::cell::Cell<Option<fn(usize,
 pub struct FrontendResrefOwner {
     meta: *const (),
     forward: fn(*const (), OpRef, &mut dyn FnMut(&mut GcRef)),
+    forward_heapcache: fn(*const (), &mut dyn FnMut(&mut GcRef)),
 }
 
 fn forward_frontend_resref_none(_: *const (), _: OpRef, _: &mut dyn FnMut(&mut GcRef)) {}
+fn forward_heapcache_resrefs_none(_: *const (), _: &mut dyn FnMut(&mut GcRef)) {}
 
 fn forward_frontend_resref_via_meta<M: Clone>(
     meta: *const (),
@@ -768,16 +770,26 @@ fn forward_frontend_resref_via_meta<M: Clone>(
     }
 }
 
+fn forward_heapcache_resrefs_via_meta<M: Clone>(
+    meta: *const (),
+    visitor: &mut dyn FnMut(&mut GcRef),
+) {
+    // SAFETY: same owner and STW contract as `forward_frontend_resref_via_meta`.
+    unsafe { (*meta.cast::<crate::pyjitpl::MetaInterp<M>>()).forward_heapcache_resrefs(visitor) }
+}
+
 impl FrontendResrefOwner {
     pub const NONE: Self = Self {
         meta: std::ptr::null(),
         forward: forward_frontend_resref_none,
+        forward_heapcache: forward_heapcache_resrefs_none,
     };
 
     pub fn from_metainterp<M: Clone>(meta: &crate::pyjitpl::MetaInterp<M>) -> Self {
         Self {
             meta: std::ptr::from_ref(meta).cast(),
             forward: forward_frontend_resref_via_meta::<M>,
+            forward_heapcache: forward_heapcache_resrefs_via_meta::<M>,
         }
     }
 
@@ -788,6 +800,14 @@ impl FrontendResrefOwner {
             return;
         }
         (self.forward)(self.meta, opref, visitor);
+    }
+
+    /// Frontend boxes retained by `heapcache.py CacheEntry` while a native
+    /// walker owns the active `MIFrame` roots.
+    pub fn forward_heapcache(self, visitor: &mut dyn FnMut(&mut GcRef)) {
+        if !self.meta.is_null() {
+            (self.forward_heapcache)(self.meta, visitor);
+        }
     }
 }
 

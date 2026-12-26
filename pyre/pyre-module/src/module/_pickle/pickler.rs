@@ -1337,7 +1337,7 @@ fn save(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Result<(),
 /// `interp_pickle.py save_pers` — emit a persistent reference. The
 /// persistent id itself is saved by value (skipping the persistent-id
 /// hook) in binary protocols, or as an ASCII line in protocol 0.
-fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, w_pid: PyObjectRef) -> Result<(), PyError> {
+fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, mut w_pid: PyObjectRef) -> Result<(), PyError> {
     if ctx.bin {
         save_object(ctx, buf, w_pid)?;
         buf.push(op::BINPERSID);
@@ -1346,8 +1346,9 @@ fn save_pers(ctx: &mut PickleCtx, buf: &mut Framer, w_pid: PyObjectRef) -> Resul
     let w_str = if unsafe { pyre_object::is_str(w_pid) } {
         w_pid
     } else {
-        let str_fn = crate::module::_pickle::lookup_builtin("str")
-            .ok_or_else(|| pickling_error("str builtin unavailable"))?;
+        let str_fn =
+            pyre_object::with_roots!(w_pid => crate::module::_pickle::lookup_builtin("str"))
+                .ok_or_else(|| pickling_error("str builtin unavailable"))?;
         call_fn(str_fn, &[w_pid])?
     };
     let s = unsafe { pyre_object::unicodeobject::w_str_get_wtf8(w_str) }.as_bytes();
@@ -1594,11 +1595,13 @@ fn save_type(ctx: &mut PickleCtx, buf: &mut Framer, w_obj: PyObjectRef) -> Resul
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let _ = pyre_object::gc_roots::pin_root(singleton);
+    let singleton_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let w_type = builtin_attr("type")?;
     let _ = pyre_object::gc_roots::pin_root(w_type);
     let type_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let mut fields = pyre_object::gc_roots::RootedItems::new();
-    fields.push(singleton);
+    fields.push(pyre_object::gc_roots::shadow_stack_get(singleton_slot));
     let w_args = pyre_object::tupleobject::w_tuple_new(fields.take());
     let _ = pyre_object::gc_roots::pin_root(w_args);
     let args_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
@@ -1702,13 +1705,13 @@ fn dispatch_table_reduce(
     {
         return Ok(None);
     }
-    let type_fn = crate::module::_pickle::lookup_builtin("type")
-        .ok_or_else(|| pickling_error("type builtin unavailable"))?;
     let _roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let _ = pyre_object::gc_roots::pin_root(dt);
     let dt_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+    let type_fn = crate::module::_pickle::lookup_builtin("type")
+        .ok_or_else(|| pickling_error("type builtin unavailable"))?;
     let w_type = call_fn(
         type_fn,
         &[pyre_object::gc_roots::shadow_stack_get(obj_slot)],

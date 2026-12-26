@@ -3162,6 +3162,18 @@ impl TraceCtx {
         vable_boxes: &[crate::recorder::SnapshotTagged],
         vref_boxes: &[crate::recorder::SnapshotTagged],
     ) {
+        if self.recorder.has_byte_buffer() {
+            // `opencoder.py Trace.capture_resumedata` writes each MIFrame's
+            // live boxes into the byte stream. Keep the multi-frame path on
+            // that same direct encoder as the single-frame path, rather than
+            // allocating a tagged copy of every paused frame for each guard.
+            let snapshot_id =
+                self.recorder
+                    .encode_snapshot_from_oprefs(frames, vable_boxes, vref_boxes);
+            self.snapshots.clear();
+            self.set_last_guard_resume_position(snapshot_id);
+            return;
+        }
         let recorder_frames: Vec<crate::recorder::SnapshotFrame> = frames
             .iter()
             .map(|(jitcode_index, pc, _py_pc, boxes)| {
@@ -3181,6 +3193,35 @@ impl TraceCtx {
             vref_boxes: vref_boxes.to_vec(),
         });
         self.set_last_guard_resume_position(snapshot_id);
+    }
+
+    /// `opencoder.py Trace.capture_resumedata` over the walker's frame
+    /// objects, retaining each paused caller's `parent_snapshot` memo.
+    pub fn capture_snapshot_for_last_guard_from_frames<F: crate::recorder::SnapshotFrameSource>(
+        &mut self,
+        frames: &[F],
+        vable: &[crate::recorder::SnapshotTagged],
+        vref: &[crate::recorder::SnapshotTagged],
+    ) -> Result<(), F::Error> {
+        if self.recorder.has_byte_buffer() {
+            let position = self
+                .recorder
+                .encode_snapshot_from_frames(frames, vable, vref)?;
+            self.snapshots.clear();
+            self.set_last_guard_resume_position(position);
+        } else {
+            let captured: Vec<_> = frames
+                .iter()
+                .map(|frame| {
+                    let (index, pc) = frame.snapshot_coordinate()?;
+                    Ok((index, pc, 0, frame.snapshot_boxes()?))
+                })
+                .collect::<Result<_, F::Error>>()?;
+            self.capture_snapshot_for_last_guard_multi_frame_with_vable_vref(
+                &captured, vable, vref,
+            );
+        }
+        Ok(())
     }
 
     /// Like [`Self::capture_snapshot_for_last_guard_multi_frame_with_vable_vref`] but

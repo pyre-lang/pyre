@@ -373,7 +373,7 @@ fn simple_namespace_new(args: &[PyObjectRef]) -> crate::PyResult {
     let _ = pyre_object::gc_roots::pin_root(dict);
     let dict = pyre_object::gc_roots::shadow_stack_get(object_slot + 1);
     unsafe {
-        use pyre_object::dictmultiobject::DictStrategy;
+        use pyre_object::dictmultiobject::DictStrategyMethods;
         if pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind()
             == pyre_object::dictmultiobject::StrategyKind::Map
         {
@@ -984,15 +984,17 @@ fn simple_namespace_replace_from(
         .map(|tp| tp.as_ptr())
         .unwrap_or(PY_NULL);
     if !unsafe { crate::baseobjspace::issubtype_w(result_type, simple_namespace_type()) } {
-        let constructed = unsafe {
-            crate::baseobjspace::type_fully_qualified_name(pyre_object::gc_roots::shadow_stack_get(
-                sp + 1 + usize::from(has_kwargs),
-            ))
-        };
+        // Read first: `result_type` is not on the root stack, and naming the
+        // constructor's type can collect.
         let returned = if result_type.is_null() {
             "object"
         } else {
             unsafe { w_type_get_name(result_type) }
+        };
+        let constructed = unsafe {
+            crate::baseobjspace::type_fully_qualified_name(pyre_object::gc_roots::shadow_stack_get(
+                sp + 1 + usize::from(has_kwargs),
+            ))
         };
         return Err(crate::PyError::type_error(crate::display::wtf8_format!(
             "expect types.SimpleNamespace type, but ",
@@ -1832,7 +1834,11 @@ crate::builtin_wrapper_descriptor!(
 fn gnu_libpthread_version() -> Option<String> {
     let mut buf = [0u8; 128];
     let len = unsafe {
-        libc::confstr(libc::_CS_GNU_LIBPTHREAD_VERSION, buf.as_mut_ptr().cast(), buf.len())
+        libc::confstr(
+            libc::_CS_GNU_LIBPTHREAD_VERSION,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
     };
     if len <= 1 || len > buf.len() {
         return None;
@@ -2375,7 +2381,9 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         fields.push(w_int_new(crate::importing::verbose_flag()));
         fields.push(w_int_new(crate::importing::bytes_warning_flag()));
         fields.push(w_int_new(i64::from(crate::importing::quiet_flag())));
-        fields.push(w_int_new(i64::from(crate::builtins::hash_randomization_flag())));
+        fields.push(w_int_new(i64::from(
+            crate::builtins::hash_randomization_flag(),
+        )));
         fields.push(w_int_new(i64::from(crate::importing::isolated_flag())));
         fields.push(w_bool_from(crate::importing::dev_mode_flag()));
         fields.push(w_int_new(crate::importing::utf8_mode_flag()));
@@ -3927,10 +3935,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         let function_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = roots.pin_root(function);
         let _ = unsafe {
-            crate::function::function_set_doc(
-                roots.get(function_slot),
-                w_str_new(GETSIZEOF_DOC),
-            )
+            crate::function::function_set_doc(roots.get(function_slot), w_str_new(GETSIZEOF_DOC))
         };
         roots.get(function_slot)
     });
@@ -4705,9 +4710,10 @@ fn sys_clear_type_descriptors(args: &[PyObjectRef]) -> crate::PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
-    if let Some(descr) =
-        crate::type_dict_lookup(pyre_object::gc_roots::shadow_stack_get(w_type_slot), "__dict__")
-    {
+    if let Some(descr) = crate::type_dict_lookup(
+        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        "__dict__",
+    ) {
         let _ = pyre_object::gc_roots::pin_root(descr);
     }
     if let Some(descr) = crate::type_dict_lookup(

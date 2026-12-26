@@ -1690,10 +1690,9 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
     // sub-walk with paused caller frames on the walk framestack resumes
     // BOTH the callee (at its own pc) and the caller(s) (at the CALL return
     // point), instead of collapsing to the caller boundary (re-execute).
-    // Every admitted Python inline records its caller (`perform_call` /
-    // `newframe`). `Trace._ensure_parent_resumedata` (`opencoder.py`) is
-    // the eager parent snapshot; pyre publishes it at entry
-    // (`enter_with_resume`).
+    // Every admitted Python inline retains its caller (`perform_call` /
+    // `newframe`). `Trace._ensure_parent_resumedata` memoizes paused parents
+    // when the first callee guard needs them (`enter_with_resume`).
     if inline_subwalk {
         let parent_frames = {
             let session = ctx.session.borrow();
@@ -3736,14 +3735,14 @@ pub(in crate::jitcode_dispatch) fn refresh_paused_parent_blackhole(parent: &mut 
         return;
     };
     let data = state.borrow();
-    let Some(blackhole) = parent.blackhole.as_mut() else {
+    let Some(blackhole) = parent.blackhole.as_ref() else {
         return;
     };
-    for (color, value) in &mut std::rc::Rc::make_mut(blackhole).ref_values {
+    for (color, value) in &blackhole.ref_values {
         if let Some(ConcreteValue::Ref(live)) = data.concrete_registers_r.get(*color).copied()
             && !live.is_null()
         {
-            *value = live;
+            value.set(live);
         }
     }
 }
@@ -3795,7 +3794,7 @@ pub(in crate::jitcode_dispatch) fn refresh_paused_parent_concretes<Sym: WalkSym>
         return;
     }
     if let Some(overrides) = collect_call_stack_overrides(caller_sym, ctx, call_pc) {
-        parent.call_stack_overrides = overrides;
+        parent.call_stack_overrides = frame_ref_cells(overrides);
     }
 }
 
@@ -4174,7 +4173,7 @@ fn capture_inline_parent_blackhole_with_pjc<Sym: WalkSym>(
     Some(std::rc::Rc::new(InlineParentBlackhole {
         resume_pc: call_next_pc,
         int_values,
-        ref_values,
+        ref_values: frame_ref_cells(ref_values),
         float_values,
     }))
 }
@@ -4527,12 +4526,12 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         }
         None => CallResultSlot::Unknown,
     };
-    let mut frame = InlineParentFrame {
+    let mut frame = InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
         resume_pc: resume_marker_jit_pc,
-        call_stack_overrides,
+        call_stack_overrides: frame_ref_cells(call_stack_overrides),
         blackhole,
         resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
         resume_marker_jit_pc,
@@ -4543,7 +4542,7 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: call_py_opt,
         result_slot,
-    }
+    })
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -4803,7 +4802,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
             }
         }
     }
-    Ok(InlineParentFrame {
+    Ok(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -4819,7 +4818,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -4841,6 +4840,26 @@ fn with_call_result_slot(mut frame: InlineParentFrame) -> InlineParentFrame {
     frame
 }
 
+/// `(post-call -live- pc, result register)` of the helper CALL at
+/// `call_jit_pc`, cached on the op's marker facts.
+fn helper_parent_call_info(
+    pjc: &crate::pyjitcode::PyJitCode,
+    call_jit_pc: usize,
+) -> Option<(usize, Option<(char, usize)>, super::CallResultRegister)> {
+    let compute = || {
+        let marker = helper_parent_call_live(pjc, call_jit_pc)?;
+        Some((
+            marker,
+            super::residual_call::parent_call_result_color(pjc, call_jit_pc),
+            super::call_result_register_in(&pjc.jitcode.code, marker),
+        ))
+    };
+    match pjc.op_marker_facts_at(call_jit_pc) {
+        Some(facts) => *facts.helper_parent_call_info.get_or_init(compute),
+        None => compute(),
+    }
+}
+
 /// Pause a looked-inside helper at its CALL into a nested helper
 /// from that helper's own register banks.
 ///
@@ -4849,7 +4868,7 @@ fn with_call_result_slot(mut frame: InlineParentFrame) -> InlineParentFrame {
 /// live helper banks go on `attach_live_caller` and `blackhole` stays empty.
 /// `build_parent_miframe` rebuilds that `MIFrame` from those banks.
 pub(crate) fn paused_helper_caller_frame_from_banks(
-    trace_ctx: &mut TraceCtx,
+    _trace_ctx: &mut TraceCtx,
     jitcode_index: usize,
     call_jit_pc: usize,
     registers_i: &RegisterBank,
@@ -4857,166 +4876,19 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
     registers_f: &RegisterBank,
     frame_state: &WalkFrameState,
 ) -> Result<InlineParentFrame, InlineCallerFrameDecline> {
-    // Zero-Arc-clone fast path when the jitcode payload and liveness cache are
-    // already warm in `METAINTERP_SD` (the steady-state helper-call path).
-    let fast_attempt = crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
+    let resume_marker_jit_pc = crate::state::with_jitcode_payload_at(jitcode_index as i32, |pjc| {
         if pjc.jitcode.code.is_empty() {
             return Err(unavail("Unavail::PausedHelper/Empty"));
         }
-        let (resume_marker_jit_pc, result_register, call_res_reg) =
-            if let Some(facts) = pjc.op_marker_facts_at(call_jit_pc) {
-                *facts.helper_parent_call_info.get_or_init(|| {
-                    let marker = helper_parent_call_live(pjc, call_jit_pc)?;
-                    let res_reg = super::residual_call::parent_call_result_color(pjc, call_jit_pc);
-                    let call_reg = super::call_result_register_in(&pjc.jitcode.code, marker);
-                    Some((marker, res_reg, call_reg))
-                })
-            } else {
-                helper_parent_call_live(pjc, call_jit_pc).map(|marker| {
-                    (
-                        marker,
-                        super::residual_call::parent_call_result_color(pjc, call_jit_pc),
-                        super::call_result_register_in(&pjc.jitcode.code, marker),
-                    )
-                })
-            }
-            .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))?;
-        let Some(live) = pjc
-            .op_marker_facts_at(resume_marker_jit_pc)
-            .and_then(|m| m.liveness_reg_indices.get())
-        else {
-            return Ok(None);
-        };
-        let banks = [registers_i, registers_r, registers_f];
-        let saved = clear_in_a_call_result(trace_ctx, banks, result_register);
-        let mut active = Vec::with_capacity(live.int.len() + live.ref_.len() + live.float.len());
-        let mut ok = true;
-        for &idx in &live.int {
-            match registers_i.get_box(idx as usize) {
-                Some(v) if v != OpRef::NONE => active.push(v),
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            for &idx in &live.ref_ {
-                match registers_r.get_box(idx as usize) {
-                    Some(v) if v != OpRef::NONE => active.push(v),
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if ok {
-            for &idx in &live.float {
-                match registers_f.get_box(idx as usize) {
-                    Some(v) if v != OpRef::NONE => active.push(v),
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        restore_in_a_call_result(banks, saved);
-        if !ok {
-            return Err(unavail("Unavail::PausedHelper/BoxesErr"));
-        }
-        let nboxes = active.len();
-        let result_slot = match call_res_reg {
-            super::CallResultRegister::Void => CallResultSlot::Dead,
-            super::CallResultRegister::Unknown => CallResultSlot::Unknown,
-            super::CallResultRegister::Reg(bank, color) => {
-                if nboxes != live.int.len() + live.ref_.len() + live.float.len() {
-                    CallResultSlot::Unknown
-                } else {
-                    let (offset, colors) = match bank {
-                        'i' => (0, &live.int),
-                        'r' => (live.int.len(), &live.ref_),
-                        'f' => (live.int.len() + live.ref_.len(), &live.float),
-                        _ => (0, &live.int),
-                    };
-                    if matches!(bank, 'i' | 'r' | 'f') {
-                        match colors.iter().position(|&c| c as usize == color) {
-                            Some(pos) => CallResultSlot::At(offset + pos),
-                            None => CallResultSlot::Dead,
-                        }
-                    } else {
-                        CallResultSlot::Unknown
-                    }
-                }
-            }
-        };
-        Ok(Some((resume_marker_jit_pc, active, result_slot)))
-    });
-    if let Some(res) = fast_attempt
-        && let Some((resume_marker_jit_pc, boxes, result_slot)) = res?
-    {
-        return Ok(InlineParentFrame {
-            jitcode_index: jitcode_index as u32,
-            call_jitcode_pc: Some(call_jit_pc),
-            helper_entry_call_pc: None,
-            resume_pc: Some(resume_marker_jit_pc),
-            call_stack_overrides: Vec::new(),
-            blackhole: None,
-            resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
-            resume_marker_jit_pc: Some(resume_marker_jit_pc),
-            boxes,
-            registers_r: None,
-            registers_i: None,
-            registers_f: None,
-            frame_state: None,
-            caller_py_pc: None,
-            result_slot,
-        }
-        .attach_live_caller(registers_r, registers_i, registers_f, frame_state));
-    }
-    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
-        return Err(unavail("Unavail::PausedHelper/NoPjc"));
-    };
-    if pjc.jitcode.code.is_empty() {
-        return Err(unavail("Unavail::PausedHelper/Empty"));
-    }
-    let (resume_marker_jit_pc, result_register, _call_res_reg) =
-        if let Some(facts) = pjc.op_marker_facts_at(call_jit_pc) {
-            *facts.helper_parent_call_info.get_or_init(|| {
-                let marker = helper_parent_call_live(&pjc, call_jit_pc)?;
-                let res_reg = super::residual_call::parent_call_result_color(&pjc, call_jit_pc);
-                let call_reg = super::call_result_register_in(&pjc.jitcode.code, marker);
-                Some((marker, res_reg, call_reg))
-            })
-        } else {
-            helper_parent_call_live(&pjc, call_jit_pc).map(|marker| {
-                (
-                    marker,
-                    super::residual_call::parent_call_result_color(&pjc, call_jit_pc),
-                    super::call_result_register_in(&pjc.jitcode.code, marker),
-                )
-            })
-        }
-        .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))?;
-    let banks = [registers_i, registers_r, registers_f];
-    let saved = clear_in_a_call_result(trace_ctx, banks, result_register);
-    let boxes = collect_callee_active_boxes(
-        registers_i,
-        registers_r,
-        registers_f,
-        jitcode_index as u32,
-        call_jit_pc,
-        resume_marker_jit_pc as i32,
-    );
-    restore_in_a_call_result(banks, saved);
-    let boxes = match boxes {
-        Ok(boxes) => boxes,
-        Err(_) => return Err(unavail("Unavail::PausedHelper/BoxesErr")),
-    };
-    let result_slot =
-        super::call_result_slot(jitcode_index as u32, resume_marker_jit_pc, boxes.len());
-    Ok(InlineParentFrame {
+        helper_parent_call_info(pjc, call_jit_pc)
+            .map(|(marker, ..)| marker)
+            .ok_or_else(|| unavail("Unavail::PausedHelper/NoMarker"))
+    })
+    .ok_or_else(|| unavail("Unavail::PausedHelper/NoPjc"))??;
+    // `MIFrame.setup_call` retains the banks. Only
+    // `get_list_of_active_boxes(in_a_call=True)` decodes liveness, when
+    // `capture_resumedata` first needs this paused caller.
+    Ok(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -5025,15 +4897,158 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
         blackhole: None,
         resume_coord: ParentResumeCoord::CallFallthrough(call_jit_pc),
         resume_marker_jit_pc: Some(resume_marker_jit_pc),
-        boxes,
+        boxes: Vec::new(),
         registers_r: None,
         registers_i: None,
         registers_f: None,
         frame_state: None,
         caller_py_pc: None,
-        result_slot,
+        result_slot: CallResultSlot::Unknown,
+    })
+    .attach_live_caller(registers_r, registers_i, registers_f, frame_state)
+    .defer_boxes())
+}
+
+impl InlineParentFrame {
+    fn materialize_boxes(&mut self) -> Result<(), DispatchError> {
+        // This caller is resuming. `MIFrame.setup` gives its next pause a
+        // fresh `parent_snapshot`, including when the call has no result.
+        self.0.memo.invalidate();
+        if self.0.deferred_boxes {
+            let boxes = self.active_boxes()?.to_vec();
+            self.boxes = boxes;
+            if let Some(pc) = self.resume_marker_jit_pc {
+                self.result_slot = call_result_slot(self.jitcode_index, pc, self.boxes.len());
+            }
+        }
+        Ok(())
     }
-    .attach_live_caller(registers_r, registers_i, registers_f, frame_state))
+
+    pub(super) fn paused_result_slot(&self) -> CallResultSlot {
+        if !self.0.deferred_boxes {
+            return self.result_slot;
+        }
+        match (self.resume_marker_jit_pc, self.active_boxes()) {
+            (Some(pc), Ok(boxes)) => call_result_slot(self.jitcode_index, pc, boxes.len()),
+            _ => CallResultSlot::Unknown,
+        }
+    }
+
+    fn defer_boxes(mut self) -> Self {
+        std::rc::Rc::get_mut(&mut self.0)
+            .expect("new paused frame")
+            .deferred_boxes = true;
+        self
+    }
+
+    fn active_boxes(&self) -> Result<&[OpRef], DispatchError> {
+        if !self.0.deferred_boxes {
+            return Ok(&self.boxes);
+        }
+        self.0
+            .captured_boxes
+            .get_or_init(|| {
+                struct InCall<'a> {
+                    bank: &'a RegisterBank,
+                    result: Option<usize>,
+                    zero: OpRef,
+                }
+                impl super::register_bank::RegisterValues for InCall<'_> {
+                    fn len(&self) -> usize {
+                        self.bank.len()
+                    }
+                    fn get_box(&self, index: usize) -> Option<OpRef> {
+                        if self.result == Some(index) && index < self.bank.len() {
+                            Some(self.zero)
+                        } else {
+                            self.bank.get(index)
+                        }
+                    }
+                }
+                let pc = self
+                    .call_jitcode_pc
+                    .ok_or(DispatchError::callee_inline_unsupported(0))?;
+                let fail = || DispatchError::GuardResumeCoordinateUnavailable { pc };
+                let pjc = crate::state::pyjitcode_for_jitcode_index(self.jitcode_index as i32)
+                    .ok_or_else(fail)?;
+                let result = helper_parent_call_info(&pjc, pc).and_then(|(_, result, _)| result);
+                let bank = |bank, kind, zero| InCall {
+                    bank,
+                    result: result.filter(|(k, _)| *k == kind).map(|(_, color)| color),
+                    zero,
+                };
+                collect_callee_active_boxes(
+                    &bank(
+                        self.registers_i.as_ref().ok_or_else(fail)?,
+                        'i',
+                        OpRef::const_int(0),
+                    ),
+                    &bank(
+                        self.registers_r.as_ref().ok_or_else(fail)?,
+                        'r',
+                        OpRef::const_ptr(majit_ir::GcRef::NULL),
+                    ),
+                    &bank(
+                        self.registers_f.as_ref().ok_or_else(fail)?,
+                        'f',
+                        OpRef::const_float(0.0),
+                    ),
+                    self.jitcode_index,
+                    pc,
+                    self.resume_marker_jit_pc.ok_or_else(fail)? as i32,
+                )
+            })
+            .as_ref()
+            .map(|boxes| boxes.as_slice())
+            .map_err(Clone::clone)
+    }
+}
+
+impl majit_metainterp::recorder::SnapshotFrameSource for InlineParentFrame {
+    type Error = DispatchError;
+    fn snapshot_coordinate(&self) -> Result<(u32, u32), DispatchError> {
+        self.0
+            .coordinate
+            .get_or_init(|| parent_resume_pc_word(self))
+            .map(|pc| (self.jitcode_index, pc))
+            .ok_or(DispatchError::GuardResumeCoordinateUnavailable {
+                pc: self.resume_pc.unwrap_or(0),
+            })
+    }
+    fn snapshot_boxes(&self) -> Result<&[OpRef], DispatchError> {
+        let boxes = self.active_boxes()?;
+        let pc = self.snapshot_coordinate()?.1;
+        let expected = crate::state::frame_value_count_at(self.jitcode_index as i32, pc as i32);
+        if boxes.len() == expected {
+            return Ok(boxes);
+        }
+        if expected == 0 && crate::state::jitcode_is_transparent_helper(self.jitcode_index as i32) {
+            return Ok(&[]);
+        }
+        Err(DispatchError::GuardResumeCoordinateUnavailable { pc: pc as usize })
+    }
+    fn parent_snapshot(&self) -> &majit_metainterp::recorder::ParentSnapshotMemo {
+        &self.0.memo
+    }
+}
+
+struct ActiveSnapshotFrame<'a> {
+    coordinate: (u32, u32),
+    boxes: &'a [OpRef],
+    memo: majit_metainterp::recorder::ParentSnapshotMemo,
+}
+
+impl majit_metainterp::recorder::SnapshotFrameSource for ActiveSnapshotFrame<'_> {
+    type Error = DispatchError;
+    fn snapshot_coordinate(&self) -> Result<(u32, u32), DispatchError> {
+        Ok(self.coordinate)
+    }
+    fn snapshot_boxes(&self) -> Result<&[OpRef], DispatchError> {
+        Ok(self.boxes)
+    }
+    fn parent_snapshot(&self) -> &majit_metainterp::recorder::ParentSnapshotMemo {
+        &self.memo
+    }
 }
 
 /// Pause the enclosing numbered helper at the CALL entry of a nested
@@ -5074,7 +5089,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         resume_marker_jit_pc as i32,
     )
     .map_err(|_| unavail("Unavail::PausedHelper/BoxesErr"))?;
-    Ok(InlineParentFrame {
+    Ok(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
         helper_entry_call_pc: None,
@@ -5090,7 +5105,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
     .attach_live_caller(
         ctx.registers_r,
         ctx.registers_i,
@@ -5369,7 +5384,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
             OuterActiveBoxesEntryTwin::Plain,
         )
     };
-    Ok(InlineParentFrame {
+    Ok(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: Some(call_jit_pc),
@@ -5385,7 +5400,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
     .attach_live_caller(
         registers_r,
         registers_i,
@@ -5996,7 +6011,7 @@ fn innermost_python_in_a_call_leftover(frame: &InlineParentFrame) -> bool {
     if !matches!(frame.resume_coord, ParentResumeCoord::CallFallthrough(_)) {
         return false;
     }
-    match frame.result_slot {
+    match frame.paused_result_slot() {
         CallResultSlot::At(idx) => frame
             .boxes
             .get(idx)
@@ -6761,7 +6776,7 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
     if boxes.len() != expected {
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
-    Ok(InlineParentFrame {
+    Ok(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -6777,7 +6792,7 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }))
 }
 
 /// Live boxes for one paused parent at the pc the snapshot will publish.
@@ -6798,7 +6813,8 @@ fn boxes_matching_resume_liveness<'a>(
     let expected = crate::state::frame_value_count_at(frame.jitcode_index as i32, pc_word as i32);
     // No box is invented for a slot the image does not hold: a section of
     // the wrong length cannot be numbered, so the guard is not recorded.
-    if frame.boxes.len() != expected {
+    let boxes = frame.active_boxes()?;
+    if boxes.len() != expected {
         // A helper whose live-vars table has no row at this word still
         // carries the `in_a_call` image collected at pause. An empty
         // expected count must not donate those boxes into the next
@@ -6809,7 +6825,7 @@ fn boxes_matching_resume_liveness<'a>(
         }
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
-    Ok(frame.boxes.as_slice())
+    Ok(boxes)
 }
 
 /// `typeobject.py W_TypeObject.descr_call` after `get_and_call_args`:
@@ -6984,11 +7000,12 @@ fn walker_capture_finished_callee_snapshot<Sym: WalkSym>(
 pub(crate) fn finished_callee_parent_frames<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
 ) -> Option<Vec<InlineParentFrame>> {
-    let parent_frames = {
+    let mut parent_frames = {
         let session = ctx.session.borrow();
         framestack_resume_parent_frames(&session.framestack)
     };
-    let caller = parent_frames.last()?;
+    let caller = parent_frames.last_mut()?;
+    caller.materialize_boxes().ok()?;
     if caller.result_slot == CallResultSlot::Unknown {
         if super::fbw_debug_abort_enabled() {
             eprintln!(
@@ -7122,31 +7139,29 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     // agrees with `get_current_position_info` / `frame_value_count_at` when
     // cranelift rebuilds the numbering. A stored `in_a_call` image whose
     // length differs from that window refuses the capture.
-    let mut frames: smallvec::SmallVec<[(u32, u32, u32, &[OpRef]); 8]> =
-        smallvec::SmallVec::with_capacity(parent_frames.len());
-    for frame in &parent_frames {
-        let pc_word = match parent_resume_pc_word(frame) {
-            Some(word) => word,
-            None => {
-                return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
-            }
-        };
-        let py_pc = if crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32)
-            || crate::state::jitcode_has_null_code_ptr(frame.jitcode_index as i32)
-        {
-            u32::MAX
-        } else if matches!(frame.resume_coord, ParentResumeCoord::CallFallthrough(_)) {
-            resolve_parent_resume_py_pc(frame)
-                .unwrap_or(forward_snapshot_py_pc(frame.jitcode_index, pc_word)?)
-        } else {
-            forward_snapshot_py_pc(frame.jitcode_index, pc_word)?
-        };
-        let boxes = boxes_matching_resume_liveness(frame, pc_word, op_pc)?;
-        frames.push((frame.jitcode_index, pc_word, py_pc, boxes));
-    }
-    let mut scratch = CaptureScratch::take(ctx.session);
-    fill_vable_vref_into(ctx.trace_ctx, &mut scratch.vable, &mut scratch.vref);
     if guard_resume_pc_probe_enabled() {
+        let mut frames: Vec<(u32, u32, u32, &[OpRef])> = Vec::with_capacity(parent_frames.len());
+        for frame in &parent_frames {
+            let pc_word = match parent_resume_pc_word(frame) {
+                Some(word) => word,
+                None => {
+                    return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
+                }
+            };
+            let py_pc = if crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32)
+                || crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32)
+                    .is_some_and(|pjc| pjc.code_ptr.is_null())
+            {
+                u32::MAX
+            } else if matches!(frame.resume_coord, ParentResumeCoord::CallFallthrough(_)) {
+                resolve_parent_resume_py_pc(frame)
+                    .unwrap_or(forward_snapshot_py_pc(frame.jitcode_index, pc_word)?)
+            } else {
+                forward_snapshot_py_pc(frame.jitcode_index, pc_word)?
+            };
+            let boxes = boxes_matching_resume_liveness(frame, pc_word, op_pc)?;
+            frames.push((frame.jitcode_index, pc_word, py_pc, boxes));
+        }
         let names: Vec<String> = frames
             .iter()
             .map(|(jitcode_index, pc_word, py_pc, boxes)| {
@@ -7181,16 +7196,15 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
             names.join(" | ")
         );
     }
+    let mut scratch = CaptureScratch::take(ctx.session);
+    fill_vable_vref_into(ctx.trace_ctx, &mut scratch.vable, &mut scratch.vref);
     match guard_stamp {
-        GuardStampTarget::LastOp => ctx
-            .trace_ctx
-            .capture_snapshot_for_last_guard_multi_frame_with_vable_vref(
-                &frames,
-                &scratch.vable,
-                &scratch.vref,
-            ),
+        GuardStampTarget::LastOp => ctx.trace_ctx.capture_snapshot_for_last_guard_from_frames(
+            &parent_frames,
+            &scratch.vable,
+            &scratch.vref,
+        ),
     }
-    Ok(())
 }
 
 /// A post-return guard on an inlined operator dunder's result.
@@ -7574,45 +7588,23 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
         callee_jitcode_pc,
     )?;
 
-    // `capture_resumedata` snapshots `virtualizable_boxes` as
-    // `_opimpl_setfield_vable` / `write_box_at` left them; the blackhole
-    // re-executes from the guard and writes the arm's own vsd
-    // (`bhimpl_setfield_vable_i`).
-    let (vable_boxes, vref_boxes) = ctx.trace_ctx.build_snapshot_vable_vref_boxes();
-
-    // Frame tuples, OUTERMOST-FIRST: the paused caller chain, then the callee
-    // top frame last (innermost).
-    let mut frames: Vec<(u32, u32, u32, &[OpRef])> = Vec::with_capacity(parent_frames.len() + 1);
-    for pf in &parent_frames {
-        let Some(pf_pc_word) = parent_resume_pc_word(pf) else {
-            return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: callee_op_pc });
-        };
-        let pf_py_pc = forward_snapshot_py_pc(pf.jitcode_index, pf_pc_word)?;
-        frames.push((pf.jitcode_index, pf_pc_word, pf_py_pc, pf.boxes.as_slice()));
-    }
-    // `descr_call`'s tail needs no case of its own here: the constructor
-    // inline records it among `__init__`'s level's `parents`, so the loop
-    // above already emitted it — at its own depth, however deep the chain
-    // below it goes.  See `crate::ctor_continuation`.
-    let callee_py_pc =
-        forward_snapshot_py_pc(callee_jitcode_index as u32, callee_jitcode_pc as u32)?;
-    frames.push((
-        callee_jitcode_index as u32,
-        callee_jitcode_pc as u32,
-        callee_py_pc,
-        callee_boxes.as_slice(),
-    ));
-
-    match guard_stamp {
-        GuardStampTarget::LastOp => ctx
-            .trace_ctx
-            .capture_snapshot_for_last_guard_multi_frame_with_vable_vref(
-                &frames,
-                &vable_boxes,
-                &vref_boxes,
-            ),
-    }
-    Ok(())
+    let top = ActiveSnapshotFrame {
+        coordinate: (callee_jitcode_index as u32, callee_jitcode_pc as u32),
+        boxes: &callee_boxes,
+        memo: Default::default(),
+    };
+    let mut sources: Vec<
+        &dyn majit_metainterp::recorder::SnapshotFrameSource<Error = DispatchError>,
+    > = parent_frames
+        .iter()
+        .map(|frame| {
+            frame as &dyn majit_metainterp::recorder::SnapshotFrameSource<Error = DispatchError>
+        })
+        .collect();
+    sources.push(&top);
+    let (vable, vref) = ctx.trace_ctx.build_snapshot_vable_vref_boxes();
+    ctx.trace_ctx
+        .capture_snapshot_for_last_guard_from_frames(&sources, &vable, &vref)
 }
 
 /// Fill `OpRef::NONE` holes from the callee slot shadow.

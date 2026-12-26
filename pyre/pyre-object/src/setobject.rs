@@ -393,7 +393,7 @@ pub trait SetStrategy {
     unsafe fn walk_gc_refs(&self, w_set: PyObjectRef, visitor: &mut dyn FnMut(*mut PyObjectRef));
 }
 
-/// One-word strategy slot, the set-side [`crate::dictmultiobject::DictStrategyRef`].
+/// One-word set-strategy slot.
 ///
 /// `W_BaseSetObject.strategy` is one instance pointer. A `&dyn SetStrategy`
 /// in the object would be a fat pointer, and the unit-struct singletons are
@@ -403,8 +403,7 @@ pub trait SetStrategy {
 /// strategy, or `owner` for a per-dict one.
 #[repr(C)]
 pub struct SetStrategyRef {
-    /// Compared by field, the way `DictStrategyRef.kind` is, so a guard reads
-    /// a `getfield` rather than a vtable call.
+    /// Compared by field so the strategy check reads `getfield`.
     pub kind: SetStrategyKind,
     pub imp: &'static dyn SetStrategy,
     /// `space.fromcache` singletons leave this null.
@@ -5277,7 +5276,7 @@ unsafe fn listview_bytes_of(
     }
     if unsafe { crate::is_exact_type(obj, &crate::DICT_TYPE) } {
         let dict = unsafe { &*(obj as *const crate::dictmultiobject::W_DictObject) };
-        if dict.dstrategy.kind != crate::dictmultiobject::StrategyKind::Bytes
+        if dict.dstrategy.strategy_kind() != crate::dictmultiobject::StrategyKind::Bytes
             || dict.dstorage.is_null()
         {
             return None;
@@ -5322,7 +5321,7 @@ unsafe fn listview_int_of(obj: PyObjectRef) -> Option<Vec<i64>> {
     }
     if unsafe { crate::is_exact_type(obj, &crate::DICT_TYPE) } {
         let dict = unsafe { &*(obj as *const crate::dictmultiobject::W_DictObject) };
-        if dict.dstrategy.kind != crate::dictmultiobject::StrategyKind::Int
+        if dict.dstrategy.strategy_kind() != crate::dictmultiobject::StrategyKind::Int
             || dict.dstorage.is_null()
         {
             return None;

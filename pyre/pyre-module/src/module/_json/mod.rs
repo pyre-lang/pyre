@@ -1430,13 +1430,14 @@ fn fast_encode_mode(encoder: PyObjectRef) -> i64 {
 /// Record the escapers `init` just stored, so `make_encoder` can recognize
 /// them by pointer.  The pointers are process constants, so a re-import writes
 /// back what is already there.
-fn publish_fast_encode_fns(ns: PyObjectRef) {
+fn publish_fast_encode_fns(mut ns: PyObjectRef) {
     for (name, cell) in ["encode_basestring_ascii", "encode_basestring"]
         .iter()
         .zip(FAST_ENCODE_FNS.iter())
     {
-        let Some(func) = (unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(ns, name) })
-        else {
+        let Some(func) = pyre_object::with_roots!(ns => unsafe {
+            pyre_object::dictmultiobject::w_dict_getitem_str(ns, name)
+        }) else {
             continue;
         };
         if let Some(code_fn) =

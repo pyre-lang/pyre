@@ -2242,7 +2242,7 @@ pub(crate) fn rdict_type_leaf(seg: &str) -> bool {
     leaf == "RDict" || leaf.starts_with("RDict<")
 }
 
-fn rdict_insert_or_get_leaf(segments: &[String]) -> Option<&str> {
+pub(crate) fn rdict_insert_or_get_leaf(segments: &[String]) -> Option<&str> {
     if segments.len() < 3 || !rdict_type_leaf(&segments[segments.len() - 2]) {
         return None;
     }

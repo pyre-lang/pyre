@@ -1657,7 +1657,8 @@ mod local_class {
                         }
                     }
                 };
-            if let Err(err) = result {
+            if let Err(mut err) = result {
+                let error_slot = err.pin(&roots);
                 // failed, forget w_dict and propagate the exception
                 let key = w_int_new(ident);
                 let _guard = self.state_lock.lock();
@@ -1674,6 +1675,7 @@ mod local_class {
                         (*this).last_dict = PY_NULL;
                     }
                 }
+                err.reload(&roots, error_slot);
                 return Err(err);
             }
             // ready.  `register_local_in_current_ec` allocates a weakref, so
@@ -3114,7 +3116,7 @@ crate::py_module! {
         // function/handle/daemon are positional-or-keyword; trailing defaults
         // live on `Function.defs_w` (`interp2app._getdefaults`).
         if let Some(mut function) =
-            unsafe { pyre_object::w_dict_getitem_str(ns, "start_joinable_thread") }
+            pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "start_joinable_thread") })
         {
             function = pyre_object::with_roots!(ns => {
                 crate::gateway::function_set_positional_defaults(
@@ -3129,7 +3131,7 @@ crate::py_module! {
         let extra_ns_slot = pyre_object::gc_roots::shadow_stack_len();
         ns = pyre_object::gc_roots::pin_root(ns);
         for name in ["start_new_thread", "start_new"] {
-            if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, name) } {
+            if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, name) }) {
                 function = crate::gateway::function_set_null_positional_defaults(function, 1);
                 ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
                 crate::__pyre_store!(ns, name, function);

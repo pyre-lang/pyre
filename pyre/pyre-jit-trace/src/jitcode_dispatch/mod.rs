@@ -904,7 +904,21 @@ pub struct WalkSession {
     /// Each helper also has a `w_code == 0` `InlineFrame` on `framestack`
     /// while it is walking or paused under a nested helper
     /// (`capture_resumedata` numbers that `MIFrame`).
+    ///
+    /// `walk_session_roots` visits these banks: a helper `MIFrame` is a
+    /// GC object in `pyjitpl.py` `framestack`, and `helper_live` is that
+    /// list here. `InlineRegisterBankGuard` covers the driven frame; this
+    /// list covers the yield window before `push_frame` and any helper
+    /// whose bank guard has not yet been published.
     pub(crate) helper_live: Vec<LiveFrameRegs>,
+    /// Copied from `TraceRoots` at `WalkSessionRoots` publication so the
+    /// extra-area walker can forward `RefFrontendOp._resref` without TLS.
+    pub(crate) resref_owner: majit_metainterp::FrontendResrefOwner,
+    /// Native-local Box roots (`gctransform/framework.py` `push_roots` of
+    /// operand `Box`es). Decoded CALL / residual `allboxes` copies are not
+    /// `MIFrame.registers_r`; extra-area still forwards `_resref` /
+    /// `ConstPtr` intern slots for the walk that holds them.
+    pub(crate) live_operand_boxes: Vec<OpRef>,
     /// Inlined callee levels. Parent snapshots are outermost-first, matching
     /// `Snapshot.frames`; a caller is pushed at its inline CALL and popped
     /// when the callee sub-walk returns.
@@ -1111,6 +1125,8 @@ impl Default for WalkSession {
     fn default() -> Self {
         Self {
             helper_live: Vec::new(),
+            resref_owner: majit_metainterp::FrontendResrefOwner::NONE,
+            live_operand_boxes: Vec::new(),
             framestack: Vec::new(),
             pending_helper_level: None,
             pending_portal_level: None,
@@ -1523,6 +1539,18 @@ fn live_box_concrete(ctx: &TraceCtx, op: OpRef, carried: ConcreteValue) -> Concr
             ConcreteValue::Ref(r.0 as pyre_object::PyObjectRef)
         }
         _ => carried,
+    }
+}
+
+/// `history.py` `Box.value` / `getref_base` of an extra-rooted box.
+/// `ConstPtr` re-resolves the intern table; a produced box uses `_resref`.
+/// `GcRef(0)` is the known `PY_NULL` constant, not an untracked slot.
+pub(super) fn rooted_ref_concrete(trace_ctx: &TraceCtx, opref: OpRef) -> ConcreteValue {
+    match trace_ctx.box_value(opref) {
+        Some(Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
+            ConcreteValue::Ref(r.0 as pyre_object::PyObjectRef)
+        }
+        _ => ConcreteValue::Null,
     }
 }
 
@@ -9289,7 +9317,60 @@ const FBW_REC_CA_MAX_PARAMS: usize = 8;
 /// register banks are still in scope — and read back at guard-capture time
 /// (where the walk context is the callee's, so the caller banks are gone).
 #[derive(Clone)]
-struct InlineParentFrame {
+struct InlineParentFrame(std::rc::Rc<PausedCaller>);
+
+#[derive(Clone)]
+struct PausedCaller {
+    data: InlineParentFrameData,
+    memo: majit_metainterp::recorder::ParentSnapshotMemo,
+    deferred_boxes: bool,
+    captured_boxes: std::cell::OnceCell<Result<Vec<OpRef>, DispatchError>>,
+    coordinate: std::cell::OnceCell<Option<u32>>,
+}
+
+impl From<InlineParentFrameData> for InlineParentFrame {
+    fn from(data: InlineParentFrameData) -> Self {
+        Self(std::rc::Rc::new(PausedCaller {
+            data,
+            memo: Default::default(),
+            deferred_boxes: false,
+            captured_boxes: std::cell::OnceCell::new(),
+            coordinate: std::cell::OnceCell::new(),
+        }))
+    }
+}
+
+impl std::ops::Deref for InlineParentFrame {
+    type Target = InlineParentFrameData;
+    fn deref(&self) -> &Self::Target {
+        &self.0.data
+    }
+}
+
+impl std::ops::DerefMut for InlineParentFrame {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // `MIFrame.setup` resets `parent_snapshot`. A changed/resumed
+        // image is a new pause; guards retaining the old image keep its node.
+        let paused = std::rc::Rc::make_mut(&mut self.0);
+        paused.memo.invalidate();
+        paused.deferred_boxes = false;
+        paused.captured_boxes.take();
+        paused.coordinate.take();
+        &mut paused.data
+    }
+}
+
+fn frame_ref_cells(
+    values: Vec<(usize, pyre_object::PyObjectRef)>,
+) -> Vec<(usize, std::cell::Cell<pyre_object::PyObjectRef>)> {
+    values
+        .into_iter()
+        .map(|(color, value)| (color, std::cell::Cell::new(value)))
+        .collect()
+}
+
+#[derive(Clone)]
+struct InlineParentFrameData {
     /// The caller's jitcode index (`(*JitCode).index`).
     jitcode_index: u32,
     /// Caller CALL opcode's JitCode pc. `Some` when the parent is paused in
@@ -9308,7 +9389,7 @@ struct InlineParentFrame {
     resume_pc: Option<usize>,
     /// Concrete operand-stack slots at the caller CALL, keyed by absolute
     /// `locals_cells_stack_w` index. Used only by the abort-point flush.
-    call_stack_overrides: Vec<(usize, pyre_object::PyObjectRef)>,
+    call_stack_overrides: Vec<(usize, std::cell::Cell<pyre_object::PyObjectRef>)>,
     /// Complete concrete image needed to turn this paused caller into an
     /// `MIFrame` if a force aborts in a descendant residual call.  Captured
     /// while the caller's register banks are still live; `None` is a
@@ -9564,7 +9645,7 @@ struct InlineParentBlackhole {
     /// `(register color, value)`, read out of the color-indexed
     /// `concrete_registers_r` shadow and restored into the MIFrame's
     /// color-indexed Ref bank.
-    ref_values: Vec<(usize, pyre_object::PyObjectRef)>,
+    ref_values: Vec<(usize, std::cell::Cell<pyre_object::PyObjectRef>)>,
     /// Float values have no concrete shadow bank; retain their OpRefs and
     /// resolve them at force time while the trace context is still live.
     float_values: Vec<(usize, OpRef)>,
@@ -9597,7 +9678,7 @@ enum ParentResumeCoord {
 pub(crate) fn ctor_continuation_parent_frame(instance: OpRef) -> Option<InlineParentFrame> {
     let jitcode_index = crate::ctor_continuation::jitcode_index()?;
     let resume_pc = crate::ctor_continuation::resume_pc()?;
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -9618,7 +9699,7 @@ pub(crate) fn ctor_continuation_parent_frame(instance: OpRef) -> Option<InlinePa
         // `__init__`'s result register is pending, not live, at the resume
         // pc, so `boxes` has no place for a finished `__init__`'s result.
         result_slot: CallResultSlot::Unknown,
-    })
+    }))
 }
 
 /// `descr_call`'s tail after a constructor `CALL_ASSEMBLER`: `__init__` has
@@ -9634,7 +9715,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
 ) -> Option<InlineParentFrame> {
     let jitcode_index = crate::ctor_continuation::jitcode_index()?;
     let resume_pc = crate::ctor_continuation::assembler_resume_pc()?;
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -9650,7 +9731,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }))
 }
 
 /// An operator's own tail, paused between the caller's opcode and the
@@ -9687,7 +9768,7 @@ pub(crate) fn operator_continuation_parent_frame(
         *slot = extra;
     }
     let result_slot = call_result_slot(jitcode_index as u32, resume_pc, boxes.len());
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -9706,7 +9787,7 @@ pub(crate) fn operator_continuation_parent_frame(
         frame_state: None,
         caller_py_pc: None,
         result_slot,
-    })
+    }))
 }
 
 /// RAII guard for one framestack level. Pop on drop so `?` and nested
@@ -9725,6 +9806,7 @@ pub(crate) struct WalkSessionRoots<'a> {
 
 impl<'a> WalkSessionRoots<'a> {
     pub(crate) fn new(session: &'a std::cell::RefCell<WalkSession>) -> Self {
+        session.borrow_mut().resref_owner = crate::trace::active_resref_owner();
         let area = unsafe {
             // The returned guard's borrow prevents moving/dropping the cell
             // before retirement. Collectors visit it only under mutator STW
@@ -9743,62 +9825,66 @@ impl<'a> WalkSessionRoots<'a> {
     }
 }
 
-fn walk_register_bank(bank: &RegisterBank, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    if bank.is_empty() {
-        return;
-    }
-    // Same ConstPtr walk as framestack parents (`walk_inline_parent_frame`).
-    // `_resref` is extra-area's job once `InlineRegisterBankGuard` is entered.
-    let mut values = bank.to_vec();
-    for value in &mut values {
-        value.walk_const_ptr_refs_mut(visitor);
-    }
-    for (index, value) in values.into_iter().enumerate() {
-        bank.set(index, value);
-    }
-}
-
 fn walk_paused_register_bank(
     bank: &Option<RegisterBank>,
+    owner: majit_metainterp::FrontendResrefOwner,
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     let Some(bank) = bank else {
         return;
     };
-    walk_register_bank(bank, visitor);
+    bank.walk_gc_roots(owner, visitor);
 }
 
-fn walk_live_frame_regs(live: &LiveFrameRegs, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    walk_register_bank(&live.registers_r, visitor);
-    walk_register_bank(&live.registers_i, visitor);
-    walk_register_bank(&live.registers_f, visitor);
-    frame_state::walk_live_frame_state(&live.frame_state, visitor);
+fn walk_live_frame_regs(
+    live: &LiveFrameRegs,
+    owner: majit_metainterp::FrontendResrefOwner,
+    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+) {
+    live.registers_r.walk_gc_roots(owner, visitor);
+    live.registers_i.walk_gc_roots(owner, visitor);
+    live.registers_f.walk_gc_roots(owner, visitor);
+    live.frame_state().walk_gc_roots(owner, visitor);
 }
 
 fn walk_inline_parent_frame(
     parent: &mut InlineParentFrame,
+    owner: majit_metainterp::FrontendResrefOwner,
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     // history.py ConstPtr.value remains reachable through each
     // paused frame's active boxes, including constructor tails.
-    for value in &mut parent.boxes {
-        value.walk_const_ptr_refs_mut(visitor);
+    // OpRefs retain box/ConstPtr identities. Forward their owners, without
+    // copying a shared paused image during the collector's walk.
+    let walk_boxes = |boxes: &[OpRef], visitor: &mut dyn FnMut(&mut majit_ir::GcRef)| {
+        for &value in boxes {
+            let mut forwarded = value;
+            walk_frontend_box(&mut forwarded, owner, visitor);
+            debug_assert_eq!(value, forwarded);
+        }
+    };
+    walk_boxes(&parent.boxes, visitor);
+    if let Some(Ok(boxes)) = parent.0.captured_boxes.get() {
+        walk_boxes(boxes, visitor);
     }
-    for (_, value) in &mut parent.call_stack_overrides {
-        let mut root = majit_ir::GcRef(*value as usize);
+    for (_, value) in &parent.call_stack_overrides {
+        let mut root = majit_ir::GcRef(value.get() as usize);
         visitor(&mut root);
-        *value = root.0 as pyre_object::PyObjectRef;
+        value.set(root.0 as pyre_object::PyObjectRef);
     }
     // `MIFrame.registers_*` on a bridge root hold ConstPtr boxes,
     // including nulls. Forward those slots in place.
-    walk_paused_register_bank(&parent.registers_r, visitor);
-    walk_paused_register_bank(&parent.registers_i, visitor);
-    walk_paused_register_bank(&parent.registers_f, visitor);
-    if let Some(blackhole) = parent.blackhole.as_mut() {
-        for (_, value) in &mut std::rc::Rc::make_mut(blackhole).ref_values {
-            let mut root = majit_ir::GcRef(*value as usize);
+    walk_paused_register_bank(&parent.registers_r, owner, visitor);
+    walk_paused_register_bank(&parent.registers_i, owner, visitor);
+    walk_paused_register_bank(&parent.registers_f, owner, visitor);
+    if let Some(state) = parent.frame_state.as_ref() {
+        state.walk_gc_roots(owner, visitor);
+    }
+    if let Some(blackhole) = parent.blackhole.as_ref() {
+        for (_, value) in &blackhole.ref_values {
+            let mut root = majit_ir::GcRef(value.get() as usize);
             visitor(&mut root);
-            *value = root.0 as pyre_object::PyObjectRef;
+            value.set(root.0 as pyre_object::PyObjectRef);
         }
     }
 }
@@ -9808,6 +9894,11 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
     let mut session = cell
         .try_borrow_mut()
         .expect("WalkSession borrow held across collection");
+    let owner = session.resref_owner;
+    // `heapcache.py CacheEntry` retains Box objects outside the native
+    // `MIFrame` banks published below. Its keys and values keep their
+    // `RefFrontendOp._resref` fields reachable for the whole walk.
+    owner.forward_heapcache(visitor);
     let walk_ptr = |ptr: &mut pyre_object::PyObjectRef,
                     visitor: &mut dyn FnMut(&mut majit_ir::GcRef)| {
         let mut root = majit_ir::GcRef(*ptr as usize);
@@ -9816,23 +9907,24 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
     };
     // MetaInterp.last_exc_value and blackhole.py tmpreg_r are owner fields,
     // not merely roots when an inline frame happens to be on the stack.
+    // `history.py` `RefFrontendOp._resref` is forwarded through `owner`.
     if let Some(value) = session.last_exc_value.as_mut() {
-        value.walk_const_ptr_refs_mut(visitor);
+        walk_frontend_box(value, owner, visitor);
     }
     if let ConcreteValue::Ref(value) = &mut session.last_exc_value_concrete {
         walk_ptr(value, visitor);
         unsafe { pyre_interpreter::eval::walk_raw_exception_roots(*value, visitor) };
     }
     if let Some(seed) = session.carrier_raise_seed.as_mut() {
-        seed.exc.walk_const_ptr_refs_mut(visitor);
+        walk_frontend_box(&mut seed.exc, owner, visitor);
         if let ConcreteValue::Ref(value) = &mut seed.exc_concrete {
             walk_ptr(value, visitor);
             unsafe { pyre_interpreter::eval::walk_raw_exception_roots(*value, visitor) };
         }
     }
-    session.tmpreg_r.walk_const_ptr_refs_mut(visitor);
+    walk_frontend_box(&mut session.tmpreg_r, owner, visitor);
     if let Some((value, _)) = session.finish_payload.as_mut() {
-        value.walk_const_ptr_refs_mut(visitor);
+        walk_frontend_box(value, owner, visitor);
     }
     if let ConcreteValue::Ref(value) = &mut session.tmpreg_r_concrete {
         walk_ptr(value, visitor);
@@ -9843,24 +9935,24 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
         session.recording_frame_ptr = root.0;
     }
     for value in &mut session.snapshot_active {
-        value.walk_const_ptr_refs_mut(visitor);
+        walk_frontend_box(value, owner, visitor);
     }
     for tagged in &mut session.snapshot_vable {
         if let majit_metainterp::recorder::SnapshotTagged::Box(op, _) = tagged {
-            op.walk_const_ptr_refs_mut(visitor);
+            walk_frontend_box(op, owner, visitor);
         }
     }
     for tagged in &mut session.snapshot_vref {
         if let majit_metainterp::recorder::SnapshotTagged::Box(op, _) = tagged {
-            op.walk_const_ptr_refs_mut(visitor);
+            walk_frontend_box(op, owner, visitor);
         }
     }
     for (_, value) in &mut session.snapshot_stack_sync {
-        value.walk_const_ptr_refs_mut(visitor);
+        walk_frontend_box(value, owner, visitor);
     }
     for (_, old) in &mut session.snapshot_saved_shadow {
         if let Some(value) = old {
-            value.walk_const_ptr_refs_mut(visitor);
+            walk_frontend_box(value, owner, visitor);
         }
     }
     for frame in session.framestack.iter_mut() {
@@ -9882,12 +9974,12 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
             HelperCallEntry::Unavailable | HelperCallEntry::CallerBoundary => None,
         };
         for parent in frame.parents.iter_mut().chain(call_entry) {
-            walk_inline_parent_frame(parent, visitor);
+            walk_inline_parent_frame(parent, owner, visitor);
         }
         // `bind_paused_caller_regs` parks the caller's banks here while a
         // nested helper walks. Same unpublished-window rule as `helper_live`.
         if let Some(live) = frame.live.as_ref() {
-            walk_live_frame_regs(live, visitor);
+            walk_live_frame_regs(live, owner, visitor);
         }
     }
     if let Some(level) = session.pending_helper_level.as_mut() {
@@ -9896,12 +9988,12 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
             HelperCallEntry::Unavailable | HelperCallEntry::CallerBoundary => None,
         };
         for parent in level.parents.iter_mut().chain(call_entry) {
-            walk_inline_parent_frame(parent, visitor);
+            walk_inline_parent_frame(parent, owner, visitor);
         }
     }
     if let Some(level) = session.pending_portal_level.as_mut() {
         for parent in level.parents.iter_mut() {
-            walk_inline_parent_frame(parent, visitor);
+            walk_inline_parent_frame(parent, owner, visitor);
         }
         if level.w_code != 0 {
             let mut root = majit_ir::GcRef(level.w_code);
@@ -9915,14 +10007,17 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
         }
     }
     if let Some(parent) = session.helper_outer_call_parent.as_mut() {
-        walk_inline_parent_frame(parent, visitor);
+        walk_inline_parent_frame(parent, owner, visitor);
     }
-    // Helper `MIFrame` banks sit in `helper_live` from `push_helper_live`
-    // until `InlineRegisterBankGuard` in `SubWalkDriver::push_frame`. That
-    // window is not extra-area-published, so walk them here the way
-    // framestack parents are walked (`pyjitpl.py` `MIFrame.registers_r`).
+    // `pyjitpl.py` `MetaInterp.framestack` traces each helper `MIFrame`
+    // (`registers_r` is a GC field). `helper_live` is that list; walk it
+    // even when `InlineRegisterBankGuard` has not yet published the driven
+    // frame (`enter_helper_level` before `push_frame`).
     for live in &session.helper_live {
-        walk_live_frame_regs(live, visitor);
+        walk_live_frame_regs(live, owner, visitor);
+    }
+    for value in &mut session.live_operand_boxes {
+        walk_frontend_box(value, owner, visitor);
     }
 }
 
@@ -17366,18 +17461,20 @@ fn handle<Sym: WalkSym>(
                     return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
                 }
             };
-            let alloc_pin = match concrete {
-                Some(Value::Ref(r)) if r.0 != 0 && majit_gc::gc_owns_object(r.0) => {
-                    Some(majit_gc::shadow_stack::OwnerRootGuard::new(r))
+            // `execute_new_with_vtable` returns a translated GC local. Publish
+            // it before any ownership query or Trace append can collect.
+            let alloc_roots = pyre_object::gc_roots::push_roots();
+            let alloc_slot = match concrete {
+                Some(Value::Ref(r)) if r.0 != 0 => {
+                    Some(alloc_roots.pin_roots(&[r.0 as pyre_object::PyObjectRef]))
                 }
                 _ => None,
             };
             // `bh_new_with_vtable` writes both header words when the backend
             // has a class-word offset, so this arm does not store `w_class`
             // again.
-            let concrete = alloc_pin
-                .as_ref()
-                .map(|pin| Value::Ref(pin.get()))
+            let concrete = alloc_slot
+                .map(|slot| Value::Ref(majit_ir::GcRef(alloc_roots.get(slot) as usize)))
                 .or(concrete);
             // pyjitpl.py `execute_new_with_vtable` →
             // `execute_and_record(rop.NEW_WITH_VTABLE, descr)`. Same pin as
@@ -17502,10 +17599,8 @@ fn handle<Sym: WalkSym>(
                     && let Some(block) = heapcache_ops::materialize_cleared_struct_gcarray(
                         n as usize, tid, item_size, items_base,
                     )
-                    && ctx.trace_ctx.try_set_opref_concrete(
-                        resbox,
-                        majit_ir::Value::Ref(majit_ir::GcRef(block as usize)),
-                    )
+                    && let Some(block) =
+                        heapcache_ops::publish_materialized_array(ctx.trace_ctx, resbox, block)
                 {
                     concrete = ConcreteValue::Ref(block as pyre_object::PyObjectRef);
                 }
@@ -17577,13 +17672,10 @@ fn handle<Sym: WalkSym>(
                     } else {
                         None
                     };
-                    if let Some(block) = block {
-                        if ctx.trace_ctx.try_set_opref_concrete(
-                            resbox,
-                            majit_ir::Value::Ref(majit_ir::GcRef(block as usize)),
-                        ) {
-                            concrete = ConcreteValue::Ref(block as pyre_object::PyObjectRef);
-                        }
+                    if let Some(block) = block.and_then(|block| {
+                        heapcache_ops::publish_materialized_array(ctx.trace_ctx, resbox, block)
+                    }) {
+                        concrete = ConcreteValue::Ref(block as pyre_object::PyObjectRef);
                     }
                 }
             }
@@ -17610,7 +17702,7 @@ fn handle<Sym: WalkSym>(
             // `goto_if_not/iL` reading the dst slot wouldn't see the
             // concrete and would surface `GotoIfNotValueNotConcrete`
             // even when the source had a known concrete (e.g. a
-            // constant Int seeded by `allocate_callee_register_banks`).
+            // constant Int seeded by `copy_constants`).
             let src_val = read_int_reg(code, op, 0, ctx)?;
             let src_concrete = if src_val.is_none() {
                 ConcreteValue::Null

@@ -351,6 +351,19 @@ pub(crate) fn slice_repr_decline(graph: &FunctionGraph) -> Option<&'static str> 
     .find(|reason| graph.notes.iter().any(|note| note == reason))
 }
 
+/// The note for which `look_inside_graph` refuses `graph` whatever calls it:
+/// the compiled body has to run. A caller's own policy check comes before the
+/// marked callees are spliced into it, so such a graph is not inlined either.
+pub(crate) fn compiled_body_decline(graph: &FunctionGraph) -> Option<&'static str> {
+    [
+        crate::decline::UNLOWERED_USER_DROP,
+        crate::decline::ESCAPING_GC_FIELD_ADDRESS,
+    ]
+    .into_iter()
+    .find(|reason| graph.notes.iter().any(|note| note == reason))
+    .or_else(|| slice_repr_decline(graph))
+}
+
 fn record_look_inside_decline(reason: &'static str, graph: &FunctionGraph) {
     if crate::decline::enabled() {
         crate::decline::record(

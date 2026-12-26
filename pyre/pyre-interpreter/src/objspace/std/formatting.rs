@@ -887,13 +887,14 @@ unsafe fn spec_format_bytes(
                 {
                     return Ok(spec.format_bytes(&data));
                 }
+                let got = pyre_object::with_roots!(site_key => type_t(obj));
                 return Err(format_site_error(
                     site_key,
                     site_idx,
                     PyErrorKind::TypeError,
                     crate::display::wtf8_format!(
                         "%b requires a bytes-like object, or an object that implements __bytes__, not ",
-                        type_t(obj)
+                        got
                     ),
                 ));
             };
@@ -927,6 +928,7 @@ unsafe fn spec_format_bytes(
             let obj_slot = roots.pin_roots(&[obj, site_key]);
             let value = crate::baseobjspace::float_w(roots.get(obj_slot)).map_err(|e| {
                 if e.kind == PyErrorKind::TypeError {
+                    let got = type_t(roots.get(obj_slot));
                     format_site_error(
                         roots.get(obj_slot + 1),
                         site_idx,
@@ -936,7 +938,7 @@ unsafe fn spec_format_bytes(
                                 "%{} requires a real number, not ",
                                 spec.format_type.to_char()
                             ),
-                            type_t(roots.get(obj_slot))
+                            got
                         ),
                     )
                 } else {
@@ -1041,13 +1043,14 @@ unsafe fn bytes_char_arg(
             pyre_object::with_roots!(site_key => crate::baseobjspace::space_index(obj))?,
         )
     } else {
+        let got = pyre_object::with_roots!(site_key => type_t(obj));
         return Err(format_site_error(
             site_key,
             site_idx,
             PyErrorKind::TypeError,
             crate::display::wtf8_format!(
                 "%c requires an integer in range(256) or a single byte, not ",
-                type_t(obj)
+                got
             ),
         ));
     };
@@ -1121,6 +1124,7 @@ unsafe fn spec_format_string(
             let obj_slot = roots.pin_roots(&[obj, site_key]);
             let value = crate::baseobjspace::float_w(roots.get(obj_slot)).map_err(|e| {
                 if e.kind == PyErrorKind::TypeError {
+                    let got = type_t(roots.get(obj_slot));
                     format_site_error(
                         roots.get(obj_slot + 1),
                         site_idx,
@@ -1130,7 +1134,7 @@ unsafe fn spec_format_string(
                                 "%{} requires a real number, not ",
                                 spec.format_type.to_char()
                             ),
-                            type_t(roots.get(obj_slot))
+                            got
                         ),
                     )
                 } else {
@@ -1245,17 +1249,18 @@ unsafe fn number_arg_integer(
 unsafe fn number_type_error(
     spec: &CFormatSpec,
     obj: PyObjectRef,
-    site_key: PyObjectRef,
+    mut site_key: PyObjectRef,
     site_idx: Option<usize>,
     what: &str,
 ) -> PyError {
+    let got = pyre_object::with_roots!(site_key => type_t(obj));
     format_site_error(
         site_key,
         site_idx,
         PyErrorKind::TypeError,
         crate::display::wtf8_format!(
             format!("%{} requires {what}, not ", spec.format_type.to_char()),
-            type_t(obj)
+            got
         ),
     )
 }
@@ -1290,13 +1295,14 @@ unsafe fn char_arg(
             pyre_object::with_roots!(site_key => crate::baseobjspace::space_index(obj))?,
         )
     } else {
+        let got = pyre_object::with_roots!(site_key => type_t(obj));
         return Err(format_site_error(
             site_key,
             site_idx,
             PyErrorKind::TypeError,
             crate::display::wtf8_format!(
                 "%c requires an integer or a unicode character, not ",
-                type_t(obj)
+                got
             ),
         ));
     };

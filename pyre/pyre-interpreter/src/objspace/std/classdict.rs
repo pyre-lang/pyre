@@ -6,7 +6,7 @@
 
 use crate::PyError;
 use crate::baseobjspace::{ObjSpace, SpaceCacheClass, SpaceCacheInstance, SpaceHandle};
-use pyre_object::dictmultiobject::{DictStrategy, DictStrategyRef, StrategyKind};
+use pyre_object::dictmultiobject::{DictStrategy, DictStrategyMethods, StrategyKind};
 use pyre_object::*;
 use rustpython_wtf8::Wtf8;
 use std::sync::Arc;
@@ -14,35 +14,84 @@ use std::sync::Arc;
 /// `classdict.py ClassDictStrategy`.
 ///
 /// `InternalSpaceCache._build` constructs one per space
-/// (`callable(self.space)`). The immortal holder is this instance's
+/// (`callable(self.space)`). The instance is the dict's
 /// `W_DictObject.dstrategy` (`typeobject.py W_TypeObject.getdict`).
-#[majit_macros::jit_immutable_fields("holder")]
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("space")]
 pub struct ClassDictStrategy {
+    pub base: DictStrategy,
     /// DictStrategy.__init__ `self.space`.
-    #[expect(dead_code, reason = "DictStrategy.__init__ self.space")]
+    // InstanceRepr publishes the immutable space field.
     space: SpaceHandle,
-    holder: &'static DictStrategyRef,
 }
 
 impl ClassDictStrategy {
-    pub fn new(space: SpaceHandle) -> Self {
-        Self {
+    /// The process-wide space is prebuilt, and so is its strategy. An isolated
+    /// space builds an ordinary collected object: its destructor drops
+    /// `space`. The address is stable, so a reference stays valid while the
+    /// instance is reachable from [`ClassDictStrategyCache::walk_roots`] or
+    /// from a dict's `dstrategy`.
+    fn new(space: SpaceHandle) -> &'static Self {
+        let prebuilt = matches!(space, SpaceHandle::ProcessWide);
+        let instance = Self {
+            base: DictStrategy::new(&class_dict_class::VTABLE),
             space,
-            holder: pyre_object::dictmultiobject::alloc_prebuilt_dict_strategy_ref(
-                StrategyKind::Class,
-                unsafe { &*DYN_IMPL_ClassDictStrategySlot_canonical_dyn(&CLASS_DICT_SLOT) },
-            ),
+        };
+        let strategy = if prebuilt {
+            pyre_object::lltype::malloc_typed_immortal(instance)
+        } else {
+            let strategy = pyre_object::lltype::malloc_typed_young_nonmoving(instance);
+            // `InternalSpaceCache.content` is a prebuilt-family structure and
+            // `Cache.getorbuild` publishes this young object into it with no
+            // collection point in between.
+            pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+            strategy
+        };
+        unsafe { strategy.as_ref() }.expect("ClassDictStrategy allocation failed")
+    }
+
+    /// Instance prefix this space's class dicts store in `W_DictObject.dstrategy`.
+    #[inline(always)]
+    pub fn strategy_ref(&'static self) -> &'static DictStrategy {
+        &self.base
+    }
+}
+
+/// Native `Cache.getorbuild` ownership. Dicts retain `strategy`, never this Arc.
+/// The cache owner keeps isolated spaces alive; the instance holds the
+/// construction-time weak space handle so `ObjSpace.finish` can release it.
+/// `strategy` is a root while the space publishes this cache: `finish` ends
+/// that for an isolated space, and the instance then lives as long as its dicts.
+#[majit_macros::jit_immutable_fields("strategy")]
+pub struct ClassDictStrategyCache {
+    #[expect(
+        dead_code,
+        reason = "Cache.getorbuild owns the isolated space lifetime"
+    )]
+    space: SpaceHandle,
+    strategy: &'static ClassDictStrategy,
+}
+
+#[expect(non_upper_case_globals, reason = "rclass getgcflavor marker")]
+pub const _alloc_flavor_ClassDictStrategyCache: &str = "raw";
+
+impl ClassDictStrategyCache {
+    pub fn new(space: SpaceHandle, owner: SpaceHandle) -> Self {
+        Self {
+            space: owner,
+            strategy: ClassDictStrategy::new(space),
         }
     }
-
-    /// Holder this space's class dicts store in `W_DictObject.dstrategy`.
-    #[inline(always)]
-    pub fn strategy_ref(&self) -> &'static DictStrategyRef {
-        self.holder
+    pub fn strategy_ref(&self) -> &'static DictStrategy {
+        self.strategy.strategy_ref()
     }
-
-    /// The holder is immortal (`malloc_typed_immortal`) and has no young refs.
-    pub fn walk_roots(&self, _forward: &mut dyn FnMut(&mut PyObjectRef)) {}
+    /// `strategy` never moves, so the visited word is a copy.
+    pub fn walk_roots(&self, forward: &mut dyn FnMut(&mut PyObjectRef)) {
+        let strategy = std::ptr::from_ref(self.strategy) as PyObjectRef;
+        let mut slot = strategy;
+        forward(&mut slot);
+        debug_assert!(std::ptr::eq(slot, strategy));
+    }
 }
 
 /// `baseobjspace.py ObjSpace.fromcache` / `cache.py Cache.getorbuild`.
@@ -50,7 +99,7 @@ impl ClassDictStrategy {
 /// `direct_call`s this with a constant `ClassDictStrategy` key
 /// (`specialize.py` `all_values`).
 #[inline(never)]
-fn class_dict_strategy_from_space(space: &ObjSpace) -> Arc<ClassDictStrategy> {
+fn class_dict_strategy_from_space(space: &ObjSpace) -> Arc<ClassDictStrategyCache> {
     match space.fromcache(SpaceCacheClass::ClassDictStrategy) {
         SpaceCacheInstance::ClassDictStrategy(strategy) => strategy,
         SpaceCacheInstance::SysState(_) | SpaceCacheInstance::AppReCache(_) => {
@@ -62,24 +111,18 @@ fn class_dict_strategy_from_space(space: &ObjSpace) -> Arc<ClassDictStrategy> {
 /// The PREBUILT space's `fromcache(ClassDictStrategy)` holder.
 ///
 /// JIT/GC bind and stamp this address (`jit_static_ref_addrs`,
-/// `stamp_prebuilt_dict_strategy_ref`). `Cache.getorbuild` specialize:memo
+/// `stamp_prebuilt_dict_strategy`). `Cache.getorbuild` specialize:memo
 /// folds `space.fromcache(X)` for the prebuilt space to this constant.
 #[inline(always)]
-pub fn class_dict_strategy_ref() -> &'static DictStrategyRef {
+pub fn class_dict_strategy_ref() -> &'static DictStrategy {
     class_dict_strategy_from_space(crate::baseobjspace::object_space()).strategy_ref()
 }
 
-/// Trait-object implementation stored in the fromcache holder's `imp`.
-/// `W_DictObject.dstrategy` points at the holder.
-struct ClassDictStrategySlot;
+// `ClassDictStrategy` dispatch uses the instance's class word.
+pyre_object::dict_strategy_class!(class_dict_class, ClassDictStrategy);
 
-pyre_object::register_dyn_impl_vtable!(
-    DYN_IMPL_ClassDictStrategySlot,
-    ClassDictStrategySlot,
-    DictStrategy
-);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for ClassDictStrategySlot {
+impl DictStrategyMethods for ClassDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Class
     }
@@ -283,7 +326,7 @@ impl DictStrategy for ClassDictStrategySlot {
     }
 
     unsafe fn clear(&self, w_dict: PyObjectRef) {
-        let w_type = unerase(w_dict);
+        let mut w_type = unerase(w_dict);
         if !pyre_object::w_type_is_heaptype(w_type) {
             crate::call::set_call_error(PyError::type_error(format!(
                 "can't clear dictionary of type '{}'",
@@ -293,7 +336,8 @@ impl DictStrategy for ClassDictStrategySlot {
         }
         let ns = type_namespace(w_type);
         if !ns.is_null() {
-            pyre_object::dictmultiobject::w_dict_get_strategy(ns).clear(ns);
+            pyre_object::with_roots!(w_type =>
+                pyre_object::dictmultiobject::w_dict_get_strategy(ns).clear(ns));
         }
         crate::baseobjspace::mutated_absent(w_type);
     }
@@ -313,7 +357,7 @@ impl DictStrategy for ClassDictStrategySlot {
     }
 }
 
-impl ClassDictStrategySlot {
+impl ClassDictStrategy {
     unsafe fn getitem_wtf8(&self, w_dict: PyObjectRef, key: &Wtf8) -> PyObjectRef {
         let w_type = unerase(w_dict);
         let Some(w_value) = crate::type_dict_lookup_wtf8(w_type, key) else {
@@ -331,8 +375,6 @@ impl ClassDictStrategySlot {
         }
     }
 }
-
-static CLASS_DICT_SLOT: ClassDictStrategySlot = ClassDictStrategySlot;
 
 /// rerased unerase (`classdict.py`): `dstorage` is the type.
 unsafe fn unerase(w_dict: PyObjectRef) -> PyObjectRef {
@@ -580,7 +622,6 @@ mod tests {
     use crate::baseobjspace::ObjSpace;
     use indexmap::IndexMap;
     use pyre_object::typedef::{TypeDef, TypeDefValue};
-    use std::sync::Arc;
 
     fn sk(s: &str) -> *mut pyre_object::unicodeobject::Utf8Str {
         pyre_object::unicodeobject::prebuilt_str_storage(s)
@@ -649,9 +690,13 @@ mod tests {
                 pyre_object::w_dict_get_strategy(w_dict).strategy_kind(),
                 StrategyKind::Class
             );
-            assert!(!CLASS_DICT_SLOT.getitem_str(w_dict, sk("append")).is_null());
+            assert!(
+                !class_dict_strategy_ref()
+                    .getitem_str(w_dict, sk("append"))
+                    .is_null()
+            );
             let before = pyre_object::w_type_get_version_tag(list_type);
-            CLASS_DICT_SLOT.setitem_str(w_dict, sk("append"), pyre_object::w_int_new(1));
+            class_dict_strategy_ref().setitem_str(w_dict, sk("append"), pyre_object::w_int_new(1));
             assert!(crate::call::take_call_error().is_some());
             assert_eq!(pyre_object::w_type_get_version_tag(list_type), before);
         }
@@ -671,10 +716,10 @@ mod tests {
             pyre_object::w_type_set_heaptype(w_type, true);
             let w_dict = class_dict_for_type(w_type);
             let before = pyre_object::w_type_get_version_tag(w_type);
-            CLASS_DICT_SLOT.setitem_str(w_dict, sk("attr"), pyre_object::w_int_new(7));
+            class_dict_strategy_ref().setitem_str(w_dict, sk("attr"), pyre_object::w_int_new(7));
             assert!(crate::call::take_call_error().is_none());
             assert_eq!(
-                CLASS_DICT_SLOT.getitem_str(w_dict, sk("attr")),
+                class_dict_strategy_ref().getitem_str(w_dict, sk("attr")),
                 crate::type_dict_lookup(w_type, "attr").unwrap()
             );
             assert_ne!(pyre_object::w_type_get_version_tag(w_type), before);
@@ -693,17 +738,17 @@ mod tests {
             let mut name = rustpython_wtf8::Wtf8Buf::new();
             name.push(rustpython_wtf8::CodePoint::from_u32(0xDCFF).unwrap());
             let w_name = pyre_object::w_str_from_wtf8(name);
-            CLASS_DICT_SLOT.setitem(w_dict, w_name, pyre_object::w_int_new(1));
+            class_dict_strategy_ref().setitem(w_dict, w_name, pyre_object::w_int_new(1));
             assert!(crate::call::take_call_error().is_none());
             assert_eq!(
-                pyre_object::w_int_get_value(CLASS_DICT_SLOT.getitem(w_dict, w_name)),
+                pyre_object::w_int_get_value(class_dict_strategy_ref().getitem(w_dict, w_name)),
                 1
             );
             let ns = type_namespace(w_type);
             pyre_object::w_dict_store(ns, pyre_object::w_int_new(1), pyre_object::w_int_new(2));
             assert_eq!(
                 pyre_object::w_int_get_value(
-                    CLASS_DICT_SLOT.getitem(w_dict, pyre_object::w_int_new(1))
+                    class_dict_strategy_ref().getitem(w_dict, pyre_object::w_int_new(1))
                 ),
                 2
             );
@@ -723,9 +768,13 @@ mod tests {
             let mut i = 0;
             while i < N {
                 let name = format!("a{i}");
-                CLASS_DICT_SLOT.setitem_str(w_dict, sk(&name), pyre_object::w_int_new(0));
+                class_dict_strategy_ref().setitem_str(w_dict, sk(&name), pyre_object::w_int_new(0));
                 assert!(crate::call::take_call_error().is_none());
-                CLASS_DICT_SLOT.setitem_str(w_dict, sk(&name), pyre_object::w_int_new(i + 1));
+                class_dict_strategy_ref().setitem_str(
+                    w_dict,
+                    sk(&name),
+                    pyre_object::w_int_new(i + 1),
+                );
                 assert!(crate::call::take_call_error().is_none());
                 i += 1;
             }
@@ -740,7 +789,7 @@ mod tests {
                 i += 1;
             }
             assert!(cells > 0, "expected IntMutableCell values in the namespace");
-            let values = CLASS_DICT_SLOT.values(w_dict);
+            let values = class_dict_strategy_ref().values(w_dict);
             i = 0;
             while i < N {
                 let mut found = false;
@@ -757,7 +806,7 @@ mod tests {
                 assert!(found, "missing unwrapped int {}", i + 1);
                 i += 1;
             }
-            let items = CLASS_DICT_SLOT.items(w_dict);
+            let items = class_dict_strategy_ref().items(w_dict);
             i = 0;
             while i < N {
                 let want = format!("a{i}");

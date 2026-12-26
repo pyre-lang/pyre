@@ -993,13 +993,13 @@ fn errcheck_deleter(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interprete
 /// does; deleting one that was never set is not an error.
 #[pyre_macros::gc_roots]
 fn instance_del(obj: PyObjectRef, key: &str) {
-    let d = pyre_interpreter::baseobjspace::getdict_native(obj);
+    let mut d = pyre_interpreter::baseobjspace::getdict_native(obj);
     if d.is_null() {
         return;
     }
     unsafe {
-        pyre_object::dictmultiobject::w_dict_delitem_str(d, key);
-        drop_settled(d);
+        pyre_object::with_roots!(d => pyre_object::dictmultiobject::w_dict_delitem_str(d, key));
+        pyre_object::with_roots!(d => drop_settled(d));
         clear_prepared_in_dict(d);
     }
 }
@@ -2547,14 +2547,18 @@ fn get_arg(
         *index += 1;
         return Ok(value);
     }
+    let has_defval = defval.is_some();
+    let mut w_defval = defval.unwrap_or(pyre_object::PY_NULL);
     if let (Some(kwargs), Some(name)) = (kwargs, name)
-        && let Some(value) = unsafe { pyre_object::w_dict_getitem_str(kwargs, name) }
+        && let Some(value) = pyre_object::with_roots!(w_defval => unsafe {
+            pyre_object::w_dict_getitem_str(kwargs, name)
+        })
     {
         *index += 1;
         return Ok(value);
     }
-    if let Some(defval) = defval {
-        return Ok(defval);
+    if has_defval {
+        return Ok(w_defval);
     }
     Err(match name {
         Some(name) => {

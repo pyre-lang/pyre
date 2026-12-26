@@ -739,7 +739,7 @@ impl SpaceCacheClass {
     /// (`jit_static_ref_addrs`, `static_key_matches`).
     pub fn jit_ref_name(self) -> &'static str {
         match self {
-            Self::ClassDictStrategy => "objspace::std::classdict::ClassDictStrategy",
+            Self::ClassDictStrategy => "objspace::std::classdict::ClassDictStrategyCache",
             Self::SysState => "module::sys::state::SysState",
             Self::AppReCache => "module::_sre::interp_sre::AppReCache",
         }
@@ -762,7 +762,7 @@ impl SpaceCacheClass {
 
 #[derive(Clone)]
 pub enum SpaceCacheInstance {
-    ClassDictStrategy(std::sync::Arc<crate::objspace::std::classdict::ClassDictStrategy>),
+    ClassDictStrategy(std::sync::Arc<crate::objspace::std::classdict::ClassDictStrategyCache>),
     SysState(std::sync::Arc<crate::module::sys::state::SysState>),
     AppReCache(std::sync::Arc<crate::module::_sre::interp_sre::AppReCache>),
 }
@@ -782,12 +782,10 @@ impl SpaceCacheInstance {
     /// enumerates on the live fromcache object (`classdesc.py`).
     pub fn immortal_ptr_fields(&self) -> Vec<(&'static str, i64)> {
         match self {
-            Self::ClassDictStrategy(cache) => {
-                vec![(
-                    "objspace::std::classdict::ClassDictStrategy::holder",
-                    cache.strategy_ref() as *const _ as i64,
-                )]
-            }
+            Self::ClassDictStrategy(cache) => vec![(
+                "objspace::std::classdict::ClassDictStrategyCache::strategy",
+                cache.strategy_ref() as *const _ as i64,
+            )],
             Self::SysState(_) => Vec::new(),
             Self::AppReCache(cache) => vec![
                 (
@@ -877,7 +875,10 @@ impl SpaceCallable<SpaceHandle> for SpaceCacheClass {
         // `ObjSpace -> cache -> ObjSpace` would be an `Arc` self-cycle.
         Ok(match self {
             Self::ClassDictStrategy => SpaceCacheInstance::ClassDictStrategy(std::sync::Arc::new(
-                crate::objspace::std::classdict::ClassDictStrategy::new(space.retain()),
+                crate::objspace::std::classdict::ClassDictStrategyCache::new(
+                    space.clone(),
+                    space.retain(),
+                ),
             )),
             Self::SysState => SpaceCacheInstance::SysState(std::sync::Arc::new(
                 crate::module::sys::state::SysState::new(space.retain()),
@@ -2757,10 +2758,12 @@ pub fn get_awaitable_iter(w_obj: PyObjectRef, context: u32) -> PyResult {
         || crate::typedef::r#type(w_res)
             .is_some_and(|w_type| unsafe { lookup_in_type(w_type.as_ptr(), "__next__") }.is_some());
     if !has_next {
+        // Named first: `w_res` is not on the root stack, and naming the
+        // awaitable can collect.
+        let received = unsafe { object_percent_t(w_res) };
         return Err(PyError::type_error(format!(
-            "{}.__await__() must return an iterator, not {}",
+            "{}.__await__() must return an iterator, not {received}",
             awaitable_name(),
-            unsafe { object_percent_t(w_res) },
         )));
     }
     Ok(w_res)
@@ -7637,7 +7640,9 @@ pub fn getdict_native(obj: PyObjectRef) -> PyObjectRef {
 pub(crate) unsafe fn stopiteration_value(mut obj: PyObjectRef) -> PyObjectRef {
     let w_dict = pyre_object::with_roots!(obj => getdict_backing_native(obj));
     if !w_dict.is_null()
-        && let Some(value) = unsafe { pyre_object::w_dict_getitem_str(w_dict, "value") }
+        && let Some(value) = pyre_object::with_roots!(obj => unsafe {
+            pyre_object::w_dict_getitem_str(w_dict, "value")
+        })
     {
         return value;
     }
@@ -18034,7 +18039,9 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
     // Instance/general: remove from the instance dict.
     let w_dict = pyre_object::with_roots!(obj, w_descr_obj => getdict_backing(obj))?;
     if !w_dict.is_null() {
-        let removed = unsafe { pyre_object::w_dict_delitem_str(w_dict, name) };
+        let removed = pyre_object::with_roots!(obj, w_descr_obj => unsafe {
+            pyre_object::w_dict_delitem_str(w_dict, name)
+        });
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }

@@ -654,8 +654,11 @@ pub(crate) extern "C" fn unicode_dict_getitem_str_word(
     majit_ir::icf_identity!("jit_fnaddr::unicode_dict_getitem_str_word");
     let w_dict = w_dict as usize as pyre_object::PyObjectRef;
     let key = key as usize as *mut pyre_object::unicodeobject::Utf8Str;
-    use pyre_object::dictmultiobject::DictStrategy;
-    unsafe { pyre_object::UNICODE_DICT_STRATEGY.getitem_str(w_dict, key) as usize as i64 }
+    use pyre_object::dictmultiobject::DictStrategyMethods;
+    unsafe {
+        pyre_object::dictmultiobject::UnicodeDictStrategy::cached().getitem_str(w_dict, key)
+            as usize as i64
+    }
 }
 
 /// Word-ABI residual for `UnicodeDictStrategy.getitem_str_hashed`.
@@ -669,9 +672,10 @@ pub(crate) extern "C" fn unicode_dict_getitem_str_hashed_word(
     majit_ir::icf_identity!("jit_fnaddr::unicode_dict_getitem_str_hashed_word");
     let w_dict = w_dict as usize as pyre_object::PyObjectRef;
     let key = key as usize as *mut pyre_object::unicodeobject::Utf8Str;
-    use pyre_object::dictmultiobject::DictStrategy;
+    use pyre_object::dictmultiobject::DictStrategyMethods;
     unsafe {
-        pyre_object::UNICODE_DICT_STRATEGY.getitem_str_hashed(w_dict, key, hash) as usize as i64
+        pyre_object::dictmultiobject::UnicodeDictStrategy::cached()
+            .getitem_str_hashed(w_dict, key, hash) as usize as i64
     }
 }
 
@@ -685,8 +689,11 @@ pub(crate) extern "C" fn object_dict_getitem_str_word(
     majit_ir::icf_identity!("jit_fnaddr::object_dict_getitem_str_word");
     let w_dict = w_dict as usize as pyre_object::PyObjectRef;
     let key = key as usize as *mut pyre_object::unicodeobject::Utf8Str;
-    use pyre_object::dictmultiobject::DictStrategy;
-    unsafe { pyre_object::OBJECT_DICT_STRATEGY.getitem_str(w_dict, key) as usize as i64 }
+    use pyre_object::dictmultiobject::DictStrategyMethods;
+    unsafe {
+        pyre_object::dictmultiobject::ObjectDictStrategy::cached().getitem_str(w_dict, key) as usize
+            as i64
+    }
 }
 
 /// Word-ABI residual for `ObjectDictStrategy.getitem_str_hashed`.
@@ -700,9 +707,10 @@ pub(crate) extern "C" fn object_dict_getitem_str_hashed_word(
     majit_ir::icf_identity!("jit_fnaddr::object_dict_getitem_str_hashed_word");
     let w_dict = w_dict as usize as pyre_object::PyObjectRef;
     let key = key as usize as *mut pyre_object::unicodeobject::Utf8Str;
-    use pyre_object::dictmultiobject::DictStrategy;
+    use pyre_object::dictmultiobject::DictStrategyMethods;
     unsafe {
-        pyre_object::OBJECT_DICT_STRATEGY.getitem_str_hashed(w_dict, key, hash) as usize as i64
+        pyre_object::dictmultiobject::ObjectDictStrategy::cached()
+            .getitem_str_hashed(w_dict, key, hash) as usize as i64
     }
 }
 
@@ -716,9 +724,10 @@ pub(crate) extern "C" fn kwargs_dict_getitem_str_word(
     majit_ir::icf_identity!("jit_fnaddr::kwargs_dict_getitem_str_word");
     let w_dict = w_dict as usize as pyre_object::PyObjectRef;
     let key = key as usize as *mut pyre_object::unicodeobject::Utf8Str;
-    use pyre_object::dictmultiobject::DictStrategy;
+    use pyre_object::dictmultiobject::DictStrategyMethods;
     unsafe {
-        pyre_object::kwargsdict::KWARGS_DICT_STRATEGY.getitem_str(w_dict, key) as usize as i64
+        pyre_object::kwargsdict::KwargsDictStrategy::cached().getitem_str(w_dict, key) as usize
+            as i64
     }
 }
 
@@ -733,10 +742,10 @@ pub(crate) extern "C" fn kwargs_dict_getitem_str_hashed_word(
     majit_ir::icf_identity!("jit_fnaddr::kwargs_dict_getitem_str_hashed_word");
     let w_dict = w_dict as usize as pyre_object::PyObjectRef;
     let key = key as usize as *mut pyre_object::unicodeobject::Utf8Str;
-    use pyre_object::dictmultiobject::DictStrategy;
+    use pyre_object::dictmultiobject::DictStrategyMethods;
     unsafe {
-        pyre_object::kwargsdict::KWARGS_DICT_STRATEGY.getitem_str_hashed(w_dict, key, hash) as usize
-            as i64
+        pyre_object::kwargsdict::KwargsDictStrategy::cached().getitem_str_hashed(w_dict, key, hash)
+            as usize as i64
     }
 }
 
@@ -2443,7 +2452,7 @@ fn push_raw_fnaddr(
 /// (`getfunctionptr`). The walker `bytecode_for_address` looks up the
 /// Const funcbox, which is the vtable slot. A residual-ABI trampoline
 /// would be a different address and miss.
-fn push_mapdict_access_fnaddr(
+fn push_fnptr_field_fnaddr(
     entries: &mut Vec<(&'static str, i64)>,
     path: &'static str,
     addr: usize,
@@ -3356,9 +3365,16 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     // aliases match the translator member path
     // `discover_fnptr_field_families` registers.
     pyre_object::mapdict::for_each_mapdict_access_fnaddr(|path, addr| {
-        push_mapdict_access_fnaddr(&mut entries, path, addr);
+        push_fnptr_field_fnaddr(&mut entries, path, addr);
         if let Some((_crate_seg, rest)) = path.split_once("::") {
-            push_mapdict_access_fnaddr(&mut entries, rest, addr);
+            push_fnptr_field_fnaddr(&mut entries, rest, addr);
+        }
+    });
+
+    pyre_object::lltype::for_each_fnptr_field_function(|path, addr| {
+        push_fnptr_field_fnaddr(&mut entries, path, addr);
+        if let Some((_crate_seg, rest)) = path.split_once("::") {
+            push_fnptr_field_fnaddr(&mut entries, rest, addr);
         }
     });
 
@@ -7420,22 +7436,22 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cp3!(
         &mut entries,
-        "dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str",
+        "dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str",
         unicode_dict_getitem_str_word,
     );
     cp4!(
         &mut entries,
-        "dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str_hashed",
+        "dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str_hashed",
         unicode_dict_getitem_str_hashed_word,
     );
     cp3!(
         &mut entries,
-        "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str",
+        "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str",
         object_dict_getitem_str_word,
     );
     cp4!(
         &mut entries,
-        "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str_hashed",
+        "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str_hashed",
         object_dict_getitem_str_hashed_word,
     );
     cpa1!(
@@ -7446,12 +7462,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cp3!(
         &mut entries,
-        "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str",
+        "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str",
         kwargs_dict_getitem_str_word,
     );
     cp4!(
         &mut entries,
-        "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str_hashed",
+        "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str_hashed",
         kwargs_dict_getitem_str_hashed_word,
     );
     // Residual calls read one pointer word (`llmodel.py bh_call_r`).
@@ -10037,8 +10053,8 @@ pub fn pyre_class_typeidcell_addrs() -> Vec<(&'static str, i64)> {
 /// TypeIdCell address ([`pyre_class_typeidcell_addrs`]) so a Global place
 /// of the cell is `ConstRefAddr` of the prebuilt.
 pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
-    // A zero-sized strategy static (`EMPTY_DICT_STRATEGY`, ...) is the Rust
-    // spelling of `space.fromcache(StrategyCls)`, the receiver of every
+    // A zero-sized set-strategy static (`EMPTY_SET_STRATEGY`, ...) is the
+    // Rust spelling of `space.fromcache(StrategyCls)`, the receiver of every
     // method called on it. That object is the prebuilt GC instance its
     // `*_REF` holder names, so the row is the holder's address. The ZST's
     // own address has no GC header and only byte alignment; as a Ref
@@ -10049,36 +10065,10 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         };
     }
     let mut v = vec![
-        fromcache_addr!(
-            "dictmultiobject::OBJECT_DICT_STRATEGY",
-            dictmultiobject::object_dict_strategy_ref
-        ),
-        fromcache_addr!(
-            "dictmultiobject::EMPTY_DICT_STRATEGY",
-            dictmultiobject::empty_dict_strategy_ref
-        ),
-        fromcache_addr!(
-            "dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY",
-            dictmultiobject::empty_kwargs_dict_strategy_ref
-        ),
-        fromcache_addr!(
-            "dictmultiobject::BYTES_DICT_STRATEGY",
-            dictmultiobject::bytes_dict_strategy_ref
-        ),
-        fromcache_addr!(
-            "dictmultiobject::UNICODE_DICT_STRATEGY",
-            dictmultiobject::unicode_dict_strategy_ref
-        ),
-        fromcache_addr!(
-            "dictmultiobject::INT_DICT_STRATEGY",
-            dictmultiobject::int_dict_strategy_ref
-        ),
-        // A translated `W_DictObject.dstrategy` holds the address of the
-        // non-zero-sized holder, not the zero-sized strategy implementation.
-        // These are the concrete prebuilt GC instances corresponding to
-        // PyPy's `space.fromcache(StrategyClass)` results (`w_none` shape:
-        // OnceLock accessor, `malloc_typed_immortal`). The registered
-        // address is the GC object, not the lock. ClassDictStrategy's
+        // `space.fromcache(StrategyCls)`: the class instance a
+        // `W_DictObject.dstrategy` stores and `StrategyCls::cached()` reads.
+        // The registered address is the GC object, not the `OnceLock` that
+        // holds it (`define_prebuilt_dict_strategy!`). ClassDictStrategy's
         // row is the PREBUILT space's fromcache holder
         // (`typeobject.py W_TypeObject.getdict`, `classdict.py
         // ClassDictStrategy`); `Cache.getorbuild` specialize:memo folds
@@ -10107,24 +10097,15 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "dictmultiobject::INT_DICT_STRATEGY_REF",
             pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
         ),
-        fromcache_addr!(
-            "identitydict::IDENTITY_DICT_STRATEGY",
-            identitydict::identity_dict_strategy_ref
-        ),
         (
             "identitydict::IDENTITY_DICT_STRATEGY_REF",
             pyre_object::identitydict::identity_dict_strategy_ref() as *const _ as i64,
-        ),
-        fromcache_addr!(
-            "kwargsdict::KWARGS_DICT_STRATEGY",
-            kwargsdict::kwargs_dict_strategy_ref
         ),
         (
             "kwargsdict::KWARGS_DICT_STRATEGY_REF",
             pyre_object::kwargsdict::kwargs_dict_strategy_ref() as *const _ as i64,
         ),
         // ZST strategy implementations (`space.fromcache(StrategyCls)`).
-        // Same rows dict already publishes for EMPTY_DICT_STRATEGY etc.
         // `W_SetObject.strategy` stores the holder below; methods are
         // called on these unit-struct statics
         // (`EmptySetStrategy.get_empty_storage` / `switch_empty_to`).
@@ -10355,6 +10336,12 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         v.extend(inst.immortal_ptr_fields());
     }
     v.extend(jit_static_fnptrcell_addrs());
+    pyre_object::lltype::for_each_fnptr_field_constant(|path, addr| {
+        v.push((path, addr as i64));
+        if let Some((_crate_seg, rest)) = path.split_once("::") {
+            v.push((rest, addr as i64));
+        }
+    });
     v.extend(pyre_class_typeidcell_addrs());
     if let Some(hooks) = crate::importing::optional_module_hooks() {
         (hooks.publish_static_ref_addrs)(&mut v);
@@ -12206,7 +12193,7 @@ mod tests {
         );
         let unicode_getitem: extern "C" fn(i64, i64, i64) -> i64 = unicode_dict_getitem_str_word;
         assert_eq!(
-            bindings["dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str"],
+            bindings["dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str"],
             unicode_dict_getitem_str_word as *const () as usize as i64,
         );
         let hashed_probe: extern "C" fn(i64, i64, i64) -> i64 =
@@ -12216,7 +12203,8 @@ mod tests {
             w_dict_getitem_str_object_strategy_hashed_word as *const () as usize as i64,
         );
         let digest = pyre_object::dict_eq_hook::hash_str_hooked_str(name);
-        let unicode = &pyre_object::UNICODE_DICT_STRATEGY as *const _ as i64;
+        let unicode =
+            pyre_object::dictmultiobject::UnicodeDictStrategy::cached() as *const _ as i64;
         assert_eq!(
             unicode_getitem(unicode, roots.get(base) as i64, name as i64),
             pyre_object::w_none() as i64,
@@ -12234,23 +12222,23 @@ mod tests {
         );
         for (path, expected) in [
             (
-                "dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str_hashed",
+                "dictmultiobject::UnicodeDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::UnicodeDictStrategy>>::getitem_str_hashed",
                 unicode_dict_getitem_str_hashed_word as *const () as usize as i64,
             ),
             (
-                "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str",
+                "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str",
                 object_dict_getitem_str_word as *const () as usize as i64,
             ),
             (
-                "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str_hashed",
+                "dictmultiobject::ObjectDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::dictmultiobject::ObjectDictStrategy>>::getitem_str_hashed",
                 object_dict_getitem_str_hashed_word as *const () as usize as i64,
             ),
             (
-                "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str",
+                "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str",
                 kwargs_dict_getitem_str_word as *const () as usize as i64,
             ),
             (
-                "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategy<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str_hashed",
+                "kwargsdict::KwargsDictStrategy::<impl pyre_object::dictmultiobject::DictStrategyMethods<pyre_object::kwargsdict::KwargsDictStrategy>>::getitem_str_hashed",
                 kwargs_dict_getitem_str_hashed_word as *const () as usize as i64,
             ),
         ] {
@@ -13763,14 +13751,6 @@ mod tests {
     fn jit_static_ref_addrs_zst_strategy_rows_name_their_holder() {
         let bindings: HashMap<&'static str, i64> = jit_static_ref_addrs().into_iter().collect();
         let zst_rows = [
-            "dictmultiobject::OBJECT_DICT_STRATEGY",
-            "dictmultiobject::EMPTY_DICT_STRATEGY",
-            "dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY",
-            "dictmultiobject::BYTES_DICT_STRATEGY",
-            "dictmultiobject::UNICODE_DICT_STRATEGY",
-            "dictmultiobject::INT_DICT_STRATEGY",
-            "identitydict::IDENTITY_DICT_STRATEGY",
-            "kwargsdict::KWARGS_DICT_STRATEGY",
             "setobject::OBJECT_SET_STRATEGY",
             "setobject::EMPTY_SET_STRATEGY",
             "setobject::INTEGER_SET_STRATEGY",
@@ -13847,28 +13827,19 @@ mod tests {
         let tables = dyn_impl_vtables();
         assert!(
             !tables.is_empty(),
-            "distributed_slice of DictStrategy/SetStrategy impls is empty"
+            "distributed_slice of DictStrategyMethods/SetStrategy impls is empty"
         );
         let mut seen = std::collections::BTreeSet::new();
         for entry in tables {
             assert!(!entry.vtable.is_null(), "{}", entry.impl_key);
-            assert!(
-                entry.trait_leaf == "DictStrategy" || entry.trait_leaf == "SetStrategy",
-                "{}",
-                entry.trait_leaf
-            );
+            assert!(entry.trait_leaf == "SetStrategy", "{}", entry.trait_leaf);
             assert!(
                 seen.insert(entry.impl_key),
                 "duplicate impl_key {}",
                 entry.impl_key
             );
         }
-        for leaf in [
-            "IntDictStrategy",
-            "IdentityDictStrategy",
-            "MapDictStrategy",
-            "IntegerSetStrategy",
-        ] {
+        for leaf in ["IntegerSetStrategy"] {
             assert!(
                 tables.iter().any(|e| e.impl_key.ends_with(leaf)),
                 "{leaf} not registered"
@@ -13878,43 +13849,6 @@ mod tests {
 
     #[test]
     fn live_strategy_holder_vtable_matches_registered() {
-        let dict_cases: &[(&str, *const ())] = &[
-            (
-                "IdentityDictStrategy",
-                pyre_object::lltype::fat_vtable_word(
-                    pyre_object::identitydict::identity_dict_strategy_ref().imp,
-                ),
-            ),
-            (
-                "ObjectDictStrategy",
-                pyre_object::lltype::fat_vtable_word(
-                    pyre_object::dictmultiobject::object_dict_strategy_ref().imp,
-                ),
-            ),
-            (
-                "IntDictStrategy",
-                pyre_object::lltype::fat_vtable_word(
-                    pyre_object::dictmultiobject::int_dict_strategy_ref().imp,
-                ),
-            ),
-            (
-                "MapDictStrategy",
-                pyre_object::lltype::fat_vtable_word(
-                    crate::objspace::std::mapdict::map_dict_strategy_ref().imp,
-                ),
-            ),
-            (
-                "ClassDictStrategySlot",
-                pyre_object::lltype::fat_vtable_word(
-                    crate::objspace::std::classdict::class_dict_strategy_ref().imp,
-                ),
-            ),
-        ];
-        for (leaf, live) in dict_cases {
-            let registered = dyn_impl_vtable_for(leaf, "DictStrategy")
-                .unwrap_or_else(|| panic!("{leaf} not registered"));
-            assert_eq!(*live, registered, "{leaf}");
-        }
         let set_cases: &[(&str, *const ())] = &[
             (
                 "ObjectSetStrategy",

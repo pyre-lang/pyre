@@ -493,6 +493,69 @@ pub(crate) fn owner_root_if_gc(addr: usize) -> Option<majit_gc::shadow_stack::Ow
     ))
 }
 
+/// `pin_argbox_ref_roots` / `framework.py` `push_roots` for residual
+/// `execute_varargs` Ref arguments. Held across last_instr publish and the
+/// callee itself. The i64 word is a `Copy` the collector does not see.
+///
+/// The vector is an extra area: a residual can itself publish or rewind the
+/// translated shadow stack, so a native `RootScope` around the call would
+/// truncate slots its caller still owns (`framework.py push_roots`).
+struct ResidualArgPins {
+    // Retire the area before its stable vector storage (field drop order).
+    _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
+    words: Box<Vec<std::cell::Cell<majit_ir::GcRef>>>,
+    map: Vec<Option<usize>>,
+}
+
+unsafe fn walk_residual_arg_pins(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    // The guard retains this boxed vector until after area retirement. Its
+    // owner is quiescent while this mutator's extra areas are walked.
+    let words = unsafe { &*data.cast::<Vec<std::cell::Cell<majit_ir::GcRef>>>() };
+    for word in words {
+        let mut root = word.get();
+        visitor(&mut root);
+        word.set(root);
+    }
+}
+
+impl ResidualArgPins {
+    fn capture(args: &[i64], is_ref: &[bool]) -> Self {
+        let mut words = Vec::new();
+        let mut map = Vec::with_capacity(args.len());
+        for (&value, &is_ref) in args.iter().zip(is_ref) {
+            if is_ref && value != 0 {
+                // Publish every typed Ref before any ownership/forwarding
+                // query. Unmanaged refs remain unchanged.
+                map.push(Some(words.len()));
+                words.push(std::cell::Cell::new(majit_ir::GcRef(value as usize)));
+                continue;
+            }
+            map.push(None);
+        }
+        let words = Box::new(words);
+        let area = unsafe {
+            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
+                walk_residual_arg_pins,
+                std::ptr::from_ref(words.as_ref()).cast(),
+                "residual_args",
+            )
+        };
+        Self {
+            _area: area,
+            words,
+            map,
+        }
+    }
+
+    fn refresh(&self, args: &mut [i64]) {
+        for (slot, mapped) in args.iter_mut().zip(&self.map) {
+            if let Some(index) = *mapped {
+                *slot = self.words[index].get().0 as i64;
+            }
+        }
+    }
+}
+
 /// A frame address a guard displaces from a walk-TLS publication cell and
 /// writes back on drop.  The registered root area walks the cell, not the
 /// guard, so while the residual runs the displaced address is held as an
@@ -4007,7 +4070,9 @@ fn copy_captured_parent_blackhole<Sym: WalkSym>(
         };
         *slot = Some(value);
     }
-    for &(color, value) in &concrete.ref_values {
+    for (color, value) in &concrete.ref_values {
+        let color = *color;
+        let value = value.get();
         let bank_len = banks.num_refs();
         if color >= bank_len {
             if fbw_debug_abort_enabled() {
@@ -6799,6 +6864,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         ) -> Result<OpRef, DispatchError>,
     >,
 ) -> Result<ResidualExecOutcome, DispatchError> {
+    let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(ctx.session, allboxes);
     // The hook, not the caller, births the op (`execute_and_record_varargs`
     // records after `executor.execute_varargs`). `OpRef::NONE` until then.
     let mut recorded = OpRef::NONE;
@@ -7054,9 +7120,10 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         OpCode::CallN | OpCode::CallMayForceN | OpCode::CallLoopinvariantN
     );
     let mut args = Vec::with_capacity(allboxes.len() - 1);
+    let mut arg_is_ref = Vec::with_capacity(allboxes.len() - 1);
     for (arg_index, &arg) in allboxes[1..].iter().enumerate() {
-        let v = match ctx.trace_ctx.box_value(arg) {
-            Some(majit_ir::Value::Int(n)) => n,
+        let (v, is_ref) = match ctx.trace_ctx.box_value(arg) {
+            Some(majit_ir::Value::Int(n)) => (n, false),
             Some(majit_ir::Value::Ref(r)) => {
                 if r == majit_ir::GcRef::NO_CONCRETE {
                     if is_void {
@@ -7077,10 +7144,10 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                     }
                     return Ok(decline_unavailable_or_pure(cannot_raise_pure));
                 }
-                r.as_usize() as i64
+                (r.as_usize() as i64, true)
             }
-            Some(majit_ir::Value::Float(f)) => f.to_bits() as i64,
-            Some(majit_ir::Value::Void) => 0,
+            Some(majit_ir::Value::Float(f)) => (f.to_bits() as i64, false),
+            Some(majit_ir::Value::Void) => (0, false),
             None => {
                 if is_void {
                     return Err(DispatchError::ResidualCallArgUnbound {
@@ -7094,8 +7161,11 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                 return Ok(decline_unavailable_or_pure(cannot_raise_pure));
             }
         };
+        arg_is_ref.push(is_ref);
         args.push(v);
     }
+    let residual_arg_pins = ResidualArgPins::capture(&args, &arg_is_ref);
+    residual_arg_pins.refresh(&mut args);
     let helper = call_descr.get_extra_info().runtime_helper;
     // `bh_load_method_self_fn` dereferences `attr` (`is_method`) before it
     // looks at `obj`. A null or unaligned word is not a PyObject — a
@@ -7867,34 +7937,12 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         (roots, base, snapshot.len())
     });
     // The `last_instr` publish above appends to `opencoder.py Trace._ops` and
-    // can minor-collect after `args` was read. The boxes are
-    // `history.py *FrontendOp.value` and are forwarded; re-read the Refs.
-    // Pin each Ref for the residual itself: `execute_residual_call` is a
-    // collection point, and the i64 slice is not extra-area.
-    let residual_arg_pins: Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>> = args
-        .iter()
-        .zip(&allboxes[1..])
-        .map(|(_, &arg)| match ctx.trace_ctx.box_value(arg) {
-            Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
-                owner_root_if_gc(r.as_usize())
-            }
-            _ => None,
-        })
-        .collect();
-    for (slot, (pin, &arg)) in args
-        .iter_mut()
-        .zip(residual_arg_pins.iter().zip(&allboxes[1..]))
-    {
-        if let Some(pin) = pin {
-            *slot = pin.get().0 as i64;
-        } else if let Some(majit_ir::Value::Ref(r)) = ctx.trace_ctx.box_value(arg)
-            && r != majit_ir::GcRef::NO_CONCRETE
-        {
-            *slot = r.as_usize() as i64;
-        }
-    }
+    // can minor-collect after `args` was read. The i64 copy is not a GC
+    // field; `ResidualArgPins` is the call-duration owner (`pin_argbox_ref_roots`).
+    // `ResidualArgPins` is the one concrete-address readback path; the
+    // `live_operand_boxes` owner keeps the corresponding Box identities live.
+    residual_arg_pins.refresh(&mut args);
     let exec_result = {
-        let _residual_arg_pins = residual_arg_pins;
         let escape_frame = if is_may_force { live_frame } else { 0 };
         // `virtualizable.py tracing_before_residual_call` stamps
         // TOKEN_TRACING_RESCALL; a force inside the callee is then
@@ -7956,11 +8004,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             )
         });
         let _suspend = majit_metainterp::TraceContinuationSuspendGuard::enter(ctx.trace_ctx);
-        for (slot, pin) in args.iter_mut().zip(_residual_arg_pins.iter()) {
-            if let Some(pin) = pin {
-                *slot = pin.get().0 as i64;
-            }
-        }
+        // The frame publication above can collect.
+        residual_arg_pins.refresh(&mut args);
         let exec_result =
             majit_metainterp::executor::execute_residual_call(call_descr, func_ptr, &args);
         // `pyframe.py execute_frame`'s `finally: ec.leave(self, w_exitvalue,
@@ -7972,6 +8017,10 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         }
         exec_result
     };
+    // `framework.py` `pop_roots` after the collecting call. The pin scope
+    // must stay live through `execute_residual_call`; NLL would otherwise
+    // drop it at the last refresh before the call.
+    residual_arg_pins.refresh(&mut args);
     // `executor.py _do_call` wraps each `cpu.bh_call_*` in
     // `except Exception as e: metainterp.execute_raised(e)`, so the exception
     // lands in `MetaInterp.last_exc_value` before
@@ -11244,14 +11293,18 @@ fn try_perform_call<Sym: WalkSym>(
         // another `MIFrame`; the walker is one walk with a reentry flag.
         return Ok(None);
     }
-    // Identical-code folding can map two graphs onto one runtime address
-    // (`jitcode_runtime` ICT insert). The colliding jitcode may be a
-    // different index with the same leaf name; walking it re-enters the
-    // helper already on the framestack.
-    if let Some(cur) = ctx.fbw_mode.transparent_helper_jitcode_index
-        && let Some(cur_jc) = crate::jitcode_runtime::get_jitcode_by_index(cur)
-        && cur_jc.name == jitcode.name
+    if ctx
+        .fbw_mode
+        .transparent_helper_jitcode_index
+        .is_some_and(|current| {
+            crate::jitcode_runtime::jitcodes_share_fnaddr(current, jitcode.index())
+        })
     {
+        // Identical-code folding mapped two graphs onto one runtime address
+        // (`jitcode_runtime` ICT insert), so this address names the helper
+        // already on the framestack. A trait dispatcher and the override it
+        // selects share a method name, not an address: `perform_call` enters
+        // the override.
         return Ok(None);
     }
     if jitcode.jitdriver_sd().is_some() {
@@ -15378,6 +15431,39 @@ pub(crate) fn dispatch_record_known_result_r_ir_v<Sym: WalkSym>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_arg_roots_forward_refs_without_rewinding_published_slots() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let roots = pyre_object::gc_roots::push_roots();
+        let base = pyre_object::gc_roots::shadow_stack_len();
+        const WORD: usize = 0x9e_0000_1000;
+        let mut args = [WORD as i64, WORD as i64, 0];
+        let pins = ResidualArgPins::capture(&args, &[true, false, true]);
+        // `publish_roots` is itself a residual. Its slots belong to the
+        // translated caller and survive the native argument owner's drop.
+        assert_eq!(roots.publish(&[pyre_object::PY_NULL]), base);
+        {
+            let _stw = majit_gc::gc_sync::quiesce_mutators();
+            majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+                if root.0 == WORD {
+                    root.0 += 0x80;
+                }
+            });
+        }
+        pins.refresh(&mut args);
+        assert_eq!(args, [(WORD + 0x80) as i64, WORD as i64, 0]);
+        drop(pins);
+        assert_eq!(pyre_object::gc_roots::shadow_stack_len(), base + 1);
+        assert!(roots.get(base).is_null());
+
+        // Root-stack index/length helpers have no Ref arguments but still
+        // publish slots that their next translated instruction consumes.
+        let pins = ResidualArgPins::capture(&[base as i64, 1], &[false, false]);
+        roots.publish(&[pyre_object::PY_NULL]);
+        drop(pins);
+        assert_eq!(pyre_object::gc_roots::shadow_stack_len(), base + 2);
+    }
     use majit_ir::{GcRef, Type, Value};
     use majit_metainterp::TraceCtx;
 

@@ -160,14 +160,14 @@ pyre_interpreter::py_module! {
         // Trailing defaults live on `Function.defs_w` / `w_kw_defs`
         // (`interp2app._getdefaults`). `prod` `start=1`,
         // `nextafter` `steps=None`.
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "prod") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "prod") }) {
             function = pyre_object::with_roots!(ns => pyre_interpreter::function_set_kwonly_defaults!(
                 function,
                 "start" => pyre_object::w_int_new(1),
             ));
             pyre_interpreter::__pyre_store!(ns, "prod", function);
         }
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "nextafter") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "nextafter") }) {
             function = pyre_object::with_roots!(ns => {
                 pyre_interpreter::function_set_kwonly_default_pairs(
                     function,
@@ -219,7 +219,7 @@ pub mod integer {
                     1,
                 )
             );
-            if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "perm") } {
+            if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "perm") }) {
                 let extra_ns_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(ns);
                 function = pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1);

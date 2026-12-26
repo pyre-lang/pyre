@@ -379,7 +379,10 @@ impl W_Unpickler {
                 pyre_object::with_roots!(w_name => import_module(module))?
             } else {
                 let modules = pyre_interpreter::importing::sys_modules_dict();
-                unsafe { pyre_object::w_dict_lookup(modules, w_module) }.ok_or_else(|| {
+                pyre_object::with_roots!(w_name => unsafe {
+                    pyre_object::w_dict_lookup(modules, w_module)
+                })
+                .ok_or_else(|| {
                     PyError::new(
                         pyre_interpreter::PyErrorKind::ModuleNotFoundError,
                         "No module named by surrogate identifier",

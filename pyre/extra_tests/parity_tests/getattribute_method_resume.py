@@ -39,4 +39,29 @@ for i in range(N):
     total += c.f(i)
 
 assert total == 30000
+
+# A bound method read through a Python `__getattribute__` drives the callable
+# iterator that `list.extend` drains. The hook must receive the attribute name
+# on the call that cancels the drain's trace too.
+class Lines:
+    def __init__(self):
+        self.lines = []
+
+    def __getattribute__(self, name):
+        assert name in ("lines", "readline"), name
+        return object.__getattribute__(self, name)
+
+    def readline(self):
+        if not self.lines:
+            return None
+        return self.lines.pop()
+
+
+source = Lines()
+drained = []
+for i in range(1000):
+    for k in range(i % 3):
+        source.lines.append(i + k)
+    drained.extend(iter(source.readline, None))
+assert len(drained) == sum(i % 3 for i in range(1000)), len(drained)
 print("OK")

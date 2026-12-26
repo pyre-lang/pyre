@@ -12,7 +12,7 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::dictmultiobject::DictStrategy;
+use crate::dictmultiobject::DictStrategyMethods;
 use crate::pyobject::{PY_NULL, PyObjectRef};
 
 /// `identitydict.py IdentityDictStrategy` key type — identity
@@ -96,7 +96,7 @@ pub fn identity_dict_storage_gc_type_id() -> u32 {
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`IDENTITY_DICT_STRATEGY`].
+/// [`IdentityDictStrategy`].
 #[inline]
 unsafe fn identity_storage<'a>(obj: PyObjectRef) -> &'a IdentityDictStorage {
     let dict = &*(obj as *const crate::dictmultiobject::W_DictObject);
@@ -107,7 +107,7 @@ unsafe fn identity_storage<'a>(obj: PyObjectRef) -> &'a IdentityDictStorage {
 /// `AbstractTypedStrategy.length` is `len(self.unerase(w_dict.dstorage))`.
 ///
 /// # Safety
-/// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+/// `obj` must point to a valid `W_DictObject` on [`IdentityDictStrategy`].
 #[inline]
 pub unsafe fn w_dict_length_identity_strategy(obj: PyObjectRef) -> usize {
     majit_ir::icf_identity!(concat!(
@@ -131,7 +131,7 @@ pub unsafe fn w_dict_length_identity_strategy(obj: PyObjectRef) -> usize {
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` on
-/// [`IDENTITY_DICT_STRATEGY`].
+/// [`IdentityDictStrategy`].
 fn w_dict_lookup_identity_strategy_iff(obj: PyObjectRef, key: PyObjectRef) -> bool {
     let storage = unsafe { identity_storage(obj) };
     majit_rlib::jit::isvirtual(storage) && majit_rlib::jit::isconstant(&key)
@@ -152,7 +152,7 @@ pub unsafe fn w_dict_lookup_identity_strategy(
 /// `_ll_dict_del` (`rordereddict.py`).  The keys-version bump stays traced.
 ///
 /// # Safety
-/// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+/// `obj` must point to a valid `W_DictObject` on [`IdentityDictStrategy`].
 fn w_dict_delete_identity_strategy_iff(obj: PyObjectRef, key: PyObjectRef) -> bool {
     let storage = unsafe { identity_storage(obj) };
     majit_rlib::jit::isvirtual(storage) && majit_rlib::jit::isconstant(&key)
@@ -175,7 +175,7 @@ pub unsafe fn w_dict_delete_identity_strategy(obj: PyObjectRef, key: PyObjectRef
 /// stay traced.
 ///
 /// # Safety
-/// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+/// `obj` must point to a valid `W_DictObject` on [`IdentityDictStrategy`].
 fn w_dict_store_identity_strategy_iff(
     obj: PyObjectRef,
     key: PyObjectRef,
@@ -204,7 +204,7 @@ pub unsafe fn w_dict_store_identity_strategy(
 /// apart and returns its rooted default.
 ///
 /// # Safety
-/// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+/// `obj` must point to a valid `W_DictObject` on [`IdentityDictStrategy`].
 pub unsafe fn w_dict_setdefault_identity_strategy(
     mut obj: PyObjectRef,
     key: PyObjectRef,
@@ -237,7 +237,7 @@ pub unsafe fn w_dict_setdefault_identity_strategy(
 /// at.
 ///
 /// # Safety
-/// `w_dict` must be a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+/// `w_dict` must be a valid `W_DictObject` on [`IdentityDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_identity_to_object_strategy(w_dict: PyObjectRef) {
     // Rooted exactly as `w_dict_switch_int_to_object_strategy` is: the
@@ -318,18 +318,19 @@ unsafe fn identity_storage_mut<'a>(obj: PyObjectRef) -> &'a mut IdentityDictStor
 ///     def w_keys(self, w_dict):
 ///         return self.space.newlist(self.unerase(w_dict.dstorage).keys())
 /// ```
-pub struct IdentityDictStrategy;
+#[repr(C)]
+pub struct IdentityDictStrategy {
+    pub base: crate::dictmultiobject::DictStrategy,
+}
+crate::dict_strategy_class!(identity_dict_class, IdentityDictStrategy);
 
-/// `pypy/objspace/std/identitydict.py IdentityDictStrategy`
-/// singleton — matches PyPy's `space.fromcache(IdentityDictStrategy)`.
-pub static IDENTITY_DICT_STRATEGY: IdentityDictStrategy = IdentityDictStrategy;
-
-crate::define_prebuilt_dict_strategy_ref!(
+// `pypy/objspace/std/identitydict.py IdentityDictStrategy`
+// singleton — matches PyPy's `space.fromcache(IdentityDictStrategy)`.
+crate::define_prebuilt_dict_strategy!(
     IDENTITY_DICT_STRATEGY_REF,
     identity_dict_strategy_ref,
-    crate::dictmultiobject::StrategyKind::Identity,
-    &IDENTITY_DICT_STRATEGY,
-    DYN_IMPL_IdentityDictStrategy_canonical_dyn
+    IdentityDictStrategy,
+    identity_dict_class
 );
 
 impl IdentityDictStrategy {
@@ -344,13 +345,8 @@ impl IdentityDictStrategy {
     }
 }
 
-crate::register_dyn_impl_vtable!(
-    DYN_IMPL_IdentityDictStrategy,
-    IdentityDictStrategy,
-    DictStrategy
-);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for IdentityDictStrategy {
+impl DictStrategyMethods for IdentityDictStrategy {
     fn strategy_kind(&self) -> crate::dictmultiobject::StrategyKind {
         crate::dictmultiobject::StrategyKind::Identity
     }

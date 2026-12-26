@@ -984,6 +984,7 @@ unsafe fn walk_one_global_cache(
 #[repr(C)]
 #[majit_macros::jit_immutable_fields("version?")]
 pub struct ModuleDictStrategy {
+    pub base: crate::dictmultiobject::DictStrategy,
     pub version: *mut VersionTag,
     pub caches: parking_lot::Mutex<Option<GlobalCacheRegistry>>,
     /// Hidden `mutate_version` field `quasiimmut.py get_mutate_field_name`
@@ -996,15 +997,10 @@ pub struct ModuleDictStrategy {
 
 crate::quasi_immut_words!(ModuleDictStrategy, mutate_version, mutate_version_lock);
 
-/// MiniMark-allocated by `gc_alloc_storage_box` with the tid from
-/// `module_dict_strategy_gc_type_id`; this impl declares the gckind only (allocation keeps that
-/// tid).
-impl crate::lltype::GcType for ModuleDictStrategy {
-    fn type_id() -> u32 {
-        u32::MAX
-    }
-    const SIZE: usize = 0;
-}
+// MiniMark-allocated by `gc_alloc_storage_box` with the tid from
+// `module_dict_strategy_gc_type_id`; this impl declares the gckind only (allocation keeps that
+// tid).
+crate::dict_strategy_class!(module_dict_class, ModuleDictStrategy);
 
 /// Byte offset of `mutate_version` within [`ModuleDictStrategy`].
 /// `rclass.py InstanceRepr._setup_repr` / `quasiimmut.py get_mutate_field_name`.
@@ -1012,22 +1008,20 @@ pub const MODULE_DICT_MUTATE_VERSION_OFFSET: usize =
     std::mem::offset_of!(ModuleDictStrategy, mutate_version);
 
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`ModuleDictStrategy`].
-pub static MODULE_DICT_STRATEGY_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
-    crate::lltype::TypeIdCell::auto();
+pub use module_dict_class::TYPE_ID as MODULE_DICT_STRATEGY_GC_TYPE_ID_CELL;
 
-/// Runtime-assigned GC type id for the [`ModuleDictStrategy`] box.
-static MODULE_DICT_STRATEGY_GC_TYPE_ID: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-
-/// Record the GC type id registered for the [`ModuleDictStrategy`] box.
 pub fn set_module_dict_strategy_gc_type_id(id: u32) {
-    MODULE_DICT_STRATEGY_GC_TYPE_ID.store(id, std::sync::atomic::Ordering::Relaxed);
+    module_dict_class::TYPE_ID.set(id);
 }
 
-/// Read the runtime-assigned GC type id for the [`ModuleDictStrategy`] box.
 #[majit_macros::dont_look_inside]
 pub fn module_dict_strategy_gc_type_id() -> u32 {
-    MODULE_DICT_STRATEGY_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
+    let id = module_dict_class::TYPE_ID.get();
+    if id == crate::lltype::TypeIdCell::UNASSIGNED {
+        0
+    } else {
+        id
+    }
 }
 
 impl Default for ModuleDictStrategy {
@@ -1047,6 +1041,7 @@ impl ModuleDictStrategy {
     /// `celldict.py __init__`.
     pub fn new() -> Self {
         Self {
+            base: crate::dictmultiobject::DictStrategy::new(&module_dict_class::VTABLE),
             version: VersionTag::fresh(),
             caches: parking_lot::Mutex::new(None),
             mutate_version: crate::quasiimmut::NULL_MUTATE_WORD,
@@ -1661,11 +1656,6 @@ impl ModuleDictStrategy {
     }
 }
 
-crate::register_dyn_impl_vtable!(
-    DYN_IMPL_ModuleDictStrategy,
-    ModuleDictStrategy,
-    DictStrategy
-);
 /// `pypy/objspace/std/celldict.py ModuleDictStrategy(DictStrategy)`
 /// — abstract base inheritance.  Every method takes the `W_ModuleDict
 /// Object` (`w_dict: PyObjectRef`) and resolves its `dstorage`
@@ -1679,7 +1669,7 @@ crate::register_dyn_impl_vtable!(
 /// callers, but the canonical surface going forward is the
 /// trait dispatch below.
 #[majit_macros::icf_distinct_methods]
-impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
+impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
     fn strategy_kind(&self) -> crate::dictmultiobject::StrategyKind {
         crate::dictmultiobject::StrategyKind::Module
     }

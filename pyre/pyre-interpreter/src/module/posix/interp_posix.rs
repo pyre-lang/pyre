@@ -401,9 +401,17 @@ fn register_at_fork(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
         }
         unsafe { pyre_object::w_dict_getitem_str(kw, name) }
     };
-    let before = get("before");
-    let parent = get("after_in_parent");
-    let child = get("after_in_child");
+    let callbacks_base = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(get("before").unwrap_or(pyre_object::PY_NULL));
+    let _ = pyre_object::gc_roots::pin_root(get("after_in_parent").unwrap_or(pyre_object::PY_NULL));
+    let _ = pyre_object::gc_roots::pin_root(get("after_in_child").unwrap_or(pyre_object::PY_NULL));
+    let callback = |index: usize| {
+        let w_callback = pyre_object::gc_roots::shadow_stack_get(callbacks_base + index);
+        (!w_callback.is_null()).then_some(w_callback)
+    };
+    let before = callback(0);
+    let parent = callback(1);
+    let child = callback(2);
     if before.is_none() && parent.is_none() && child.is_none() {
         return Err(crate::PyError::type_error(
             "At least one argument is required.",

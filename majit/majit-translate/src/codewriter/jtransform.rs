@@ -34734,6 +34734,36 @@ mod tests {
         }
     }
 
+    /// `"name '" + s`: a literal on the left of a concatenation stays the first
+    /// argument of `ll_strconcat`, and one on the right stays the second.
+    #[test]
+    fn a_literal_operand_of_a_str_concat_keeps_its_side() {
+        for literal_first in [true, false] {
+            let mut graph = str_concat_graph();
+            let start = graph.startblock;
+            let block = graph.block_mut(start);
+            let literal_at = usize::from(!literal_first);
+            block.operations[literal_at].kind = OpKind::ConstStr(b"name '".to_vec());
+            let operands: Vec<_> = block.operations[..2]
+                .iter()
+                .map(|op| op.result.clone().unwrap())
+                .collect();
+            let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+            let ops = &transformed.graph.block(start).operations;
+            let args = ops.iter().find_map(|op| match &op.kind {
+                OpKind::CallResidual {
+                    args_r, descriptor, ..
+                } if descriptor.extra_info.oopspecindex == OopSpecIndex::StrConcat => Some(args_r),
+                _ => None,
+            });
+            assert_eq!(
+                args,
+                Some(&operands),
+                "literal_first={literal_first}: {ops:?}"
+            );
+        }
+    }
+
     /// Two GcRef operands that are not `Ptr(STR)` must not become `ll_strconcat`.
     #[test]
     fn a_ref_add_that_is_not_ptr_str_is_not_strconcat() {

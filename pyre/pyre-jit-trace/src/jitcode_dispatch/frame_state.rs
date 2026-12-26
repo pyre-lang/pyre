@@ -275,6 +275,12 @@ impl WalkFrameState {
         self.root_with(majit_metainterp::FrontendResrefOwner::NONE)
     }
 
+    /// Forward this frame's concrete GCREFs. `MIFrame` is itself a GC
+    /// object (`pyjitpl.py` `framestack`); `WalkSession.helper_live` holds
+    /// the same image for a transparent helper and `walk_session_roots`
+    /// must visit it. `owner` forwards `RefFrontendOp._resref`; `NONE`
+    /// still traces `ConstPtr` intern slots and the raw
+    /// `concrete_registers_r` words.
     pub(crate) fn walk_gc_roots(
         &self,
         owner: majit_metainterp::FrontendResrefOwner,
@@ -396,13 +402,6 @@ fn walk_frame_state_cell(
         visitor(&mut root);
         data.inline_w_code = root.0;
     }
-}
-
-/// Session extra-area twin of [`walk_frame_state_roots`] for a helper
-/// `LiveFrameRegs` bank that may not yet have an `InlineFrameStateGuard`.
-/// Boxes use `NONE` like framestack parents; concretes are still walked.
-pub(crate) fn walk_live_frame_state(state: &WalkFrameState, visitor: &mut dyn FnMut(&mut GcRef)) {
-    state.walk_gc_roots(majit_metainterp::FrontendResrefOwner::NONE, visitor);
 }
 
 #[cfg(test)]

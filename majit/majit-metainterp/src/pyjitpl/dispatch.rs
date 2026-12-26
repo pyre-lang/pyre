@@ -6265,6 +6265,7 @@ where
     ctx.stamp_argboxes(&argboxes);
     standalone.frames.push(frame);
     let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
+    machine.set_cpu(ctx.metainterp_cpu.clone());
     machine.set_outer_program_pc(outer_pc);
     // `pyjitpl.py` `MetaInterp.cpu`: every frame executes through one cpu.
     machine.set_cpu(ctx.metainterp_cpu.clone());
@@ -6775,6 +6776,7 @@ where
     );
     frames.push(frame);
     let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
+    machine.set_cpu(ctx.metainterp_cpu.clone());
     machine.set_outer_program_pc(header_pc);
     // `pyjitpl.py` `MetaInterp.cpu`: every frame executes through one cpu.
     machine.set_cpu(ctx.metainterp_cpu.clone());
@@ -9683,6 +9685,91 @@ mod tests {
             meta.trace_ctx().unwrap().box_bits(frame_box),
             Some(OLD as i64)
         );
+    }
+
+    /// `MIFrame.execute` folds a pure operation with `self.metainterp.cpu`,
+    /// so every walk entry evaluates with the cpu its trace carries. A
+    /// machine left on `default_cpu()` has no string layout to read a
+    /// constant's length with.
+    #[test]
+    fn walk_entries_fold_with_the_trace_cpu() {
+        use crate::cpu::Cpu;
+
+        struct FixedStrlenCpu;
+        impl Cpu for FixedStrlenCpu {
+            fn bh_strlen(&self, _string: majit_ir::GcRef) -> Option<i64> {
+                Some(5)
+            }
+            fn bh_classof(&self, gcref: majit_ir::GcRef) -> i64 {
+                crate::cpu::DefaultCpu.bh_classof(gcref)
+            }
+            fn bh_getfield_gc_i(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> i64 {
+                crate::cpu::DefaultCpu.bh_getfield_gc_i(base, descr)
+            }
+            fn bh_getfield_gc_r(
+                &self,
+                base: usize,
+                descr: &dyn majit_ir::FieldDescr,
+            ) -> majit_ir::GcRef {
+                crate::cpu::DefaultCpu.bh_getfield_gc_r(base, descr)
+            }
+            fn bh_getfield_gc_f(&self, base: usize, descr: &dyn majit_ir::FieldDescr) -> f64 {
+                crate::cpu::DefaultCpu.bh_getfield_gc_f(base, descr)
+            }
+        }
+
+        let _test_gil = crate::test_gil();
+        let mut storage = [0i64, 5, 0, 0];
+        let string = storage.as_mut_ptr() as i64;
+        let string_box = OpRef::const_ptr(majit_ir::GcRef(string as usize));
+        let runtime = ClosureRuntime::new(|pc| pc);
+
+        for from_merge_point in [false, true] {
+            let staticdata = crate::MetaInterpStaticData::new();
+            let mut jd =
+                crate::jitdriver::JitDriverStaticData::new(vec![], vec![("string", Type::Ref)]);
+            jd.index = Some(0);
+            staticdata.with_jitdrivers_sd_mut(|jds| jds.push(jd));
+            let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, Arc::new(staticdata));
+            ctx.set_metainterp_cpu(Arc::new(FixedStrlenCpu));
+            let mut sym = DummySym;
+            let mut builder = JitCodeBuilder::new();
+            if from_merge_point {
+                builder.jit_merge_point(0, &[], &[], &[], &[], &[0], &[]);
+            }
+            builder.strlen(1, 0);
+            builder.int_return(1);
+            let jitcode = builder.finish();
+            let reds = [(JitArgKind::Ref, string_box, string)];
+            let action = if from_merge_point {
+                let mut standalone = StandaloneFrameStack::new();
+                trace_jitcode_from_merge_point_in_framestack(
+                    &mut ctx,
+                    &mut standalone.frames,
+                    &mut sym,
+                    &jitcode,
+                    0,
+                    &runtime,
+                    &[],
+                    &reds,
+                )
+            } else {
+                trace_jitcode_with_args_and_runtime(
+                    &mut ctx, &mut sym, &jitcode, 0, &runtime, &reds,
+                )
+            };
+            assert!(
+                matches!(action, TraceAction::Finish { .. }),
+                "from_merge_point={from_merge_point}: {action:?}"
+            );
+            assert!(
+                ctx.into_recorder()
+                    .ops()
+                    .iter()
+                    .all(|op| op.opcode != OpCode::Strlen),
+                "from_merge_point={from_merge_point}: a constant's length folds",
+            );
+        }
     }
 
     /// Test `JitCodeRuntime` that opts a synthetic portal into the

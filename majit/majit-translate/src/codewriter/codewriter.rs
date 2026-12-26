@@ -194,64 +194,26 @@ fn prejit_remove_obvious_noops(
 /// (`translationoption.py DEFL_INLINE_THRESHOLD`).
 const DEFL_INLINE_THRESHOLD: f64 = 32.4;
 
-/// The `inline` step of `warmspot.py prejit_optimizations` /
-/// `all.py backend_optimizations`, restricted to rtyper low-level leaf
-/// helpers (`ll_strlen`, `ll_length`, `ll_stritem_nonneg`, ...).
+/// `WarmRunnerDesc.prejit_optimizations_minimal_inline`: marked graphs
+/// have weight zero in `inline.py auto_inlining`, regardless of their size
+/// or whether they call other helpers. Keep the existing low-level leaf
+/// subset of `backend_optimizations`; the full 32.4 threshold heuristic is
+/// not enabled for interpreter graphs here.
 ///
-/// PyPy inlines these before the codewriter runs, so
-/// `StringRepr.rtype_len`'s `gendirectcall(ll_strlen)` reaches
-/// `jtransform.py` as `getsubstruct` + `getarraysize` and assembles as
-/// `strlen`, not as `inline_call` of a helper jitcode. A candidate has no
-/// oopspec (`call.py guess_call_kind` would make it `'builtin'`), is one
-/// block that returns without calling anything, and passes
-/// `inline.py inlining_heuristic` under the default threshold. A site the
-/// inliner refuses (`CannotInline`) stays a call.
-fn prejit_inline_lowlevel_leaf_helpers(
+/// Run on the codewriter's private graph copy: Spine A still reads the
+/// shared rtyped graphs by operation index. Revisit calls exposed by an
+/// inline before callee discovery. `CannotInline` leaves its call intact.
+fn prejit_inline_helpers(
     graph: &crate::flowspace::model::FunctionGraph,
     translator: &crate::translator::translator::TranslationContext,
     rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
 ) {
-    use crate::flowspace::model::{GraphKey, Hlvalue};
-    let mut candidates: Vec<crate::flowspace::model::GraphRef> = Vec::new();
-    for block in graph.iterblocks() {
-        for op in &block.borrow().operations {
-            if op.opname != "direct_call" {
-                continue;
-            }
-            let Some(Hlvalue::Constant(_)) = op.args.first() else {
-                continue;
-            };
-            let func = crate::codewriter::jtransform_opname::callee_func_from_funcptr(&op.args[0]);
-            let Some(graph_id) = func.graph else {
-                continue;
-            };
-            if !rtyper.is_lowlevel_helper_graph(graph_id) {
-                continue;
-            }
-            let Some(callee) =
-                crate::translator::rtyper::lltypesystem::rstr::graph_ref_for_funcptr_id(
-                    rtyper, graph_id,
-                )
-            else {
-                continue;
-            };
-            if candidates
-                .iter()
-                .any(|c| GraphKey::of(c) == GraphKey::of(&callee))
-            {
-                continue;
-            }
-            if !is_inlinable_leaf_helper(&callee) {
-                continue;
-            }
-            candidates.push(callee);
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-    // `inline.py Inliner` mutates `graph` through its blocks; the caller
-    // owns this graph, so a handle sharing the same blocks is the graph.
+    use crate::flowspace::model::GraphKey;
+    use crate::translator::backendopt::inline::{
+        CalleeMatcher, InlineFuncTarget, always_inline, inline_function, iter_callsites,
+    };
+    // `inline.py Inliner` mutates blocks, so this handle shares the caller's
+    // blocks while retaining its return/exception endpoints and attributes.
     let handle = std::rc::Rc::new(std::cell::RefCell::new(
         crate::flowspace::model::FunctionGraph {
             name: graph.name.clone(),
@@ -264,21 +226,115 @@ fn prejit_inline_lowlevel_leaf_helpers(
             _seen_by_the_backend: std::cell::Cell::new(false),
         },
     ));
-    for callee in candidates {
-        let _ = crate::translator::backendopt::inline::inline_function(
-            translator,
-            crate::translator::backendopt::inline::InlineFuncTarget::Graph(callee),
-            handle.clone(),
-            (),
-            crate::translator::backendopt::canraise::RaiseAnalyzer::new(translator),
-            None,
-            true,
-        );
+    let mut refused = Vec::new();
+    loop {
+        let mut candidates = Vec::new();
+        for site in iter_callsites(&handle, CalleeMatcher::Any, translator) {
+            let Some(callee) = site.graph else { continue };
+            let key = GraphKey::of(&callee);
+            if refused.contains(&key)
+                || candidates.iter().any(|g| GraphKey::of(g) == key)
+                || callee
+                    .borrow()
+                    .func
+                    .as_ref()
+                    .is_some_and(|f| f._dont_inline_)
+            {
+                continue;
+            }
+            if always_inline(&callee)
+                || (rtyper.is_lowlevel_helper_graph(key.as_usize())
+                    && is_inlinable_leaf_helper(&callee))
+            {
+                candidates.push(callee);
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        for callee in candidates {
+            let key = GraphKey::of(&callee);
+            // `BaseInliner.inline_all` refuses self-recursion. The global
+            // `auto_inlining` driver exposes mutually recursive calls while
+            // updating callees; this per-caller pass leaves such cycles as
+            // calls without mutating shared callee graphs.
+            let mut seen = Vec::new();
+            let recursive = prejit_marked_call_reaches(&callee, &key, translator, &mut seen);
+            if !recursive {
+                for site in iter_callsites(&handle, CalleeMatcher::Graph(&callee), translator) {
+                    // The Result adapter can encode propagation as a catch
+                    // immediately forwarding the same exception pair. This
+                    // is `BaseInliner.rewire_exceptblock_no_guard`, not an
+                    // exception handler requiring guarded-call matching.
+                    let mut block = site.block.borrow_mut();
+                    let propagates = block.canraise()
+                        && site.op_index + 1 == block.operations.len()
+                        && block.exits.len() == 2
+                        && block.exits[0].borrow().exitcase.is_none()
+                        && {
+                            let link = block.exits[1].borrow();
+                            link.target.as_ref().is_some_and(|target| {
+                                std::rc::Rc::ptr_eq(target, &graph.exceptblock)
+                            }) && link.args.len() == 2
+                                && link.last_exception.as_ref()
+                                    == link.args.first().and_then(Option::as_ref)
+                                && link.last_exc_value.as_ref()
+                                    == link.args.get(1).and_then(Option::as_ref)
+                        };
+                    if propagates {
+                        block.exitswitch = None;
+                        block.exits.truncate(1);
+                    }
+                }
+            }
+            if recursive
+                || inline_function(
+                    translator,
+                    InlineFuncTarget::Graph(callee),
+                    handle.clone(),
+                    (),
+                    crate::translator::backendopt::canraise::RaiseAnalyzer::new(translator),
+                    None,
+                    true,
+                )
+                .is_err()
+            {
+                refused.push(key);
+            }
+        }
     }
-    debug_assert!(std::rc::Rc::ptr_eq(
-        &handle.borrow().startblock,
-        &graph.startblock
-    ));
+}
+
+fn prejit_marked_call_reaches(
+    graph: &crate::flowspace::model::GraphRef,
+    target: &crate::flowspace::model::GraphKey,
+    translator: &crate::translator::translator::TranslationContext,
+    seen: &mut Vec<crate::flowspace::model::GraphKey>,
+) -> bool {
+    use crate::translator::backendopt::inline::{CalleeMatcher, always_inline, iter_callsites};
+    let key = crate::flowspace::model::GraphKey::of(graph);
+    if seen.contains(&key) {
+        return false;
+    }
+    seen.push(key);
+    for site in iter_callsites(graph, CalleeMatcher::Any, translator) {
+        let Some(callee) = site.graph else { continue };
+        if !always_inline(&callee)
+            || callee
+                .borrow()
+                .func
+                .as_ref()
+                .is_some_and(|f| f._dont_inline_)
+        {
+            continue;
+        }
+        if &crate::flowspace::model::GraphKey::of(&callee) == target
+            || prejit_marked_call_reaches(&callee, target, translator, seen)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_inlinable_leaf_helper(callee: &crate::flowspace::model::GraphRef) -> bool {
@@ -1292,174 +1348,16 @@ impl CodeWriter {
         // RPython: graph = copygraph(graph, shallowvars=True) (codewriter.py:38)
         // In Rust, Transformer.transform() already clones the graph.
 
-        // Step 0: annotate + rtype (majit-specific)
-        // RPython: types are already on Variable.concretetype from the rtyper.
-        //
-        // The legacy walker was narrowed to the Skip arm; the dual-gate
-        // logic was lifted into the shared
-        // [`Self::dual_gate_type_state`] helper so the parser-level
-        // debug snapshot in `make_jitcodes`
-        // (in `lib.rs`) can route through the same path.
-        // `dual_gate_publish_concretetypes` Match commits kinds; Skip
-        // annotates and returns `LinksFollowed` so this clone can cut
-        // unfollowed links then `resolve_types`.
-        let (published, skip_followed) =
-            self.dual_gate_publish_concretetypes(graph, callcontrol, path);
-
-        // Indirect calls were lowered in place on the graphs `CallControl`
-        // owns (`CallControl::lower_registered_indirect_calls`), before this
-        // clone. A family with no registered impl stays `OpKind::IndirectCall`
-        // with `graphs=None` (the unknown family).
-        // Match may have cut the GraphStore graph (`transform_dead_code`);
-        // the drain clone was taken before publish, so re-read after accept.
-        let mut graph_owned = if published.is_some() {
-            callcontrol
-                .function_graphs()
-                .get(path)
-                .map(|g| FunctionGraph::clone(&g))
-                .unwrap_or_else(|| graph.clone())
-        } else {
-            graph.clone()
-        };
-        if let Some(mut followed) = skip_followed {
-            // Skip path: dual-gate already annotated this graph (shared
-            // Variable cells). `rtyper.py specialize` runs
-            // `annotator.simplify` (`transform_dead_code`) then
-            // specializes blocks (`resolve_types`) on the same object
-            // jtransform reads.
-            let bookkeeper = callcontrol.bookkeeper().unwrap_or_else(|| {
-                std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new())
-            });
-            skip_arm_tdc_then_resolve(
-                &mut graph_owned,
-                &mut followed,
-                &bookkeeper,
-                &callcontrol.raw_alloc_flavor_structs,
-            );
-            convert_none_operands(&mut graph_owned, callcontrol);
-            if let Ok((_, rtyper)) = self.dual_gate_registry(callcontrol).ensure_session() {
-                crate::translator::rtyper::cutover::stamp_named_ref_call_dests(
-                    &graph_owned,
-                    &rtyper,
-                );
-            }
-            for var in graph_owned.iter_variables() {
-                *var.annotation.borrow_mut() = None;
-            }
-            crate::translator::rtyper::cutover::stamp_rootscope_int_bank(&graph_owned);
-        }
-        // `rtyper.py specialize_block` rewrote hops to Constants on the
-        // PyGraph (`translate_hl_to_ll` `same_as(Constant, op.result)`).
-        // Copy that rewrite onto this clone so jtransform sees a `Const*`
-        // the way `jtransform.py` reads the rtyper's one graph.
-        if let Some((_, const_results)) = published.as_ref() {
-            crate::translator::rtyper::cutover::apply_rtyper_const_results(
-                &mut graph_owned,
-                const_results,
-                Some(callcontrol.function_graphs()),
-                Some(self.dual_gate_registry(callcontrol).as_ref()),
-            );
-        }
-        let real_value_to_var = published.map(|(value_to_var, _)| value_to_var);
-        // The error carrier's `raise e` / `except OperationError as e`
-        // edges, annotated as such, move to the runtime exception value
-        // before jtransform reads them. Hierarchies are minted when the
-        // registry is built, so the raise guard can ask whether the
-        // raised value's class is one of them.
-        let registry = self.dual_gate_registry(callcontrol);
-        let belongs_bk = registry.bookkeeper().clone();
-        crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
+        let mut graph_owned = self.prepare_legacy_graph(graph, path, callcontrol);
+        // `WarmRunnerDesc.prejit_optimizations_minimal_inline`: the legacy
+        // projection needs the same marked-graph expansion as the opname
+        // projection. Prepare each callee through the existing rtyper bridge
+        // before `Variable.copy` carries its types into the caller. Shared
+        // graphs and their operation-index bindings remain unchanged.
+        crate::inline::inline_marked_graph(
             &mut graph_owned,
-            &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
-        );
-        crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph_owned, callcontrol);
-        // Pre-jtransform rtyper fold of unit-variant ctors to singleton
-        // instance constants (`rtyper/rpbc.py::SingleFrozenPBCRepr`).
-        // Catches both the Match-arm and Skip-arm graphs; the
-        // companion fold in `flowspace_adapter::
-        // legacy_const_define_hlvalue` only reaches Match-arm graphs.
-        crate::translator::rtyper::unit_variant_fold::fold_unit_variant_ctors(
-            &mut graph_owned,
-            Some(registry.bookkeeper()),
-        );
-        // `resolve_types` (called upstream by the rtyper) already
-        // commits each backing Variable's `concretetype` cell as it
-        // resolves, so jtransform reads kinds via
-        // `FunctionGraph::concretetype_of(&v)` (the upstream
-        // `getkind(v.concretetype)` path) without a separate publish
-        // step here.
-        // Annotator monomorphization producer — for every Call(Method)
-        // op in the graph, look up the receiver's annotated flowspace
-        // Variable via `real_value_to_var`, resolve its concrete impl
-        // type from `SomeInstance.classdef` → `MethodDesc.selfclassdef`,
-        // and stamp the synthesized `CallPath` onto
-        // `CallTarget::Method.resolved_path`. The resolver fast path in
-        // `CallControl::resolve_method` / `resolve_method_impl_type`
-        // then does `function_graphs.get(&path)` directly instead of
-        // the receiver-root heuristic (mirrors `bookkeeper.py getmethoddesc
-        // getmethoddesc` classdef-keyed dispatch). Ops whose receiver
-        // carries no SomeInstance annotation are left untouched.
-        if let Some(value_to_var) = real_value_to_var.as_ref() {
-            stamp_classdef_hints_on_graph(&mut graph_owned, value_to_var);
-        }
-        // `ll_copy` (`rlist.py`) of a fixed GcArray into a raw `Vec`.
-        // The rich graph still names `<[T]>::to_vec`; retarget a
-        // `FixedSizeListRepr` self to `ll_vec_copy_from_fixed_list_{segment}`.
-        let empty_value_to_var = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
-        let value_to_var_or_empty = real_value_to_var.as_ref().unwrap_or(&empty_value_to_var);
-        crate::codewriter::interior_ptr::rewrite_interior_getitem_producers(
-            &mut graph_owned,
-            value_to_var_or_empty,
-        );
-        if let Some(value_to_var) = real_value_to_var.as_ref() {
-            crate::codewriter::list_to_raw::rewrite_fixed_list_to_vec(
-                &mut graph_owned,
-                value_to_var,
-                callcontrol,
-            );
-            crate::codewriter::interior_ptr::rewrite_store_through_ptr(
-                &mut graph_owned,
-                value_to_var,
-                &|name| struct_is_repr_transparent(callcontrol, name),
-                &|name| interior_struct_layout(callcontrol, name),
-                &|name| struct_is_raw_flavor(callcontrol, name),
-            );
-        } else {
-            crate::codewriter::interior_ptr::lower_unannotated_interior_accesses(
-                &mut graph_owned,
-                &|name| struct_is_repr_transparent(callcontrol, name),
-                &|name| interior_struct_layout(callcontrol, name),
-                &|name| struct_is_raw_flavor(callcontrol, name),
-                &|target| {
-                    callcontrol
-                        .target_to_path_and_graph(target)
-                        .and_then(|(_, callee)| {
-                            crate::codewriter::interior_ptr::graph_interior_return_type(&callee)
-                        })
-                },
-            );
-        }
-        // rstr.py `StringRepr.convert_const` resolves string literals into
-        // prebuilt `Ptr(STR)` constants before the codewriter sees the
-        // graph. Fold the synthetic `__str_const` calls the front lowers
-        // literals to, so jtransform sees a constant rather than a call.
-        crate::translator::rtyper::str_const_fold::fold_str_consts(&mut graph_owned);
-        // String view construction is an identity in the model graph. When a
-        // box call receives a proven literal, the interned `W_UnicodeObject`
-        // is one Ref constant — not an rstr `Ptr(STR)`.
-        crate::translator::rtyper::box_str_const_fold::fold_box_str_constants(&mut graph_owned);
-
-        // `all.py backend_optimizations` runs
-        // `simplify.transform_dead_op_vars(graph, translator)` before
-        // `CodeWriter.transform_graph_to_jitcode` reaches jtransform.
-        let registry = self.real_rtyper_registry.borrow().clone();
-        crate::model::transform_dead_op_vars(
-            &mut graph_owned,
-            &DeadCallLookup {
-                callcontrol,
-                registry: registry.as_deref(),
-            },
+            callcontrol,
+            &mut |callee, path, cc| self.prepare_legacy_graph(callee, path, cc),
         );
 
         // RPython codewriter.py:37 `portal_jd =
@@ -1813,6 +1711,189 @@ impl CodeWriter {
         }
     }
 
+    /// Materialise the legacy projection of the rtyped graph before graph
+    /// rewriting. Both codewriting and `BaseInliner.copy_block` consume this
+    /// projection, so inlined operations keep the same exception and type
+    /// lowering as a separately codewritten callee.
+    fn prepare_legacy_graph(
+        &mut self,
+        graph: &FunctionGraph,
+        path: &crate::parse::CallPath,
+        callcontrol: &mut CallControl,
+    ) -> FunctionGraph {
+        // Step 0: annotate + rtype (majit-specific)
+        // RPython: types are already on Variable.concretetype from the rtyper.
+        //
+        // The legacy walker was narrowed to the Skip arm; the dual-gate
+        // logic was lifted into the shared
+        // [`Self::dual_gate_type_state`] helper so the parser-level
+        // debug snapshot in `make_jitcodes`
+        // (in `lib.rs`) can route through the same path.
+        // `dual_gate_publish_concretetypes` Match commits kinds; Skip
+        // annotates and returns `LinksFollowed` so this clone can cut
+        // unfollowed links then `resolve_types`.
+        let (published, skip_followed) =
+            self.dual_gate_publish_concretetypes(graph, callcontrol, path);
+
+        // Indirect calls were lowered in place on the graphs `CallControl`
+        // owns (`CallControl::lower_registered_indirect_calls`), before this
+        // clone. A family with no registered impl stays `OpKind::IndirectCall`
+        // with `graphs=None` (the unknown family).
+        // Match may have cut the GraphStore graph (`transform_dead_code`);
+        // the drain clone was taken before publish, so re-read after accept.
+        let mut graph_owned = if published.is_some() {
+            callcontrol
+                .function_graphs()
+                .get(path)
+                .map(|g| FunctionGraph::clone(&g))
+                .unwrap_or_else(|| graph.clone())
+        } else {
+            graph.clone()
+        };
+        if let Some(mut followed) = skip_followed {
+            // Skip path: dual-gate already annotated this graph (shared
+            // Variable cells). `rtyper.py specialize` runs
+            // `annotator.simplify` (`transform_dead_code`) then
+            // specializes blocks (`resolve_types`) on the same object
+            // jtransform reads.
+            let bookkeeper = callcontrol.bookkeeper().unwrap_or_else(|| {
+                std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new())
+            });
+            skip_arm_tdc_then_resolve(
+                &mut graph_owned,
+                &mut followed,
+                &bookkeeper,
+                &callcontrol.raw_alloc_flavor_structs,
+            );
+            convert_none_operands(&mut graph_owned, callcontrol);
+            if let Ok((_, rtyper)) = self.dual_gate_registry(callcontrol).ensure_session() {
+                crate::translator::rtyper::cutover::stamp_named_ref_call_dests(
+                    &graph_owned,
+                    &rtyper,
+                );
+            }
+            for var in graph_owned.iter_variables() {
+                *var.annotation.borrow_mut() = None;
+            }
+            crate::translator::rtyper::cutover::stamp_rootscope_int_bank(&graph_owned);
+        }
+        // `rtyper.py specialize_block` rewrote hops to Constants on the
+        // PyGraph (`translate_hl_to_ll` `same_as(Constant, op.result)`).
+        // Copy that rewrite onto this clone so jtransform sees a `Const*`
+        // the way `jtransform.py` reads the rtyper's one graph.
+        if let Some((_, const_results)) = published.as_ref() {
+            crate::translator::rtyper::cutover::apply_rtyper_const_results(
+                &mut graph_owned,
+                const_results,
+                Some(callcontrol.function_graphs()),
+                Some(self.dual_gate_registry(callcontrol).as_ref()),
+            );
+        }
+        let real_value_to_var = published.map(|(value_to_var, _)| value_to_var);
+        // The error carrier's `raise e` / `except OperationError as e`
+        // edges, annotated as such, move to the runtime exception value
+        // before jtransform reads them. Hierarchies are minted when the
+        // registry is built, so the raise guard can ask whether the
+        // raised value's class is one of them.
+        let registry = self.dual_gate_registry(callcontrol);
+        let belongs_bk = registry.bookkeeper().clone();
+        crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
+            &mut graph_owned,
+            &callcontrol.error_carrier().clone(),
+            &|name| belongs_bk.exception_class_name_belongs(name),
+        );
+        crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph_owned, callcontrol);
+        // Pre-jtransform rtyper fold of unit-variant ctors to singleton
+        // instance constants (`rtyper/rpbc.py::SingleFrozenPBCRepr`).
+        // Catches both the Match-arm and Skip-arm graphs; the
+        // companion fold in `flowspace_adapter::
+        // legacy_const_define_hlvalue` only reaches Match-arm graphs.
+        crate::translator::rtyper::unit_variant_fold::fold_unit_variant_ctors(
+            &mut graph_owned,
+            Some(registry.bookkeeper()),
+        );
+        // `resolve_types` (called upstream by the rtyper) already
+        // commits each backing Variable's `concretetype` cell as it
+        // resolves, so jtransform reads kinds via
+        // `FunctionGraph::concretetype_of(&v)` (the upstream
+        // `getkind(v.concretetype)` path) without a separate publish
+        // step here.
+        // Annotator monomorphization producer — for every Call(Method)
+        // op in the graph, look up the receiver's annotated flowspace
+        // Variable via `real_value_to_var`, resolve its concrete impl
+        // type from `SomeInstance.classdef` → `MethodDesc.selfclassdef`,
+        // and stamp the synthesized `CallPath` onto
+        // `CallTarget::Method.resolved_path`. The resolver fast path in
+        // `CallControl::resolve_method` / `resolve_method_impl_type`
+        // then does `function_graphs.get(&path)` directly instead of
+        // the receiver-root heuristic (mirrors `bookkeeper.py getmethoddesc
+        // getmethoddesc` classdef-keyed dispatch). Ops whose receiver
+        // carries no SomeInstance annotation are left untouched.
+        if let Some(value_to_var) = real_value_to_var.as_ref() {
+            stamp_classdef_hints_on_graph(&mut graph_owned, value_to_var);
+        }
+        // `ll_copy` (`rlist.py`) of a fixed GcArray into a raw `Vec`.
+        // The rich graph still names `<[T]>::to_vec`; retarget a
+        // `FixedSizeListRepr` self to `ll_vec_copy_from_fixed_list_{segment}`.
+        let empty_value_to_var = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
+        let value_to_var_or_empty = real_value_to_var.as_ref().unwrap_or(&empty_value_to_var);
+        crate::codewriter::interior_ptr::rewrite_interior_getitem_producers(
+            &mut graph_owned,
+            value_to_var_or_empty,
+        );
+        if let Some(value_to_var) = real_value_to_var.as_ref() {
+            crate::codewriter::list_to_raw::rewrite_fixed_list_to_vec(
+                &mut graph_owned,
+                value_to_var,
+                callcontrol,
+            );
+            crate::codewriter::interior_ptr::rewrite_store_through_ptr(
+                &mut graph_owned,
+                value_to_var,
+                &|name| struct_is_repr_transparent(callcontrol, name),
+                &|name| interior_struct_layout(callcontrol, name),
+                &|name| struct_is_raw_flavor(callcontrol, name),
+            );
+        } else {
+            crate::codewriter::interior_ptr::lower_unannotated_interior_accesses(
+                &mut graph_owned,
+                &|name| struct_is_repr_transparent(callcontrol, name),
+                &|name| interior_struct_layout(callcontrol, name),
+                &|name| struct_is_raw_flavor(callcontrol, name),
+                &|target| {
+                    callcontrol
+                        .target_to_path_and_graph(target)
+                        .and_then(|(_, callee)| {
+                            crate::codewriter::interior_ptr::graph_interior_return_type(&callee)
+                        })
+                },
+            );
+        }
+        // rstr.py `StringRepr.convert_const` resolves string literals into
+        // prebuilt `Ptr(STR)` constants before the codewriter sees the
+        // graph. Fold the synthetic `__str_const` calls the front lowers
+        // literals to, so jtransform sees a constant rather than a call.
+        crate::translator::rtyper::str_const_fold::fold_str_consts(&mut graph_owned);
+        // String view construction is an identity in the model graph. When a
+        // box call receives a proven literal, the interned `W_UnicodeObject`
+        // is one Ref constant — not an rstr `Ptr(STR)`.
+        crate::translator::rtyper::box_str_const_fold::fold_box_str_constants(&mut graph_owned);
+
+        // `all.py backend_optimizations` runs
+        // `simplify.transform_dead_op_vars(graph, translator)` before
+        // `CodeWriter.transform_graph_to_jitcode` reaches jtransform.
+        let registry = self.real_rtyper_registry.borrow().clone();
+        crate::model::transform_dead_op_vars(
+            &mut graph_owned,
+            &DeadCallLookup {
+                callcontrol,
+                registry: registry.as_deref(),
+            },
+        );
+
+        graph_owned
+    }
+
     /// Spine B entry: lower an rtyper opname helper graph and finalize it.
     ///
     /// The drain loop routes a path here (instead of through
@@ -1856,7 +1937,7 @@ impl CodeWriter {
             }
         }
         // `prejit_optimizations` → `backend_optimizations` inline step:
-        // low-level leaf helpers are inlined before the callee walk below,
+        // marked interpreter graphs and low-level leaves are inlined before the callee walk below,
         // so an inlined helper never becomes a jitcode candidate.
         {
             let session = self
@@ -1864,7 +1945,7 @@ impl CodeWriter {
                 .session_if_started()
                 .map(|(ann, rt)| (std::rc::Rc::clone(&ann.translator), std::rc::Rc::clone(&rt)));
             if let Some((translator, rt)) = session {
-                prejit_inline_lowlevel_leaf_helpers(flow_graph, &translator, &rt);
+                prejit_inline_helpers(flow_graph, &translator, &rt);
             }
         }
         // `call.py CallControl.find_all_graphs` walks regular `direct_call`
@@ -2182,6 +2263,28 @@ impl CodeWriter {
         self.make_jitcodes_pending(callcontrol, config)
     }
 
+    /// Drop the prepass types of a graph whose JitCode is written.
+    ///
+    /// A marked graph keeps them: `prejit_optimizations` splices it into each
+    /// caller from `translator.graphs`, and a caller drained later still reads
+    /// its rtyped types.
+    fn release_written_subject(&self, callcontrol: &CallControl, path: &crate::parse::CallPath) {
+        let registry = self.real_rtyper_registry.borrow();
+        let Some(registry) = registry.as_ref() else {
+            return;
+        };
+        let graphs = callcontrol.function_graphs();
+        if !graphs
+            .get(path)
+            .is_some_and(|graph| crate::inline::marked_for_inlining(&graph))
+        {
+            registry
+                .two_phase()
+                .subjects
+                .remove(&graphs.canonical_path(path));
+        }
+    }
+
     /// Drain pending graphs and fill each `Arc<JitCode>` shell's body.
     ///
     /// RPython codewriter.py:79-84: the enum_pending_graphs loop. Pyre
@@ -2298,10 +2401,7 @@ impl CodeWriter {
                     }
                 }
                 spine_b_general_routed += 1;
-                if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
-                    let canonical = callcontrol.function_graphs().canonical_path(&path);
-                    registry.two_phase().subjects.remove(&canonical);
-                }
+                self.release_written_subject(callcontrol, &path);
                 continue;
             }
             let Some(graph) = callcontrol
@@ -2354,10 +2454,7 @@ impl CodeWriter {
                     jitcode.set_jitdriver_sd(jd.index);
                 }
             }
-            if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
-                let canonical = callcontrol.function_graphs().canonical_path(&path);
-                registry.two_phase().subjects.remove(&canonical);
-            }
+            self.release_written_subject(callcontrol, &path);
         }
         if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
             crate::translator::rtyper::cutover::emit_graphstore_tdc_cut_summary(registry);
@@ -4092,6 +4189,60 @@ mod exception_class_hierarchy_tests {
 }
 
 #[cfg(test)]
+mod release_written_subject_tests {
+    use super::CodeWriter;
+    use crate::flowspace::model::{Block, GraphKey};
+    use crate::model::FunctionGraph;
+    use crate::parse::CallPath;
+    use crate::translator::rtyper::call_registry::TwoPhaseSubject;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    #[test]
+    fn a_marked_graph_keeps_its_types_for_callers_written_later() {
+        let mut callcontrol = crate::call::CallControl::new();
+        let writer = CodeWriter::new();
+        let registry = writer.dual_gate_registry(&callcontrol);
+        let mut kept = Vec::new();
+        for (name, hint, dont_inline) in [
+            ("plain", None, false),
+            ("marked", Some("always_inline"), false),
+            ("marked_try", Some("always_inline_try"), false),
+            ("refused", Some("always_inline"), true),
+        ] {
+            let path = CallPath::from_segments([name]);
+            let mut graph = FunctionGraph::new(name);
+            graph.hints.extend(hint.map(String::from));
+            graph.func.dont_inline = dont_inline;
+            callcontrol.register_function_graph(path.clone(), graph);
+            let typed = Rc::new(RefCell::new(crate::flowspace::model::FunctionGraph::new(
+                name,
+                Block::shared(vec![]),
+            )));
+            registry.two_phase().insert_subject(
+                path.clone(),
+                TwoPhaseSubject {
+                    graph_key: GraphKey::of(&typed),
+                    graph: typed,
+                    pygraph: None,
+                    value_to_var: HashMap::new(),
+                    value_to_var_candidates: HashMap::new(),
+                    constant_concretetypes: HashMap::new(),
+                    constant_hlvalues: HashMap::new(),
+                    block_map: HashMap::new(),
+                },
+            );
+            writer.release_written_subject(&callcontrol, &path);
+            if registry.two_phase().subjects.contains_key(&path) {
+                kept.push(name);
+            }
+        }
+        assert_eq!(kept, ["marked", "marked_try"]);
+    }
+}
+
+#[cfg(test)]
 mod skip_arm_tdc_order_tests {
     use super::skip_arm_tdc_then_resolve;
     use crate::annotator::bookkeeper::Bookkeeper;
@@ -4722,7 +4873,7 @@ mod skip_arm_tdc_order_tests {
 
 #[cfg(test)]
 mod opname_spine_prejit_tests {
-    use super::prejit_remove_obvious_noops;
+    use super::{prejit_inline_helpers, prejit_remove_obvious_noops};
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::codewriter::call::CallControl;
     use crate::codewriter::codewriter::CodeWriter;
@@ -4760,6 +4911,172 @@ mod opname_spine_prejit_tests {
     use crate::translator::translator::TranslationContext;
     use majit_ir::descr::{ExtraEffect, OopSpecIndex};
     use std::rc::Rc;
+
+    fn marked_int_graph(name: &str, marked: bool) -> crate::flowspace::model::GraphRef {
+        let x = variable_with_lltype("x", LowLevelType::Signed);
+        let start = Block::shared(vec![Hlvalue::Variable(x.clone())]);
+        let result = variable_with_lltype("return_value", LowLevelType::Signed);
+        let mut graph =
+            FunctionGraph::with_return_var(name, start.clone(), Hlvalue::Variable(result));
+        let mut func =
+            crate::flowspace::model::GraphFunc::new(name, Constant::new(ConstValue::None));
+        if marked {
+            func._always_inline_ = crate::flowspace::model::AlwaysInline::True;
+        }
+        graph.func = Some(func);
+        close_return(&start, &graph, x);
+        Rc::new(std::cell::RefCell::new(graph))
+    }
+
+    fn replace_int_body_with_calls(
+        graph: &crate::flowspace::model::GraphRef,
+        callees: &[crate::flowspace::model::GraphRef],
+    ) {
+        let graph = graph.borrow();
+        let start = graph.startblock.clone();
+        let mut value = start.borrow().inputargs[0].clone();
+        let mut ops = Vec::new();
+        for callee in callees {
+            let funcptr = functionptr_for_graph_with_type(
+                callee,
+                FuncType {
+                    args: vec![LowLevelType::Signed],
+                    result: LowLevelType::Signed,
+                },
+            );
+            let result = variable_with_lltype("call_result", LowLevelType::Signed);
+            ops.push(SpaceOperation::new(
+                "direct_call",
+                vec![
+                    constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void),
+                    value,
+                ],
+                Hlvalue::Variable(result.clone()),
+            ));
+            value = Hlvalue::Variable(result);
+        }
+        start.borrow_mut().operations = ops;
+        start.recloseblock(vec![
+            Link::new(vec![value], Some(graph.returnblock.clone()), None).into_ref(),
+        ]);
+    }
+
+    #[test]
+    fn prejit_marked_nonleaf_and_nested_callees_inline_without_changing_shared_graphs() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rt = RPythonTyper::new(&ann);
+        let leaf = marked_int_graph("marked_leaf", true);
+        let wrapper = marked_int_graph("marked_wrapper", true);
+        let opaque = marked_int_graph("unmarked", false);
+        let caller = marked_int_graph("caller", false);
+        // The marked nonleaf exceeds the full heuristic threshold, yet has
+        // weight zero in `auto_inlining` and exposes another marked call.
+        replace_int_body_with_calls(&wrapper, &[leaf.clone(), opaque.clone()]);
+        let mut last = wrapper.borrow().startblock.borrow().inputargs[0].clone();
+        let mut prefix = Vec::new();
+        for _ in 0..80 {
+            let result = variable_with_lltype("sum", LowLevelType::Signed);
+            prefix.push(SpaceOperation::new(
+                "int_add",
+                vec![
+                    last,
+                    constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
+                ],
+                Hlvalue::Variable(result.clone()),
+            ));
+            last = Hlvalue::Variable(result);
+        }
+        wrapper
+            .borrow()
+            .startblock
+            .borrow_mut()
+            .operations
+            .splice(0..0, prefix);
+        replace_int_body_with_calls(&caller, std::slice::from_ref(&wrapper));
+        ann.translator
+            .graphs
+            .borrow_mut()
+            .extend([leaf, wrapper.clone(), opaque.clone()]);
+        let original = graph_opnames(&wrapper.borrow());
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+        assert_eq!(
+            graph_opnames(&wrapper.borrow()),
+            original,
+            "shared rtyper graph is unchanged"
+        );
+        let calls = crate::translator::backendopt::inline::iter_callsites(
+            &caller,
+            crate::translator::backendopt::inline::CalleeMatcher::Any,
+            &ann.translator,
+        );
+        assert_eq!(calls.len(), 1);
+        assert!(Rc::ptr_eq(calls[0].graph.as_ref().unwrap(), &opaque));
+    }
+
+    #[test]
+    fn prejit_dont_inline_takes_precedence_and_unmarked_tiny_graph_stays_a_call() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rt = RPythonTyper::new(&ann);
+        let blocked = marked_int_graph("blocked", true);
+        blocked.borrow_mut().func.as_mut().unwrap()._dont_inline_ = true;
+        let tiny = marked_int_graph("tiny", false);
+        let marked = marked_int_graph("marked", true);
+        let caller = marked_int_graph("caller", false);
+        replace_int_body_with_calls(&caller, &[blocked.clone(), tiny.clone(), marked.clone()]);
+        ann.translator
+            .graphs
+            .borrow_mut()
+            .extend([blocked.clone(), tiny.clone(), marked]);
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+        let calls = crate::translator::backendopt::inline::iter_callsites(
+            &caller,
+            crate::translator::backendopt::inline::CalleeMatcher::Any,
+            &ann.translator,
+        );
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .any(|s| Rc::ptr_eq(s.graph.as_ref().unwrap(), &blocked))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|s| Rc::ptr_eq(s.graph.as_ref().unwrap(), &tiny))
+        );
+    }
+
+    #[test]
+    fn prejit_recursive_marked_graphs_remain_calls() {
+        for mutual in [false, true] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rt = RPythonTyper::new(&ann);
+            let a = marked_int_graph("a", true);
+            let b = marked_int_graph("b", true);
+            let caller = marked_int_graph("caller", false);
+            replace_int_body_with_calls(&a, &[if mutual { b.clone() } else { a.clone() }]);
+            replace_int_body_with_calls(&b, std::slice::from_ref(&a));
+            replace_int_body_with_calls(&caller, std::slice::from_ref(&a));
+            ann.translator.graphs.borrow_mut().extend([a, b]);
+            prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+            assert_eq!(graph_opnames(&caller.borrow()), ["direct_call"]);
+        }
+    }
+
+    #[test]
+    fn prejit_cannot_inline_keeps_exception_guarded_site() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rt = RPythonTyper::new(&ann);
+        let callee = marked_int_graph("guarded_callee", true);
+        let caller = marked_int_graph("caller", false);
+        replace_int_body_with_calls(&caller, std::slice::from_ref(&callee));
+        caller.borrow().startblock.borrow_mut().exitswitch =
+            Some(Hlvalue::Constant(c_last_exception()));
+        ann.translator.graphs.borrow_mut().push(callee);
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+        assert_eq!(graph_opnames(&caller.borrow()), ["direct_call"]);
+        assert!(caller.borrow().startblock.borrow().canraise());
+    }
 
     fn graph_opnames(graph: &FunctionGraph) -> Vec<String> {
         graph

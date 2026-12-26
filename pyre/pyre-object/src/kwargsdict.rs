@@ -14,7 +14,7 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::dictmultiobject::DictStrategy;
+use crate::dictmultiobject::DictStrategyMethods;
 use crate::pyobject::{PY_NULL, PyObjectRef};
 use rustpython_wtf8::Wtf8;
 
@@ -47,7 +47,11 @@ use rustpython_wtf8::Wtf8;
 ///   are constant via `jit.look_inside_iff`.
 /// - At size ≥ 16 entries (`kwargsdict.py`) the strategy
 ///   auto-promotes to `UnicodeDictStrategy` to avoid degenerate O(n).
-pub struct KwargsDictStrategy;
+#[repr(C)]
+pub struct KwargsDictStrategy {
+    pub base: crate::dictmultiobject::DictStrategy,
+}
+crate::dict_strategy_class!(kwargs_dict_class, KwargsDictStrategy);
 
 /// `ll_getitem_fast` on the parallel `keys_w` / `values_w` lists
 /// (`kwargsdict.py` `keys_w[i]` / `values_w[i]`).
@@ -62,16 +66,13 @@ fn kwargs_at(items: &Vec<PyObjectRef>, i: usize) -> PyObjectRef {
     items[i]
 }
 
-/// `pypy/objspace/std/kwargsdict.py KwargsDictStrategy`
-/// singleton — matches PyPy's `space.fromcache(KwargsDictStrategy)`.
-pub static KWARGS_DICT_STRATEGY: KwargsDictStrategy = KwargsDictStrategy;
-
-crate::define_prebuilt_dict_strategy_ref!(
+// `pypy/objspace/std/kwargsdict.py KwargsDictStrategy`
+// singleton — matches PyPy's `space.fromcache(KwargsDictStrategy)`.
+crate::define_prebuilt_dict_strategy!(
     KWARGS_DICT_STRATEGY_REF,
     kwargs_dict_strategy_ref,
-    crate::dictmultiobject::StrategyKind::Kwargs,
-    &KWARGS_DICT_STRATEGY,
-    DYN_IMPL_KwargsDictStrategy_canonical_dyn
+    KwargsDictStrategy,
+    kwargs_dict_class
 );
 
 /// `KwargsDictStrategy` backing — erased `([], [])` parallel arrays
@@ -109,7 +110,7 @@ pub fn kwargs_dict_storage_gc_type_id() -> u32 {
 /// lowering for it, so the last modellable point is the call itself.
 ///
 /// # Safety
-/// `w_dict` must be a valid `W_DictObject` on [`KWARGS_DICT_STRATEGY`].
+/// `w_dict` must be a valid `W_DictObject` on [`KwargsDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_kwargs_to_object_strategy(w_dict: PyObjectRef) {
     // Same three hazards as `w_dict_switch_int_to_object_strategy`: the
@@ -158,7 +159,7 @@ const KWARGS_PROMOTE_THRESHOLD: usize = 16;
 ///
 /// # Safety
 /// `obj` must point to a valid `W_DictObject` whose strategy is
-/// [`KWARGS_DICT_STRATEGY`].
+/// [`KwargsDictStrategy`].
 #[inline]
 unsafe fn kwargs_storage<'a>(obj: PyObjectRef) -> &'a (Vec<PyObjectRef>, Vec<PyObjectRef>) {
     let dict = &*(obj as *const crate::dictmultiobject::W_DictObject);
@@ -225,7 +226,7 @@ impl KwargsDictStrategy {
             let old = kwargs_storage(roots.get(dict_slot));
             roots.publish(&[kwargs_at(&old.0, i), kwargs_at(&old.1, i)]);
         }
-        let fresh = crate::dictmultiobject::UNICODE_DICT_STRATEGY.get_empty_storage();
+        let fresh = crate::dictmultiobject::UnicodeDictStrategy::cached().get_empty_storage();
         let fresh_slot = roots.publish(&[fresh as crate::PyObjectRef]);
         let w_dict = roots.get(dict_slot);
         let dict = &mut *(w_dict as *mut crate::dictmultiobject::W_DictObject);
@@ -253,7 +254,7 @@ fn kwargs_setitem_correct_indirection_iff(
     w_key: PyObjectRef,
     _w_value: PyObjectRef,
 ) -> bool {
-    let length = unsafe { KWARGS_DICT_STRATEGY.length(w_dict) };
+    let length = unsafe { crate::kwargsdict::KwargsDictStrategy::cached().length(w_dict) };
     majit_rlib::jit::isconstant(&length) && majit_rlib::jit::isconstant(&w_key)
 }
 
@@ -285,7 +286,7 @@ unsafe fn kwargs_setitem_correct_indirection(
     if keys_w.len() >= KWARGS_PROMOTE_THRESHOLD {
         let (mut w_dict, mut w_key, mut w_value) = (w_dict, w_key, w_value);
         crate::with_roots!(w_dict, w_key, w_value => {
-            KWARGS_DICT_STRATEGY.switch_to_unicode_strategy(w_dict)
+            crate::kwargsdict::KwargsDictStrategy::cached().switch_to_unicode_strategy(w_dict)
         });
         crate::dictmultiobject::w_dict_store(w_dict, w_key, w_value);
         return;
@@ -296,15 +297,15 @@ unsafe fn kwargs_setitem_correct_indirection(
 }
 
 /// `kwargsdict.py` `EmptyKwargsDictStrategy` / `KwargsDictStrategy`
-/// identity as a `getfield` of `dstrategy.kind` (`strategy_is`).
+/// identity as a `getfield` of `dstrategy.strategy_kind()` (`strategy_is`).
 ///
 /// # Safety
 /// `w_dict` is a live `W_DictObject`.
 #[inline]
 pub unsafe fn w_dict_is_kwargs_or_empty_kwargs(w_dict: PyObjectRef) -> bool {
     let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
-    dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::Kwargs
-        || dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::EmptyKwargs
+    dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::Kwargs
+        || dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs
 }
 
 /// `kwargsdict.py KwargsDictStrategy.setitem` for an exact-str key,
@@ -342,18 +343,18 @@ pub unsafe fn w_dict_store_kwargs_str(
     let w_key = crate::gc_roots::shadow_stack_get(dict_slot + 1);
     let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
     debug_assert!(
-        dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::EmptyKwargs
-            || dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::Kwargs,
+        dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs
+            || dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::Kwargs,
         "w_dict_store_kwargs_str: dict must be kwargs or empty-kwargs"
     );
     debug_assert!(
         KwargsDictStrategy::is_correct_type(w_key),
         "w_dict_store_kwargs_str: key must be an exact str"
     );
-    if dict.dstrategy.kind == crate::dictmultiobject::StrategyKind::EmptyKwargs {
+    if dict.dstrategy.strategy_kind() == crate::dictmultiobject::StrategyKind::EmptyKwargs {
         // `EmptyKwargsDictStrategy.switch_to_kwargs_strategy` — str key
         // only, no object/identity branch.
-        let storage = KWARGS_DICT_STRATEGY.get_empty_storage();
+        let storage = crate::kwargsdict::KwargsDictStrategy::cached().get_empty_storage();
         let _ = crate::gc_roots::pin_root(storage as crate::PyObjectRef);
         let w_dict = crate::gc_roots::shadow_stack_get(dict_slot);
         crate::dictmultiobject::install_dict_storage(w_dict, storage, kwargs_dict_strategy_ref());
@@ -387,7 +388,7 @@ pub unsafe fn w_dict_store_kwargs_str(
 /// `@jit.look_inside_iff(lambda self, w_dict, w_key:
 /// jit.isconstant(self.length(w_dict)) and jit.isconstant(w_key))`.
 fn kwargs_getitem_correct_indirection_iff(w_dict: PyObjectRef, w_key: PyObjectRef) -> bool {
-    let length = unsafe { KWARGS_DICT_STRATEGY.length(w_dict) };
+    let length = unsafe { crate::kwargsdict::KwargsDictStrategy::cached().length(w_dict) };
     majit_rlib::jit::isconstant(&length) && majit_rlib::jit::isconstant(&w_key)
 }
 
@@ -442,7 +443,7 @@ pub unsafe fn w_dict_lookup_or_null_kwargs_strategy(
 /// `kwargsdict.py _getitem_correct_indirection` iff, keyed on the borrowed
 /// str: `jit.isconstant(self.length(w_dict)) and jit.isconstant(key)`.
 fn kwargs_getitem_str_iff(w_dict: PyObjectRef, key: &Wtf8) -> bool {
-    let length = unsafe { KWARGS_DICT_STRATEGY.length(w_dict) };
+    let length = unsafe { crate::kwargsdict::KwargsDictStrategy::cached().length(w_dict) };
     majit_rlib::jit::isconstant(&length) && majit_rlib::jit::isconstant(key)
 }
 
@@ -477,13 +478,8 @@ const _jit_cannot_raise_kwargs_getitem_str_trampoline: bool = true;
 #[allow(non_upper_case_globals)]
 const _jit_cannot_raise_kwargs_getitem_str: bool = true;
 
-crate::register_dyn_impl_vtable!(
-    DYN_IMPL_KwargsDictStrategy,
-    KwargsDictStrategy,
-    DictStrategy
-);
 #[majit_macros::icf_distinct_methods]
-impl DictStrategy for KwargsDictStrategy {
+impl DictStrategyMethods for KwargsDictStrategy {
     fn strategy_kind(&self) -> crate::dictmultiobject::StrategyKind {
         crate::dictmultiobject::StrategyKind::Kwargs
     }
@@ -775,18 +771,22 @@ mod tests {
     fn kwargs_items_copy_preserves_parallel_array_order_and_identity() {
         unsafe {
             let empty = kwargs_with(&[("temporary", 0)]);
-            KWARGS_DICT_STRATEGY.clear(empty);
-            assert!(KWARGS_DICT_STRATEGY.items(empty).is_empty());
+            crate::kwargsdict::KwargsDictStrategy::cached().clear(empty);
+            assert!(
+                crate::kwargsdict::KwargsDictStrategy::cached()
+                    .items(empty)
+                    .is_empty()
+            );
 
             let w_dict = kwargs_with(&[("first", 1), ("second", 2)]);
-            let mut items = KWARGS_DICT_STRATEGY.items(w_dict);
+            let mut items = crate::kwargsdict::KwargsDictStrategy::cached().items(w_dict);
             let (keys_w, values_w) = kwargs_storage(w_dict);
             assert_eq!(items.len(), keys_w.len());
             for i in 0..keys_w.len() {
                 assert_eq!(items[i], (kwargs_at(keys_w, i), kwargs_at(values_w, i)));
             }
             items.reverse();
-            let fresh = KWARGS_DICT_STRATEGY.items(w_dict);
+            let fresh = crate::kwargsdict::KwargsDictStrategy::cached().items(w_dict);
             assert_eq!(crate::w_str_get_wtf8(fresh[0].0), "first");
             assert_eq!(crate::w_int_get_value(fresh[0].1), 1);
             assert_eq!(crate::w_str_get_wtf8(fresh[1].0), "second");
@@ -878,7 +878,7 @@ mod tests {
                 crate::dictmultiobject::StrategyKind::Kwargs
             );
             assert_eq!(
-                KWARGS_DICT_STRATEGY.length(w_dict),
+                crate::kwargsdict::KwargsDictStrategy::cached().length(w_dict),
                 KWARGS_PROMOTE_THRESHOLD
             );
 
@@ -889,7 +889,7 @@ mod tests {
                 crate::w_int_new(16)
             ));
             assert_eq!(
-                KWARGS_DICT_STRATEGY.length(w_dict),
+                crate::kwargsdict::KwargsDictStrategy::cached().length(w_dict),
                 KWARGS_PROMOTE_THRESHOLD
             );
             assert_eq!(
@@ -904,7 +904,7 @@ mod tests {
                 crate::w_int_new(99)
             ));
             assert_eq!(
-                KWARGS_DICT_STRATEGY.length(w_dict),
+                crate::kwargsdict::KwargsDictStrategy::cached().length(w_dict),
                 KWARGS_PROMOTE_THRESHOLD
             );
             assert_eq!(

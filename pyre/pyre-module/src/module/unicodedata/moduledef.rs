@@ -48,14 +48,14 @@ pyre_interpreter::py_module! {
         // `interp2app._getdefaults`). Omitted slots stay `PY_NULL` so
         // `char_and_default` still distinguishes absence from `None`.
         for name in ["digit", "decimal", "numeric", "name"] {
-            if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, name) } {
+            if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, name) }) {
                 function =
                     pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1);
                 ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
                 pyre_interpreter::__pyre_store!(ns, name, function);
             }
         }
-        if let Some(mut function) = unsafe { pyre_object::w_dict_getitem_str(ns, "iter_graphemes") } {
+        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "iter_graphemes") }) {
             function =
                 pyre_interpreter::gateway::function_set_null_positional_defaults(function, 2);
             ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);

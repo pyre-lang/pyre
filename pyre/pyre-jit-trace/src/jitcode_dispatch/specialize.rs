@@ -15581,7 +15581,7 @@ impl HelperEntry {
             .as_ref()?
             .parents
             .last()
-            .map(|parent| parent.result_slot)
+            .map(|parent| parent.paused_result_slot())
     }
 
     #[cfg(test)]

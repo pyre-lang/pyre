@@ -3699,6 +3699,8 @@ where
     Ok(StepResult::Continue)
 }
 
+// `pyopcode.py PyFrame.LOAD_GLOBAL` is inlined before JitCode creation.
+#[majit_macros::always_inline]
 pub fn execute_load_global<E: OpcodeStepExecutor>(
     executor: &mut E,
     _code: &CodeObject,

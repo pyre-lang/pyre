@@ -373,7 +373,7 @@ macro_rules! register_type_object_fnaddr {
     };
 }
 
-/// One rustc vtable of a `DictStrategy` / `SetStrategy` impl.
+/// One rustc vtable of a registered `dyn Trait` implementation.
 ///
 /// `CallControl.graphs_from` / `CodeWriter.setup_indirectcalltargets`
 /// already listed every dyn-call target graph. This descriptor supplies
@@ -399,7 +399,7 @@ pub fn fat_vtable_word<T: ?Sized>(fat: *const T) -> *const () {
 
 /// Rebuild a trait-object pointer from a data word and a vtable word.
 ///
-/// `T` must be a trait object (`dyn DictStrategy` / `dyn SetStrategy`).
+/// `T` must be a trait object (for example `dyn SetStrategy`).
 /// Used by prebuilt holders so the data word is the holder while the
 /// vtable stays the one [`register_dyn_impl_vtable!`] published
 /// (`CallControl.getfunctionptr` / `rclass.getvtable`).
@@ -419,7 +419,7 @@ pub unsafe fn fat_ptr_from_parts<T: ?Sized>(data: *const (), vtable: *const ()) 
 }
 
 /// True when `vtable` is the rustc vtable [`register_dyn_impl_vtable!`]
-/// published for `trait_leaf` (`DictStrategy` / `SetStrategy`).
+/// published for `trait_leaf` (for example `SetStrategy`).
 /// `MetaInterpStaticData.bytecode_for_address` keys on this same pointer.
 pub fn is_registered_dyn_impl_vtable(vtable: *const (), trait_leaf: &str) -> bool {
     let mut found = false;
@@ -434,7 +434,70 @@ pub fn is_registered_dyn_impl_vtable(vtable: *const (), trait_leaf: &str) -> boo
 #[doc(hidden)]
 pub use paste as __paste;
 
-/// Link-time registry of every `impl DictStrategy` / `impl SetStrategy`,
+/// `FunctionReprBase.call` publishes each typed field's source funcptr.
+/// The callback enumerates translation symbols, never runtime object identities.
+pub struct FnPtrFieldFunctions {
+    pub functions: fn(&mut dyn FnMut(&'static str, usize)),
+    pub constants: fn(&mut dyn FnMut(&'static str, usize)),
+    pub instance_repr: fn() -> InstanceReprClass,
+}
+
+/// One `rtyper.instance_reprs` entry of a class whose table extends the root
+/// `OBJECT_VTABLE`: `rinstance.lowleveltype.TO`, `rinstance.rclass.getvtable()`
+/// and the type id `TypeLayoutBuilder.get_type_id` gave that GcStruct.
+pub struct InstanceReprClass {
+    /// Fully-qualified Rust path of the instance struct.
+    pub struct_path: &'static str,
+    pub vtable: &'static crate::pyobject::PyType,
+    pub gc_type_id: &'static TypeIdCell,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[::linkme::distributed_slice]
+pub static FNPTR_FIELD_FUNCTIONS: [FnPtrFieldFunctions] = [..];
+
+#[cfg(target_arch = "wasm32")]
+pub static WASM_FNPTR_FIELD_FUNCTIONS: std::sync::Mutex<Vec<FnPtrFieldFunctions>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_arch = "wasm32")]
+pub fn register_fnptr_field_functions(functions: FnPtrFieldFunctions) {
+    WASM_FNPTR_FIELD_FUNCTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(functions);
+}
+
+fn for_each_fnptr_field_carrier(mut visit: impl FnMut(&FnPtrFieldFunctions)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let functions = FNPTR_FIELD_FUNCTIONS;
+    #[cfg(target_arch = "wasm32")]
+    let locked = WASM_FNPTR_FIELD_FUNCTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(target_arch = "wasm32")]
+    let functions = locked.as_slice();
+    for carrier in functions {
+        visit(carrier);
+    }
+}
+
+pub fn for_each_fnptr_field_function(mut visit: impl FnMut(&'static str, usize)) {
+    for_each_fnptr_field_carrier(|carrier| (carrier.functions)(&mut visit));
+}
+
+pub fn for_each_fnptr_field_constant(mut visit: impl FnMut(&'static str, usize)) {
+    for_each_fnptr_field_carrier(|carrier| (carrier.constants)(&mut visit));
+}
+
+/// `heaptracker.setup_cache_gcstruct2vtable` iterates
+/// `rtyper.instance_reprs.values()`; these are the entries whose class table
+/// carries typed method fields.
+pub fn for_each_instance_repr_class(mut visit: impl FnMut(InstanceReprClass)) {
+    for_each_fnptr_field_carrier(|carrier| visit((carrier.instance_repr)()));
+}
+
+/// Link-time registry of the implementations of registered Rust dyn traits,
 /// populated by [`register_dyn_impl_vtable!`] so `dyn_impl_vtables` cannot
 /// go stale against a new impl. `distributed_slice` rejects `wasm32`, which
 /// carries the same set in [`WASM_DYN_IMPL_VTABLES`]; read both through
@@ -486,8 +549,8 @@ pub fn for_each_dyn_impl_vtable(mut visit: impl FnMut(DynImplVtableDesc)) {
 
 /// Publish the enclosing impl's rustc vtable for ICT slot binding.
 ///
-/// Expanded beside every `impl DictStrategy for T` / `impl SetStrategy
-/// for T` (blanket instantiations included) so adding an impl needs no
+/// Expanded beside each registered `impl Trait for T` (including blanket
+/// instantiations), so adding an impl needs no
 /// edit of the consumer table. `$static` is the unique link-section
 /// ident; `$ty` is the impl type.
 ///
@@ -497,14 +560,6 @@ pub fn for_each_dyn_impl_vtable(mut visit: impl FnMut(DynImplVtableDesc)) {
 /// (`CallControl.getfunctionptr` / `rclass.getvtable`).
 #[macro_export]
 macro_rules! register_dyn_impl_vtable {
-    ($static:ident, $ty:ty, DictStrategy) => {
-        $crate::__register_dyn_impl_vtable!(
-            $static,
-            $ty,
-            "DictStrategy",
-            $crate::dictmultiobject::DictStrategy
-        );
-    };
     ($static:ident, $ty:ty, SetStrategy) => {
         $crate::__register_dyn_impl_vtable!(
             $static,
