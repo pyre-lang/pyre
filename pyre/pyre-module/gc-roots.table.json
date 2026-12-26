@@ -1147,7 +1147,7 @@
       "live": [
         "it"
       ],
-      "line": 939,
+      "line": 937,
       "col": 21
     },
     {
@@ -1162,7 +1162,7 @@
       "live": [
         "ty"
       ],
-      "line": 956,
+      "line": 954,
       "col": 25
     },
     {
@@ -1178,7 +1178,7 @@
         "ty",
         "value"
       ],
-      "line": 964,
+      "line": 962,
       "col": 21
     },
     {
@@ -1193,7 +1193,7 @@
       "live": [
         "ty"
       ],
-      "line": 1017,
+      "line": 1015,
       "col": 10
     },
     {
@@ -1208,7 +1208,7 @@
       "live": [
         "cls"
       ],
-      "line": 1034,
+      "line": 1032,
       "col": 21
     },
     {
@@ -1224,7 +1224,7 @@
         "cls",
         "value"
       ],
-      "line": 1390,
+      "line": 1388,
       "col": 16
     },
     {
@@ -1240,7 +1240,7 @@
         "cls",
         "value"
       ],
-      "line": 1404,
+      "line": 1402,
       "col": 16
     },
     {
@@ -1256,7 +1256,7 @@
         "cls",
         "value"
       ],
-      "line": 1469,
+      "line": 1467,
       "col": 25
     },
     {
@@ -1271,7 +1271,7 @@
       "live": [
         "cls"
       ],
-      "line": 1518,
+      "line": 1516,
       "col": 21
     },
     {
@@ -1286,7 +1286,7 @@
       "live": [
         "cls"
       ],
-      "line": 1538,
+      "line": 1536,
       "col": 10
     },
     {
@@ -1302,7 +1302,7 @@
         "cls",
         "value"
       ],
-      "line": 1551,
+      "line": 1549,
       "col": 10
     },
     {
@@ -1318,7 +1318,7 @@
         "cls",
         "value"
       ],
-      "line": 1571,
+      "line": 1569,
       "col": 25
     },
     {
@@ -1333,7 +1333,7 @@
       "live": [
         "proto"
       ],
-      "line": 1596,
+      "line": 1594,
       "col": 15
     },
     {
@@ -1348,7 +1348,7 @@
       "live": [
         "proto"
       ],
-      "line": 1683,
+      "line": 1681,
       "col": 24
     },
     {
@@ -1363,7 +1363,7 @@
       "live": [
         "proto"
       ],
-      "line": 1700,
+      "line": 1698,
       "col": 13
     },
     {
@@ -1379,7 +1379,7 @@
         "cfield",
         "obj"
       ],
-      "line": 1713,
+      "line": 1711,
       "col": 8
     },
     {
@@ -1396,7 +1396,7 @@
         "obj",
         "proto"
       ],
-      "line": 1725,
+      "line": 1723,
       "col": 21
     },
     {
@@ -1411,7 +1411,7 @@
       "live": [
         "cfield"
       ],
-      "line": 1732,
+      "line": 1730,
       "col": 26
     },
     {
@@ -1427,7 +1427,7 @@
         "obj",
         "proto"
       ],
-      "line": 1835,
+      "line": 1833,
       "col": 19
     },
     {
@@ -1442,7 +1442,7 @@
       "live": [
         "obj"
       ],
-      "line": 1841,
+      "line": 1839,
       "col": 19
     },
     {
@@ -1457,7 +1457,7 @@
       "live": [
         "obj"
       ],
-      "line": 1972,
+      "line": 1970,
       "col": 20
     },
     {
@@ -1655,7 +1655,7 @@
       "live": [
         "obj"
       ],
-      "line": 3004,
+      "line": 3009,
       "col": 4
     },
     {
@@ -1670,7 +1670,7 @@
       "live": [
         "cls"
       ],
-      "line": 3024,
+      "line": 3029,
       "col": 25
     },
     {
@@ -1687,7 +1687,7 @@
         "proto",
         "value"
       ],
-      "line": 3200,
+      "line": 3205,
       "col": 8
     },
     {
@@ -1704,7 +1704,7 @@
         "proto",
         "value"
       ],
-      "line": 3201,
+      "line": 3206,
       "col": 21
     },
     {
@@ -2342,13 +2342,13 @@
         "exc",
         "w_strerror"
       ],
-      "line": 206,
+      "line": 213,
       "col": 20
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@740",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@748",
       "fn_ident": "__new__",
       "impl_self": "W_SSLContext",
       "segment": "map_err",
@@ -2357,13 +2357,13 @@
       "live": [
         "cls"
       ],
-      "line": 747,
+      "line": 755,
       "col": 27
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@912",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@920",
       "fn_ident": "set_keylog_filename",
       "impl_self": "W_SSLContext",
       "segment": "isinstance_str_w",
@@ -2372,13 +2372,13 @@
       "live": [
         "value"
       ],
-      "line": 929,
+      "line": 937,
       "col": 25
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1677",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1681",
       "fn_ident": "__new__",
       "impl_self": "W_MemoryBIO",
       "segment": "check_user_subclass",
@@ -2387,13 +2387,13 @@
       "live": [
         "cls"
       ],
-      "line": 1678,
+      "line": 1682,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1677",
+      "func_key": "pyre_module::module::_ssl::memory_bio_methods::<Impl>::__new__@1681",
       "fn_ident": "__new__",
       "impl_self": "W_MemoryBIO",
       "segment": "allocate_stable",
@@ -2402,7 +2402,7 @@
       "live": [
         "cls"
       ],
-      "line": 1679,
+      "line": 1683,
       "col": 22
     },
     {
