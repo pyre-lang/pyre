@@ -948,6 +948,177 @@ fn is_pin_fn(name: &str) -> bool {
         || (name.contains("gc_roots::<Impl>") && name.ends_with("::publish"))
 }
 
+/// `gc_roots::roots_moved(base, words)`: whether a slot published at `base`
+/// differs from the word it was given.
+fn is_roots_moved_fn(name: &str) -> bool {
+    name.ends_with("gc_roots::roots_moved")
+}
+
+/// The local whose words `r` hands on unchanged: `x`, a cast of `x`, `&*x`, or
+/// `&x` for a local that holds the words itself.
+///
+/// [`pin_src`] also follows a field load, which names the object the words
+/// were read from. That object can move while the words stay equal.
+fn same_words_src(r: &Rvalue) -> Option<u64> {
+    match r {
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => match &place.kind {
+            PlaceKind::Projection(base, ProjectionElem::Atom(elem)) if elem == "Deref" => {
+                bare_local(base)
+            }
+            _ => bare_local(place),
+        },
+        _ => pin_copy_src(r),
+    }
+}
+
+/// The whole local `r` takes a mutable borrow or a raw pointer of.
+fn mut_borrowed_local(r: &Rvalue) -> Option<u64> {
+    match r {
+        Rvalue::Ref { place, kind, .. } if kind.as_str() != Some("Shared") => bare_local(place),
+        Rvalue::RawPtr { place, .. } => bare_local(place),
+        _ => None,
+    }
+}
+
+/// Whether `block` copies `local` into one of `spellings` and then leaves
+/// `local` alone up to its terminator. A store through a projection may go
+/// through a pointer to it, so only whole-local stores are read past.
+fn copied_and_kept(block: &BasicBlock, local: u64, spellings: &HashSet<u64>) -> bool {
+    let mut kept = false;
+    for st in &block.statements {
+        match st.stmt_kind_ref() {
+            Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_)) => {}
+            Ok(StmtKind::Assign(place, value)) => match bare_local(place) {
+                Some(l) if l == local => kept = false,
+                Some(l) => {
+                    kept |= spellings.contains(&l) && same_words_src(value) == Some(local);
+                }
+                None => kept = false,
+            },
+            _ => kept = false,
+        }
+    }
+    kept
+}
+
+/// The locals a `roots_moved` answer of `false` proves current, by the edge
+/// that carries the answer: `(switch block, else block) -> locals`.
+///
+/// The slots are what the collector updates, so words equal to them are the
+/// words `expand_pop_roots` would reload.  Only the edge is a proof.  The other
+/// edge, a read past the join of the two, and a switch some other block also
+/// jumps to all leave the local as stale as it was.  So does a statement of the
+/// switch block that can write the answer or the words after the call.
+fn roots_moved_reloads(
+    blocks: &[BasicBlock],
+    arg_count: u64,
+    terms: &[Option<&TermKind>],
+    forward: &[bool],
+    names: &HashMap<u64, String>,
+) -> HashMap<(usize, u64), HashSet<u64>> {
+    let mut reloads: HashMap<(usize, u64), HashSet<u64>> = HashMap::new();
+    // Writes of each whole local; a parameter arrives written, and a mutable
+    // borrow may write.
+    let mut writes: HashMap<u64, usize> = (1..=arg_count).map(|l| (l, 1)).collect();
+    let mut copied_from: HashMap<u64, u64> = HashMap::new();
+    for (b, block) in blocks.iter().enumerate() {
+        if !is_forward(forward, b) {
+            continue;
+        }
+        for st in &block.statements {
+            let Ok(StmtKind::Assign(place, value)) = st.stmt_kind_ref() else {
+                continue;
+            };
+            if let Some(l) = mut_borrowed_local(value) {
+                *writes.entry(l).or_default() += 1;
+            }
+            if let Some(l) = place_local(place) {
+                *writes.entry(l).or_default() += 1;
+            }
+            if let (Some(l), Some(src)) = (bare_local(place), same_words_src(value)) {
+                copied_from.insert(l, src);
+            }
+        }
+        if let Some(TermKind::Call { call, .. }) = &terms[b]
+            && let Some(l) = bare_local(&call.dest)
+        {
+            *writes.entry(l).or_default() += 1;
+        }
+    }
+    for (b, term) in terms.iter().enumerate() {
+        if !is_forward(forward, b) {
+            continue;
+        }
+        let Some(TermKind::Call { call, target, .. }) = term else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            continue;
+        };
+        if !names.get(id).is_some_and(|n| is_roots_moved_fn(n)) {
+            continue;
+        }
+        let (Some(answer), Some(words)) = (bare_local(&call.dest), call.args.get(1)) else {
+            continue;
+        };
+        let at = *target as usize;
+        let Some(Some(TermKind::Switch { discr, targets })) = terms.get(at) else {
+            continue;
+        };
+        let SwitchTargets::If(moved, current) = targets else {
+            continue;
+        };
+        let mut tested = HashSet::new();
+        use_operand(discr, &mut tested);
+        let only_from_the_call = terms.iter().enumerate().all(|(p, t)| {
+            p == b
+                || !is_forward(forward, p)
+                || t.is_none_or(|t| !successors(t, forward).contains(target))
+        });
+        if tested != HashSet::from([answer]) || moved == current || !only_from_the_call {
+            continue;
+        }
+        let Some(asked) = operand_place(words).and_then(bare_local) else {
+            continue;
+        };
+        let mut proven = HashSet::from([asked]);
+        let mut local = asked;
+        while writes.get(&local) == Some(&1)
+            && let Some(&src) = copied_from.get(&local)
+            && proven.insert(src)
+        {
+            local = src;
+        }
+        // The call compared the operand. A local it was copied from holds the
+        // same words while nothing else writes that local: anywhere in the
+        // body, or after a copy this very block made of it.
+        let copied_here: HashSet<u64> = proven
+            .iter()
+            .copied()
+            .filter(|&l| l != answer && copied_and_kept(&blocks[b], l, &proven))
+            .collect();
+        proven.retain(|l| *l == asked || writes.get(l) == Some(&1) || copied_here.contains(l));
+        let survives_the_block = blocks[at].statements.iter().all(|st| {
+            match st.stmt_kind_ref() {
+                Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_)) => true,
+                // A whole-local store writes that local alone. A store through a
+                // projection may go through a pointer to any of them.
+                Ok(StmtKind::Assign(place, _)) => {
+                    bare_local(place).is_some_and(|l| l != answer && !proven.contains(&l))
+                }
+                _ => false,
+            }
+        });
+        if survives_the_block {
+            reloads.entry((at, *current)).or_default().extend(proven);
+        }
+    }
+    reloads
+}
+
 fn reads_root_slot(name: &str) -> bool {
     name.ends_with("gc_roots::shadow_stack_get")
         || (name.contains("gc_roots::<Impl>") && name.ends_with("::get"))
@@ -2401,8 +2572,10 @@ pub fn scan(
     let pyerror_ids = pyerror_type_ids(llbc);
     let mut pyerror_word_ids = pyerror_ids.clone();
     pyerror_word_ids.extend(result_pyerror_type_ids(llbc, &pyerror_ids));
-    // Calls that read a slice's length or test a word against null.  A moved
-    // object's stale address is still non-null, so neither answer changes.
+    // Calls that read a slice's length, test a word against null, or compare
+    // words with their slots.  A moved object's stale address is still
+    // non-null, so the first two answers do not change, and the last is the
+    // question of whether the words are stale.
     let metadata_fns: HashSet<u64> = cg
         .names
         .iter()
@@ -2413,7 +2586,7 @@ pub fn scan(
                     | "core::slice::<Impl>::is_empty"
                     | "core::ptr::mut_ptr::<Impl>::is_null"
                     | "core::ptr::const_ptr::<Impl>::is_null"
-            )
+            ) || is_roots_moved_fn(n)
         })
         .map(|(id, _)| *id)
         .collect();
@@ -3175,6 +3348,13 @@ pub fn scan(
             }
         }
 
+        let reloads = roots_moved_reloads(
+            body.body(),
+            body.locals.arg_count as u64,
+            &terms,
+            &forward,
+            &cg.names,
+        );
         let mut live_in: Vec<HashSet<u64>> = vec![HashSet::new(); n];
         // Backward liveness to a fixed point.  The bodies are small; a plain
         // worklist over predecessors converges in a handful of rounds.
@@ -3189,7 +3369,12 @@ pub fn scan(
                 let mut live: HashSet<u64> = HashSet::new();
                 for s in successors(t, &forward) {
                     if let Some(sl) = live_in.get(s as usize) {
-                        live.extend(sl.iter().copied());
+                        let reloaded = reloads.get(&(b, s));
+                        live.extend(
+                            sl.iter()
+                                .copied()
+                                .filter(|l| reloaded.is_none_or(|r| !r.contains(l))),
+                        );
                     }
                 }
                 transfer_term(
@@ -5467,6 +5652,243 @@ mod tests {
             stats.opaque_by_reason
         );
         stats
+    }
+
+    /// Publish `words`, collect, ask `roots_moved`, and read `words` in block
+    /// `read_at`: 5 is the arm where a word moved, 6 the arm where none did,
+    /// 7 the join of the two. `before_switch`: the local, if any, the switch
+    /// block stores into before it tests the answer. `before_call`: the
+    /// statements, as `(dest, source)` copies, of the block that asks; when
+    /// there are any, the call is handed local 5 instead of `words`.
+    fn stats_of_a_read_after_roots_moved(
+        read_at: usize,
+        before_switch: Option<u64>,
+        before_call: &[(u64, u64)],
+    ) -> ScanStats {
+        let span = serde_json::json!({
+            "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
+        });
+        let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
+        let gc_ty = serde_json::json!({"Deduplicated": 100});
+        let scope_ty = serde_json::json!({"Deduplicated": 200});
+        let gens = serde_json::json!({
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        });
+        let place =
+            |id: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
+        let block = |kind: serde_json::Value| {
+            serde_json::json!({
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span.clone(), "kind": kind}
+            })
+        };
+        let call = |fun: u64, args: serde_json::Value, dest: serde_json::Value, target: u64| {
+            block(serde_json::json!({"Call": {
+                "call": {
+                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": gens.clone()}},
+                    "args": args
+                },
+                "dest": dest,
+                "target": target,
+                "on_unwind": 9
+            }}))
+        };
+        let words = || serde_json::json!({"Read": place(2, &gc_ty)});
+        let tmp = || place(4, &scalar);
+        let asked = if before_call.is_empty() {
+            words()
+        } else {
+            serde_json::json!({"Read": place(5, &gc_ty)})
+        };
+        let copy = |dest: u64, source: u64| {
+            serde_json::json!({
+                "span": span.clone(),
+                "kind": {"Assign": [
+                    place(dest, &gc_ty),
+                    {"Use": [{"Read": place(source, &gc_ty)}, "Yes"]}
+                ]}
+            })
+        };
+        let mut blocks = vec![
+            call(3, serde_json::json!([]), place(1, &scope_ty), 1),
+            call(2, serde_json::json!([words()]), tmp(), 2),
+            call(1, serde_json::json!([]), tmp(), 3),
+            call(
+                5,
+                serde_json::json!([{"Read": tmp()}, asked]),
+                place(3, &scalar),
+                4,
+            ),
+            block(serde_json::json!({"Switch": {
+                "discr": {"Move": place(3, &scalar)},
+                "targets": {"If": [5, 6]}
+            }})),
+            block(serde_json::json!({"Goto": {"target": 7}})),
+            block(serde_json::json!({"Goto": {"target": 7}})),
+            block(serde_json::json!({"Goto": {"target": 8}})),
+            block(serde_json::json!("Return")),
+            serde_json::json!({"statements": [], "kind": "Cleanup", "terminator": {
+                "span": span.clone(), "kind": "UnwindResume"
+            }}),
+        ];
+        blocks[3]["statements"] = before_call
+            .iter()
+            .map(|&(dest, source)| copy(dest, source))
+            .collect();
+        if !before_call.is_empty() {
+            // `words` is bound in two arms, as a rebound slice is.
+            blocks[0]["statements"] = serde_json::json!([copy(2, 6), copy(2, 6)]);
+        }
+        if let Some(local) = before_switch {
+            blocks[4]["statements"] = serde_json::json!([{
+                "span": span.clone(),
+                "kind": {"Assign": [place(local, &scalar), {"Use": [{"Read": tmp()}, "Yes"]}]}
+            }]);
+        }
+        let after = if read_at == 7 { 8 } else { 7 };
+        blocks[read_at] = call(4, serde_json::json!([words()]), tmp(), after);
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span.clone(), "ty": ty});
+        let holder = serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta(&["fixture", "holder"]),
+            "signature": {"is_unsafe": false, "inputs": [], "output": scalar.clone()},
+            "body": {"Unstructured": {
+                "span": span.clone(),
+                "locals": {"arg_count": 0, "locals": [
+                    local(0, None, &scalar),
+                    local(1, Some("scope"), &scope_ty),
+                    local(2, Some("words"), &gc_ty),
+                    local(3, Some("moved"), &scalar),
+                    local(4, Some("tmp"), &scalar),
+                    local(5, Some("other"), &gc_ty),
+                    local(6, Some("incoming"), &gc_ty)
+                ]},
+                "body": blocks
+            }}
+        });
+        let opaque = |id: u64, path: &[&str], output: &serde_json::Value| {
+            serde_json::json!({
+                "def_id": id,
+                "item_meta": item_meta(path),
+                "signature": {"is_unsafe": false, "inputs": [], "output": output.clone()},
+                "body": "Opaque"
+            })
+        };
+        let file = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": [],
+                "fun_decls": [
+                    holder,
+                    opaque(1, &["fixture", "collect"], &scalar),
+                    opaque(2, &["pyre_object", "gc_roots", "publish_roots"], &scalar),
+                    opaque(3, &["pyre_object", "gc_roots", "push_roots"], &scope_ty),
+                    opaque(4, &["fixture", "touch"], &scalar),
+                    opaque(5, &["pyre_object", "gc_roots", "roots_moved"], &scalar)
+                ],
+                "global_decls": [],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        });
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("roots_moved fixture parses");
+        let cg = super::super::framework::build(&llbc);
+        let (_, stats) = scan(
+            &llbc,
+            &cg,
+            &HashSet::from([0, 1]),
+            &HashSet::from([3]),
+            &HashSet::from([100]),
+            &HashSet::new(),
+            &[],
+        );
+        assert_eq!(stats.unparsed_terminator_bodies, 0);
+        assert_eq!(stats.unparsed_statement_bodies, 0);
+        stats
+    }
+
+    /// `roots_moved` answering `false` is the reload of `expand_pop_roots`,
+    /// and only on its own edge.
+    #[test]
+    fn a_read_is_fresh_only_where_roots_moved_said_no() {
+        // Local 5 is neither the answer (3) nor the words (2).
+        for before_switch in [None, Some(5)] {
+            let current = stats_of_a_read_after_roots_moved(6, before_switch, &[]);
+            assert_eq!(
+                current.pin_arg_read_after, 0,
+                "store into {before_switch:?}"
+            );
+        }
+        let overwritten = stats_of_a_read_after_roots_moved(6, Some(3), &[]);
+        assert_eq!(
+            overwritten.pin_arg_read_after, 1,
+            "the switch no longer tests what the call answered"
+        );
+        for read_at in [5, 7] {
+            let stale = stats_of_a_read_after_roots_moved(read_at, None, &[]);
+            assert_eq!(stale.pin_arg_read_after, 1, "read in block {read_at}");
+            assert_eq!(stale.stale_pin_reads[0].locals, vec!["words".to_string()]);
+        }
+    }
+
+    /// A slice rebound by an earlier reload has a store in each arm. The copy
+    /// the call is handed still proves it.
+    #[test]
+    fn roots_moved_proves_a_rebound_local_it_was_copied_from() {
+        let current = stats_of_a_read_after_roots_moved(6, None, &[(5, 2)]);
+        assert_eq!(current.pin_arg_read_after, 0);
+        let stale = stats_of_a_read_after_roots_moved(7, None, &[(5, 2)]);
+        assert_eq!(stale.pin_arg_read_after, 1);
+    }
+
+    /// A copy proves its source up to the next store that can reach it.
+    #[test]
+    fn a_copy_proves_its_source_until_the_source_is_written() {
+        let span = serde_json::json!({
+            "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
+        });
+        let ty = serde_json::json!({"Deduplicated": 100});
+        let local = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": ty.clone()});
+        let through = |id: u64| {
+            serde_json::json!({
+                "kind": {"Projection": [local(id), "Deref"]}, "ty": ty.clone()
+            })
+        };
+        let store = |dest: serde_json::Value, source: u64| {
+            serde_json::json!({
+                "span": span.clone(),
+                "kind": {"Assign": [dest, {"Use": [{"Read": local(source)}, "Yes"]}]}
+            })
+        };
+        let kept = |statements: Vec<serde_json::Value>| {
+            let block: BasicBlock = serde_json::from_value(serde_json::json!({
+                "statements": statements,
+                "kind": "Regular",
+                "terminator": {"span": span.clone(), "kind": "Return"}
+            }))
+            .expect("block parses");
+            copied_and_kept(&block, 2, &HashSet::from([2, 5]))
+        };
+        assert!(kept(vec![store(local(5), 2)]));
+        let field = serde_json::json!({
+            "kind": {"Projection": [local(2), {"Field": [null, 0]}]}, "ty": ty.clone()
+        });
+        assert!(
+            !kept(vec![serde_json::json!({
+                "span": span.clone(),
+                "kind": {"Assign": [local(5), {"Use": [{"Read": field}, "Yes"]}]}
+            })]),
+            "a field load names the object, not the words"
+        );
+        assert!(kept(vec![store(local(5), 2), store(local(7), 6)]));
+        assert!(!kept(vec![]), "no copy in this block");
+        assert!(!kept(vec![store(local(7), 2)]), "7 is not what is asked");
+        assert!(!kept(vec![store(local(5), 2), store(local(2), 6)]));
+        assert!(!kept(vec![store(local(5), 2), store(through(7), 6)]));
     }
 
     /// A field load is a new pointer. Pinning the aggregate does not pin

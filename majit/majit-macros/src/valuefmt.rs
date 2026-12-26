@@ -14,7 +14,7 @@ use syn::{Expr, ExprCall, LitStr, Token};
 const FMTS: &str = "8NRSTds";
 
 /// The conversions a call site defers through its format literal.
-const DEFERRED_FMTS: &str = "Ts";
+const DEFERRED_FMTS: &str = "NTs";
 
 /// `callee(leading, ...), "format", operand, ...`
 struct SplitValuefmt {
@@ -98,7 +98,7 @@ pub(crate) fn expand_split_valuefmt(
     };
     if !DEFERRED_FMTS.contains(*format) {
         return Err(error(format!(
-            "%{format} is not a deferred conversion (only %T and %s are)"
+            "%{format} is not a deferred conversion (only %N, %T and %s are)"
         )));
     }
     let code = proc_macro2::Literal::byte_character(*format as u8);
@@ -131,6 +131,10 @@ mod tests {
             (
                 quote!(f(), "%s leads", x,),
                 quote!(f(x, b's', "", " leads")),
+            ),
+            (
+                quote!(f(a), "create '%N'", x),
+                quote!(f(a, x, b'N', "create '", "'")),
             ),
             (
                 quote!(f(a), "trails %T", x),
@@ -168,11 +172,11 @@ mod tests {
             ),
             (
                 quote!(f(a), "%d", x),
-                "%d is not a deferred conversion (only %T and %s are)",
+                "%d is not a deferred conversion (only %N, %T and %s are)",
             ),
             (
                 quote!(f(a), "%R", x),
-                "%R is not a deferred conversion (only %T and %s are)",
+                "%R is not a deferred conversion (only %N, %T and %s are)",
             ),
         ];
         for (input, want) in cases {

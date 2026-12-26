@@ -3891,7 +3891,13 @@ impl<'a> Lowering<'a> {
             return Some(self.retype_word(mir_bb, addr, &ValueType::Unsigned, &ValueType::Int));
         }
         let from = ty.map(|ty| self.value_type_of(ty));
-        if matches!(from, Some(ValueType::Int | ValueType::Unsigned)) {
+        // A `*const u8` maps to a word type, but `<*const u8>::add` answers a
+        // `Ptr` (`lltype.direct_ptradd`), which needs the cast.
+        let is_ptr = matches!(
+            value.concretetype.borrow().as_ref(),
+            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(_))
+        );
+        if !is_ptr && matches!(from, Some(ValueType::Int | ValueType::Unsigned)) {
             let from = from?;
             return Some(self.retype_word(mir_bb, value, &from, &ValueType::Int));
         }

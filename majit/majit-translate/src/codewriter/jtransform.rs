@@ -14293,6 +14293,18 @@ impl<'a> Transformer<'a> {
             {
                 return result;
             }
+            // `rewrite_op_malloc_varsize` with `op.args[0].value == rstr.STR`
+            // → `newstr`.
+            if crate::codewriter::call::is_lltype_malloc_varsize_str_target(target) {
+                assert_eq!(args.len(), 1, "malloc_varsize_str(length)");
+                return RewriteResult::Replace(vec![SpaceOperation {
+                    result: op.result.clone(),
+                    kind: OpKind::LoweredBlackholeOp {
+                        opname: "newstr".into(),
+                        args: vec![args[0].clone().into()],
+                    },
+                }]);
+            }
             // `Transformer.rewrite_op_malloc` → `new` / `new_with_vtable`.
             // `lltype.malloc(STRUCT)` has no value; leftover empty-init
             // moving flavors rewrite the same way. A surviving
@@ -62013,6 +62025,45 @@ mod tests {
             other => panic!("expected NewArrayClear, got {other:?}"),
         }
         assert_eq!(ops[0].result, Some(result));
+    }
+
+    /// `rewrite_op_malloc_varsize` with `op.args[0].value == rstr.STR`: a Call
+    /// of `pyre_object::lltype::malloc_varsize_str` is `newstr`.
+    #[test]
+    fn malloc_varsize_str_lowers_to_newstr() {
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("mallocstr");
+        let length = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let target = CallTarget::function_path(["pyre_object", "lltype", "malloc_varsize_str"]);
+        let result_ty = ValueType::Ref(None);
+        let op = SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![length.clone()]),
+                result_ty: result_ty.clone(),
+            },
+        };
+        let rewrite = Transformer::new(&config).rewrite_op_direct_call(
+            &op,
+            &target,
+            std::slice::from_ref(&length),
+            &result_ty,
+            "mallocstr",
+            &mut graph,
+        );
+        let RewriteResult::Replace(ops) = rewrite else {
+            panic!("malloc_varsize_str must lower");
+        };
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].result, Some(result));
+        let OpKind::LoweredBlackholeOp { opname, args } = &ops[0].kind else {
+            panic!("expected newstr, got {:?}", ops[0].kind);
+        };
+        assert_eq!(opname, "newstr");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].as_variable(), Some(&length));
     }
 
     /// `rewrite_op_malloc_varsize` (`jtransform.py`): a Call of

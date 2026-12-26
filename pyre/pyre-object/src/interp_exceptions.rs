@@ -3105,6 +3105,20 @@ pub fn memory_error_singleton_prebuilt() -> Option<PyObjectRef> {
 
 static MEMORY_ERROR_SINGLETON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// `exceptiondata.py ExceptionData.get_standard_ll_exc_instance` for the
+/// low-level MemoryError cell (`compile.py memory_error`) when startup has
+/// already filled it. Null before that.
+///
+/// `@jit.elidable`: the cell is written once and never relocated. A
+/// look-inside `runtime_ops::is_standard_ll_memory_error_value` ptr-eq against
+/// the baked constant (`rewrite.py _optimize_oois_ooisnot`) folds a virtual
+/// exception to false without forcing the box; the true arm residualizes
+/// `take_owed_memory_error`.
+#[majit_macros::elidable_cannot_raise]
+pub fn standard_ll_memory_error_instance() -> PyObjectRef {
+    memory_error_singleton_prebuilt().unwrap_or(std::ptr::null_mut())
+}
+
 /// Residual-call exception publisher: the same write
 /// `runtime_ops::jit_publish_residual_error` performs (`BH_LAST_EXC_VALUE`
 /// plus the raiser that fills backend `JIT_EXC_VALUE`).
@@ -3264,6 +3278,7 @@ extern "C" fn test_rpyexc_fetch() -> i64 {
 /// parallel `#[test]` threads do not share a raise.
 #[cfg(test)]
 pub fn install_test_rpyexc() {
+    let _ = memory_error_singleton();
     let _ = RESIDUAL_EXC_PUBLISHER.set(test_rpyexc_raise);
     register_residual_exc_peek(test_rpyexc_peek);
     register_residual_exc_fetch(test_rpyexc_fetch);
@@ -3277,13 +3292,16 @@ pub fn install_test_rpyexc() {
 /// JIT reads it after a residual call (`llmodel.py` `_store_exception`,
 /// `pyjitpl.py` `handle_possible_exception`).
 ///
-/// Hands `memory_error_singleton` to the installed publisher, which publishes
-/// its paired low-level carrier into `JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`.
-/// With no publisher, do nothing: the
+/// [`rpyexc_raise`] of the prebuilt instance, whose publisher stores the
+/// paired low-level carrier into `JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`. This
+/// runs after a refused allocation, so it reads the instance startup made
+/// (`exceptiondata.py get_standard_ll_exc_instance`) and never makes one.
+/// Before that, or with no publisher, do nothing: the
 /// null return is the interpreter's carrier (`runtime_ops::obj_or_memory_error`).
 pub fn publish_memory_error() {
-    if let Some(publish) = RESIDUAL_EXC_PUBLISHER.get() {
-        publish(memory_error_singleton() as i64);
+    let w_memory_error = standard_ll_memory_error_instance();
+    if !w_memory_error.is_null() {
+        rpyexc_raise(w_memory_error);
     }
 }
 

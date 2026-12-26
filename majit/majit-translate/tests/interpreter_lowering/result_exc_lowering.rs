@@ -4585,7 +4585,10 @@ fn call_targets_push_roots(target: &CallTarget) -> bool {
 #[test]
 fn push_roots_result_is_int() {
     use majit_translate::model::ValueType;
+    // `dir_names_update` publishes a `Vec` whose length is a runtime value,
+    // so its bracket is not a compile-time offset and stays a call.
     let callers = [
+        "pyre_interpreter::builtins::dir_names_update",
         "pyre_interpreter::call::call_function_impl_result",
         "pyre_interpreter::call::call_function_impl",
         "pyre_interpreter::call::call_function_impl_raw",

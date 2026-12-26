@@ -915,6 +915,47 @@ pub unsafe fn malloc_varsize_clear<T: GcArrayType>(n: i64) -> *mut T {
     }
 }
 
+/// `lltype.malloc(STR, n)` (`rstr.py` `mallocstr`) / `gct_fv_gc_malloc_varsize`.
+///
+/// One operation, as [`malloc_varsize_clear`] is: the allocator stores the
+/// `len` word before any other allocation can run, so no collection sees the
+/// string at a wrong size. `rewrite_op_malloc_varsize` turns the call into
+/// `newstr`.
+///
+/// `hash` is 0 and the extra item after the allocation is the trailing NUL.
+/// The caller fills `chars`. A collection point; returns null on overflow or a
+/// refused allocation, and the caller raises MemoryError.
+///
+/// # Safety
+/// The caller holds every GC pointer it reads afterwards on the shadow stack.
+pub unsafe fn malloc_varsize_str(n: i64) -> *mut crate::unicodeobject::Utf8Str {
+    use crate::lowlevel_string::{
+        LOWLEVEL_STR_BASE_SIZE, LOWLEVEL_STRING_CHARS_OFFSET, LOWLEVEL_STRING_LEN_OFFSET,
+        bh_alloc_str_nofill, lowlevel_str_gc_type_id,
+    };
+    let Ok(length) = usize::try_from(n) else {
+        return std::ptr::null_mut();
+    };
+    let tid = lowlevel_str_gc_type_id();
+    // No collecting allocator installed (no backend, as in a unit test).
+    if tid == 0 || !majit_gc::alloc_nursery_collecting_typed_installed() {
+        return bh_alloc_str_nofill(length) as *mut crate::unicodeobject::Utf8Str;
+    }
+    let Some(total_size) = LOWLEVEL_STR_BASE_SIZE.checked_add(length) else {
+        return std::ptr::null_mut();
+    };
+    let ptr = majit_gc::alloc_nursery_collecting_typed(tid, total_size).0 as *mut u8;
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        (ptr as *mut usize).write(0);
+        ptr.add(LOWLEVEL_STRING_CHARS_OFFSET + length).write(0);
+        (ptr.add(LOWLEVEL_STRING_LEN_OFFSET) as *mut usize).write(length);
+    }
+    ptr as *mut crate::unicodeobject::Utf8Str
+}
+
 /// `lltype.malloc(T, flavor='raw')` parity. Non-GC heap allocation;
 /// caller manages lifetime via `Box::from_raw` later.
 ///

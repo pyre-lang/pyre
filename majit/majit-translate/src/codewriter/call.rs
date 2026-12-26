@@ -19225,8 +19225,11 @@ impl CallControl {
                         {
                             break 'walk true;
                         }
+                        // `newstr` / `newunicode` is that `malloc_varsize`
+                        // after `rewrite_op_malloc_varsize`.
                         OpKind::LoweredBlackholeOp { opname, .. }
-                            if llop_canmallocgc(opname) =>
+                            if llop_canmallocgc(opname)
+                                || matches!(opname.as_str(), "newstr" | "newunicode") =>
                         {
                             break 'walk true;
                         }
@@ -19251,7 +19254,8 @@ impl CallControl {
                         // `flavor='gc'` is canmallocgc. `malloc_typed` stays
                         // a recurse / graphless `canmallocgc` mark.
                         OpKind::Call { target, .. }
-                            if is_lltype_malloc_varsize_clear_target(target) =>
+                            if is_lltype_malloc_varsize_clear_target(target)
+                                || is_lltype_malloc_varsize_str_target(target) =>
                         {
                             break 'walk true;
                         }
@@ -20111,9 +20115,9 @@ fn is_rposix_errno_helper(path: &CallPath) -> bool {
 
 /// `lltype.malloc` / `malloc_typed` / `malloc_typed_managed` /
 /// `malloc_typed_stable` / `malloc_typed_young_nonmoving` /
-/// `malloc_varsize_clear` is the `malloc` / `malloc_varsize` operation
-/// `FreshMallocs.__init__` and `WriteAnalyzer.analyze_simple_operation`
-/// (`writeanalyze.py`) key on. The Call spelling is that allocator before
+/// `malloc_varsize_clear` / `malloc_varsize_str` is the `malloc` /
+/// `malloc_varsize` operation `FreshMallocs.__init__` and
+/// `WriteAnalyzer.analyze_simple_operation` (`writeanalyze.py`) key on. The Call spelling is that allocator before
 /// `rewrite_op_malloc` / `rewrite_op_malloc_varsize` (`jtransform.py`)
 /// lowers it.
 fn lltype_malloc_leaf(target: &CallTarget) -> Option<&str> {
@@ -20133,6 +20137,7 @@ fn lltype_malloc_leaf(target: &CallTarget) -> Option<&str> {
             | "malloc_typed_stable"
             | "malloc_typed_young_nonmoving"
             | "malloc_varsize_clear"
+            | "malloc_varsize_str"
     )
     .then_some(leaf)
 }
@@ -20143,6 +20148,11 @@ pub(crate) fn is_lltype_malloc_target(target: &CallTarget) -> bool {
 
 pub(crate) fn is_lltype_malloc_varsize_clear_target(target: &CallTarget) -> bool {
     lltype_malloc_leaf(target) == Some("malloc_varsize_clear")
+}
+
+/// `lltype.malloc(STR, n)` (`rstr.py` `mallocstr`).
+pub(crate) fn is_lltype_malloc_varsize_str_target(target: &CallTarget) -> bool {
+    lltype_malloc_leaf(target) == Some("malloc_varsize_str")
 }
 
 pub(crate) fn is_dont_look_inside_residual_helper(path: &CallPath) -> bool {

@@ -195,11 +195,10 @@ fn assert_bracket_closes(llbc: &'static Llbc, leaf: &str) {
 fn bracket_closes_for_each_caller_shape() {
     let cases: &[(&str, fn() -> &'static Llbc, &str)] = &[
         ("owns_guard", object_llbc, "w_tuple_items_copy_as_vec"),
-        (
-            "imports_guard",
-            interpreter_llbc,
-            "call_function_impl_result",
-        ),
+        // `dir_names_update` publishes a `Vec` whose length is a runtime
+        // value and reads the names dict from its caller's slot. Neither is
+        // an offset from the depth the body opens at, so its bracket stays.
+        ("imports_guard", interpreter_llbc, "dir_names_update"),
         // `pin_roots(args)` plus `get(base + i)` (cffi `do_call`,
         // `do_call_fargs`) is a compile-time offset bracket that
         // leftover-slice erasure takes out. `mmap_audit_new` loops
@@ -234,11 +233,7 @@ fn bracket_closes_for_each_caller_shape() {
 fn close_takes_the_guard_word_as_int() {
     let cases: &[(&str, fn() -> &'static Llbc, &str)] = &[
         ("owns_guard", object_llbc, "w_tuple_items_copy_as_vec"),
-        (
-            "imports_guard",
-            interpreter_llbc,
-            "call_function_impl_result",
-        ),
+        ("imports_guard", interpreter_llbc, "dir_names_update"),
         ("runtime_pin_loop", interpreter_llbc, "tuple_concat"),
     ];
     for (name, load, leaf) in cases {

@@ -393,8 +393,8 @@ fn the_two_tracers_opcode_coverage_matches_its_snapshot() {
 /// `newstr`, `strsetitem` and `copystrcontent` are translator-only keys: the
 /// codewriter numbers them through the `assembler.py setdefault` dynamic
 /// allocator (`insn_byte_opt` answers `None`), as the `StringBuilderRepr`
-/// helper graphs (`rbuilder.py ll_append` / `ll_grow_by` / `ll_build`) emit
-/// them.  No walked body builds through those graphs yet.
+/// helper graphs (`rbuilder.py ll_append` / `ll_grow_by` / `ll_build`) and
+/// `ll_join_strs` emit them.
 ///
 /// `getfield_raw_r/id>r` left this list when `insns.rs` named
 /// `BC_GETFIELD_RAW_R`; both tracers decode that byte.

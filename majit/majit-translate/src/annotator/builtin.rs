@@ -388,6 +388,11 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     );
     analyzer_for(
         &mut reg,
+        crate::runtime_names::modules::MALLOC_VARSIZE_STR,
+        malloc_varsize_str_alloc,
+    );
+    analyzer_for(
+        &mut reg,
         crate::runtime_names::modules::MALLOC_TYPED_YOUNG_NONMOVING,
         malloc_typed_alloc,
     );
@@ -2544,6 +2549,9 @@ fn instantiates_variant_declaration(
 /// (`class_identity_spelling` of `pyre_object::object_array::ItemsBlock`).
 const ITEMS_BLOCK_CAST_ROOT: &str = "object_array::ItemsBlock";
 
+/// Front CAST root of `*mut Utf8Str`, the `Ptr(STR)` of `rstr.py`.
+const STR_CAST_ROOT: &str = "unicodeobject::Utf8Str";
+
 /// ClassDef intern of a `__cast_instance_intrinsic` instance dest.
 /// `getuniqueclassdef_for_struct_root` refuses the core Option/Result
 /// template (`struct_root_refuses_classdef_new`); the harvested TypeDecl
@@ -2787,6 +2795,7 @@ fn cast_instance_intrinsic(
         // arm (`rbuiltin.rs` `rtype_cast_instance_intrinsic`).
         return match operand {
             SomeValue::String(_)
+            | SomeValue::Char(_)
             | SomeValue::Instance(_)
             | SomeValue::List(_)
             | SomeValue::Ptr(_)
@@ -3035,6 +3044,10 @@ fn cast_instance_intrinsic(
             // annotation. `rgc.pin` takes a GCREF.
             true
         }
+        // `SomeChar` is `SomeString` (`annmodel.py`): the prebuilt STR of a
+        // one-character literal. The typer converts it to `string_repr`. A
+        // root that itself projects to a character keeps the arm below.
+        SomeValue::Char(_) if projected.tag() != operand.tag() => true,
         other => {
             // A root the bookkeeper models as a list or string (a
             // `FixedObjectArray` projected to its `_items` element list,
@@ -4151,20 +4164,40 @@ fn malloc_varsize_clear_alloc(
     args_s: &[Option<SomeValue>],
     kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    if !kwds.is_empty() || args_s.len() != 1 {
-        return Err(AnnotatorError::new(
-            "malloc_varsize_clear() expects a single (length) positional argument",
-        ));
-    }
-    match arg_at(args_s, 0, "malloc_varsize_clear") {
-        SomeValue::Integer(_) => {}
-        other => {
-            return Err(AnnotatorError::new(format!(
-                "malloc_varsize_clear(): expected an integer length, got {other:?}"
-            )));
-        }
-    }
+    check_varsize_malloc_length(args_s, kwds, "malloc_varsize_clear")?;
     project_cast_root(bk, ITEMS_BLOCK_CAST_ROOT, true)
+}
+
+/// Analyzer for `pyre_object::lltype::malloc_varsize_str(n) -> *mut Utf8Str`
+/// — `lltype.malloc(STR, n)`. A builtin for the reason
+/// [`malloc_varsize_clear_alloc`] is: only the allocator writes the length.
+/// The result is the annotation of a nullable `raw as *mut Utf8Str` cast.
+fn malloc_varsize_str_alloc(
+    bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    check_varsize_malloc_length(args_s, kwds, "malloc_varsize_str")?;
+    project_cast_root(bk, STR_CAST_ROOT, true)
+}
+
+/// `malloc(TYPE, n)` takes the one integer length.
+fn check_varsize_malloc_length(
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+    name: &str,
+) -> Result<(), AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(format!(
+            "{name}() expects a single (length) positional argument"
+        )));
+    }
+    match arg_at(args_s, 0, name) {
+        SomeValue::Integer(_) => Ok(()),
+        other => Err(AnnotatorError::new(format!(
+            "{name}(): expected an integer length, got {other:?}"
+        ))),
+    }
 }
 
 /// Analyzer for `pyre_object::lltype::malloc_raw::<T>(value: T) -> *mut T`
@@ -7102,6 +7135,32 @@ mod tests {
             inst.can_be_none,
             "GCREF word recast is can_be_None=True, same as Ptr/Address"
         );
+    }
+
+    #[test]
+    fn cast_instance_intrinsic_object_and_gcref_roots_accept_char() {
+        // The prebuilt STR of a one-character literal annotates as
+        // `SomeChar`, a `SomeString`: same dest as the longer literal's.
+        let bk = bk();
+        for root in ["PyObject", "majit_gc::header::GCREF"] {
+            let s_root = bk
+                .immutablevalue(&ConstValue::byte_str(root))
+                .expect("root constant");
+            let cast = |s_operand| {
+                call_builtin(
+                    &bk,
+                    crate::runtime_names::shims::CAST_INSTANCE,
+                    &[Some(s_operand), Some(s_root.clone())],
+                    &no_kwds(),
+                )
+                .unwrap_or_else(|e| panic!("{root}: {e}"))
+            };
+            assert_eq!(
+                cast(SomeValue::Char(SomeChar::new(true))),
+                cast(SomeValue::String(SomeString::default())),
+                "{root}"
+            );
+        }
     }
 
     #[test]

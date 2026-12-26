@@ -2917,6 +2917,11 @@ impl HostEnv {
             "malloc_varsize_clear",
             HostObject::new_builtin_callable(crate::runtime_names::modules::MALLOC_VARSIZE_CLEAR),
         );
+        // `lltype.malloc(STR, n)` (`rstr.py` `mallocstr`).
+        lltype_module.module_set(
+            "malloc_varsize_str",
+            HostObject::new_builtin_callable(crate::runtime_names::modules::MALLOC_VARSIZE_STR),
+        );
         lltype_module.module_set(
             "malloc_typed_young_nonmoving",
             HostObject::new_builtin_callable(

@@ -582,6 +582,11 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "malloc_varsize_clear",
             rtype_malloc_varsize_clear,
         ),
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc_varsize_str",
+            rtype_malloc_varsize_str,
+        ),
         // `majit_gc::header` varsize helpers (`malloc_varsize` +
         // `init_gc_object_immortal`). Residual `direct_call`, like
         // `malloc_raw`: no vtable to fuse into `NewWithVtable`.
@@ -2613,21 +2618,9 @@ pub fn rtype_malloc_varsize_clear(
     hop: &HighLevelOp,
     _kwds_i: &HashMap<String, usize>,
 ) -> RTypeResult {
-    use crate::flowspace::model::Hlvalue;
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
-    use crate::translator::rtyper::rmodel::lowlevel_type_const;
-    use crate::translator::rtyper::rtyper::GenopResult;
 
-    let result_lltype = {
-        let r_result_borrow = hop.r_result.borrow();
-        r_result_borrow
-            .as_ref()
-            .ok_or_else(|| {
-                TyperError::message("rtype_malloc_varsize_clear: r_result missing".to_string())
-            })?
-            .lowleveltype()
-            .clone()
-    };
+    let result_lltype = varsize_malloc_result_lltype(hop, "rtype_malloc_varsize_clear")?;
     let array_type = match &result_lltype {
         LowLevelType::Ptr(ptr) => match &ptr.TO {
             PtrTarget::Array(arr) if arr._gckind == GcKind::Gc => {
@@ -2642,17 +2635,55 @@ pub fn rtype_malloc_varsize_clear(
             "rtype_malloc_varsize_clear: r_result.lowleveltype must be Ptr(GcArray), got {result_lltype:?}"
         ))
     })?;
+    genop_gc_malloc_varsize(hop, array_type, true, result_lltype)
+}
 
-    // `rbuiltin.py` `rtype_malloc`: flags = {'flavor': 'gc'}; flags['zero'] = True
+/// `@typer_for(pyre_object.lltype.malloc_varsize_str)` — `rbuiltin.py`
+/// `rtype_malloc` varsize arm (`lltype.malloc(STR, n)`, `rstr.py`
+/// `mallocstr`). Flags are `{flavor: gc}`.
+fn rtype_malloc_varsize_str(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::rstr::{STR, STRPTR};
+
+    let result_lltype = varsize_malloc_result_lltype(hop, "rtype_malloc_varsize_str")?;
+    if result_lltype != *STRPTR {
+        return Err(TyperError::message(format!(
+            "rtype_malloc_varsize_str: r_result.lowleveltype must be Ptr(STR), got {result_lltype:?}"
+        )));
+    }
+    genop_gc_malloc_varsize(hop, STR.clone(), false, result_lltype)
+}
+
+fn varsize_malloc_result_lltype(hop: &HighLevelOp, name: &str) -> Result<LowLevelType, TyperError> {
+    let r_result = hop.r_result.borrow();
+    let r_result = r_result
+        .as_ref()
+        .ok_or_else(|| TyperError::message(format!("{name}: r_result missing")))?;
+    Ok(r_result.lowleveltype().clone())
+}
+
+/// `rbuiltin.py` `rtype_malloc`: `flags = {'flavor': 'gc'}`, plus
+/// `flags['zero'] = True`, and the `malloc_varsize` llop over them.
+fn genop_gc_malloc_varsize(
+    hop: &HighLevelOp,
+    malloc_type: LowLevelType,
+    zero: bool,
+    result_lltype: LowLevelType,
+) -> RTypeResult {
+    use crate::flowspace::model::Hlvalue;
+    use crate::translator::rtyper::rmodel::lowlevel_type_const;
+    use crate::translator::rtyper::rtyper::GenopResult;
+
     let mut flags_map = IndexMap::new();
     flags_map.insert(
         ConstValue::ByteStr(b"flavor".to_vec()),
         ConstValue::ByteStr(b"gc".to_vec()),
     );
-    flags_map.insert(
-        ConstValue::ByteStr(b"zero".to_vec()),
-        ConstValue::Bool(true),
-    );
+    if zero {
+        flags_map.insert(
+            ConstValue::ByteStr(b"zero".to_vec()),
+            ConstValue::Bool(true),
+        );
+    }
     let cflags = HighLevelOp::inputconst(
         &LowLevelType::Void,
         &ConstValue::Dict(std::sync::Arc::new(flags_map)),
@@ -2660,7 +2691,7 @@ pub fn rtype_malloc_varsize_clear(
 
     let v_n = hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 0)?;
     let vlist = vec![
-        lowlevel_type_const(array_type),
+        lowlevel_type_const(malloc_type),
         Hlvalue::Constant(cflags),
         v_n,
     ];
@@ -6167,6 +6198,15 @@ pub fn rtype_cast_instance_intrinsic(
     // surfaces a `TyperError` here instead of panicking on a raw
     // `args_v[0]` index, matching the other typers in this module.
     let r_arg0 = arg_repr(hop, 0)?;
+    // `CharRepr.repr = string_repr` (`lltypesystem/rstr.py`): a string
+    // operation reads a character operand through `string_repr`, so
+    // `inputarg` yields the prebuilt `STR` of a constant and
+    // `ll_chr2str` of a variable.
+    let r_arg0 = if r_arg0.repr_class_id() == ReprClassId::CharRepr {
+        super::rstr::string_repr() as Arc<dyn Repr>
+    } else {
+        r_arg0
+    };
     let gcref = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
     // `CastObjectToPtrEntry.specialize_call` (`annlowlevel.py`): a
     // `NoneRepr` operand is `lltype.nullptr(PTR.TO)`, and `rerased.py`
@@ -11368,6 +11408,65 @@ pub(crate) mod tests {
             hop.llops.borrow()._called_exception_is_here_or_cannot_occur,
             "rtype_cast_instance_intrinsic calls exception_cannot_occur"
         );
+    }
+
+    #[test]
+    fn rtype_cast_instance_intrinsic_char_goes_through_string_repr() {
+        // `pairtype(AbstractCharRepr, AbstractStringRepr).convert_from_to`
+        // (`rstr.py`) for a variable, `StringRepr.convert_const` for a
+        // constant; the cast takes the resulting `Ptr(STR)`.
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::model::SomeChar;
+        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::operation::OpKind;
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+        use crate::translator::rtyper::rstr::char_repr;
+        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        for constant in [false, true] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rtyper = Rc::new(RPythonTyper::new(&ann));
+            rtyper
+                .initialize_exceptiondata()
+                .expect("initialize_exceptiondata");
+            let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+            let spaceop = SpaceOperation::new(
+                OpKind::SimpleCall.opname(),
+                Vec::new(),
+                Hlvalue::Variable(Variable::new()),
+            );
+            let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
+            let mut s_char = SomeChar::new(true);
+            let v_char = if constant {
+                let c = Constant::new(ConstValue::byte_str("."));
+                s_char.inner.base.const_box = Some(c.clone());
+                Hlvalue::Constant(c)
+            } else {
+                let v = Variable::new();
+                v.set_concretetype(Some(LowLevelType::Char));
+                Hlvalue::Variable(v)
+            };
+            let r_inst = getinstancerepr(&hop.rtyper, None, Flavor::Gc).expect("root InstanceRepr");
+            Repr::setup(r_inst.as_ref() as &dyn Repr).expect("setup object");
+            *hop.args_v.borrow_mut() = vec![v_char];
+            *hop.args_s.borrow_mut() = vec![SomeValue::Char(s_char)];
+            *hop.args_r.borrow_mut() = vec![Some(char_repr() as Arc<dyn Repr>)];
+            *hop.r_result.borrow_mut() = Some(r_inst as Arc<dyn Repr>);
+
+            rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+                .expect("char operand")
+                .expect("instance result");
+            let ops = hop.llops.borrow();
+            let names: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
+            let expected: &[&str] = if constant {
+                &["cast_opaque_ptr", "cast_opaque_ptr"]
+            } else {
+                &["direct_call", "cast_opaque_ptr", "cast_opaque_ptr"]
+            };
+            assert_eq!(names, expected, "constant={constant}");
+        }
     }
 
     #[test]

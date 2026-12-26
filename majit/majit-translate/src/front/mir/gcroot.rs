@@ -3360,6 +3360,7 @@ pub(in crate::front::mir) fn root_stack_api_is_neutral(path: &str) -> bool {
                     | "normalize_moved"
                     | "normalize_roots"
                     | "normalize_roots_moved"
+                    | "roots_moved"
                     | "gcarray_ref_items"
                     | "mark_prebuilt_roots_dirty"
                     | "prebuilt_roots_dirty"
