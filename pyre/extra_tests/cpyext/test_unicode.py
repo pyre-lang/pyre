@@ -5,6 +5,8 @@
 # and writes: the kind/data pair, the read and write macros, and the
 # allocate-then-fill shape `PyUnicode_New` exists for.
 
+import sys
+
 import cpyext_unicode as u
 
 assert (u.ONE_BYTE, u.TWO_BYTE, u.FOUR_BYTE) == (1, 2, 4)
@@ -95,6 +97,30 @@ for maxchar, value in [
         assert str(error) == 'character out of range', (maxchar, value, error)
     else:
         raise AssertionError(f'wrote {value:#x} into a string of {maxchar:#x}')
+
+# ── a unit that is no code point is not a string's ──────────────────────
+assert u.new_and_store(3, 0x10ffff, 0x10ffff) == '\U0010ffffxx'
+assert u.new_and_store(3, 0x10ffff, 0xd800) == '\ud800xx'
+assert u.new_in_list(3, 0x10ffff, 0xd800) == ['\ud800xx']
+assert u.new_in_tuple(3, 0x10ffff, 0xd800) == ('\ud800xx',)
+for build, value in [
+    (build, value)
+    for build in (u.new_and_store, u.new_in_list, u.new_in_tuple)
+    for value in (0x110000, 0xffffffff)
+]:
+    try:
+        build(3, 0x10ffff, value)
+    except UnicodeDecodeError as error:
+        assert sys.platform == 'win32', error
+        assert (error.encoding, error.start, error.end, error.reason) == (
+            'utf32', 0, 12, 'codepoint not in range(0x110000)'), error
+        assert len(error.object) == 12, error.object
+    except ValueError as error:
+        assert sys.platform != 'win32', error
+        assert str(error) == (
+            f'character U+{value:x} is not in range [U+0000; U+10ffff]'), error
+    else:
+        raise AssertionError(f'{build.__name__}: {value:#x} became a character')
 
 # ── neither accessor takes anything but a string ───────────────────────
 assert u.not_a_string(b'abc') == (refused, refused), u.not_a_string(b'abc')

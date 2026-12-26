@@ -67,8 +67,8 @@ pub(super) fn argument(raw: *mut CPyObject) -> Option<PyObjectRef> {
     Some(value)
 }
 
-/// Record why `raw` names no interpreter object, unless realizing it has: that
-/// one is out of memory, which is what the caller has to hear.
+/// Record why `raw` names no interpreter object, unless realizing it has: there
+/// was no memory for the object, or the contents C wrote are not a `str`'s.
 fn no_object(raw: *mut CPyObject) {
     if raw.is_null() || !super::pyerrors::has_pending_error() {
         unsafe { super::pyerrors::PyErr_BadInternalCall() };

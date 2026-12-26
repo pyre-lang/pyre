@@ -212,12 +212,11 @@ pub unsafe extern "C" fn PyTuple_FromArray(
     unsafe { super::object::tuple_from_vector(array, size as usize) }
 }
 
-fn tuple_argument(object: *mut CPyObject, function: &str) -> Option<PyObjectRef> {
+/// A tuple, or the `SystemError` `PyErr_BadInternalCall` records.
+fn tuple_argument(object: *mut CPyObject) -> Option<PyObjectRef> {
     let value = argument(object)?;
     if !unsafe { pyre_object::is_tuple(value) } {
-        super::pyerrors::set_pending_error(crate::PyError::type_error(format!(
-            "{function}(): tuple expected"
-        )));
+        unsafe { super::pyerrors::PyErr_BadInternalCall() };
         return None;
     }
     Some(value)
@@ -225,7 +224,7 @@ fn tuple_argument(object: *mut CPyObject, function: &str) -> Option<PyObjectRef>
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_Size(object: *mut CPyObject) -> isize {
-    let Some(value) = tuple_argument(object, "PyTuple_Size") else {
+    let Some(value) = tuple_argument(object) else {
         return -1;
     };
     unsafe { pyre_object::tupleobject::w_tuple_len(value) as isize }
@@ -234,11 +233,15 @@ pub unsafe extern "C" fn PyTuple_Size(object: *mut CPyObject) -> isize {
 /// Borrowed, owned by the tuple's mirror for as long as it lives.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyTuple_GetItem(object: *mut CPyObject, index: isize) -> *mut CPyObject {
-    let Some(value) = tuple_argument(object, "PyTuple_GetItem") else {
+    let Some(value) = tuple_argument(object) else {
         return std::ptr::null_mut();
     };
-    let Some(item) = (unsafe { pyre_object::tupleobject::w_tuple_getitem(value, index as i64) })
-    else {
+    // A negative index does not count from the end.
+    let item = match index < 0 {
+        true => None,
+        false => unsafe { pyre_object::tupleobject::w_tuple_getitem(value, index as i64) },
+    };
+    let Some(item) = item else {
         super::pyerrors::set_pending_error(crate::PyError::new(
             crate::PyErrorKind::IndexError,
             "tuple index out of range",
@@ -357,7 +360,7 @@ pub unsafe extern "C" fn PyTuple_SetItem(
     item: *mut CPyObject,
 ) -> c_int {
     super::object::realize_all([object, item]);
-    let Some(value) = tuple_argument(object, "PyTuple_SetItem") else {
+    let Some(value) = tuple_argument(object) else {
         unsafe { pyobject::decref(item) };
         return -1;
     };
@@ -374,6 +377,11 @@ pub unsafe extern "C" fn PyTuple_SetItem(
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(value);
     let w_item = unsafe { pyobject::from_ref(item) };
+    // Realizing the item failed, and recorded why.
+    if w_item.is_null() && !item.is_null() {
+        unsafe { pyobject::decref(item) };
+        return -1;
+    }
     let stored = is_array_backed(pyre_object::gc_roots::shadow_stack_get(value_slot))
         .then(|| unsafe {
             pyre_object::tupleobject::w_tuple_setitem_unchecked(
@@ -411,7 +419,7 @@ pub unsafe extern "C" fn PyTuple_GetSlice(
     high: isize,
 ) -> *mut CPyObject {
     let slice = super::sliceobject::range_slice(low, high);
-    let Some(value) = tuple_argument(object, "PyTuple_GetSlice") else {
+    let Some(value) = tuple_argument(object) else {
         return std::ptr::null_mut();
     };
     super::object::result(crate::baseobjspace::getitem(value, slice))
