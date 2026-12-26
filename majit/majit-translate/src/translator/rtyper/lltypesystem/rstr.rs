@@ -42,11 +42,11 @@
 
 #![allow(non_upper_case_globals)]
 
+use parking_lot::Mutex;
 use rustpython_wtf8::{CodePoint, Wtf8Buf};
 
-use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 #[cfg(test)]
 use crate::annotator::annrpython::RPythonAnnotator;
@@ -370,54 +370,40 @@ where
     Ok(p)
 }
 
-thread_local! {
-    /// `CONST_STR_CACHE = WeakValueDictionary()` (`StringRepr.CACHE`,
-    /// `BaseLLStringRepr.convert_const`): one host string → one
-    /// prebuilt container, so repeated `convert_const` calls on the
-    /// same literal return equal `_ptr`s while the container is still
-    /// referenced. The stored value is weak. Once nothing else
-    /// references the container the entry is dead, and the next lookup
-    /// is a `KeyError`: a fresh container is allocated and replaces
-    /// that entry.
-    ///
-    /// Upstream is module-global because one translation owns the
-    /// process; translation sessions here are single-threaded, so
-    /// `thread_local` confines the cache to one session at a time (the
-    /// same convention as `classdesc::FORCE_ATTRIBUTES_INTO_CLASSES`) —
-    /// cached containers carry a mutable `hash` slot written back by
-    /// `build_ll_strhash_internal_helper_graph`, which must not be
-    /// shared across concurrently-running sessions. Sequential sessions
-    /// on one thread DO share entries, which is sound: the value is
-    /// determined by the key bytes alone ([`llstr`] container +
-    /// [`ll_strhash_value`] fill), and the only mutation is that
-    /// idempotent hash fill.
-    static CONST_STR_CACHE: RefCell<HashMap<Vec<u8>, CachedConstPtr>> =
-        RefCell::new(HashMap::new());
+/// `CONST_STR_CACHE = WeakValueDictionary()` (`StringRepr.CACHE`,
+/// `BaseLLStringRepr.convert_const`): one host string → one prebuilt
+/// container, so repeated `convert_const` calls on the same literal
+/// return equal `_ptr`s while the container is still referenced. The
+/// stored value is weak. Once nothing else references the container the
+/// entry is dead, and the next lookup is a `KeyError`: a fresh container
+/// is allocated and replaces that entry.
+///
+/// The lock is held over the allocation, so two threads that miss on one
+/// key get one container.
+static CONST_STR_CACHE: LazyLock<Mutex<HashMap<Vec<u8>, CachedConstPtr>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    /// `@specialize.memo()` `emptystrfun`: the strong `_ptr` from
-    /// `string_repr.convert_const("")` (`CONST_STR_CACHE`).
-    static EMPTYSTRFUN: OnceCell<_ptr> = OnceCell::new();
-}
+/// `@specialize.memo()` `emptystrfun`: the strong `_ptr` from
+/// `string_repr.convert_const("")` (`CONST_STR_CACHE`).
+static EMPTYSTRFUN: OnceLock<_ptr> = OnceLock::new();
 
 /// `self.CACHE.get(value)` / `self.ll.llstr(value)` pair from
 /// `BaseLLStringRepr.convert_const` (`lltypesystem/rstr.py`).
 pub(crate) fn const_str_cache_llstr(s: &[u8]) -> Result<_ptr, String> {
-    CONST_STR_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        weak_cache_get_or_insert(
-            &mut cache,
-            s,
-            || s.to_vec(),
-            || {
-                let mut p = llstr(s)?;
-                // `p.hash = 0; self.ll.ll_strhash(p)` (`BaseLLStringRepr.convert_const`):
-                // precompute the hash before caching the container, so every
-                // prebuilt string constant ships with its hash slot filled.
-                p.setattr("hash", LowLevelValue::Signed(ll_strhash_value(s)))?;
-                Ok(p)
-            },
-        )
-    })
+    let mut cache = CONST_STR_CACHE.lock();
+    weak_cache_get_or_insert(
+        &mut cache,
+        s,
+        || s.to_vec(),
+        || {
+            let mut p = llstr(s)?;
+            // `p.hash = 0; self.ll.ll_strhash(p)` (`BaseLLStringRepr.convert_const`):
+            // precompute the hash before caching the container, so every
+            // prebuilt string constant ships with its hash slot filled.
+            p.setattr("hash", LowLevelValue::Signed(ll_strhash_value(s)))?;
+            Ok(p)
+        },
+    )
 }
 
 /// RPython `conststr(s)`.
@@ -585,50 +571,40 @@ pub static UNICODEPTR: LazyLock<LowLevelType> = LazyLock::new(|| {
     }))
 });
 
-thread_local! {
-    /// `CONST_UNICODE_CACHE = WeakValueDictionary()`
-    /// (`UnicodeRepr.CACHE`, `BaseLLStringRepr.convert_const`). Keyed
-    /// by the host basestring ([`ConstUnicodeCacheKey`]). The value is
-    /// weak, same as `CONST_STR_CACHE`: a dead entry is a `KeyError`
-    /// and the next lookup replaces it. `thread_local` for the same
-    /// reason as `CONST_STR_CACHE`: the hash slot is written once and
-    /// must not be shared across concurrent translation sessions.
-    static CONST_UNICODE_CACHE: RefCell<HashMap<ConstUnicodeCacheKey, CachedConstPtr>> =
-        RefCell::new(HashMap::new());
+/// `CONST_UNICODE_CACHE = WeakValueDictionary()`
+/// (`UnicodeRepr.CACHE`, `BaseLLStringRepr.convert_const`). Keyed by the
+/// host basestring ([`ConstUnicodeCacheKey`]). The value is weak, same as
+/// `CONST_STR_CACHE`: a dead entry is a `KeyError` and the next lookup
+/// replaces it.
+static CONST_UNICODE_CACHE: LazyLock<Mutex<HashMap<ConstUnicodeCacheKey, CachedConstPtr>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-    /// `@specialize.memo()` `emptyunicodefun`: the strong `_ptr` from
-    /// `unicode_repr.convert_const(u'')` (`CONST_UNICODE_CACHE`).
-    static EMPTYUNICODEFUN: OnceCell<_ptr> = OnceCell::new();
-}
+/// `@specialize.memo()` `emptyunicodefun`: the strong `_ptr` from
+/// `unicode_repr.convert_const(u'')` (`CONST_UNICODE_CACHE`).
+static EMPTYUNICODEFUN: OnceLock<_ptr> = OnceLock::new();
 
 /// `@specialize.memo()` `emptyunicodefun` (`lltypesystem/rstr.py`):
-/// `unicode_repr.convert_const(u'')`. One container per thread, computed
+/// `unicode_repr.convert_const(u'')`. One container, computed
 /// through `CONST_UNICODE_CACHE` with the empty `Unicode` key. The
 /// memo holds that `_ptr` strongly; the cache entry stays weak.
 pub fn emptyunicodefun() -> Result<_ptr, String> {
-    EMPTYUNICODEFUN.with(|cell| {
-        if let Some(p) = cell.get() {
-            return Ok(p.clone());
-        }
-        let p = const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode(""))?;
-        cell.set(p.clone()).expect("emptyunicodefun memo is unset");
-        Ok(p)
-    })
+    if let Some(p) = EMPTYUNICODEFUN.get() {
+        return Ok(p.clone());
+    }
+    let p = const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode(""))?;
+    Ok(EMPTYUNICODEFUN.get_or_init(|| p).clone())
 }
 
 /// `@specialize.memo()` `emptystrfun` (`lltypesystem/rstr.py`):
-/// `string_repr.convert_const("")`. One container per thread, computed
+/// `string_repr.convert_const("")`. One container, computed
 /// through `CONST_STR_CACHE`. The memo holds that `_ptr` strongly; the
 /// cache entry stays weak.
 pub fn emptystrfun() -> Result<_ptr, String> {
-    EMPTYSTRFUN.with(|cell| {
-        if let Some(p) = cell.get() {
-            return Ok(p.clone());
-        }
-        let p = const_str_cache_llstr(b"")?;
-        cell.set(p.clone()).expect("emptystrfun memo is unset");
-        Ok(p)
-    })
+    if let Some(p) = EMPTYSTRFUN.get() {
+        return Ok(p.clone());
+    }
+    let p = const_str_cache_llstr(b"")?;
+    Ok(EMPTYSTRFUN.get_or_init(|| p).clone())
 }
 
 /// RPython `alloc_array_name(name)` (rclass.py):
@@ -703,20 +679,18 @@ fn unicode_cache_chars(key: &ConstUnicodeCacheKey) -> Vec<u32> {
 /// (`ll_unicodehash_value` on the code points). A dead weak value is a
 /// miss and is replaced.
 pub(crate) fn const_unicode_cache_llunicode(key: &ConstUnicodeCacheKey) -> Result<_ptr, String> {
-    CONST_UNICODE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        weak_cache_get_or_insert(
-            &mut cache,
-            key,
-            || key.clone(),
-            || {
-                let chars = unicode_cache_chars(key);
-                let mut p = alloc_array_unicode_chars(&chars)?;
-                p.setattr("hash", LowLevelValue::Signed(ll_unicodehash_value(&chars)))?;
-                Ok(p)
-            },
-        )
-    })
+    let mut cache = CONST_UNICODE_CACHE.lock();
+    weak_cache_get_or_insert(
+        &mut cache,
+        key,
+        || key.clone(),
+        || {
+            let chars = unicode_cache_chars(key);
+            let mut p = alloc_array_unicode_chars(&chars)?;
+            p.setattr("hash", LowLevelValue::Signed(ll_unicodehash_value(&chars)))?;
+            Ok(p)
+        },
+    )
 }
 
 /// RPython `_new_copy_contents_fun(...)`.
@@ -15695,6 +15669,12 @@ mod tests {
         assert_eq!(p1, p2, "same literal must reuse the cached container");
         let p3 = const_str_cache_llstr(b"cache-identity-probe-other").expect("other literal");
         assert_ne!(p1, p3, "distinct literals must not share a container");
+        // `CONST_STR_CACHE` is module-global.
+        let p4 = std::thread::spawn(|| const_str_cache_llstr(b"cache-identity-probe"))
+            .join()
+            .unwrap()
+            .expect("lookup on another thread");
+        assert_eq!(p1, p4, "threads must share the cached container");
         // An uncached `llstr` of the same bytes mints a fresh container.
         let fresh = llstr(b"cache-identity-probe").expect("uncached llstr");
         assert_ne!(p1, fresh, "llstr must not consult the cache");
@@ -15808,26 +15788,33 @@ mod tests {
         assert_eq!(s1._hashable_identity(), s2._hashable_identity());
 
         let e1 = emptyunicodefun().expect("emptyunicodefun");
+        let e3 = std::thread::spawn(emptyunicodefun).join().unwrap();
+        assert_eq!(e1, e3.expect("emptyunicodefun on another thread"));
         let e2 = emptyunicodefun().expect("emptyunicodefun again");
         assert_eq!(e1, e2);
         assert_eq!(e1._hashable_identity(), e2._hashable_identity());
     }
 
     fn const_str_cache_entry_is_live(key: &[u8]) -> bool {
-        CONST_STR_CACHE.with(|cache| cache.borrow().get(key).is_some_and(CachedConstPtr::is_live))
+        CONST_STR_CACHE
+            .lock()
+            .get(key)
+            .is_some_and(CachedConstPtr::is_live)
     }
 
     fn const_str_cache_entry_is_present(key: &[u8]) -> bool {
-        CONST_STR_CACHE.with(|cache| cache.borrow().contains_key(key))
+        CONST_STR_CACHE.lock().contains_key(key)
     }
 
     fn const_unicode_cache_entry_is_live(key: &ConstUnicodeCacheKey) -> bool {
         CONST_UNICODE_CACHE
-            .with(|cache| cache.borrow().get(key).is_some_and(CachedConstPtr::is_live))
+            .lock()
+            .get(key)
+            .is_some_and(CachedConstPtr::is_live)
     }
 
     fn const_unicode_cache_entry_is_present(key: &ConstUnicodeCacheKey) -> bool {
-        CONST_UNICODE_CACHE.with(|cache| cache.borrow().contains_key(key))
+        CONST_UNICODE_CACHE.lock().contains_key(key)
     }
 
     /// [`prebuilt_str_bytes_and_hash`] is the inverse of

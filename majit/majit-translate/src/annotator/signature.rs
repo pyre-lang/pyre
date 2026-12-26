@@ -34,10 +34,9 @@
 //!   `LowLevelType` instance) still needs the matching
 //!   `SomeLowLevelType` variant on [`super::model::SomeValue`] before
 //!   wire-up.
-//! * `_annotation_cache` memoization (signature.py, 30-38) —
-//!   skipped; callers re-compute on every call. Performance-only;
-//!   correctness matches upstream.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,13 +55,6 @@ use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 ///
 /// Matches upstream `t` parameter shape (signature.py:30, :80). Each
 /// variant maps to one branch of upstream's dispatch.
-///
-/// **Note on `Hash`**: upstream `_annotation_cache` keys on
-/// `_annotation_key(t)` which always returns a hashable atom
-/// (signature.py:15-28). The Rust enum carries an `Already(SomeValue)`
-/// variant, and `SomeValue` is not `Hash`-able (it's a deep enum
-/// containing `Rc<RefCell<ListItem>>` identity cells); we therefore
-/// skip the cache — see module doc.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnnotationSpec {
     /// `bool` type object — upstream `t is bool`.
@@ -184,49 +176,112 @@ fn validate_annotation_size(_spec: &AnnotationSpec) -> Result<(), SignatureError
     Ok(())
 }
 
-/// The checks of `_annotation_key(t)` (signature.py) on a constant `t`.
-fn check_annotation_key(t: &ConstValue) -> Result<(), SignatureError> {
-    let one = |len: usize| match len {
-        1 => Ok(()),
-        _ => Err(SignatureError::new(format!(
-            "AssertionError: annotation {t:?} must have one item"
-        ))),
-    };
-    let pair = |key: &ConstValue, value: &ConstValue| {
-        check_annotation_key(key)?;
-        check_annotation_key(value)
-    };
-    match t {
-        ConstValue::List(items) => {
-            one(items.len())?;
-            check_annotation_key(&items[0])
+/// The value of `_annotation_key(t)` (signature.py).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AnnotationKey {
+    /// `('list', _annotation_key(t[0]))`
+    List(Box<AnnotationKey>),
+    /// `('dict', _annotation_key(t.items()[0]))`
+    Dict(Box<AnnotationKey>, Box<AnnotationKey>),
+    Tuple(Vec<AnnotationKey>),
+    /// A builtin type object, spelled as its [`AnnotationSpec`] variant.
+    Builtin(std::mem::Discriminant<AnnotationSpec>),
+    /// Any other `t`, itself.
+    Other(ConstValue),
+}
+
+thread_local! {
+    /// `_annotation_cache = {}` (signature.py). The annotations hold `Rc`
+    /// cells (`ListDef`, `DictDef`), which cannot leave the thread that
+    /// built them, and a translation runs on one thread.
+    static _ANNOTATION_CACHE: RefCell<HashMap<AnnotationKey, SomeValue>> =
+        RefCell::new(HashMap::new());
+}
+
+/// RPython `_annotation_key(t)` (signature.py).
+///
+/// `None` is a `t` with a `SomeObject` in it. Upstream keys that by the
+/// identity of the object, which a [`SomeValue`] does not have.
+fn annotation_key(spec: &AnnotationSpec) -> Result<Option<AnnotationKey>, SignatureError> {
+    let boxed = |spec: &AnnotationSpec| Ok(annotation_key(spec)?.map(Box::new));
+    let constant = |t: &ConstValue| AnnotationSpec::Const(t.clone());
+    Ok(match spec {
+        AnnotationSpec::List(item) => boxed(item)?.map(AnnotationKey::List),
+        AnnotationSpec::Dict(key, value) => boxed(key)?
+            .zip(boxed(value)?)
+            .map(|(key, value)| AnnotationKey::Dict(key, value)),
+        AnnotationSpec::Tuple(items) => items
+            .iter()
+            .map(annotation_key)
+            .collect::<Result<Option<Vec<_>>, _>>()?
+            .map(AnnotationKey::Tuple),
+        AnnotationSpec::Already(_) => None,
+        AnnotationSpec::UserClass(cls) => {
+            Some(AnnotationKey::Other(ConstValue::HostObject(cls.clone())))
         }
-        ConstValue::Dict(items) => {
-            one(items.len())?;
-            let (key, value) = items.get_index(0).expect("one item");
-            pair(key, value)
+        AnnotationSpec::Registered(t) => Some(AnnotationKey::Other(t.clone())),
+        AnnotationSpec::Const(t) => {
+            let one = |len: usize| match len {
+                1 => Ok(()),
+                _ => Err(SignatureError::new(format!(
+                    "AssertionError: annotation {t:?} must have one item"
+                ))),
+            };
+            let dict = |key: &ConstValue, value: &ConstValue| {
+                AnnotationSpec::Dict(Box::new(constant(key)), Box::new(constant(value)))
+            };
+            let container = match t {
+                ConstValue::List(items) => {
+                    one(items.len())?;
+                    AnnotationSpec::List(Box::new(constant(&items[0])))
+                }
+                ConstValue::Dict(items) => {
+                    one(items.len())?;
+                    let (key, value) = items.get_index(0).expect("one item");
+                    dict(key, value)
+                }
+                ConstValue::ModuleDict(items) => {
+                    let items = items.items();
+                    one(items.len())?;
+                    dict(&items[0].0, &items[0].1)
+                }
+                ConstValue::Tuple(items) => {
+                    AnnotationSpec::Tuple(items.iter().map(constant).collect())
+                }
+                // `from_const` turns a low-level type into its annotation.
+                ConstValue::LowLevelType(_) => return Ok(Some(AnnotationKey::Other(t.clone()))),
+                _ => match AnnotationSpec::from_const(t) {
+                    Ok(spec) => spec,
+                    // `_compute_annotation(t)` raises the error.
+                    Err(_) => return Ok(Some(AnnotationKey::Other(t.clone()))),
+                },
+            };
+            annotation_key(&container)?
         }
-        ConstValue::ModuleDict(dict) => {
-            let items = dict.items();
-            one(items.len())?;
-            pair(&items[0].0, &items[0].1)
-        }
-        ConstValue::Tuple(items) => items.iter().try_for_each(check_annotation_key),
-        _ => Ok(()),
-    }
+        AnnotationSpec::Bool
+        | AnnotationSpec::Int
+        | AnnotationSpec::Float
+        | AnnotationSpec::Str
+        | AnnotationSpec::Unicode
+        | AnnotationSpec::NoneType
+        | AnnotationSpec::Type => Some(AnnotationKey::Builtin(std::mem::discriminant(spec))),
+    })
 }
 
 /// RPython `annotation(t, bookkeeper=None)` (signature.py).
-///
-/// Upstream memoises lookups in `_annotation_cache` when
-/// `bookkeeper is None`; the Rust port skips the cache (perf-only,
-/// correctness unchanged). See module doc for rationale.
 pub fn annotation(
     spec: &AnnotationSpec,
     bookkeeper: Option<&Rc<Bookkeeper>>,
 ) -> Result<SomeValue, SignatureError> {
-    if let (None, AnnotationSpec::Const(t)) = (bookkeeper, spec) {
-        check_annotation_key(t)?;
+    if bookkeeper.is_none()
+        && let Some(key) = annotation_key(spec)?
+    {
+        if let Some(t) = _ANNOTATION_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+            return Ok(t);
+        }
+        let t = compute_annotation(spec, bookkeeper)?;
+        _ANNOTATION_CACHE.with(|cache| cache.borrow_mut().insert(key, t.clone()));
+        return Ok(t);
     }
     compute_annotation(spec, bookkeeper)
 }
@@ -1063,6 +1118,35 @@ mod tests {
             }
             other => panic!("expected SomeList, got {other:?}"),
         }
+
+        // `_annotation_cache`: without a bookkeeper one `t` has one
+        // annotation, and `annotation(t[0])` passes none. `ListDef`
+        // equality is the identity of its `ListItem`.
+        let int = ConstValue::HostObject(HOST_ENV.lookup_builtin("int").expect("int"));
+        let list = |item: ConstValue| ConstValue::List(Arc::new(vec![item]));
+        let inner = AnnotationSpec::Const(list(int.clone()));
+        let cached = annotation(&inner, None).unwrap();
+        assert_eq!(annotation(&inner, None).unwrap(), cached);
+        let spelled = AnnotationSpec::List(Box::new(AnnotationSpec::Int));
+        assert_eq!(annotation(&spelled, None).unwrap(), cached);
+        let bk = bk();
+        assert_ne!(annotation(&inner, Some(&bk)).unwrap(), cached);
+        let nested = AnnotationSpec::Const(list(list(int)));
+        let [first, second] = [(), ()].map(|()| annotation(&nested, Some(&bk)).unwrap());
+        assert_ne!(first, second);
+        for s_list in [first, second] {
+            let SomeValue::List(s_list) = s_list else {
+                panic!("expected a list, got {s_list:?}");
+            };
+            assert_eq!(s_list.listdef.s_value(), cached);
+        }
+        // A key with a `SomeObject` in it is not cached.
+        let already = AnnotationSpec::Already(Box::new(cached.clone()));
+        let of_object = AnnotationSpec::List(Box::new(already));
+        assert_ne!(
+            annotation(&of_object, None).unwrap(),
+            annotation(&of_object, None).unwrap()
+        );
     }
 
     #[test]
