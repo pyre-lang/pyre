@@ -1223,136 +1223,72 @@ mod tests {
     /// `pyerror_zero_division_to_exc_object`.
     #[test]
     fn spine_b_ll_inst_type_kind_ctor_raise_fuses_to_pyerror_zero_division_to_exc_object() {
-        let mut graph = FunctionGraph::new("truediv_spine_b");
-        let entry = graph.startblock;
-        let msg = graph
-            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
-            .unwrap();
-        let err = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        "pyre_interpreter",
-                        "error",
-                        "PyError",
-                        "zero_division",
-                    ]),
-                    args: crate::model::call_args(vec![msg]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let upcast = graph
-            .push_op_var(
-                entry,
-                OpKind::UnaryOp {
-                    op: "same_as".into(),
-                    operand: err.clone(),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let etype = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path(["ll_inst_type"]),
-                    args: crate::model::call_args(vec![upcast]),
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_goto(entry, graph.exceptblock, vec![etype, err]);
+        // `register_lowlevel_helper_callees` specializes `ll_inst_type` to
+        // `ll_inst_type__<argtypes>`; the raise lowering peels `__*` too.
+        for helper in ["ll_inst_type", "ll_inst_type__Ptr_object"] {
+            let mut graph = FunctionGraph::new("truediv_spine_b");
+            let entry = graph.startblock;
+            let msg = graph
+                .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+                .unwrap();
+            let err = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            "pyre_interpreter",
+                            "error",
+                            "PyError",
+                            "zero_division",
+                        ]),
+                        args: crate::model::call_args(vec![msg]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            let upcast = graph
+                .push_op_var(
+                    entry,
+                    OpKind::UnaryOp {
+                        op: "same_as".into(),
+                        operand: err.clone(),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            let etype = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path([helper]),
+                        args: crate::model::call_args(vec![upcast]),
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_goto(entry, graph.exceptblock, vec![etype, err]);
 
-        lower_error_carrier_edges(&mut graph, &carrier(), &|_| false);
+            lower_error_carrier_edges(&mut graph, &carrier(), &|_| false);
 
-        let leafs = call_leafs(&graph);
-        assert!(
-            leafs
-                .iter()
-                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
-            "Spine-B ll_inst_type raise must fuse to pyerror_zero_division_to_exc_object; leafs={leafs:?}\n{}",
-            graph.dump()
-        );
-        assert!(
-            !leafs
-                .iter()
-                .any(|leaf| leaf == "zero_division" || leaf == "ll_inst_type"),
-            "raw zero_division and ll_inst_type must be removed; leafs={leafs:?}\n{}",
-            graph.dump()
-        );
-    }
-
-    /// Spine B `register_lowlevel_helper_callees` specializes `ll_inst_type`
-    /// to `ll_inst_type__<argtypes>`; carrier raise lowering must peel `__*` too.
-    #[test]
-    fn spine_b_specialized_ll_inst_type_kind_ctor_raise_fuses() {
-        let mut graph = FunctionGraph::new("truediv_spine_b_specialized");
-        let entry = graph.startblock;
-        let msg = graph
-            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
-            .unwrap();
-        let err = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        "pyre_interpreter",
-                        "error",
-                        "PyError",
-                        "zero_division",
-                    ]),
-                    args: crate::model::call_args(vec![msg]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let upcast = graph
-            .push_op_var(
-                entry,
-                OpKind::UnaryOp {
-                    op: "same_as".into(),
-                    operand: err.clone(),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let etype = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path(["ll_inst_type__Ptr_object"]),
-                    args: crate::model::call_args(vec![upcast]),
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_goto(entry, graph.exceptblock, vec![etype, err]);
-
-        lower_error_carrier_edges(&mut graph, &carrier(), &|_| false);
-
-        let leafs = call_leafs(&graph);
-        assert!(
-            leafs
-                .iter()
-                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
-            "specialized ll_inst_type raise must fuse to pyerror_zero_division_to_exc_object; leafs={leafs:?}\n{}",
-            graph.dump()
-        );
-        assert!(
-            !leafs
-                .iter()
-                .any(|leaf| leaf == "zero_division" || leaf.starts_with("ll_inst_type")),
-            "raw zero_division and specialized ll_inst_type must be removed; leafs={leafs:?}\n{}",
-            graph.dump()
-        );
+            let leafs = call_leafs(&graph);
+            assert!(
+                leafs
+                    .iter()
+                    .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+                "{helper} raise must fuse to pyerror_zero_division_to_exc_object; leafs={leafs:?}\n{}",
+                graph.dump()
+            );
+            assert!(
+                !leafs
+                    .iter()
+                    .any(|leaf| leaf == "zero_division" || leaf == helper),
+                "raw zero_division and {helper} must be removed; leafs={leafs:?}\n{}",
+                graph.dump()
+            );
+        }
     }
 
     /// Spine B `InstanceRepr.rtype_type` non-null arm lowers `op.type(v_err)`

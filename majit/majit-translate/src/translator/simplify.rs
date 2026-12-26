@@ -2937,25 +2937,24 @@ mod tests {
         Block, ConstValue, Constant, FunctionGraph, GraphKey, GraphRef, Hlvalue, HostObject, Link,
         Variable, c_last_exception,
     };
+    use crate::test_support::rtyping::typed_var;
     use crate::translator::rtyper::lltypesystem::lltype;
     use crate::translator::translator::TranslationContext;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     fn signed_var() -> Variable {
-        let v = Variable::new();
-        v.set_concretetype(Some(lltype::LowLevelType::Signed));
+        let v = typed_var(lltype::LowLevelType::Signed);
         v
     }
 
     fn fn_ptr_var() -> Variable {
-        let v = Variable::new();
-        v.set_concretetype(Some(lltype::LowLevelType::Ptr(Box::new(lltype::Ptr {
+        let v = typed_var(lltype::LowLevelType::Ptr(Box::new(lltype::Ptr {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![lltype::LowLevelType::Signed],
                 result: lltype::LowLevelType::Signed,
             }),
-        }))));
+        })));
         v
     }
 
@@ -2966,8 +2965,7 @@ mod tests {
     #[test]
     fn get_graph_reads_llptr_funcobj_graph() {
         let start = Block::shared(vec![]);
-        let ret = Variable::new();
-        ret.set_concretetype(Some(lltype::LowLevelType::Void));
+        let ret = typed_var(lltype::LowLevelType::Void);
         let graph: GraphRef = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "callee",
             start,
@@ -3002,11 +3000,14 @@ mod tests {
         assert!(get_graph(&arg, &translator).is_none());
     }
 
-    #[test]
-    fn detect_list_comprehension_inserts_maxlength_and_fence_hints() {
+    fn list_comprehension_graph(
+        name: &str,
+        stop_iteration: HostObject,
+        with_mul: bool,
+    ) -> FunctionGraph {
         let iterable = Variable::named("iterable");
         let start = Block::shared(vec![Hlvalue::Variable(iterable.clone())]);
-        let graph = FunctionGraph::new("lc", start.clone());
+        let graph = FunctionGraph::new(name, start.clone());
 
         let vlist0 = Variable::named("vlist0");
         let viter0 = Variable::named("viter0");
@@ -3052,9 +3053,6 @@ mod tests {
             Hlvalue::Variable(item_from_next.clone()),
         ));
         loopnext.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
-        let stop_iteration = HOST_ENV
-            .lookup_builtin("StopIteration")
-            .expect("HOST_ENV missing StopIteration");
         let loop_success_args = {
             let loopnext_b = loopnext.borrow();
             vec![
@@ -3082,7 +3080,6 @@ mod tests {
         let append_inputargs = append.borrow().inputargs.clone();
         let list_in_append = append_inputargs[0].clone();
         let item_in_append = append_inputargs[2].clone();
-        let mul_result = Variable::named("mul_result");
         append.borrow_mut().operations.push(SpaceOperation::new(
             "getattr",
             vec![
@@ -3091,22 +3088,31 @@ mod tests {
             ],
             Hlvalue::Variable(vmeth.clone()),
         ));
-        append.borrow_mut().operations.push(SpaceOperation::new(
-            "mul",
-            vec![
-                item_in_append.clone(),
-                Hlvalue::Constant(Constant::new(ConstValue::Int(17))),
-            ],
-            Hlvalue::Variable(mul_result.clone()),
-        ));
-        append.borrow_mut().operations.push(SpaceOperation::new(
-            "simple_call",
-            vec![
-                Hlvalue::Variable(vmeth.clone()),
+        if with_mul {
+            let mul_result = Variable::named("mul_result");
+            append.borrow_mut().operations.push(SpaceOperation::new(
+                "mul",
+                vec![
+                    item_in_append.clone(),
+                    Hlvalue::Constant(Constant::new(ConstValue::Int(17))),
+                ],
                 Hlvalue::Variable(mul_result.clone()),
-            ],
-            Hlvalue::Variable(Variable::named("append_res")),
-        ));
+            ));
+            append.borrow_mut().operations.push(SpaceOperation::new(
+                "simple_call",
+                vec![
+                    Hlvalue::Variable(vmeth.clone()),
+                    Hlvalue::Variable(mul_result.clone()),
+                ],
+                Hlvalue::Variable(Variable::named("append_res")),
+            ));
+        } else {
+            append.borrow_mut().operations.push(SpaceOperation::new(
+                "simple_call",
+                vec![Hlvalue::Variable(vmeth.clone()), item_in_append.clone()],
+                Hlvalue::Variable(Variable::named("append_res")),
+            ));
+        }
         let append_backedge_args = {
             let append_b = append.borrow();
             vec![append_b.inputargs[0].clone(), append_b.inputargs[1].clone()]
@@ -3119,6 +3125,15 @@ mod tests {
         after.borrow_mut().closeblock(vec![
             Link::new(after_args, Some(graph.returnblock.clone()), None).into_ref(),
         ]);
+        graph
+    }
+
+    #[test]
+    fn detect_list_comprehension_inserts_maxlength_and_fence_hints() {
+        let stop_iteration = HOST_ENV
+            .lookup_builtin("StopIteration")
+            .expect("HOST_ENV missing StopIteration");
+        let graph = list_comprehension_graph("lc", stop_iteration, true);
 
         detect_list_comprehension(&graph);
 
@@ -3134,107 +3149,8 @@ mod tests {
 
     #[test]
     fn detect_list_comprehension_ignores_non_builtin_stop_iteration_namesake() {
-        let iterable = Variable::named("iterable");
-        let start = Block::shared(vec![Hlvalue::Variable(iterable.clone())]);
-        let graph = FunctionGraph::new("lc_namesake", start.clone());
-
-        let vlist0 = Variable::named("vlist0");
-        let viter0 = Variable::named("viter0");
-        let loopnext = Block::shared(vec![
-            Hlvalue::Variable(vlist0.copy()),
-            Hlvalue::Variable(viter0.copy()),
-        ]);
-        let append = Block::shared(vec![
-            Hlvalue::Variable(vlist0.copy()),
-            Hlvalue::Variable(viter0.copy()),
-            Hlvalue::Variable(Variable::named("item")),
-        ]);
-        let after = Block::shared(vec![Hlvalue::Variable(vlist0.copy())]);
-
-        let vmeth = Variable::named("vmeth");
-        start.borrow_mut().operations.push(SpaceOperation::new(
-            "newlist",
-            vec![],
-            Hlvalue::Variable(vlist0.clone()),
-        ));
-        start.borrow_mut().operations.push(SpaceOperation::new(
-            "iter",
-            vec![Hlvalue::Variable(iterable.clone())],
-            Hlvalue::Variable(viter0.clone()),
-        ));
-        start.borrow_mut().closeblock(vec![
-            Link::new(
-                vec![
-                    Hlvalue::Variable(vlist0.clone()),
-                    Hlvalue::Variable(viter0.clone()),
-                ],
-                Some(loopnext.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-
-        let item_from_next = Variable::named("item_from_next");
-        let loop_iter_arg = loopnext.borrow().inputargs[1].clone();
-        loopnext.borrow_mut().operations.push(SpaceOperation::new(
-            "next",
-            vec![loop_iter_arg],
-            Hlvalue::Variable(item_from_next.clone()),
-        ));
-        loopnext.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
         let stop_iteration = HostObject::new_class("pkg.StopIteration", vec![]);
-        let loop_success_args = {
-            let loopnext_b = loopnext.borrow();
-            vec![
-                loopnext_b.inputargs[0].clone(),
-                loopnext_b.inputargs[1].clone(),
-                Hlvalue::Variable(item_from_next.clone()),
-            ]
-        };
-        let loop_stop_args = {
-            let loopnext_b = loopnext.borrow();
-            vec![loopnext_b.inputargs[0].clone()]
-        };
-        loopnext.borrow_mut().closeblock(vec![
-            Link::new(loop_success_args, Some(append.clone()), None).into_ref(),
-            Link::new(
-                loop_stop_args,
-                Some(after.clone()),
-                Some(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
-                    stop_iteration,
-                )))),
-            )
-            .into_ref(),
-        ]);
-
-        let append_inputargs = append.borrow().inputargs.clone();
-        let list_in_append = append_inputargs[0].clone();
-        let item_in_append = append_inputargs[2].clone();
-        append.borrow_mut().operations.push(SpaceOperation::new(
-            "getattr",
-            vec![
-                list_in_append.clone(),
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str("append"))),
-            ],
-            Hlvalue::Variable(vmeth.clone()),
-        ));
-        append.borrow_mut().operations.push(SpaceOperation::new(
-            "simple_call",
-            vec![Hlvalue::Variable(vmeth.clone()), item_in_append.clone()],
-            Hlvalue::Variable(Variable::named("append_res")),
-        ));
-        let append_backedge_args = {
-            let append_b = append.borrow();
-            vec![append_b.inputargs[0].clone(), append_b.inputargs[1].clone()]
-        };
-        append.borrow_mut().closeblock(vec![
-            Link::new(append_backedge_args, Some(loopnext.clone()), None).into_ref(),
-        ]);
-
-        let after_args = after.borrow().inputargs.clone();
-        after.borrow_mut().closeblock(vec![
-            Link::new(after_args, Some(graph.returnblock.clone()), None).into_ref(),
-        ]);
+        let graph = list_comprehension_graph("lc_namesake", stop_iteration, false);
 
         detect_list_comprehension(&graph);
 

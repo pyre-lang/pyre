@@ -329,6 +329,7 @@ mod tests {
     use super::*;
     use crate::codewriter::call::CallControl;
     use crate::model::CallTarget;
+    use crate::test_support::rtyping::empty_llops;
 
     fn has_path(g: &FunctionGraph, leaf: &str) -> bool {
         g.blocks.iter().any(|block| {
@@ -446,28 +447,10 @@ mod tests {
         let start = graph.startblock;
         let s = graph.alloc_value_var();
         graph.push_inputarg_var(start, s.clone());
-        graph.push_op_with_result_var(
-            start,
-            OpKind::Input {
-                name: "s".to_string(),
-                ty: ValueType::Str,
-                class_root: None,
-                param: None,
-            },
-            s.clone(),
-        );
+        graph.push_op_with_result_var(start, OpKind::input("s", ValueType::Str), s.clone());
         let n = graph.alloc_value_var();
         graph.push_inputarg_var(start, n.clone());
-        graph.push_op_with_result_var(
-            start,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Unsigned,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        graph.push_op_with_result_var(start, OpKind::input("n", ValueType::Unsigned), n.clone());
         let result = push_call(
             &mut graph,
             start,
@@ -525,7 +508,6 @@ mod tests {
     /// through `rint.py` `_rtype_compare_template` as `uint_lt`.
     #[test]
     fn counter_lt_unsigned_n_annotates_and_rtypes() {
-        use std::cell::RefCell;
         use std::rc::Rc;
         use std::sync::Arc;
 
@@ -540,22 +522,13 @@ mod tests {
         use crate::translator::rtyper::rbool::bool_repr;
         use crate::translator::rtyper::rint::{rtype_compare_template, signed_repr, unsigned_repr};
         use crate::translator::rtyper::rmodel::Repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
+        use crate::translator::rtyper::rtyper::{HighLevelOp, RPythonTyper};
 
         let mut graph = FunctionGraph::new("counter_lt_unsigned_n");
         let start = graph.startblock;
         let n = graph.alloc_value_var();
         graph.push_inputarg_var(start, n.clone());
-        graph.push_op_with_result_var(
-            start,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Unsigned,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        graph.push_op_with_result_var(start, OpKind::input("n", ValueType::Unsigned), n.clone());
         let i = push_const_int(&mut graph, start, 0);
         let still = push_binop(&mut graph, start, "lt", i, n);
         graph.set_return(start, Some(still));
@@ -581,7 +554,7 @@ mod tests {
         rtyper
             .initialize_exceptiondata()
             .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let v_left = FsVar::new();
         v_left.set_concretetype(Some(LowLevelType::Signed));
         let v_right = FsVar::new();

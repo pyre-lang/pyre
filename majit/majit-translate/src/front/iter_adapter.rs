@@ -2900,22 +2900,16 @@ mod tests {
     }
 
     fn enumerate_next_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "iter", "adapters", "enumerate", "<Impl>", "next"]
+        CallTarget::function_path(
+            ["core", "iter", "adapters", "enumerate", "<Impl>", "next"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn enumerate_ctor_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: [
+        CallTarget::function_path(
+            [
                 "core",
                 "iter",
                 "traits",
@@ -2924,72 +2918,37 @@ mod tests {
                 "enumerate",
             ]
             .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+            .map(|s| (*s).to_string()),
+        )
     }
 
     /// Production TraitDefault spelling of `Iterator::enumerate` at
     /// `core::slice::iter::Iter` (`trait_default_call_segments` strips
     /// the crate and keys the owner ADT).
     fn slice_iter_enumerate_ctor_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["slice", "iter", "Iter", "enumerate"]
+        CallTarget::function_path(
+            ["slice", "iter", "Iter", "enumerate"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     /// Crate-stripped opaque `Enumerate::next` impl method.
     fn enumerate_impl_next_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["iter", "adapters", "enumerate", "Enumerate", "next"]
+        CallTarget::function_path(
+            ["iter", "adapters", "enumerate", "Enumerate", "next"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     /// Trait-dispatch `Iterator::next` on the Enumerate receiver.
     fn iterator_next_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["Iterator", "next"]
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+        CallTarget::function_path(["Iterator", "next"].iter().map(|s| (*s).to_string()))
     }
 
     fn iter_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: vec!["core".to_string(), "slice".to_string(), "iter".to_string()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+        CallTarget::function_path(["core", "slice", "iter"])
     }
 
     fn count_calls(g: &FunctionGraph, pred: impl Fn(&CallTarget) -> bool) -> usize {
@@ -3050,18 +3009,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3284,18 +3232,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3306,19 +3243,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".to_string(),
-                            "slice".to_string(),
-                            "<Impl>".to_string(),
-                            "iter".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "iter"]),
                     args: crate::model::call_args(vec![container]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3547,14 +3472,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["foreign".to_string(), "chars".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["foreign", "chars"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3605,17 +3523,11 @@ mod tests {
     }
 
     fn map_ctor_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "iter", "traits", "iterator", "Iterator", "map"]
+        CallTarget::function_path(
+            ["core", "iter", "traits", "iterator", "Iterator", "map"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn vec_into_iter_map_ctor_target() -> CallTarget {
@@ -3624,17 +3536,11 @@ mod tests {
     }
 
     fn map_collect_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["iter", "adapters", "map", "Map", "collect"]
+        CallTarget::function_path(
+            ["iter", "adapters", "map", "Map", "collect"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn collect_site(result_var: Variable) -> MapCollectSite {
@@ -3663,18 +3569,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -4109,14 +4004,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["foreign".to_string(), "chars".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["foreign", "chars"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -4564,18 +4452,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -5306,25 +5183,19 @@ mod tests {
     }
 
     fn iterator_any_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["slice", "iter", "Iter", "any"]
+        CallTarget::function_path(
+            ["slice", "iter", "Iter", "any"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     /// Production `trait_default_call_segments` spelling of
     /// `Iterator::any` on `slice::iter::Iter` — the crate-stripped path
     /// plus the impl-identity segment Charon records.
     fn iterator_any_production_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: [
+        CallTarget::function_path(
+            [
                 "slice",
                 "iter",
                 "Iter",
@@ -5332,14 +5203,8 @@ mod tests {
                 "any",
             ]
             .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+            .map(|s| (*s).to_string()),
+        )
     }
 
     /// Production `identity_segments` / `FUN_DECL_IDENT` spelling of the
@@ -5387,18 +5252,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -5463,17 +5317,11 @@ mod tests {
     }
 
     fn iterator_skip_harvest_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["slice", "iter", "IterMut", "skip"]
+        CallTarget::function_path(
+            ["slice", "iter", "IterMut", "skip"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn iterator_skip_identity_target() -> CallTarget {
@@ -5523,19 +5371,13 @@ mod tests {
 
     #[test]
     fn iterator_skip_requires_core_iterator_identity() {
-        assert!(!is_iterator_skip_target(&CallTarget::FunctionPath {
-            segments: ["mycrate", "<impl Iterator>", "skip"]
+        assert!(!is_iterator_skip_target(&CallTarget::function_path(
+            ["mycrate", "<impl Iterator>", "skip"]
                 .iter()
                 .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }));
-        assert!(!is_iterator_skip_target(&CallTarget::FunctionPath {
-            segments: [
+        )));
+        assert!(!is_iterator_skip_target(&CallTarget::function_path(
+            [
                 "slice",
                 "iter",
                 "Iter",
@@ -5544,13 +5386,7 @@ mod tests {
             ]
             .iter()
             .map(|s| (*s).to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }));
+        )));
     }
 
     fn harvest_core_resolved_other_trait(leaf: &str) -> CallTarget {
@@ -5619,24 +5455,17 @@ mod tests {
     }
 
     fn iterator_next_path_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "iter", "traits", "iterator", "Iterator", "next"]
+        CallTarget::function_path(
+            ["core", "iter", "traits", "iterator", "Iterator", "next"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn skip_adapter_next_target() -> CallTarget {
         // FUN_DECL_IDENT `core::iter::adapters::skip::<Impl>::<impl
         // Iterator<Skip<v0>>>::next`.
-        CallTarget::FunctionPath {
-            segments: [
+        CallTarget::function_path([
                 "core",
                 "iter",
                 "adapters",
@@ -5646,28 +5475,15 @@ mod tests {
                 "next",
             ]
             .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+            .map(|s| (*s).to_string()))
     }
 
     fn iterator_count_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "iter", "traits", "iterator", "Iterator", "count"]
+        CallTarget::function_path(
+            ["core", "iter", "traits", "iterator", "Iterator", "count"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     /// Slice-source `it.skip(n)` whose dest is only `count()`ed.
@@ -6330,17 +6146,11 @@ mod tests {
             .push_op_var(
                 start,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: ["mycrate", "<impl Iterator>", "skip"]
+                    target: CallTarget::function_path(
+                        ["mycrate", "<impl Iterator>", "skip"]
                             .iter()
-                            .map(|s| (*s).to_string())
-                            .collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                            .map(|s| (*s).to_string()),
+                    ),
                     args: crate::model::call_args(vec![it, n]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -6530,14 +6340,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["foreign".to_string(), "chars".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["foreign", "chars"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -6567,22 +6370,16 @@ mod tests {
     }
 
     fn iterator_find_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["slice", "iter", "Iter", "find"]
+        CallTarget::function_path(
+            ["slice", "iter", "Iter", "find"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn iterator_find_production_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: [
+        CallTarget::function_path(
+            [
                 "slice",
                 "iter",
                 "Iter",
@@ -6590,14 +6387,8 @@ mod tests {
                 "find",
             ]
             .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+            .map(|s| (*s).to_string()),
+        )
     }
 
     fn iterator_find_site(result_var: Variable) -> IteratorFindSite {
@@ -6626,18 +6417,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -6773,22 +6553,16 @@ mod tests {
     }
 
     fn iterator_position_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["slice", "iter", "Iter", "position"]
+        CallTarget::function_path(
+            ["slice", "iter", "Iter", "position"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     fn iterator_position_production_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: [
+        CallTarget::function_path(
+            [
                 "slice",
                 "iter",
                 "Iter",
@@ -6796,14 +6570,8 @@ mod tests {
                 "position",
             ]
             .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+            .map(|s| (*s).to_string()),
+        )
     }
 
     fn iterator_position_identity_segments_target() -> CallTarget {
@@ -6851,18 +6619,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },

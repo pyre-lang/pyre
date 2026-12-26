@@ -132,6 +132,13 @@ pub(crate) fn discover_eval_hook_graphs(llbc: &Llbc) -> Vec<String> {
 /// `_trace`), not on member names: `app_profile_call` / `lsprof_call` are
 /// discovered, not baked.
 pub(crate) fn discover_profilefunc_graphs(llbc: &Llbc) -> Vec<String> {
+    llbc_derived(llbc)
+        .profilefunc_graphs
+        .get_or_init(|| discover_profilefunc_graphs_uncached(llbc))
+        .clone()
+}
+
+fn discover_profilefunc_graphs_uncached(llbc: &Llbc) -> Vec<String> {
     let info = profilefunc_type_info(llbc);
     let store_ids = profilefunc_store_fun_ids(llbc);
     let mut graphs = Vec::new();
@@ -156,7 +163,7 @@ pub(crate) fn discover_profilefunc_graphs(llbc: &Llbc) -> Vec<String> {
                 {
                     bound[index as usize] = Some(fun);
                 }
-                if tyref_is_profilefunc_family_with(&place.ty, llbc, &info)
+                if tyref_is_profilefunc_family_with(&place.ty, llbc, info)
                     || place_is_profilefunc_field(place, llbc)
                 {
                     for fun in funs {
@@ -197,7 +204,7 @@ pub(crate) fn discover_profilefunc_graphs(llbc: &Llbc) -> Vec<String> {
 /// leaf, `Option<ProfileFunc>`, and the expanded `fn(...)` Charon renders
 /// after peeling `TypeDeclKind::Alias`.
 pub(crate) fn discover_profilefunc_spellings(llbc: &Llbc) -> Vec<String> {
-    profilefunc_type_info(llbc).spellings
+    profilefunc_type_info(llbc).spellings.clone()
 }
 
 /// Whether `ty` is `ProfileFunc` / `Option<ProfileFunc>` or a published
@@ -205,7 +212,7 @@ pub(crate) fn discover_profilefunc_spellings(llbc: &Llbc) -> Vec<String> {
 pub(in crate::front::mir) fn tyref_is_profilefunc_family(ty: &TyRef, llbc: &Llbc) -> bool {
     let spellings = profilefunc_spellings_of(llbc);
     tyref_matches_profilefunc_spellings(ty, llbc, &spellings)
-        || tyref_is_profilefunc_family_with(ty, llbc, &profilefunc_type_info(llbc))
+        || tyref_is_profilefunc_family_with(ty, llbc, profilefunc_type_info(llbc))
 }
 
 fn profilefunc_spellings_of(llbc: &Llbc) -> Vec<String> {
@@ -246,8 +253,11 @@ fn tyref_matches_profilefunc_spellings(ty: &TyRef, llbc: &Llbc, spellings: &[Str
     false
 }
 
+/// Whether `spelling` is the alias leaf or one of the spellings in
+/// `published`. The per-artefact discovery stores results derived from
+/// this answer, so it reads nothing but its arguments.
 fn spelling_matches_profilefunc(spelling: &str, published: &[String]) -> bool {
-    if crate::profilefunc_family::spelling_is_profilefunc(spelling) {
+    if crate::profilefunc_family::leaf_is_profilefunc(spelling) {
         return true;
     }
     let inner = crate::profilefunc_family::peel_option(spelling);
@@ -259,14 +269,20 @@ fn spelling_matches_profilefunc(spelling: &str, published: &[String]) -> bool {
     })
 }
 
-struct ProfileFuncTypeInfo {
+pub(in crate::front::mir) struct ProfileFuncTypeInfo {
     alias_def_ids: Vec<u64>,
     type_dedup_ids: Vec<u64>,
     skip_binder: Option<serde_json::Value>,
     spellings: Vec<String>,
 }
 
-fn profilefunc_type_info(llbc: &Llbc) -> ProfileFuncTypeInfo {
+fn profilefunc_type_info(llbc: &Llbc) -> &ProfileFuncTypeInfo {
+    llbc_derived(llbc)
+        .profilefunc_type_info
+        .get_or_init(|| profilefunc_type_info_uncached(llbc))
+}
+
+fn profilefunc_type_info_uncached(llbc: &Llbc) -> ProfileFuncTypeInfo {
     let mut info = ProfileFuncTypeInfo {
         alias_def_ids: Vec::new(),
         type_dedup_ids: Vec::new(),

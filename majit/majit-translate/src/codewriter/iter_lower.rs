@@ -910,14 +910,7 @@ mod tests {
 
     fn call(segments: &[&str], args: Vec<Variable>) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: segments.iter().map(|s| s.to_string()).collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(segments.iter().map(|s| s.to_string())),
             args: crate::model::call_args(args),
             result_ty: ValueType::Ref(None),
         }
@@ -1015,16 +1008,7 @@ mod tests {
         let d = g.startblock;
         let n = g.alloc_value_var();
         g.push_inputarg_var(d, n.clone());
-        g.push_op_with_result_var(
-            d,
-            OpKind::Input {
-                name: "n".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        g.push_op_with_result_var(d, OpKind::input("n", ValueType::Int), n.clone());
         let zero = push(&mut g, d, OpKind::ConstInt(0));
         let t = g.alloc_value_var();
         g.push_op_with_result_var(d, call(&[RANGE], vec![zero.clone(), n]), t.clone());
@@ -1121,16 +1105,7 @@ mod tests {
         let d = g.startblock;
         let n = g.alloc_value_var();
         g.push_inputarg_var(d, n.clone());
-        g.push_op_with_result_var(
-            d,
-            OpKind::Input {
-                name: "n".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        g.push_op_with_result_var(d, OpKind::input("n", ValueType::Int), n.clone());
         let zero = push(&mut g, d, OpKind::ConstInt(0));
         let t = g.alloc_value_var();
         g.push_op_with_result_var(d, call(&[RANGE], vec![zero.clone(), n]), t.clone());
@@ -1188,16 +1163,7 @@ mod tests {
         let d = g.startblock;
         let n = g.alloc_value_var();
         g.push_inputarg_var(d, n.clone());
-        g.push_op_with_result_var(
-            d,
-            OpKind::Input {
-                name: "n".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        g.push_op_with_result_var(d, OpKind::input("n", ValueType::Int), n.clone());
         let zero = push(&mut g, d, OpKind::ConstInt(0));
         let t = g.alloc_value_var();
         g.push_op_with_result_var(d, call(&[RANGE], vec![zero.clone(), n]), t.clone());
@@ -1256,16 +1222,7 @@ mod tests {
         let d = g.startblock;
         let n = g.alloc_value_var();
         g.push_inputarg_var(d, n.clone());
-        g.push_op_with_result_var(
-            d,
-            OpKind::Input {
-                name: "n".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        g.push_op_with_result_var(d, OpKind::input("n", ValueType::Int), n.clone());
         let zero = push(&mut g, d, OpKind::ConstInt(0));
         let t = g.alloc_value_var();
         g.push_op_with_result_var(d, call(&[RANGE], vec![zero, n.clone()]), t.clone());
@@ -1344,16 +1301,7 @@ mod tests {
         let d = g.startblock;
         let n = g.alloc_value_var();
         g.push_inputarg_var(d, n.clone());
-        g.push_op_with_result_var(
-            d,
-            OpKind::Input {
-                name: "n".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        g.push_op_with_result_var(d, OpKind::input("n", ValueType::Int), n.clone());
         let zero = push(&mut g, d, OpKind::ConstInt(0));
         let t = g.alloc_value_var();
         g.push_op_with_result_var(d, call(&[RANGE], vec![zero, n]), t.clone());
@@ -1440,16 +1388,7 @@ mod tests {
         let d = g.startblock;
         let l = g.alloc_value_var();
         g.push_inputarg_var(d, l.clone());
-        g.push_op_with_result_var(
-            d,
-            OpKind::Input {
-                name: "args_w".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            l.clone(),
-        );
+        g.push_op_with_result_var(d, OpKind::input("args_w", ValueType::Ref(None)), l.clone());
         push(
             &mut g,
             d,

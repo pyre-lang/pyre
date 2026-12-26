@@ -2190,112 +2190,64 @@ mod tests {
 
     // ── Test: Guard removal when bounds prove the condition ──
 
+    /// A guard is removed when the compare is already known.
     #[test]
-    fn test_guard_removal_known_true() {
-        // i0 in [10, 20], i1 in [0, 5]
-        // INT_LT(i1, i0) is always true (5 < 10)
-        // GUARD_TRUE on it should be removable
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(10, 20)),
-            (i1.clone(), IntBound::bounded(0, 5)),
-        ];
-        // i2 = INT_LT(i1, i0)  -- i1 < i0 is always true
-        let lt = OpRc::new(make_op(OpCode::IntLt, &[i1, i0], 2));
-        let lt_box = Operand::from_bound_op(&lt);
-        let ops = vec![lt, OpRc::new(make_op(OpCode::GuardTrue, &[lt_box], 3))];
-
-        let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
-        // INT_LT should be removed (replaced by constant 1)
-        // GUARD_TRUE on a known constant 1 should also be removed
-        assert!(
-            result.is_empty()
-                || result
-                    .iter()
-                    .all(|op| op.opcode != OpCode::GuardTrue && op.opcode != OpCode::IntLt),
-            "Guard and comparison should both be removed, got: {:?}",
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn test_guard_removal_known_false() {
-        // i0 in [10, 20], i1 in [0, 5]
-        // INT_GE(i1, i0) is always false (5 < 10, so not >=)
-        // GUARD_FALSE on it should be removable
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(10, 20)),
-            (i1.clone(), IntBound::bounded(0, 5)),
-        ];
-        // i2 = INT_GE(i1, i0)  -- always false
-        let ge = OpRc::new(make_op(OpCode::IntGe, &[i1, i0], 2));
-        let ge_box = Operand::from_bound_op(&ge);
-        let ops = vec![ge, OpRc::new(make_op(OpCode::GuardFalse, &[ge_box], 3))];
-
-        let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
-        assert!(
-            result.is_empty()
-                || result
-                    .iter()
-                    .all(|op| op.opcode != OpCode::GuardFalse && op.opcode != OpCode::IntGe),
-            "Guard and comparison should both be removed, got: {:?}",
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
+    fn guard_is_removed_when_the_compare_is_known() {
+        for (name, cmp, guard) in [
+            // 5 < 10, so IntLt(i1, i0) is always true.
+            ("known_true", OpCode::IntLt, OpCode::GuardTrue),
+            // IntGe(i1, i0) is always false.
+            ("known_false", OpCode::IntGe, OpCode::GuardFalse),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let i1 = rooted_resop_operand(Type::Int, 1);
+            let initial_bounds = vec![
+                (i0.clone(), IntBound::bounded(10, 20)),
+                (i1.clone(), IntBound::bounded(0, 5)),
+            ];
+            let cmp_op = OpRc::new(make_op(cmp, &[i1, i0], 2));
+            let cmp_box = Operand::from_bound_op(&cmp_op);
+            let ops = vec![cmp_op, OpRc::new(make_op(guard, &[cmp_box], 3))];
+            let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
+            assert!(
+                result.is_empty()
+                    || result
+                        .iter()
+                        .all(|op| op.opcode != guard && op.opcode != cmp),
+                "{name}: {:?}",
+                result.iter().map(|o| o.opcode).collect::<Vec<_>>()
+            );
+        }
     }
 
     // ── Test: Guard narrowing (bounds updated after guard) ──
 
+    /// `guard_true` narrows the unbounded input.
     #[test]
-    fn test_guard_narrowing_int_lt() {
-        // i0 unbounded, i1 in [10, 10] (constant 10)
-        // After GUARD_TRUE on INT_LT(i0, i1), i0's upper should be < 10
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::unbounded()),
-            (i1.clone(), IntBound::from_constant(10)),
-        ];
-        // i2 = INT_LT(i0, i1)
-        let lt = OpRc::new(make_op(OpCode::IntLt, &[i0.clone(), i1], 2));
-        let lt_box = Operand::from_bound_op(&lt);
-        let ops = vec![lt, OpRc::new(make_op(OpCode::GuardTrue, &[lt_box], 3))];
-
-        let (_result, ctx) = run_pass_with_bounds(&ops, &initial_bounds);
-
-        // After the guard, i0 should be < 10, meaning upper <= 9
-        let b0 = ctx.getintbound_handle(&i0).borrow().clone();
-        assert!(
-            b0.upper <= 9,
-            "After GUARD_TRUE(INT_LT(i0, 10)), i0.upper should be <= 9, got {}",
-            b0.upper
-        );
-    }
-
-    #[test]
-    fn test_guard_narrowing_int_ge() {
-        // i0 unbounded, i1 = 5
-        // After GUARD_TRUE on INT_GE(i0, i1), i0.lower >= 5
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::unbounded()),
-            (i1.clone(), IntBound::from_constant(5)),
-        ];
-        let ge = OpRc::new(make_op(OpCode::IntGe, &[i0.clone(), i1], 2));
-        let ge_box = Operand::from_bound_op(&ge);
-        let ops = vec![ge, OpRc::new(make_op(OpCode::GuardTrue, &[ge_box], 3))];
-
-        let (_result, ctx) = run_pass_with_bounds(&ops, &initial_bounds);
-
-        let b0 = ctx.getintbound_handle(&i0).borrow().clone();
-        assert!(
-            b0.lower >= 5,
-            "After GUARD_TRUE(INT_GE(i0, 5)), i0.lower should be >= 5, got {}",
-            b0.lower
-        );
+    fn guard_true_narrows_the_unbounded_input() {
+        for (name, opcode, constant, checks_upper, limit) in [
+            // IntLt(i0, 10): upper becomes <= 9.
+            ("int_lt", OpCode::IntLt, 10i64, true, 9i64),
+            // IntGe(i0, 5): lower becomes >= 5.
+            ("int_ge", OpCode::IntGe, 5, false, 5),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let i1 = rooted_resop_operand(Type::Int, 1);
+            let initial_bounds = vec![
+                (i0.clone(), IntBound::unbounded()),
+                (i1.clone(), IntBound::from_constant(constant)),
+            ];
+            let cmp = OpRc::new(make_op(opcode, &[i0.clone(), i1], 2));
+            let cmp_box = Operand::from_bound_op(&cmp);
+            let ops = vec![cmp, OpRc::new(make_op(OpCode::GuardTrue, &[cmp_box], 3))];
+            let (_result, ctx) = run_pass_with_bounds(&ops, &initial_bounds);
+            let b0 = ctx.getintbound_handle(&i0).borrow().clone();
+            if checks_upper {
+                assert!(b0.upper <= limit, "{name}: {}", b0.upper);
+            } else {
+                assert!(b0.lower >= limit, "{name}: {}", b0.lower);
+            }
+        }
     }
 
     // ── Test: Overflow guard removal ──
@@ -2451,110 +2403,69 @@ mod tests {
 
     // ── Test: Comparison result when bounds determine outcome ──
 
+    /// `int_lt` of disjoint bounds folds to a constant and is removed.
     #[test]
-    fn test_int_lt_known_true() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(0, 5)),
-            (i1.clone(), IntBound::bounded(10, 20)),
-        ];
-        let lt = OpRc::new(make_op(OpCode::IntLt, &[i0, i1], 2));
-        let lt_box = Operand::from_bound_op(&lt);
-
-        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&lt), &initial_bounds);
-        // Should be removed (replaced by constant 1)
-        assert!(
-            result.is_empty(),
-            "INT_LT should be removed when known true"
-        );
-        // The constant should be set
-        let b = ctx.getintbound_handle(&lt_box).borrow().clone();
-        assert!(b.is_constant() && b.get_constant_int() == 1);
+    fn int_lt_known_outcome_folds_to_a_constant() {
+        for (name, lo0, hi0, lo1, hi1, expected) in [
+            ("known_true", 0i64, 5i64, 10i64, 20i64, 1i64),
+            ("known_false", 10, 20, 0, 5, 0),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let i1 = rooted_resop_operand(Type::Int, 1);
+            let initial_bounds = vec![
+                (i0.clone(), IntBound::bounded(lo0, hi0)),
+                (i1.clone(), IntBound::bounded(lo1, hi1)),
+            ];
+            let lt = OpRc::new(make_op(OpCode::IntLt, &[i0, i1], 2));
+            let lt_box = Operand::from_bound_op(&lt);
+            let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&lt), &initial_bounds);
+            assert!(result.is_empty(), "{name}");
+            let b = ctx.getintbound_handle(&lt_box).borrow().clone();
+            assert!(
+                b.is_constant() && b.get_constant_int() == expected,
+                "{name}"
+            );
+        }
     }
 
+    /// Comparing a value with itself folds to a constant.
     #[test]
-    fn test_int_lt_known_false() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(10, 20)),
-            (i1.clone(), IntBound::bounded(0, 5)),
-        ];
-        let lt = OpRc::new(make_op(OpCode::IntLt, &[i0, i1], 2));
-        let lt_box = Operand::from_bound_op(&lt);
-
-        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&lt), &initial_bounds);
-        assert!(
-            result.is_empty(),
-            "INT_LT should be removed when known false"
-        );
-        let b = ctx.getintbound_handle(&lt_box).borrow().clone();
-        assert!(b.is_constant() && b.get_constant_int() == 0);
+    fn same_arg_compare_folds_to_a_constant() {
+        for (name, opcode, expected) in [
+            ("int_eq", OpCode::IntEq, 1i64),
+            ("int_ne", OpCode::IntNe, 0),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let cmp = OpRc::new(make_op(opcode, &[i0.clone(), i0], 1));
+            let cmp_box = Operand::from_bound_op(&cmp);
+            let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&cmp), &[]);
+            assert!(result.is_empty(), "{name}");
+            let b = ctx.getintbound_handle(&cmp_box).borrow().clone();
+            assert!(
+                b.is_constant() && b.get_constant_int() == expected,
+                "{name}"
+            );
+        }
     }
 
+    /// A compare whose bounds make it always true is removed.
     #[test]
-    fn test_int_eq_same_arg() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let eq = OpRc::new(make_op(OpCode::IntEq, &[i0.clone(), i0], 1));
-        let eq_box = Operand::from_bound_op(&eq);
-
-        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&eq), &[]);
-        assert!(
-            result.is_empty(),
-            "INT_EQ(x, x) should be removed (always 1)"
-        );
-        let b = ctx.getintbound_handle(&eq_box).borrow().clone();
-        assert!(b.is_constant() && b.get_constant_int() == 1);
-    }
-
-    #[test]
-    fn test_int_ne_same_arg() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let ne = OpRc::new(make_op(OpCode::IntNe, &[i0.clone(), i0], 1));
-        let ne_box = Operand::from_bound_op(&ne);
-
-        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&ne), &[]);
-        assert!(
-            result.is_empty(),
-            "INT_NE(x, x) should be removed (always 0)"
-        );
-        let b = ctx.getintbound_handle(&ne_box).borrow().clone();
-        assert!(b.is_constant() && b.get_constant_int() == 0);
-    }
-
-    #[test]
-    fn test_int_le_known_true() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(0, 5)),
-            (i1.clone(), IntBound::bounded(5, 20)),
-        ];
-        let ops = vec![OpRc::new(make_op(OpCode::IntLe, &[i0, i1], 2))];
-
-        let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
-        assert!(
-            result.is_empty(),
-            "INT_LE should be removed when known true"
-        );
-    }
-
-    #[test]
-    fn test_int_ge_known_true() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(10, 20)),
-            (i1.clone(), IntBound::bounded(0, 10)),
-        ];
-        let ops = vec![OpRc::new(make_op(OpCode::IntGe, &[i0, i1], 2))];
-
-        let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
-        assert!(
-            result.is_empty(),
-            "INT_GE should be removed when known true"
-        );
+    fn compare_known_true_is_removed() {
+        for (name, opcode, lo0, hi0, lo1, hi1) in [
+            ("int_le", OpCode::IntLe, 0i64, 5i64, 5i64, 20i64),
+            ("int_ge", OpCode::IntGe, 10, 20, 0, 10),
+            ("uint_lt", OpCode::UintLt, 0, 5, 10, 20),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let i1 = rooted_resop_operand(Type::Int, 1);
+            let initial_bounds = vec![
+                (i0.clone(), IntBound::bounded(lo0, hi0)),
+                (i1.clone(), IntBound::bounded(lo1, hi1)),
+            ];
+            let ops = vec![OpRc::new(make_op(opcode, &[i0, i1], 2))];
+            let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
+            assert!(result.is_empty(), "{name}");
+        }
     }
 
     // ── Test: Arithmetic bounds propagation ──
@@ -2616,27 +2527,32 @@ mod tests {
         assert!(b.upper <= 15);
     }
 
-    /// autogenintrules.py rule and_known_result: int_and(a, b) where the
-    /// AND of bounds is a single constant => fold to that constant.
+    /// `autogenintrules.py` `and_known_result` / `or_known_result`: a bitwise
+    /// op of two constants folds.
     #[test]
-    fn test_int_and_known_result_both_const() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::from_constant(0xff)),
-            (i1.clone(), IntBound::from_constant(0x0f)),
-        ];
-        let and = OpRc::new(make_op(OpCode::IntAnd, &[i0, i1], 2));
-        let and_box = Operand::from_bound_op(&and);
-        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&and), &initial_bounds);
-        assert!(
-            result.iter().all(|op| op.opcode != OpCode::IntAnd),
-            "INT_AND of constants should be folded out, got {:?}",
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
-        let b = ctx.getintbound_handle(&and_box).borrow().clone();
-        assert!(b.is_constant(), "result should be constant");
-        assert_eq!(b.get_constant_int(), 0x0f);
+    fn bitwise_op_of_two_constants_folds() {
+        for (name, opcode, c0, c1, expected) in [
+            ("int_and", OpCode::IntAnd, 0xffi64, 0x0fi64, 0x0fi64),
+            ("int_or", OpCode::IntOr, 0xf0, 0x0f, 0xff),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let i1 = rooted_resop_operand(Type::Int, 1);
+            let initial_bounds = vec![
+                (i0.clone(), IntBound::from_constant(c0)),
+                (i1.clone(), IntBound::from_constant(c1)),
+            ];
+            let op = OpRc::new(make_op(opcode, &[i0, i1], 2));
+            let op_box = Operand::from_bound_op(&op);
+            let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&op), &initial_bounds);
+            assert!(
+                result.iter().all(|item| item.opcode != opcode),
+                "{name}: {:?}",
+                result.iter().map(|o| o.opcode).collect::<Vec<_>>()
+            );
+            let b = ctx.getintbound_handle(&op_box).borrow().clone();
+            assert!(b.is_constant(), "{name}");
+            assert_eq!(b.get_constant_int(), expected, "{name}");
+        }
     }
 
     /// autogenintrules.py rule and_x_x: int_and(a, a) => a.
@@ -2717,29 +2633,6 @@ mod tests {
             "precheck guards should fold away, got {:?}",
             result.iter().map(|o| o.opcode).collect::<Vec<_>>()
         );
-    }
-
-    /// autogenintrules.py rule or_known_result: int_or(a, b) where the OR
-    /// of bounds is a single constant => fold to that constant.
-    #[test]
-    fn test_int_or_known_result_both_const() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::from_constant(0xf0)),
-            (i1.clone(), IntBound::from_constant(0x0f)),
-        ];
-        let or = OpRc::new(make_op(OpCode::IntOr, &[i0, i1], 2));
-        let or_box = Operand::from_bound_op(&or);
-        let (result, ctx) = run_pass_with_bounds(std::slice::from_ref(&or), &initial_bounds);
-        assert!(
-            result.iter().all(|op| op.opcode != OpCode::IntOr),
-            "INT_OR of constants should be folded out, got {:?}",
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
-        let b = ctx.getintbound_handle(&or_box).borrow().clone();
-        assert!(b.is_constant(), "result should be constant");
-        assert_eq!(b.get_constant_int(), 0xff);
     }
 
     /// autogenintrules.py rule or_x_x: int_or(a, a) => a.
@@ -2869,63 +2762,28 @@ mod tests {
         assert!(b.is_constant() && b.get_constant_int() == 0);
     }
 
-    // ── Test: Unsigned comparison optimization ──
-
+    /// A constant shift amount updates the value bounds.
     #[test]
-    fn test_uint_lt_known_true() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(0, 5)),
-            (i1.clone(), IntBound::bounded(10, 20)),
-        ];
-        let ops = vec![OpRc::new(make_op(OpCode::UintLt, &[i0, i1], 2))];
-
-        let (result, _) = run_pass_with_bounds(&ops, &initial_bounds);
-        assert!(
-            result.is_empty(),
-            "UINT_LT should be removed when known true"
-        );
-    }
-
-    // ── Test: Lshift bounds ──
-
-    #[test]
-    fn test_int_lshift_bounds() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(1, 4)),
-            (i1.clone(), IntBound::from_constant(2)),
-        ];
-        let shl = OpRc::new(make_op(OpCode::IntLshift, &[i0, i1], 2));
-        let shl_box = Operand::from_bound_op(&shl);
-
-        let (_result, ctx) = run_pass_with_bounds(&[shl], &initial_bounds);
-        let b = ctx.getintbound_handle(&shl_box).borrow().clone();
-        // [1, 4] << 2 = [4, 16]
-        assert_eq!(b.lower, 4);
-        assert_eq!(b.upper, 16);
-    }
-
-    // ── Test: Rshift bounds ──
-
-    #[test]
-    fn test_int_rshift_bounds() {
-        let i0 = rooted_resop_operand(Type::Int, 0);
-        let i1 = rooted_resop_operand(Type::Int, 1);
-        let initial_bounds = vec![
-            (i0.clone(), IntBound::bounded(8, 20)),
-            (i1.clone(), IntBound::from_constant(2)),
-        ];
-        let shr = OpRc::new(make_op(OpCode::IntRshift, &[i0, i1], 2));
-        let shr_box = Operand::from_bound_op(&shr);
-
-        let (_result, ctx) = run_pass_with_bounds(&[shr], &initial_bounds);
-        let b = ctx.getintbound_handle(&shr_box).borrow().clone();
-        // [8, 20] >> 2 = [2, 5]
-        assert_eq!(b.lower, 2);
-        assert_eq!(b.upper, 5);
+    fn int_shift_bounds_follow_the_constant_amount() {
+        for (name, opcode, lo, hi, lower, upper) in [
+            // [1, 4] << 2 = [4, 16]
+            ("lshift", OpCode::IntLshift, 1i64, 4i64, 4i64, 16i64),
+            // [8, 20] >> 2 = [2, 5]
+            ("rshift", OpCode::IntRshift, 8, 20, 2, 5),
+        ] {
+            let i0 = rooted_resop_operand(Type::Int, 0);
+            let i1 = rooted_resop_operand(Type::Int, 1);
+            let initial_bounds = vec![
+                (i0.clone(), IntBound::bounded(lo, hi)),
+                (i1.clone(), IntBound::from_constant(2)),
+            ];
+            let shift = OpRc::new(make_op(opcode, &[i0, i1], 2));
+            let shift_box = Operand::from_bound_op(&shift);
+            let (_result, ctx) = run_pass_with_bounds(&[shift], &initial_bounds);
+            let b = ctx.getintbound_handle(&shift_box).borrow().clone();
+            assert_eq!(b.lower, lower, "{name}");
+            assert_eq!(b.upper, upper, "{name}");
+        }
     }
 
     // ── Test: INT_IS_TRUE and INT_IS_ZERO produce bool bounds ──
@@ -3310,12 +3168,5 @@ mod tests {
         // Sum of `_rule_names_*` lengths across all ops.
         let total: usize = reg.iter().map(|(_, names, _)| names.len()).sum();
         assert_eq!(total, 94);
-    }
-
-    /// The `jit-intbounds-stats` debug dump must open/close its section
-    /// balanced regardless of whether logging is enabled (intbounds.py print_rewrite_rule_statistics).
-    #[test]
-    fn print_rewrite_rule_statistics_runs_without_panicking() {
-        print_rewrite_rule_statistics();
     }
 }

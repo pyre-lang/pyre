@@ -251,17 +251,13 @@ mod vable_ops;
 mod frame_state;
 mod register_bank;
 mod register_list;
-#[cfg(test)]
-pub(crate) use frame_state::WalkFrameStateRoot;
 pub use frame_state::{CurrentOpPc, WalkFrameState, WalkFrameStateData};
+#[cfg(test)]
+pub(crate) use register_bank::FrontendBoxArea;
 pub use register_bank::RegisterBank;
 use register_bank::RegisterValues;
 pub(crate) use register_bank::walk_frontend_box;
-#[cfg(test)]
-pub(crate) use register_bank::{FrontendBoxArea, RegisterBankRoot};
 pub use register_list::RegisterList;
-#[cfg(test)]
-pub(crate) use register_list::RegisterListRoot;
 pub(crate) use vable_ops::*;
 mod heapcache_ops;
 pub(crate) use heapcache_ops::*;
@@ -8796,7 +8792,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // the CALL exact py) and must hide them too: otherwise CONST_NULL
     // dest walk loses to the local shadow (`InputArgRef` `self`).
     // Dest colors are consulted only when hide is set
-    // (`snapshot_ref_slot_for_reg_color`).
+    // (`snapshot_ref_slot_from_color_table`).
     let pop_dest_colors = if hide_dest_locals {
         match payload {
             Some(payload) => crate::state::pop_dest_ref_colors_from(
@@ -10294,12 +10290,10 @@ thread_local! {
 
     /// Ordered undo log for eagerly executed list effects. Same transitional
     /// rationale as [`FBW_STORE_JOURNAL`]: a committing walk drops the log;
-    /// a non-commit walk replays it in reverse push order so interleaved
-    /// appends and end-pops restore the exact pre-walk list state. Dies with
-    /// the legacy replay paths. Entries' list refs are GC roots via
-    /// [`fbw_store_journal_root_walker`]. `PopEnd::w_item` is boxed so a
-    /// strategy change can restore it into Object storage, and is visited
-    /// because the journal holds it live across safepoints.
+    /// a non-commit walk replays it in reverse push order so several appends
+    /// restore the exact pre-walk list state. Dies with the legacy replay
+    /// paths. Entries' list refs are GC roots via
+    /// [`fbw_store_journal_root_walker`].
     static FBW_LIST_EFFECT_JOURNAL: std::cell::RefCell<Vec<FbwListEffect>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
@@ -10511,11 +10505,6 @@ enum FbwListEffect {
     Append {
         list: pyre_object::PyObjectRef,
         length_before: usize,
-    },
-    PopEnd {
-        list: pyre_object::PyObjectRef,
-        length_before: usize,
-        w_item: pyre_object::PyObjectRef,
     },
 }
 
@@ -10982,10 +10971,6 @@ pub unsafe fn fbw_store_journal_root_walker_area(
         match effect {
             FbwListEffect::Append { list, .. } => {
                 visitor(unsafe { &mut *(list as *mut pyre_object::PyObjectRef).cast() });
-            }
-            FbwListEffect::PopEnd { list, w_item, .. } => {
-                visitor(unsafe { &mut *(list as *mut pyre_object::PyObjectRef).cast() });
-                visitor(unsafe { &mut *(w_item as *mut pyre_object::PyObjectRef).cast() });
             }
         }
     }

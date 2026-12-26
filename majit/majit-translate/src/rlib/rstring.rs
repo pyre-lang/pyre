@@ -6838,17 +6838,13 @@ mod tests {
         );
     }
 
-    /// `keepalive(v)` with Void-typed Variable `v` keeps the original
+    /// `keepalive` of a Void Variable or Void Constant keeps the original
     /// argument list (`SpaceOperation.args`); analyzers read the opname
     /// (`GraphAnalyzer.analyze_simple_operation`).
-    #[test]
-    fn search_helper_effect_graph_accepts_void_variable_keepalive() {
-        let kept = v("kept", LowLevelType::Void);
-        let startblock = blk(vec![kept.clone()]);
+    fn check_search_helper_void_keepalive(name: &str, startblock: BlockRef, args: Vec<Hlvalue>) {
         let result = v("v", LowLevelType::Void);
         let graph =
             FunctionGraph::with_return_var("ka_void".to_string(), startblock.clone(), hl(&result));
-        let args = vec![hl(&kept)];
         emit(&startblock, "keepalive", args.clone(), result.clone());
         ret(&startblock, hl(&result), graph.returnblock.clone());
         let effect = effect_graph_from_search_helper(&graph);
@@ -6861,7 +6857,7 @@ mod tests {
         assert_eq!(
             got,
             Some(args.iter().map(search_linkarg).collect()),
-            "keepalive Void Variable: {:?}",
+            "keepalive Void {name}: {:?}",
             effect
                 .iter_block_ops()
                 .map(|(_, op)| format!("{:?}", op.kind))
@@ -6871,44 +6867,18 @@ mod tests {
             !effect
                 .iter_block_ops()
                 .any(|(_, op)| matches!(op.kind, OpKind::ConstInt(_))),
-            "no ConstInt(0) placeholder"
+            "{name}: no ConstInt(0) placeholder"
         );
     }
 
-    /// `keepalive(Constant(Int(1), Void))` keeps the Void Constant in
-    /// `args` as `LinkArg::Const`. Analyzers read the opname
-    /// (`GraphAnalyzer.analyze_simple_operation`); nothing is
-    /// materialised for the llop.
     #[test]
-    fn search_helper_effect_graph_accepts_all_void_constant_keepalive() {
-        let startblock = blk(vec![]);
-        let result = v("v", LowLevelType::Void);
-        let graph =
-            FunctionGraph::with_return_var("ka_void".to_string(), startblock.clone(), hl(&result));
-        let args = vec![constant_with_lltype(ConstValue::Int(1), LowLevelType::Void)];
-        emit(&startblock, "keepalive", args.clone(), result.clone());
-        ret(&startblock, hl(&result), graph.returnblock.clone());
-        let effect = effect_graph_from_search_helper(&graph);
-        let got = effect.iter_block_ops().find_map(|(_, op)| match &op.kind {
-            OpKind::LoweredBlackholeOp { opname, args } if opname == "keepalive" => {
-                Some(args.clone())
-            }
-            _ => None,
-        });
-        assert_eq!(
-            got,
-            Some(args.iter().map(search_linkarg).collect()),
-            "keepalive Void Constant: {:?}",
-            effect
-                .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            !effect
-                .iter_block_ops()
-                .any(|(_, op)| matches!(op.kind, OpKind::ConstInt(_))),
-            "no ConstInt(0) placeholder"
+    fn search_helper_effect_graph_accepts_void_keepalive() {
+        let kept = v("kept", LowLevelType::Void);
+        check_search_helper_void_keepalive("variable", blk(vec![kept.clone()]), vec![hl(&kept)]);
+        check_search_helper_void_keepalive(
+            "constant",
+            blk(vec![]),
+            vec![constant_with_lltype(ConstValue::Int(1), LowLevelType::Void)],
         );
     }
 

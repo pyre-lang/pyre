@@ -1241,6 +1241,7 @@ pub(crate) fn slice_iter_call(result: Variable, container: Variable) -> SpaceOpe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mir_json;
 
     fn range_ctor_target() -> CallTarget {
         CallTarget::synthetic_transparent_ctor_with_owner(
@@ -1252,19 +1253,10 @@ mod tests {
     fn field_write(base: &Variable, name: &str, value: &Variable) -> OpKind {
         OpKind::FieldWrite {
             base: base.clone(),
-            field: crate::model::FieldDescriptor {
-                name: name.to_string(),
-                owner_root: Some("core::ops::range::Range".to_string()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: crate::model::FieldDescriptor::new(
+                name,
+                Some("core::ops::range::Range".to_string()),
+            ),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         }
@@ -1332,13 +1324,16 @@ mod tests {
             .count()
     }
 
-    /// Build a `for _ in a..b` shape — the range ctor + FieldWrites in the
-    /// entry block, the reflexive-into_iter alias delivering the range to a
-    /// loop header, `next(range)` in the header — and assert the rewrite
-    /// drops the ctor + both FieldWrites and emits `range(a,b)` + `iter`.
-    #[test]
-    fn rewrite_diverts_int_range_forloop_to_range_plus_iter() {
-        let mut g = FunctionGraph::new("test_range_iter");
+    fn exclusive_range_forloop_setup(
+        name: &str,
+    ) -> (
+        FunctionGraph,
+        Variable,
+        crate::model::BlockId,
+        crate::model::BlockId,
+        Variable,
+    ) {
+        let mut g = FunctionGraph::new(name);
         let n = g.startblock;
         let a = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
         let b = g.push_op_var(n, OpKind::ConstInt(10), true).unwrap();
@@ -1361,7 +1356,6 @@ mod tests {
             result: None,
             kind: field_write(&range, "end", &b),
         });
-
         // Loop header H: inputarg = the iterator (entry-threaded range).
         let (h, h_args) = g.create_block_with_arg_vars(1);
         let it = h_args[0].clone();
@@ -1377,6 +1371,16 @@ mod tests {
             )
             .unwrap();
         g.set_return(h, Some(opt.clone()));
+        (g, range, n, h, opt)
+    }
+
+    /// Build a `for _ in a..b` shape — the range ctor + FieldWrites in the
+    /// entry block, the reflexive-into_iter alias delivering the range to a
+    /// loop header, `next(range)` in the header — and assert the rewrite
+    /// drops the ctor + both FieldWrites and emits `range(a,b)` + `iter`.
+    #[test]
+    fn rewrite_diverts_int_range_forloop_to_range_plus_iter() {
+        let (mut g, range, n, h, opt) = exclusive_range_forloop_setup("test_range_iter");
         g.set_goto(n, h, vec![range.clone()]);
 
         let rewritten = rewire_range_iter_sites(
@@ -1821,48 +1825,11 @@ mod tests {
     /// full-graph rescans.
     #[test]
     fn rewrite_diverts_range_threaded_through_two_blocks() {
-        let mut g = FunctionGraph::new("test_range_iter_two_hops");
-        let n = g.startblock;
-        let a = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
-        let b = g.push_op_var(n, OpKind::ConstInt(10), true).unwrap();
-        let range = g
-            .push_op_var(
-                n,
-                OpKind::Call {
-                    target: range_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::Range".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "start", &a),
-        });
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "end", &b),
-        });
+        let (mut g, range, n, h, opt) = exclusive_range_forloop_setup("test_range_iter_two_hops");
 
         // Intermediate block M just relays the range value onward.
         let (m, m_args) = g.create_block_with_arg_vars(1);
         let mid = m_args[0].clone();
-        // Loop header H: inputarg = the iterator, reached only via M.
-        let (h, h_args) = g.create_block_with_arg_vars(1);
-        let it = h_args[0].clone();
-        let opt = g
-            .push_op_var(
-                h,
-                OpKind::Call {
-                    target: CallTarget::method("next", Some("Range".to_string())),
-                    args: crate::model::call_args(vec![it.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        g.set_return(h, Some(opt.clone()));
         g.set_goto(n, m, vec![range.clone()]);
         g.set_goto(m, h, vec![mid.clone()]);
 
@@ -2190,9 +2157,7 @@ mod tests {
         });
         let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
         let unit_ty = serde_json::json!({
-            "Adt": {"id": 2, "builtin": "Tuple", "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }}
+            "Adt": {"id": 2, "builtin": "Tuple", "generics": mir_json::no_generics()},
         });
         let range_generics = serde_json::json!({
             "regions": [],
@@ -2212,18 +2177,13 @@ mod tests {
             }}
         });
         let item_meta = |path: &[&str]| {
-            serde_json::json!({
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            })
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
         let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
         let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
@@ -2277,34 +2237,34 @@ mod tests {
         let next_fn = serde_json::json!({
             "def_id": 1,
             "item_meta": item_meta(&["core", "iter", "traits", "iterator", "Iterator", "next"]),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [range_ty.clone()],
-                "output": option_ty.clone()
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(
+                serde_json::json!([range_ty.clone()]),
+                option_ty.clone(),
+            ),
+            "body": "Opaque",
         });
         let caller = serde_json::json!({
             "def_id": 0,
             "item_meta": item_meta(&["fixture", "loop_range"]),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [usize_ty.clone()],
-                "output": unit_ty.clone()
-            },
-            "body": {"Unstructured": {
-                "span": span,
-                "locals": {"arg_count": 1, "locals": [
+            "signature": mir_json::signature(
+                serde_json::json!([usize_ty.clone()]),
+                unit_ty.clone(),
+            ),
+            "body": mir_json::unstructured(
+                &span,
+                1,
+                serde_json::json!([
                     local(0, None, &unit_ty),
                     local(1, Some("n"), &usize_ty),
                     local(2, Some("start"), &usize_ty),
                     local(3, Some("range"), &range_ty),
                     local(4, Some("opt"), &option_ty),
                     local(5, Some("live"), &usize_ty)
-                ]},
-                "body": [
-                    {
-                        "statements": [
+                ]),
+                serde_json::json!([
+                    mir_json::block(
+                        &span,
+                        serde_json::json!([
                             assign(2, &usize_ty, serde_json::json!({
                                 "Use": [usize_lit("0"), "No"]
                             })),
@@ -2321,61 +2281,45 @@ mod tests {
                                     [copy(2, &usize_ty), copy(1, &usize_ty)]
                                 ]
                             }))
-                        ],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": {"Goto": {"target": 1}}}
-                    },
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": {"Call": {
-                            "call": {
-                                "func": {"Regular": {
-                                    "kind": {"Fun": 1},
-                                    "generics": {
-                                        "regions": [], "types": [],
-                                        "const_generics": [], "trait_refs": []
-                                    }
-                                }},
-                                "args": [copy(3, &range_ty)]}, "dest": place(4, &option_ty),
-                            "target": 2,
-                            "on_unwind": 4
-                        }}}
-                    },
-                    {
-                        "statements": [
+                        ]),
+                        serde_json::json!({"Goto": {"target": 1}}),
+                    ),
+                    mir_json::block(
+                        &span,
+                        serde_json::json!([]),
+                        mir_json::call(
+                            mir_json::fun(1, mir_json::no_generics()),
+                            serde_json::json!([copy(3, &range_ty)]),
+                            place(4, &option_ty),
+                            2,
+                            4,
+                        ),
+                    ),
+                    mir_json::block(
+                        &span,
+                        serde_json::json!([
                             assign(5, &usize_ty, serde_json::json!({
                                 "BinaryOp": ["Add", copy(5, &usize_ty), usize_lit("1")]
                             }))
-                        ],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
-                    },
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": {"Goto": {"target": 1}}}
-                    },
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": "Return"}
-                    }
-                ]
-            }}
+                        ]),
+                        serde_json::json!({"Goto": {"target": 3}}),
+                    ),
+                    mir_json::block(
+                        &span,
+                        serde_json::json!([]),
+                        serde_json::json!({"Goto": {"target": 1}}),
+                    ),
+                    mir_json::block(&span, serde_json::json!([]), "Return"),
+                ]),
+            ),
         });
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({
                 "type_decls": [range_td, option_td, unit_td],
                 "fun_decls": [caller, next_fn],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+            }),
+        );
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("loop_range Llbc parses");
         let graph = lower_function(&llbc, "loop_range").expect("lower loop_range");
         assert_link_args_defined_in_source(&graph);
@@ -2403,29 +2347,8 @@ mod tests {
     /// break that reader.
     #[test]
     fn rewrite_declines_when_range_has_second_consumer() {
-        let mut g = FunctionGraph::new("test_range_iter_second_consumer");
-        let n = g.startblock;
-        let a = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
-        let b = g.push_op_var(n, OpKind::ConstInt(10), true).unwrap();
-        let range = g
-            .push_op_var(
-                n,
-                OpKind::Call {
-                    target: range_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::Range".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "start", &a),
-        });
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "end", &b),
-        });
+        let (mut g, range, n, h, opt) =
+            exclusive_range_forloop_setup("test_range_iter_second_consumer");
         // Second consumer: an op reads the range value directly.
         let _second = g.push_op_var(
             n,
@@ -2436,21 +2359,6 @@ mod tests {
             },
             true,
         );
-
-        let (h, h_args) = g.create_block_with_arg_vars(1);
-        let it = h_args[0].clone();
-        let opt = g
-            .push_op_var(
-                h,
-                OpKind::Call {
-                    target: CallTarget::method("next", Some("Range".to_string())),
-                    args: crate::model::call_args(vec![it.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        g.set_return(h, Some(opt.clone()));
         g.set_goto(n, h, vec![range.clone()]);
 
         let rewritten = rewire_range_iter_sites(

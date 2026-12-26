@@ -2405,29 +2405,12 @@ impl Repr for TupleRepr {
 mod tests {
     use super::*;
     use crate::annotator::annrpython::RPythonAnnotator;
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, operation, typed_var};
     use std::rc::Rc;
 
     fn fresh_rtyper() -> Rc<RPythonTyper> {
         let ann = RPythonAnnotator::new(None, None, None, false);
         Rc::new(RPythonTyper::new(&ann))
-    }
-
-    /// Variant that keeps the annotator alive — required for tests
-    /// hitting `lowlevel_helper_function*` which upgrade the typer's
-    /// `Weak<RPythonAnnotator>` to push synthesized graphs into
-    /// `translator.graphs`. Also calls `initialize_exceptiondata` so
-    /// the typer's self-weak is set (required for SomeTuple
-    /// rtyper_makerepr → TupleRepr::new which uses self_rc()).
-    fn fresh_rtyper_live() -> (
-        Rc<crate::annotator::annrpython::RPythonAnnotator>,
-        Rc<RPythonTyper>,
-    ) {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        (ann, rtyper)
     }
 
     #[test]
@@ -2516,9 +2499,7 @@ mod tests {
     /// op); an unknown method routes to the missing-operation error.
     #[test]
     fn length1_tuple_iterator_rtype_iter_returns_self_identity() {
-        use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::rint::IntegerRepr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
 
         let rtyper = fresh_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
@@ -2527,22 +2508,16 @@ mod tests {
             Arc::new(Length1TupleIteratorRepr::new(&repr));
         let iter_lltype = iter_repr.lowleveltype().clone();
 
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_iter = Variable::new();
-        v_iter.set_concretetype(Some(iter_lltype.clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(iter_lltype));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "iter".to_string(),
-                vec![Hlvalue::Variable(v_iter)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_iter = typed_var(iter_lltype.clone());
+        let v_result = typed_var(iter_lltype);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "iter",
+            vec![Hlvalue::Variable(v_iter)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s
             .borrow_mut()
             .push(crate::annotator::model::SomeValue::Impossible);
@@ -2558,7 +2533,6 @@ mod tests {
 
     #[test]
     fn deferred_tuple_str_and_iterator_helpers_report_missing_rtype_operation() {
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rint::IntegerRepr;
         let rtyper = fresh_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
@@ -2569,14 +2543,12 @@ mod tests {
         assert!(err.to_string().contains("gen_str_function"));
 
         let iter = Length1TupleIteratorRepr::new(&repr);
-        let tuple_var = Variable::new();
-        tuple_var.set_concretetype(Some(repr.lowleveltype().clone()));
+        let tuple_var = typed_var(repr.lowleveltype().clone());
         let err = ll_tupleiter(&iter.lowleveltype, Hlvalue::Variable(tuple_var)).unwrap_err();
         assert!(err.is_missing_rtype_operation());
         assert!(err.to_string().contains("ll_tupleiter"));
 
-        let iter_var = Variable::new();
-        iter_var.set_concretetype(Some(iter.lowleveltype.clone()));
+        let iter_var = typed_var(iter.lowleveltype.clone());
         let err = ll_tuplenext(Hlvalue::Variable(iter_var)).unwrap_err();
         assert!(err.is_missing_rtype_operation());
         assert!(err.to_string().contains("ll_tuplenext"));
@@ -2665,8 +2637,7 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap();
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(repr.lowleveltype().clone()));
+        let v_tuple = typed_var(repr.lowleveltype().clone());
         let v = repr
             .getitem_internal(&mut llops, Hlvalue::Variable(v_tuple), 1)
             .unwrap();
@@ -2687,10 +2658,8 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap();
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-        let v_a = Variable::new();
-        v_a.set_concretetype(Some(LowLevelType::Signed));
-        let v_b = Variable::new();
-        v_b.set_concretetype(Some(LowLevelType::Signed));
+        let v_a = typed_var(LowLevelType::Signed);
+        let v_b = typed_var(LowLevelType::Signed);
         let _ = TupleRepr::newtuple(
             &mut llops,
             &repr,
@@ -2740,8 +2709,7 @@ mod tests {
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
         // Build a HighLevelOp with two args: tuple variable + Int(1) constant.
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         let v_idx_h = Hlvalue::Constant(Constant::with_concretetype(
             ConstValue::Int(1),
@@ -2793,7 +2761,7 @@ mod tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = fresh_rtyper_live();
+        let (ann, rtyper) = initialized_rtyper();
         let mut v_tuple = Variable::named("t");
         ann.setbinding(
             &mut v_tuple,
@@ -2876,8 +2844,7 @@ mod tests {
         let r_tup_arc: Arc<dyn Repr> = Arc::new(
             TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone(), r_int.clone()]).unwrap(),
         );
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         // Negative constant index — `-1` should map to last (item2).
         let v_idx_h = Hlvalue::Constant(Constant::with_concretetype(
@@ -2953,8 +2920,7 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         let result_var = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -3043,10 +3009,8 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_a = Variable::new();
-        v_a.set_concretetype(Some(LowLevelType::Signed));
-        let v_b = Variable::new();
-        v_b.set_concretetype(Some(LowLevelType::Signed));
+        let v_a = typed_var(LowLevelType::Signed);
+        let v_b = typed_var(LowLevelType::Signed);
         let v_a_h = Hlvalue::Variable(v_a);
         let v_b_h = Hlvalue::Variable(v_b);
         let result_var = Variable::new();
@@ -3108,10 +3072,8 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_a = Variable::new();
-        v_a.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
-        let v_b = Variable::new();
-        v_b.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_a = typed_var(r_tup_arc.lowleveltype().clone());
+        let v_b = typed_var(r_tup_arc.lowleveltype().clone());
         let v_a_h = Hlvalue::Variable(v_a);
         let v_b_h = Hlvalue::Variable(v_b);
         let result_var = Variable::new();
@@ -3165,8 +3127,7 @@ mod tests {
         );
         let r_tup2: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup3.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup3.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         // start = 1, stop = 3 — slice [1:3] on a 3-tuple yields 2 items.
         let v_start_h = Hlvalue::Constant(FlowConstant::with_concretetype(
@@ -3263,11 +3224,9 @@ mod tests {
         let r_tup_result: Arc<dyn Repr> = Arc::new(
             TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone(), r_int.clone()]).unwrap(),
         );
-        let v_left = Variable::new();
-        v_left.set_concretetype(Some(r_tup2.lowleveltype().clone()));
+        let v_left = typed_var(r_tup2.lowleveltype().clone());
         let v_left_h = Hlvalue::Variable(v_left);
-        let v_right = Variable::new();
-        v_right.set_concretetype(Some(r_tup1.lowleveltype().clone()));
+        let v_right = typed_var(r_tup1.lowleveltype().clone());
         let v_right_h = Hlvalue::Variable(v_right);
         let result_var = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -3333,8 +3292,7 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         let v_idx_h = Hlvalue::Constant(Constant::with_concretetype(
             ConstValue::Int(1),
@@ -3403,8 +3361,7 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         let v_idx_h = Hlvalue::Constant(Constant::with_concretetype(
             ConstValue::Int(0),
@@ -3445,7 +3402,7 @@ mod tests {
     fn gen_eq_function_synthesizes_per_shape_helper_graph() {
         use crate::translator::rtyper::rint::IntegerRepr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let llfn =
             gen_eq_function(&rtyper, &[r_int.clone(), r_int.clone()]).expect("gen_eq_function");
@@ -3502,7 +3459,7 @@ mod tests {
     fn gen_eq_function_dispatches_to_inner_tuple_helper_via_direct_call() {
         use crate::translator::rtyper::rint::IntegerRepr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         // Inner tuple: (Signed, Signed). Outer tuple: (inner, Signed).
         let r_inner: Arc<dyn Repr> =
@@ -3532,7 +3489,7 @@ mod tests {
     /// returned unchanged. Tuple lltype is `Void` (rtuple.py).
     #[test]
     fn gen_eq_function_empty_tuple_returns_constant_true_helper() {
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let llfn = gen_eq_function(&rtyper, &[]).expect("gen_eq_function([])");
         assert_eq!(llfn.name, "ll_tuple_eq_");
         let graph = llfn.graph.expect("graph populated");
@@ -3564,15 +3521,13 @@ mod tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_left = Variable::new();
-        v_left.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_left = typed_var(r_tup_arc.lowleveltype().clone());
         let v_left_h = Hlvalue::Variable(v_left);
-        let v_right = Variable::new();
-        v_right.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_right = typed_var(r_tup_arc.lowleveltype().clone());
         let v_right_h = Hlvalue::Variable(v_right);
         let result_var = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -3629,15 +3584,13 @@ mod tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_left = Variable::new();
-        v_left.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_left = typed_var(r_tup_arc.lowleveltype().clone());
         let v_left_h = Hlvalue::Variable(v_left);
-        let v_right = Variable::new();
-        v_right.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_right = typed_var(r_tup_arc.lowleveltype().clone());
         let v_right_h = Hlvalue::Variable(v_right);
         let result_var = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -3697,7 +3650,7 @@ mod tests {
     fn gen_hash_function_synthesizes_per_shape_helper_graph() {
         use crate::translator::rtyper::rint::signed_repr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = signed_repr();
         let llfn =
             gen_hash_function(&rtyper, &[r_int.clone(), r_int.clone()]).expect("gen_hash_function");
@@ -3743,7 +3696,7 @@ mod tests {
     fn gen_hash_function_cache_key_distinguishes_distinct_inner_helpers() {
         use crate::translator::rtyper::rint::signed_repr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = signed_repr();
 
         // Outer tuple A: (Signed, Signed) — two primitive ints.
@@ -3789,7 +3742,7 @@ mod tests {
     fn gen_eq_and_hash_dispatch_for_tuple_of_char() {
         use crate::translator::rtyper::rstr::char_repr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_char: Arc<dyn Repr> = char_repr();
 
         let llfn_eq = gen_eq_function(&rtyper, &[r_char.clone(), r_char.clone()])
@@ -3844,7 +3797,7 @@ mod tests {
         use crate::translator::rtyper::rint::signed_repr;
         use crate::translator::rtyper::rnone::none_repr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = signed_repr();
         let r_none: Arc<dyn Repr> = none_repr();
         let llfn = gen_eq_function(&rtyper, &[r_int.clone(), r_none.clone()])
@@ -3888,7 +3841,7 @@ mod tests {
     /// non-existent `int_eq` for Void.
     #[test]
     fn ll_equal_for_void_item_uses_same_as_constant_true() {
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let llfn = ll_equal(&rtyper, &LowLevelType::Void).expect("ll_equal for Void");
         assert_eq!(llfn.name, "ll_equal_Void");
         let graph = llfn.graph.expect("graph populated");
@@ -3914,7 +3867,7 @@ mod tests {
         use crate::translator::rtyper::rfloat::float_repr;
         use crate::translator::rtyper::rint::signed_repr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = signed_repr();
         let r_float: Arc<dyn Repr> = float_repr();
         let llfn = gen_hash_function(&rtyper, &[r_int.clone(), r_float.clone()])
@@ -3958,7 +3911,7 @@ mod tests {
     fn gen_hash_function_dispatches_to_inner_tuple_helper_via_direct_call() {
         use crate::translator::rtyper::rint::signed_repr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = signed_repr();
         // Outer tuple item: a nested (Signed, Signed) tuple.
         let r_inner: Arc<dyn Repr> =
@@ -3999,7 +3952,7 @@ mod tests {
     /// Void inputarg.
     #[test]
     fn gen_hash_function_empty_tuple_returns_seed_only_helper() {
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let llfn = gen_hash_function(&rtyper, &[]).expect("gen_hash_function([])");
         assert_eq!(llfn.name, "ll_tuple_hash_");
         let graph = llfn.graph.expect("graph populated");
@@ -4029,12 +3982,11 @@ mod tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> =
             Arc::new(TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap());
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
         let result_var = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -4081,7 +4033,7 @@ mod tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_tup_arc: Arc<dyn Repr> = Arc::new(
             TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone(), r_int.clone()]).unwrap(),
@@ -4102,11 +4054,9 @@ mod tests {
             r_tup_arc.lowleveltype().clone(),
         ));
         let s_tup = SomeValue::Tuple(s_tup_object);
-        let v_tuple = Variable::new();
-        v_tuple.set_concretetype(Some(r_tup_arc.lowleveltype().clone()));
+        let v_tuple = typed_var(r_tup_arc.lowleveltype().clone());
         let v_tuple_h = Hlvalue::Variable(v_tuple);
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
+        let v_item = typed_var(LowLevelType::Signed);
         let v_item_h = Hlvalue::Variable(v_item);
         let result_var = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -4155,7 +4105,7 @@ mod tests {
     fn gen_eq_function_caches_per_shape() {
         use crate::translator::rtyper::rint::IntegerRepr;
 
-        let (_ann, rtyper) = fresh_rtyper_live();
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let a = gen_eq_function(&rtyper, &[r_int.clone(), r_int.clone()]).unwrap();
         let b = gen_eq_function(&rtyper, &[r_int.clone(), r_int.clone()]).unwrap();
@@ -4182,8 +4132,7 @@ mod tests {
         let r_b = TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap();
         // Sanity: same items_r, same TUPLE_TYPE → equal lowleveltype.
         assert_eq!(r_a.lowleveltype(), r_b.lowleveltype());
-        let v_in = Variable::new();
-        v_in.set_concretetype(Some(r_a.lowleveltype().clone()));
+        let v_in = typed_var(r_a.lowleveltype().clone());
         let v_in_h = Hlvalue::Variable(v_in);
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let out = pair_tuple_tuple_convert_from_to(&r_a, &r_b, &v_in_h, &mut llops)
@@ -4219,8 +4168,7 @@ mod tests {
         let r_2 = TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap();
         let r_3 =
             TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone(), r_int.clone()]).unwrap();
-        let v = Variable::new();
-        v.set_concretetype(Some(r_2.lowleveltype().clone()));
+        let v = typed_var(r_2.lowleveltype().clone());
         let v_h = Hlvalue::Variable(v);
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let out = pair_tuple_tuple_convert_from_to(&r_2, &r_3, &v_h, &mut llops)

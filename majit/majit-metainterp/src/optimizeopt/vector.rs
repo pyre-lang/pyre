@@ -3768,56 +3768,36 @@ mod tests {
         assert_eq!(groups[0].members.len(), 2);
     }
 
+    /// Dependent ops, and ops of different opcodes, are not packed.
     #[test]
-    fn test_dependent_ops_not_packed() {
-        let arena = CompileArena::new();
-        let mut ops = vec![
-            Op::new(
-                OpCode::IntAdd,
-                &[
-                    bx(OpRef::input_arg_int(100), &arena),
-                    bx(OpRef::input_arg_int(101), &arena),
-                ],
-            ),
-            Op::new(
-                OpCode::IntAdd,
-                &[
-                    bx(OpRef::int_op(0), &arena),
-                    bx(OpRef::input_arg_int(101), &arena),
-                ],
-            ),
-        ];
-        assign_positions(&mut ops, 0);
-
-        let graph = DependencyGraph::build(&ops, &|_| None);
-        let groups = graph.find_packable_groups();
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    fn test_different_opcodes_not_packed() {
-        let arena = CompileArena::new();
-        let mut ops = vec![
-            Op::new(
-                OpCode::IntAdd,
-                &[
-                    bx(OpRef::input_arg_int(100), &arena),
-                    bx(OpRef::input_arg_int(101), &arena),
-                ],
-            ),
-            Op::new(
-                OpCode::IntSub,
-                &[
-                    bx(OpRef::input_arg_int(102), &arena),
-                    bx(OpRef::input_arg_int(103), &arena),
-                ],
-            ),
-        ];
-        assign_positions(&mut ops, 0);
-
-        let graph = DependencyGraph::build(&ops, &|_| None);
-        let groups = graph.find_packable_groups();
-        assert!(groups.is_empty());
+    fn dependent_or_different_opcode_ops_are_not_packed() {
+        for (name, opcode, left_is_result, right) in [
+            ("dependent", OpCode::IntAdd, true, 101u32),
+            ("different_opcodes", OpCode::IntSub, false, 103),
+        ] {
+            let arena = CompileArena::new();
+            let left = if left_is_result {
+                OpRef::int_op(0)
+            } else {
+                OpRef::input_arg_int(102)
+            };
+            let mut ops = vec![
+                Op::new(
+                    OpCode::IntAdd,
+                    &[
+                        bx(OpRef::input_arg_int(100), &arena),
+                        bx(OpRef::input_arg_int(101), &arena),
+                    ],
+                ),
+                Op::new(
+                    opcode,
+                    &[bx(left, &arena), bx(OpRef::input_arg_int(right), &arena)],
+                ),
+            ];
+            assign_positions(&mut ops, 0);
+            let graph = DependencyGraph::build(&ops, &|_| None);
+            assert!(graph.find_packable_groups().is_empty(), "{name}");
+        }
     }
 
     #[test]

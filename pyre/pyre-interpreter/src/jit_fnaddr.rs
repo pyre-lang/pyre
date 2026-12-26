@@ -13331,85 +13331,67 @@ mod tests {
         );
     }
 
+    /// Fieldless enums, mapdict `&Wtf8` names, and `PyResult` residuals each
+    /// publish a trampoline at the signature arity.
     #[test]
-    fn helper_fnaddrs_cover_fieldless_enum_residuals() {
-        let mut compare_slot = false;
-        let mut call_mode = false;
-        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
-            if row.path == "pyre_interpreter::objspace::descroperation::compare_slot_rest"
-                && row.arity == 3
-            {
-                compare_slot = true;
-            }
-            if row.path == "pyre_interpreter::call::call_non_function_callable_with_mode"
-                && row.arity == 5
-            {
-                call_mode = true;
-            }
-        });
-        assert!(
-            compare_slot,
-            "compare_slot_rest must be registered at arity 3"
-        );
-        assert!(
-            call_mode,
-            "call_non_function_callable_with_mode must be registered at arity 5"
-        );
+    fn helper_fnaddrs_cover_registered_residuals() {
+        let cases: &[(&str, &str, u8, &str)] = &[
+            (
+                "fieldless-compare",
+                "pyre_interpreter::objspace::descroperation::compare_slot_rest",
+                3,
+                "compare_slot_rest must be registered at arity 3",
+            ),
+            (
+                "fieldless-call",
+                "pyre_interpreter::call::call_non_function_callable_with_mode",
+                5,
+                "call_non_function_callable_with_mode must be registered at arity 5",
+            ),
+            // Returns `Option<PyObjectRef>`, one nullable Ref word.
+            (
+                "mapdict-get",
+                "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue",
+                2,
+                "instance_node_getdictvalue must be registered at arity 2",
+            ),
+            // getattr_miss takes a slice (arity 4); builtin_code_call is words only.
+            (
+                "pyresult-getattr",
+                "pyre_interpreter::baseobjspace::object_getattr_miss",
+                4,
+                "object_getattr_miss must be registered at arity 4",
+            ),
+            (
+                "pyresult-builtin",
+                "pyre_interpreter::gateway::builtin_code_call",
+                2,
+                "builtin_code_call must be registered at arity 2",
+            ),
+        ];
+        for &(name, path, arity, msg) in cases {
+            let mut hit = false;
+            majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
+                if row.path == path && row.arity == arity {
+                    hit = true;
+                }
+            });
+            assert!(hit, "{name}: {msg}");
+        }
     }
 
-    /// Mapdict residuals whose `&Wtf8` name is one `Ref` word publish a
-    /// trampoline at the signature's arity. `instance_node_getdictvalue`
-    /// returns `Option<PyObjectRef>`, one nullable Ref word, and is registered
-    /// at arity 2. The setter is looked inside (`mapdict.py`
+    /// The mapdict setter is looked inside (`mapdict.py`
     /// `MapdictDictSupport.setdictvalue` carries no JIT hint), so it declares
-    /// no residual row of its own; the build publishes its address with the
-    /// other traced graphs.
+    /// no residual row; the build publishes its address with the other traced
+    /// graphs.
     #[test]
-    fn helper_fnaddrs_cover_mapdict_wtf8_residuals() {
-        let mut setter_row = false;
-        let mut getdict = false;
+    fn helper_fnaddrs_leave_out_the_mapdict_setter() {
         majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
-            if row.path == "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue" {
-                setter_row = true;
-            }
-            if row.path == "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue"
-                && row.arity == 2
-            {
-                getdict = true;
-            }
+            assert_ne!(
+                row.path,
+                "pyre_interpreter::objspace::std::mapdict::instance_node_setdictvalue"
+            );
         });
-        assert!(
-            !setter_row,
-            "instance_node_setdictvalue is looked inside, not a residual boundary"
-        );
-        assert!(
-            getdict,
-            "instance_node_getdictvalue must be registered at arity 2"
-        );
-    }
-
-    /// A `PyResult`-returning residual with a slice argument (`&[PyObjectRef]`,
-    /// one Ref word) and one with only word arguments both publish a trampoline.
-    #[test]
-    fn helper_fnaddrs_cover_pyresult_residuals() {
-        let mut getattr_miss = false;
-        let mut builtin_call = false;
-        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
-            if row.path == "pyre_interpreter::baseobjspace::object_getattr_miss" && row.arity == 4 {
-                getattr_miss = true;
-            }
-            if row.path == "pyre_interpreter::gateway::builtin_code_call" && row.arity == 2 {
-                builtin_call = true;
-            }
-        });
-        assert!(
-            getattr_miss,
-            "object_getattr_miss must be registered at arity 4"
-        );
-        assert!(
-            builtin_call,
-            "builtin_code_call must be registered at arity 2"
-        );
     }
 
     #[test]
@@ -14681,22 +14663,36 @@ mod tests {
         assert_eq!(bindings["pyre_object::safepoint"], safepoint);
     }
 
-    /// `rgc.py` keeps `may_ignore_finalizer` opaque with `@jit.dont_look_inside`.  Both names the
-    /// LLBC call-path resolver can produce must therefore bind the live helper
-    /// address or the residual call would carry an unpatchable symbolic hash.
+    /// `rgc.py` `@jit.dont_look_inside` keeps `may_ignore_finalizer` and
+    /// `FinalizerQueue.register_finalizer` opaque. `space.newbytes` is the
+    /// 1-byte `jit_w_bytes_from_u8` residual. Both resolver spellings bind.
     #[test]
-    fn jit_trace_fnaddrs_covers_may_ignore_finalizer() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let expected = occupied_published_addr(
-            "pyre_interpreter::executioncontext::may_ignore_finalizer",
-            crate::executioncontext::may_ignore_finalizer as *const () as usize as i64,
-        );
-
-        assert_eq!(
-            bindings["pyre_interpreter::executioncontext::may_ignore_finalizer"],
-            expected
-        );
-        assert_eq!(bindings["pyre_interpreter::may_ignore_finalizer"], expected);
+    fn jit_trace_fnaddrs_cover_opaque_and_bytes_residuals() {
+        for (name, long_path, short_path, addr) in [
+            (
+                "may_ignore_finalizer",
+                "pyre_interpreter::executioncontext::may_ignore_finalizer",
+                "pyre_interpreter::may_ignore_finalizer",
+                crate::executioncontext::may_ignore_finalizer as *const () as usize as i64,
+            ),
+            (
+                "jit_w_bytes_from_u8",
+                "pyre_object::bytesobject::jit_w_bytes_from_u8",
+                "pyre_object::jit_w_bytes_from_u8",
+                pyre_object::bytesobject::jit_w_bytes_from_u8 as *const () as usize as i64,
+            ),
+            (
+                "register_finalizer",
+                "pyre_interpreter::executioncontext::register_finalizer",
+                "pyre_interpreter::register_finalizer",
+                crate::executioncontext::register_finalizer as *const () as usize as i64,
+            ),
+        ] {
+            let bindings: HashMap<&str, i64> = jit_trace_fnaddrs().into_iter().collect();
+            let expected = occupied_published_addr(long_path, addr);
+            assert_eq!(bindings[long_path], expected, "{name}");
+            assert_eq!(bindings[short_path], expected, "{name}");
+        }
     }
 
     /// `setup_extra_builtin` refuses a longlong cast whose helper has no
@@ -14745,22 +14741,6 @@ mod tests {
             identityhash, gc_id,
             "support.py keeps _ll_1_gc_identityhash and _ll_1_gc_id distinct"
         );
-    }
-
-    /// `space.newbytes(cdata[0])` is the 1-byte `jit_w_bytes_from_u8`
-    /// residual.
-    #[test]
-    fn jit_trace_fnaddrs_covers_jit_w_bytes_from_u8() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let expected = occupied_published_addr(
-            "pyre_object::bytesobject::jit_w_bytes_from_u8",
-            pyre_object::bytesobject::jit_w_bytes_from_u8 as *const () as usize as i64,
-        );
-        assert_eq!(
-            bindings["pyre_object::bytesobject::jit_w_bytes_from_u8"],
-            expected
-        );
-        assert_eq!(bindings["pyre_object::jit_w_bytes_from_u8"], expected);
     }
 
     /// Residual CALL targets the walker recorded as `symbolic_fnaddr` hashes
@@ -14855,23 +14835,6 @@ mod tests {
         unsafe {
             assert_eq!(pyre_object::bytesobject::w_bytes_len(obj), 0);
         }
-    }
-
-    /// `rgc.py` keeps `FinalizerQueue.register_finalizer` opaque with
-    /// `@jit.dont_look_inside`, so both resolver spellings bind the helper.
-    #[test]
-    fn jit_trace_fnaddrs_covers_register_finalizer() {
-        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let expected = occupied_published_addr(
-            "pyre_interpreter::executioncontext::register_finalizer",
-            crate::executioncontext::register_finalizer as *const () as usize as i64,
-        );
-
-        assert_eq!(
-            bindings["pyre_interpreter::executioncontext::register_finalizer"],
-            expected
-        );
-        assert_eq!(bindings["pyre_interpreter::register_finalizer"], expected);
     }
 
     /// `is_pyframe_operand_stack_accessor` must recognise the funcptr the

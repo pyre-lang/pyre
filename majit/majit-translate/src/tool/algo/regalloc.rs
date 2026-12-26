@@ -1141,16 +1141,7 @@ mod tests {
         name: &str,
     ) -> crate::flowspace::model::Variable {
         let var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -1297,16 +1288,7 @@ mod tests {
         name: &str,
     ) -> crate::flowspace::model::Variable {
         let var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -1466,127 +1448,61 @@ mod tests {
     }
 
     #[test]
-    fn portal_red_does_not_coalesce_with_a_threaded_scope_copy() {
-        // The GETFIELD result is passed into a successor inputarg; that
-        // copy is what a later back edge would union with the red.
-        let mut graph = FunctionGraph::new("portal");
-        let entry = graph.startblock;
-        let mid = graph.create_block();
-        let frame = push_ref_input(&mut graph, entry, "frame");
-        graph.push_op_var(
-            entry,
-            OpKind::JitMergePoint {
-                jitdriver_index: 0,
-                greens_i: vec![],
-                greens_r: vec![],
-                greens_f: vec![],
-                reds_i: vec![],
-                reds_r: vec![frame.clone()],
-                reds_f: vec![],
-                green_classes: String::new(),
-                red_classes: String::new(),
-            },
-            false,
-        );
-        let loaded = graph
-            .push_op_var(
+    fn portal_red_does_not_coalesce_with_a_threaded_load() {
+        // GETFIELD into a successor inputarg, or an inlined helper FieldRead
+        // whose name is not `scope` (`engine`), must not union with the red
+        // on a later back edge (`call_results` did not list those loads).
+        for (name, field, owner) in [
+            ("scope_copy", "scope", "GrainFrame"),
+            ("engine_copy", "engine", "Vm"), // reborrow, not in call_results
+        ] {
+            let mut graph = FunctionGraph::new("portal");
+            let entry = graph.startblock;
+            let mid = graph.create_block();
+            let frame = push_ref_input(&mut graph, entry, "frame");
+            graph.push_op_var(
                 entry,
-                OpKind::FieldRead {
-                    base: frame.clone(),
-                    field: crate::model::FieldDescriptor::new("scope", Some("GrainFrame".into())),
-                    ty: ValueType::Ref(None),
-                    pure: false,
+                OpKind::JitMergePoint {
+                    jitdriver_index: 0,
+                    greens_i: vec![],
+                    greens_r: vec![],
+                    greens_f: vec![],
+                    reds_i: vec![],
+                    reds_r: vec![frame.clone()],
+                    reds_f: vec![],
+                    green_classes: String::new(),
+                    red_classes: String::new(),
                 },
-                true,
-            )
-            .unwrap();
-        let mid_in = graph
-            .push_op_var(
-                mid,
-                OpKind::Input {
-                    name: "scope_copy".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_inputarg_var(mid, mid_in.clone());
-        graph.set_goto(entry, mid, vec![loaded.clone()]);
-        graph.set_goto(mid, entry, vec![mid_in.clone()]);
+                false,
+            );
+            let loaded = graph
+                .push_op_var(
+                    entry,
+                    OpKind::FieldRead {
+                        base: frame.clone(),
+                        field: crate::model::FieldDescriptor::new(field, Some(owner.into())),
+                        ty: ValueType::Ref(None),
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            let mid_in = graph
+                .push_op_var(mid, OpKind::input(name, ValueType::Ref(None)), true)
+                .unwrap();
+            graph.push_inputarg_var(mid, mid_in.clone());
+            graph.set_goto(entry, mid, vec![loaded.clone()]);
+            graph.set_goto(mid, entry, vec![mid_in.clone()]);
 
-        FunctionGraph::set_concretetype_of_inline(&frame, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&loaded, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&mid_in, ConcreteType::GcRef);
-        let result = perform_register_allocation(&graph, RegKind::Ref);
-        assert_ne!(
-            result.color_for_variable(&frame),
-            result.color_for_variable(&mid_in),
-            "a threaded scope copy must not share the merge-point red's colour",
-        );
-    }
-
-    #[test]
-    fn portal_red_does_not_coalesce_with_a_threaded_non_scope_load() {
-        // Inlined helpers leave FieldReads whose name is not `scope`
-        // (`engine`, a reborrow). Those were not in `call_results`, so a
-        // back edge could union them with the vm red.
-        let mut graph = FunctionGraph::new("portal");
-        let entry = graph.startblock;
-        let mid = graph.create_block();
-        let frame = push_ref_input(&mut graph, entry, "frame");
-        graph.push_op_var(
-            entry,
-            OpKind::JitMergePoint {
-                jitdriver_index: 0,
-                greens_i: vec![],
-                greens_r: vec![],
-                greens_f: vec![],
-                reds_i: vec![],
-                reds_r: vec![frame.clone()],
-                reds_f: vec![],
-                green_classes: String::new(),
-                red_classes: String::new(),
-            },
-            false,
-        );
-        let loaded = graph
-            .push_op_var(
-                entry,
-                OpKind::FieldRead {
-                    base: frame.clone(),
-                    field: crate::model::FieldDescriptor::new("engine", Some("Vm".into())),
-                    ty: ValueType::Ref(None),
-                    pure: false,
-                },
-                true,
-            )
-            .unwrap();
-        let mid_in = graph
-            .push_op_var(
-                mid,
-                OpKind::Input {
-                    name: "engine_copy".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_inputarg_var(mid, mid_in.clone());
-        graph.set_goto(entry, mid, vec![loaded.clone()]);
-        graph.set_goto(mid, entry, vec![mid_in.clone()]);
-
-        FunctionGraph::set_concretetype_of_inline(&frame, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&loaded, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&mid_in, ConcreteType::GcRef);
-        let result = perform_register_allocation(&graph, RegKind::Ref);
-        assert_ne!(
-            result.color_for_variable(&frame),
-            result.color_for_variable(&mid_in),
-            "a threaded non-scope load must not share the merge-point red's colour",
-        );
+            FunctionGraph::set_concretetype_of_inline(&frame, ConcreteType::GcRef);
+            FunctionGraph::set_concretetype_of_inline(&loaded, ConcreteType::GcRef);
+            FunctionGraph::set_concretetype_of_inline(&mid_in, ConcreteType::GcRef);
+            let result = perform_register_allocation(&graph, RegKind::Ref);
+            assert_ne!(
+                result.color_for_variable(&frame),
+                result.color_for_variable(&mid_in),
+                "{name}: a threaded load must not share the merge-point red's colour",
+            );
+        }
     }
 }

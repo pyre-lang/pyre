@@ -14120,6 +14120,8 @@ mod tests {
     use super::*;
     use crate::flowspace::model::BlockKey;
     use crate::model::{Block, BlockId, CallTarget, LinkArg, ValueType};
+    use crate::test_support::mir_json;
+    use crate::test_support::rtyping::typed_var;
     use crate::translator::rtyper::legacy_annotator::setbinding;
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
@@ -15428,12 +15430,7 @@ mod tests {
                 },
                 crate::model::SpaceOperation {
                     result: Some(v_arg.clone()),
-                    kind: crate::model::OpKind::Input {
-                        name: "arg".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    kind: crate::model::OpKind::input("arg", ValueType::Ref(None)),
                 },
                 crate::model::SpaceOperation {
                     result: Some(v_fn.clone()),
@@ -16580,12 +16577,7 @@ mod tests {
             inputargs: block_inputargs(&vars, &[1]),
             operations: vec![crate::model::SpaceOperation {
                 result: Some(v1.clone()),
-                kind: crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
+                kind: crate::model::OpKind::input("x", ty),
             }],
             exitswitch: None,
             exits: vec![link_to_returnblock(
@@ -16830,16 +16822,7 @@ mod tests {
         let mut source = LegacyGraph::new("legacy_caller");
         let bb = source.startblock;
         let arg = source
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         source.push_inputarg_var(bb, arg.clone());
         let result = source
@@ -16923,16 +16906,7 @@ mod tests {
         let mut source = LegacyGraph::new("legacy_caller");
         let bb = source.startblock;
         let arg = source
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         source.push_inputarg_var(bb, arg.clone());
         let result = source
@@ -17034,16 +17008,7 @@ mod tests {
         let mut source = LegacyGraph::new("legacy_caller");
         let bb = source.startblock;
         let arg = source
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("x", ValueType::Str), true)
             .unwrap();
         source.push_inputarg_var(bb, arg.clone());
         let result = source
@@ -17254,14 +17219,7 @@ mod tests {
             .push_op_var(
                 start,
                 OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec![OPTION_FN_PBC_CALLEE.into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path([OPTION_FN_PBC_CALLEE]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Int,
                 },
@@ -17337,17 +17295,10 @@ mod tests {
             .push_op_var(
                 block,
                 OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::model::FN_CONST_HEAD.into(),
-                            OPTION_FN_PBC_CALLEE.into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path([
+                        crate::model::FN_CONST_HEAD,
+                        OPTION_FN_PBC_CALLEE,
+                    ]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Int,
                 },
@@ -17379,12 +17330,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "c".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("c", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -17743,12 +17689,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "c".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("c", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -18017,157 +17958,85 @@ mod tests {
 
     /// A `FnPtrCell<fn(..)>` static is a prebuilt `ConstRefAddr`; `get`
     /// is a signed-word `raw_load` of `Ptr(FuncType)` (`history.getkind`
-    /// `'int'`); calling the loaded pointer is `SomePtr.call`.
+    /// `'int'`); calling the loaded pointer is `SomePtr.call`. A
+    /// `OnceLock<fn() -> i64>` static holds the pointer at a payload offset.
     #[test]
-    fn fnptrcell_get_and_call_dual_gate_match_load_is_func_ptr_kind_i() {
+    fn fn_cell_get_and_call_dual_gate_match_load_is_func_ptr_kind_i() {
         let _lock = anchor_lock();
-        let mut graph = LegacyGraph::new("fnptrcell_get_and_call");
-        let entry = graph.startblock;
-        let cell = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
-            .unwrap();
-        cell.set_concretetype(Some(LowLevelType::Address));
-        let offset = graph.push_op_var(entry, OpKind::ConstInt(0), true).unwrap();
-        let load = graph
-            .push_op_var(
-                entry,
-                OpKind::RawLoad {
-                    base: cell,
-                    offset,
-                    item_ty: ValueType::Int,
-                    itemsize: crate::layout::target_word_size(),
-                    is_item_signed: true,
-                },
-                true,
+        for payload_offset in [0, 8] {
+            let mut graph = LegacyGraph::new("fn_cell_get_and_call");
+            let entry = graph.startblock;
+            let cell = graph
+                .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
+                .unwrap();
+            cell.set_concretetype(Some(LowLevelType::Address));
+            let offset = graph
+                .push_op_var(entry, OpKind::ConstInt(payload_offset), true)
+                .unwrap();
+            let load = graph
+                .push_op_var(
+                    entry,
+                    OpKind::RawLoad {
+                        base: cell,
+                        offset,
+                        item_ty: ValueType::Int,
+                        itemsize: crate::layout::target_word_size(),
+                        is_item_signed: true,
+                    },
+                    true,
+                )
+                .unwrap();
+            let ft = crate::annotator::bookkeeper::func_type_from_fn_spelling(
+                "fn() -> i64",
+                &|_| false,
+                &|_| false,
             )
-            .unwrap();
-        let ft = crate::annotator::bookkeeper::func_type_from_fn_spelling(
-            "fn() -> i64",
-            &|_| false,
-            &|_| false,
-        )
-        .expect("fn() -> i64 spelling");
-        use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
-        load.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Func(ft),
-        }))));
-        let result = graph
-            .push_op_var(
-                entry,
-                OpKind::IndirectCall {
-                    funcptr: load.clone(),
-                    args: vec![],
-                    graphs: None,
-                    family_key: None,
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result.clone()));
+            .expect("fn() -> i64 spelling");
+            use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
+            load.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Func(ft),
+            }))));
+            let result = graph
+                .push_op_var(
+                    entry,
+                    OpKind::IndirectCall {
+                        funcptr: load.clone(),
+                        args: vec![],
+                        graphs: None,
+                        family_key: None,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(result.clone()));
 
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-        let graphs = crate::codewriter::call::GraphStore::default();
-        let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
-        let DualGateOutcome::Match {
-            real_value_to_var, ..
-        } = outcome
-        else {
-            panic!("FnPtrCell get+call graph must Match, got {outcome:?}");
-        };
-        assert_eq!(kind_of_in(&real_value_to_var, &load), ConcreteType::Signed);
-        let typed = real_value_to_var.get(&load).expect("load in value_to_var");
-        match typed.concretetype() {
-            Some(LowLevelType::Ptr(p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
-            other => panic!("load must be Ptr(FuncType), got {other:?}"),
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+            let graphs = crate::codewriter::call::GraphStore::default();
+            let outcome =
+                dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
+            let DualGateOutcome::Match {
+                real_value_to_var, ..
+            } = outcome
+            else {
+                panic!("get+call at offset {payload_offset} must Match, got {outcome:?}");
+            };
+            assert_eq!(kind_of_in(&real_value_to_var, &load), ConcreteType::Signed);
+            let typed = real_value_to_var.get(&load).expect("load in value_to_var");
+            match typed.concretetype() {
+                Some(LowLevelType::Ptr(p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
+                other => panic!("load must be Ptr(FuncType), got {other:?}"),
+            }
+            match typed.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
+                Some(crate::annotator::model::SomeValue::Ptr(_)) => {}
+                other => panic!("load annotation must be SomePtr, got {other:?}"),
+            }
+            assert_eq!(
+                kind_of_in(&real_value_to_var, &result),
+                ConcreteType::Signed
+            );
         }
-        match typed.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
-            Some(crate::annotator::model::SomeValue::Ptr(_)) => {}
-            other => panic!("load annotation must be SomePtr, got {other:?}"),
-        }
-        assert_eq!(
-            kind_of_in(&real_value_to_var, &result),
-            ConcreteType::Signed
-        );
-    }
-
-    /// A `OnceLock<fn() -> i64>` static is a prebuilt `ConstRefAddr`;
-    /// `get` is a signed-word `raw_load` of `Ptr(FuncType)` at the
-    /// payload offset (`history.getkind` `'int'`); calling the loaded
-    /// pointer is `SomePtr.call`.
-    #[test]
-    fn oncelock_fn_get_and_call_dual_gate_match_load_is_func_ptr_kind_i() {
-        let _lock = anchor_lock();
-        let mut graph = LegacyGraph::new("oncelock_fn_get_and_call");
-        let entry = graph.startblock;
-        let cell = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
-            .unwrap();
-        cell.set_concretetype(Some(LowLevelType::Address));
-        let offset = graph.push_op_var(entry, OpKind::ConstInt(8), true).unwrap();
-        let load = graph
-            .push_op_var(
-                entry,
-                OpKind::RawLoad {
-                    base: cell,
-                    offset,
-                    item_ty: ValueType::Int,
-                    itemsize: crate::layout::target_word_size(),
-                    is_item_signed: true,
-                },
-                true,
-            )
-            .unwrap();
-        let ft = crate::annotator::bookkeeper::func_type_from_fn_spelling(
-            "fn() -> i64",
-            &|_| false,
-            &|_| false,
-        )
-        .expect("fn() -> i64 spelling");
-        use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
-        load.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Func(ft),
-        }))));
-        let result = graph
-            .push_op_var(
-                entry,
-                OpKind::IndirectCall {
-                    funcptr: load.clone(),
-                    args: vec![],
-                    graphs: None,
-                    family_key: None,
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result.clone()));
-
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-        let graphs = crate::codewriter::call::GraphStore::default();
-        let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
-        let DualGateOutcome::Match {
-            real_value_to_var, ..
-        } = outcome
-        else {
-            panic!("OnceLock<fn> get+call graph must Match, got {outcome:?}");
-        };
-        assert_eq!(kind_of_in(&real_value_to_var, &load), ConcreteType::Signed);
-        let typed = real_value_to_var.get(&load).expect("load in value_to_var");
-        match typed.concretetype() {
-            Some(LowLevelType::Ptr(p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
-            other => panic!("load must be Ptr(FuncType), got {other:?}"),
-        }
-        match typed.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
-            Some(crate::annotator::model::SomeValue::Ptr(_)) => {}
-            other => panic!("load annotation must be SomePtr, got {other:?}"),
-        }
-        assert_eq!(
-            kind_of_in(&real_value_to_var, &result),
-            ConcreteType::Signed
-        );
     }
 
     /// `warmspot.py check_access_directly_sanity`: a graph
@@ -18527,14 +18396,7 @@ mod tests {
             crate::model::SpaceOperation {
                 result: None,
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: harvest.segments.clone(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(harvest.segments.clone()),
                     args: Vec::new(),
                     result_ty: ValueType::Void,
                 },
@@ -21510,306 +21372,157 @@ mod tests {
     /// Production GraphStore exception links often pass exceptblock
     /// inputargs with `exitcase` set and `Link.extravars` left empty
     /// (`tdc_graphstore_cut_truncates_alwaysraising_op_and_recloses_errlink`).
-    /// `cutoff_alwaysraising_block` still keeps that followed handler.
+    /// `cutoff_alwaysraising_block` still keeps that followed handler. A
+    /// direct-except link may leave `exitcase` unset too: membership is the
+    /// followed origin in `keep_exits`, not defined-vars / exitcase.
     #[test]
     fn tdc_graphstore_cut_keeps_followed_handler_without_extravars_fields() {
-        let mut gs = LegacyGraph::new("always_raise_handler_no_extras");
-        let start = gs.startblock;
-        let ret = gs.returnblock;
-        let except = gs.exceptblock;
-        let src = gs.alloc_value_var();
-        let r0 = gs.alloc_value_var();
-        let r1 = gs.alloc_value_var();
-        let r2 = gs.alloc_value_var();
-        let etype = gs.block(except).inputargs[0].clone();
-        let evalue = gs.block(except).inputargs[1].clone();
-        let retvar = gs.block(ret).inputargs[0].clone();
-        gs.block_mut(start).inputargs = vec![src.clone()];
-        gs.block_mut(start).operations =
-            vec![hint_op(&src, &r0), hint_op(&src, &r1), hint_op(&src, &r2)];
-        gs.block_mut(start).exitswitch = Some(crate::model::ExitSwitch::LastException);
-        gs.closeblock(
-            start,
-            vec![
-                crate::model::Link::new_mixed(vec![LinkArg::Value(retvar.clone())], ret, None),
-                crate::model::Link::new_mixed(
-                    vec![
-                        LinkArg::Value(etype.clone()),
-                        LinkArg::Value(evalue.clone()),
-                    ],
-                    except,
-                    Some(crate::model::exception_exitcase()),
-                ),
-            ],
-        );
+        for exitcase in [Some(crate::model::exception_exitcase()), None] {
+            let mut gs = LegacyGraph::new("always_raise_handler_no_extras");
+            let start = gs.startblock;
+            let ret = gs.returnblock;
+            let except = gs.exceptblock;
+            let src = gs.alloc_value_var();
+            let r0 = gs.alloc_value_var();
+            let r1 = gs.alloc_value_var();
+            let r2 = gs.alloc_value_var();
+            let etype = gs.block(except).inputargs[0].clone();
+            let evalue = gs.block(except).inputargs[1].clone();
+            let retvar = gs.block(ret).inputargs[0].clone();
+            gs.block_mut(start).inputargs = vec![src.clone()];
+            gs.block_mut(start).operations =
+                vec![hint_op(&src, &r0), hint_op(&src, &r1), hint_op(&src, &r2)];
+            gs.block_mut(start).exitswitch = Some(crate::model::ExitSwitch::LastException);
+            gs.closeblock(
+                start,
+                vec![
+                    crate::model::Link::new_mixed(vec![LinkArg::Value(retvar.clone())], ret, None),
+                    crate::model::Link::new_mixed(
+                        vec![
+                            LinkArg::Value(etype.clone()),
+                            LinkArg::Value(evalue.clone()),
+                        ],
+                        except,
+                        exitcase,
+                    ),
+                ],
+            );
 
-        let fs_src = Variable::new();
-        let fs_r0 = Variable::new();
-        let fs_r1 = Variable::new();
-        let fs_r2 = Variable::new();
-        fs_r0.annotation.replace(Some(std::rc::Rc::new(
-            crate::annotator::model::SomeValue::Integer(crate::annotator::model::SomeInteger::new(
-                false, false,
-            )),
-        )));
-        let fs_start =
-            crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(fs_src.clone())]);
-        {
-            let mut b = fs_start.borrow_mut();
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r0.clone()),
+            let fs_src = Variable::new();
+            let fs_r0 = Variable::new();
+            let fs_r1 = Variable::new();
+            let fs_r2 = Variable::new();
+            fs_r0.annotation.replace(Some(std::rc::Rc::new(
+                crate::annotator::model::SomeValue::Integer(
+                    crate::annotator::model::SomeInteger::new(false, false),
+                ),
+            )));
+            let fs_start =
+                crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(fs_src.clone())]);
+            {
+                let mut b = fs_start.borrow_mut();
+                b.operations
+                    .push(crate::flowspace::model::SpaceOperation::new(
+                        "same_as",
+                        vec![Hlvalue::Variable(fs_src.clone())],
+                        Hlvalue::Variable(fs_r0.clone()),
+                    ));
+                b.operations
+                    .push(crate::flowspace::model::SpaceOperation::new(
+                        "same_as",
+                        vec![Hlvalue::Variable(fs_src.clone())],
+                        Hlvalue::Variable(fs_r1.clone()),
+                    ));
+                b.operations
+                    .push(crate::flowspace::model::SpaceOperation::new(
+                        "same_as",
+                        vec![Hlvalue::Variable(fs_src.clone())],
+                        Hlvalue::Variable(fs_r2.clone()),
+                    ));
+                b.exitswitch = Some(Hlvalue::Constant(
+                    crate::flowspace::model::c_last_exception(),
                 ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r1.clone()),
-                ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r2.clone()),
-                ));
-            b.exitswitch = Some(Hlvalue::Constant(
-                crate::flowspace::model::c_last_exception(),
+            }
+            let flow = crate::flowspace::model::FunctionGraph::new(
+                "always_raise_handler_no_extras",
+                fs_start.clone(),
+            )
+            .into_ref();
+            let fs_ret = flow.borrow().returnblock.clone();
+            let fs_exc = flow.borrow().exceptblock.clone();
+            let fs_retvar = match &fs_ret.borrow().inputargs[0] {
+                Hlvalue::Variable(var) => var.clone(),
+                _ => panic!("returnblock inputarg"),
+            };
+            let (fs_etype, fs_evalue) = {
+                let ex = fs_exc.borrow();
+                let t = match &ex.inputargs[0] {
+                    Hlvalue::Variable(var) => var.clone(),
+                    _ => panic!("etype"),
+                };
+                let val = match &ex.inputargs[1] {
+                    Hlvalue::Variable(var) => var.clone(),
+                    _ => panic!("evalue"),
+                };
+                (t, val)
+            };
+            let success = crate::flowspace::model::Link::new(
+                vec![Hlvalue::Variable(fs_retvar)],
+                Some(fs_ret.clone()),
+                None,
+            )
+            .into_ref();
+            let exception = crate::flowspace::model::Link::new(
+                vec![
+                    Hlvalue::Variable(fs_etype.clone()),
+                    Hlvalue::Variable(fs_evalue.clone()),
+                ],
+                Some(fs_exc.clone()),
+                Some(Hlvalue::Constant(crate::flowspace::model::Constant::new(
+                    crate::flowspace::model::ConstValue::builtin("Exception"),
+                ))),
+            )
+            .into_ref();
+            {
+                let mut link = exception.borrow_mut();
+                link.extravars(
+                    Some(Hlvalue::Variable(fs_etype)),
+                    Some(Hlvalue::Variable(fs_evalue)),
+                );
+            }
+            stamp_origin(&success, start, 0);
+            stamp_origin(&exception, start, 1);
+            fs_start.closeblock(vec![success, exception.clone()]);
+
+            let mut value_to_var: LegacyToTyped = HashMap::new();
+            value_to_var.insert(r0, fs_r0);
+            value_to_var.insert(r1, fs_r1);
+            value_to_var.insert(r2, fs_r2);
+
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            seed_annotated(&ann, &flow, std::slice::from_ref(&fs_start));
+            follow_link(&ann, &exception);
+
+            let (unmapped, removed) = run_recorded_tdc_cut(&ann, &mut gs, &flow, &value_to_var);
+            assert_eq!(unmapped, 0);
+            assert_eq!(removed, 1);
+            assert_eq!(gs.block(start).operations.len(), 2);
+            assert_eq!(gs.block(start).exits.len(), 2);
+            assert_eq!(gs.block(start).exits[0].target, except);
+            assert!(matches!(
+                gs.block(start).exits[0].args[0],
+                LinkArg::Const(_)
+            ));
+            assert_eq!(gs.block(start).exits[1].target, except);
+            assert!(matches!(
+                gs.block(start).exits[1].args[1],
+                LinkArg::Value(_)
+            ));
+            assert!(matches!(
+                gs.block(start).exitswitch,
+                Some(crate::model::ExitSwitch::LastException)
             ));
         }
-        let flow = crate::flowspace::model::FunctionGraph::new(
-            "always_raise_handler_no_extras",
-            fs_start.clone(),
-        )
-        .into_ref();
-        let fs_ret = flow.borrow().returnblock.clone();
-        let fs_exc = flow.borrow().exceptblock.clone();
-        let fs_retvar = match &fs_ret.borrow().inputargs[0] {
-            Hlvalue::Variable(var) => var.clone(),
-            _ => panic!("returnblock inputarg"),
-        };
-        let (fs_etype, fs_evalue) = {
-            let ex = fs_exc.borrow();
-            let t = match &ex.inputargs[0] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("etype"),
-            };
-            let val = match &ex.inputargs[1] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("evalue"),
-            };
-            (t, val)
-        };
-        let success = crate::flowspace::model::Link::new(
-            vec![Hlvalue::Variable(fs_retvar)],
-            Some(fs_ret.clone()),
-            None,
-        )
-        .into_ref();
-        let exception = crate::flowspace::model::Link::new(
-            vec![
-                Hlvalue::Variable(fs_etype.clone()),
-                Hlvalue::Variable(fs_evalue.clone()),
-            ],
-            Some(fs_exc.clone()),
-            Some(Hlvalue::Constant(crate::flowspace::model::Constant::new(
-                crate::flowspace::model::ConstValue::builtin("Exception"),
-            ))),
-        )
-        .into_ref();
-        {
-            let mut link = exception.borrow_mut();
-            link.extravars(
-                Some(Hlvalue::Variable(fs_etype)),
-                Some(Hlvalue::Variable(fs_evalue)),
-            );
-        }
-        stamp_origin(&success, start, 0);
-        stamp_origin(&exception, start, 1);
-        fs_start.closeblock(vec![success, exception.clone()]);
-
-        let mut value_to_var: LegacyToTyped = HashMap::new();
-        value_to_var.insert(r0, fs_r0);
-        value_to_var.insert(r1, fs_r1);
-        value_to_var.insert(r2, fs_r2);
-
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        seed_annotated(&ann, &flow, std::slice::from_ref(&fs_start));
-        follow_link(&ann, &exception);
-
-        let (unmapped, removed) = run_recorded_tdc_cut(&ann, &mut gs, &flow, &value_to_var);
-        assert_eq!(unmapped, 0);
-        assert_eq!(removed, 1);
-        assert_eq!(gs.block(start).operations.len(), 2);
-        assert_eq!(gs.block(start).exits.len(), 2);
-        assert_eq!(gs.block(start).exits[0].target, except);
-        assert!(matches!(
-            gs.block(start).exits[0].args[0],
-            LinkArg::Const(_)
-        ));
-        assert_eq!(gs.block(start).exits[1].target, except);
-        assert!(matches!(
-            gs.block(start).exits[1].args[1],
-            LinkArg::Value(_)
-        ));
-        assert!(matches!(
-            gs.block(start).exitswitch,
-            Some(crate::model::ExitSwitch::LastException)
-        ));
-    }
-
-    /// Host: `tdc_graphstore_cut_keeps_followed_handler_without_extravars_fields`.
-    /// GraphStore direct-except links may carry exceptblock inputargs
-    /// with `exitcase` unset (`Link.extravars` empty). Remaining
-    /// membership is the followed origin in `keep_exits`, not
-    /// defined-vars / exitcase.
-    #[test]
-    fn tdc_graphstore_cut_keeps_followed_handler_with_none_exitcase() {
-        let mut gs = LegacyGraph::new("always_raise_handler_none_case");
-        let start = gs.startblock;
-        let ret = gs.returnblock;
-        let except = gs.exceptblock;
-        let src = gs.alloc_value_var();
-        let r0 = gs.alloc_value_var();
-        let r1 = gs.alloc_value_var();
-        let r2 = gs.alloc_value_var();
-        let etype = gs.block(except).inputargs[0].clone();
-        let evalue = gs.block(except).inputargs[1].clone();
-        let retvar = gs.block(ret).inputargs[0].clone();
-        gs.block_mut(start).inputargs = vec![src.clone()];
-        gs.block_mut(start).operations =
-            vec![hint_op(&src, &r0), hint_op(&src, &r1), hint_op(&src, &r2)];
-        gs.block_mut(start).exitswitch = Some(crate::model::ExitSwitch::LastException);
-        gs.closeblock(
-            start,
-            vec![
-                crate::model::Link::new_mixed(vec![LinkArg::Value(retvar.clone())], ret, None),
-                crate::model::Link::new_mixed(
-                    vec![
-                        LinkArg::Value(etype.clone()),
-                        LinkArg::Value(evalue.clone()),
-                    ],
-                    except,
-                    None,
-                ),
-            ],
-        );
-
-        let fs_src = Variable::new();
-        let fs_r0 = Variable::new();
-        let fs_r1 = Variable::new();
-        let fs_r2 = Variable::new();
-        fs_r0.annotation.replace(Some(std::rc::Rc::new(
-            crate::annotator::model::SomeValue::Integer(crate::annotator::model::SomeInteger::new(
-                false, false,
-            )),
-        )));
-        let fs_start =
-            crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(fs_src.clone())]);
-        {
-            let mut b = fs_start.borrow_mut();
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r0.clone()),
-                ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r1.clone()),
-                ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r2.clone()),
-                ));
-            b.exitswitch = Some(Hlvalue::Constant(
-                crate::flowspace::model::c_last_exception(),
-            ));
-        }
-        let flow = crate::flowspace::model::FunctionGraph::new(
-            "always_raise_handler_none_case",
-            fs_start.clone(),
-        )
-        .into_ref();
-        let fs_ret = flow.borrow().returnblock.clone();
-        let fs_exc = flow.borrow().exceptblock.clone();
-        let fs_retvar = match &fs_ret.borrow().inputargs[0] {
-            Hlvalue::Variable(var) => var.clone(),
-            _ => panic!("returnblock inputarg"),
-        };
-        let (fs_etype, fs_evalue) = {
-            let ex = fs_exc.borrow();
-            let t = match &ex.inputargs[0] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("etype"),
-            };
-            let val = match &ex.inputargs[1] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("evalue"),
-            };
-            (t, val)
-        };
-        let success = crate::flowspace::model::Link::new(
-            vec![Hlvalue::Variable(fs_retvar)],
-            Some(fs_ret.clone()),
-            None,
-        )
-        .into_ref();
-        let exception = crate::flowspace::model::Link::new(
-            vec![
-                Hlvalue::Variable(fs_etype.clone()),
-                Hlvalue::Variable(fs_evalue.clone()),
-            ],
-            Some(fs_exc.clone()),
-            Some(Hlvalue::Constant(crate::flowspace::model::Constant::new(
-                crate::flowspace::model::ConstValue::builtin("Exception"),
-            ))),
-        )
-        .into_ref();
-        {
-            let mut link = exception.borrow_mut();
-            link.extravars(
-                Some(Hlvalue::Variable(fs_etype)),
-                Some(Hlvalue::Variable(fs_evalue)),
-            );
-        }
-        stamp_origin(&success, start, 0);
-        stamp_origin(&exception, start, 1);
-        fs_start.closeblock(vec![success, exception.clone()]);
-
-        let mut value_to_var: LegacyToTyped = HashMap::new();
-        value_to_var.insert(r0, fs_r0);
-        value_to_var.insert(r1, fs_r1);
-        value_to_var.insert(r2, fs_r2);
-
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        seed_annotated(&ann, &flow, std::slice::from_ref(&fs_start));
-        follow_link(&ann, &exception);
-
-        let (unmapped, removed) = run_recorded_tdc_cut(&ann, &mut gs, &flow, &value_to_var);
-        assert_eq!(unmapped, 0);
-        assert_eq!(removed, 1);
-        assert_eq!(gs.block(start).operations.len(), 2);
-        assert_eq!(gs.block(start).exits.len(), 2);
-        assert_eq!(gs.block(start).exits[0].target, except);
-        assert!(matches!(
-            gs.block(start).exits[0].args[0],
-            LinkArg::Const(_)
-        ));
-        assert_eq!(gs.block(start).exits[1].target, except);
-        assert!(matches!(
-            gs.block(start).exits[1].args[1],
-            LinkArg::Value(_)
-        ));
-        assert!(matches!(
-            gs.block(start).exitswitch,
-            Some(crate::model::ExitSwitch::LastException)
-        ));
     }
 
     /// Host: `tdc_graphstore_cut_drops_unfollowed_same_target_exit_by_origin`.
@@ -22405,10 +22118,7 @@ mod tests {
                     kind: crate::hints::HintKind::Promote,
                 },
             });
-        let typed_value = Variable::new();
-        typed_value.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_value = typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let value_to_var = HashMap::from([(value, typed_value.clone())]);
         (graph, result, typed_value, value_to_var)
     }
@@ -22439,8 +22149,7 @@ mod tests {
     #[test]
     fn reconcile_elided_hint_results_preserves_an_existing_result_mapping() {
         let (graph, result, _typed_value, mut value_to_var) = hint_alias_fixture();
-        let typed_result = Variable::new();
-        typed_result.set_concretetype(Some(LowLevelType::Signed));
+        let typed_result = typed_var(LowLevelType::Signed);
         value_to_var.insert(result.clone(), typed_result.clone());
         reconcile_elided_hint_results(&graph, &mut value_to_var);
         assert_eq!(
@@ -22470,10 +22179,8 @@ mod tests {
             None,
         )];
 
-        let typed_source = Variable::new();
-        typed_source.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_source =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let mut value_to_var = HashMap::from([
             (source, typed_source.clone()),
             (middle.clone(), Variable::new()),
@@ -22495,10 +22202,8 @@ mod tests {
         let mut graph = LegacyGraph::new("phi_hint_chain");
         let source = graph.alloc_value_var();
         graph.block_mut(graph.startblock).inputargs = vec![source.clone()];
-        let typed_source = Variable::new();
-        typed_source.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_source =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let mut variables = HashMap::from([(source.clone(), typed_source.clone())]);
         let mut predecessor = graph.startblock;
         let mut incoming = source;
@@ -22551,14 +22256,8 @@ mod tests {
             crate::model::Link::new_mixed(vec![LinkArg::Value(left.clone())], target_id, None),
             crate::model::Link::new_mixed(vec![LinkArg::Value(right.clone())], target_id, None),
         ];
-        let typed_left = Variable::new();
-        typed_left.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
-        let typed_right = Variable::new();
-        typed_right.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_left = typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
+        let typed_right = typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let untyped_target = Variable::new();
         let mut value_to_var = HashMap::from([
             (left, typed_left),
@@ -22863,8 +22562,7 @@ mod tests {
                     result_ty,
                 },
             });
-        let typed = Variable::new();
-        typed.set_concretetype(Some(LowLevelType::Void));
+        let typed = typed_var(LowLevelType::Void);
         let value_to_var = HashMap::from([(result.clone(), typed)]);
         (graph, result, value_to_var)
     }
@@ -22896,14 +22594,7 @@ mod tests {
     #[test]
     fn backfill_untyped_call_results_leaves_ordinary_scalar_conflict_visible() {
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["ordinary_scalar_call".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["ordinary_scalar_call"]),
             ValueType::Int,
         );
         backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
@@ -22919,14 +22610,7 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::GCREF;
         for untyped_twin in [true, false] {
             let (graph, result, value_to_var) = backfill_call_result_fixture(
-                crate::model::CallTarget::FunctionPath {
-                    segments: vec!["erased_gcref_call".to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                crate::model::CallTarget::function_path(["erased_gcref_call"]),
                 ValueType::Ref(None),
             );
             if untyped_twin {
@@ -22951,17 +22635,10 @@ mod tests {
 
         let (_registry, rtyper, _) = root_instance_rtyper_with_classdef();
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec![
-                    "gc_storage".to_string(),
-                    "gc_alloc_young_storage_box__inst_RDict".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path([
+                "gc_storage",
+                "gc_alloc_young_storage_box__inst_RDict",
+            ]),
             ValueType::Ref(None),
         );
         let twin = value_to_var.get(&result).expect("twin");
@@ -22980,14 +22657,7 @@ mod tests {
 
         let (_registry, rtyper, _) = root_instance_rtyper_with_classdef();
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_gcref_call".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_gcref_call"]),
             ValueType::Ref(None),
         );
         let twin = value_to_var.get(&result).expect("twin");
@@ -23005,14 +22675,7 @@ mod tests {
     fn backfill_untyped_call_results_stamps_gcref_for_unregistered_named_ref() {
         use crate::translator::rtyper::lltypesystem::lltype::GCREF;
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_named_ref_call".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_named_ref_call"]),
             ValueType::Ref(Some("NotARegisteredClass".to_string())),
         );
         value_to_var
@@ -23048,14 +22711,7 @@ mod tests {
         let (_, rtyper) = registry.ensure_session().expect("session");
 
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_function_ref".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_function_ref"]),
             ValueType::Ref(Some("Function".to_string())),
         );
         value_to_var
@@ -23107,14 +22763,7 @@ mod tests {
 
         let (_registry, rtyper, classdef) = root_instance_rtyper_with_classdef();
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_object_ref".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_object_ref"]),
             ValueType::Ref(Some("PyObjectRef".to_string())),
         );
         value_to_var
@@ -23231,14 +22880,7 @@ mod tests {
         let (_, rtyper) = registry.ensure_session().expect("session");
 
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["w_code_get_ptr".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["w_code_get_ptr"]),
             ValueType::Ref(Some("bytecode::CodeObject".to_string())),
         );
         value_to_var
@@ -23264,14 +22906,7 @@ mod tests {
     #[test]
     fn backfill_untyped_call_results_gc_ref_without_harvest_stays_gcref() {
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["w_code_get_ptr".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["w_code_get_ptr"]),
             ValueType::Ref(Some("bytecode::CodeObject".to_string())),
         );
         backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
@@ -23538,108 +23173,65 @@ mod tests {
     }
 
     #[test]
-    fn stamp_startblock_input_twins_replaces_objectptr_from_input_class_root() {
+    fn stamp_startblock_input_twins_stamps_getinstancerepr_from_class_root() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
         use crate::translator::rtyper::rmodel::Repr;
 
-        let bk = Rc::new(Bookkeeper::new());
-        let mut fields = StructFieldRegistry::default();
-        fields.fields.insert(
-            "Function".to_string(),
-            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(fields));
-        let registry = CallRegistry::new(bk.clone());
-        let function_cd = bk
-            .getuniqueclassdef_for_struct_root("Function")
-            .expect("Function classdef");
-        let (_, rtyper) = registry.ensure_session().expect("session");
+        for (name, graph_name, dest_is_input) in [
+            ("class_root", "input_formal_twin", true),
+            ("inputarg_key", "input_formal_twin_split", false), // dest differs from inputarg
+        ] {
+            let bk = Rc::new(Bookkeeper::new());
+            let mut fields = StructFieldRegistry::default();
+            fields.fields.insert(
+                "Function".to_string(),
+                vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+            );
+            bk.set_struct_fields(Rc::new(fields));
+            let registry = CallRegistry::new(bk.clone());
+            let function_cd = bk
+                .getuniqueclassdef_for_struct_root("Function")
+                .expect("Function classdef");
+            let (_, rtyper) = registry.ensure_session().expect("session");
 
-        let mut graph = LegacyGraph::new("input_formal_twin");
-        let self_arg = graph.alloc_value_var();
-        graph
-            .block_mut(graph.startblock)
-            .inputargs
-            .push(self_arg.clone());
-        graph
-            .block_mut(graph.startblock)
-            .operations
-            .push(crate::model::SpaceOperation {
-                result: Some(self_arg.clone()),
-                kind: crate::model::OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(Some("Function".into())),
-                    class_root: Some("Function".into()),
-                    param: Some(crate::model::InputParam::Whole(0)),
-                },
-            });
-        let twin = Variable::named("twin");
-        twin.set_concretetype(Some(OBJECTPTR.clone()));
-        let value_to_var = HashMap::from([(self_arg, twin.clone())]);
-        stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
-        let expected =
-            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
-        Repr::setup(expected.as_ref()).expect("setup");
-        assert_eq!(
-            twin.concretetype(),
-            Some(expected.lowleveltype().clone()),
-            "compared twin of an Input formal is getinstancerepr from class_root"
-        );
-    }
-
-    #[test]
-    fn stamp_startblock_input_twins_stamps_inputarg_key_when_not_input_dest() {
-        use crate::annotator::bookkeeper::Bookkeeper;
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
-        use crate::translator::rtyper::rmodel::Repr;
-
-        let bk = Rc::new(Bookkeeper::new());
-        let mut fields = StructFieldRegistry::default();
-        fields.fields.insert(
-            "Function".to_string(),
-            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(fields));
-        let registry = CallRegistry::new(bk.clone());
-        let function_cd = bk
-            .getuniqueclassdef_for_struct_root("Function")
-            .expect("Function classdef");
-        let (_, rtyper) = registry.ensure_session().expect("session");
-
-        let mut graph = LegacyGraph::new("input_formal_twin_split");
-        let self_arg = graph.alloc_value_var();
-        let dest = graph.alloc_value_var();
-        graph
-            .block_mut(graph.startblock)
-            .inputargs
-            .push(self_arg.clone());
-        graph
-            .block_mut(graph.startblock)
-            .operations
-            .push(crate::model::SpaceOperation {
-                result: Some(dest.clone()),
-                kind: crate::model::OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(Some("Function".into())),
-                    class_root: Some("Function".into()),
-                    param: Some(crate::model::InputParam::Whole(0)),
-                },
-            });
-        let twin = Variable::named("twin");
-        twin.set_concretetype(Some(OBJECTPTR.clone()));
-        let value_to_var = HashMap::from([(self_arg, twin.clone())]);
-        stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
-        let expected =
-            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
-        Repr::setup(expected.as_ref()).expect("setup");
-        assert_eq!(
-            twin.concretetype(),
-            Some(expected.lowleveltype().clone()),
-            "twin keyed by startblock inputarg is getinstancerepr when dest differs"
-        );
+            let mut graph = LegacyGraph::new(graph_name);
+            let self_arg = graph.alloc_value_var();
+            let dest = if dest_is_input {
+                self_arg.clone()
+            } else {
+                graph.alloc_value_var()
+            };
+            graph
+                .block_mut(graph.startblock)
+                .inputargs
+                .push(self_arg.clone());
+            graph
+                .block_mut(graph.startblock)
+                .operations
+                .push(crate::model::SpaceOperation {
+                    result: Some(dest.clone()),
+                    kind: crate::model::OpKind::Input {
+                        name: "self".into(),
+                        ty: ValueType::Ref(Some("Function".into())),
+                        class_root: Some("Function".into()),
+                        param: Some(crate::model::InputParam::Whole(0)),
+                    },
+                });
+            let twin = Variable::named("twin");
+            twin.set_concretetype(Some(OBJECTPTR.clone()));
+            let value_to_var = HashMap::from([(self_arg, twin.clone())]);
+            stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
+            let expected =
+                getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+            Repr::setup(expected.as_ref()).expect("setup");
+            assert_eq!(
+                twin.concretetype(),
+                Some(expected.lowleveltype().clone()),
+                "{name}: twin is getinstancerepr from class_root"
+            );
+        }
     }
 
     #[test]
@@ -23895,12 +23487,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "switch".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("switch", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -24653,19 +24240,7 @@ mod tests {
                 result: Some(vars[2].clone()),
                 kind: crate::model::OpKind::FieldRead {
                     base: v1.clone(),
-                    field: crate::model::FieldDescriptor {
-                        name: "f".to_string(),
-                        owner_root: None,
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: crate::model::FieldDescriptor::new("f", None),
                     ty: ValueType::Ref(None),
                     pure: false,
                 },
@@ -24804,14 +24379,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(dead.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["side_effect".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["side_effect"]),
                     args: crate::model::call_args(vec![base.clone(), index.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -24896,19 +24464,10 @@ mod tests {
             result: Some(disc.clone()),
             kind: crate::model::OpKind::FieldRead {
                 base: base.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "__discriminant".to_string(),
-                    owner_root: Some("pyopcode::StepResult".to_string()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "__discriminant",
+                    Some("pyopcode::StepResult".to_string()),
+                ),
                 ty: ValueType::Int,
                 pure: true,
             },
@@ -24989,19 +24548,10 @@ mod tests {
                 result: Some(disc.clone()),
                 kind: crate::model::OpKind::FieldRead {
                     base: base.clone(),
-                    field: crate::model::FieldDescriptor {
-                        name: "__discriminant".to_string(),
-                        owner_root: Some("pyopcode::StepResult".to_string()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: crate::model::FieldDescriptor::new(
+                        "__discriminant",
+                        Some("pyopcode::StepResult".to_string()),
+                    ),
                     ty: ValueType::Int,
                     pure: true,
                 },
@@ -25058,19 +24608,10 @@ mod tests {
         let pay = vars[2].clone();
         let dst = vars[3].clone();
         let mid_id = crate::model::BlockId(7);
-        let field = crate::model::FieldDescriptor {
-            name: "loop_header_pc".to_string(),
-            owner_root: Some("StepResult::CloseLoop".to_string()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let field = crate::model::FieldDescriptor::new(
+            "loop_header_pc",
+            Some("StepResult::CloseLoop".to_string()),
+        );
         let read = crate::model::SpaceOperation {
             result: Some(pay.clone()),
             kind: crate::model::OpKind::FieldRead {
@@ -25085,22 +24626,13 @@ mod tests {
                 result: None,
                 kind: crate::model::OpKind::FieldWrite {
                     base: dst.clone(),
-                    field: crate::model::FieldDescriptor {
-                        name: "payload".to_string(),
-                        owner_root: Some(
+                    field: crate::model::FieldDescriptor::new(
+                        "payload",
+                        Some(
                             "pyre_interpreter::pyopcode::StepResult<*mut PyObject>::CloseLoop"
                                 .to_string(),
                         ),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    ),
                     value: crate::model::LinkArg::Value(pay.clone()),
                     ty: ValueType::Ref(None),
                 },
@@ -25109,14 +24641,7 @@ mod tests {
             crate::model::SpaceOperation {
                 result: Some(dst.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["consume".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["consume"]),
                     args: crate::model::call_args(vec![pay.clone()]),
                     result_ty: ValueType::Int,
                 },
@@ -25191,14 +24716,7 @@ mod tests {
         mid.operations.push(crate::model::SpaceOperation {
             result: None,
             kind: crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath {
-                    segments: vec!["consume_carrier".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: crate::model::CallTarget::function_path(["consume_carrier"]),
                 args: crate::model::call_args(vec![consumed_carrier.clone()]),
                 result_ty: ValueType::Void,
             },
@@ -25908,14 +25426,7 @@ mod tests {
                 vec![crate::model::SpaceOperation {
                     result: Some(call_result),
                     kind: crate::model::OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath {
-                            segments: vec!["consume".into()],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: crate::model::CallTarget::function_path(["consume"]),
                         args: crate::model::call_args(vec![threaded.clone()]),
                         result_ty: ValueType::Int,
                     },
@@ -26318,50 +25829,64 @@ mod tests {
         super::specialize_test_lock()
     }
 
+    /// Identity-return graphs with a single typed inputarg specialize
+    /// through the adapter + annotator-surface seeding + projection chain.
     #[test]
-    fn specialize_legacy_graph_minimal_int_identity_resolves_signed() {
-        let _lock = anchor_lock();
-        // Smallest validation: identity-return graph carrying a single
-        // Int-typed inputarg. Dual-gate's first anchor — proves
-        // the adapter + annotator-surface seeding + specialize +
-        // projection chain works end-to-end on a graph the rtyper can
-        // resolve without any unported OpKind variants.
-        let mut graph = LegacyGraph::new("identity_int");
-        let vars = mint_vars(&mut graph, 2);
-        let inputargs = block_inputargs(&vars, &[1]);
-        let v1_var = vars[1].clone();
-        let startblock = Block {
-            id: graph.startblock,
-            inputargs,
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![link_to_returnblock(
-                vec![LinkArg::Value(v1_var.clone())],
-                graph.returnblock,
-            )],
-            framestate: None,
-            dead: false,
-        };
-        let returnblock = Block {
-            id: graph.returnblock,
-            inputargs: block_inputargs(&vars, &[1]),
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![],
-            framestate: None,
-            dead: false,
-        };
-        graph.blocks = vec![startblock, returnblock];
+    fn specialize_legacy_graph_minimal_identity_resolves_input_kind() {
+        for (name, graph_name, ty, concrete, msg) in [
+            (
+                "int",
+                "identity_int",
+                ValueType::Int,
+                ConcreteType::Signed,
+                "Int-typed inputarg must specialize to Signed via SomeInteger → IntegerRepr",
+            ),
+            (
+                "float",
+                "identity_float",
+                ValueType::Float,
+                ConcreteType::Float,
+                "Float-typed inputarg must specialize to Float via SomeFloat → FloatRepr",
+            ),
+        ] {
+            let _lock = anchor_lock();
+            let mut graph = LegacyGraph::new(graph_name);
+            let vars = mint_vars(&mut graph, 2);
+            let inputargs = block_inputargs(&vars, &[1]);
+            let v1_var = vars[1].clone();
+            let startblock = Block {
+                id: graph.startblock,
+                inputargs,
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(v1_var.clone())],
+                    graph.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            };
+            let returnblock = Block {
+                id: graph.returnblock,
+                inputargs: block_inputargs(&vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            };
+            graph.blocks = vec![startblock, returnblock];
 
-        setbinding(&v1_var, ValueType::Int);
-        let (value_to_var, _constants) =
-            specialize_legacy_graph(&graph).expect("identity int graph must specialize");
+            setbinding(&v1_var, ty);
+            let (value_to_var, _constants) = specialize_legacy_graph(&graph)
+                .unwrap_or_else(|_| panic!("{name}: identity {name} graph must specialize"));
 
-        assert_eq!(
-            kind_of_in(&value_to_var, &vars[1]),
-            ConcreteType::Signed,
-            "Int-typed inputarg must specialize to Signed via SomeInteger → IntegerRepr"
-        );
+            assert_eq!(
+                kind_of_in(&value_to_var, &vars[1]),
+                concrete,
+                "{name}: {msg}"
+            );
+        }
     }
 
     /// `Vec::set_len` on a one-word header is a `raw_store` of `VEC_LEN_WORD`
@@ -26389,14 +25914,9 @@ mod tests {
                 .push_op_var(
                     entry,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: hint_path.split("::").map(str::to_string).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(
+                            hint_path.split("::").map(str::to_string),
+                        ),
                         args: crate::model::call_args(vec![length.clone()]),
                         result_ty: ValueType::Ref(None),
                     },
@@ -26426,14 +25946,7 @@ mod tests {
             graph.block_mut(entry).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: free_path.split("::").map(str::to_string).collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(free_path.split("::").map(str::to_string)),
                     args: crate::model::call_args(vec![header.clone()]),
                     result_ty: ValueType::Void,
                 },
@@ -26472,47 +25985,6 @@ mod tests {
                 "{kind:?} header getkind stays int"
             );
         }
-    }
-
-    #[test]
-    fn specialize_legacy_graph_minimal_float_identity_resolves_float() {
-        let _lock = anchor_lock();
-        let mut graph = LegacyGraph::new("identity_float");
-        let vars = mint_vars(&mut graph, 2);
-        let inputargs = block_inputargs(&vars, &[1]);
-        let v1_var = vars[1].clone();
-        let startblock = Block {
-            id: graph.startblock,
-            inputargs,
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![link_to_returnblock(
-                vec![LinkArg::Value(v1_var.clone())],
-                graph.returnblock,
-            )],
-            framestate: None,
-            dead: false,
-        };
-        let returnblock = Block {
-            id: graph.returnblock,
-            inputargs: block_inputargs(&vars, &[1]),
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![],
-            framestate: None,
-            dead: false,
-        };
-        graph.blocks = vec![startblock, returnblock];
-
-        setbinding(&v1_var, ValueType::Float);
-        let (value_to_var, _constants) =
-            specialize_legacy_graph(&graph).expect("identity float graph must specialize");
-
-        assert_eq!(
-            kind_of_in(&value_to_var, &vars[1]),
-            ConcreteType::Float,
-            "Float-typed inputarg must specialize to Float via SomeFloat → FloatRepr"
-        );
     }
 
     /// `&S` where `S` is Raw and holds `&T` (`T` Raw with an `i64` field).
@@ -27070,18 +26542,7 @@ mod tests {
             })
         };
         let meta = |path: Vec<serde_json::Value>, is_local: bool| {
-            serde_json::json!({
-                "name": path,
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": is_local
-            })
+            mir_json::item_meta(span(), &path, is_local)
         };
         let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
         let impl_seg = serde_json::json!({
@@ -27103,79 +26564,54 @@ mod tests {
         let method = serde_json::json!({
             "def_id": 1,
             "item_meta": meta(vec![ident("fixture"), ident("E"), impl_seg, ident("m")], true),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [ref_e()],
-                "output": i64_ty()
-            },
-            "body": {"Unstructured": {
-                "span": span(),
-                "locals": {"arg_count": 1, "locals": [
+            "signature": mir_json::signature(serde_json::json!([ref_e()]), i64_ty()),
+            "body": mir_json::unstructured(
+                span(),
+                1,
+                serde_json::json!([
                     {"index": 0, "name": null, "span": span(), "ty": i64_ty()},
                     {"index": 1, "name": "self", "span": span(), "ty": ref_e()}
-                ]},
-                "body": [{
-                    "statements": [{
+                ]),
+                serde_json::json!([mir_json::block(
+                    span(),
+                    serde_json::json!([{
                         "span": span(),
                         "kind": {"Assign": [
                             place(0, i64_ty()),
                             {"Use": [{"Read": field_place}, "No"]}
                         ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": span(), "kind": "Return"}
-                }]
-            }}
+                    }]),
+                    "Return",
+                )]),
+            ),
         });
         let caller = serde_json::json!({
             "def_id": 0,
             "item_meta": meta(vec![ident("fixture"), ident("f")], true),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [ref_e()],
-                "output": i64_ty()
-            },
-            "body": {"Unstructured": {
-                "span": span(),
-                "locals": {"arg_count": 1, "locals": [
+            "signature": mir_json::signature(serde_json::json!([ref_e()]), i64_ty()),
+            "body": mir_json::unstructured(
+                span(),
+                1,
+                serde_json::json!([
                     {"index": 0, "name": null, "span": span(), "ty": i64_ty()},
                     {"index": 1, "name": "e", "span": span(), "ty": ref_e()}
-                ]},
-                "body": [
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {
-                            "span": span(),
-                            "kind": {"Call": {
-                                "call": {
-                                    "func": {"Regular": {
-                                        "kind": {"Fun": 1},
-                                        "generics": {
-                                            "regions": [],
-                                            "types": [],
-                                            "const_generics": [],
-                                            "trait_refs": []
-                                        }
-                                    }},
-                                    "args": [{"Read": place(1, ref_e())}]}, "dest": place(0, i64_ty()),
-                                "target": 2,
-                                "on_unwind": 1
-                            }}
-                        }
-                    },
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {"span": span(), "kind": "UnwindResume"}
-                    },
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {"span": span(), "kind": "Return"}
-                    }
-                ]
-            }}
+                ]),
+                serde_json::json!([
+                    mir_json::block(
+                        span(),
+                        serde_json::json!([]),
+                        mir_json::call(
+                            mir_json::fun(1, mir_json::no_generics()),
+                            serde_json::json!([{"Read": place(1, ref_e())}]),
+                            place(0, i64_ty()),
+                            2,
+                            1,
+                        ),
+                    ),
+                    mir_json::block(span(), serde_json::json!([]), "UnwindResume"),
+                    mir_json::block(span(), serde_json::json!([]), "Return"),
+                ]),
+            ),
         });
         let type_decl = serde_json::json!({
             "def_id": 0,
@@ -27196,18 +26632,10 @@ mod tests {
                 }
             }]
         });
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
-                "type_decls": [type_decl],
-                "fun_decls": [caller, method],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({"type_decls": [type_decl], "fun_decls": [caller, method]}),
+        );
         majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("raw pointer method fixture parses")
     }
@@ -27274,14 +26702,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(result.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill.clone(), count.clone()]),
                     result_ty: ValueType::Int,
                 },
@@ -27479,14 +26900,9 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(result.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: callee_segments.iter().map(|s| s.to_string()).collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(
+                        callee_segments.iter().map(|s| s.to_string()),
+                    ),
                     args: crate::model::call_args(vec![arg]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -27660,14 +27076,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(v3_var.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["foo".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["foo"]),
                     args: crate::model::call_args(vec![v1_var.clone(), v2_var.clone()]),
                     result_ty: ValueType::Unknown,
                 },
@@ -27712,14 +27121,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(foo_v12_var.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![foo_v10_var.clone(), foo_v11_var.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -28250,12 +27652,7 @@ mod tests {
         let x = poisoning
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("x", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28441,12 +27838,7 @@ mod tests {
         let x = poisoning
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("x", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28515,12 +27907,7 @@ mod tests {
         let y = later
             .push_op_var(
                 later_start,
-                crate::model::OpKind::Input {
-                    name: "y".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("y", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28630,12 +28017,7 @@ mod tests {
         let x = poisoning
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("x", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28679,12 +28061,7 @@ mod tests {
         let y = later
             .push_op_var(
                 later_start,
-                crate::model::OpKind::Input {
-                    name: "y".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("y", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -29001,16 +28378,7 @@ mod tests {
         mixed_legacy.set_return(mixed_legacy.startblock, None);
         let other = mixed_legacy.create_block();
         let live = mixed_legacy
-            .push_op_var(
-                other,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(other, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         mixed_legacy.set_return(other, Some(live));
         assert!(
@@ -29040,28 +28408,10 @@ mod tests {
         let mut callee = LegacyGraph::new(callee_name);
         let entry = callee.startblock;
         let self_arg = callee
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("self", ValueType::Int), true)
             .unwrap();
         let value_arg = callee
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Void), true)
             .unwrap();
         callee.push_inputarg_var(entry, self_arg);
         callee.push_inputarg_var(entry, value_arg);
@@ -29074,28 +28424,10 @@ mod tests {
         let mut caller = LegacyGraph::new("setitem__spec_StrKey____StrKeyHasher");
         let centry = caller.startblock;
         let cself = caller
-            .push_op_var(
-                centry,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(centry, OpKind::input("self", ValueType::Int), true)
             .unwrap();
         let cvalue = caller
-            .push_op_var(
-                centry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(centry, OpKind::input("value", ValueType::Void), true)
             .unwrap();
         caller.push_inputarg_var(centry, cself.clone());
         caller.push_inputarg_var(centry, cvalue.clone());
@@ -29840,12 +29172,7 @@ mod tests {
         let conn = graph
             .push_op_var(
                 graph.startblock,
-                crate::model::OpKind::Input {
-                    name: "conn".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("conn", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -35119,13 +34446,15 @@ mod tests {
         let span = json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |path: &[&str]| {
-            json!({
-                "name": path.iter().map(|s| json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span, "source_text": null, "is_local": true,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-            })
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
-        let generics = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let generics = mir_json::no_generics();
         let adt = |id| json!({"Adt": {"id": id, "generics": generics}});
         let word = json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
         // `AtomicU64` is the alias `Atomic<u64>`.

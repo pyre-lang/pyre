@@ -374,14 +374,7 @@ mod tests {
         g.push_op_var(
             a,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: is_ascii_segments(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(is_ascii_segments()),
                 args: crate::model::call_args(vec![slice]),
                 result_ty: ValueType::Bool,
             },

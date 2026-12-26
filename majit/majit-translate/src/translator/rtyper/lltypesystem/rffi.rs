@@ -2495,6 +2495,7 @@ impl CConstant {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_support::rtyping::initialized_rtyper;
 
     /// Serializes tests that call `setup()` (`rffi.py`) or observe the
     /// published table / `numbertype_to_rclass`. Poison recovery so one
@@ -3437,9 +3438,7 @@ pub(crate) mod tests {
 
     #[test]
     fn str2charp_direct_calls_copy_string_to_raw() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
+        let (ann, rtyper) = initialized_rtyper();
         let helper = build_str2charp_helper_graph(&rtyper, "str2charp").expect("str2charp");
         let inner = helper.graph.borrow();
         let mut saw_copy = false;
@@ -3470,9 +3469,7 @@ pub(crate) mod tests {
             let mut fq = _fq_addr_from_string.lock();
             fq.raw_copies.insert(key, ptr.clone());
         }
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = signed_ccharp_dict_repr(Rc::clone(&rtyper)).expect("signed CCHARP dict");
         let converted = convert_fq_raw_copies_const(&repr).expect("convert nonempty raw_copies");
         {

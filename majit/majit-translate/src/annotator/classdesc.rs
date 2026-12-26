@@ -3854,6 +3854,7 @@ impl ClassDef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::typed_var;
 
     fn make_bk() -> Rc<Bookkeeper> {
         Rc::new(Bookkeeper::new())
@@ -5205,7 +5206,7 @@ mod tests {
     #[should_panic(expected = "assertion failed: !matches!")]
     fn classdesc_pycall_exception_rejects_someptr_arg() {
         use crate::annotator::model::SomePtr;
-        use crate::flowspace::model::{Block, FunctionGraph, Hlvalue, Variable};
+        use crate::flowspace::model::{Block, FunctionGraph, Hlvalue};
         use crate::translator::rtyper::lltypesystem::lltype;
 
         let bk = make_bk();
@@ -5219,8 +5220,7 @@ mod tests {
         )));
 
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(lltype::LowLevelType::Void));
+        let ret = typed_var(lltype::LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "f",
             start,

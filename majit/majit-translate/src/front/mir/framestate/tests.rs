@@ -245,18 +245,19 @@ fn loop_repr_merge_kills_absent_header_slots() {
         entries: vec![Some(header_live), None, None],
         ..Default::default()
     });
-    let pred = PackedFrameState::pack_exit(
+    let pred = PackedFrameState::pack_exit_with_tuple_cells(
         FrameState {
             entries: vec![Some(pred_word.clone()), None, None],
             ..Default::default()
         },
         &[Some(LocalValue::One(pred_word)), None, None],
+        &[],
     );
     header
         .merge_reprs_from(&pred, &std::cell::Cell::new(false))
         .expect("first complete predecessor of the live header slot");
 
-    let latch = PackedFrameState::pack_exit(
+    let latch = PackedFrameState::pack_exit_with_tuple_cells(
         FrameState {
             entries: vec![Some(latch_word.clone()), None, Some(dead_addr.clone())],
             ..Default::default()
@@ -269,6 +270,7 @@ fn loop_repr_merge_kills_absent_header_slots() {
                 super::ScalarAddressKind::Raw,
             )),
         ],
+        &[],
     );
     header
         .merge_reprs_from(&latch, &std::cell::Cell::new(false))
@@ -450,12 +452,13 @@ fn packed_framestate_tuple_copy_outs_keep_equal_items() {
 /// A one-slot exit state whose local 0 borrows `referent`.
 fn borrow_exit(referent: Option<super::BorrowReferent>) -> super::PackedFrameState {
     let word = crate::flowspace::model::Variable::new();
-    super::PackedFrameState::pack_exit(
+    super::PackedFrameState::pack_exit_with_tuple_cells(
         crate::model::FrameState {
             entries: vec![Some(word.clone())],
             ..Default::default()
         },
         &[Some(super::LocalValue::One(word))],
+        &[],
     )
     .with_borrow_referents(&[referent])
 }

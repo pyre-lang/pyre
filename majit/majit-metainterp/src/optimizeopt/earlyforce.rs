@@ -161,44 +161,40 @@ mod tests {
         assert!(!is_raw_free(&op, OpCode::IntAdd));
     }
 
+    /// `earlyforce.py`: a call, a binop, and `setfield_gc` pass through.
+    /// `setfield_gc` does not force its args.
     #[test]
-    fn test_earlyforce_resolves_call_may_force_args() {
-        let mut ops = vec![Op::new(
-            OpCode::CallMayForceN,
-            &[
-                rooted_inputarg_operand(Type::Ref, 100),
-                rooted_inputarg_operand(Type::Ref, 101),
-            ],
-        )];
-        assign_positions(&mut ops);
+    fn earlyforce_leaves_call_binop_and_setfield_in_place() {
+        for (name, opcode, lhs, rhs) in [
+            (
+                "call_may_force",
+                OpCode::CallMayForceN,
+                Type::Ref,
+                Type::Ref,
+            ),
+            ("int_add", OpCode::IntAdd, Type::Int, Type::Int),
+            ("setfield", OpCode::SetfieldGc, Type::Ref, Type::Int),
+        ] {
+            let mut ops = vec![Op::new(
+                opcode,
+                &[
+                    rooted_inputarg_operand(lhs, 100),
+                    rooted_inputarg_operand(rhs, 101),
+                ],
+            )];
+            assign_positions(&mut ops);
 
-        let mut opt = Optimizer::new();
-        opt.add_pass(Box::new(OptEarlyForce::new()));
-        let result =
-            opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024);
+            let mut opt = Optimizer::new();
+            opt.add_pass(Box::new(OptEarlyForce::new()));
+            let result = opt.optimize_with_constants_and_inputs(
+                &ops,
+                &mut majit_ir::ConstMap::default(),
+                1024,
+            );
 
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].opcode, OpCode::CallMayForceN);
-    }
-
-    #[test]
-    fn test_earlyforce_passthrough_non_call() {
-        let mut ops = vec![Op::new(
-            OpCode::IntAdd,
-            &[
-                rooted_inputarg_operand(Type::Int, 100),
-                rooted_inputarg_operand(Type::Int, 101),
-            ],
-        )];
-        assign_positions(&mut ops);
-
-        let mut opt = Optimizer::new();
-        opt.add_pass(Box::new(OptEarlyForce::new()));
-        let result =
-            opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024);
-
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].opcode, OpCode::IntAdd);
+            assert_eq!(result.len(), 1, "{name}");
+            assert_eq!(result[0].opcode, opcode, "{name}");
+        }
     }
 
     #[test]
@@ -258,26 +254,5 @@ mod tests {
             );
             assert_eq!(result.len(), 1, "{opcode:?} should be handled");
         }
-    }
-
-    #[test]
-    fn test_earlyforce_exempt_setfield() {
-        // SETFIELD_GC should NOT force args (earlyforce.py:18)
-        let mut ops = vec![Op::new(
-            OpCode::SetfieldGc,
-            &[
-                rooted_inputarg_operand(Type::Ref, 100),
-                rooted_inputarg_operand(Type::Int, 101),
-            ],
-        )];
-        assign_positions(&mut ops);
-
-        let mut opt = Optimizer::new();
-        opt.add_pass(Box::new(OptEarlyForce::new()));
-        let result =
-            opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024);
-
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].opcode, OpCode::SetfieldGc);
     }
 }

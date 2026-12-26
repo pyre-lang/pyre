@@ -1167,19 +1167,10 @@ mod tests {
     fn start_field_write(base: &Variable, value: &Variable) -> OpKind {
         OpKind::FieldWrite {
             base: base.clone(),
-            field: crate::model::FieldDescriptor {
-                name: "start".to_string(),
-                owner_root: Some("core::ops::range::RangeFrom".to_string()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: crate::model::FieldDescriptor::new(
+                "start",
+                Some("core::ops::range::RangeFrom".to_string()),
+            ),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         }
@@ -1192,55 +1183,30 @@ mod tests {
     fn named_end_field_write(base: &Variable, value: &Variable, name: &str) -> OpKind {
         OpKind::FieldWrite {
             base: base.clone(),
-            field: crate::model::FieldDescriptor {
-                name: name.to_string(),
-                owner_root: Some("core::ops::range::RangeTo".to_string()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: crate::model::FieldDescriptor::new(
+                name,
+                Some("core::ops::range::RangeTo".to_string()),
+            ),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         }
     }
 
     fn slice_index_call_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: vec![
-                "core".into(),
-                "slice".into(),
-                "index".into(),
-                "<Impl>".into(),
-                "index".into(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+        CallTarget::function_path(["core", "slice", "index", "<Impl>", "index"])
+    }
+
+    fn vec_index_call_target() -> CallTarget {
+        CallTarget::function_path(["vec", "Vec", "index"])
     }
 
     fn string_index_call_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: vec![
-                "string".into(),
-                "String".into(),
-                "<impl core::ops::index::Index<alloc::string::String,v0>>".into(),
-                "index".into(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+        CallTarget::function_path([
+            "string",
+            "String",
+            "<impl core::ops::index::Index<alloc::string::String,v0>>",
+            "index",
+        ])
     }
 
     /// A GC-list receiver the getslice rewrite can mint against. ConstInt
@@ -1289,14 +1255,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(repeat_args),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1458,14 +1417,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill.clone(), count.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1476,14 +1428,7 @@ mod tests {
             g.push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill.clone(), count.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1533,14 +1478,7 @@ mod tests {
             g.block_mut(site_block).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "push".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "push"]),
                     args: crate::model::call_args(vec![site_args[0].clone(), fill]),
                     result_ty: ValueType::Void,
                 },
@@ -1609,64 +1547,67 @@ mod tests {
     /// In particular, a branch/phi or mutation cannot substitute a different
     /// ArrayLen for the captured stop. The marker also stays safe for legacy.
     fn assert_rangeto_rewrite(g: &mut FunctionGraph, site: SliceIndexRangeToSite) {
+        assert_rangeto_rewrite_named(g, site, "");
+    }
+
+    fn assert_rangeto_rewrite_named(
+        g: &mut FunctionGraph,
+        site: SliceIndexRangeToSite,
+        name: &str,
+    ) {
         let original = g
             .blocks
             .iter()
             .flat_map(|b| &b.operations)
             .find(|op| is_slice_range_index_call(&op.kind))
-            .unwrap()
+            .unwrap_or_else(|| panic!("{name}: missing RangeTo index call"))
             .clone();
         let OpKind::Call {
             args, result_ty, ..
         } = &original.kind
         else {
-            unreachable!()
+            panic!("{name}: RangeTo index is a Call");
         };
         let expected_args = vec![args[0].clone(), site.end.clone().into()];
-        assert_eq!(rewire_slice_index_rangeto_sites(g, &[site]), 1);
-        assert!(!has_residual_slice_index(g));
+        assert_eq!(rewire_slice_index_rangeto_sites(g, &[site]), 1, "{name}");
+        assert!(!has_residual_slice_index(g), "{name}");
         let rewritten = g
             .blocks
             .iter()
             .flat_map(|b| &b.operations)
             .find(|op| op.result == original.result)
-            .unwrap();
+            .unwrap_or_else(|| panic!("{name}: rewritten result"));
         let OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             result_ty: new_ty,
         } = &rewritten.kind
         else {
-            panic!("RangeTo must remain a synthetic call until flowspace adaptation");
+            panic!("{name}: RangeTo must remain a synthetic call until flowspace adaptation");
         };
         assert_eq!(
             segments.first().map(String::as_str),
-            Some("__getslice_rangeto")
+            Some("__getslice_rangeto"),
+            "{name}"
         );
         assert!(
             segments.len() <= 2,
-            "marker is the rangeto capstone, optionally suffixed"
+            "{name}: marker is the rangeto capstone, optionally suffixed"
         );
-        assert_eq!(args, &expected_args);
-        assert_eq!(new_ty, result_ty);
+        assert_eq!(args, &expected_args, "{name}");
+        assert_eq!(new_ty, result_ty, "{name}");
         assert!(
             !g.blocks
                 .iter()
                 .flat_map(|b| &b.operations)
-                .any(|op| matches!(&op.kind, OpKind::GetSlice { .. }))
+                .any(|op| matches!(&op.kind, OpKind::GetSlice { .. })),
+            "{name}"
         );
     }
 
     fn length_changing_call(base: &Variable) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec!["vec".into(), "Vec".into(), "push".into()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["vec", "Vec", "push"]),
             args: crate::model::call_args(vec![base.clone()]),
             result_ty: ValueType::Void,
         }
@@ -1729,14 +1670,7 @@ mod tests {
             SpaceOperation {
                 result: None,
                 kind: OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["util".into(), "get".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["util", "get"]),
                     args: crate::model::call_args(vec![receiver.clone(), receiver]),
                     result_ty: ValueType::Unsigned,
                 },
@@ -1809,14 +1743,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill.clone(), count.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1827,14 +1754,7 @@ mod tests {
             g.push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill, count]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2042,14 +1962,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill, count]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2240,14 +2153,7 @@ mod tests {
             SpaceOperation {
                 result: None,
                 kind: OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["some".into(), "opaque".into(), "mutator".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "opaque", "mutator"]),
                     args: crate::model::call_args(vec![owner]),
                     result_ty: ValueType::Void,
                 },
@@ -2539,16 +2445,7 @@ mod tests {
         let mut g = FunctionGraph::new("test_array_index_mut");
         let a = g.startblock;
         let slice = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "slice".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(a, OpKind::input("slice", ValueType::Ref(None)), true)
             .unwrap();
         g.push_inputarg_var(a, slice.clone());
         let k = g.push_op_var(a, OpKind::ConstInt(8), true).unwrap();
@@ -2571,14 +2468,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["array".into(), "<Impl>".into(), "index_mut".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["array", "<Impl>", "index_mut"]),
                     args: crate::model::call_args(vec![slice.clone(), range.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3004,60 +2894,80 @@ mod tests {
         }
     }
 
-    /// A runtime stop is passed unchanged; no length proof is required.
+    /// A runtime `RangeTo` stop is passed unchanged (`rtype_getslice` /
+    /// `AbstractStringRepr.rtype_getslice`); slice, `Vec::index`, and
+    /// `String::index` all rewrite the same way.
     #[test]
-    fn rewrite_preserves_runtime_end() {
-        let mut g = FunctionGraph::new("test_slice_index_rangeto_runtime");
-        let a = g.startblock;
-        let slice = dummy_gc_slice(&mut g, a);
-        let end = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "end".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+    fn rangeto_rewrites_runtime_end_for_slice_vec_and_string_index() {
+        let cases: [(&str, &str, fn() -> CallTarget, bool); 3] = [
+            (
+                "runtime_end",
+                "test_slice_index_rangeto_runtime",
+                slice_index_call_target,
+                false,
+            ),
+            (
+                "vec_inherent",
+                "test_vec_inherent_rangeto",
+                vec_index_call_target,
+                false,
+            ),
+            (
+                "string_inherent",
+                "test_string_inherent_rangeto",
+                string_index_call_target,
                 true,
-            )
-            .unwrap();
-        g.push_inputarg_var(a, end.clone());
-        let range = g
-            .push_op_var(
-                a,
-                OpKind::Call {
-                    target: rangeto_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(a).operations.push(SpaceOperation {
-            result: None,
-            kind: end_field_write(&range, &end),
-        });
-        let sub = g
-            .push_op_var(
-                a,
-                OpKind::Call {
-                    target: slice_index_call_target(),
-                    args: crate::model::call_args(vec![slice, range.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let (b, _b_args) = g.create_block_with_arg_vars(1);
-        g.set_return(b, None);
-        g.set_goto(a, b, vec![sub]);
+            ),
+        ];
+        for (name, graph_name, target, string_slice) in cases {
+            let mut g = FunctionGraph::new(graph_name);
+            let a = g.startblock;
+            let slice = if string_slice {
+                g.push_op_var(a, OpKind::ConstStr(b"abcd".to_vec()), true)
+                    .unwrap()
+            } else {
+                dummy_gc_slice(&mut g, a)
+            };
+            let end = g
+                .push_op_var(a, OpKind::input("end", ValueType::Unsigned), true)
+                .unwrap();
+            g.push_inputarg_var(a, end.clone());
+            let range = g
+                .push_op_var(
+                    a,
+                    OpKind::Call {
+                        target: rangeto_ctor_target(),
+                        args: Vec::new(),
+                        result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            g.block_mut(a).operations.push(SpaceOperation {
+                result: None,
+                kind: end_field_write(&range, &end),
+            });
+            let sub = g
+                .push_op_var(
+                    a,
+                    OpKind::Call {
+                        target: target(),
+                        args: crate::model::call_args(vec![slice, range.clone()]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .unwrap();
+            let (b, _b_args) = g.create_block_with_arg_vars(1);
+            g.set_return(b, None);
+            g.set_goto(a, b, vec![sub]);
 
-        let site = SliceIndexRangeToSite {
-            range_result: range,
-            end,
-        };
-        assert_rangeto_rewrite(&mut g, site);
+            let site = SliceIndexRangeToSite {
+                range_result: range,
+                end,
+            };
+            assert_rangeto_rewrite_named(&mut g, site, name);
+        }
     }
 
     #[test]
@@ -3194,70 +3104,6 @@ mod tests {
         ]));
     }
 
-    /// Residual `["vec","Vec","index"]` with a `RangeTo` is the same
-    /// `rtype_getslice` rewrite as the slice spelling.
-    #[test]
-    fn rangeto_rewrites_vec_inherent_index() {
-        let mut g = FunctionGraph::new("test_vec_inherent_rangeto");
-        let a = g.startblock;
-        let slice = dummy_gc_slice(&mut g, a);
-        let end = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "end".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        g.push_inputarg_var(a, end.clone());
-        let range = g
-            .push_op_var(
-                a,
-                OpKind::Call {
-                    target: rangeto_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(a).operations.push(SpaceOperation {
-            result: None,
-            kind: end_field_write(&range, &end),
-        });
-        let sub = g
-            .push_op_var(
-                a,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "index".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![slice, range.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let (b, _b_args) = g.create_block_with_arg_vars(1);
-        g.set_return(b, None);
-        g.set_goto(a, b, vec![sub]);
-
-        let site = SliceIndexRangeToSite {
-            range_result: range,
-            end,
-        };
-        assert_rangeto_rewrite(&mut g, site);
-    }
-
     /// An Int-banked `Vec` header is not a GC list. `vec_inherent_index_segments`
     /// still matches; the rewrite declines so the original `Vec::index` FunDecl
     /// and its range argument stay. Minting `ll_listslice_*` would `arraylen_gc`
@@ -3268,16 +3114,7 @@ mod tests {
         let a = g.startblock;
         let slice = g.push_op_var(a, OpKind::ConstInt(0), true).unwrap();
         let end = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "end".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(a, OpKind::input("end", ValueType::Unsigned), true)
             .unwrap();
         g.push_inputarg_var(a, end.clone());
         let range = g
@@ -3299,14 +3136,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "index".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "index"]),
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3340,65 +3170,6 @@ mod tests {
                     || marker_head_is(op, "__getslice_range")),
             "no getslice marker is planted on an int-banked receiver"
         );
-    }
-
-    /// Residual `String::index` with a `RangeTo` is `rtype_getslice`
-    /// (`rstr.py` `AbstractStringRepr.rtype_getslice` / `_ll_stringslice`).
-    #[test]
-    fn rangeto_rewrites_string_inherent_index() {
-        let mut g = FunctionGraph::new("test_string_inherent_rangeto");
-        let a = g.startblock;
-        let slice = g
-            .push_op_var(a, OpKind::ConstStr(b"abcd".to_vec()), true)
-            .unwrap();
-        let end = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "end".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        g.push_inputarg_var(a, end.clone());
-        let range = g
-            .push_op_var(
-                a,
-                OpKind::Call {
-                    target: rangeto_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::RangeTo".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(a).operations.push(SpaceOperation {
-            result: None,
-            kind: end_field_write(&range, &end),
-        });
-        let sub = g
-            .push_op_var(
-                a,
-                OpKind::Call {
-                    target: string_index_call_target(),
-                    args: crate::model::call_args(vec![slice, range.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        let (b, _b_args) = g.create_block_with_arg_vars(1);
-        g.set_return(b, None);
-        g.set_goto(a, b, vec![sub]);
-
-        let site = SliceIndexRangeToSite {
-            range_result: range,
-            end,
-        };
-        assert_rangeto_rewrite(&mut g, site);
     }
 
     /// Residual `String::index` with a `RangeFrom` is `getslice(start, None)`
@@ -3648,19 +3419,10 @@ mod tests {
             a,
             OpKind::FieldRead {
                 base: range.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "start".to_string(),
-                    owner_root: Some("core::ops::range::RangeFrom".to_string()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "start",
+                    Some("core::ops::range::RangeFrom".to_string()),
+                ),
                 ty: ValueType::Int,
                 pure: true,
             },

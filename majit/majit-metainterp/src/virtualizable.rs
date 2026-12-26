@@ -3542,26 +3542,32 @@ mod tests {
         }
     }
 
+    /// An active frame word is passed to the callback and cleared.
     #[test]
-    fn test_force_now_active_jit() {
+    fn active_jit_token_is_forced_and_cleared() {
         let _test_gil = crate::test_gil();
-        // force_now with active JIT frame pointer — calls force_fn, verifies token cleared
-        let info = VirtualizableInfo::new(0);
-        let mut obj = vec![0u8; 8];
-        let obj_ptr = obj.as_mut_ptr();
-
-        unsafe {
-            *(obj_ptr as *mut u64) = 0xDEAD_BEEF;
-
-            let mut received = 0u64;
-            info.force_now(obj_ptr, |token| {
-                received = token;
-                // force_fn must clear the token
-                *(obj_ptr as *mut u64) = 0;
-            });
-
-            assert_eq!(received, 0xDEAD_BEEF);
-            assert_eq!(info.read_token(obj_ptr), VableToken::None);
+        for (name, token, use_clear) in [
+            ("force_now", 0xDEAD_BEEF_u64, false),
+            ("clear_vable_token", 0xCAFE_BABE, true),
+        ] {
+            let info = VirtualizableInfo::new(0);
+            let mut obj = vec![0u8; 8];
+            let obj_ptr = obj.as_mut_ptr();
+            unsafe {
+                *(obj_ptr as *mut u64) = token;
+                let mut received = 0u64;
+                let force = |got| {
+                    received = got;
+                    *(obj_ptr as *mut u64) = 0;
+                };
+                if use_clear {
+                    info.clear_vable_token(obj_ptr, force);
+                } else {
+                    info.force_now(obj_ptr, force);
+                }
+                assert_eq!(received, token, "{name}");
+                assert_eq!(info.read_token(obj_ptr), VableToken::None, "{name}");
+            }
         }
     }
 
@@ -3582,27 +3588,6 @@ mod tests {
             });
 
             assert_eq!(received, Some(0));
-            assert_eq!(info.read_token(obj_ptr), VableToken::None);
-        }
-    }
-
-    #[test]
-    fn test_clear_vable_token_forces_active_jit_token() {
-        let _test_gil = crate::test_gil();
-        let info = VirtualizableInfo::new(0);
-        let mut obj = vec![0u8; 8];
-        let obj_ptr = obj.as_mut_ptr();
-
-        unsafe {
-            *(obj_ptr as *mut u64) = 0xCAFE_BABE;
-
-            let mut received = 0u64;
-            info.clear_vable_token(obj_ptr, |token| {
-                received = token;
-                *(obj_ptr as *mut u64) = 0;
-            });
-
-            assert_eq!(received, 0xCAFE_BABE);
             assert_eq!(info.read_token(obj_ptr), VableToken::None);
         }
     }

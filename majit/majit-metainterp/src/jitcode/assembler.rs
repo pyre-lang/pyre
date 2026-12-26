@@ -8908,42 +8908,23 @@ mod tests {
         assert!(live_f.is_empty());
     }
 
+    /// Canonical slots follow the ref and int scalar bases.
     #[test]
-    fn state_field_canonical_slots_ref_scalars_populate_live_r() {
-        let _test_gil = crate::test_gil();
-        // 2 int scalars + 2 ref scalars at base 0: live_i = [0,1] (int
-        // bank), live_r = [0,1] (ref bank), live_f empty.
-        let (live_i, live_r, live_f) =
-            super::live_slots_for_state_field_jit(2, &[], 0, 2, 0, 0, 0, 0);
-        assert_eq!(live_i, vec![0u8, 1]);
-        assert_eq!(live_r, vec![0u8, 1]);
-        assert!(live_f.is_empty());
-    }
-
-    #[test]
-    fn state_field_canonical_slots_ref_scalars_offset_by_base() {
-        let _test_gil = crate::test_gil();
-        // ref_scalar_base shifts the ref bank past the dispatch JitCode's
-        // ref arguments (program at r0): 2 ref scalars at base 1 occupy
-        // r1..r3 while the int bank stays 0-based.
-        let (live_i, live_r, live_f) =
-            super::live_slots_for_state_field_jit(2, &[], 0, 2, 1, 0, 0, 0);
-        assert_eq!(live_i, vec![0u8, 1]);
-        assert_eq!(live_r, vec![1u8, 2]);
-        assert!(live_f.is_empty());
-    }
-
-    #[test]
-    fn state_field_canonical_slots_int_scalars_offset_by_base() {
-        let _test_gil = crate::test_gil();
-        // int_scalar_base shifts the int bank past the dispatch JitCode's
-        // int arguments (pc at i0): 2 int scalars at base 1 occupy
-        // i1..i3 while the ref bank stays at its own base.
-        let (live_i, live_r, live_f) =
-            super::live_slots_for_state_field_jit(2, &[], 0, 2, 1, 0, 0, 1);
-        assert_eq!(live_i, vec![1u8, 2]);
-        assert_eq!(live_r, vec![1u8, 2]);
-        assert!(live_f.is_empty());
+    fn state_field_canonical_slots_follow_scalar_bases() {
+        for (name, ref_base, int_base, live_i, live_r) in [
+            ("ref_scalars", 0usize, 0usize, 0u8, 0u8),
+            // Ref bank past program at r0.
+            ("ref_offset", 1, 0, 0, 1),
+            // Int bank past pc at i0.
+            ("int_offset", 1, 1, 1, 1),
+        ] {
+            let _test_gil = crate::test_gil();
+            let (got_i, got_r, got_f) =
+                super::live_slots_for_state_field_jit(2, &[], 0, 2, ref_base, 0, 0, int_base);
+            assert_eq!(got_i, vec![live_i, live_i + 1], "{name}");
+            assert_eq!(got_r, vec![live_r, live_r + 1], "{name}");
+            assert!(got_f.is_empty(), "{name}");
+        }
     }
 
     #[test]
@@ -9089,33 +9070,21 @@ mod tests {
         assert_eq!(off, 0);
     }
 
-    #[test]
-    fn ref_return_const_encodes_constant_in_ref_window() {
+    fn check_const_ref_operand(name: &str, emit: fn(&mut JitCodeBuilder, i64), value: i64) {
         let _test_gil = crate::test_gil();
-        // `flatten.py make_return` emits `ref_return getcolor(v)`
-        // where `getcolor` (`flatten.py`) passes a Constant
-        // through unchanged; `assembler.py emit_const` encodes it
-        // as the high register-index byte `num_regs_r + pool_idx`.  With
-        // no ref registers touched, `num_regs_r == 0` and the first const
-        // lands at pool slot 0, so the operand byte is 0.
         let mut builder = JitCodeBuilder::new();
-        builder.ref_return_const(0x1234);
+        emit(&mut builder, value);
         let jitcode = builder.finish();
-        let opcode = jitcode::insn_byte("ref_return/r");
-        assert_eq!(jitcode.code, vec![opcode, 0]);
+        assert_eq!(jitcode.code, vec![jitcode::insn_byte(name), 0], "{name}");
     }
 
+    /// A constant ref operand encodes at pool slot 0.
+    /// `flatten.py` `make_return` / `make_exception_link` and `assembler.py`
+    /// `emit_const`: the operand byte is `num_regs_r + pool_idx`.
     #[test]
-    fn emit_raise_const_encodes_constant_in_ref_window() {
-        let _test_gil = crate::test_gil();
-        // `make_exception_link` / `make_return` reraise paths emit
-        // `raise getcolor(exc_value)` with a Constant exception instance;
-        // the operand byte resolves to `num_regs_r + pool_idx` (0 here).
-        let mut builder = JitCodeBuilder::new();
-        builder.emit_raise_const(0x5678);
-        let jitcode = builder.finish();
-        let opcode = jitcode::insn_byte("raise/r");
-        assert_eq!(jitcode.code, vec![opcode, 0]);
+    fn const_ref_operand_encodes_at_pool_slot_zero() {
+        check_const_ref_operand("ref_return/r", JitCodeBuilder::ref_return_const, 0x1234);
+        check_const_ref_operand("raise/r", JitCodeBuilder::emit_raise_const, 0x5678);
     }
 
     #[test]

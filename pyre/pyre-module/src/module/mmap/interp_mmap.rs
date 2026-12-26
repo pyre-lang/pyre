@@ -260,7 +260,7 @@ struct NativeMMap {
     /// writable resolves to the same `AccessMode::Read` as a shared one.
     /// `resize` needs the bit to reject expanding a shared anonymous mapping.
     /// `set_name` reads `MAP_ANONYMOUS` from the same word.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     flags: libc::c_int,
     /// `rmmap.py:953-970` — the file handle the object duplicated at
     /// construction, or `INVALID_HANDLE` for a mapping backed by no file of
@@ -2566,6 +2566,7 @@ fn mmap_construct(
                 len: length,
             })),
             fd: stored_fd,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             flags,
             trackfd,
         },

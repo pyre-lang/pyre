@@ -5736,10 +5736,6 @@ impl crate::translator::rtyper::rpbc::IndirectCallFamilies for StoreIndirectFami
         impls_for_family_key(self.trait_method_impls, self.fnptr_field_impls, key)
     }
 
-    fn all_impls_for_indirect(&self, trait_root: &str, method_name: &str) -> Vec<CallPath> {
-        impls_for_indirect(self.trait_method_impls, trait_root, method_name)
-    }
-
     fn builtin_wrapper_indirect_graphs(&self) -> &[CallPath] {
         self.builtin_wrappers
     }
@@ -14563,6 +14559,7 @@ impl CallControl {
 
     /// DirectCall whose callee graph itself DirectCalls a closure-body
     /// FunDecl (`FunctionDesc.cachedgraph` of a `f()` wrapper).
+    #[cfg(test)]
     pub(crate) fn callee_direct_calls_closure_body(&self, target: &CallTarget) -> bool {
         self.direct_callee_graph_path(target, None)
             .and_then(|path| self.function_graphs.get(&path))
@@ -28765,68 +28762,85 @@ mod tests {
         assert!(descrs.is_empty(), "add_array publishes no descr");
     }
 
-    /// Dump `ArrayWrite` of `Vec<u8>` with Raw `_gckind` reconstructs
-    /// `rust_vec_item_array(Char)` (`rffi.CArray`). `consider_array`
-    /// (`effectinfo.py`) is false for that raw ARRAY, so `add_array`
-    /// publishes no descr.
+    /// Dump `ArrayWrite` of `Vec<u8>` / `Vec<char>` with Raw `_gckind`
+    /// reconstructs `rust_vec_item_array(Char|UniChar)` (`rffi.CArray`).
+    /// `consider_array` (`effectinfo.py`) is false for that raw ARRAY, so
+    /// `add_array` publishes no descr.
     #[test]
-    fn readwrite_dump_vec_u8_matches_rust_vec_item_array_and_is_not_considered() {
+    fn readwrite_dump_vec_matches_rust_vec_item_array_and_is_not_considered() {
         use crate::codewriter::jtransform::rust_vec_item_array;
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        let expected = rust_vec_item_array(&LowLevelType::Char);
-        let mut g = FunctionGraph::new("vec_u8_setitem");
-        let start = g.startblock;
-        let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        g.push_inputarg_var(start, base.clone());
-        g.push_inputarg_var(start, index.clone());
-        g.push_inputarg_var(start, value.clone());
-        g.push_op_var(
-            start,
-            OpKind::ArrayWrite {
-                base,
-                index,
-                value: LinkArg::Value(value),
-                item_ty: ValueType::Unsigned,
-                array_type_id: Some("Vec<u8>".to_string()),
-                array: None,
-                nolength: true,
-                gckind: crate::model::ArrayGcKind::Raw,
-            },
-            false,
-        );
-        g.set_return(start, None);
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["vec_u8_setitem"]);
-        cc.register_function_graph(path.clone(), g);
-        let effects = cc.analyze_readwrite(
-            &path,
-            &mut ReadWriteTracker::new(),
-            &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
-        );
-        let ReadWriteEffects::Set(set) = &effects else {
-            panic!("dump Vec<u8> ArrayWrite is not top");
-        };
-        assert_eq!(set.len(), 1);
-        let (key, operand) = set.first().unwrap();
-        assert_eq!(key.tag, RwTag::Array);
-        assert!(
-            matches!(
-                &**operand,
-                RwOperand::Array {
-                    array: Some(arr),
-                    consider: false,
-                    ..
-                } if arr == &expected
+        for (name, elem, graph_name, item_ty, array_type_id) in [
+            (
+                "u8",
+                LowLevelType::Char,
+                "vec_u8_setitem",
+                ValueType::Unsigned,
+                "Vec<u8>",
             ),
-            "dump Vec<u8> is rust_vec_item_array(Char) and not consider_array, got {operand:?}"
-        );
-        let mut indices = Vec::new();
-        let mut descrs = Vec::new();
-        add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
-        assert!(indices.is_empty(), "add_array publishes no index");
-        assert!(descrs.is_empty(), "add_array publishes no descr");
+            (
+                "char",
+                LowLevelType::UniChar,
+                "vec_char_setitem",
+                ValueType::Int,
+                "Vec<char>",
+            ),
+        ] {
+            let expected = rust_vec_item_array(&elem);
+            let mut g = FunctionGraph::new(graph_name);
+            let start = g.startblock;
+            let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            g.push_inputarg_var(start, base.clone());
+            g.push_inputarg_var(start, index.clone());
+            g.push_inputarg_var(start, value.clone());
+            g.push_op_var(
+                start,
+                OpKind::ArrayWrite {
+                    base,
+                    index,
+                    value: LinkArg::Value(value),
+                    item_ty,
+                    array_type_id: Some(array_type_id.to_string()),
+                    array: None,
+                    nolength: true,
+                    gckind: crate::model::ArrayGcKind::Raw,
+                },
+                false,
+            );
+            g.set_return(start, None);
+            let mut cc = CallControl::new();
+            let path = CallPath::from_segments([graph_name]);
+            cc.register_function_graph(path.clone(), g);
+            let effects = cc.analyze_readwrite(
+                &path,
+                &mut ReadWriteTracker::new(),
+                &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
+            );
+            let ReadWriteEffects::Set(set) = &effects else {
+                panic!("{name}: dump ArrayWrite is not top");
+            };
+            assert_eq!(set.len(), 1, "{name}");
+            let (key, operand) = set.first().unwrap();
+            assert_eq!(key.tag, RwTag::Array, "{name}");
+            assert!(
+                matches!(
+                    &**operand,
+                    RwOperand::Array {
+                        array: Some(arr),
+                        consider: false,
+                        ..
+                    } if arr == &expected
+                ),
+                "{name}: dump is rust_vec_item_array and not consider_array, got {operand:?}"
+            );
+            let mut indices = Vec::new();
+            let mut descrs = Vec::new();
+            add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
+            assert!(indices.is_empty(), "{name}: add_array publishes no index");
+            assert!(descrs.is_empty(), "{name}: add_array publishes no descr");
+        }
     }
 
     /// Legacy dump `GcArray<i64>` write is still `consider_array` and
@@ -29019,70 +29033,6 @@ mod tests {
                 || raw_ad.cache_key() == expected_ad.cache_key(),
             "Raw dump Vec<char> must share rust_vec_item_array(UniChar) descr"
         );
-    }
-
-    /// Dump `ArrayWrite` of `Vec<char>` with Raw `_gckind` reconstructs
-    /// `rust_vec_item_array(UniChar)` (`rffi.CArray`). `consider_array`
-    /// (`effectinfo.py`) is false for that raw ARRAY, so `add_array`
-    /// publishes no descr.
-    #[test]
-    fn readwrite_dump_vec_char_matches_rust_vec_item_array_and_is_not_considered() {
-        use crate::codewriter::jtransform::rust_vec_item_array;
-        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        let expected = rust_vec_item_array(&LowLevelType::UniChar);
-        let mut g = FunctionGraph::new("vec_char_setitem");
-        let start = g.startblock;
-        let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-        g.push_inputarg_var(start, base.clone());
-        g.push_inputarg_var(start, index.clone());
-        g.push_inputarg_var(start, value.clone());
-        g.push_op_var(
-            start,
-            OpKind::ArrayWrite {
-                base,
-                index,
-                value: LinkArg::Value(value),
-                item_ty: ValueType::Int,
-                array_type_id: Some("Vec<char>".to_string()),
-                array: None,
-                nolength: true,
-                gckind: crate::model::ArrayGcKind::Raw,
-            },
-            false,
-        );
-        g.set_return(start, None);
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["vec_char_setitem"]);
-        cc.register_function_graph(path.clone(), g);
-        let effects = cc.analyze_readwrite(
-            &path,
-            &mut ReadWriteTracker::new(),
-            &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
-        );
-        let ReadWriteEffects::Set(set) = &effects else {
-            panic!("dump Vec<char> ArrayWrite is not top");
-        };
-        assert_eq!(set.len(), 1);
-        let (key, operand) = set.first().unwrap();
-        assert_eq!(key.tag, RwTag::Array);
-        assert!(
-            matches!(
-                &**operand,
-                RwOperand::Array {
-                    array: Some(arr),
-                    consider: false,
-                    ..
-                } if arr == &expected
-            ),
-            "dump Vec<char> is rust_vec_item_array(UniChar) and not consider_array, got {operand:?}"
-        );
-        let mut indices = Vec::new();
-        let mut descrs = Vec::new();
-        add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
-        assert!(indices.is_empty(), "add_array publishes no index");
-        assert!(descrs.is_empty(), "add_array publishes no descr");
     }
 
     /// `cpu.arraydescrof(ARRAY)` / `get_array_descr(gccache, ARRAY)`:
@@ -32662,12 +32612,7 @@ mod tests {
             .operations
             .push(SpaceOperation {
                 result: Some(ip),
-                kind: OpKind::Input {
-                    name: "arg".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("arg", ValueType::Ref(None)),
             });
         cc.register_function_graph(inner_path.clone(), inner);
         cc.register_function_graph(
@@ -37420,12 +37365,7 @@ mod tests {
         graph.push_inputarg_var(entry, flag.clone());
         graph.push_op_with_result_var(
             entry,
-            OpKind::Input {
-                name: "is_being_profiled".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("is_being_profiled", ValueType::Int),
             flag.clone(),
         );
         crate::model::FunctionGraph::set_concretetype_of_inline(
@@ -37479,12 +37419,7 @@ mod tests {
         graph.push_inputarg_var(entry, flag.clone());
         graph.push_op_with_result_var(
             entry,
-            OpKind::Input {
-                name: "is_being_profiled".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("is_being_profiled", ValueType::Int),
             flag.clone(),
         );
         let types = graph_non_void_arg_types(&graph, &HashSet::new());
@@ -37535,16 +37470,7 @@ mod tests {
         let mut graph = FunctionGraph::new("takes_int");
         let arg = graph.alloc_value_var();
         graph.push_inputarg_var(graph.startblock, arg.clone());
-        graph.push_op_with_result_var(
-            graph.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            arg,
-        );
+        graph.push_op_with_result_var(graph.startblock, OpKind::input("n", ValueType::Int), arg);
         graph.set_return(graph.startblock, None);
         cc.register_function_graph(path, graph.with_return_type("i64"));
         let mut cache = AnalysisCache::default();
@@ -38290,12 +38216,7 @@ mod tests {
             graph.push_inputarg_var(graph.startblock, arg.clone());
             graph.push_op_with_result_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: name.to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input(name, ValueType::Ref(None)),
                 arg,
             );
         }
@@ -38333,12 +38254,7 @@ mod tests {
                 graph.push_inputarg_var(graph.startblock, arg.clone());
                 graph.push_op_with_result_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: name.to_string(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input(name, ValueType::Ref(None)),
                     arg,
                 );
             }
@@ -38380,12 +38296,7 @@ mod tests {
                 header.push_inputarg_var(header.startblock, arg.clone());
                 header.push_op_with_result_var(
                     header.startblock,
-                    OpKind::Input {
-                        name: name.to_string(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input(name, ValueType::Ref(None)),
                     arg,
                 );
             }
@@ -38428,16 +38339,7 @@ mod tests {
             (value, "value", ValueType::Ref(None)),
         ] {
             callee.push_inputarg_var(callee.startblock, var.clone());
-            callee.push_op_with_result_var(
-                callee.startblock,
-                OpKind::Input {
-                    name: name.to_string(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
-                var,
-            );
+            callee.push_op_with_result_var(callee.startblock, OpKind::input(name, ty), var);
         }
         cc.register_function_graph(path, callee);
 
@@ -38465,12 +38367,7 @@ mod tests {
         callee.push_inputarg_var(callee.startblock, formal.clone());
         callee.push_op_with_result_var(
             callee.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("n", ValueType::Int),
             formal,
         );
         cc.register_function_graph(path, callee);
@@ -38520,12 +38417,7 @@ mod tests {
         callee.push_inputarg_var(callee.startblock, formal.clone());
         callee.push_op_with_result_var(
             callee.startblock,
-            OpKind::Input {
-                name: "self".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("self", ValueType::Ref(None)),
             formal.clone(),
         );
         callee.set_return(callee.startblock, Some(formal));
@@ -38643,16 +38535,7 @@ mod tests {
         let mut graph = FunctionGraph::new("takes_int");
         let arg = graph.alloc_value_var();
         graph.push_inputarg_var(graph.startblock, arg.clone());
-        graph.push_op_with_result_var(
-            graph.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            arg,
-        );
+        graph.push_op_with_result_var(graph.startblock, OpKind::input("n", ValueType::Int), arg);
         graph.set_return(graph.startblock, None);
         cc.register_function_graph(path, graph);
 
@@ -38727,12 +38610,7 @@ mod tests {
     fn a_seed_with_an_escaping_field_address_is_reported() {
         let mut graph = FunctionGraph::new("seed");
         let entry = graph.startblock;
-        let input = OpKind::Input {
-            name: "element".into(),
-            ty: ValueType::Ref(None),
-            class_root: None,
-            param: None,
-        };
+        let input = OpKind::input("element", ValueType::Ref(None));
         let base = graph.push_op_var(entry, input, true).unwrap();
         let expose = OpKind::InteriorPtrExpose {
             base,
@@ -38761,12 +38639,7 @@ mod tests {
     fn a_callee_with_a_refused_operation_is_residual_with_a_bound_fnaddr() {
         let base_and_value = |graph: &mut FunctionGraph| {
             ["base", "value"].map(|name| {
-                let input = OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                };
+                let input = OpKind::input(name, ValueType::Ref(None));
                 graph.push_op_var(graph.startblock, input, true).unwrap()
             })
         };
@@ -41087,57 +40960,57 @@ mod tests {
     }
 
     #[test]
-    fn test_getcalldescr_elidable() {
-        // An elidable function that cannot raise → ElidableCannotRaise.
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["pure_lookup"]);
-        register_int_result_graph(&mut cc, path.clone(), simple_graph("pure_lookup"));
-        cc.mark_elidable(path);
-        cc.find_all_graphs_for_tests();
+    fn test_getcalldescr_elidable_and_loopinvariant_effects() {
+        let cases: [(
+            &str,
+            &str,
+            fn(&str) -> FunctionGraph,
+            fn(&mut CallControl, CallPath),
+            ExtraEffect,
+        ); 3] = [
+            (
+                "elidable",
+                "pure_lookup",
+                simple_graph,
+                CallControl::mark_elidable,
+                ExtraEffect::ElidableCannotRaise, // cannot raise
+            ),
+            (
+                "elidable_can_raise",
+                "elidable_raiser",
+                raising_graph,
+                CallControl::mark_elidable,
+                ExtraEffect::ElidableCanRaise, // CAN raise
+            ),
+            (
+                "loopinvariant",
+                "get_config",
+                simple_graph,
+                CallControl::mark_loopinvariant,
+                ExtraEffect::LoopInvariant,
+            ),
+        ];
+        for (name, path_seg, build, mark, expected) in cases {
+            let mut cc = CallControl::new();
+            let path = CallPath::from_segments([path_seg]);
+            register_int_result_graph(&mut cc, path.clone(), build(path_seg));
+            mark(&mut cc, path);
+            cc.find_all_graphs_for_tests();
 
-        let target = CallTarget::function_path(["pure_lookup"]);
-        let mut cache = AnalysisCache::default();
-        let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
-            Vec::new(),
-            Type::Int,
-            OopSpecIndex::None,
-            None,
-            &mut cache,
-            None,
-            None,
-        );
-        assert_eq!(
-            descriptor.extra_info.extraeffect,
-            ExtraEffect::ElidableCannotRaise
-        );
-    }
-
-    #[test]
-    fn test_getcalldescr_elidable_can_raise() {
-        // An elidable function that CAN raise → ElidableCanRaise.
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["elidable_raiser"]);
-        register_int_result_graph(&mut cc, path.clone(), raising_graph("elidable_raiser"));
-        cc.mark_elidable(path);
-        cc.find_all_graphs_for_tests();
-
-        let target = CallTarget::function_path(["elidable_raiser"]);
-        let mut cache = AnalysisCache::default();
-        let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
-            Vec::new(),
-            Type::Int,
-            OopSpecIndex::None,
-            None,
-            &mut cache,
-            None,
-            None,
-        );
-        assert_eq!(
-            descriptor.extra_info.extraeffect,
-            ExtraEffect::ElidableCanRaise
-        );
+            let target = CallTarget::function_path([path_seg]);
+            let mut cache = AnalysisCache::default();
+            let descriptor = cc.getcalldescr(
+                &direct_call_op(target.clone()),
+                Vec::new(),
+                Type::Int,
+                OopSpecIndex::None,
+                None,
+                &mut cache,
+                None,
+                None,
+            );
+            assert_eq!(descriptor.extra_info.extraeffect, expected, "{name}");
+        }
     }
 
     /// `getcalldescr` (`call.py`) derives extraeffect from the callee:
@@ -41215,33 +41088,6 @@ mod tests {
     }
 
     #[test]
-    fn test_getcalldescr_loopinvariant() {
-        // A loop-invariant function → LoopInvariant.
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["get_config"]);
-        register_int_result_graph(&mut cc, path.clone(), simple_graph("get_config"));
-        cc.mark_loopinvariant(path);
-        cc.find_all_graphs_for_tests();
-
-        let target = CallTarget::function_path(["get_config"]);
-        let mut cache = AnalysisCache::default();
-        let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
-            Vec::new(),
-            Type::Int,
-            OopSpecIndex::None,
-            None,
-            &mut cache,
-            None,
-            None,
-        );
-        assert_eq!(
-            descriptor.extra_info.extraeffect,
-            ExtraEffect::LoopInvariant
-        );
-    }
-
-    #[test]
     fn test_getcalldescr_forces_virtualizable() {
         // A function with VableForce → ForcesVirtualOrVirtualizable.
         let mut cc = CallControl::new();
@@ -41250,12 +41096,7 @@ mod tests {
         graph.push_inputarg_var(graph.startblock, frame_var.clone());
         graph.push_op_with_result_var(
             graph.startblock,
-            OpKind::Input {
-                name: "frame".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("frame", ValueType::Ref(None)),
             frame_var.clone(),
         );
         graph.push_op_var(
@@ -46988,12 +46829,7 @@ mod tests {
             callee.push_inputarg_var(callee.startblock, base.clone());
             callee.push_op_with_result_var(
                 callee.startblock,
-                OpKind::Input {
-                    name: "base".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("base", ValueType::Ref(None)),
                 base.clone(),
             );
             callee.push_op_var(
@@ -49734,105 +49570,65 @@ mod tests {
         assert_eq!(converted_raise("fq", graph), CanRaise::No);
     }
 
-    /// `canraise.py analyze_simple_operation`: `gc_id` is `canmallocgc` so
-    /// `canraise=(MemoryError,)`; `do_ignore_memory_error` suppresses it.
-    #[test]
-    fn effect_graph_gc_id_raises_only_memoryerror() {
-        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
-        use crate::translator::rtyper::rtyper::variable_with_lltype;
-        let ptr = variable_with_lltype("p", GCREF.clone());
-        let result = variable_with_lltype("id", LowLevelType::Signed);
-        let graph = rtyped_one_op(
-            "gid",
-            "gc_id",
-            vec![crate::flowspace::model::Hlvalue::Variable(ptr)],
-            result,
-        );
-        let converted = effect_graph_from_rtyped_helper(&graph);
-        assert!(
-            converted.iter_block_ops().any(|(_, op)| matches!(
-                &op.kind,
-                OpKind::LoweredBlackholeOp { opname, .. } if opname == "gc_id"
-            )),
-            "gc_id stays a simple llop: {:?}",
-            converted
-                .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["gid"]);
-        cc.register_function_graph(path.clone(), converted);
-        assert_eq!(
-            cc._canraise(
-                &CallTarget::function_path(["gid"]),
-                &mut AnalysisCache::default()
-            ),
-            CanRaise::MemoryErrorOnly
-        );
-        assert!(cc.analyze_can_raise_impl(
-            &path,
-            &mut CallTracker::new(),
-            &mut new_analyzed_calls(),
-            false
-        ));
-        assert!(!cc.analyze_can_raise_impl(
-            &path,
-            &mut CallTracker::new(),
-            &mut new_analyzed_calls(),
-            true
-        ));
-    }
-
-    /// `canraise.py analyze_simple_operation`: `gc_identityhash` is
-    /// `canmallocgc` so `canraise=(MemoryError,)`; `do_ignore_memory_error`
+    /// `canraise.py analyze_simple_operation`: `gc_id` / `gc_identityhash`
+    /// is `canmallocgc` so `canraise=(MemoryError,)`; `do_ignore_memory_error`
     /// suppresses it.
     #[test]
-    fn effect_graph_gc_identityhash_raises_only_memoryerror() {
+    fn effect_graph_gc_id_ops_raise_only_memoryerror() {
         use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
         use crate::translator::rtyper::rtyper::variable_with_lltype;
-        let ptr = variable_with_lltype("p", GCREF.clone());
-        let result = variable_with_lltype("h", LowLevelType::Signed);
-        let graph = rtyped_one_op(
-            "gih",
-            "gc_identityhash",
-            vec![crate::flowspace::model::Hlvalue::Variable(ptr)],
-            result,
-        );
-        let converted = effect_graph_from_rtyped_helper(&graph);
-        assert!(
-            converted.iter_block_ops().any(|(_, op)| matches!(
-                &op.kind,
-                OpKind::LoweredBlackholeOp { opname, .. } if opname == "gc_identityhash"
-            )),
-            "gc_identityhash stays a simple llop: {:?}",
-            converted
-                .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["gih"]);
-        cc.register_function_graph(path.clone(), converted);
-        assert_eq!(
-            cc._canraise(
-                &CallTarget::function_path(["gih"]),
-                &mut AnalysisCache::default()
-            ),
-            CanRaise::MemoryErrorOnly
-        );
-        assert!(cc.analyze_can_raise_impl(
-            &path,
-            &mut CallTracker::new(),
-            &mut new_analyzed_calls(),
-            false
-        ));
-        assert!(!cc.analyze_can_raise_impl(
-            &path,
-            &mut CallTracker::new(),
-            &mut new_analyzed_calls(),
-            true
-        ));
+        for (name, opname, result_name) in [("gid", "gc_id", "id"), ("gih", "gc_identityhash", "h")]
+        {
+            let ptr = variable_with_lltype("p", GCREF.clone());
+            let result = variable_with_lltype(result_name, LowLevelType::Signed);
+            let graph = rtyped_one_op(
+                name,
+                opname,
+                vec![crate::flowspace::model::Hlvalue::Variable(ptr)],
+                result,
+            );
+            let converted = effect_graph_from_rtyped_helper(&graph);
+            assert!(
+                converted.iter_block_ops().any(|(_, op)| matches!(
+                    &op.kind,
+                    OpKind::LoweredBlackholeOp { opname: got, .. } if got == opname
+                )),
+                "{opname} stays a simple llop: {:?}",
+                converted
+                    .iter_block_ops()
+                    .map(|(_, op)| format!("{:?}", op.kind))
+                    .collect::<Vec<_>>()
+            );
+            let mut cc = CallControl::new();
+            let path = CallPath::from_segments([name]);
+            cc.register_function_graph(path.clone(), converted);
+            assert_eq!(
+                cc._canraise(
+                    &CallTarget::function_path([name]),
+                    &mut AnalysisCache::default()
+                ),
+                CanRaise::MemoryErrorOnly,
+                "{opname}"
+            );
+            assert!(
+                cc.analyze_can_raise_impl(
+                    &path,
+                    &mut CallTracker::new(),
+                    &mut new_analyzed_calls(),
+                    false
+                ),
+                "{opname}"
+            );
+            assert!(
+                !cc.analyze_can_raise_impl(
+                    &path,
+                    &mut CallTracker::new(),
+                    &mut new_analyzed_calls(),
+                    true
+                ),
+                "{opname}"
+            );
+        }
     }
 
     /// `jtransform.py rewrite_op_malloc_varsize` takes `ARRAY.OF` for the
@@ -50170,78 +49966,44 @@ mod tests {
         );
     }
 
-    /// `lloperation.py`: `raw_memcopy` is `LLOp(revdb_protect=True)`;
-    /// generic llops keep the original argument list (`SpaceOperation.args`).
+    /// `lloperation.py`: `raw_memcopy` / `raw_memmove` is
+    /// `LLOp(revdb_protect=True)`; generic llops keep the original argument
+    /// list (`SpaceOperation.args`).
     #[test]
-    fn effect_graph_raw_memcopy_keeps_opname() {
+    fn effect_graph_raw_memcopy_ops_keep_opname() {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
         use crate::translator::rtyper::rtyper::variable_with_lltype;
-        let src = variable_with_lltype("src", LowLevelType::Address);
-        let dest = variable_with_lltype("dst", LowLevelType::Address);
-        let n = variable_with_lltype("n", LowLevelType::Signed);
-        let result = variable_with_lltype("v", LowLevelType::Void);
-        let args = vec![
-            crate::flowspace::model::Hlvalue::Variable(src),
-            crate::flowspace::model::Hlvalue::Variable(dest),
-            crate::flowspace::model::Hlvalue::Variable(n),
-        ];
-        let graph = rtyped_one_op("rmc", "raw_memcopy", args.clone(), result);
-        let converted = effect_graph_from_rtyped_helper(&graph);
-        let got = converted
-            .iter_block_ops()
-            .find_map(|(_, op)| match &op.kind {
-                OpKind::LoweredBlackholeOp { opname, args } if opname == "raw_memcopy" => {
-                    Some(args.clone())
-                }
-                _ => None,
-            });
-        assert_eq!(
-            got,
-            Some(args.iter().map(effect_linkarg).collect()),
-            "raw_memcopy: {:?}",
-            converted
+        for (name, opname) in [("rmc", "raw_memcopy"), ("rmm", "raw_memmove")] {
+            let src = variable_with_lltype("src", LowLevelType::Address);
+            let dest = variable_with_lltype("dst", LowLevelType::Address);
+            let n = variable_with_lltype("n", LowLevelType::Signed);
+            let result = variable_with_lltype("v", LowLevelType::Void);
+            let args = vec![
+                crate::flowspace::model::Hlvalue::Variable(src),
+                crate::flowspace::model::Hlvalue::Variable(dest),
+                crate::flowspace::model::Hlvalue::Variable(n),
+            ];
+            let graph = rtyped_one_op(name, opname, args.clone(), result);
+            let converted = effect_graph_from_rtyped_helper(&graph);
+            let got = converted
                 .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(converted_raise("rmc", graph), CanRaise::No);
-    }
-
-    /// `lloperation.py`: `raw_memmove` is `LLOp(revdb_protect=True)`;
-    /// generic llops keep the original argument list (`SpaceOperation.args`).
-    #[test]
-    fn effect_graph_raw_memmove_keeps_opname() {
-        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        use crate::translator::rtyper::rtyper::variable_with_lltype;
-        let src = variable_with_lltype("src", LowLevelType::Address);
-        let dest = variable_with_lltype("dst", LowLevelType::Address);
-        let n = variable_with_lltype("n", LowLevelType::Signed);
-        let result = variable_with_lltype("v", LowLevelType::Void);
-        let args = vec![
-            crate::flowspace::model::Hlvalue::Variable(src),
-            crate::flowspace::model::Hlvalue::Variable(dest),
-            crate::flowspace::model::Hlvalue::Variable(n),
-        ];
-        let graph = rtyped_one_op("rmm", "raw_memmove", args.clone(), result);
-        let converted = effect_graph_from_rtyped_helper(&graph);
-        let got = converted
-            .iter_block_ops()
-            .find_map(|(_, op)| match &op.kind {
-                OpKind::LoweredBlackholeOp { opname, args } if opname == "raw_memmove" => {
-                    Some(args.clone())
-                }
-                _ => None,
-            });
-        assert_eq!(
-            got,
-            Some(args.iter().map(effect_linkarg).collect()),
-            "raw_memmove: {:?}",
-            converted
-                .iter_block_ops()
-                .map(|(_, op)| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(converted_raise("rmm", graph), CanRaise::No);
+                .find_map(|(_, op)| match &op.kind {
+                    OpKind::LoweredBlackholeOp { opname: got, args } if got == opname => {
+                        Some(args.clone())
+                    }
+                    _ => None,
+                });
+            assert_eq!(
+                got,
+                Some(args.iter().map(effect_linkarg).collect()),
+                "{opname}: {:?}",
+                converted
+                    .iter_block_ops()
+                    .map(|(_, op)| format!("{:?}", op.kind))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(converted_raise(name, graph), CanRaise::No, "{opname}");
+        }
     }
 
     /// `lloperation.py`: `gc_writebarrier_before_move` is a void llop;

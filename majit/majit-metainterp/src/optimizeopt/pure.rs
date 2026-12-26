@@ -2195,76 +2195,77 @@ mod tests {
         );
     }
 
+    /// A duplicate pure op is removed, including a commutative argument swap.
+    /// Different args, a non-commutative swap, or a different opcode stays.
     #[test]
-    fn test_cse_different_args_not_eliminated() {
-        // i2 = int_add(i0, i1)
-        // i3 = int_add(i0, i2)  <- different args, should NOT be eliminated
-        let (result, _arena) = run_pure(
-            3,
-            &[
-                op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(2)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 2);
-    }
-
-    #[test]
-    fn test_cse_commutative() {
-        // i2 = int_add(i0, i1)
-        // i3 = int_add(i1, i0)  <- commutative, should be eliminated
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntAdd, &[Arg::In(1), Arg::In(0)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 1);
-    }
-
-    #[test]
-    fn test_cse_non_commutative() {
-        // i2 = int_sub(i0, i1)
-        // i3 = int_sub(i1, i0)  <- NOT commutative, should NOT be eliminated
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntSub, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntSub, &[Arg::In(1), Arg::In(0)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 2);
-    }
-
-    #[test]
-    fn test_cse_multiple_opcodes() {
-        // i2 = int_add(i0, i1)
-        // i3 = int_mul(i0, i1)  <- different opcode, should NOT be eliminated
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntAdd, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntMul, &[Arg::In(0), Arg::In(1)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 2);
+    fn cse_drops_a_duplicate_pure_op_and_keeps_a_distinct_one() {
+        for (name, ninputs, first, second, expected) in [
+            // int_add(i0, i1) then int_add(i0, i2).
+            (
+                "different_args",
+                3,
+                (OpCode::IntAdd, [0, 1]),
+                (OpCode::IntAdd, [0, 2]),
+                2,
+            ),
+            (
+                "commutative_add",
+                2,
+                (OpCode::IntAdd, [0, 1]),
+                (OpCode::IntAdd, [1, 0]),
+                1,
+            ),
+            (
+                "non_commutative_sub",
+                2,
+                (OpCode::IntSub, [0, 1]),
+                (OpCode::IntSub, [1, 0]),
+                2,
+            ),
+            (
+                "different_opcodes",
+                2,
+                (OpCode::IntAdd, [0, 1]),
+                (OpCode::IntMul, [0, 1]),
+                2,
+            ),
+            (
+                "commutative_xor",
+                2,
+                (OpCode::IntXor, [0, 1]),
+                (OpCode::IntXor, [1, 0]),
+                1,
+            ),
+            (
+                "commutative_and",
+                2,
+                (OpCode::IntAnd, [0, 1]),
+                (OpCode::IntAnd, [1, 0]),
+                1,
+            ),
+            // int_lt(i0, i1) repeated.
+            (
+                "same_comparison",
+                2,
+                (OpCode::IntLt, [0, 1]),
+                (OpCode::IntLt, [0, 1]),
+                1,
+            ),
+        ] {
+            let (op1, args1) = first;
+            let (op2, args2) = second;
+            let (result, _arena) = run_pure(
+                ninputs,
+                &[
+                    op_spec(op1, &[Arg::In(args1[0]), Arg::In(args1[1])]),
+                    op_spec(op2, &[Arg::In(args2[0]), Arg::In(args2[1])]),
+                ],
+                &mut majit_ir::ConstMap::default(),
+                &[],
+                false,
+            );
+            assert_eq!(result.len(), expected, "{name}");
+        }
     }
 
     #[test]
@@ -2762,56 +2763,6 @@ mod tests {
     }
 
     #[test]
-    fn test_commutative_xor() {
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntXor, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntXor, &[Arg::In(1), Arg::In(0)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 1);
-    }
-
-    #[test]
-    fn test_commutative_int_and() {
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntAnd, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntAnd, &[Arg::In(1), Arg::In(0)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 1);
-    }
-
-    #[test]
-    fn test_comparison_cse() {
-        // i2 = int_lt(i0, i1)
-        // i3 = int_lt(i0, i1)  <- should be eliminated
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntLt, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::IntLt, &[Arg::In(0), Arg::In(1)]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            false,
-        );
-
-        assert_eq!(result.len(), 1);
-    }
-
-    #[test]
     fn test_call_pure_f_n_demoted() {
         // CallPureF / CallF carry RPython `FloatOp.type = 'f'` parity
         // (resoperation.py). CallPureN / CallN are void-result —
@@ -3027,30 +2978,40 @@ mod tests {
         assert_eq!(result.len(), 1, "IntLt(3,5) should be constant-folded");
     }
 
+    /// A repeated pure op is removed together with the guard after the copy.
+    /// `int_add_ovf` is left once; `call_pure_i` leaves one `guard_no_exception`.
     #[test]
-    fn test_ovf_postponement_cse() {
-        // INT_ADD_OVF(a, b) + GUARD_NO_OVERFLOW
-        // then same INT_ADD_OVF(a, b) + GUARD_NO_OVERFLOW → CSE'd away
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::IntAddOvf, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::GuardNoOverflow, &[]),
-                op_spec(OpCode::IntAddOvf, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::GuardNoOverflow, &[]),
-                op_spec(OpCode::Finish, &[]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            true,
-        );
-
-        // First pair stays, second pair CSE'd → 3 ops total
-        let ovf_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::IntAddOvf)
-            .count();
-        assert_eq!(ovf_count, 1, "duplicate OVF should be CSE'd");
+    fn duplicate_pure_op_and_its_following_guard_are_eliminated() {
+        for (name, pure_op, guard_op, counted) in [
+            (
+                "add_ovf",
+                OpCode::IntAddOvf,
+                OpCode::GuardNoOverflow,
+                OpCode::IntAddOvf,
+            ),
+            (
+                "call_pure",
+                OpCode::CallPureI,
+                OpCode::GuardNoException,
+                OpCode::GuardNoException,
+            ),
+        ] {
+            let (result, _arena) = run_pure(
+                2,
+                &[
+                    op_spec(pure_op, &[Arg::In(0), Arg::In(1)]),
+                    op_spec(guard_op, &[]),
+                    op_spec(pure_op, &[Arg::In(0), Arg::In(1)]),
+                    op_spec(guard_op, &[]),
+                    op_spec(OpCode::Finish, &[]),
+                ],
+                &mut majit_ir::ConstMap::default(),
+                &[],
+                true,
+            );
+            let count = result.iter().filter(|o| o.opcode == counted).count();
+            assert_eq!(count, 1, "{name}");
+        }
     }
 
     #[test]
@@ -3210,34 +3171,6 @@ mod tests {
         op.setarg(0, resolved);
 
         let _ = ctx.constant_fold(&op);
-    }
-
-    #[test]
-    fn test_guard_no_exception_after_removed_call_pure() {
-        // CALL_PURE_I(same args) × 2 → second removed → GUARD_NO_EXCEPTION after removed
-        let (result, _arena) = run_pure(
-            2,
-            &[
-                op_spec(OpCode::CallPureI, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::GuardNoException, &[]),
-                op_spec(OpCode::CallPureI, &[Arg::In(0), Arg::In(1)]),
-                op_spec(OpCode::GuardNoException, &[]), // should be removed
-                op_spec(OpCode::Finish, &[]),
-            ],
-            &mut majit_ir::ConstMap::default(),
-            &[],
-            true,
-        );
-
-        // Second CALL_PURE → removed (CSE), its GUARD_NO_EXCEPTION → removed
-        let gne_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GuardNoException)
-            .count();
-        assert_eq!(
-            gne_count, 1,
-            "GUARD_NO_EXCEPTION after removed CALL_PURE should be eliminated"
-        );
     }
 
     /// `pure.py` / `history.py AbstractValue.same_box` semantics for

@@ -2057,8 +2057,8 @@ mod tests {
     use crate::flowspace::model::{
         ConstValue, Constant, GraphFunc, Hlvalue, SpaceOperation, Variable,
     };
+    use crate::test_support::rtyping::{empty_llops, typed_var};
     use crate::translator::rtyper::rmodel::ReprState;
-    use crate::translator::rtyper::rtyper::LowLevelOpList;
     use rustpython_compiler::{Mode, compile as rp_compile};
     use rustpython_compiler_core::bytecode::ConstantData;
 
@@ -2197,7 +2197,7 @@ mod tests {
             vec![v_arg.clone()],
             Hlvalue::Variable(Variable::new()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops.clone());
         let r_int = rtyper
             .getrepr(&SomeValue::Integer(SomeInteger::default()))
@@ -2274,15 +2274,14 @@ mod tests {
             ConstValue::LowLevelType(Box::new(ptr_lltype.clone())),
             LowLevelType::Void,
         ));
-        let v_callable = Variable::new();
-        v_callable.set_concretetype(Some(ptr_lltype.clone()));
+        let v_callable = typed_var(ptr_lltype.clone());
         let v_callable_h = Hlvalue::Variable(v_callable.clone());
         let spaceop = SpaceOperation::new(
             "simple_call".to_string(),
             vec![v_f.clone(), v_callable_h.clone()],
             Hlvalue::Variable(Variable::new()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops.clone());
         let r_callable: Arc<dyn Repr> = Arc::new(TestRepr::new(ptr_lltype));
         hop.args_v.borrow_mut().extend([v_f, v_callable_h]);

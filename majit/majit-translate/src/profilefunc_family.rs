@@ -116,7 +116,9 @@ pub(crate) fn peel_option(spelling: &str) -> &str {
     }
 }
 
-fn leaf_is_profilefunc(spelling: &str) -> bool {
+/// Whether `spelling` is the alias leaf `ProfileFunc` or its `Option`.
+/// Reads no published state.
+pub(crate) fn leaf_is_profilefunc(spelling: &str) -> bool {
     let t = peel_option(spelling);
     t == "ProfileFunc" || t.ends_with("::ProfileFunc")
 }

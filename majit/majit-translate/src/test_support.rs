@@ -16,6 +16,8 @@ use crate::runtime_names::artifacts;
 
 #[path = "../tests/common/artifact.rs"]
 mod artifact;
+pub(crate) mod mir_json;
+pub(crate) mod rtyping;
 pub(crate) use artifact::artifacts_present;
 
 static STRUCT_REGISTRY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

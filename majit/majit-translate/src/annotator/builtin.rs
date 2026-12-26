@@ -4708,6 +4708,7 @@ fn someiterator_next_stub(bk: &Rc<Bookkeeper>, it: &SomeIterator) -> SomeValue {
 mod tests {
     use super::*;
     use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::test_support::rtyping::initialized_rtyper;
 
     fn bk() -> Rc<Bookkeeper> {
         Rc::new(Bookkeeper::new())
@@ -4856,12 +4857,11 @@ mod tests {
     /// `PtrRepr` identity; there is no InstanceRepr→PtrRepr convert.
     #[test]
     fn dest_gcref_null_mut_family_unions_to_someptr_and_rtypes() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::bookkeeper::{gcref_ptr_annotation, is_gcref_type_spelling};
         use crate::annotator::model::{SomeObjectTrait, unionof};
         use crate::flowspace::model::{Hlvalue, Variable};
         use crate::translator::rtyper::pairtype::ReprClassId;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
+        use crate::translator::rtyper::rtyper::LowLevelOpList;
 
         let bk = bk();
         let s_null_mut = ptr_null_constant(&bk, &[], &no_kwds()).expect("ptr_null_constant");
@@ -4914,11 +4914,7 @@ mod tests {
             "family return is SomePtr(GCREF), got {family:?}"
         );
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_null = rtyper.getrepr(&s_null).expect("null member PtrRepr");
         let r_cast = rtyper.getrepr(&s_cast).expect("cast member PtrRepr");
         let r_family = rtyper.getrepr(&family).expect("family PtrRepr");
@@ -6391,65 +6387,35 @@ mod tests {
     }
 
     #[test]
-    fn lltype_cast_pointer_class_pbc_accepts_upcast() {
-        // `castable` / `_castdepth`: Sub → Base is an upcast.
+    fn lltype_cast_pointer_class_pbc_accepts_related_classes() {
+        // `castable` / `_castdepth`: Sub → Base, Base → Sub, and CURTYPE == PTRTYPE.
         let (base, sub, _) = cast_pointer_class_hierarchy();
-        let result = lltype_cast_pointer(
-            &bk(),
-            &[Some(classdef_as_const_pbc(&base)), Some(classed_ptr(&sub))],
-            &no_kwds(),
-        )
-        .expect("upcast Sub → Base");
-        match result {
-            SomeValue::Instance(inst) => {
-                let cdef = inst.classdef.expect("target classdef");
-                assert!(
-                    Rc::ptr_eq(&cdef, &base),
-                    "upcast result is the Base classdef"
-                );
+        for (name, target, operand, expected) in [
+            ("upcast", &base, &sub, &base),
+            ("downcast", &sub, &base, &sub),
+            ("same_class", &base, &base, &base),
+        ] {
+            let result = lltype_cast_pointer(
+                &bk(),
+                &[
+                    Some(classdef_as_const_pbc(target)),
+                    Some(classed_ptr(operand)),
+                ],
+                &no_kwds(),
+            )
+            .unwrap_or_else(|e| panic!("{name} must be accepted: {e:?}"));
+            match result {
+                SomeValue::Instance(inst) => {
+                    let cdef = inst
+                        .classdef
+                        .unwrap_or_else(|| panic!("{name}: target classdef"));
+                    assert!(
+                        Rc::ptr_eq(&cdef, expected),
+                        "{name}: result is the target classdef"
+                    );
+                }
+                other => panic!("{name}: expected SomeInstance, got {other:?}"),
             }
-            other => panic!("expected SomeInstance, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn lltype_cast_pointer_class_pbc_accepts_downcast() {
-        // `castable` / `_castdepth`: Base → Sub is a downcast.
-        let (base, sub, _) = cast_pointer_class_hierarchy();
-        let result = lltype_cast_pointer(
-            &bk(),
-            &[Some(classdef_as_const_pbc(&sub)), Some(classed_ptr(&base))],
-            &no_kwds(),
-        )
-        .expect("downcast Base → Sub");
-        match result {
-            SomeValue::Instance(inst) => {
-                let cdef = inst.classdef.expect("target classdef");
-                assert!(
-                    Rc::ptr_eq(&cdef, &sub),
-                    "downcast result is the Sub classdef"
-                );
-            }
-            other => panic!("expected SomeInstance, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn lltype_cast_pointer_class_pbc_accepts_same_class() {
-        // `castable`: CURTYPE == PTRTYPE.
-        let (base, _, _) = cast_pointer_class_hierarchy();
-        let result = lltype_cast_pointer(
-            &bk(),
-            &[Some(classdef_as_const_pbc(&base)), Some(classed_ptr(&base))],
-            &no_kwds(),
-        )
-        .expect("identity Base → Base");
-        match result {
-            SomeValue::Instance(inst) => {
-                let cdef = inst.classdef.expect("target classdef");
-                assert!(Rc::ptr_eq(&cdef, &base), "same-class result is Base");
-            }
-            other => panic!("expected SomeInstance, got {other:?}"),
         }
     }
 
@@ -6976,36 +6942,38 @@ mod tests {
     }
 
     #[test]
-    fn cast_instance_intrinsic_wtf8_root_projects_root_instance_to_somestring() {
-        // The string-root marker `cast_instance_call_result("Wtf8", …,
-        // ValueType::Str)`.  `project_struct_field_type("Wtf8")` is
-        // SomeString; a PyObject instance operand must narrow to that
-        // shell rather than keep SomeInstance.
+    fn cast_instance_intrinsic_string_roots_project_root_instance_to_somestring() {
+        // `cast_instance_call_result` / `project_struct_field_type`: a
+        // PyObject instance operand recast onto a string root is SomeString
+        // (`is_rstr_str_layout_declaration` / `s_str0`).
         let bk = bk();
-        let classdef = ClassDef::new_standalone("pyobject::PyObject", None);
-        let s_obj =
-            SomeValue::Instance(SomeInstance::new(Some(classdef), false, Default::default()));
-        let s_root = bk
-            .immutablevalue(&ConstValue::byte_str("Wtf8"))
-            .expect("Wtf8 root constant");
-        let out = call_builtin(
-            &bk,
-            crate::runtime_names::shims::CAST_INSTANCE,
-            &[Some(s_obj), Some(s_root)],
-            &no_kwds(),
-        )
-        .expect("string-root cast_instance_intrinsic must accept a PyObject instance");
-        assert!(
-            matches!(out, SomeValue::String(_)),
-            "Wtf8 root must project dest as SomeString, got {out:?}"
-        );
+        for (name, root) in [("Wtf8", "Wtf8"), ("Utf8Str", "unicodeobject::Utf8Str")] {
+            let classdef = ClassDef::new_standalone("pyobject::PyObject", None);
+            let s_obj =
+                SomeValue::Instance(SomeInstance::new(Some(classdef), false, Default::default()));
+            let s_root = bk
+                .immutablevalue(&ConstValue::byte_str(root))
+                .unwrap_or_else(|e| panic!("{name} root constant: {e:?}"));
+            let out = call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(s_obj), Some(s_root)],
+                &no_kwds(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: instance recast onto string root: {e:?}"));
+            assert!(
+                matches!(out, SomeValue::String(_)),
+                "{name} dest must project as SomeString, got {out:?}"
+            );
+        }
     }
 
     #[test]
-    fn cast_instance_intrinsic_utf8str_root_projects_someptr_gcref_to_somestring() {
+    fn cast_instance_intrinsic_string_header_roots_project_someptr_gcref_to_somestring() {
         // Dest-is-str arm of `__cast_instance_intrinsic`: a GCREF
         // `SomePtr` operand (`shadow_stack_get`) recast onto a
-        // Utf8Str-family root is `SomeString`, not `Ptr ∪ String`.
+        // Utf8Str-family or `{hash, len}` overlay root is `SomeString`
+        // (`op_gc_restore_root` / `GCRefRepr.convert_from_to`).
         let bk = bk();
         let s_gcref = crate::translator::rtyper::llannotation::lltype_to_annotation(
             crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
@@ -7014,25 +6982,34 @@ mod tests {
             matches!(s_gcref, SomeValue::Ptr(_)),
             "GCREF source must be SomePtr, got {s_gcref:?}"
         );
-        for root in [
-            "unicodeobject::Utf8Str",
-            "pyre_object::unicodeobject::Utf8Str",
-            "Utf8Str",
+        for roots in [
+            [
+                "unicodeobject::Utf8Str",
+                "pyre_object::unicodeobject::Utf8Str",
+                "Utf8Str",
+            ],
+            [
+                "lowlevel_string::LowlevelStringHeader",
+                "pyre_object::lowlevel_string::LowlevelStringHeader",
+                "LowlevelStringHeader",
+            ],
         ] {
-            let s_root = bk
-                .immutablevalue(&ConstValue::byte_str(root))
-                .expect("Utf8Str root constant");
-            let out = call_builtin(
-                &bk,
-                crate::runtime_names::shims::CAST_INSTANCE,
-                &[Some(s_gcref.clone()), Some(s_root)],
-                &no_kwds(),
-            )
-            .unwrap_or_else(|e| panic!("{root} dest-is-str SomePtr GCREF: {e}"));
-            assert!(
-                matches!(out, SomeValue::String(_)),
-                "{root} must project dest as SomeString, got {out:?}"
-            );
+            for root in roots {
+                let s_root = bk
+                    .immutablevalue(&ConstValue::byte_str(root))
+                    .unwrap_or_else(|_| panic!("{root} root constant"));
+                let out = call_builtin(
+                    &bk,
+                    crate::runtime_names::shims::CAST_INSTANCE,
+                    &[Some(s_gcref.clone()), Some(s_root)],
+                    &no_kwds(),
+                )
+                .unwrap_or_else(|e| panic!("{root} dest-is-str SomePtr GCREF: {e}"));
+                assert!(
+                    matches!(out, SomeValue::String(_)),
+                    "{root} must project dest as SomeString, got {out:?}"
+                );
+            }
         }
     }
 
@@ -7060,42 +7037,6 @@ mod tests {
             s.inner.can_be_none,
             "null_mut recast onto Utf8Str is SomeString(can_be_None=True)"
         );
-    }
-
-    #[test]
-    fn cast_instance_intrinsic_lowlevel_string_header_root_projects_somestring() {
-        // Dest-Str restore of the `{hash, len}` overlay: GCREF recast
-        // onto that root is `SomeString` (`op_gc_restore_root` /
-        // `GCRefRepr.convert_from_to`). `LLHelpers.ll_strlen` then
-        // reads `.length` as `len(s)`.
-        let bk = bk();
-        let s_gcref = crate::translator::rtyper::llannotation::lltype_to_annotation(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        );
-        assert!(
-            matches!(s_gcref, SomeValue::Ptr(_)),
-            "GCREF source must be SomePtr, got {s_gcref:?}"
-        );
-        for root in [
-            "lowlevel_string::LowlevelStringHeader",
-            "pyre_object::lowlevel_string::LowlevelStringHeader",
-            "LowlevelStringHeader",
-        ] {
-            let s_root = bk
-                .immutablevalue(&ConstValue::byte_str(root))
-                .expect("LowlevelStringHeader root constant");
-            let out = call_builtin(
-                &bk,
-                crate::runtime_names::shims::CAST_INSTANCE,
-                &[Some(s_gcref.clone()), Some(s_root)],
-                &no_kwds(),
-            )
-            .unwrap_or_else(|e| panic!("{root} dest-is-str SomePtr GCREF: {e}"));
-            assert!(
-                matches!(out, SomeValue::String(_)),
-                "{root} must project dest as SomeString, got {out:?}"
-            );
-        }
     }
 
     #[test]
@@ -7269,31 +7210,6 @@ mod tests {
         assert!(
             matches!(out, SomeValue::List(_)),
             "ItemsBlock dest must project as SomeList, got {out:?}"
-        );
-    }
-
-    #[test]
-    fn cast_instance_intrinsic_instance_to_utf8str_root_is_string() {
-        // Reverse of String→PyObject: dest Utf8Str is rstr `STR`
-        // (`is_rstr_str_layout_declaration`) and `project_struct_field_type`
-        // answers `s_str0`.
-        let bk = bk();
-        let classdef = ClassDef::new_standalone("pyobject::PyObject", None);
-        let s_obj =
-            SomeValue::Instance(SomeInstance::new(Some(classdef), false, Default::default()));
-        let s_root = bk
-            .immutablevalue(&ConstValue::byte_str("unicodeobject::Utf8Str"))
-            .expect("Utf8Str root constant");
-        let out = call_builtin(
-            &bk,
-            crate::runtime_names::shims::CAST_INSTANCE,
-            &[Some(s_obj), Some(s_root)],
-            &no_kwds(),
-        )
-        .expect("Instance recast onto Utf8Str");
-        assert!(
-            matches!(out, SomeValue::String(_)),
-            "Utf8Str dest must project as SomeString, got {out:?}"
         );
     }
 
@@ -9788,71 +9704,40 @@ mod tests {
     }
 
     #[test]
-    fn copy_nonoverlapping_returns_none_for_an_instance_and_a_string() {
+    fn copy_ops_return_none_for_an_instance_and_a_string() {
         let bk = bk();
         let inst = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
         let text = SomeValue::String(SomeString::new(false, false));
         let count = SomeValue::Integer(SomeInteger::new(true, true));
-        for (src, dst) in [(&inst, &inst), (&text, &text), (&inst, &text)] {
-            let result = call_builtin(
+        for name in ["std.ptr.copy_nonoverlapping", "std.ptr.copy"] {
+            for (src, dst) in [(&inst, &inst), (&text, &text), (&inst, &text)] {
+                let result = call_builtin(
+                    &bk,
+                    name,
+                    &[Some(src.clone()), Some(dst.clone()), Some(count.clone())],
+                    &no_kwds(),
+                )
+                .unwrap_or_else(|e| panic!("{name} annotates: {e:?}"));
+                assert!(
+                    matches!(result, SomeValue::None_(_)),
+                    "{name} returns (), got {result:?}"
+                );
+            }
+            let err = call_builtin(
                 &bk,
-                "std.ptr.copy_nonoverlapping",
-                &[Some(src.clone()), Some(dst.clone()), Some(count.clone())],
+                name,
+                &[Some(inst.clone()), Some(count.clone())],
                 &no_kwds(),
             )
-            .expect("copy_nonoverlapping annotates");
+            .expect_err(&format!("{name}: two arguments are not the signature"));
             assert!(
-                matches!(result, SomeValue::None_(_)),
-                "copy returns (), got {result:?}"
+                err.msg
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("expects (src, dst, count)"),
+                "{name}"
             );
         }
-        let err = call_builtin(
-            &bk,
-            "std.ptr.copy_nonoverlapping",
-            &[Some(inst), Some(count.clone())],
-            &no_kwds(),
-        )
-        .expect_err("two arguments are not the signature");
-        assert!(
-            err.msg
-                .as_deref()
-                .unwrap_or("")
-                .contains("expects (src, dst, count)")
-        );
-    }
-
-    #[test]
-    fn copy_returns_none_for_an_instance_and_a_string() {
-        let bk = bk();
-        let inst = SomeValue::Instance(SomeInstance::new(None, false, Default::default()));
-        let text = SomeValue::String(SomeString::new(false, false));
-        let count = SomeValue::Integer(SomeInteger::new(true, true));
-        for (src, dst) in [(&inst, &inst), (&text, &text), (&inst, &text)] {
-            let result = call_builtin(
-                &bk,
-                "std.ptr.copy",
-                &[Some(src.clone()), Some(dst.clone()), Some(count.clone())],
-                &no_kwds(),
-            )
-            .expect("copy annotates");
-            assert!(
-                matches!(result, SomeValue::None_(_)),
-                "copy returns (), got {result:?}"
-            );
-        }
-        let err = call_builtin(
-            &bk,
-            "std.ptr.copy",
-            &[Some(inst), Some(count.clone())],
-            &no_kwds(),
-        )
-        .expect_err("two arguments are not the signature");
-        assert!(
-            err.msg
-                .as_deref()
-                .unwrap_or("")
-                .contains("expects (src, dst, count)")
-        );
     }
 
     #[test]

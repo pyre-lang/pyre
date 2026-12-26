@@ -1245,25 +1245,22 @@ fn collect_symbolic_target_decls_with_gc(
 #[cfg(all(test, feature = "mir-frontend"))]
 mod target_fnaddr_manifest_tests {
     use super::*;
+    use crate::test_support::mir_json;
 
     fn declaration(leaf: &str, output: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "def_id": 0,
-            "item_meta": {
-                "name": [{"Ident": ["example_runtime", 0]}, {"Ident": [leaf, 0]}],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                serde_json::json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [], "inline": null, "rename": null, "public": true
-                },
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": output},
-            "body": null
+                }}),
+                serde_json::json!([{"Ident": ["example_runtime", 0]}, {"Ident": [leaf, 0]}]),
+                true,
+            ),
+            "signature": mir_json::signature(serde_json::json!([]), &output),
+            "body": null,
         })
     }
 
@@ -1357,17 +1354,7 @@ mod target_fnaddr_manifest_tests {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
         let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
-        let meta = |name: Vec<serde_json::Value>| {
-            serde_json::json!({
-                "name": name,
-                "span": span.clone(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [], "inline": null, "rename": null, "public": true
-                },
-                "is_local": true
-            })
-        };
+        let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(span.clone(), &name, true);
         let owner_adt = serde_json::json!({
             "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
         });
@@ -1434,17 +1421,7 @@ mod target_fnaddr_manifest_tests {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
         let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
-        let meta = |name: Vec<serde_json::Value>| {
-            serde_json::json!({
-                "name": name,
-                "span": span.clone(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [], "inline": null, "rename": null, "public": true
-                },
-                "is_local": true
-            })
-        };
+        let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(span.clone(), &name, true);
         let owner_adt = serde_json::json!({
             "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
         });
@@ -1623,23 +1600,19 @@ mod target_fnaddr_manifest_tests {
                 "files": [{"id": 0, "name": "pyre/pyre-object/src/buffer.rs"}],
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        serde_json::json!([
                             ident("example_runtime"),
                             ident("buffer"),
                             ident("has_external_buffer_layout")
-                        ],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [], "inline": null, "rename": null, "public": true
-                        },
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": "Bool"},
-                    "body": null
-                }]
-            }
+                        ]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(serde_json::json!([]), "Bool"),
+                    "body": null,
+                }],
+            },
         }))
         .unwrap();
         let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
@@ -1704,36 +1677,28 @@ mod target_fnaddr_manifest_tests {
                 "files": [{"id": 0, "name": "pyre/pyre-object/src/buffer.rs"}],
                 "type_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [ident("example_runtime"), ident("buffer")],
-                        "span": module_span,
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [], "inline": null, "rename": null, "public": true
-                        },
-                        "is_local": true
-                    },
-                    "kind": {"Struct": []}
+                    "item_meta": mir_json::item_meta(
+                        &module_span,
+                        serde_json::json!([ident("example_runtime"), ident("buffer")]),
+                        true,
+                    ),
+                    "kind": {"Struct": []},
                 }],
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [
+                    "item_meta": mir_json::item_meta(
+                        serde_json::json!({"Deduplicated": 99}),
+                        serde_json::json!([
                             ident("example_runtime"),
                             ident("buffer"),
                             ident("has_external_buffer_layout")
-                        ],
-                        "span": {"Deduplicated": 99},
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [], "inline": null, "rename": null, "public": true
-                        },
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": "Bool"},
-                    "body": null
-                }]
-            }
+                        ]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(serde_json::json!([]), "Bool"),
+                    "body": null,
+                }],
+            },
         }))
         .unwrap();
         let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
@@ -1926,19 +1891,17 @@ mod target_fnaddr_manifest_tests {
     }
 
     fn item_meta(path: &[&str], is_local: bool) -> serde_json::Value {
-        serde_json::json!({
-            "name": path.iter().map(|segment| serde_json::json!({"Ident": [segment, 0]})).collect::<Vec<_>>(),
-            "span": {"data": {
+        mir_json::item_meta(
+            serde_json::json!({"data": {
                 "file_id": 0,
                 "beg": {"line": 1, "col": 0},
                 "end": {"line": 1, "col": 1}
-            }},
-            "source_text": null,
-            "attr_info": {
-                "attributes": [], "inline": null, "rename": null, "public": true
-            },
-            "is_local": is_local
-        })
+            }}),
+            path.iter()
+                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
+                .collect::<Vec<_>>(),
+            is_local,
+        )
     }
 
     fn opaque_fun(
@@ -1950,12 +1913,8 @@ mod target_fnaddr_manifest_tests {
         serde_json::json!({
             "def_id": def_id,
             "item_meta": item_meta(path, is_local),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [{"Scalar": "Char"}],
-                "output": output
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([{"Scalar": "Char"}]), &output),
+            "body": "Opaque",
         })
     }
 
@@ -1982,9 +1941,7 @@ mod target_fnaddr_manifest_tests {
         output: serde_json::Value,
         extra_funs: &[serde_json::Value],
     ) -> majit_charon_reader::Llbc {
-        let empty_generics = serde_json::json!({
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        });
+        let empty_generics = mir_json::no_generics();
         let span = serde_json::json!({"data": {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
@@ -1992,18 +1949,10 @@ mod target_fnaddr_manifest_tests {
         let Some(funcptr_marker) = funcptr_marker else {
             let mut fun_decls = vec![fun];
             fun_decls.extend(extra_funs.iter().cloned());
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "charon_version": "0.1.201",
-                "has_errors": false,
-                "translated": {
-                    "crate_name": crate_name,
-                    "type_decls": [],
-                    "fun_decls": fun_decls,
-                    "global_decls": [],
-                    "trait_decls": [],
-                    "trait_impls": []
-                }
-            }))
+            let bytes = serde_json::to_vec(&mir_json::krate(
+                &crate_name,
+                serde_json::json!({"fun_decls": fun_decls}),
+            ))
             .unwrap();
             return majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
         };
@@ -2017,21 +1966,18 @@ mod target_fnaddr_manifest_tests {
         let init = serde_json::json!({
             "def_id": 1,
             "item_meta": item_meta(&[crate_name, "init_elidable_x"], true),
-            "signature": {"is_unsafe": false, "inputs": [], "output": unit_ptr.clone()},
+            "signature": mir_json::signature(serde_json::json!([]), unit_ptr.clone()),
             "src": {"GlobalInitializer": {"id": 0}},
-            "body": {
-                "Unstructured": {
-                    "span": span.clone(),
-                    "locals": {
-                        "arg_count": 0,
-                        "locals": [{
+            "body": mir_json::unstructured(
+                span.clone(),
+                0,
+                serde_json::json!([{
                             "index": 0,
                             "name": null,
                             "span": span.clone(),
                             "ty": fn_ty.clone()
-                        }]
-                    },
-                    "body": [{
+                        }]),
+                serde_json::json!([{
                         "statements": [{
                             "kind": {"Assign": [
                                 {"kind": {"Local": 0}, "ty": fn_ty.clone()},
@@ -2045,9 +1991,8 @@ mod target_fnaddr_manifest_tests {
                             "span": span.clone()
                         }],
                         "terminator": {"span": span, "kind": "Return"}
-                    }]
-                }
-            }
+                    }]),
+            ),
         });
         let global = serde_json::json!({
             "def_id": 0,
@@ -2061,18 +2006,10 @@ mod target_fnaddr_manifest_tests {
         });
         let mut fun_decls = vec![fun, init];
         fun_decls.extend(extra_funs.iter().cloned());
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": crate_name,
-                "type_decls": [],
-                "fun_decls": fun_decls,
-                "global_decls": [global],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        }))
+        let bytes = serde_json::to_vec(&mir_json::krate(
+            &crate_name,
+            serde_json::json!({"fun_decls": fun_decls, "global_decls": [global]}),
+        ))
         .unwrap();
         majit_charon_reader::Llbc::from_slice(&bytes).unwrap()
     }
@@ -3744,6 +3681,7 @@ fn adt_type_args(
 mod ty_shape_tests {
     use super::ty_shape_from_json;
     use crate::pipeline::TyShape;
+    use crate::test_support::mir_json;
     use serde_json::{Value, json};
 
     const NONNULL: &str = "core::ptr::non_null::NonNull";
@@ -3765,24 +3703,17 @@ mod ty_shape_tests {
     fn type_decl(id: u64, name: &str, ptr_metadata: Value) -> Value {
         json!({
             "def_id": id,
-            "item_meta": {
-                "name": [{"Ident": [name, 0]}],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
+                }}),
+                json!([{"Ident": [name, 0]}]),
+                true,
+            ),
             "kind": {"Struct": []},
-            "ptr_metadata": ptr_metadata
+            "ptr_metadata": ptr_metadata,
         })
     }
 
@@ -4087,30 +4018,19 @@ mod ty_shape_tests {
                 "fun_decls": [],
                 "type_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [
-                            {"Ident": ["pyre_object", 0]},
-                            {"Ident": ["gc_roots", 0]},
-                            {"Ident": ["RootScope", 0]}
-                        ],
-                        "span": {"data": {
+                    "item_meta": mir_json::item_meta(
+                        json!({"data": {
                             "file_id": 0,
                             "beg": {"line": 1, "col": 0},
                             "end": {"line": 1, "col": 1}
-                        }},
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [],
-                            "inline": null,
-                            "rename": null,
-                            "public": true
-                        },
-                        "is_local": true
-                    },
+                        }}),
+                        mir_json::idents(&["pyre_object", "gc_roots", "RootScope"]),
+                        true,
+                    ),
                     "kind": {"Struct": []},
-                    "ptr_metadata": "None"
-                }]
-            }
+                    "ptr_metadata": "None",
+                }],
+            },
         }));
         let shared = ty_shape_from_json(
             Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
@@ -4166,22 +4086,15 @@ mod ty_shape_tests {
     }
 
     fn item_meta_named(name: Value) -> Value {
-        json!({
-            "name": name,
-            "span": {"data": {
+        mir_json::item_meta(
+            json!({"data": {
                 "file_id": 0,
                 "beg": {"line": 1, "col": 0},
                 "end": {"line": 1, "col": 1}
-            }},
-            "source_text": null,
-            "attr_info": {
-                "attributes": [],
-                "inline": null,
-                "rename": null,
-                "public": true
-            },
-            "is_local": true
-        })
+            }}),
+            &name,
+            true,
+        )
     }
 
     fn transparent_word_layout() -> Value {
@@ -4860,28 +4773,17 @@ mod ty_shape_tests {
         // slot 0 and the pointee is slot 1 (`Llbc::type_by_id`).
         let alias = json!({
             "def_id": 0,
-            "item_meta": {
-                "name": [
-                    {"Ident": ["pyre_object", 0]},
-                    {"Ident": ["pyobject", 0]},
-                    {"Ident": ["PyObjectRef", 0]}
-                ],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
+                }}),
+                mir_json::idents(&["pyre_object", "pyobject", "PyObjectRef"]),
+                true,
+            ),
             "kind": {"Alias": {"aliased_ty": {"RawPtr": [{"Adt": {"id": 1}}, "Mut"]}}},
-            "ptr_metadata": "None"
+            "ptr_metadata": "None",
         });
         let object = type_decl(1, "PyObject", json!("None"));
         let bytes = serde_json::to_vec(&json!({
@@ -4945,24 +4847,17 @@ mod ty_shape_tests {
         type_decls[254] = type_decl(254, "PyObject", json!("None"));
         type_decls[343] = json!({
             "def_id": 343,
-            "item_meta": {
-                "name": [{"Ident": ["alloc", 0]}, {"Ident": ["vec", 0]}, {"Ident": ["Vec", 0]}],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": false
-            },
+                }}),
+                mir_json::idents(&["alloc", "vec", "Vec"]),
+                false,
+            ),
             "kind": "Opaque",
-            "ptr_metadata": "None"
+            "ptr_metadata": "None",
         });
         type_decls[346] = type_decl(346, "Global", json!("None"));
         let llbc = llbc_from_json(json!({
@@ -5001,22 +4896,21 @@ mod ty_shape_tests {
 #[cfg(all(test, feature = "mir-frontend"))]
 mod fnaddr_copy_tests {
     use super::*;
+    use crate::test_support::mir_json;
     use serde_json::json;
 
     fn item_meta(path: &[&str]) -> serde_json::Value {
-        json!({
-            "name": path.iter().map(|s| json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": {"data": {
+        mir_json::item_meta(
+            json!({"data": {
                 "file_id": 0,
                 "beg": {"line": 1, "col": 0},
                 "end": {"line": 1, "col": 1}
-            }},
-            "source_text": null,
-            "attr_info": {
-                "attributes": [], "inline": null, "rename": null, "public": true
-            },
-            "is_local": true
-        })
+            }}),
+            path.iter()
+                .map(|s| json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     }
 
     fn fun_decl(leaf: &str, input: serde_json::Value) -> serde_json::Value {
@@ -9735,12 +9629,7 @@ mod portal_driver_tests {
             graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "self".to_string(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("self", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -9800,12 +9689,7 @@ mod portal_driver_tests {
         let receiver = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "handler".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("handler", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -10708,12 +10592,7 @@ mod portal_driver_tests {
             .operations
             .push(SpaceOperation {
                 result: Some(acc.clone()),
-                kind: OpKind::Input {
-                    name: "acc".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("acc", ValueType::Unsigned),
             });
         graph
             .block_mut(graph.startblock)
@@ -10897,12 +10776,7 @@ mod portal_driver_tests {
         );
         override_graph.push_op_with_result_var(
             override_graph.startblock,
-            OpKind::Input {
-                name: "resume".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("resume", ValueType::Ref(None)),
             resume,
         );
         override_graph.set_return(override_graph.startblock, None);
@@ -11408,15 +11282,43 @@ mod portal_driver_tests {
     }
 
     /// `eval_loop_jit` reloads the hinted frame through
-    /// `gc_roots::reload_top_root` inside the loop that holds
-    /// `jit_merge_point`. The reload is a GC-erasure identity of its first
-    /// argument (`peel_recast_to_source`), so the split portal red still
-    /// inherits the flag.
-    #[test]
-    fn split_portal_inherits_access_directly_through_identity_wrapper_loop() {
+    /// `gc_roots::reload_top_root` (`peel_recast_to_source`) or through a
+    /// callee whose `access_directly_return` the annotator analog reads
+    /// (`annrpython.py recursivecall`). Prefix `reload_cached(slot, frame)`
+    /// is not a GC-reload identity. The loop reload is `reload_top_root` so
+    /// the join keeps the flag the way `unionof` keeps a backedge that still
+    /// carries it.
+    fn check_split_portal_inherits_access_directly(name: &str, via_callee_return: bool) {
         use crate::codewriter::type_state::ConcreteType;
 
         let mut call_control = call::CallControl::new();
+        let (prefix_target, prefix_needs_slot) = if via_callee_return {
+            let mut cached = FunctionGraph::new("reload_cached");
+            let slot_in = cached.alloc_value_var_with_type(ConcreteType::Signed);
+            let frame_in = cached.alloc_value_var_with_type(ConcreteType::GcRef);
+            cached.blocks[cached.startblock.0].inputargs = vec![slot_in, frame_in.clone()];
+            let cached_out = cached.alloc_value_var_with_type(ConcreteType::GcRef);
+            cached.blocks[cached.startblock.0]
+                .operations
+                .push(SpaceOperation {
+                    result: Some(cached_out.clone()),
+                    kind: OpKind::Call {
+                        target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
+                        args: crate::model::call_args(vec![frame_in]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                });
+            cached.set_return(cached.startblock, Some(cached_out));
+            call_control
+                .register_function_graph(CallPath::from_segments(["reload_cached"]), cached);
+            (CallTarget::function_path(["reload_cached"]), true)
+        } else {
+            (
+                CallTarget::function_path(["gc_roots", "reload_top_root"]),
+                false,
+            )
+        };
+
         let portal = CallPath::from_segments(["fixture", "eval_loop_jit"]);
         let mut graph = FunctionGraph::new("pyre_jit::eval::eval_loop_jit");
         let next_instr = graph.alloc_value_var_with_type(ConcreteType::Signed);
@@ -11442,14 +11344,19 @@ mod portal_driver_tests {
                     result_ty: ValueType::Ref(None),
                 },
             });
+        let prefix_args = if prefix_needs_slot {
+            crate::model::call_args(vec![is_being_profiled.clone(), hinted])
+        } else {
+            crate::model::call_args(vec![hinted])
+        };
         let f0 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         graph.blocks[graph.startblock.0]
             .operations
             .push(SpaceOperation {
                 result: Some(f0.clone()),
                 kind: OpKind::Call {
-                    target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
-                    args: crate::model::call_args(vec![hinted]),
+                    target: prefix_target,
+                    args: prefix_args,
                     result_ty: ValueType::Ref(None),
                 },
             });
@@ -11535,167 +11442,18 @@ mod portal_driver_tests {
         assert_eq!(
             split_graph.access_directly_inputs.as_deref(),
             Some([frame_red.id()].as_slice()),
-            "identity wrapper in the loop must not drop the merge-point frame flag"
+            "{name}: reload binding must flag the merge-point frame red"
         );
         assert!(
             !call::CallControl::access_directly_result_ids(&split_graph).contains(&ec_red.id()),
-            "unhinted ec red must not inherit access_directly"
+            "{name}: unhinted ec red must not inherit access_directly"
         );
     }
 
-    /// Prefix `reload_cached(slot, frame)` is not a GC-reload identity
-    /// (first argument is the slot). The annotator analog must run on the
-    /// original graph before the split so inherit reads the callee's
-    /// `access_directly_return` (`annrpython.py recursivecall`). The loop
-    /// reload is `reload_top_root` so the join keeps the flag the way
-    /// `unionof` keeps a backedge that still carries it.
     #[test]
-    fn split_portal_inherits_access_directly_through_callee_return_binding() {
-        use crate::codewriter::type_state::ConcreteType;
-
-        let mut call_control = call::CallControl::new();
-        let mut cached = FunctionGraph::new("reload_cached");
-        let slot_in = cached.alloc_value_var_with_type(ConcreteType::Signed);
-        let frame_in = cached.alloc_value_var_with_type(ConcreteType::GcRef);
-        cached.blocks[cached.startblock.0].inputargs = vec![slot_in, frame_in.clone()];
-        let cached_out = cached.alloc_value_var_with_type(ConcreteType::GcRef);
-        cached.blocks[cached.startblock.0]
-            .operations
-            .push(SpaceOperation {
-                result: Some(cached_out.clone()),
-                kind: OpKind::Call {
-                    target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
-                    args: crate::model::call_args(vec![frame_in]),
-                    result_ty: ValueType::Ref(None),
-                },
-            });
-        cached.set_return(cached.startblock, Some(cached_out));
-        call_control.register_function_graph(CallPath::from_segments(["reload_cached"]), cached);
-
-        let portal = CallPath::from_segments(["fixture", "eval_loop_jit"]);
-        let mut graph = FunctionGraph::new("pyre_jit::eval::eval_loop_jit");
-        let next_instr = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let is_being_profiled = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let pycode = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let frame = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let ec = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.blocks[graph.startblock.0].inputargs = vec![
-            next_instr.clone(),
-            is_being_profiled.clone(),
-            pycode.clone(),
-            frame.clone(),
-            ec.clone(),
-        ];
-        let hinted = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.blocks[graph.startblock.0]
-            .operations
-            .push(SpaceOperation {
-                result: Some(hinted.clone()),
-                kind: OpKind::Call {
-                    target: CallTarget::function_path(["hint_access_directly"]),
-                    args: crate::model::call_args(vec![frame]),
-                    result_ty: ValueType::Ref(None),
-                },
-            });
-        let f0 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.blocks[graph.startblock.0]
-            .operations
-            .push(SpaceOperation {
-                result: Some(f0.clone()),
-                kind: OpKind::Call {
-                    target: CallTarget::function_path(["reload_cached"]),
-                    args: crate::model::call_args(vec![is_being_profiled.clone(), hinted]),
-                    result_ty: ValueType::Ref(None),
-                },
-            });
-        let (loop_block, loop_ins) = graph.create_block_with_arg_vars(5);
-        graph.set_goto(
-            graph.startblock,
-            loop_block,
-            vec![next_instr, is_being_profiled, pycode, f0, ec],
-        );
-        let loop_next = loop_ins[0].clone();
-        let loop_profiled = loop_ins[1].clone();
-        let loop_pycode = loop_ins[2].clone();
-        let loop_f = loop_ins[3].clone();
-        let loop_ec = loop_ins[4].clone();
-        let f1 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.block_mut(loop_block).operations.push(SpaceOperation {
-            result: Some(f1.clone()),
-            kind: OpKind::Call {
-                target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
-                args: crate::model::call_args(vec![loop_f]),
-                result_ty: ValueType::Ref(None),
-            },
-        });
-        graph.block_mut(loop_block).operations.push(SpaceOperation {
-            result: None,
-            kind: OpKind::Call {
-                target: CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into())),
-                args: crate::model::call_args(vec![
-                    f1.clone(),
-                    loop_next.clone(),
-                    loop_profiled.clone(),
-                    loop_pycode.clone(),
-                    f1.clone(),
-                    loop_ec.clone(),
-                ]),
-                result_ty: ValueType::Void,
-            },
-        });
-        graph.set_goto(
-            loop_block,
-            loop_block,
-            vec![loop_next, loop_profiled, loop_pycode, f1, loop_ec],
-        );
-        call_control.register_function_graph(portal.clone(), graph);
-
-        let config = pipeline::PipelineConfig {
-            transform: GraphTransformConfig::default(),
-            jit_drivers: vec![pipeline::JitDriverSpec {
-                portal: portal.clone(),
-                portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-
-                greens: vec![
-                    "next_instr".into(),
-                    "is_being_profiled".into(),
-                    "pycode".into(),
-                ],
-                reds: vec!["frame".into(), "ec".into()],
-                green_kinds: Vec::new(),
-                red_kinds: Vec::new(),
-                autoreds: false,
-                virtualizables: vec!["frame".into()],
-                red_types: vec!["PyFrame".into(), "ExecutionContext".into()],
-                split_portal: true,
-                extends: None,
-            }],
-            register_trait_families: Vec::new(),
-            helper_graphs: Vec::new(),
-            builtin_graphs: Vec::new(),
-        };
-        register_configured_jitdrivers(
-            &mut call_control,
-            &config.jit_drivers,
-            &config.transform.jitdriver_receiver_roots,
-        );
-        let split_portal = CallPath::from_segments(["fixture", "eval_loop_jit_portal"]);
-        let split_graph = call_control
-            .function_graphs()
-            .get(&split_portal)
-            .expect("split portal graph must be registered");
-        let n_inputs = split_graph.block(split_graph.startblock).inputargs.len();
-        let frame_red = &split_graph.block(split_graph.startblock).inputargs[n_inputs - 2];
-        let ec_red = &split_graph.block(split_graph.startblock).inputargs[n_inputs - 1];
-        assert_eq!(
-            split_graph.access_directly_inputs.as_deref(),
-            Some([frame_red.id()].as_slice()),
-            "callee return binding must flag the merge-point frame red"
-        );
-        assert!(
-            !call::CallControl::access_directly_result_ids(&split_graph).contains(&ec_red.id()),
-            "unhinted ec red must not inherit access_directly"
-        );
+    fn split_portal_inherits_access_directly_through_reload_bindings() {
+        check_split_portal_inherits_access_directly("identity_wrapper", false);
+        check_split_portal_inherits_access_directly("callee_return", true);
     }
 
     #[test]
@@ -11904,24 +11662,14 @@ mod portal_driver_tests {
             .operations
             .push(SpaceOperation {
                 result: Some(w_type.clone()),
-                kind: OpKind::Input {
-                    name: "w_type".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("w_type", ValueType::Ref(None)),
             });
         graph
             .block_mut(graph.startblock)
             .operations
             .push(SpaceOperation {
                 result: Some(obj.clone()),
-                kind: OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("obj", ValueType::Ref(None)),
             });
         let len = graph.alloc_value_var_with_type(ConcreteType::Signed);
         graph

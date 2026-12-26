@@ -415,12 +415,7 @@ mod tests {
                 FlatOp::Label(Label(0)),
                 FlatOp::op(SpaceOperation {
                     result: Some(v0.clone()),
-                    kind: OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
+                    kind: OpKind::input("a", ValueType::Int),
                 }),
                 FlatOp::op(SpaceOperation {
                     result: Some(v1.clone()),
@@ -485,12 +480,7 @@ mod tests {
                 FlatOp::Label(Label(0)),
                 FlatOp::op(SpaceOperation {
                     result: Some(owner.clone()),
-                    kind: OpKind::Input {
-                        name: "owner".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    kind: OpKind::input("owner", ValueType::Ref(None)),
                 }),
                 FlatOp::op(SpaceOperation {
                     result: Some(window.clone()),

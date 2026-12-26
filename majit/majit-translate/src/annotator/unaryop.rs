@@ -8332,37 +8332,23 @@ mod tests {
     }
 
     #[test]
-    fn str_method_upper_preserves_unicode_family() {
+    fn str_methods_upper_and_lower_preserve_unicode_family() {
         let ann = mk_ann();
         let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(false, false));
         let codepoint =
             SomeValue::UnicodeCodePoint(super::super::model::SomeUnicodeCodePoint::new(false));
-
-        assert!(matches!(
-            str_method_upper(&ann, &unicode),
-            SomeValue::UnicodeString(_)
-        ));
-        assert!(matches!(
-            str_method_upper(&ann, &codepoint),
-            SomeValue::UnicodeString(_)
-        ));
-    }
-
-    #[test]
-    fn str_method_lower_preserves_unicode_family() {
-        let ann = mk_ann();
-        let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(false, false));
-        let codepoint =
-            SomeValue::UnicodeCodePoint(super::super::model::SomeUnicodeCodePoint::new(false));
-
-        assert!(matches!(
-            str_method_lower(&ann, &unicode),
-            SomeValue::UnicodeString(_)
-        ));
-        assert!(matches!(
-            str_method_lower(&ann, &codepoint),
-            SomeValue::UnicodeString(_)
-        ));
+        let methods: [(&str, fn(&RPythonAnnotator, &SomeValue) -> SomeValue); 2] =
+            [("upper", str_method_upper), ("lower", str_method_lower)];
+        for (name, method) in methods {
+            assert!(
+                matches!(method(&ann, &unicode), SomeValue::UnicodeString(_)),
+                "{name}: unicode"
+            );
+            assert!(
+                matches!(method(&ann, &codepoint), SomeValue::UnicodeString(_)),
+                "{name}: codepoint"
+            );
+        }
     }
 
     #[test]

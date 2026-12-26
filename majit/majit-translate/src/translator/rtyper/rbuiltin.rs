@@ -6348,6 +6348,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::annotator::model::{SomeBuiltin, SomeBuiltinMethod};
     use crate::flowspace::model::HostObject;
+    use crate::test_support::rtyping::{
+        called_function, empty_llops, initialized_rtyper, operation, typed_var,
+    };
 
     fn host_bltin(name: &str) -> HostObject {
         HostObject::new_builtin_callable(name)
@@ -6492,8 +6495,7 @@ pub(crate) mod tests {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::flowspace::operation::OpKind;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
         use std::rc::Rc;
 
         let ann = RPythonAnnotator::new(None, None, None, false);
@@ -6503,7 +6505,7 @@ pub(crate) mod tests {
             Vec::new(),
             crate::flowspace::model::Hlvalue::Variable(Variable::new()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops)
     }
 
@@ -6689,20 +6691,12 @@ pub(crate) mod tests {
         std::rc::Rc<crate::annotator::annrpython::RPythonAnnotator>,
         HighLevelOp,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::SomeString;
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -6734,35 +6728,20 @@ pub(crate) mod tests {
             panic!("direct_call result is a Variable, got {result:?}");
         };
         assert_eq!(v.concretetype(), Some((*CCHARP).clone()));
-        let Hlvalue::Constant(func) = &ops.ops[0].args[0] else {
-            panic!("direct_call arg0 is the helper");
-        };
-        let rendered = format!("{:?}", func.value);
-        assert!(
-            rendered.contains("ll_get_raw_address_of_string"),
-            "must call ll_get_raw_address_of_string, got {rendered}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), "ll_get_raw_address_of_string");
     }
 
     fn charp2str_hop() -> (
         std::rc::Rc<crate::annotator::annrpython::RPythonAnnotator>,
         HighLevelOp,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::SomePtr;
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
         use crate::translator::rtyper::rmodel::PtrRepr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -6792,22 +6771,14 @@ pub(crate) mod tests {
         std::rc::Rc<crate::annotator::annrpython::RPythonAnnotator>,
         HighLevelOp,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomePtr};
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
         use crate::translator::rtyper::rint::signed_repr;
         use crate::translator::rtyper::rmodel::PtrRepr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -6852,14 +6823,7 @@ pub(crate) mod tests {
             panic!("direct_call result is a Variable, got {result:?}");
         };
         assert_eq!(v.concretetype(), Some(STRPTR.clone()));
-        let Hlvalue::Constant(func) = &ops.ops[0].args[0] else {
-            panic!("direct_call arg0 is the helper");
-        };
-        let rendered = format!("{:?}", func.value);
-        assert!(
-            rendered.contains(helper_name),
-            "must call {helper_name}, got {rendered}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), helper_name);
     }
 
     fn typer_calls_exception_cannot_occur(
@@ -7369,34 +7333,56 @@ pub(crate) mod tests {
         }
     }
 
+    /// The `@typer_for(<module>.<attr>)` rows of `rbuiltin.py` reach the
+    /// registry via module-attribute lookup, not the bare `builtins` table.
     #[test]
-    fn install_default_typers_registers_intmask_longlongmask_from_rarithmetic_module() {
-        // rbuiltin.py — `@typer_for(rarithmetic.intmask)` /
-        // `@typer_for(rarithmetic.longlongmask)` reach the registry via
-        // module-attribute lookup, not the bare `builtins` table.
-        for attr in ["intmask", "longlongmask"] {
-            let host = HOST_ENV
-                .import_module("rpython.rlib.rarithmetic")
-                .and_then(|m| m.module_get(attr))
-                .unwrap_or_else(|| panic!("HOST_ENV missing rarithmetic.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `rarithmetic.{attr}`"
-            );
+    fn install_default_typers_registers_module_attributes() {
+        for (module, attrs) in [
+            ("rpython.rlib.rarithmetic", &["intmask", "longlongmask"][..]),
+            (
+                "rpython.rtyper.lltypesystem.lltype",
+                &[
+                    "direct_fieldptr",
+                    "direct_arrayitems",
+                    "cast_opaque_ptr",
+                    "length_of_simple_gcarray_from_opaque",
+                    "identityhash",
+                    "runtime_type_info",
+                    "direct_ptradd",
+                    "cast_pointer",
+                    "render_immortal",
+                    "cast_primitive",
+                    "malloc",
+                    "free",
+                ][..],
+            ),
+            (
+                "rpython.rlib.objectmodel",
+                &["keepalive_until_here", "free_non_gc_object", "hlinvoke"][..],
+            ),
+            (
+                "rpython.rtyper.lltypesystem.llmemory",
+                &[
+                    "raw_malloc",
+                    "raw_malloc_usage",
+                    // `llmemory.py` `RawMemmoveEntry`.
+                    "raw_memmove",
+                    "cast_ptr_to_adr",
+                    "cast_int_to_adr",
+                ][..],
+            ),
+        ] {
+            for attr in attrs {
+                let host = HOST_ENV
+                    .import_module(module)
+                    .and_then(|m| m.module_get(attr))
+                    .unwrap_or_else(|| panic!("HOST_ENV missing {module}.{attr}"));
+                assert!(
+                    lookup_typer(&host).is_some(),
+                    "BUILTIN_TYPER missing entry for `{module}.{attr}`"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn install_default_typers_registers_keepalive_until_here_from_objectmodel_module() {
-        // rbuiltin.py — `@typer_for(objectmodel.keepalive_until_here)`.
-        let host = HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|m| m.module_get("keepalive_until_here"))
-            .expect("HOST_ENV missing objectmodel.keepalive_until_here");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `objectmodel.keepalive_until_here`"
-        );
     }
 
     #[test]
@@ -7416,79 +7402,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_identityhash_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.identityhash)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("identityhash"))
-            .expect("HOST_ENV missing lltype.identityhash");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.identityhash`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_runtime_type_info_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.runtime_type_info)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("runtime_type_info"))
-            .expect("HOST_ENV missing lltype.runtime_type_info");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.runtime_type_info`"
-        );
-    }
-
-    #[test]
-    fn copy_nonoverlapping_typer_is_shared_by_core_and_std_ptr() {
-        let std_host = HOST_ENV
-            .import_module("std.ptr")
-            .and_then(|m| m.module_get("copy_nonoverlapping"))
-            .expect("HOST_ENV missing std.ptr.copy_nonoverlapping");
-        let core_host = HOST_ENV
-            .import_module("core.ptr")
-            .and_then(|m| m.module_get("copy_nonoverlapping"))
-            .expect("HOST_ENV missing core.ptr.copy_nonoverlapping");
-        assert_eq!(
-            std_host, core_host,
-            "core.ptr.copy_nonoverlapping must be the std.ptr HostObject"
-        );
-        assert_eq!(std_host.qualname(), "std.ptr.copy_nonoverlapping");
-        assert!(
-            lookup_typer(&std_host).is_some(),
-            "BUILTIN_TYPER missing std.ptr.copy_nonoverlapping"
-        );
-        assert!(
-            lookup_typer(&core_host).is_some(),
-            "the shared HostObject must carry the typer"
-        );
-    }
-
-    #[test]
-    fn copy_typer_is_shared_by_core_and_std_ptr() {
-        let std_host = HOST_ENV
-            .import_module("std.ptr")
-            .and_then(|m| m.module_get("copy"))
-            .expect("HOST_ENV missing std.ptr.copy");
-        let core_host = HOST_ENV
-            .import_module("core.ptr")
-            .and_then(|m| m.module_get("copy"))
-            .expect("HOST_ENV missing core.ptr.copy");
-        assert_eq!(
-            std_host, core_host,
-            "core.ptr.copy must be the std.ptr HostObject"
-        );
-        assert_eq!(std_host.qualname(), "std.ptr.copy");
-        assert!(
-            lookup_typer(&std_host).is_some(),
-            "BUILTIN_TYPER missing std.ptr.copy"
-        );
-        assert!(
-            lookup_typer(&core_host).is_some(),
-            "the shared HostObject must carry the typer"
-        );
+    fn ptr_copy_typer_is_shared_by_core_and_std_ptr() {
+        for attr in ["copy_nonoverlapping", "copy"] {
+            let std_host = HOST_ENV
+                .import_module("std.ptr")
+                .and_then(|m| m.module_get(attr))
+                .unwrap_or_else(|| panic!("HOST_ENV missing std.ptr.{attr}"));
+            let core_host = HOST_ENV
+                .import_module("core.ptr")
+                .and_then(|m| m.module_get(attr))
+                .unwrap_or_else(|| panic!("HOST_ENV missing core.ptr.{attr}"));
+            assert_eq!(
+                std_host, core_host,
+                "core.ptr.{attr} must be the std.ptr HostObject"
+            );
+            assert_eq!(
+                std_host.qualname(),
+                format!("std.ptr.{attr}"),
+                "std.ptr.{attr}"
+            );
+            assert!(
+                lookup_typer(&std_host).is_some(),
+                "BUILTIN_TYPER missing std.ptr.{attr}"
+            );
+            assert!(
+                lookup_typer(&core_host).is_some(),
+                "the shared HostObject must carry the typer ({attr})"
+            );
+        }
     }
 
     #[test]
@@ -7545,358 +7486,179 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rtype_raw_memcopy_of_ccharp_emits_cast_ptr_to_adr() {
+    fn rtype_raw_copy_of_ccharp_emits_cast_ptr_to_adr() {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomePtr, s_none};
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
         use crate::translator::rtyper::rmodel::PtrRepr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        let LowLevelType::Ptr(ptr_ty) = (*CCHARP).clone() else {
-            panic!("CCHARP is a pointer");
-        };
-        let r_ptr: Arc<dyn Repr> = Arc::new(PtrRepr::new(*ptr_ty.clone()));
-        let r_signed = rtyper
-            .getprimitiverepr(&LowLevelType::Signed)
-            .expect("Signed primitive repr");
-        let r_none = rtyper.getrepr(&s_none()).expect("s_None repr");
-        let src = Variable::named("src");
-        src.set_concretetype(Some((*CCHARP).clone()));
-        let dest = Variable::named("dest");
-        dest.set_concretetype(Some((*CCHARP).clone()));
-        let size = Variable::named("size");
-        size.set_concretetype(Some(LowLevelType::Signed));
-        let result = Variable::named("copied");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
+        for (rtype, emitted) in [
+            (rtype_raw_memcopy as BuiltinTyperFn, "raw_memcopy"),
+            (rtype_raw_memmove, "raw_memmove"),
+        ] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rtyper = Rc::new(RPythonTyper::new(&ann));
+            let LowLevelType::Ptr(ptr_ty) = (*CCHARP).clone() else {
+                panic!("CCHARP is a pointer");
+            };
+            let r_ptr: Arc<dyn Repr> = Arc::new(PtrRepr::new(*ptr_ty.clone()));
+            let r_signed = rtyper
+                .getprimitiverepr(&LowLevelType::Signed)
+                .expect("Signed primitive repr");
+            let r_none = rtyper.getrepr(&s_none()).expect("s_None repr");
+            let src = Variable::named("src");
+            src.set_concretetype(Some((*CCHARP).clone()));
+            let dest = Variable::named("dest");
+            dest.set_concretetype(Some((*CCHARP).clone()));
+            let size = Variable::named("size");
+            size.set_concretetype(Some(LowLevelType::Signed));
+            let result = Variable::named("copied");
+            let llops = empty_llops(&rtyper);
+            let hop = operation(
+                &rtyper,
+                &llops,
+                "simple_call",
                 vec![
                     Hlvalue::Variable(src),
                     Hlvalue::Variable(dest),
                     Hlvalue::Variable(size),
                 ],
                 Hlvalue::Variable(result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::Ptr(SomePtr::new(*ptr_ty.clone())),
-            SomeValue::Ptr(SomePtr::new(*ptr_ty)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(r_ptr.clone()), Some(r_ptr), Some(r_signed)]);
-        *hop.r_result.borrow_mut() = Some(r_none);
-        let out = rtype_raw_memcopy(&hop, &HashMap::new())
-            .expect("rbuiltin.py rtype_raw_memcopy inputargs(Address, Address, Signed) of CCHARP");
-        assert!(
-            out.is_none(),
-            "rtype_raw_memcopy has no resulttype, got {out:?}"
-        );
-        let names: Vec<String> = llops
-            .borrow()
-            .ops
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert_eq!(
-            names
+            );
+            hop.args_s.borrow_mut().extend([
+                SomeValue::Ptr(SomePtr::new(*ptr_ty.clone())),
+                SomeValue::Ptr(SomePtr::new(*ptr_ty)),
+                SomeValue::Integer(SomeInteger::new(false, false)),
+            ]);
+            hop.args_r
+                .borrow_mut()
+                .extend([Some(r_ptr.clone()), Some(r_ptr), Some(r_signed)]);
+            *hop.r_result.borrow_mut() = Some(r_none);
+            let out = rtype(&hop, &HashMap::new())
+                .expect("inputargs(Address, Address, Signed) of CCHARP");
+            assert!(out.is_none(), "{emitted} has no resulttype, got {out:?}");
+            let names: Vec<String> = llops
+                .borrow()
+                .ops
                 .iter()
-                .filter(|name| *name == "cast_ptr_to_adr")
-                .count(),
-            2,
-            "PtrRepr→AddressRepr is cast_ptr_to_adr (raddress.py), got {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "raw_memcopy"),
-            "raw_memcopy missing from {names:?}"
-        );
+                .map(|op| op.opname.clone())
+                .collect();
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|name| *name == "cast_ptr_to_adr")
+                    .count(),
+                2,
+                "PtrRepr→AddressRepr is cast_ptr_to_adr (raddress.py), got {names:?}"
+            );
+            assert!(
+                names.iter().any(|name| name == emitted),
+                "{emitted} missing from {names:?}"
+            );
+        }
     }
 
     #[test]
-    fn rtype_raw_memmove_of_ccharp_emits_cast_ptr_to_adr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::annotator::model::{SomeInteger, SomePtr, s_none};
+    fn ptr_copy_s_none_simple_call_emits_its_raw_copy() {
+        use crate::annotator::model::{SomeInstance, SomeInteger, s_none};
         use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
-        use crate::translator::rtyper::rmodel::PtrRepr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        let LowLevelType::Ptr(ptr_ty) = (*CCHARP).clone() else {
-            panic!("CCHARP is a pointer");
-        };
-        let r_ptr: Arc<dyn Repr> = Arc::new(PtrRepr::new(*ptr_ty.clone()));
-        let r_signed = rtyper
-            .getprimitiverepr(&LowLevelType::Signed)
-            .expect("Signed primitive repr");
-        let r_none = rtyper.getrepr(&s_none()).expect("s_None repr");
-        let src = Variable::named("src");
-        src.set_concretetype(Some((*CCHARP).clone()));
-        let dest = Variable::named("dest");
-        dest.set_concretetype(Some((*CCHARP).clone()));
-        let size = Variable::named("size");
-        size.set_concretetype(Some(LowLevelType::Signed));
-        let result = Variable::named("moved");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
+        for (function, emitted, other) in [
+            ("copy_nonoverlapping", "raw_memcopy", "raw_memmove"),
+            ("copy", "raw_memmove", "raw_memcopy"),
+        ] {
+            let host = HOST_ENV
+                .import_module("std.ptr")
+                .and_then(|m| m.module_get(function))
+                .unwrap_or_else(|| panic!("HOST_ENV missing std.ptr.{function}"));
+            let (ann, rtyper) = initialized_rtyper();
+
+            // Instance / OBJECT is a fixed-size GcStruct. SomeString's STR
+            // is varsize (`chars` array), so sizeof of that pointee errors.
+            let src = Variable::named("src");
+            src.annotation
+                .replace(Some(Rc::new(SomeValue::Instance(SomeInstance::new(
+                    None,
+                    false,
+                    Default::default(),
+                )))));
+            let dst = Variable::named("dst");
+            dst.annotation
+                .replace(Some(Rc::new(SomeValue::Instance(SomeInstance::new(
+                    None,
+                    false,
+                    Default::default(),
+                )))));
+            let count = Variable::named("count");
+            count
+                .annotation
+                .replace(Some(Rc::new(SomeValue::Integer(SomeInteger::new(
+                    true, true,
+                )))));
+            let result = Variable::named("copied");
+            result.annotation.replace(Some(Rc::new(s_none())));
+
+            let spaceop = SpaceOperation::new(
                 "simple_call".to_string(),
                 vec![
-                    Hlvalue::Variable(src),
-                    Hlvalue::Variable(dest),
-                    Hlvalue::Variable(size),
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(host))),
+                    Hlvalue::Variable(src.clone()),
+                    Hlvalue::Variable(dst.clone()),
+                    Hlvalue::Variable(count.clone()),
                 ],
-                Hlvalue::Variable(result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::Ptr(SomePtr::new(*ptr_ty.clone())),
-            SomeValue::Ptr(SomePtr::new(*ptr_ty)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(r_ptr.clone()), Some(r_ptr), Some(r_signed)]);
-        *hop.r_result.borrow_mut() = Some(r_none);
-        let out = rtype_raw_memmove(&hop, &HashMap::new())
-            .expect("llmemory.py RawMemmoveEntry.specialize_call of CCHARP");
-        assert!(
-            out.is_none(),
-            "rtype_raw_memmove has no resulttype, got {out:?}"
-        );
-        let names: Vec<String> = llops
-            .borrow()
-            .ops
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert_eq!(
-            names
+                Hlvalue::Variable(result.clone()),
+            );
+            let llops = empty_llops(&rtyper);
+            let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
+            hop.setup().expect("copy hop setup");
+            // `setup_block_entry` stamps each input's concretetype before
+            // `translate_hl_to_ll`. These operands are not block inputs.
+            for var in [&src, &dst, &count] {
+                let shell = ann.binding(&Hlvalue::Variable(var.clone()));
+                let repr = rtyper.getrepr(&shell).expect("operand repr");
+                var.set_concretetype(Some(repr.lowleveltype().clone()));
+            }
+            let mut varmapping = HashMap::new();
+            rtyper
+                .translate_hl_to_ll(&hop, &mut varmapping)
+                .expect("s_None simple_call must agree with the void copy");
+            let names: Vec<String> = llops
+                .borrow()
+                .ops
                 .iter()
-                .filter(|name| *name == "cast_ptr_to_adr")
-                .count(),
-            2,
-            "PtrRepr→AddressRepr is cast_ptr_to_adr (raddress.py), got {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "raw_memmove"),
-            "raw_memmove missing from {names:?}"
-        );
-    }
-
-    #[test]
-    fn copy_nonoverlapping_s_none_simple_call_emits_raw_memcopy() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::annotator::model::{SomeInstance, SomeInteger, s_none};
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-
-        let host = HOST_ENV
-            .import_module("std.ptr")
-            .and_then(|m| m.module_get("copy_nonoverlapping"))
-            .expect("HOST_ENV missing std.ptr.copy_nonoverlapping");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-
-        // Instance / OBJECT is a fixed-size GcStruct. SomeString's STR
-        // is varsize (`chars` array), so sizeof of that pointee errors.
-        let src = Variable::named("src");
-        src.annotation
-            .replace(Some(Rc::new(SomeValue::Instance(SomeInstance::new(
-                None,
-                false,
-                Default::default(),
-            )))));
-        let dst = Variable::named("dst");
-        dst.annotation
-            .replace(Some(Rc::new(SomeValue::Instance(SomeInstance::new(
-                None,
-                false,
-                Default::default(),
-            )))));
-        let count = Variable::named("count");
-        count
-            .annotation
-            .replace(Some(Rc::new(SomeValue::Integer(SomeInteger::new(
-                true, true,
-            )))));
-        let result = Variable::named("copied");
-        result.annotation.replace(Some(Rc::new(s_none())));
-
-        let spaceop = SpaceOperation::new(
-            "simple_call".to_string(),
-            vec![
-                Hlvalue::Constant(Constant::new(ConstValue::HostObject(host))),
-                Hlvalue::Variable(src.clone()),
-                Hlvalue::Variable(dst.clone()),
-                Hlvalue::Variable(count.clone()),
-            ],
-            Hlvalue::Variable(result.clone()),
-        );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
-        hop.setup().expect("copy_nonoverlapping hop setup");
-        // `setup_block_entry` stamps each input's concretetype before
-        // `translate_hl_to_ll`. These operands are not block inputs.
-        for var in [&src, &dst, &count] {
-            let shell = ann.binding(&Hlvalue::Variable(var.clone()));
-            let repr = rtyper.getrepr(&shell).expect("operand repr");
-            var.set_concretetype(Some(repr.lowleveltype().clone()));
+                .map(|op| op.opname.clone())
+                .collect();
+            assert!(
+                names.iter().any(|name| name == emitted),
+                "{emitted} missing from {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| name == other),
+                "{function} must not emit {other}, got {names:?}"
+            );
+            assert!(
+                names.iter().any(|name| name == "int_mul"),
+                "element count must scale by sizeof, missing int_mul in {names:?}"
+            );
+            assert!(
+                names.iter().any(|name| name == "cast_ptr_to_adr"),
+                "Ptr operands must convert to Address, missing cast_ptr_to_adr in {names:?}"
+            );
+            assert_eq!(result.concretetype(), Some(LowLevelType::Void));
         }
-        let mut varmapping = HashMap::new();
-        rtyper
-            .translate_hl_to_ll(&hop, &mut varmapping)
-            .expect("s_None simple_call must agree with the void copy");
-        let names: Vec<String> = llops
-            .borrow()
-            .ops
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert!(
-            names.iter().any(|name| name == "raw_memcopy"),
-            "raw_memcopy missing from {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "int_mul"),
-            "element count must scale by sizeof, missing int_mul in {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "cast_ptr_to_adr"),
-            "Ptr operands must convert to Address, missing cast_ptr_to_adr in {names:?}"
-        );
-        assert_eq!(result.concretetype(), Some(LowLevelType::Void));
-    }
-
-    #[test]
-    fn copy_s_none_simple_call_emits_raw_memmove() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::annotator::model::{SomeInstance, SomeInteger, s_none};
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-
-        let host = HOST_ENV
-            .import_module("std.ptr")
-            .and_then(|m| m.module_get("copy"))
-            .expect("HOST_ENV missing std.ptr.copy");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-
-        // Instance / OBJECT is a fixed-size GcStruct. SomeString's STR
-        // is varsize (`chars` array), so sizeof of that pointee errors.
-        let src = Variable::named("src");
-        src.annotation
-            .replace(Some(Rc::new(SomeValue::Instance(SomeInstance::new(
-                None,
-                false,
-                Default::default(),
-            )))));
-        let dst = Variable::named("dst");
-        dst.annotation
-            .replace(Some(Rc::new(SomeValue::Instance(SomeInstance::new(
-                None,
-                false,
-                Default::default(),
-            )))));
-        let count = Variable::named("count");
-        count
-            .annotation
-            .replace(Some(Rc::new(SomeValue::Integer(SomeInteger::new(
-                true, true,
-            )))));
-        let result = Variable::named("copied");
-        result.annotation.replace(Some(Rc::new(s_none())));
-
-        let spaceop = SpaceOperation::new(
-            "simple_call".to_string(),
-            vec![
-                Hlvalue::Constant(Constant::new(ConstValue::HostObject(host))),
-                Hlvalue::Variable(src.clone()),
-                Hlvalue::Variable(dst.clone()),
-                Hlvalue::Variable(count.clone()),
-            ],
-            Hlvalue::Variable(result.clone()),
-        );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
-        hop.setup().expect("copy hop setup");
-        // `setup_block_entry` stamps each input's concretetype before
-        // `translate_hl_to_ll`. These operands are not block inputs.
-        for var in [&src, &dst, &count] {
-            let shell = ann.binding(&Hlvalue::Variable(var.clone()));
-            let repr = rtyper.getrepr(&shell).expect("operand repr");
-            var.set_concretetype(Some(repr.lowleveltype().clone()));
-        }
-        let mut varmapping = HashMap::new();
-        rtyper
-            .translate_hl_to_ll(&hop, &mut varmapping)
-            .expect("s_None simple_call must agree with the void copy");
-        let names: Vec<String> = llops
-            .borrow()
-            .ops
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert!(
-            names.iter().any(|name| name == "raw_memmove"),
-            "raw_memmove missing from {names:?}"
-        );
-        assert!(
-            !names.iter().any(|name| name == "raw_memcopy"),
-            "copy must not emit raw_memcopy, got {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "int_mul"),
-            "element count must scale by sizeof, missing int_mul in {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "cast_ptr_to_adr"),
-            "Ptr operands must convert to Address, missing cast_ptr_to_adr in {names:?}"
-        );
-        assert_eq!(result.concretetype(), Some(LowLevelType::Void));
     }
 
     #[test]
     fn ptr_write_s_none_simple_call_emits_raw_memcopy() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInstance, s_none};
         use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
         let host = HOST_ENV
             .import_module("std.ptr")
             .and_then(|m| m.module_get("write"))
             .expect("HOST_ENV missing std.ptr.write");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let dst = Variable::named("dst");
         dst.annotation
@@ -7924,7 +7686,7 @@ pub(crate) mod tests {
             ],
             Hlvalue::Variable(result.clone()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
         hop.setup().expect("ptr::write hop setup");
         for var in [&dst, &src] {
@@ -7955,21 +7717,14 @@ pub(crate) mod tests {
 
     #[test]
     fn ptr_write_of_an_integer_emits_raw_store() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, s_none};
         use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
         let host = HOST_ENV
             .import_module("std.ptr")
             .and_then(|m| m.module_get("write"))
             .expect("HOST_ENV missing std.ptr.write");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         // `*mut usize` is an integer address (`tyref_is_raw_pointer`).
         let dst = Variable::named("dst");
@@ -7994,7 +7749,7 @@ pub(crate) mod tests {
             ],
             Hlvalue::Variable(result.clone()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
         hop.setup().expect("ptr::write hop setup");
         for var in [&dst, &src] {
@@ -8025,22 +7780,15 @@ pub(crate) mod tests {
 
     #[test]
     fn ptr_write_of_a_pointer_word_emits_raw_store() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInstance, SomePtr, s_none};
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::lltype::{FuncType, Ptr, PtrTarget};
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
         let host = HOST_ENV
             .import_module("std.ptr")
             .and_then(|m| m.module_get("write"))
             .expect("HOST_ENV missing std.ptr.write");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         // Declared pointee T is a function-pointer word (`*mut fn()`).
         // `src` is an instance, so `r_src` is `Ptr` — the discriminator
@@ -8072,7 +7820,7 @@ pub(crate) mod tests {
             ],
             Hlvalue::Variable(result.clone()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
         hop.setup().expect("ptr::write hop setup");
         for var in [&dst, &src] {
@@ -8109,21 +7857,14 @@ pub(crate) mod tests {
         crate::flowspace::model::Variable,
         Result<(), TyperError>,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::s_none;
         use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
         let host = HOST_ENV
             .import_module("std.ptr")
             .and_then(|m| m.module_get("write"))
             .expect("HOST_ENV missing std.ptr.write");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let dst = Variable::named("dst");
         dst.annotation.replace(Some(Rc::new(dst_ann)));
@@ -8141,7 +7882,7 @@ pub(crate) mod tests {
             ],
             Hlvalue::Variable(result.clone()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
         hop.setup().expect("ptr::write hop setup");
         for var in [&dst, &src] {
@@ -8342,22 +8083,15 @@ pub(crate) mod tests {
 
     #[test]
     fn copy_nonoverlapping_ccharp_scales_by_item_not_array() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomePtr, s_none};
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
 
         let host = HOST_ENV
             .import_module("std.ptr")
             .and_then(|m| m.module_get("copy_nonoverlapping"))
             .expect("HOST_ENV missing std.ptr.copy_nonoverlapping");
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         // `CCHARP` is `Ptr(Array(Char, nolength))`. sizeof of the Array
         // itself errors (`_is_varsize`); the copy is `count` Char items.
@@ -8393,7 +8127,7 @@ pub(crate) mod tests {
             ],
             Hlvalue::Variable(result.clone()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), Rc::clone(&llops));
         hop.setup().expect("copy_nonoverlapping hop setup");
         for var in [&src, &dst, &count] {
@@ -8424,64 +8158,6 @@ pub(crate) mod tests {
             "Ptr operands must convert to Address, missing cast_ptr_to_adr in {names:?}"
         );
         assert_eq!(result.concretetype(), Some(LowLevelType::Void));
-    }
-
-    #[test]
-    fn install_default_typers_registers_direct_ptradd_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.direct_ptradd)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("direct_ptradd"))
-            .expect("HOST_ENV missing lltype.direct_ptradd");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.direct_ptradd`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_direct_fieldptr_and_arrayitems_from_lltype_module() {
-        // rbuiltin.py / 455-461 — `@typer_for(lltype.direct_fieldptr)` /
-        // `@typer_for(lltype.direct_arrayitems)`.
-        for attr in ["direct_fieldptr", "direct_arrayitems"] {
-            let host = HOST_ENV
-                .import_module("rpython.rtyper.lltypesystem.lltype")
-                .and_then(|m| m.module_get(attr))
-                .unwrap_or_else(|| panic!("HOST_ENV missing lltype.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `lltype.{attr}`"
-            );
-        }
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_opaque_ptr_and_length_of_gcarray_from_lltype_module() {
-        // rbuiltin.py / 438-444 — `@typer_for(lltype.cast_opaque_ptr)` /
-        // `@typer_for(lltype.length_of_simple_gcarray_from_opaque)`.
-        for attr in ["cast_opaque_ptr", "length_of_simple_gcarray_from_opaque"] {
-            let host = HOST_ENV
-                .import_module("rpython.rtyper.lltypesystem.lltype")
-                .and_then(|m| m.module_get(attr))
-                .unwrap_or_else(|| panic!("HOST_ENV missing lltype.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `lltype.{attr}`"
-            );
-        }
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_pointer_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.cast_pointer)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("cast_pointer"))
-            .expect("HOST_ENV missing lltype.cast_pointer");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.cast_pointer`"
-        );
     }
 
     #[test]
@@ -8523,45 +8199,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_render_immortal_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.render_immortal)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("render_immortal"))
-            .expect("HOST_ENV missing lltype.render_immortal");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.render_immortal`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_primitive_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.cast_primitive)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("cast_primitive"))
-            .expect("HOST_ENV missing lltype.cast_primitive");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.cast_primitive`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_raw_malloc_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.raw_malloc)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("raw_malloc"))
-            .expect("HOST_ENV missing llmemory.raw_malloc");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.raw_malloc`"
-        );
-    }
-
-    #[test]
     fn install_default_typers_registers_std_alloc_from_host_env() {
         for (module, attr) in [
             ("std.alloc", "alloc"),
@@ -8589,32 +8226,6 @@ pub(crate) mod tests {
         assert_eq!(
             std_zeroed, alloc_zeroed,
             "alloc::alloc::alloc_zeroed shares the std.alloc HostObject"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_raw_malloc_usage_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.raw_malloc_usage)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("raw_malloc_usage"))
-            .expect("HOST_ENV missing llmemory.raw_malloc_usage");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.raw_malloc_usage`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_raw_memmove_from_llmemory_module() {
-        // `llmemory.py` `RawMemmoveEntry`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("raw_memmove"))
-            .expect("HOST_ENV missing llmemory.raw_memmove");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.raw_memmove`"
         );
     }
 
@@ -8664,19 +8275,6 @@ pub(crate) mod tests {
             llops.ops.iter().any(|op| op.opname == "raw_memmove"),
             "raw_memmove missing from {:?}",
             llops.ops.iter().map(|op| &op.opname).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_ptr_to_adr_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.cast_ptr_to_adr)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("cast_ptr_to_adr"))
-            .expect("HOST_ENV missing llmemory.cast_ptr_to_adr");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.cast_ptr_to_adr`"
         );
     }
 
@@ -8757,32 +8355,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_cast_int_to_adr_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.cast_int_to_adr)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("cast_int_to_adr"))
-            .expect("HOST_ENV missing llmemory.cast_int_to_adr");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.cast_int_to_adr`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_malloc_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.malloc)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("malloc"))
-            .expect("HOST_ENV missing lltype.malloc");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.malloc`"
-        );
-    }
-
-    #[test]
     fn install_default_typers_registers_varsize_gc_header_allocs() {
         for leaf in [
             "alloc_varsize_with_gc_header",
@@ -8800,32 +8372,6 @@ pub(crate) mod tests {
                 "BUILTIN_TYPER missing entry for `majit_gc.header.{leaf}`"
             );
         }
-    }
-
-    #[test]
-    fn install_default_typers_registers_free_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.free)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("free"))
-            .expect("HOST_ENV missing lltype.free");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.free`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_free_non_gc_object_from_objectmodel_module() {
-        // rbuiltin.py — `@typer_for(objectmodel.free_non_gc_object)`.
-        let host = HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|m| m.module_get("free_non_gc_object"))
-            .expect("HOST_ENV missing objectmodel.free_non_gc_object");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `objectmodel.free_non_gc_object`"
-        );
     }
 
     #[test]
@@ -9418,14 +8964,13 @@ pub(crate) mod tests {
     #[test]
     fn rtype_builtin_int_non_string_branch_delegates_to_args_r_rtype_int() {
         use crate::annotator::model::SomeInteger;
-        use crate::flowspace::model::{Hlvalue, Variable};
+        use crate::flowspace::model::Hlvalue;
         use crate::translator::rtyper::rint::IntegerRepr;
 
         let hop = dummy_hop();
         // Seed the variable with a concretetype so hop.genop's
         // assertion doesn't panic inside IntegerRepr::rtype_int.
-        let var = Variable::new();
-        var.set_concretetype(Some(LowLevelType::Signed));
+        let var = typed_var(LowLevelType::Signed);
         hop.args_v.borrow_mut().push(Hlvalue::Variable(var));
         hop.args_s
             .borrow_mut()
@@ -9466,12 +9011,10 @@ pub(crate) mod tests {
 
     #[test]
     fn rtype_builtin_get_raw_address_of_string_converts_somestring_variable_via_string_repr() {
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rstr::string_repr;
 
         let r_str = string_repr();
-        let v = Variable::new();
-        v.set_concretetype(Some(r_str.lowleveltype().clone()));
+        let v = typed_var(r_str.lowleveltype().clone());
         let (_ann, hop) = get_raw_address_of_string_hop(Hlvalue::Variable(v));
         let result = rtype_builtin_get_raw_address_of_string(&hop, &HashMap::new())
             .expect("rtype")
@@ -9519,66 +9062,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rtype_builtin_unicode_delegates_to_default_rtype_unicode_stub() {
+    fn rtype_builtin_unicode_bytearray_list_delegate_to_default_stubs() {
         use crate::annotator::model::SomeInteger;
         use crate::flowspace::model::{Hlvalue, Variable};
         use crate::translator::rtyper::rint::IntegerRepr;
 
-        let hop = dummy_hop();
-        hop.args_v
-            .borrow_mut()
-            .push(Hlvalue::Variable(Variable::new()));
-        hop.args_s
-            .borrow_mut()
-            .push(SomeValue::Integer(SomeInteger::new(false, false)));
-        let int_repr: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
-        hop.args_r.borrow_mut().push(Some(int_repr));
+        type Rtype = fn(&HighLevelOp, &HashMap<String, usize>) -> RTypeResult;
+        for (name, rtype, needle) in [
+            ("unicode", rtype_builtin_unicode as Rtype, "unicode"),
+            ("bytearray", rtype_builtin_bytearray as Rtype, "bytearray"),
+            ("list", rtype_builtin_list as Rtype, "bltn_list"),
+        ] {
+            let hop = dummy_hop();
+            hop.args_v
+                .borrow_mut()
+                .push(Hlvalue::Variable(Variable::new()));
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Integer(SomeInteger::new(false, false)));
+            let int_repr: Arc<dyn Repr> =
+                Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
+            hop.args_r.borrow_mut().push(Some(int_repr));
 
-        let err = rtype_builtin_unicode(&hop, &HashMap::new()).unwrap_err();
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("unicode"));
-    }
-
-    #[test]
-    fn rtype_builtin_bytearray_delegates_to_default_rtype_bytearray_stub() {
-        use crate::annotator::model::SomeInteger;
-        use crate::flowspace::model::{Hlvalue, Variable};
-        use crate::translator::rtyper::rint::IntegerRepr;
-
-        let hop = dummy_hop();
-        hop.args_v
-            .borrow_mut()
-            .push(Hlvalue::Variable(Variable::new()));
-        hop.args_s
-            .borrow_mut()
-            .push(SomeValue::Integer(SomeInteger::new(false, false)));
-        let int_repr: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
-        hop.args_r.borrow_mut().push(Some(int_repr));
-
-        let err = rtype_builtin_bytearray(&hop, &HashMap::new()).unwrap_err();
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("bytearray"));
-    }
-
-    #[test]
-    fn rtype_builtin_list_delegates_to_default_rtype_bltn_list_stub() {
-        use crate::annotator::model::SomeInteger;
-        use crate::flowspace::model::{Hlvalue, Variable};
-        use crate::translator::rtyper::rint::IntegerRepr;
-
-        let hop = dummy_hop();
-        hop.args_v
-            .borrow_mut()
-            .push(Hlvalue::Variable(Variable::new()));
-        hop.args_s
-            .borrow_mut()
-            .push(SomeValue::Integer(SomeInteger::new(false, false)));
-        let int_repr: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
-        hop.args_r.borrow_mut().push(Some(int_repr));
-
-        let err = rtype_builtin_list(&hop, &HashMap::new()).unwrap_err();
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("bltn_list"));
+            let err = rtype(&hop, &HashMap::new()).unwrap_err();
+            assert!(err.is_missing_rtype_operation(), "{name}");
+            assert!(
+                err.to_string().contains(needle),
+                "{name}: expected {needle} in {}",
+                err
+            );
+        }
     }
 
     #[test]
@@ -9586,7 +9099,7 @@ pub(crate) mod tests {
     fn rtype_EnvironmentError_init_stores_errno_zero_for_a_bare_self() {
         use crate::annotator::classdesc::{Attribute, ClassDef};
         use crate::annotator::model::{SomeInstance, SomeInteger};
-        use crate::flowspace::model::{Hlvalue, Variable};
+        use crate::flowspace::model::Hlvalue;
         use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
         use crate::translator::rtyper::rmodel::Repr;
 
@@ -9604,8 +9117,7 @@ pub(crate) mod tests {
             .insert("errno".to_string(), errno);
         let r_self = getinstancerepr(&hop.rtyper, Some(&classdef), Flavor::Gc).expect("repr");
         Repr::setup(r_self.as_ref()).expect("setup");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_self.lowleveltype().clone()));
+        let v_self = typed_var(r_self.lowleveltype().clone());
         let r_dyn: std::sync::Arc<dyn Repr> = r_self;
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_self));
         hop.args_s
@@ -9672,8 +9184,7 @@ pub(crate) mod tests {
             .insert("winerror".to_string(), winerror);
         let r_self = getinstancerepr(&hop.rtyper, Some(&classdef), Flavor::Gc).expect("repr");
         Repr::setup(r_self.as_ref()).expect("setup");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_self.lowleveltype().clone()));
+        let v_self = typed_var(r_self.lowleveltype().clone());
         let r_dyn: std::sync::Arc<dyn Repr> = r_self;
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_self),
@@ -9742,7 +9253,7 @@ pub(crate) mod tests {
         use crate::annotator::classdesc::ClassDef;
         use crate::annotator::description::DescEntry;
         use crate::annotator::model::SomePBC;
-        use crate::flowspace::model::{ConstValue, GraphKey, Hlvalue, Variable};
+        use crate::flowspace::model::{ConstValue, GraphKey, Hlvalue};
         use crate::translator::rtyper::rclass::{CLASSTYPE, Flavor, OBJECTPTR, getinstancerepr};
         use crate::translator::rtyper::rmodel::Repr;
         use crate::translator::rtyper::rpbc::ClassesPBCRepr;
@@ -9776,8 +9287,7 @@ pub(crate) mod tests {
             let graph = classdef.borrow().my_instantiate_graph.clone().unwrap();
             expected_graphs.push(GraphKey::of(&graph).as_usize());
         }
-        let v_cls = Variable::new();
-        v_cls.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_cls = typed_var(CLASSTYPE.clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_cls));
         hop.args_s
             .borrow_mut()
@@ -10002,18 +9512,10 @@ pub(crate) mod tests {
         use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
         use crate::translator::rtyper::rmodel::{PtrRepr, Repr};
 
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::SpaceOperation;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -10033,8 +9535,7 @@ pub(crate) mod tests {
         let inst_repr =
             getinstancerepr(&hop.rtyper, Some(&classdef), Flavor::Gc).expect("instance repr");
         Repr::setup(inst_repr.as_ref()).expect("setup instance");
-        let v_inst = Variable::new();
-        v_inst.set_concretetype(Some(inst_repr.lowleveltype().clone()));
+        let v_inst = typed_var(inst_repr.lowleveltype().clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_inst));
         hop.args_s
             .borrow_mut()
@@ -10072,7 +9573,7 @@ pub(crate) mod tests {
     #[test]
     fn rtype_llstr_string_repr_emits_same_as() {
         use crate::annotator::model::s_str0;
-        use crate::flowspace::model::{Hlvalue, Variable};
+        use crate::flowspace::model::Hlvalue;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rmodel::{PtrRepr, Repr};
         use crate::translator::rtyper::rstr::string_repr;
@@ -10085,8 +9586,7 @@ pub(crate) mod tests {
             Arc::ptr_eq(&(r_str.clone() as Arc<dyn Repr>), &r_from),
             "SomeString rtypes as the string_repr singleton"
         );
-        let v = Variable::new();
-        v.set_concretetype(Some(r_str.lowleveltype().clone()));
+        let v = typed_var(r_str.lowleveltype().clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v.clone()));
         hop.args_s.borrow_mut().push(s_str);
         hop.args_r.borrow_mut().push(Some(r_from));
@@ -10123,7 +9623,7 @@ pub(crate) mod tests {
     #[test]
     fn rtype_llstr_someptr_strptr_is_rejected() {
         use crate::annotator::model::SomePtr;
-        use crate::flowspace::model::{Hlvalue, Variable};
+        use crate::flowspace::model::Hlvalue;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rmodel::{PtrRepr, Repr};
 
@@ -10136,8 +9636,7 @@ pub(crate) mod tests {
         let r_ptr = hop.rtyper.getrepr(&s_ptr).expect("PtrRepr(STRPTR)");
         assert_eq!(r_ptr.class_name(), "PtrRepr");
         assert_eq!(r_ptr.lowleveltype(), &strptr);
-        let v = Variable::new();
-        v.set_concretetype(Some(strptr));
+        let v = typed_var(strptr);
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v));
         hop.args_s.borrow_mut().push(s_ptr);
         hop.args_r.borrow_mut().push(Some(r_ptr));
@@ -10160,14 +9659,12 @@ pub(crate) mod tests {
     #[test]
     fn rtype_llstr_emits_same_as() {
         use crate::annotator::model::{SomeString, SomeValue};
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rmodel::Repr;
         use crate::translator::rtyper::rstr::string_repr;
 
         let hop = dummy_hop();
-        let v_str = Variable::new();
-        v_str.set_concretetype(Some(STRPTR.clone()));
+        let v_str = typed_var(STRPTR.clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_str));
         hop.args_s
             .borrow_mut()
@@ -10250,15 +9747,13 @@ pub(crate) mod tests {
 
     #[test]
     fn rtype_hlstr_specializes_to_one_same_as() {
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::llannotation::lltype_to_annotation;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rmodel::Repr;
         use crate::translator::rtyper::rstr::string_repr;
 
         let hop = dummy_hop();
-        let v_ll = Variable::new();
-        v_ll.set_concretetype(Some(STRPTR.clone()));
+        let v_ll = typed_var(STRPTR.clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_ll));
         hop.args_s
             .borrow_mut()
@@ -10283,14 +9778,12 @@ pub(crate) mod tests {
     #[test]
     fn rtype_llstr_specializes_to_one_same_as() {
         use crate::annotator::model::SomeString;
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         use crate::translator::rtyper::rmodel::Repr;
         use crate::translator::rtyper::rstr::string_repr;
 
         let hop = dummy_hop();
-        let v_s = Variable::new();
-        v_s.set_concretetype(Some(STRPTR.clone()));
+        let v_s = typed_var(STRPTR.clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_s));
         hop.args_s
             .borrow_mut()
@@ -10320,18 +9813,10 @@ pub(crate) mod tests {
         use crate::translator::rtyper::rmodel::Repr;
         use crate::translator::rtyper::rrange::{AbstractRangeRepr, RangeIteratorRepr};
 
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::SpaceOperation;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -10344,8 +9829,7 @@ pub(crate) mod tests {
         );
         let r_rng = AbstractRangeRepr::new(1).expect("step-1 range");
         let iter = std::sync::Arc::new(RangeIteratorRepr::new(&r_rng).expect("range iterator"));
-        let v_rng = Variable::new();
-        v_rng.set_concretetype(Some(r_rng.lowleveltype().clone()));
+        let v_rng = typed_var(r_rng.lowleveltype().clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_rng));
         hop.args_s
             .borrow_mut()
@@ -10363,14 +9847,7 @@ pub(crate) mod tests {
         assert_eq!(ops.ops.len(), 1);
         assert_eq!(ops.ops[0].opname, "direct_call");
         assert_eq!(ops.ops[0].result, out);
-        let Hlvalue::Constant(func) = &ops.ops[0].args[0] else {
-            panic!("direct_call arg0 is the helper");
-        };
-        let rendered = format!("{:?}", func.value);
-        assert!(
-            rendered.contains("ll_rangeiter"),
-            "reversed on a range iterator must call ll_rangeiter, got {rendered}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), "ll_rangeiter");
     }
 
     #[test]
@@ -10951,18 +10428,10 @@ pub(crate) mod tests {
         std::rc::Rc<crate::annotator::annrpython::RPythonAnnotator>,
         HighLevelOp,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -11244,39 +10713,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_hlinvoke_from_objectmodel_module() {
-        // rbuiltin.py — `@typer_for(objectmodel.hlinvoke)`.
-        let host = HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|m| m.module_get("hlinvoke"))
-            .expect("HOST_ENV missing objectmodel.hlinvoke");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `objectmodel.hlinvoke`"
-        );
-    }
-
-    #[test]
     fn hlinvoke_annotates_and_rtypes_through_the_pipeline() {
         // Upstream `test_hlinvoke_simple` (`rtyper/test/test_rpbc.py`):
         // annotate `ll_h(R, f, x): return hlinvoke(R, f, x, 2)` then
         // `specialize_more_blocks`. The graph is a `simple_call` of the
         // HOST_ENV `objectmodel.hlinvoke` HostObject — not a hand-built
         // HighLevelOp.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::{
             Block, BlockRefExt, ConstValue, Constant, FunctionGraph, Hlvalue, Link, SpaceOperation,
             Variable,
         };
-        use crate::translator::rtyper::rtyper::RPythonTyper;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let r_fn = hlinvoke_function_n_args(&ann, &rtyper, true, 2);
 
         let hlinvoke = HOST_ENV

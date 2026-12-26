@@ -4608,17 +4608,29 @@ mod tests {
     }
 
     #[test]
-    fn record_arg_is_arg_record_drop() {
-        assert_arg_shape(
-            arg_shape_target(
-                "w>w",
-                adt_leaf_ty("pyre_interpreter::pyframe::PyFrame"),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
-                'i',
+    fn adt_leaf_arg_is_arg_shape() {
+        for (path, detail) in [
+            ("pyre_interpreter::pyframe::PyFrame", "arg-record-drop"),
+            (
+                "majit_rlib::rbigint::NumberStringParser",
+                "arg-record-by-value",
             ),
-            "arg-record-drop",
-        );
+            (
+                "pyre_interpreter::baseobjspace::delattr_str::closure",
+                "arg-closure",
+            ),
+        ] {
+            assert_arg_shape(
+                arg_shape_target(
+                    "w>w",
+                    adt_leaf_ty(path),
+                    SourceParamSlot::Word { class: 'r' },
+                    'r',
+                    'i',
+                ),
+                detail,
+            );
+        }
     }
 
     #[test]
@@ -4899,20 +4911,6 @@ mod tests {
     }
 
     #[test]
-    fn noncopy_record_arg_is_arg_record_by_value() {
-        assert_arg_shape(
-            arg_shape_target(
-                "w>w",
-                adt_leaf_ty("majit_rlib::rbigint::NumberStringParser"),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
-                'i',
-            ),
-            "arg-record-by-value",
-        );
-    }
-
-    #[test]
     fn noncopy_result_err_arg_is_arg_enum_by_value() {
         assert_arg_shape(
             arg_shape_target(
@@ -4988,20 +4986,6 @@ mod tests {
                 'i',
             ),
             "arg-dyn",
-        );
-    }
-
-    #[test]
-    fn closure_env_arg_is_arg_closure() {
-        assert_arg_shape(
-            arg_shape_target(
-                "w>w",
-                adt_leaf_ty("pyre_interpreter::baseobjspace::delattr_str::closure"),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
-                'i',
-            ),
-            "arg-closure",
         );
     }
 
@@ -5111,63 +5095,41 @@ mod tests {
     }
 
     #[test]
-    fn option_i64_result_is_rtyped_instance() {
-        let plan = plan_adapter(&target(
-            ">w",
-            decl(Vec::new(), option_of(int64()), false),
-            LoweredSignature {
-                args: Vec::new(),
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(Vec::new()),
-            },
-            false,
-        ))
-        .expect("Option<i64> is a tagged GC instance");
-        assert_eq!(
-            plan.result,
-            ResultConversion::RtypedInstance {
-                intern_owner: "option::Option<i64>".to_string(),
-                shape: RtypedShape::Option {
-                    some: Box::new(ResultConversion::Word),
+    fn option_integer_results_are_rtyped_instances() {
+        let cases: [(&str, fn() -> TyShape, &str); 2] = [
+            ("i64", int64, "option::Option<i64>"),
+            // Tagged GC Option instance
+            // (`option_integer_instantiations_paint_distinct_class_roots`); no
+            // recorded one-word sentinel. `ll_dict_lookup` `-1` lives on the
+            // isize twin.
+            ("usize", usize_ty, "option::Option<usize>"),
+        ];
+        for (name, inner, intern_owner) in cases {
+            let ty = option_of(inner());
+            let plan = plan_adapter(&target(
+                ">w",
+                decl(Vec::new(), ty.clone(), false),
+                LoweredSignature {
+                    args: Vec::new(),
+                    result: 'r',
+                    exception_transformed: false,
+                    source_params: Some(Vec::new()),
                 },
-            }
-        );
-        assert_eq!(
-            result_reject_detail(&option_of(int64())),
-            "option-not-one-word"
-        );
-    }
-
-    #[test]
-    fn option_usize_result_is_rtyped_instance() {
-        // Tagged GC Option instance (`option_integer_instantiations_paint_distinct_class_roots`);
-        // no recorded one-word sentinel. `ll_dict_lookup` `-1` lives on the isize twin.
-        let plan = plan_adapter(&target(
-            ">w",
-            decl(Vec::new(), option_of(usize_ty()), false),
-            LoweredSignature {
-                args: Vec::new(),
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(Vec::new()),
-            },
-            false,
-        ))
-        .expect("Option<usize> is a tagged instance");
-        assert_eq!(
-            plan.result,
-            ResultConversion::RtypedInstance {
-                intern_owner: "option::Option<usize>".to_string(),
-                shape: RtypedShape::Option {
-                    some: Box::new(ResultConversion::Word),
+                false,
+            ))
+            .unwrap_or_else(|e| panic!("Option<{name}> is a tagged GC instance: {e}"));
+            assert_eq!(
+                plan.result,
+                ResultConversion::RtypedInstance {
+                    intern_owner: intern_owner.to_string(),
+                    shape: RtypedShape::Option {
+                        some: Box::new(ResultConversion::Word),
+                    },
                 },
-            }
-        );
-        assert_eq!(
-            result_reject_detail(&option_of(usize_ty())),
-            "option-not-one-word"
-        );
+                "{name}"
+            );
+            assert_eq!(result_reject_detail(&ty), "option-not-one-word", "{name}");
+        }
     }
 
     #[test]
@@ -5208,71 +5170,28 @@ mod tests {
     }
 
     #[test]
-    fn option_wtf8buf_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(wtf8buf()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<Wtf8Buf> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(true, true));
-    }
-
-    #[test]
-    fn option_string_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(string_ty()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<String> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(false, true));
-    }
-
-    #[test]
-    fn option_wtf8_ref_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(wtf8_ref()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<&Wtf8> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(true, false));
-    }
-
-    #[test]
-    fn option_str_ref_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(str_ref()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<&str> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(false, false));
+    fn option_string_results_are_option_scalar_str() {
+        let cases: [(&str, fn() -> TyShape, bool, bool); 4] = [
+            ("Wtf8Buf", wtf8buf, true, true),
+            ("String", string_ty, false, true),
+            ("&Wtf8", wtf8_ref, true, false),
+            ("&str", str_ref, false, false),
+        ];
+        for (name, inner, wtf8, owned) in cases {
+            let plan = plan_adapter(&target(
+                "w>w",
+                decl(vec![raw_ptr()], option_of(inner()), false),
+                LoweredSignature {
+                    args: vec!['r'],
+                    result: 'r',
+                    exception_transformed: false,
+                    source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+                },
+                false,
+            ))
+            .unwrap_or_else(|e| panic!("Option<{name}> is a nullable STR: {e}"));
+            assert_eq!(plan.result, option_scalar_str(wtf8, owned), "{name}");
+        }
     }
 
     #[test]
@@ -5908,48 +5827,30 @@ mod tests {
     }
 
     #[test]
-    fn result_csocket_error_is_tagged() {
-        accept_untransformed_result(
-            ">w",
-            result_of_err(
-                TyShape::Unit,
-                adt_leaf_ty("pyre_interpreter::rsocket::CSocketError"),
+    fn result_unit_error_is_tagged() {
+        for (err_path, intern_owner) in [
+            (
+                "pyre_interpreter::rsocket::CSocketError",
+                "result::Result<(),CSocketError>",
             ),
-            "result::Result<(),CSocketError>",
-            ResultConversion::Void,
-            ResultConversion::Void,
-            "result-err-tagged",
-        );
-    }
-
-    #[test]
-    fn result_os_error_is_tagged() {
-        accept_untransformed_result(
-            ">w",
-            result_of_err(
-                TyShape::Unit,
-                adt_leaf_ty("pyre_interpreter::rtermios::OsError"),
+            (
+                "pyre_interpreter::rtermios::OsError",
+                "result::Result<(),OsError>",
             ),
-            "result::Result<(),OsError>",
-            ResultConversion::Void,
-            ResultConversion::Void,
-            "result-err-tagged",
-        );
-    }
-
-    #[test]
-    fn result_set_update_error_is_tagged() {
-        accept_untransformed_result(
-            ">w",
-            result_of_err(
-                TyShape::Unit,
-                adt_leaf_ty("pyre_object::setobject::SetUpdateError"),
+            (
+                "pyre_object::setobject::SetUpdateError",
+                "result::Result<(),SetUpdateError>",
             ),
-            "result::Result<(),SetUpdateError>",
-            ResultConversion::Void,
-            ResultConversion::Void,
-            "result-err-tagged",
-        );
+        ] {
+            accept_untransformed_result(
+                ">w",
+                result_of_err(TyShape::Unit, adt_leaf_ty(err_path)),
+                intern_owner,
+                ResultConversion::Void,
+                ResultConversion::Void,
+                "result-err-tagged",
+            );
+        }
     }
 
     #[test]

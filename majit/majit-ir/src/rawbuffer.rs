@@ -371,85 +371,45 @@ mod tests {
     }
 
     #[test]
-    fn rawbuffer_overlap_next() {
+    fn rawbuffer_overlap_writes_are_rejected() {
         let arena = CompileArena::new();
-        let mut buf = make_buf(32);
-        let d = int_descr();
-        buf.write_value(
-            8,
-            8,
-            d.clone(),
-            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
-        )
-        .unwrap();
-        // Write at offset 4 with length 8 overlaps [8, 16)
-        let err = buf
-            .write_value(
-                4,
-                8,
+        for (name, buf_size, (off1, len1), (off2, len2)) in [
+            // Write at offset 4 with length 8 overlaps [8, 16)
+            ("overlap_next", 32usize, (8i64, 8usize), (4i64, 8usize)),
+            // Write at offset 4 overlaps with [0, 8)
+            ("overlap_prev", 32, (0, 8), (4, 4)),
+            ("incompatible_length", 16, (0, 8), (0, 4)),
+        ] {
+            let mut buf = make_buf(buf_size);
+            let d = int_descr();
+            buf.write_value(
+                off1,
+                len1,
                 d.clone(),
-                Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
+                Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
             )
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            InvalidRawOperation::InvalidRawWrite(InvalidRawWrite::OverlappingWrite { .. })
-        ));
-    }
-
-    #[test]
-    fn rawbuffer_overlap_prev() {
-        let arena = CompileArena::new();
-        let mut buf = make_buf(32);
-        let d = int_descr();
-        let d4 = int_descr_sz(4);
-        buf.write_value(
-            0,
-            8,
-            d.clone(),
-            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
-        )
-        .unwrap();
-        // Write at offset 4 overlaps with [0, 8)
-        let err = buf
-            .write_value(
-                4,
-                4,
-                d4,
-                Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            InvalidRawOperation::InvalidRawWrite(InvalidRawWrite::OverlappingWrite { .. })
-        ));
-    }
-
-    #[test]
-    fn rawbuffer_incompatible_length_at_same_offset() {
-        let arena = CompileArena::new();
-        let mut buf = make_buf(16);
-        let d = int_descr();
-        let d4 = int_descr_sz(4);
-        buf.write_value(
-            0,
-            8,
-            d,
-            Operand::bound_from_opref_in(OpRef::int_op(10), &arena),
-        )
-        .unwrap();
-        let err = buf
-            .write_value(
-                0,
-                4,
-                d4,
-                Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            InvalidRawOperation::InvalidRawWrite(InvalidRawWrite::OverlappingWrite { .. })
-        ));
+            .unwrap_or_else(|err| panic!("{name}: first write: {err:?}"));
+            let descr2 = if len2 == 4 {
+                int_descr_sz(4)
+            } else {
+                d.clone()
+            };
+            let err = buf
+                .write_value(
+                    off2,
+                    len2,
+                    descr2,
+                    Operand::bound_from_opref_in(OpRef::int_op(20), &arena),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InvalidRawOperation::InvalidRawWrite(InvalidRawWrite::OverlappingWrite { .. })
+                ),
+                "{name}: {err:?}"
+            );
+        }
     }
 
     #[test]

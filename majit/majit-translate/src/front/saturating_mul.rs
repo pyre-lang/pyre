@@ -276,19 +276,7 @@ mod tests {
         g.push_op_var(
             a,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![
-                        "core".into(),
-                        "num".into(),
-                        "<Impl>".into(),
-                        "saturating_mul".into(),
-                    ],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "num", "<Impl>", "saturating_mul"]),
                 args: crate::model::call_args(args),
                 result_ty,
             },
@@ -412,19 +400,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "num".into(),
-                            "<Impl>".into(),
-                            "saturating_add".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "num", "<Impl>", "saturating_add"]),
                     args: crate::model::call_args(vec![av, bv]),
                     result_ty: ValueType::Unsigned,
                 },

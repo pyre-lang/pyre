@@ -1038,14 +1038,7 @@ mod tests {
         assert!(is_getslice_rangeto(&SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__getslice_rangeto".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    generic_rust_args: Vec::new(),
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["__getslice_rangeto"]),
                 args: crate::model::call_args(vec![Variable::new(), Variable::new()]),
                 result_ty: ValueType::Ref(None),
             },
@@ -1094,14 +1087,7 @@ mod tests {
         assert!(is_getslice_range(&SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__getslice_range".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    generic_rust_args: Vec::new(),
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["__getslice_range"]),
                 args: crate::model::call_args(vec![
                     Variable::new(),
                     Variable::new(),
@@ -1254,14 +1240,7 @@ mod tests {
         let call = SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![first.last_segment().unwrap().to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(vec![first.last_segment().unwrap().to_string()]),
                 args: crate::model::call_args(vec![Variable::new(), Variable::new()]),
                 result_ty: ValueType::Ref(None),
             },
@@ -1283,14 +1262,7 @@ mod tests {
         let call = SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![first.last_segment().unwrap().to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(vec![first.last_segment().unwrap().to_string()]),
                 args: crate::model::call_args(vec![Variable::new()]),
                 result_ty: ValueType::Ref(None),
             },
@@ -1299,14 +1271,7 @@ mod tests {
         assert!(is_getslice_minusone(&SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__getslice_minusone".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    generic_rust_args: Vec::new(),
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["__getslice_minusone"]),
                 args: crate::model::call_args(vec![Variable::new()]),
                 result_ty: ValueType::Ref(None),
             },
@@ -1334,14 +1299,7 @@ mod tests {
         let op = SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__getslice_range".into(), suffix],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(vec!["__getslice_range".to_string(), suffix]),
                 args: crate::model::call_args(vec![items, Variable::new(), Variable::new()]),
                 result_ty: ValueType::Ref(None),
             },
@@ -1376,14 +1334,7 @@ mod tests {
         let op = SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__getslice_rangefrom".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["__getslice_rangefrom"]),
                 args: crate::model::call_args(vec![items, Variable::new()]),
                 result_ty: ValueType::Ref(None),
             },
@@ -1409,14 +1360,7 @@ mod tests {
         let op = SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__getslice_rangefrom".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["__getslice_rangefrom"]),
                 args: crate::model::call_args(vec![Variable::new(), Variable::new()]),
                 result_ty: ValueType::Int,
             },

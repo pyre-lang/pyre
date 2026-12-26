@@ -1380,8 +1380,13 @@ mod tests {
         let _lock = hold_hook_test_lock();
         let _jitted = crate::JittedGuard::enter();
         assert!(crate::we_are_jitted());
-        let seen =
-            unsafe { bh_call_i_dispatch(reports_we_are_jitted as usize, &[ArgClass::Int], &[0]) };
+        let seen = unsafe {
+            bh_call_i_dispatch(
+                reports_we_are_jitted as *const () as usize,
+                &[ArgClass::Int],
+                &[0],
+            )
+        };
         assert_eq!(seen, 0);
         assert!(crate::we_are_jitted());
     }

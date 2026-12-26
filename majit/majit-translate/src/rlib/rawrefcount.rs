@@ -531,73 +531,47 @@ mod tests {
         );
     }
 
-    /// `rawrefcount.py Entry(create_link_pypy).specialize_call` genops
-    /// `_unspec_p`/`_unspec_ob` then `gc_rawrefcount_create_link_pypy`.
+    /// `rawrefcount.py Entry(create_link_pypy|create_link_pyobj|mark_deallocating).specialize_call`
+    /// genops `_unspec_p`/`_unspec_ob` then the matching llop.
     #[test]
-    fn rtype_gc_rawrefcount_create_link_pypy_emits_llop() {
-        let gcref = gcref_lltype();
-        let ob = raw_ob_ptr();
-        let hop = hop_rawrefcount(&[gcref.clone(), ob.clone()], LowLevelType::Void);
-        let result = create_link_pypy_specialize_call(&hop, &HashMap::new()).unwrap();
-        assert_gc_rawrefcount_llop(
-            &hop,
-            result,
-            &[
-                ("cast_opaque_ptr", vec![gcref.clone()], gcref.clone()),
-                ("cast_ptr_to_adr", vec![ob], LowLevelType::Address),
-                (
-                    "gc_rawrefcount_create_link_pypy",
-                    vec![gcref, LowLevelType::Address],
-                    LowLevelType::Void,
-                ),
-            ],
-        );
-    }
-
-    /// `rawrefcount.py Entry(create_link_pyobj).specialize_call` genops
-    /// `_unspec_p`/`_unspec_ob` then `gc_rawrefcount_create_link_pyobj`.
-    #[test]
-    fn rtype_gc_rawrefcount_create_link_pyobj_emits_llop() {
-        let gcref = gcref_lltype();
-        let ob = raw_ob_ptr();
-        let hop = hop_rawrefcount(&[gcref.clone(), ob.clone()], LowLevelType::Void);
-        let result = create_link_pyobj_specialize_call(&hop, &HashMap::new()).unwrap();
-        assert_gc_rawrefcount_llop(
-            &hop,
-            result,
-            &[
-                ("cast_opaque_ptr", vec![gcref.clone()], gcref.clone()),
-                ("cast_ptr_to_adr", vec![ob], LowLevelType::Address),
-                (
-                    "gc_rawrefcount_create_link_pyobj",
-                    vec![gcref, LowLevelType::Address],
-                    LowLevelType::Void,
-                ),
-            ],
-        );
-    }
-
-    /// `rawrefcount.py Entry(mark_deallocating).specialize_call` genops
-    /// `_unspec_p` of the marker, `_unspec_ob`, then the llop.
-    #[test]
-    fn rtype_gc_rawrefcount_mark_deallocating_emits_llop() {
-        let gcref = gcref_lltype();
-        let ob = raw_ob_ptr();
-        let hop = hop_rawrefcount(&[gcref.clone(), ob.clone()], LowLevelType::Void);
-        let result = mark_deallocating_specialize_call(&hop, &HashMap::new()).unwrap();
-        assert_gc_rawrefcount_llop(
-            &hop,
-            result,
-            &[
-                ("cast_opaque_ptr", vec![gcref.clone()], gcref.clone()),
-                ("cast_ptr_to_adr", vec![ob], LowLevelType::Address),
-                (
-                    "gc_rawrefcount_mark_deallocating",
-                    vec![gcref, LowLevelType::Address],
-                    LowLevelType::Void,
-                ),
-            ],
-        );
+    fn rtype_gc_rawrefcount_link_ops_emit_llop() {
+        let cases: [(
+            &str,
+            fn(&HighLevelOp, &HashMap<String, usize>) -> RTypeResult,
+            &str,
+        ); 3] = [
+            (
+                "create_link_pypy",
+                create_link_pypy_specialize_call,
+                "gc_rawrefcount_create_link_pypy",
+            ),
+            (
+                "create_link_pyobj",
+                create_link_pyobj_specialize_call,
+                "gc_rawrefcount_create_link_pyobj",
+            ),
+            (
+                "mark_deallocating",
+                mark_deallocating_specialize_call,
+                "gc_rawrefcount_mark_deallocating",
+            ),
+        ];
+        for (name, specialize, llop) in cases {
+            let gcref = gcref_lltype();
+            let ob = raw_ob_ptr();
+            let hop = hop_rawrefcount(&[gcref.clone(), ob.clone()], LowLevelType::Void);
+            let result = specialize(&hop, &HashMap::new())
+                .unwrap_or_else(|e| panic!("{name}: specialize_call: {e:?}"));
+            assert_gc_rawrefcount_llop(
+                &hop,
+                result,
+                &[
+                    ("cast_opaque_ptr", vec![gcref.clone()], gcref.clone()),
+                    ("cast_ptr_to_adr", vec![ob], LowLevelType::Address),
+                    (llop, vec![gcref, LowLevelType::Address], LowLevelType::Void),
+                ],
+            );
+        }
     }
 
     /// `rawrefcount.py Entry(next_dead).specialize_call` genops

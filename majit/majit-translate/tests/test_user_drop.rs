@@ -525,10 +525,9 @@ fn dropless_scalar_drop_stays_goto() {
 }
 
 #[test]
-fn local_drop_method_graph_follows_ordinary_look_inside() {
-    // Empty Flag `Drop::drop`: no loop, no `_jit_look_inside_`.
-    // `policy.py` `JitPolicy.look_inside_graph` records it inline
-    // (`flowspace/flowcontext.py` `FinallyBlock.handle`).
+fn local_drop_graphs_follow_ordinary_look_inside() {
+    // Empty Flag `Drop::drop` / `drop_in_place`: no loop, no `_jit_look_inside_`.
+    // `JitPolicy.look_inside_graph` records it inline (`FinallyBlock.handle`).
     let (drop_body, glue_body) = glue_and_method_bodies();
     let llbc = fixture(
         vec![scope_end_caller(), try_err_caller(), moved_out_caller()],
@@ -536,47 +535,23 @@ fn local_drop_method_graph_follows_ordinary_look_inside() {
         glue_body,
         true,
     );
-    let graph = lower_ok(&llbc, "drop");
-    assert!(
-        !graph.notes.iter().any(|note| note == UNLOWERED_USER_DROP),
-        "the method graph itself is not an unlowered Drop, notes={:?}",
-        graph.notes
-    );
-    assert_eq!(
-        graph.func.jit_look_inside, None,
-        "Drop::drop does not stamp `_jit_look_inside_ = False`"
-    );
-    let mut policy = DefaultJitPolicy::new();
-    assert!(
-        policy.look_inside_graph(&graph),
-        "find_all_graphs enters Drop::drop by the ordinary policy"
-    );
-}
-
-#[test]
-fn local_drop_in_place_graph_follows_ordinary_look_inside() {
-    let (drop_body, glue_body) = glue_and_method_bodies();
-    let llbc = fixture(
-        vec![scope_end_caller(), try_err_caller(), moved_out_caller()],
-        drop_body,
-        glue_body,
-        true,
-    );
-    let graph = lower_ok(&llbc, "drop_in_place");
-    assert!(
-        !graph.notes.iter().any(|note| note == UNLOWERED_USER_DROP),
-        "drop-glue itself is not an unlowered Drop, notes={:?}",
-        graph.notes
-    );
-    assert_eq!(
-        graph.func.jit_look_inside, None,
-        "drop_in_place does not stamp `_jit_look_inside_ = False`"
-    );
-    let mut policy = DefaultJitPolicy::new();
-    assert!(
-        policy.look_inside_graph(&graph),
-        "find_all_graphs enters drop_in_place by the ordinary policy"
-    );
+    for name in ["drop", "drop_in_place"] {
+        let graph = lower_ok(&llbc, name);
+        assert!(
+            !graph.notes.iter().any(|note| note == UNLOWERED_USER_DROP),
+            "{name} itself is not an unlowered Drop, notes={:?}",
+            graph.notes
+        );
+        assert_eq!(
+            graph.func.jit_look_inside, None,
+            "{name} does not stamp `_jit_look_inside_ = False`"
+        );
+        let mut policy = DefaultJitPolicy::new();
+        assert!(
+            policy.look_inside_graph(&graph),
+            "find_all_graphs enters {name} by the ordinary policy"
+        );
+    }
 }
 
 #[test]
@@ -636,46 +611,50 @@ fn live_virtualizable_deref_drop_stays_goto() {
 }
 
 #[test]
-fn vable_root_drop_graph_stamps_fresh_virtualizable() {
+fn vable_root_drop_graphs_stamp_fresh_virtualizable() {
     // `rlib/jit.py` hint `fresh_virtualizable=True` sets both flags so
     // `jtransform.py is_virtualizable_getset` does not treat destructor
     // field access as a live vable array. The flags live on the
     // receiver lists (`annrpython.py bindinputargs`); look-inside stays
     // ordinary (`policy.py` `JitPolicy.look_inside_graph`).
-    let _clear = with_flag_virtualizable_root();
-    let (drop_body, glue_body) = glue_and_method_bodies();
-    let llbc = fixture(
-        vec![scope_end_caller(), try_err_caller(), moved_out_caller()],
-        drop_body,
-        glue_body,
-        true,
-    );
-    let graph = lower_ok(&llbc, "drop");
-    let recv = graph
-        .block(graph.startblock)
-        .inputargs
-        .first()
-        .expect("Drop::drop has a receiver")
-        .id();
-    assert_eq!(
-        graph.access_directly_inputs.as_deref(),
-        Some([recv].as_slice()),
-        "vable-root Drop receiver is access_directly"
-    );
-    assert_eq!(
-        graph.fresh_virtualizable_inputs.as_deref(),
-        Some([recv].as_slice()),
-        "vable-root Drop receiver is fresh_virtualizable"
-    );
-    assert_eq!(
-        graph.func.jit_look_inside, None,
-        "vable-root Drop does not stamp `_jit_look_inside_ = False`"
-    );
-    let mut policy = DefaultJitPolicy::new();
-    assert!(
-        policy.look_inside_graph(&graph),
-        "find_all_graphs enters vable-root Drop by the ordinary policy"
-    );
+    for (name, fn_name) in [("drop", "drop"), ("drop_in_place", "drop_in_place")] {
+        let _clear = with_flag_virtualizable_root();
+        let (drop_body, glue_body) = glue_and_method_bodies();
+        let llbc = fixture(
+            vec![scope_end_caller(), try_err_caller(), moved_out_caller()],
+            drop_body,
+            glue_body,
+            true,
+        );
+        let graph = lower_ok(&llbc, fn_name);
+        let recv = graph
+            .block(graph.startblock)
+            .inputargs
+            .first()
+            .unwrap_or_else(|| panic!("{fn_name} has a receiver"))
+            .id();
+        assert_eq!(
+            graph.fresh_virtualizable_inputs.as_deref(),
+            Some([recv].as_slice()),
+            "{name}: vable-root receiver is fresh_virtualizable"
+        );
+        assert_eq!(
+            graph.func.jit_look_inside, None,
+            "{name}: vable-root does not stamp `_jit_look_inside_ = False`"
+        );
+        if name == "drop" {
+            assert_eq!(
+                graph.access_directly_inputs.as_deref(),
+                Some([recv].as_slice()),
+                "{name}: vable-root Drop receiver is access_directly"
+            );
+            let mut policy = DefaultJitPolicy::new();
+            assert!(
+                policy.look_inside_graph(&graph),
+                "{name}: find_all_graphs enters vable-root Drop by the ordinary policy"
+            );
+        }
+    }
 }
 
 #[test]
@@ -700,34 +679,6 @@ fn unlowered_local_virtualizable_root_drop_stamps_the_note() {
         graph.notes.iter().any(|note| note == UNLOWERED_USER_DROP),
         "unlowered local-aggregate Drop of the virtualizable root must decline look-inside, notes={:?}",
         graph.notes
-    );
-}
-
-#[test]
-fn vable_root_drop_in_place_graph_stamps_fresh_virtualizable() {
-    let _clear = with_flag_virtualizable_root();
-    let (drop_body, glue_body) = glue_and_method_bodies();
-    let llbc = fixture(
-        vec![scope_end_caller(), try_err_caller(), moved_out_caller()],
-        drop_body,
-        glue_body,
-        true,
-    );
-    let graph = lower_ok(&llbc, "drop_in_place");
-    let recv = graph
-        .block(graph.startblock)
-        .inputargs
-        .first()
-        .expect("drop_in_place has a receiver")
-        .id();
-    assert_eq!(
-        graph.fresh_virtualizable_inputs.as_deref(),
-        Some([recv].as_slice()),
-        "vable-root drop_in_place receiver is fresh_virtualizable"
-    );
-    assert_eq!(
-        graph.func.jit_look_inside, None,
-        "vable-root drop_in_place does not stamp `_jit_look_inside_ = False`"
     );
 }
 

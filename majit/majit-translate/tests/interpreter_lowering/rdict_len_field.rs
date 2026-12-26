@@ -24,10 +24,10 @@ use std::collections::HashSet;
 
 use common::{
     OBJECT_LLBC, build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,
-    lower_function, with_shared_lowering,
+    lower_function, shared_context, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
-use majit_translate::front::mir::{LowerContext, lower_fun_decl};
+use majit_translate::front::mir::lower_fun_decl;
 use majit_translate::model::{CallTarget, FunctionGraph, OpKind};
 use majit_translate::{HostStaticAddrs, SemanticProgram};
 
@@ -167,93 +167,65 @@ fn count_length_ops(graph: &FunctionGraph, live_reads: &mut usize, ll_vec_length
     }
 }
 
+/// `IdentityDictStrategy::length` and `ModuleDictStrategy::length` read
+/// `num_live_items` (`rordereddict.rtype_len` / `ll_dict_len`).
 #[test]
-fn identity_length_reads_num_live_items() {
+fn length_reads_num_live_items() {
     let llbc = object_llbc();
-    with_shared_lowering(llbc, |context| {
-        let graph = lower_function(llbc, "identitydict::<Impl>::length")
-            .expect("lower identitydict::<Impl>::length");
-        dump_if_requested("identitydict_length", &graph);
-        let mut live_reads = 0usize;
-        let mut ll_vec_length = 0usize;
-        count_length_ops(&graph, &mut live_reads, &mut ll_vec_length);
-        let mut seen = HashSet::new();
-        let mut pending = callee_fun_decl_ids(&graph);
-        let mut dumps = vec![graph.dump()];
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
+    for (name, path, dump_name, owner) in [
+        (
+            "identity",
+            "identitydict::<Impl>::length",
+            "identitydict_length",
+            "identitydict",
+        ),
+        // Storage `len` used to live on `ModuleDictStorage` (`celldict::<Impl>::len`).
+        (
+            "module dict",
+            "celldict::<Impl>::length",
+            "celldict_length",
+            "celldict",
+        ),
+    ] {
+        with_shared_lowering(llbc, |context| {
+            let graph =
+                lower_function(llbc, path).unwrap_or_else(|e| panic!("lower {path}: {e:?}"));
+            dump_if_requested(dump_name, &graph);
+            let mut live_reads = 0usize;
+            let mut ll_vec_length = 0usize;
+            count_length_ops(&graph, &mut live_reads, &mut ll_vec_length);
+            let mut seen = HashSet::new();
+            let mut pending = callee_fun_decl_ids(&graph);
+            let mut dumps = vec![graph.dump()];
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(fd) = llbc.fn_by_id(id) else {
+                    continue;
+                };
+                let callee_path = fd.item_meta.name_path_str();
+                if !(callee_path.contains("rordereddict") || callee_path.contains(owner)) {
+                    continue;
+                }
+                let Ok(callee) = lower_fun_decl(context, fd) else {
+                    continue;
+                };
+                count_length_ops(&callee, &mut live_reads, &mut ll_vec_length);
+                pending.extend(callee_fun_decl_ids(&callee));
+                dumps.push(callee.dump());
             }
-            let Some(fd) = llbc.fn_by_id(id) else {
-                continue;
-            };
-            let path = fd.item_meta.name_path_str();
-            if !(path.contains("rordereddict") || path.contains("identitydict")) {
-                continue;
-            }
-            let Ok(callee) = lower_fun_decl(context, fd) else {
-                continue;
-            };
-            count_length_ops(&callee, &mut live_reads, &mut ll_vec_length);
-            pending.extend(callee_fun_decl_ids(&callee));
-            dumps.push(callee.dump());
-        }
-        let dump = dumps.join("\n--- callee ---\n");
-        assert!(
-            live_reads > 0,
-            "identity length must getfield num_live_items (`rordereddict.rtype_len`) somewhere in its call chain\n{dump}"
-        );
-        assert_eq!(
-            ll_vec_length, 0,
-            "identity length must not call ll_vec_length of the first storage word\n{dump}"
-        );
-    });
-}
-
-#[test]
-fn module_dict_len_reads_num_live_items() {
-    let llbc = object_llbc();
-    // Storage `len` used to live on `ModuleDictStorage` (`celldict::<Impl>::len`).
-    // That type is now `type ModuleDictStorage = RDict<…>`, so the module-dict
-    // length that remains in `celldict` is `ModuleDictStrategy::length`.
-    with_shared_lowering(llbc, |context| {
-        let graph = lower_function(llbc, "celldict::<Impl>::length")
-            .expect("lower celldict::<Impl>::length");
-        dump_if_requested("celldict_length", &graph);
-        let mut live_reads = 0usize;
-        let mut ll_vec_length = 0usize;
-        count_length_ops(&graph, &mut live_reads, &mut ll_vec_length);
-        let mut seen = HashSet::new();
-        let mut pending = callee_fun_decl_ids(&graph);
-        let mut dumps = vec![graph.dump()];
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(fd) = llbc.fn_by_id(id) else {
-                continue;
-            };
-            let path = fd.item_meta.name_path_str();
-            if !(path.contains("rordereddict") || path.contains("celldict")) {
-                continue;
-            }
-            let Ok(callee) = lower_fun_decl(context, fd) else {
-                continue;
-            };
-            count_length_ops(&callee, &mut live_reads, &mut ll_vec_length);
-            pending.extend(callee_fun_decl_ids(&callee));
-            dumps.push(callee.dump());
-        }
-        let dump = dumps.join("\n--- callee ---\n");
-        assert!(
-            live_reads > 0,
-            "module dict length must getfield num_live_items (`rordereddict.rtype_len`) somewhere in its call chain\n{dump}"
-        );
-        assert_eq!(
-            ll_vec_length, 0,
-            "module dict length must not call ll_vec_length of the first storage word\n{dump}"
-        );
-    });
+            let dump = dumps.join("\n--- callee ---\n");
+            assert!(
+                live_reads > 0,
+                "{name} length must getfield num_live_items (`rordereddict.rtype_len`) somewhere in its call chain\n{dump}"
+            );
+            assert_eq!(
+                ll_vec_length, 0,
+                "{name} length must not call ll_vec_length of the first storage word\n{dump}"
+            );
+        });
+    }
 }
 
 /// `RDict::lookup`, `next_valid_slot` and `prev_valid_slot` cast an `isize`
@@ -368,28 +340,30 @@ fn wasm32_slot_casts_after_a_sign_test_have_no_mask() {
 #[test]
 fn object_keyed_empty_storage_stores_its_callbacks() {
     let llbc = object_llbc();
-    let context = &LowerContext::new(llbc);
     let mut owners = std::collections::BTreeSet::new();
-    for fd in llbc.iter_local_fns() {
-        let path = fd.item_meta.name_path_str();
-        if path.rsplit("::").next() != Some("get_empty_storage") {
-            continue;
-        }
-        let graph = lower_fun_decl(context, fd).unwrap_or_else(|e| panic!("lower {path}: {e:?}"));
-        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-            if let OpKind::FieldWrite { field, .. } = &op.kind
-                && matches!(
-                    field.name.as_str(),
-                    "hash_builder.fnkeyeq" | "hash_builder.fnkeyhash"
-                )
-            {
-                owners.insert((
-                    field.owner_root.clone().unwrap_or_default(),
-                    field.name.clone(),
-                ));
+    with_shared_lowering(llbc, |context| {
+        for fd in llbc.iter_local_fns() {
+            let path = fd.item_meta.name_path_str();
+            if path.rsplit("::").next() != Some("get_empty_storage") {
+                continue;
+            }
+            let graph =
+                lower_fun_decl(context, fd).unwrap_or_else(|e| panic!("lower {path}: {e:?}"));
+            for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+                if let OpKind::FieldWrite { field, .. } = &op.kind
+                    && matches!(
+                        field.name.as_str(),
+                        "hash_builder.fnkeyeq" | "hash_builder.fnkeyhash"
+                    )
+                {
+                    owners.insert((
+                        field.owner_root.clone().unwrap_or_default(),
+                        field.name.clone(),
+                    ));
+                }
             }
         }
-    }
+    });
     for value in ["()", "*mut PyObject"] {
         for callback in ["fnkeyeq", "fnkeyhash"] {
             assert!(
@@ -410,7 +384,7 @@ fn object_keyed_empty_storage_stores_its_callbacks() {
 #[test]
 fn items_block_copy_passes_signed_addresses() {
     let llbc = object_llbc();
-    let context = &LowerContext::new(llbc);
+    let context = shared_context(llbc);
     let fd = llbc
         .iter_local_fns()
         .find(|fd| {

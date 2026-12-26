@@ -2538,7 +2538,6 @@ fn prebuilt_scalar_size(ty: &str) -> Option<usize> {
 
 #[derive(Clone)]
 struct InternedPrebuiltEntry {
-    classdef: Rc<RefCell<ClassDef>>,
     host: HostObject,
     source: Arc<InternedPrebuilt>,
 }
@@ -3455,7 +3454,6 @@ impl Bookkeeper {
         self.interned_prebuilts.borrow_mut().insert(
             cache_key,
             InternedPrebuiltEntry {
-                classdef: Rc::clone(classdef),
                 host: host.clone(),
                 source: prebuilt.clone(),
             },
@@ -3586,79 +3584,6 @@ impl Bookkeeper {
             return false;
         }
         true
-    }
-
-    /// `signature.py` `annotation` rejects SomeInstance for a frozen class;
-    /// `bookkeeper.py` `immutablevalue` represents each prebuilt by its FrozenDesc.
-    /// A leftover frozen-class input is the union of those prebuilts, including
-    /// subclasses, rather than an invented generic instance or chosen address.
-    pub(crate) fn interned_prebuilt_union(
-        self: &Rc<Self>,
-        classdef: &Rc<RefCell<ClassDef>>,
-    ) -> Result<Option<SomeValue>, AnnotatorError> {
-        if !self.classdef_is_freeze(classdef) {
-            return Ok(None);
-        }
-        self.discover_prebuilt_fields();
-        let hosts: Vec<HostObject> = self
-            .interned_prebuilts
-            .borrow()
-            .values()
-            .filter(|entry| entry.classdef.borrow().issubclass(classdef))
-            .map(|entry| entry.host.clone())
-            .collect();
-        let values = hosts
-            .into_iter()
-            .map(|host| self.immutablevalue(&ConstValue::HostObject(host)))
-            .collect::<Result<Vec<_>, _>>()?;
-        super::model::unionof(values.iter())
-            .map(Some)
-            .map_err(|err| AnnotatorError::new(err.to_string()))
-    }
-
-    /// Follow only fields of typed live roots and the objects they reach.
-    /// Untyped pointer notes cannot establish their parent's class or layout.
-    /// `InstanceSource.s_get_value` supplies the same live getattr reader.
-    fn discover_prebuilt_fields(self: &Rc<Self>) {
-        let _position = self.at_position(None);
-        let mut visited = HashSet::new();
-        loop {
-            let pending: Vec<_> = self
-                .interned_prebuilts
-                .borrow()
-                .iter()
-                .filter(|(key, _)| !visited.contains(*key))
-                .map(|(key, entry)| (*key, Arc::clone(&entry.source)))
-                .collect();
-            if pending.is_empty() {
-                break;
-            }
-            for (key, source) in pending {
-                visited.insert(key);
-                let mut names: Vec<String> = source
-                    .layout
-                    .iter()
-                    .filter(|field| field.pointer)
-                    .map(|field| field.name.clone())
-                    .collect();
-                // Explicit live pointer notes are cached by intern_prebuilt_host
-                // only after checking this particular owner's declared rows.
-                names.extend(
-                    source
-                        .fields
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .iter()
-                        .filter(|(_, value)| matches!(value, ConstValue::HostObject(_)))
-                        .map(|(name, _)| name.clone()),
-                );
-                names.sort();
-                names.dedup();
-                for name in names {
-                    let _ = source.get(&name);
-                }
-            }
-        }
     }
 
     /// Live addresses in `interned_prebuilts` (`bookkeeper.py` `descs`
@@ -12148,6 +12073,7 @@ mod tests {
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::model::{SomeChar, SomeFloat, SomeValue};
     use crate::flowspace::model::GraphFunc;
+    use crate::test_support::rtyping::{empty_llops, typed_var};
     use rustpython_compiler::{Mode, compile as rp_compile};
     use rustpython_compiler_core::bytecode::ConstantData;
 
@@ -12589,13 +12515,6 @@ mod tests {
             matches!(folded, Some(SomeValue::PBC(_))),
             "freeze PBC recast to its class is identity, got {folded:?}"
         );
-        let unique = bk
-            .interned_prebuilt_union(&classdef)
-            .expect("unique interned");
-        assert!(
-            matches!(unique, Some(SomeValue::PBC(_))),
-            "one interned freeze prebuilt is unique, got {unique:?}"
-        );
         let later_cd = bk.getuniqueclassdef(&later).expect("later classdef");
         let recast = bk
             .try_intern_freeze_cast(&later_cd, &s)
@@ -12603,13 +12522,6 @@ mod tests {
         assert!(
             recast.is_none(),
             "freeze PBC must not intern as a different freeze class, got {recast:?}"
-        );
-        bk.intern_prebuilt_instance(0x2000, &classdef)
-            .expect("second intern");
-        let unique_two = bk.interned_prebuilt_union(&classdef).expect("two interned");
-        assert!(
-            matches!(unique_two, Some(SomeValue::PBC(ref pbc)) if pbc.descriptions.len() == 2 && !pbc.is_constant()),
-            "two interned freeze addresses form a union, got {unique_two:?}"
         );
     }
 
@@ -13073,164 +12985,6 @@ mod tests {
             "freeze nested field still interns, got {cache:?}"
         );
         let _ = nested;
-    }
-
-    #[test]
-    fn interned_prebuilt_union_walks_typed_roots_not_field_names() {
-        use crate::annotator::model::SomeObjectTrait;
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-
-        #[repr(C)]
-        struct Child {
-            link: *const Child,
-        }
-        #[repr(C)]
-        struct Root {
-            edge: *const Child,
-        }
-        #[repr(C)]
-        struct Other {
-            value: i64,
-        }
-        #[repr(C)]
-        struct Unrelated {
-            link: *const Other,
-        }
-        let mut child = Box::new(Child {
-            link: std::ptr::null(),
-        });
-        child.link = &*child;
-        let root = Box::new(Root { edge: &*child });
-        let other = Box::new(Other { value: 17 });
-        let unrelated = Box::new(Unrelated { link: &*other });
-        let bk = bk();
-        let mut registry = StructFieldRegistry::default();
-        registry.fields.insert(
-            "WalkChild".into(),
-            vec![("link".into(), "*const WalkChild".into())],
-        );
-        registry.fields.insert(
-            "WalkRoot".into(),
-            vec![("edge".into(), "*const WalkChild".into())],
-        );
-        registry
-            .fields
-            .insert("WalkOther".into(), vec![("value".into(), "i64".into())]);
-        registry.fields.insert(
-            "WalkUnrelated".into(),
-            vec![("link".into(), "*const WalkOther".into())],
-        );
-        bk.set_struct_fields(Rc::new(registry));
-        bk.set_freeze_classes(HashMap::from([
-            ("WalkChild".into(), true),
-            ("WalkRoot".into(), true),
-            ("WalkOther".into(), true),
-            ("WalkUnrelated".into(), true),
-        ]));
-        let child_id = majit_ir::descr::StructId::from_canonical("WalkChild");
-        let root_id = majit_ir::descr::StructId::from_canonical("WalkRoot");
-        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([
-            ("WalkChild".to_string(), Some(child_id)),
-            ("WalkRoot".to_string(), Some(root_id)),
-        ]));
-        fn pointer_layout<T>(name: &str, offset: usize) -> crate::call::StructLayout {
-            crate::call::StructLayout {
-                size: std::mem::size_of::<T>(),
-                align: std::mem::align_of::<T>(),
-                gckind: GcKind::Gc,
-                repr_transparent: false,
-                fields: vec![crate::call::StructFieldLayout {
-                    name: name.into(),
-                    offset,
-                    size: std::mem::size_of::<usize>(),
-                    flag: majit_ir::descr::ArrayFlag::Signed,
-                    field_type: majit_ir::value::Type::Ref,
-                    rank: None,
-                }],
-                host: None,
-                ll_struct: RefCell::new(None),
-                ll_struct_by_args: RefCell::new(HashMap::new()),
-            }
-        }
-        let mut control = crate::call::CallControl::new();
-        control.set_struct_layout(
-            child_id,
-            pointer_layout::<Child>("link", std::mem::offset_of!(Child, link)),
-        );
-        control.set_struct_layout(
-            root_id,
-            pointer_layout::<Root>("edge", std::mem::offset_of!(Root, edge)),
-        );
-        bk.set_struct_layouts(control.struct_layouts_handle());
-        let child_cd = bk.getuniqueclassdef_for_struct_root("WalkChild").unwrap();
-        let unrelated_cd = bk
-            .getuniqueclassdef_for_struct_root("WalkUnrelated")
-            .unwrap();
-        let unrelated_addr = &*unrelated as *const Unrelated as i64;
-        // This real owner's `link` is WalkOther, despite WalkChild also having
-        // a field named `link`. Neither address is evidence of a WalkChild.
-        bk.note_prebuilt_ptr_field(unrelated_addr, "link", &*other as *const Other as i64);
-        bk.intern_prebuilt_host(unrelated_addr, &unrelated_cd)
-            .unwrap();
-        assert!(matches!(
-            bk.interned_prebuilt_union(&child_cd).unwrap(),
-            Some(SomeValue::Impossible)
-        ));
-
-        let root_cd = bk.getuniqueclassdef_for_struct_root("WalkRoot").unwrap();
-        bk.intern_prebuilt_host(&*root as *const Root as i64, &root_cd)
-            .unwrap();
-        // No pointer note for edge: discovery must use the real layout reader.
-        let Some(SomeValue::PBC(pbc)) = bk.interned_prebuilt_union(&child_cd).unwrap() else {
-            panic!("typed root must discover the child");
-        };
-        assert_eq!(pbc.descriptions.len(), 1);
-        assert!(pbc.is_constant());
-        let host = pbc.descriptions.values().next().unwrap().pyobj().unwrap();
-        assert_eq!(host.live_ref_addr(), Some(&*child as *const Child as i64));
-        assert_eq!(
-            host,
-            bk.intern_prebuilt_host(&*child as *const Child as i64, &child_cd)
-                .unwrap()
-        );
-        assert_eq!(
-            bk.interned_prebuilt_union(&child_cd).unwrap(),
-            Some(SomeValue::PBC(pbc))
-        );
-    }
-
-    #[test]
-    fn interned_prebuilt_union_includes_subclasses() {
-        use crate::annotator::model::SomeObjectTrait;
-        let bk = bk();
-        let base = HostObject::new_class("FrozenUnionBase", vec![]);
-        let sub = HostObject::new_class("FrozenUnionSub", vec![base.clone()]);
-        bk.set_freeze_classes(HashMap::from([
-            ("FrozenUnionBase".into(), true),
-            ("FrozenUnionSub".into(), true),
-        ]));
-        bk.stamp_freeze_method(&base, "FrozenUnionBase");
-        bk.stamp_freeze_method(&sub, "FrozenUnionSub");
-        let base_cd = bk.getuniqueclassdef(&base).unwrap();
-        let sub_cd = bk.getuniqueclassdef(&sub).unwrap();
-        assert!(sub_cd.borrow().issubclass(&base_cd));
-        let base_value = bk.intern_prebuilt_instance(0x1000, &base_cd).unwrap();
-        assert_eq!(
-            bk.interned_prebuilt_union(&base_cd).unwrap(),
-            Some(base_value)
-        );
-        bk.intern_prebuilt_instance(0x2000, &sub_cd).unwrap();
-        let Some(SomeValue::PBC(pbc)) = bk.interned_prebuilt_union(&base_cd).unwrap() else {
-            panic!("base and subclass must form a PBC");
-        };
-        assert_eq!(pbc.descriptions.len(), 2);
-        assert!(!pbc.is_constant());
-        assert!(
-            pbc.descriptions
-                .values()
-                .all(|desc| matches!(desc, DescEntry::Frozen(_)))
-        );
     }
 
     #[test]
@@ -17829,7 +17583,6 @@ mod tests {
         // same `Ptr(GcArray(STRUCT))`. getitem is `SomeInteriorPtr`;
         // `.f_valid` rtypes as `getinteriorfield` (`rptr.py`
         // `InteriorPtrRepr.rtype_getattr`, `ll_valid_from_flag`).
-        use std::cell::RefCell;
         use std::sync::Arc;
 
         use crate::annotator::annrpython::RPythonAnnotator;
@@ -17840,7 +17593,7 @@ mod tests {
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
         use crate::translator::rtyper::rmodel::{InteriorPtrRepr, Repr};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
+        use crate::translator::rtyper::rtyper::{HighLevelOp, RPythonTyper};
 
         let ann = RPythonAnnotator::new(None, None, None, false);
         let mut reg = StructFieldRegistry::default();
@@ -17952,7 +17705,7 @@ mod tests {
         let r_iptr = Arc::new(InteriorPtrRepr::new(iptr.ll_ptrtype.clone()));
         let r_iptr_dyn: Arc<dyn Repr> = r_iptr.clone();
         let r_bool = rtyper.getprimitiverepr(&LowLevelType::Bool).unwrap();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -17963,8 +17716,7 @@ mod tests {
             Vec::new(),
             llops,
         );
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         let mut s_attr = SomeString::new(false, false);
         s_attr.inner.base.const_box = Some(Constant::new(ConstValue::byte_str("f_valid")));
         hop.args_v.borrow_mut().extend([
@@ -22254,13 +22006,16 @@ mod tests {
         assert_eq!(a_from_b_first._name, a_from_b_after._name);
     }
 
-    #[test]
-    fn option_some_payload_of_pointer_raw_struct_stays_ptr() {
+    fn check_option_some_payload_of_raw_struct_stays_ptr(
+        inner: &str,
+        field_rows: &[(&str, &str)],
+        layout_fields: Vec<crate::call::StructFieldLayout>,
+        check_union: bool,
+    ) {
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
-        let inner = "rawproj::PosixMap";
-        let some = "Option<rawproj::PosixMap>::Some";
+        let some = format!("Option<{inner}>::Some");
         let inner_id = majit_ir::descr::StructId::from_canonical(inner);
         let _ids =
             crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
@@ -22271,13 +22026,13 @@ mod tests {
         let mut reg = StructFieldRegistry::default();
         reg.fields.insert(
             inner.to_string(),
-            vec![
-                ("ptr".into(), "*mut u8".into()),
-                ("len".into(), "usize".into()),
-            ],
+            field_rows
+                .iter()
+                .map(|(name, ty)| ((*name).to_string(), (*ty).to_string()))
+                .collect::<Vec<_>>(),
         );
         reg.fields.insert(
-            some.to_string(),
+            some.clone(),
             vec![crate::front::semantic::FieldRow::positional(
                 "__pos_0", inner,
             )],
@@ -22293,24 +22048,7 @@ mod tests {
                 align: 8,
                 gckind: GcKind::Raw,
                 repr_transparent: false,
-                fields: vec![
-                    crate::call::StructFieldLayout {
-                        name: "ptr".into(),
-                        offset: 0,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Signed,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    crate::call::StructFieldLayout {
-                        name: "len".into(),
-                        offset: 8,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                ],
+                fields: layout_fields,
                 host: None,
                 ll_struct: std::cell::RefCell::new(None),
                 ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -22320,11 +22058,11 @@ mod tests {
 
         assert!(
             matches!(bk.project_struct_field_type(inner), SomeValue::Ptr(_)),
-            "by-value raw field type stays SomePtr"
+            "{inner}: by-value raw field type stays SomePtr"
         );
 
         let some_cd = bk
-            .getuniqueclassdef_for_struct_root(some)
+            .getuniqueclassdef_for_struct_root(&some)
             .expect("Option::Some registers");
         let payload = some_cd
             .borrow()
@@ -22335,96 +22073,65 @@ mod tests {
             .clone();
         assert!(
             matches!(payload, SomeValue::Ptr(_)),
-            "Option::Some.__pos_0 of a pointer-carrying raw struct stays SomePtr, got {payload:?}"
+            "{inner}: Option::Some.__pos_0 of a raw struct stays SomePtr, got {payload:?}"
         );
+        if check_union {
+            let dest = bk.by_value_payload_annotation(inner);
+            crate::annotator::model::union(&dest, &payload)
+                .expect("by_value_payload_annotation must match the positional field cell");
+        }
     }
 
+    /// Option::Some.__pos_0 of a raw_word_owner struct intern stays SomePtr
+    /// (pointer-carrying bag or scalar bag).
     #[test]
-    fn option_some_payload_of_scalar_raw_struct_stays_someptr() {
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-
-        let inner = "rawproj::Fmt";
-        let some = "Option<rawproj::Fmt>::Some";
-        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
-        let _ids =
-            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
-                (inner.to_string(), Some(inner_id)),
-            ]));
-
-        let bk = bk();
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            inner.to_string(),
+    fn option_some_payload_of_raw_struct_stays_ptr() {
+        check_option_some_payload_of_raw_struct_stays_ptr(
+            "rawproj::PosixMap",
+            &[("ptr", "*mut u8"), ("len", "usize")],
             vec![
-                ("size".into(), "usize".into()),
-                ("needcount".into(), "bool".into()),
+                crate::call::StructFieldLayout {
+                    name: "ptr".into(),
+                    offset: 0,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Signed,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                },
+                crate::call::StructFieldLayout {
+                    name: "len".into(),
+                    offset: 8,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Unsigned,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                },
             ],
+            false,
         );
-        reg.fields.insert(
-            some.to_string(),
-            vec![crate::front::semantic::FieldRow::positional(
-                "__pos_0", inner,
-            )],
+        check_option_some_payload_of_raw_struct_stays_ptr(
+            "rawproj::Fmt",
+            &[("size", "usize"), ("needcount", "bool")],
+            vec![
+                crate::call::StructFieldLayout {
+                    name: "size".into(),
+                    offset: 0,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Unsigned,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                },
+                crate::call::StructFieldLayout {
+                    name: "needcount".into(),
+                    offset: 8,
+                    size: 1,
+                    flag: majit_ir::descr::ArrayFlag::Unsigned,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                },
+            ],
+            true, // by_value_payload_annotation unions with the positional cell
         );
-        reg.raw_word_owners.insert(inner.to_string());
-        bk.set_struct_fields(Rc::new(reg));
-
-        let mut cc = crate::call::CallControl::new();
-        cc.set_struct_layout(
-            inner_id,
-            crate::call::StructLayout {
-                size: 16,
-                align: 8,
-                gckind: GcKind::Raw,
-                repr_transparent: false,
-                fields: vec![
-                    crate::call::StructFieldLayout {
-                        name: "size".into(),
-                        offset: 0,
-                        size: 8,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                    crate::call::StructFieldLayout {
-                        name: "needcount".into(),
-                        offset: 8,
-                        size: 1,
-                        flag: majit_ir::descr::ArrayFlag::Unsigned,
-                        field_type: majit_ir::value::Type::Int,
-                        rank: None,
-                    },
-                ],
-                host: None,
-                ll_struct: std::cell::RefCell::new(None),
-                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
-            },
-        );
-        bk.set_struct_layouts(cc.struct_layouts_handle());
-
-        assert!(
-            matches!(bk.project_struct_field_type(inner), SomeValue::Ptr(_)),
-            "by-value scalar raw struct still projects SomePtr as a named field"
-        );
-
-        let some_cd = bk
-            .getuniqueclassdef_for_struct_root(some)
-            .expect("Option::Some registers");
-        let payload = some_cd
-            .borrow()
-            .attrs
-            .get("__pos_0")
-            .expect("payload attr projected")
-            .s_value
-            .clone();
-        assert!(
-            matches!(payload, SomeValue::Ptr(_)),
-            "Option::Some.__pos_0 of a raw_word_owner scalar bag stays SomePtr, got {payload:?}"
-        );
-        let dest = bk.by_value_payload_annotation(inner);
-        crate::annotator::model::union(&dest, &payload)
-            .expect("by_value_payload_annotation must match the positional field cell");
     }
 
     #[test]
@@ -24438,15 +24145,14 @@ mod tests {
     #[test]
     fn immutablevalue_llptr_returns_someptr() {
         use crate::annotator::model::SomeObjectTrait;
-        use crate::flowspace::model::{Block, FunctionGraph, Hlvalue, Variable};
+        use crate::flowspace::model::{Block, FunctionGraph, Hlvalue};
         use crate::translator::rtyper::lltypesystem::lltype;
         use std::cell::RefCell;
         use std::rc::Rc;
 
         let bk = bk();
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(lltype::LowLevelType::Void));
+        let ret = typed_var(lltype::LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "f",
             start,
@@ -27057,64 +26763,40 @@ mod tests {
     }
 
     #[test]
-    fn struct_root_pass2_replaces_integer_force_shell_of_fn_field() {
+    fn struct_root_pass2_replaces_integer_force_shell_of_fn_fields() {
         use crate::front::StructFieldRegistry;
-        let bk = bk();
         // `tyref_to_attr_value_type` banks `Ptr(FuncType)` as Int, so FORCE
         // shells the field `SomeInteger`. Pass-2 must replace that with
-        // lattice bottom (`project_struct_field_type("fn")` is Impossible).
-        crate::annotator::classdesc::register_struct_fields(
-            "CallbackHolder",
-            &[("slot".to_string(), crate::model::ValueType::Int)],
-        );
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "CallbackHolder".to_string(),
-            vec![("slot".to_string(), "fn".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let cd = bk
-            .getuniqueclassdef_for_struct_root("CallbackHolder")
-            .expect("CallbackHolder registers");
-        let g = cd.borrow();
-        let slot = g.attrs.get("slot").expect("slot attr present");
-        assert!(
-            matches!(slot.s_value, SomeValue::Impossible),
-            "fn field must project to Impossible, got {:?}",
-            slot.s_value
-        );
-    }
-
-    #[test]
-    fn struct_root_pass2_replaces_integer_force_shell_of_option_fn_field() {
-        use crate::front::StructFieldRegistry;
-        let bk = bk();
-        // `tyref_to_attr_value_type` banks `Ptr(FuncType)` as Int, so FORCE
-        // shells the field `SomeInteger`. Pass-2 must replace that with
-        // Impossible (no declared `Option<fn>` field seed).
-        crate::annotator::classdesc::register_struct_fields(
-            "ProfileHolder",
-            &[("profilefunc".to_string(), crate::model::ValueType::Int)],
-        );
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "ProfileHolder".to_string(),
-            vec![("profilefunc".to_string(), "Option<fn()>".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let cd = bk
-            .getuniqueclassdef_for_struct_root("ProfileHolder")
-            .expect("ProfileHolder registers");
-        let g = cd.borrow();
-        let slot = g
-            .attrs
-            .get("profilefunc")
-            .expect("profilefunc attr present");
-        assert!(
-            matches!(slot.s_value, SomeValue::Impossible),
-            "Option<fn> field must project to Impossible, got {:?}",
-            slot.s_value
-        );
+        // lattice bottom (`project_struct_field_type`).
+        for (name, qualname, field, spelling) in [
+            ("fn", "CallbackHolder", "slot", "fn"),
+            ("Option<fn>", "ProfileHolder", "profilefunc", "Option<fn()>"),
+        ] {
+            let bk = bk();
+            crate::annotator::classdesc::register_struct_fields(
+                qualname,
+                &[(field.to_string(), crate::model::ValueType::Int)],
+            );
+            let mut reg = StructFieldRegistry::default();
+            reg.fields.insert(
+                qualname.to_string(),
+                vec![(field.to_string(), spelling.to_string())],
+            );
+            bk.set_struct_fields(Rc::new(reg));
+            let cd = bk
+                .getuniqueclassdef_for_struct_root(qualname)
+                .unwrap_or_else(|_| panic!("{name}: {qualname} registers"));
+            let g = cd.borrow();
+            let slot = g
+                .attrs
+                .get(field)
+                .unwrap_or_else(|| panic!("{name}: {field} attr present"));
+            assert!(
+                matches!(slot.s_value, SomeValue::Impossible),
+                "{name} field must project to Impossible, got {:?}",
+                slot.s_value
+            );
+        }
     }
 
     #[test]

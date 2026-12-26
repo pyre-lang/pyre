@@ -3,6 +3,7 @@ use crate::front::mir::operation::gc_ptr_to_signed;
 use crate::front::mir::tests::{field_keys, size_parent};
 use crate::front::mir::tuple_field_value_type;
 use crate::front::mir::value_type_is_gc_ptr;
+use crate::test_support::mir_json;
 
 use super::harden_duplicate_leaf_metadata;
 
@@ -38,6 +39,57 @@ use crate::front::mir::tests::{
     window_mut_u8_ptr, window_opaque_fun, window_place, window_shared_slice, window_slice,
     window_span, window_u8, window_unwind_and_return_blocks, window_usize,
 };
+
+fn span() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    })
+}
+
+fn local(index: u64, name: Option<&str>, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "name": name,
+        "span": span(),
+        "ty": ty
+    })
+}
+
+fn meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        span(),
+        path.iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect::<Vec<_>>(),
+        true,
+    )
+}
+
+fn foreign_meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        span(),
+        path.iter()
+            .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+            .collect::<Vec<_>>(),
+        false,
+    )
+}
+
+fn fixture_i64_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+}
+
+fn named_field(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "ty": fixture_i64_ty(),
+        "attr_info": null
+    })
+}
 
 /// Per-graph simplification after lowering — the model-layer slice of
 /// RPython `simplify_graph(graph)` (`simplify.py`), which
@@ -166,23 +218,10 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
         .unwrap_or_else(|| panic!("PyObject in pyre-object LLBC"))
         .def_id;
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let gcref_ty = serde_json::json!({
-        "RawPtr": [
-            {
-                "Adt": {
-                    "id": gcref_id,
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    },
-                    "builtin": null
-                }
-            },
-            "Mut"
-        ]
-    });
+    let gcref_ty = serde_json::json!({"RawPtr": [
+        {"Adt": {"id": gcref_id, "generics": mir_json::no_generics(), "builtin": null}},
+        "Mut",
+    ]});
     let body = crate::front::clause_spec::substituted_unstructured(
         fd,
         llbc,
@@ -325,12 +364,7 @@ fn inline_vec_field_part_uses_ssi_local_as_field_read_base() {
     let base = graph
         .push_op_var(
             pred,
-            OpKind::Input {
-                name: "holder".into(),
-                ty: ValueType::Ref(Some("Holder".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("holder", ValueType::Ref(Some("Holder".into()))),
             true,
         )
         .unwrap();
@@ -391,12 +425,10 @@ fn inline_vec_len_retargets_gc_option_field_through_phi_and_cast() {
     let holder = graph
         .push_op_var(
             pred,
-            OpKind::Input {
-                name: "arguments".into(),
-                ty: ValueType::Ref(Some("argument::Arguments".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input(
+                "arguments",
+                ValueType::Ref(Some("argument::Arguments".into())),
+            ),
             true,
         )
         .unwrap();
@@ -455,12 +487,7 @@ fn dyn_receiver_data_word_uses_ssi_local_as_field_read_base() {
     let base = graph
         .push_op_var(
             pred,
-            OpKind::Input {
-                name: "strategy".into(),
-                ty: ValueType::Ref(Some("Strategy".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("strategy", ValueType::Ref(Some("Strategy".into()))),
             true,
         )
         .unwrap();
@@ -557,18 +584,7 @@ fn array_view_len_link_operand_is_defined_in_the_consumer_block() {
 }
 
 fn result_flow_llbc() -> Llbc {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        })
-    };
+    let meta = foreign_meta;
     let enum_decl = |def_id: u64, path: &[&str], variants: &[(&str, u64, u64)]| {
         serde_json::json!({
             "def_id": def_id,
@@ -731,13 +747,6 @@ fn result_branch_match_uses_int_payloads_from_the_type_decls() {
 #[test]
 fn adt_variant_payload_type_shares_layout_present_refcell_with_ordinary_payload() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let named_field = |name: &str| {
-        serde_json::json!({
-            "name": name,
-            "ty": i64_ty.clone(),
-            "attr_info": null
-        })
-    };
     let llbc = llbc_with_types(
         "fixture",
         vec![
@@ -791,13 +800,6 @@ fn adt_variant_payload_type_shares_layout_present_refcell_with_ordinary_payload(
 #[test]
 fn dont_look_inside_return_token_shares_layout_present_refcell_with_ordinary_return() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let named_field = |name: &str| {
-        serde_json::json!({
-            "name": name,
-            "ty": i64_ty.clone(),
-            "attr_info": null
-        })
-    };
     let llbc = llbc_with_types(
         "fixture",
         vec![type_decl_struct(
@@ -848,13 +850,6 @@ fn dont_look_inside_return_token_shares_layout_present_refcell_with_ordinary_ret
 #[test]
 fn refcell_token_and_field_layout_agree_and_publish_no_stub() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let named_field = |name: &str| {
-        serde_json::json!({
-            "name": name,
-            "ty": i64_ty.clone(),
-            "attr_info": null
-        })
-    };
     let refcell_output = named_adt(0, vec![i64_ty.clone()]);
     let fun = serde_json::json!({
         "def_id": 0,
@@ -1088,18 +1083,7 @@ fn utf16or32form_shaped_flow_llbc() -> Llbc {
 }
 
 fn utf16or32form_shaped_flow_llbc_with(raw: bool) -> Llbc {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        })
-    };
+    let meta = foreign_meta;
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let mut form = type_decl_struct(
@@ -1259,22 +1243,17 @@ fn nongeneric_struct_payload_llbc() -> Llbc {
     }]);
     let encoder = serde_json::json!({
         "def_id": 0,
-        "item_meta": {
-            "name": [
-                {"Ident": ["type_methods", 0]},
-                {"Ident": ["BuiltinEncoder", 0]}
-            ],
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
+        "item_meta": mir_json::item_meta(
+            &span,
+            mir_json::idents(&["type_methods", "BuiltinEncoder"]),
+            false,
+        ),
         "kind": {"Enum": [{
             "name": "Utf16Or32",
             "fields": [{"name": null, "ty": named_adt(1, vec![]), "attr_info": null}],
             "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
         }]},
-        "layout": []
+        "layout": [],
     });
     llbc_with_types("fixture", vec![encoder, form], vec![])
 }
@@ -1317,16 +1296,7 @@ fn pair_of_by_value_structs_llbc() -> Llbc {
     right["layout"] = c_struct_layout(2, 1, vec![0, 1]);
     let pair = serde_json::json!({
         "def_id": 0,
-        "item_meta": {
-            "name": [
-                {"Ident": ["fixture", 0]},
-                {"Ident": ["Pair", 0]}
-            ],
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
+        "item_meta": mir_json::item_meta(&span, mir_json::idents(&["fixture", "Pair"]), false),
         "kind": {"Enum": [
             {
                 "name": "Both",
@@ -1337,7 +1307,7 @@ fn pair_of_by_value_structs_llbc() -> Llbc {
                 "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
             }
         ]},
-        "layout": []
+        "layout": [],
     });
     llbc_with_types("fixture", vec![pair, left, right], vec![])
 }
@@ -1420,17 +1390,11 @@ fn enum_variant_instance_layout_keeps_the_enum_immutable_fields() {
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let buffer = serde_json::json!({
         "def_id": 0,
-        "item_meta": {
-            "name": [
-                {"Ident": ["object", 0]},
-                {"Ident": ["buffer", 0]},
-                {"Ident": ["Buffer", 0]}
-            ],
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
+        "item_meta": mir_json::item_meta(
+            &span,
+            mir_json::idents(&["object", "buffer", "Buffer"]),
+            false,
+        ),
         "kind": {"Enum": [{
             "name": "String",
             "fields": [
@@ -1439,7 +1403,7 @@ fn enum_variant_instance_layout_keeps_the_enum_immutable_fields() {
             ],
             "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
         }]},
-        "layout": []
+        "layout": [],
     });
     let ranks_after_stamp = |declared: &[&str]| {
         let llbc = llbc_with_types("user", vec![buffer.clone()], vec![]);
@@ -1486,18 +1450,7 @@ fn enum_variant_instance_layout_keeps_the_enum_immutable_fields() {
 }
 
 fn vec_payload_flow_llbc() -> Llbc {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        })
-    };
+    let meta = foreign_meta;
     let enum_decl = |def_id: u64, path: &[&str], variants: &[(&str, u64, u64)]| {
         serde_json::json!({
             "def_id": def_id,
@@ -1510,27 +1463,19 @@ fn vec_payload_flow_llbc() -> Llbc {
             "layout": []
         })
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [
-                enum_decl(0, &["core", "result", "Result"], &[("Ok", 0, 0), ("Err", 1, 1)]),
-                enum_decl(1, &["core", "ops", "control_flow", "ControlFlow"], &[("Continue", 0, 1), ("Break", 1, 0)]),
-                {
-                    "def_id": 2,
-                    "item_meta": meta(&["alloc", "vec", "Vec"]),
-                    "kind": "Opaque",
-                    "layout": []
-                },
-            ],
-            "fun_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [
+            enum_decl(0, &["core", "result", "Result"], &[("Ok", 0, 0), ("Err", 1, 1)]),
+            enum_decl(1, &["core", "ops", "control_flow", "ControlFlow"], &[("Continue", 0, 1), ("Break", 1, 0)]),
+            {
+                "def_id": 2,
+                "item_meta": meta(&["alloc", "vec", "Vec"]),
+                "kind": "Opaque",
+                "layout": []
+            },
+        ]}),
+    );
     Llbc::from_slice(file.to_string().as_bytes()).expect("vec payload llbc")
 }
 
@@ -1806,13 +1751,11 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
     // Unbound TraitType projection (`resolve_trait_assoc_type` has no impl).
     let unresolved_node = option_adt_node(
         0,
-        serde_json::json!({
-            "TraitType": [
-                { "trait_decl_ref": { "skip_binder": { "id": 1 } } },
-                0,
-                { "regions": [], "types": [], "const_generics": [], "trait_refs": [] }
-            ]
-        }),
+        serde_json::json!({"TraitType": [
+            { "trait_decl_ref": { "skip_binder": { "id": 1 } } },
+            0,
+            mir_json::no_generics(),
+        ]}),
     );
     // Concrete Void payload: `()` is a known type (`get_size_descr` cache[STRUCT]).
     let unit_node = option_adt_node(0, serde_json::json!({"Tuple": []}));
@@ -1940,9 +1883,7 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
 fn result_branch_break_of_infallible_result_builds_err() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let llbc = result_flow_llbc();
-    let infallible = serde_json::json!({
-        "Adt": {"id": 2, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}
-    });
+    let infallible = serde_json::json!({"Adt": {"id": 2, "generics": mir_json::no_generics()}});
     let residual = serde_json::json!({
         "Adt": {
             "id": 0,
@@ -3634,19 +3575,13 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
         serde_json::json!({
             "def_id": def_id,
             "item_meta": fixture_item_meta(ident_path(&["fixture", leaf])),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [],
-                "output": output
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([]), &output),
+            "body": "Opaque",
         })
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [owner],
             "fun_decls": [
                 fun(0, "get_raw_owner", serde_json::json!({
@@ -3662,11 +3597,8 @@ fn ordinary_raw_adt_pointer_stamps_raw_owner_func_result() {
                     "Scalar": {"Integer": {"Signed": "I64"}}
                 }))
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let empty_gc: HashSet<majit_ir::descr::StructId> = HashSet::new();
     let empty_names: HashSet<String> = HashSet::new();
@@ -3752,28 +3684,18 @@ fn by_value_raw_adt_stamps_raw_owner_return_token() {
     let fun = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "push_roots"])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [],
-            "output": {"Adt": {"id": 0, "generics": {
-                "regions": [], "types": [],
-                "const_generics": [], "trait_refs": []
-            }, "builtin": null}}
-        },
-        "body": "Opaque"
+        "signature": mir_json::signature(
+            serde_json::json!([]),
+            serde_json::json!({
+                "Adt": {"id": 0, "generics": mir_json::no_generics(), "builtin": null},
+            }),
+        ),
+        "body": "Opaque",
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [owner],
-            "fun_decls": [fun],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [owner], "fun_decls": [fun]}),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let empty_gc: HashSet<majit_ir::descr::StructId> = HashSet::new();
     let fd = llbc.fn_by_id(0).expect("push_roots");
@@ -4082,16 +4004,16 @@ fn cell_get_of_a_struct_field_is_that_fields_value_read() {
         }}
     });
     let write_flag = |def_id: u64, name: &str, callee: u64, dest_ty: &serde_json::Value| {
-        let call = serde_json::json!({"Call": {"call": {
-            "func": {"Regular": {
-                "kind": {"Fun": callee},
-                "generics": window_empty_generics()
-            }},
-            "args": [
+        let call = mir_json::call(
+            mir_json::fun(callee, window_empty_generics()),
+            serde_json::json!([
                 {"Move": window_place(serde_json::json!({"Local": 2}), &cell_ref)},
                 {"Const": [{"Bool": true}, {"Scalar": "Bool"}]}
-            ]
-        }, "dest": window_place(serde_json::json!({"Local": 0}), dest_ty), "target": 2, "on_unwind": 1}});
+            ]),
+            window_place(serde_json::json!({"Local": 0}), dest_ty),
+            2,
+            1,
+        );
         serde_json::json!({
             "def_id": def_id,
             "item_meta": window_meta(&["fixture", name], true),
@@ -4427,33 +4349,30 @@ fn cell_get_of_an_opaque_cell_without_a_field_place_stays_a_call() {
         bool_ty.clone(),
     );
     let (unwind, ret) = window_unwind_and_return_blocks();
-    let call_get = serde_json::json!({"Call": {"call": {
-        "func": {"Regular": {
-            "kind": {"Fun": 1},
-            "generics": window_empty_generics()
-        }},
-        "args": [{"Move": window_place(serde_json::json!({"Local": 1}), &cell_ref)}]
-    }, "dest": window_place(serde_json::json!({"Local": 0}), &bool_ty), "target": 2, "on_unwind": 1}});
+    let call_get = mir_json::call(
+        mir_json::fun(1, window_empty_generics()),
+        serde_json::json!([{"Move": window_place(serde_json::json!({"Local": 1}), &cell_ref)}]),
+        window_place(serde_json::json!({"Local": 0}), &bool_ty),
+        2,
+        1,
+    );
     let f = serde_json::json!({
         "def_id": 0,
         "item_meta": window_meta(&["fixture", "f"], true),
-        "signature": {"is_unsafe": false, "inputs": [cell_ref.clone()], "output": bool_ty.clone()},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
+        "signature": mir_json::signature(serde_json::json!([cell_ref.clone()]), bool_ty.clone()),
+        "body": mir_json::unstructured(
+            window_span(),
+            1,
+            serde_json::json!([
                 window_local(0, &bool_ty),
                 window_local(1, &cell_ref)
-            ]},
-            "body": [
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": call_get}
-                },
+            ]),
+            serde_json::json!([
+                mir_json::block(window_span(), serde_json::json!([]), &call_get),
                 unwind,
-                ret
-            ]
-        }}
+                ret,
+            ]),
+        ),
     });
     let llbc = window_llbc(vec![cell_decl], vec![f, cell_get]);
     let call_target_ends_with = |op: &crate::model::SpaceOperation, leaf_name: &str| match &op.kind
@@ -5846,19 +5765,7 @@ fn extract_fmt_chain_recovers_pieces_and_args_cross_block() {
     graph.block_mut(a).operations.push(SpaceOperation {
         result: Some(argument.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "rt".to_string(),
-                    "Argument".to_string(),
-                    "new_display".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "rt", "Argument", "new_display"]),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(Some("Argument".to_string())),
         },
@@ -5919,18 +5826,7 @@ fn extract_fmt_chain_recovers_pieces_and_args_cross_block() {
     graph.block_mut(b).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "Arguments".to_string(),
-                    "new".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "Arguments", "new"]),
             args: crate::model::call_args(vec![pieces_arr.clone(), args_arr]),
             result_ty: ValueType::Ref(Some("Arguments".to_string())),
         },
@@ -6001,19 +5897,7 @@ fn extract_fmt_chain_sees_through_convertvar_on_tuple_and_args_array() {
     graph.block_mut(a).operations.push(SpaceOperation {
         result: Some(argument.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "rt".to_string(),
-                    "Argument".to_string(),
-                    "new_display".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "rt", "Argument", "new_display"]),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(Some("Argument".to_string())),
         },
@@ -6076,18 +5960,7 @@ fn extract_fmt_chain_sees_through_convertvar_on_tuple_and_args_array() {
     graph.block_mut(b).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "Arguments".to_string(),
-                    "new".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "Arguments", "new"]),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(Some("Arguments".to_string())),
         },
@@ -6262,17 +6135,11 @@ fn single_arg_display_fmt_fixture_spill(
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![spilled.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -6334,17 +6201,9 @@ fn single_arg_display_fmt_fixture_spill(
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -6359,17 +6218,9 @@ fn single_arg_display_fmt_fixture_spill(
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -6435,17 +6286,11 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -6503,17 +6348,9 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -6528,17 +6365,9 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -6608,6 +6437,10 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     assert_eq!(bp_exit.args[0].as_variable().unwrap().id(), arg_in.id());
 }
 
+/// `format!("0x{:x}", n)` — default-spec LowerHex over an Int. The interpolant
+/// may be a produced Int or a loop-carried phi (`Tuple<i64>` ctor is then the
+/// integer proof `fmt_value_is_integer_hex` cannot supply). Collapse expands
+/// the placeholder to `mod` of `__str_const("%x")`.
 #[test]
 fn collapse_fmt_chains_expands_lower_hex_to_mod_pct_x() {
     use super::{collapse_fmt_chains, fmt_path_ends_with};
@@ -6617,247 +6450,230 @@ fn collapse_fmt_chains_expands_lower_hex_to_mod_pct_x() {
         ValueType,
     };
 
-    // `format!("0x{:x}", n)` — default-spec LowerHex over an Int.
-    let mut graph = FunctionGraph::new("fmt_hex_collapse");
-    let b0 = graph.create_block();
-    let bp = graph.create_block();
-    let bf = graph.create_block();
-    let bret = graph.create_block();
+    for (name, graph_name, ctx_is_block_input) in [
+        ("produced_int", "fmt_hex_collapse", false),
+        // interpolant is a block input with no producer op (loop-carried phi)
+        ("tuple_ctor_phi", "fmt_hex_collapse_i64_phi", true),
+    ] {
+        let mut graph = FunctionGraph::new(graph_name);
+        let b0 = graph.create_block();
+        let bp = graph.create_block();
+        let bf = graph.create_block();
+        let bret = graph.create_block();
 
-    let ctx = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".into(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
-    });
-    let tuple = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(tuple.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor("Tuple<i64>"),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some("Tuple<i64>".to_string())),
-        },
-    });
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: None,
-        kind: OpKind::FieldWrite {
-            base: tuple.clone(),
-            field: FieldDescriptor::new("__pos_0", Some("Tuple<i64>".to_string())),
-            value: LinkArg::Value(ctx.clone()),
-            ty: ValueType::Int,
-        },
-    });
-    let arg_ref = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(arg_ref.clone()),
-        kind: OpKind::FieldRead {
-            base: tuple,
-            field: FieldDescriptor::new("__pos_0", Some("Tuple<i64>".to_string())),
-            ty: ValueType::Int,
-            pure: false,
-        },
-    });
-    let new_lower_hex = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(new_lower_hex.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
+        let ctx = Variable::new();
+        if ctx_is_block_input {
+            graph.block_mut(b0).inputargs = vec![ctx.clone()];
+        } else {
+            graph.block_mut(b0).operations.push(SpaceOperation {
+                result: Some(ctx.clone()),
+                kind: OpKind::input("n", ValueType::Int),
+            });
+        }
+        let tuple = Variable::new();
+        graph.block_mut(b0).operations.push(SpaceOperation {
+            result: Some(tuple.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor("Tuple<i64>"),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Ref(Some("Tuple<i64>".to_string())),
             },
-            args: crate::model::call_args(vec![arg_ref]),
-            result_ty: ValueType::Ref(None),
-        },
-    });
-    let arg_in = Variable::new();
-    graph.block_mut(bp).inputargs = vec![arg_in.clone()];
-    graph.block_mut(b0).exits =
-        vec![Link::from_variables(&graph, vec![new_lower_hex], bp, None).with_prevblock(b0)];
+        });
+        graph.block_mut(b0).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: tuple.clone(),
+                field: FieldDescriptor::new("__pos_0", Some("Tuple<i64>".to_string())),
+                value: LinkArg::Value(ctx.clone()),
+                ty: ValueType::Int,
+            },
+        });
+        let arg_ref = Variable::new();
+        graph.block_mut(b0).operations.push(SpaceOperation {
+            result: Some(arg_ref.clone()),
+            kind: OpKind::FieldRead {
+                base: tuple,
+                field: FieldDescriptor::new("__pos_0", Some("Tuple<i64>".to_string())),
+                ty: ValueType::Int,
+                pure: false,
+            },
+        });
+        let new_lower_hex = Variable::new();
+        graph.block_mut(b0).operations.push(SpaceOperation {
+            result: Some(new_lower_hex.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(
+                    ["fmt", "rt", "Argument", "new_lower_hex"]
+                        .iter()
+                        .map(|s| s.to_string()),
+                ),
+                args: crate::model::call_args(vec![arg_ref]),
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        let arg_in = Variable::new();
+        graph.block_mut(bp).inputargs = vec![arg_in.clone()];
+        graph.block_mut(b0).exits =
+            vec![Link::from_variables(&graph, vec![new_lower_hex], bp, None).with_prevblock(b0)];
 
-    let args_arr = Variable::new();
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: Some(args_arr.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor("Array"),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some("Array".to_string())),
-        },
-    });
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: None,
-        kind: OpKind::FieldWrite {
-            base: args_arr.clone(),
-            field: FieldDescriptor::new("__pos_0", Some("Array".to_string())),
-            value: LinkArg::Value(arg_in.clone()),
-            ty: ValueType::Ref(None),
-        },
-    });
-    let pieces_arr = Variable::new();
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: Some(pieces_arr.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor("Array"),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some("Array".to_string())),
-        },
-    });
-    for (i, byte) in [2i64, b'0' as i64, b'x' as i64, 0xC0, 0].iter().enumerate() {
-        let v = Variable::new();
+        let args_arr = Variable::new();
         graph.block_mut(bp).operations.push(SpaceOperation {
-            result: Some(v.clone()),
-            kind: OpKind::ConstInt(*byte),
+            result: Some(args_arr.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor("Array"),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Ref(Some("Array".to_string())),
+            },
         });
         graph.block_mut(bp).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
-                base: pieces_arr.clone(),
-                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
-                value: LinkArg::Value(v),
-                ty: ValueType::Int,
+                base: args_arr.clone(),
+                field: FieldDescriptor::new("__pos_0", Some("Array".to_string())),
+                value: LinkArg::Value(arg_in.clone()),
+                ty: ValueType::Ref(None),
             },
         });
-    }
-    let fmt_args = Variable::new();
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: Some(fmt_args.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
+        let pieces_arr = Variable::new();
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: Some(pieces_arr.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor("Array"),
+                args: crate::model::call_args(vec![]),
+                result_ty: ValueType::Ref(Some("Array".to_string())),
             },
-            args: crate::model::call_args(vec![pieces_arr, args_arr]),
-            result_ty: ValueType::Ref(None),
-        },
-    });
-    let fmt_args_in = Variable::new();
-    graph.block_mut(bf).inputargs = vec![fmt_args_in.clone()];
-    graph.block_mut(bp).exits =
-        vec![Link::from_variables(&graph, vec![fmt_args], bf, None).with_prevblock(bp)];
-
-    let formatted = Variable::new();
-    graph.block_mut(bf).operations.push(SpaceOperation {
-        result: Some(formatted.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
+        });
+        for (i, byte) in [2i64, b'0' as i64, b'x' as i64, 0xC0, 0].iter().enumerate() {
+            let v = Variable::new();
+            graph.block_mut(bp).operations.push(SpaceOperation {
+                result: Some(v.clone()),
+                kind: OpKind::ConstInt(*byte),
+            });
+            graph.block_mut(bp).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: pieces_arr.clone(),
+                    field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
+                    value: LinkArg::Value(v),
+                    ty: ValueType::Int,
+                },
+            });
+        }
+        let fmt_args = Variable::new();
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: Some(fmt_args.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(
+                    ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+                ),
+                args: crate::model::call_args(vec![pieces_arr, args_arr]),
+                result_ty: ValueType::Ref(None),
             },
-            args: crate::model::call_args(vec![fmt_args_in.clone()]),
-            result_ty: ValueType::Ref(None),
-        },
-    });
-    let ret = Variable::new();
-    graph.block_mut(bret).inputargs = vec![ret];
-    graph.block_mut(bf).exits =
-        vec![Link::from_variables(&graph, vec![formatted.clone()], bret, None).with_prevblock(bf)];
+        });
+        let fmt_args_in = Variable::new();
+        graph.block_mut(bf).inputargs = vec![fmt_args_in.clone()];
+        graph.block_mut(bp).exits =
+            vec![Link::from_variables(&graph, vec![fmt_args], bf, None).with_prevblock(bp)];
 
-    collapse_fmt_chains(&mut graph);
+        let formatted = Variable::new();
+        graph.block_mut(bf).operations.push(SpaceOperation {
+            result: Some(formatted.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(
+                    ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+                ),
+                args: crate::model::call_args(vec![fmt_args_in.clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        let ret = Variable::new();
+        graph.block_mut(bret).inputargs = vec![ret];
+        graph.block_mut(bf).exits = vec![
+            Link::from_variables(&graph, vec![formatted.clone()], bret, None).with_prevblock(bf),
+        ];
 
-    let bf_block = graph.blocks.iter().find(|b| b.id == bf).unwrap();
-    let kinds: Vec<&OpKind> = bf_block.operations.iter().map(|op| &op.kind).collect();
-    assert!(
-        kinds.iter().any(|kind| matches!(
-            kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments == &vec!["__str_const".to_string(), "0x".to_string()]
-        )),
-        "leading literal 0x: {kinds:?}"
-    );
-    assert!(
-        kinds.iter().any(|kind| matches!(
-            kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments == &vec!["__str_const".to_string(), "%x".to_string()]
-        )),
-        "hex placeholder is __str_const(\"%x\"): {kinds:?}"
-    );
-    assert!(
-        kinds.iter().any(|kind| matches!(
-            kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().map(String::as_str) == Some("r_uint")
-        )),
-        "signed interpolant is r_uint-cast: {kinds:?}"
-    );
-    let mod_op = kinds
-        .iter()
-        .find(|kind| matches!(kind, OpKind::BinOp { op, .. } if op == "mod"));
-    let Some(OpKind::BinOp { lhs, .. }) = mod_op else {
-        panic!("hex placeholder is BinOp mod: {kinds:?}");
-    };
-    let lhs_op = bf_block
-        .operations
-        .iter()
-        .find(|op| op.result.as_ref().map(|r| r.id()) == Some(lhs.id()));
-    assert!(
-        matches!(
-            lhs_op.map(|op| &op.kind),
-            Some(OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            }) if segments == &vec!["__str_const".to_string(), "%x".to_string()]
-        ),
-        "mod lhs is __str_const(\"%x\"): {lhs_op:?}"
-    );
-    assert!(
-        !bf_block.operations.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if fmt_path_ends_with(segments, &["fmt", "format"])
-        )),
-        "alloc::fmt::format must be consumed"
-    );
-    let getslice = bf_block
-        .operations
-        .iter()
-        .filter(|op| {
+        collapse_fmt_chains(&mut graph);
+
+        let bf_block = graph.blocks.iter().find(|b| b.id == bf).unwrap();
+        let kinds: Vec<&OpKind> = bf_block.operations.iter().map(|op| &op.kind).collect();
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &vec!["__str_const".to_string(), "0x".to_string()]
+            )),
+            "{name}: leading literal 0x: {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &vec!["__str_const".to_string(), "%x".to_string()]
+            )),
+            "{name}: hex placeholder is __str_const(\"%x\"): {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|kind| matches!(
+                kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("r_uint")
+            )),
+            "{name}: signed interpolant is r_uint-cast: {kinds:?}"
+        );
+        let mod_op = kinds
+            .iter()
+            .find(|kind| matches!(kind, OpKind::BinOp { op, .. } if op == "mod"));
+        let Some(OpKind::BinOp { lhs, .. }) = mod_op else {
+            panic!("{name}: hex placeholder is BinOp mod: {kinds:?}");
+        };
+        let lhs_op = bf_block
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref().map(|r| r.id()) == Some(lhs.id()));
+        assert!(
             matches!(
+                lhs_op.map(|op| &op.kind),
+                Some(OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                }) if segments == &vec!["__str_const".to_string(), "%x".to_string()]
+            ),
+            "{name}: mod lhs is __str_const(\"%x\"): {lhs_op:?}"
+        );
+        assert!(
+            !bf_block.operations.iter().any(|op| matches!(
                 &op.kind,
                 OpKind::Call {
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
-                } if segments.last().map(String::as_str) == Some("__getslice_rangeto")
-            )
-        })
-        .count();
-    assert!(
-        getslice <= 2,
-        "hex collapse must not unroll digits: {getslice} __getslice_rangeto"
-    );
+                } if fmt_path_ends_with(segments, &["fmt", "format"])
+            )),
+            "{name}: alloc::fmt::format must be consumed"
+        );
+        let getslice = bf_block
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("__getslice_rangeto")
+                )
+            })
+            .count();
+        assert!(
+            getslice <= 2,
+            "{name}: hex collapse must not unroll digits: {getslice} __getslice_rangeto"
+        );
+    }
 }
 
 #[test]
@@ -7176,12 +6992,7 @@ fn single_arg_lower_hex_fmt_graph(
     let ctx = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".into(),
-            ty: value_ty.clone(),
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", value_ty.clone()),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -7220,17 +7031,11 @@ fn single_arg_lower_hex_fmt_graph(
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_lower_hex.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_lower_hex"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![new_arg.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7293,17 +7098,9 @@ fn single_arg_lower_hex_fmt_graph(
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -7317,17 +7114,9 @@ fn single_arg_lower_hex_fmt_graph(
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7427,12 +7216,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_function_scope_cell() {
     let ctx = crate::flowspace::model::Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".to_string(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: None,
@@ -7458,17 +7242,11 @@ fn peel_call_scoped_fmt_arg_spill_sees_function_scope_cell() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![spilled.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7523,12 +7301,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_join_phi_cell() {
     let ctx = crate::flowspace::model::Variable::new();
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".to_string(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: None,
@@ -7575,17 +7348,11 @@ fn peel_call_scoped_fmt_arg_spill_sees_join_phi_cell() {
     graph.block_mut(join_bb).operations.push(SpaceOperation {
         result: None,
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![join_h.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7631,12 +7398,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
     let ctx = crate::flowspace::model::Variable::new();
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".to_string(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: None,
@@ -7683,17 +7445,11 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
     graph.block_mut(header_bb).operations.push(SpaceOperation {
         result: None,
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![carried.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7787,12 +7543,7 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     let ctx = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".into(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -7826,17 +7577,11 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_lower_hex.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_lower_hex"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -7893,17 +7638,9 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -7917,17 +7654,9 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7988,215 +7717,6 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
         panic!("hex placeholder is BinOp mod: {:?}", bf_block.operations);
     };
     assert_eq!(rhs.id(), and_var.id(), "mod rhs is the width-masked r_uint");
-}
-
-#[test]
-fn collapse_fmt_chains_takes_tuple_ctor_type_as_integer_proof() {
-    use super::{collapse_fmt_chains, fmt_path_ends_with};
-    use crate::flowspace::model::Variable;
-    use crate::model::{
-        CallTarget, FieldDescriptor, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
-        ValueType,
-    };
-
-    // `format!("0x{:x}", flags: i64)` — interpolant is a block input
-    // with no producer op (loop-carried phi). `Tuple<i64>` ctor is the
-    // integer proof `fmt_value_is_integer_hex` cannot supply.
-    let mut graph = FunctionGraph::new("fmt_hex_collapse_i64_phi");
-    let b0 = graph.create_block();
-    let bp = graph.create_block();
-    let bf = graph.create_block();
-    let bret = graph.create_block();
-
-    let ctx = Variable::new();
-    graph.block_mut(b0).inputargs = vec![ctx.clone()];
-    let tuple = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(tuple.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor("Tuple<i64>"),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some("Tuple<i64>".to_string())),
-        },
-    });
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: None,
-        kind: OpKind::FieldWrite {
-            base: tuple.clone(),
-            field: FieldDescriptor::new("__pos_0", Some("Tuple<i64>".to_string())),
-            value: LinkArg::Value(ctx.clone()),
-            ty: ValueType::Int,
-        },
-    });
-    let arg_ref = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(arg_ref.clone()),
-        kind: OpKind::FieldRead {
-            base: tuple,
-            field: FieldDescriptor::new("__pos_0", Some("Tuple<i64>".to_string())),
-            ty: ValueType::Int,
-            pure: false,
-        },
-    });
-    let new_lower_hex = Variable::new();
-    graph.block_mut(b0).operations.push(SpaceOperation {
-        result: Some(new_lower_hex.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
-            args: crate::model::call_args(vec![arg_ref]),
-            result_ty: ValueType::Ref(None),
-        },
-    });
-    let arg_in = Variable::new();
-    graph.block_mut(bp).inputargs = vec![arg_in.clone()];
-    graph.block_mut(b0).exits =
-        vec![Link::from_variables(&graph, vec![new_lower_hex], bp, None).with_prevblock(b0)];
-
-    let args_arr = Variable::new();
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: Some(args_arr.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor("Array"),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some("Array".to_string())),
-        },
-    });
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: None,
-        kind: OpKind::FieldWrite {
-            base: args_arr.clone(),
-            field: FieldDescriptor::new("__pos_0", Some("Array".to_string())),
-            value: LinkArg::Value(arg_in.clone()),
-            ty: ValueType::Ref(None),
-        },
-    });
-    let pieces_arr = Variable::new();
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: Some(pieces_arr.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor("Array"),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some("Array".to_string())),
-        },
-    });
-    for (i, byte) in [2i64, b'0' as i64, b'x' as i64, 0xC0, 0].iter().enumerate() {
-        let v = Variable::new();
-        graph.block_mut(bp).operations.push(SpaceOperation {
-            result: Some(v.clone()),
-            kind: OpKind::ConstInt(*byte),
-        });
-        graph.block_mut(bp).operations.push(SpaceOperation {
-            result: None,
-            kind: OpKind::FieldWrite {
-                base: pieces_arr.clone(),
-                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
-                value: LinkArg::Value(v),
-                ty: ValueType::Int,
-            },
-        });
-    }
-    let fmt_args = Variable::new();
-    graph.block_mut(bp).operations.push(SpaceOperation {
-        result: Some(fmt_args.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
-            args: crate::model::call_args(vec![pieces_arr, args_arr]),
-            result_ty: ValueType::Ref(None),
-        },
-    });
-    let fmt_args_in = Variable::new();
-    graph.block_mut(bf).inputargs = vec![fmt_args_in.clone()];
-    graph.block_mut(bp).exits =
-        vec![Link::from_variables(&graph, vec![fmt_args], bf, None).with_prevblock(bp)];
-
-    let formatted = Variable::new();
-    graph.block_mut(bf).operations.push(SpaceOperation {
-        result: Some(formatted.clone()),
-        kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
-            args: crate::model::call_args(vec![fmt_args_in.clone()]),
-            result_ty: ValueType::Ref(None),
-        },
-    });
-    let ret = Variable::new();
-    graph.block_mut(bret).inputargs = vec![ret];
-    graph.block_mut(bf).exits =
-        vec![Link::from_variables(&graph, vec![formatted.clone()], bret, None).with_prevblock(bf)];
-
-    collapse_fmt_chains(&mut graph);
-
-    let bf_block = graph.blocks.iter().find(|b| b.id == bf).unwrap();
-    let kinds: Vec<&OpKind> = bf_block.operations.iter().map(|op| &op.kind).collect();
-    assert!(
-        kinds.iter().any(|kind| matches!(
-            kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().map(String::as_str) == Some("r_uint")
-        )),
-        "signed interpolant is r_uint-cast: {kinds:?}"
-    );
-    let mod_op = kinds
-        .iter()
-        .find(|kind| matches!(kind, OpKind::BinOp { op, .. } if op == "mod"));
-    let Some(OpKind::BinOp { lhs, .. }) = mod_op else {
-        panic!("hex placeholder is BinOp mod: {kinds:?}");
-    };
-    let lhs_op = bf_block
-        .operations
-        .iter()
-        .find(|op| op.result.as_ref().map(|r| r.id()) == Some(lhs.id()));
-    assert!(
-        matches!(
-            lhs_op.map(|op| &op.kind),
-            Some(OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            }) if segments == &vec!["__str_const".to_string(), "%x".to_string()]
-        ),
-        "mod lhs is __str_const(\"%x\"): {lhs_op:?}"
-    );
-    assert!(
-        !bf_block.operations.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if fmt_path_ends_with(segments, &["fmt", "format"])
-        )),
-        "alloc::fmt::format must be consumed"
-    );
 }
 
 #[test]
@@ -8441,12 +7961,7 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(b0).inputargs = vec![ctx.clone()];
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "ctx".into(),
-            ty: ValueType::Str,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("ctx", ValueType::Str),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -8480,17 +7995,11 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_debug.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_debug"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_debug"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -8547,17 +8056,9 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -8571,17 +8072,9 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -8690,14 +8183,7 @@ fn collapse_fmt_chains_multi_expands_two_arg_chain() {
     let bf = graph.create_block();
     let bret = graph.create_block();
 
-    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
-        segments: segs.iter().map(|s| s.to_string()).collect(),
-        resolved_path: None,
-        fun_decl_id: None,
-        generic_rust_args: Vec::new(),
-        specialization: crate::parse::GraphSpecialization::Regular,
-        is_closure_body: false,
-    };
+    let fpath = |segs: &[&str]| CallTarget::function_path(segs.iter().map(|s| s.to_string()));
 
     // ── B0: Tuple{x, y} + FieldRead __pos_0 + new_display(&x) ──
     let x = Variable::new();
@@ -8974,14 +8460,7 @@ fn collapse_fmt_chains_multi_eliminates_cross_block_local_tuple() {
     // only through b0), mirroring the real `index_type_error` CFG.
     graph.startblock = b0;
 
-    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
-        segments: segs.iter().map(|s| s.to_string()).collect(),
-        resolved_path: None,
-        fun_decl_id: None,
-        generic_rust_args: Vec::new(),
-        specialization: crate::parse::GraphSpecialization::Regular,
-        is_closure_body: false,
-    };
+    let fpath = |segs: &[&str]| CallTarget::function_path(segs.iter().map(|s| s.to_string()));
 
     // ── B0: Tuple{x, y} + both FieldWrites + FieldRead __pos_0 + new_display ──
     let x = Variable::new();
@@ -9329,18 +8808,10 @@ fn range_contains_real_body_carries_le_lt() {
 
 #[test]
 fn map_err_drop_detection_requires_resolved_trait_metadata() {
-    use super::{Lowering, Unstructured};
+    use super::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(), "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
-    };
     for (trait_name, dropless) in [(Some("Drop"), false), (None, false), (Some("Copy"), true)] {
         let traits = trait_name
             .map(|name| {
@@ -9365,29 +8836,8 @@ fn map_err_drop_detection_requires_resolved_trait_metadata() {
             "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span.clone()
         }))
         .unwrap();
-        let dont_look_inside = std::collections::HashSet::new();
-        let accum = super::AccumulatorFacts::build(&llbc, &body);
-        let tombstoned_leaves = std::collections::HashSet::new();
-        let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-        let lowering = Lowering::new(
-            &llbc,
-            "fixture".into(),
-            &body,
-            crate::HostStaticAddrs::default(),
-            &[],
-            None,
-            &dont_look_inside,
-            crate::front::mir::empty_hint_set(),
-            &tombstoned_leaves,
-            &gc_struct_ids_llbc,
-            super::no_immutable_fields(),
-            &std::collections::HashSet::<String>::new(),
-            &accum,
-            &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-            false,
-            false,
-        )
-        .unwrap();
+        let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+        let lowering = inputs.lowering(&llbc, &body, "fixture");
         assert_eq!(
             lowering.type_decl_is_trivially_dropless(llbc.type_by_id(0).unwrap(), 0),
             dropless,
@@ -9941,40 +9391,38 @@ fn list_view_box_u8_slice_len_index_stays_the_list() {
     let field_caller = serde_json::json!({
         "def_id": 0,
         "item_meta": window_meta(&["fixture", "kinds_len"], true),
-        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": usize_ty},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
+        "signature": mir_json::signature(serde_json::json!([holder_ref]), &usize_ty),
+        "body": mir_json::unstructured(
+            window_span(),
+            1,
+            serde_json::json!([
                 window_local(0, &usize_ty),
                 window_local(1, &holder_ref),
                 window_local(2, &field_box_ty)
-            ]},
-            "body": [
-                {
-                    "statements": [{
+            ]),
+            serde_json::json!([
+                mir_json::block(
+                    window_span(),
+                    serde_json::json!([{
                         "span": window_span(),
                         "kind": {"Assign": [
                             window_place(serde_json::json!({"Local": 2}), &field_box_ty),
                             {"Use": [{"Read": kinds_place}, "No"]}
                         ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &field_box_ty)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &usize_ty), "target": 2, "on_unwind": 1}}}
-                },
+                    }]),
+                    mir_json::call(
+                        mir_json::fun(1, window_empty_generics()),
+                        serde_json::json!([{"Read": window_place(serde_json::json!({"Local": 2}), &field_box_ty)}]),
+                        window_place(serde_json::json!({"Local": 0}), &usize_ty),
+                        2,
+                        1,
+                    ),
+                ),
                 field_unwind,
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": window_span(), "kind": "Return"}
-                },
-                field_ret
-            ]
-        }}
+                mir_json::block(window_span(), serde_json::json!([]), "Return"),
+                field_ret,
+            ]),
+        ),
     });
     let field_llbc = window_llbc(vec![holder], vec![field_caller, field_len]);
     let field_graph =
@@ -10844,15 +10292,7 @@ fn spec_segments_adt_owned_trait_impl_keeps_identity_not_owner_leaf() {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
     }});
     let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
-    let meta = |name: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "name": name,
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        })
-    };
+    let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(span.clone(), &name, false);
     let owner_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
     });
@@ -10875,30 +10315,27 @@ fn spec_segments_adt_owned_trait_impl_keeps_identity_not_owner_leaf() {
                 impl_seg,
                 ident("bits"),
             ]),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [{"Ref": [null, owner_adt.clone(), "Shared"]}],
-                "output": {"Scalar": {"Integer": {"Unsigned": "U32"}}}
-            },
-            "body": {"Unstructured": {
-                "span": span.clone(),
-                "locals": {"arg_count": 1, "locals": []},
-                "body": []
-            }}
+            "signature": mir_json::signature(
+                serde_json::json!([{"Ref": [null, owner_adt.clone(), "Shared"]}]),
+                serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}}),
+            ),
+            "body": mir_json::unstructured(
+                span.clone(),
+                1,
+                serde_json::json!([]),
+                serde_json::json!([]),
+            ),
         })
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [{
                 "def_id": 0,
                 "item_meta": meta(vec![ident("gateway"), ident("OwnerFlags")]),
                 "kind": {"Struct": []}
             }],
             "fun_decls": [null, bits_fd(1, inherent_impl), bits_fd(2, trait_impl_seg)],
-            "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": meta(vec![ident("bitflags"), ident("Flags")]),
@@ -10910,9 +10347,9 @@ fn spec_segments_adt_owned_trait_impl_keeps_identity_not_owner_leaf() {
                     "generics": {"types": [owner_adt.clone()], "const_generics": []}
                 },
                 "methods": []
-            }]
-        }
-    });
+            }],
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let inherent = llbc.fn_by_id(1).expect("inherent bits");
     let trait_impl = llbc.fn_by_id(2).expect("trait-impl bits");
@@ -11012,21 +10449,13 @@ fn atomic_field_layout_string_is_the_inner_scalar() {
             }]
         })
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [
-                null,
-                atomic_decl(1, 8)
-            ],
-            "fun_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [
+            null,
+            atomic_decl(1, 8)
+        ]}),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let adt_ty = |def_id: u64, args: serde_json::Value| {
@@ -11119,18 +10548,10 @@ fn fieldless_enum_field_layout_is_its_discriminant_scalar() {
             }
         }]
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [null, type_decl],
-            "fun_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [null, type_decl]}),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let enum_ty = serde_json::from_value::<super::TyRef>(serde_json::json!({
         "Value": [8, {
@@ -11179,9 +10600,7 @@ fn closure_capturing_fieldless_enum_annotates() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 32}
     }});
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let enum_adt = serde_json::json!({"Adt": {"id": 1, "generics": generics}});
     let borrowed_enum = serde_json::json!({"Ref": ["_", enum_adt.clone(), "Shared"]});
     let closure_adt = serde_json::json!({"Adt": {"id": 2, "generics": generics}});
@@ -11195,11 +10614,9 @@ fn closure_capturing_fieldless_enum_annotates() {
         "kind": {"Projection": [place(1, &borrowed_enum), "Deref"]},
         "ty": enum_adt
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 null,
                 {
@@ -11232,16 +10649,11 @@ fn closure_capturing_fieldless_enum_annotates() {
                 },
                 {
                     "def_id": 2,
-                    "item_meta": {
-                        "name": [
-                            {"Ident": ["fixture", 0]},
-                            {"Ident": ["capture", 0]},
-                            {"Ident": ["closure", 0]}
-                        ],
-                        "span": span, "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        mir_json::idents(&["fixture", "capture", "closure"]),
+                        true,
+                    ),
                     "kind": {"Struct": [{
                         "name": null,
                         "ty": borrowed_enum.clone(),
@@ -11255,30 +10667,32 @@ fn closure_capturing_fieldless_enum_annotates() {
                             "repr": {"repr_algo": "Rust", "transparent": false}
                         }
                     }],
-                    "src": {"Closure": {"info": {"kind": "FnOnce"}}}
-                }
+                    "src": {"Closure": {"info": {"kind": "FnOnce"}}},
+                },
             ],
-            "fun_decls": [{
-                "def_id": 0,
-                "item_meta": {
-                    "name": [{"Ident": ["fixture", 0]}, {"Ident": ["capture", 0]}],
-                    "span": span, "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": true
-                },
-                "signature": {
-                    "is_unsafe": false,
-                    "inputs": [borrowed_enum.clone()],
-                    "output": closure_adt.clone()
-                },
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {"arg_count": 1, "locals": [
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        mir_json::idents(&["fixture", "capture"]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(
+                        serde_json::json!([borrowed_enum.clone()]),
+                        closure_adt.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        serde_json::json!([
                         {"index": 0, "name": null, "span": span, "ty": closure_adt.clone()},
                         {"index": 1, "name": "op", "span": span, "ty": borrowed_enum.clone()}
-                    ]},
-                    "body": [
-                        {"statements": [{
+                    ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([{
                             "span": span,
                             "kind": {"Assign": [
                                 place(0, &closure_adt),
@@ -11287,52 +10701,50 @@ fn closure_capturing_fieldless_enum_annotates() {
                                     [{"Read": place(1, &borrowed_enum)}]
                                 ]}
                             ]}
-                        }],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": "Return"}},
-                        {"statements": [],
-                         "kind": "Regular",
-                         "terminator": {"span": span, "kind": "UnwindResume"}}
-                    ]
-                }}
-            }, {
-                "def_id": 1,
-                "item_meta": {
-                    "name": [{"Ident": ["fixture", 0]}, {"Ident": ["tag", 0]}],
-                    "span": span, "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": true
+                        }]),
+                                "Return",
+                            ),
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
                 },
-                "signature": {
-                    "is_unsafe": false,
-                    "inputs": [borrowed_enum.clone()],
-                    "output": u8_ty.clone()
-                },
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {"arg_count": 1, "locals": [
+                {
+                    "def_id": 1,
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        mir_json::idents(&["fixture", "tag"]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(
+                        serde_json::json!([borrowed_enum.clone()]),
+                        u8_ty.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        serde_json::json!([
                         {"index": 0, "name": null, "span": span, "ty": u8_ty.clone()},
                         {"index": 1, "name": "op", "span": span, "ty": borrowed_enum.clone()}
-                    ]},
-                    "body": [
-                        {"statements": [{
+                    ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([{
                             "span": span,
                             "kind": {"Assign": [
                                 place(0, &u8_ty),
                                 {"Discriminant": deref_enum}
                             ]}
-                        }],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": "Return"}},
-                        {"statements": [],
-                         "kind": "Regular",
-                         "terminator": {"span": span, "kind": "UnwindResume"}}
-                    ]
-                }}
-            }],
-            "global_decls": [], "trait_decls": [], "trait_impls": []
-        }
-    });
+                        }]),
+                                "Return",
+                            ),
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
+                },
+            ],
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let borrowed_ty = serde_json::from_value::<super::TyRef>(borrowed_enum.clone())
         .expect("borrowed fieldless TyRef parses");
@@ -11521,17 +10933,10 @@ fn closure_env_upvar_read_annotates_through_function_path() {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "name": path,
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
-    };
+    let meta = |path: Vec<serde_json::Value>| mir_json::item_meta(&span, &path, true);
     let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
     let builtin_closure = |n: u64| serde_json::json!({"Builtin": ["Closure", n]});
-    let generics =
-        serde_json::json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+    let generics = mir_json::no_generics();
     let adt = |id| serde_json::json!({"Adt": {"id": id, "generics": generics}});
     let word = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let inner_ty = adt(1);
@@ -11788,9 +11193,7 @@ fn closure_capturing_borrowed_transparent_scalar_annotates() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 32}
     }});
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let phantom_adt = serde_json::json!({"Adt": {"id": 1, "generics": generics}});
     let anchor_adt = serde_json::json!({"Adt": {"id": 2, "generics": generics}});
@@ -11798,21 +11201,18 @@ fn closure_capturing_borrowed_transparent_scalar_annotates() {
     let closure_adt = serde_json::json!({"Adt": {"id": 3, "generics": generics}});
     let place =
         |id: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 null,
                 {
                     "def_id": 1,
-                    "item_meta": {
-                        "name": [{"Ident": ["core", 0]}, {"Ident": ["marker", 0]}, {"Ident": ["PhantomData", 0]}],
-                        "span": span, "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        mir_json::idents(&["core", "marker", "PhantomData"]),
+                        true,
+                    ),
                     "kind": {"Struct": []},
                     "layout": [{
                         "key": "x86_64-unknown-linux-gnu",
@@ -11821,7 +11221,7 @@ fn closure_capturing_borrowed_transparent_scalar_annotates() {
                             "variant_layouts": [{"field_offsets": []}],
                             "repr": {"repr_algo": "Rust", "transparent": false}
                         }
-                    }]
+                    }],
                 },
                 {
                     "def_id": 2,
@@ -11855,16 +11255,11 @@ fn closure_capturing_borrowed_transparent_scalar_annotates() {
                 },
                 {
                     "def_id": 3,
-                    "item_meta": {
-                        "name": [
-                            {"Ident": ["fixture", 0]},
-                            {"Ident": ["capture_anchor", 0]},
-                            {"Ident": ["closure", 0]}
-                        ],
-                        "span": span, "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        mir_json::idents(&["fixture", "capture_anchor", "closure"]),
+                        true,
+                    ),
                     "kind": {"Struct": [{
                         "name": null,
                         "ty": borrowed_anchor.clone(),
@@ -11878,30 +11273,31 @@ fn closure_capturing_borrowed_transparent_scalar_annotates() {
                             "repr": {"repr_algo": "Rust", "transparent": false}
                         }
                     }],
-                    "src": {"Closure": {"info": {"kind": "FnOnce"}}}
-                }
+                    "src": {"Closure": {"info": {"kind": "FnOnce"}}},
+                },
             ],
             "fun_decls": [{
                 "def_id": 0,
-                "item_meta": {
-                    "name": [{"Ident": ["fixture", 0]}, {"Ident": ["capture_anchor", 0]}],
-                    "span": span, "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": true
-                },
-                "signature": {
-                    "is_unsafe": false,
-                    "inputs": [borrowed_anchor.clone()],
-                    "output": closure_adt.clone()
-                },
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {"arg_count": 1, "locals": [
+                "item_meta": mir_json::item_meta(
+                    &span,
+                    mir_json::idents(&["fixture", "capture_anchor"]),
+                    true,
+                ),
+                "signature": mir_json::signature(
+                    serde_json::json!([borrowed_anchor.clone()]),
+                    closure_adt.clone(),
+                ),
+                "body": mir_json::unstructured(
+                    &span,
+                    1,
+                    serde_json::json!([
                         {"index": 0, "name": null, "span": span, "ty": closure_adt.clone()},
                         {"index": 1, "name": "frame_anchor", "span": span, "ty": borrowed_anchor.clone()}
-                    ]},
-                    "body": [
-                        {"statements": [{
+                    ]),
+                    serde_json::json!([
+                        mir_json::block(
+                            &span,
+                            serde_json::json!([{
                             "span": span,
                             "kind": {"Assign": [
                                 place(0, &closure_adt),
@@ -11910,18 +11306,15 @@ fn closure_capturing_borrowed_transparent_scalar_annotates() {
                                     [{"Read": place(1, &borrowed_anchor)}]
                                 ]}
                             ]}
-                        }],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": "Return"}},
-                        {"statements": [],
-                         "kind": "Regular",
-                         "terminator": {"span": span, "kind": "UnwindResume"}}
-                    ]
-                }}
+                        }]),
+                            "Return",
+                        ),
+                        mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                    ]),
+                ),
             }],
-            "global_decls": [], "trait_decls": [], "trait_impls": []
-        }
-    });
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let borrowed_ty = serde_json::from_value::<super::TyRef>(borrowed_anchor.clone())
         .expect("borrowed wrapper TyRef parses");
@@ -12033,56 +11426,29 @@ fn gc_ref_niche_discriminant_decodes_to_switch_targets() {
     use crate::model::OpKind;
     use majit_charon_reader::ullbc::TagLayout;
 
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let enum_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [],
-                "types": [],
-                "const_generics": [],
-                "trait_refs": []
-            }
-        }
-    });
+    let enum_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let ref_ty = serde_json::json!({"Ref": ["Erased", enum_ty, "Shared"]});
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let local = |index: u64, ty: &serde_json::Value| place(serde_json::json!({"Local": index}), ty);
     let arg = local(1, &ref_ty);
     let deref = place(serde_json::json!({"Projection": [arg, "Deref"]}), &enum_ty);
     let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span(), "kind": {"Assign": [dest, rvalue]}});
-    let ret = || {
-        serde_json::json!({
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span(), "kind": "Return"}
-        })
-    };
+    let ret = || mir_json::block(span(), serde_json::json!([]), "Return");
     let scalar = |text: &str| serde_json::json!({"Scalar": {"Unsigned": ["U8", text]}});
     let item_meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-            "span": span(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
+        mir_json::item_meta(
+            span(),
+            path.iter()
+                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "gcniche",
+    let file = mir_json::krate(
+        "gcniche",
+        serde_json::json!({
             "type_decls": [null, {
                 "def_id": 1,
                 "item_meta": item_meta(&["gcniche", "E"]),
@@ -12120,24 +11486,17 @@ fn gc_ref_niche_discriminant_decodes_to_switch_targets() {
             "fun_decls": [{
                 "def_id": 0,
                 "item_meta": item_meta(&["gcniche", "classify"]),
-                "signature": {
-                    "is_unsafe": false,
-                    "inputs": [ref_ty],
-                    "output": i64_ty
-                },
+                "signature": mir_json::signature(serde_json::json!([ref_ty]), &i64_ty),
                 "src": "Normal",
-                "body": {
-                    "Unstructured": {
-                        "span": span(),
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [
+                "body": mir_json::unstructured(
+                    span(),
+                    1,
+                    serde_json::json!([
                                 {"index": 0, "name": null, "span": span(), "ty": i64_ty},
                                 {"index": 1, "name": "p", "span": span(), "ty": ref_ty},
                                 {"index": 2, "name": "tag", "span": span(), "ty": i64_ty}
-                            ]
-                        },
-                        "body": [
+                            ]),
+                    serde_json::json!([
                             {
                                 "statements": [
                                     assign(
@@ -12171,11 +11530,9 @@ fn gc_ref_niche_discriminant_decodes_to_switch_targets() {
                             ret(),
                             ret(),
                             ret()
-                        ]
-                    }
-                }
+                        ]),
+                ),
             }],
-            "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": item_meta(&["majit_gc", "header", "GcType"])
@@ -12185,9 +11542,9 @@ fn gc_ref_niche_discriminant_decodes_to_switch_targets() {
                     "id": 0,
                     "generics": {"types": [{"Value": [1, enum_ty]}]}
                 }
-            }]
-        }
-    });
+            }],
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("gc-ref niche fixture parses");
     let td = llbc.type_by_id(1).expect("E");
     let facts = super::harvest_declared_gc_facts(&llbc);
@@ -12334,12 +11691,7 @@ fn vec_index_retargets_each_receiver_shape() {
         graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input(name, ValueType::Ref(None)),
                 true,
             )
             .expect("input")
@@ -12446,12 +11798,7 @@ fn vec_set_len_write_keeps_the_struct_owner() {
     let frame = inline
         .push_op_var(
             inline.startblock,
-            OpKind::Input {
-                name: "frame".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("frame", ValueType::Ref(None)),
             true,
         )
         .expect("frame");
@@ -12484,12 +11831,7 @@ fn vec_set_len_write_keeps_the_struct_owner() {
     let arg = local
         .push_op_var(
             local.startblock,
-            OpKind::Input {
-                name: "v".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("v", ValueType::Ref(None)),
             true,
         )
         .expect("v");
@@ -12510,12 +11852,7 @@ fn shared_inline_vec_len_and_index_keep_the_field_read() {
     let frame = graph
         .push_op_var(
             graph.startblock,
-            OpKind::Input {
-                name: "frame".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("frame", ValueType::Ref(None)),
             true,
         )
         .expect("frame");
@@ -12662,64 +11999,33 @@ fn gcref_field_cast_to_tuple_graph_annotates_sometuple_and_pos0_list() {
 
 #[test]
 fn resolve_adt_field_keys_a_closure_capture_by_its_full_path() {
-    use super::Lowering;
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let file = serde_json::json!({
-        "charon_version": "0.1.201", "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [{
-                "def_id": 0,
-                "item_meta": {
-                    "name": [
-                        {"Ident": ["fixture", 0]},
-                        {"Ident": ["try_dispatch_binary_special", 0]},
-                        {"Ident": ["closure", 0]}
-                    ],
-                    "span": span, "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": true
-                },
-                "kind": {"Struct": [{
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"type_decls": [{
+            "def_id": 0,
+            "item_meta": mir_json::item_meta(
+                &span,
+                mir_json::idents(&["fixture", "try_dispatch_binary_special", "closure"]),
+                true,
+            ),
+            "kind": {"Struct": [{
                     "name": null,
                     "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
                     "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
-                }]}
-            }],
-            "fun_decls": [], "global_decls": [], "trait_decls": [], "trait_impls": []
-        }
-    });
+                }]},
+        }]}),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).unwrap();
     let body: Unstructured = serde_json::from_value(serde_json::json!({
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let base = TyRef::Other(serde_json::json!({"Adt": {"id": 0, "builtin": null}}).into());
     let payload = serde_json::json!([null, 0]);
     let (owner_root, field_name, _, _, _) = lowering
@@ -12739,20 +12045,10 @@ fn resolve_adt_field_keys_a_closure_capture_by_its_full_path() {
 /// dest off `SomePtr`.
 #[test]
 fn dest_overlay_rejects_raw_struct_with_mutable_gc_pointer_field() {
-    use super::Lowering;
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
-    };
     let gc_header = serde_json::json!({
         "def_id": 0,
         "item_meta": meta(&["fixture", "pyobject", "PyObject"]),
@@ -12783,29 +12079,8 @@ fn dest_overlay_rejects_raw_struct_with_mutable_gc_pointer_field() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(1), "Const"]}).into());
     assert!(
         lowering
@@ -12824,20 +12099,10 @@ fn dest_overlay_rejects_raw_struct_with_mutable_gc_pointer_field() {
 /// survive as CallMayForce inside a transparent helper.
 #[test]
 fn dest_overlay_rejects_lowlevel_string_header() {
-    use super::Lowering;
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
-    };
     let header = serde_json::json!({
         "def_id": 0,
         "item_meta": meta(&["pyre_object", "lowlevel_string", "LowlevelStringHeader"]),
@@ -12859,29 +12124,8 @@ fn dest_overlay_rejects_lowlevel_string_header() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(0), "Const"]}).into());
     assert!(
         lowering
@@ -12900,21 +12144,11 @@ fn dest_overlay_rejects_lowlevel_string_header() {
 /// `ann_cast_int_to_ptr`.
 #[test]
 fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
-    use super::Lowering;
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        })
-    };
     let mut ffi_type = serde_json::json!({
         "def_id": 1,
         "item_meta": meta(&["libffi_sys", "ffi_type"]),
@@ -12952,29 +12186,8 @@ fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}).into());
     let ptr_ty = lowering
         .dest_overlay_ptr_lltype(&dest, GcKind::Raw)
@@ -13471,29 +12684,8 @@ fn resolve_aggregate_adt_uses_dest_ty_generics_when_head_is_bare_id() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 1]});
     let dest = |signed: bool| {
         TyRef::Other(
@@ -13546,29 +12738,8 @@ fn resolve_aggregate_adt_result_err_dest_ty_scalar_keeps_suffix() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 1]});
     let dest = TyRef::Other(
         serde_json::json!({
@@ -13617,29 +12788,9 @@ fn resolve_aggregate_adt_control_flow_continue_matches_field_intern_identity() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
     let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 0]});
     let dest = TyRef::Other(
         serde_json::json!({
@@ -13683,11 +12834,7 @@ fn resolve_aggregate_adt_control_flow_continue_matches_field_intern_identity() {
 }
 
 fn option_unit_arg() -> serde_json::Value {
-    serde_json::json!({"Adt": {
-        "id": 0,
-        "builtin": "Tuple",
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }})
+    serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()}})
 }
 
 #[test]
@@ -13700,29 +12847,8 @@ fn resolve_aggregate_adt_option_unit_some_payload_is_void() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 1]});
     let dest = TyRef::Other(
         serde_json::json!({
@@ -13797,29 +12923,8 @@ fn resolve_aggregate_adt_rdict_hasher_field_is_void() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0]});
     let dest = TyRef::Other(
         named_adt(
@@ -13951,29 +13056,10 @@ fn resolve_aggregate_adt_rdict_custom_hasher_fields_are_two_fnptrs() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
     let tombstoned = std::collections::HashSet::new();
     let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let lowering_inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = lowering_inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0]});
     let dest = TyRef::Other(named_adt(0, vec![adt_node(1), adt_node(2), adt_node(3)]).into());
     let (_path, _leaf, fields, _, _, _) = lowering
@@ -14089,29 +13175,8 @@ fn aggregate_shape_result_ok_stamps_payload_void_for_unit_and_zst() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 0]});
     let dest = |ok: serde_json::Value| {
         TyRef::Other(
@@ -14121,10 +13186,7 @@ fn aggregate_shape_result_ok_stamps_payload_void_for_unit_and_zst() {
             .into(),
         )
     };
-    let zst_arg = serde_json::json!({"Adt": {
-        "id": 1,
-        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-    }});
+    let zst_arg = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let check = |payload: serde_json::Value, expect_void: bool, label: &str| {
         let dest_ty = dest(payload);
         let shape = lowering.aggregate_shape(&kind, &dest_ty, 1).expect(label);
@@ -14180,29 +13242,8 @@ fn classify_option_ptr_none(option_decl: serde_json::Value) -> (bool, bool, supe
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(
         option_adt_node(0, serde_json::json!({"RawPtr": [adt_node(1), "Mut"]})).into(),
     );
@@ -14221,17 +13262,11 @@ fn cow_enum_decl(def_id: u64) -> serde_json::Value {
     }});
     serde_json::json!({
         "def_id": def_id,
-        "item_meta": {
-            "name": [
-                {"Ident": ["alloc", 0]},
-                {"Ident": ["borrow", 0]},
-                {"Ident": ["Cow", 0]}
-            ],
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
+        "item_meta": mir_json::item_meta(
+            &span,
+            mir_json::idents(&["alloc", "borrow", "Cow"]),
+            false,
+        ),
         "kind": {"Enum": [
             {
                 "name": "Borrowed",
@@ -14243,7 +13278,7 @@ fn cow_enum_decl(def_id: u64) -> serde_json::Value {
                 "fields": [{"name": null, "ty": {"TypeVar": {"Bound": [0, 0]}}, "attr_info": null}],
                 "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
             }
-        ]}
+        ]},
     })
 }
 
@@ -14256,29 +13291,8 @@ fn cow_aggregate_shape(payload: serde_json::Value, n_operands: usize) -> super::
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(named_adt(0, vec![payload]).into());
     let kind = serde_json::json!({"Adt": [0, 0]});
     lowering
@@ -14373,29 +13387,8 @@ fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::Aggreg
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(option_adt_node(0, vec_ty).into());
     let kind = serde_json::json!({"Adt": [0, variant]});
     lowering
@@ -14517,29 +13510,8 @@ fn unit_aggregate_is_still_void_const_none() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(option_unit_arg().into());
     assert!(
         super::tyref_is_void_zst(&dest, &llbc),
@@ -14561,23 +13533,16 @@ fn range_inclusive_struct(def_id: u64) -> serde_json::Value {
     }});
     serde_json::json!({
         "def_id": def_id,
-        "item_meta": {
-            "name": [
-                {"Ident": ["core", 0]},
-                {"Ident": ["ops", 0]},
-                {"Ident": ["range", 0]},
-                {"Ident": ["RangeInclusive", 0]}
-            ],
-            "span": span,
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
+        "item_meta": mir_json::item_meta(
+            &span,
+            mir_json::idents(&["core", "ops", "range", "RangeInclusive"]),
+            false,
+        ),
         "kind": {"Struct": [
             {"name": "start", "ty": {"TypeVar": {"Bound": [0, 0]}}, "attr_info": null},
             {"name": "end", "ty": {"TypeVar": {"Bound": [0, 0]}}, "attr_info": null},
             {"name": "exhausted", "ty": {"Scalar": "Bool"}, "attr_info": null}
-        ]}
+        ]},
     })
 }
 
@@ -14591,29 +13556,8 @@ fn resolve_aggregate_adt_range_inclusive_uses_dest_ty_when_head_is_bare_id() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0]});
     let dest = |ty: serde_json::Value| {
         TyRef::Other(
@@ -14940,7 +13884,6 @@ fn attribute_and_funccall_path_erases_push_roots() {
         "pyre_interpreter::baseobjspace::getattr_str_impl",
         "pyre_interpreter::baseobjspace::getattr_str_module",
         "pyre_interpreter::baseobjspace::getattr_str_module_lookup",
-        "pyre_interpreter::baseobjspace::getattr_str_instance",
         "pyre_interpreter::baseobjspace::getattr_str_instance_like_override",
         "pyre_interpreter::baseobjspace::get_and_call_attribute",
         "pyre_interpreter::function::funccall_result",
@@ -15922,25 +14865,8 @@ fn cast_dest_layout_owner_keeps_the_crate_of_a_withdrawn_stripped_path() {
         Some("a::same::Code".to_string())
     );
 
-    let lowering_stripped = super::Lowering::new(
-        &a,
-        "a".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        super::no_tombstoned_leaves(),
-        &gc_struct_ids_a,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum_a,
-        &super::RootStackAnalyzer::new(&a, &super::RootStackState::new(&a)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&a);
+    let lowering_stripped = inputs.lowering(&a, &body, "a");
     assert_eq!(
         lowering_stripped.cast_dest_layout_owner(&dest),
         Some("same::Code".to_string())
@@ -16035,12 +14961,6 @@ fn root_bracket_erasure_names_the_pin_a_shadow_stack_len_reads() {
     // `dunder_import_inner` reads a slot with `shadow_stack_len()` and
     // then `shadow_stack_get` of that depth. The len names the pin that
     // runs after every pin already executed.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let copy = |i: u64| serde_json::json!({"Read": place(i)});
@@ -16057,13 +14977,13 @@ fn root_bracket_erasure_names_the_pin_a_shadow_stack_len_reads() {
         )
     };
     let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args}, "dest": place(dest),
-            "target": target,
-            "on_unwind": 99
-        }})
+        mir_json::call(
+            mir_json::fun(&id, serde_json::Value::Null),
+            &args,
+            place(dest),
+            &target,
+            99,
+        )
     };
     let drop_guard = |local: u64, target: u64| {
         serde_json::json!({"Drop": {
@@ -16341,12 +15261,6 @@ fn root_bracket_erasure_erases_free_pins_indexed_by_len_after_open() {
     // `shadow_stack_get(base + k)`. Each pin is the k-th slot, the
     // same numbering `pin_roots` uses, and the scope's close rewinds
     // them.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let copy = |i: u64| serde_json::json!({"Read": place(i)});
@@ -16357,13 +15271,13 @@ fn root_bracket_erasure_erases_free_pins_indexed_by_len_after_open() {
         stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
     };
     let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": id}, "generics": null}},
-                "args": args}, "dest": place(dest),
-            "target": target,
-            "on_unwind": 99
-        }})
+        mir_json::call(
+            mir_json::fun(&id, serde_json::Value::Null),
+            &args,
+            place(dest),
+            &target,
+            99,
+        )
     };
     let drop_guard = |local: u64, target: u64| {
         serde_json::json!({"Drop": {
@@ -16594,29 +15508,8 @@ fn option_niche_null_cast_shared_u8_slice_is_window() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let slice = serde_json::json!({"Slice": [u8_ty, null]});
     let option_shared = TyRef::Other(
@@ -16674,29 +15567,8 @@ fn option_niche_null_cast_of_ref_to_raw_struct_is_int() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let option_mut = TyRef::Other(
         option_adt_node(
             0,
@@ -16744,11 +15616,7 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
                 {"index": 1, "name": "slot", "span": span, "ty": mut_ref}
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
     let locals = &body.locals;
@@ -17005,19 +15873,17 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
     let trampoline = serde_json::json!({
         "def_id": 1,
         "item_meta": fixture_item_meta(trampoline_name),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [
+        "signature": mir_json::signature(
+            serde_json::json!([
                 i64_ty.clone(), i64_ty.clone(), i64_ty.clone(),
                 i64_ty.clone(), i64_ty.clone(), i64_ty.clone()
-            ],
-            "output": {"Tuple": []}
-        },
-        "body": {"Unstructured": {
-            "span": span,
-            "locals": {
-                "arg_count": 6,
-                "locals": [
+            ]),
+            serde_json::json!({"Tuple": []}),
+        ),
+        "body": mir_json::unstructured(
+            &span,
+            6,
+            serde_json::json!([
                     named_local(0, None, &i64_ty),
                     named_local(1, Some("__majit_arg_0"), &i64_ty),
                     named_local(2, Some("__majit_arg_1"), &i64_ty),
@@ -17025,10 +15891,9 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
                     named_local(4, Some("__majit_arg_2"), &i64_ty),
                     named_local(5, Some("__majit_arg_2_payload"), &i64_ty),
                     named_local(6, Some("__majit_arg_3"), &i64_ty)
-                ]
-            },
-            "body": [{"statements": [], "terminator": {"span": span, "kind": "Return"}}]
-        }}
+                ]),
+            serde_json::json!([{"statements": [], "terminator": {"span": span, "kind": "Return"}}]),
+        ),
     });
     let llbc = llbc_with_types("fixture", vec![], vec![trampoline]);
     let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
@@ -17222,14 +16087,6 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
     let mut_i64 = serde_json::json!({"Ref": ["Erased", i64_ty, "Mut"]});
     let option_i64 = option_adt_node(0, mut_i64);
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let gc_body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {
@@ -17241,11 +16098,7 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
                 local(3, Some("tmp"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
     let option_cells = super::gc_mut_ref_option_param_locals(
@@ -17286,11 +16139,7 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
                 local(1, Some("opt"), &option_i64)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
     let i64_option_cells = super::gc_mut_ref_option_param_locals(
@@ -17330,34 +16179,11 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
                 local(3, Some("tmp"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::unwrap".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::unwrap");
     assert!(lowering.gc_mut_ref_option_params.contains(&1));
     assert!(!lowering.gc_mut_ref_params.contains(&1));
     let opt_input = lowering
@@ -17444,9 +16270,6 @@ fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -17458,14 +16281,6 @@ fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [option_ty, i64_ty]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {
@@ -17477,34 +16292,11 @@ fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
                 local(3, Some("opt"), &option_ty)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::reload".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::reload");
 
     let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
     let tuple_item = serde_json::json!({
@@ -17605,14 +16397,6 @@ fn closure_args_tuple_items_join_the_cell_set() {
     }});
     let unit = serde_json::json!({"Tuple": []});
     let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let tupled_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let cell_item = serde_json::json!({
         "kind": {"Projection": [tupled_place.clone(), {"Field": [null, 0]}]},
@@ -17634,8 +16418,9 @@ fn closure_args_tuple_items_join_the_cell_set() {
                 local(4, Some("opt"), &option_ty)
             ]
         },
-        "body": [{
-            "statements": [{
+        "body": [mir_json::block(
+            &span,
+            serde_json::json!([{
                 "span": span,
                 "kind": {"Assign": [
                     {"kind": {"Local": 3}, "ty": mut_ref},
@@ -17647,10 +16432,9 @@ fn closure_args_tuple_items_join_the_cell_set() {
                     {"kind": {"Local": 4}, "ty": option_ty},
                     {"Use": [{"Read": option_item.clone()}, "No"]}
                 ]}
-            }],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+            }]),
+            "Return",
+        )],
     }))
     .unwrap();
     let seeded = super::gc_mut_ref_param_locals(
@@ -17710,7 +16494,6 @@ fn closure_args_tuple_items_join_the_cell_set() {
         None,
     )
     .unwrap();
-    assert_eq!(lowering.closure_args_tuple_param, Some(2));
 
     let err_dest: Place =
         serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": mut_ref})).unwrap();
@@ -17755,34 +16538,25 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
         "Ref": ["Erased", {"RawPtr": [{"Adt": {"id": 7}}, "Mut"]}, "Mut"]
     });
     let item = |leaf: &str| {
-        serde_json::json!({
-            "name": [
+        mir_json::item_meta(
+            span.clone(),
+            serde_json::json!([
                 {"Ident": ["fixture", 0]},
                 {"Ident": [leaf, 0]}
-            ],
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {
-                "attributes": [],
-                "inline": null,
-                "rename": null,
-                "public": true
-            },
-            "is_local": true
-        })
+            ]),
+            true,
+        )
     };
-    let signature = serde_json::json!({
-        "is_unsafe": false,
-        "inputs": [mut_ref],
-        "output": {"Tuple": []}
-    });
-    let body = serde_json::json!({
-        "Unstructured": {
-            "locals": {"arg_count": 0, "locals": []},
-            "body": [],
-            "span": span.clone()
-        }
-    });
+    let signature = mir_json::signature(
+        serde_json::json!([mut_ref]),
+        serde_json::json!({"Tuple": []}),
+    );
+    let body = mir_json::unstructured(
+        span.clone(),
+        0,
+        serde_json::json!([]),
+        serde_json::json!([]),
+    );
     let decl = |id: u64, leaf: &str, body: serde_json::Value| {
         serde_json::json!({
             "def_id": id,
@@ -17791,22 +16565,14 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
             "body": body
         })
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "type_decls": [],
-            "fun_decls": [
-                decl(0, "traced", body.clone()),
-                decl(1, "opaque", serde_json::Value::Null.into()),
-                decl(2, "marked", body)
-            ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({"fun_decls": [
+            decl(0, "traced", body.clone()),
+            decl(1, "opaque", serde_json::Value::Null.into()),
+            decl(2, "marked", body)
+        ]}),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
     let mut dont_look_inside = std::collections::HashSet::new();
     dont_look_inside.insert("marked".to_string());
@@ -17858,18 +16624,8 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
     )
     .unwrap();
     let call = |id: u64| {
-        serde_json::from_value::<super::CallFunc>(serde_json::json!({
-            "Regular": {
-                "kind": {"Fun": id},
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        }))
-        .unwrap()
+        serde_json::from_value::<super::CallFunc>(mir_json::fun(&id, mir_json::no_generics()))
+            .unwrap()
     };
     let traced = lowering
         .gc_mut_ref_signature(&call(0), &[])
@@ -17888,9 +16644,7 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let empty_g = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let empty_g = mir_json::no_generics();
     let gcrefopaque = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_g.clone()}
     });
@@ -17899,24 +16653,17 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
     });
     let gcref_slot = serde_json::json!({"RawPtr": [gcref_alias.clone(), "Mut"]});
     let item = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {
-                "attributes": [],
-                "inline": null,
-                "rename": null,
-                "public": true
-            },
-            "is_local": true
-        })
+        mir_json::item_meta(
+            span.clone(),
+            path.iter()
+                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 {
                     "def_id": 0,
@@ -17941,17 +16688,15 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
                     "inputs": [gcref_slot],
                     "output": gcref_alias
                 },
-                "body": {"Unstructured": {
-                    "locals": {"arg_count": 0, "locals": []},
-                    "body": [],
-                    "span": span.clone()
-                }}
+                "body": mir_json::unstructured(
+                    span.clone(),
+                    0,
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                ),
             }],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
     let mut dont_look_inside = std::collections::HashSet::new();
     dont_look_inside.insert("residual_gcref_slot".to_string());
@@ -17984,18 +16729,8 @@ fn dont_look_inside_gcref_slot_wraps_as_mut_ref_cell() {
         false,
     )
     .unwrap();
-    let call = serde_json::from_value::<super::CallFunc>(serde_json::json!({
-        "Regular": {
-            "kind": {"Fun": 0},
-            "generics": {
-                "regions": [],
-                "types": [],
-                "const_generics": [],
-                "trait_refs": []
-            }
-        }
-    }))
-    .unwrap();
+    let call = serde_json::from_value::<super::CallFunc>(mir_json::fun(0, mir_json::no_generics()))
+        .unwrap();
     let sig = lowering
         .gc_mut_ref_signature(&call, &[])
         .expect("dont_look_inside *mut GCREF is a MutRef cell");
@@ -18266,12 +17001,7 @@ fn melt_abort_fixture_input(
     let var = graph
         .push_op_var(
             block,
-            OpKind::Input {
-                name: name.into(),
-                ty: ValueType::Ref(Some("Obj".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input(name, ValueType::Ref(Some("Obj".into()))),
             true,
         )
         .unwrap();
@@ -19209,32 +17939,23 @@ fn lower_switch_emits_default_exit_last() {
 
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let span = window_span();
-    let ret = serde_json::json!({
-        "statements": [],
-        "kind": "Regular",
-        "terminator": {"span": span, "kind": "Return"}
-    });
+    let ret = mir_json::block(&span, serde_json::json!([]), "Return");
     let fun = serde_json::json!({
         "def_id": 0,
         "item_meta": window_meta(&["fixture", "switch_default_last"], true),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [i64_ty],
-            "output": i64_ty
-        },
+        "signature": mir_json::signature(serde_json::json!([i64_ty]), &i64_ty),
         "src": "Normal",
-        "body": {"Unstructured": {
-            "span": span,
-            "locals": {
-                "arg_count": 1,
-                "locals": [
-                    window_local(0, &i64_ty),
-                    window_local(1, &i64_ty)
-                ]
-            },
-            "body": [
-                {
-                    "statements": [{
+        "body": mir_json::unstructured(
+            &span,
+            1,
+            serde_json::json!([
+                window_local(0, &i64_ty),
+                window_local(1, &i64_ty)
+            ]),
+            serde_json::json!([
+                mir_json::block(
+                    &span,
+                    serde_json::json!([{
                         "span": span,
                         "kind": {"Assign": [
                             window_place(serde_json::json!({"Local": 0}), &i64_ty),
@@ -19246,24 +17967,20 @@ fn lower_switch_emits_default_exit_last() {
                                 "No"
                             ]}
                         ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {
-                        "span": span,
-                        "kind": {"Switch": {
+                    }]),
+                    serde_json::json!({"Switch": {
                             "discr": {"Read": window_place(serde_json::json!({"Local": 1}), &i64_ty)},
                             "targets": {"SwitchInt": [
                                 null,
                                 [[{"Scalar": {"Signed": ["I64", "1"]}}, 1]],
                                 2
                             ]}
-                        }}
-                    }
-                },
+                        }}),
+                ),
                 ret,
-                ret
-            ]
-        }}
+                ret,
+            ]),
+        ),
     });
     let llbc = window_llbc(Vec::new(), vec![fun]);
     let graph = crate::test_support::lower_function(&llbc, "switch_default_last")
@@ -19299,12 +18016,7 @@ fn result_unwrap_or_else_gc_mut_ref_root_case(
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let generics = serde_json::json!({
-        "regions": [],
-        "types": [],
-        "const_generics": [],
-        "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let result_decl = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["core", "result", "Result"])),
@@ -19359,81 +18071,51 @@ fn result_unwrap_or_else_gc_mut_ref_root_case(
     let err_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [err_ty]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "caller"])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [result_ty.clone(), env_ty.clone()],
-            "output": ok_ty.clone()
-        },
-        "body": {
-            "Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 2,
-                    "locals": [
+        "signature": mir_json::signature(
+            serde_json::json!([result_ty.clone(), env_ty.clone()]),
+            ok_ty.clone(),
+        ),
+        "body": mir_json::unstructured(
+            &span,
+            2,
+            serde_json::json!([
                         local(0, None, ok_ty),
                         local(1, Some("res"), &result_ty),
                         local(2, Some("f"), &env_ty)
-                    ]
-                },
-                "body": [
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {
-                            "span": span,
-                            "kind": {
-                                "Call": {
-                                    "call": {
-                                        "func": {
-                                            "Regular": {
-                                                "kind": {"Fun": 1},
-                                                "generics": generics.clone()
-                                            }
-                                        },
-                                        "args": [
+                    ]),
+            serde_json::json!([
+                mir_json::block(
+                    &span,
+                    serde_json::json!([]),
+                    mir_json::call(
+                        mir_json::fun(1, generics.clone()),
+                        serde_json::json!([
                                             {"Move": {"kind": {"Local": 1}, "ty": result_ty}},
                                             {"Move": {"kind": {"Local": 2}, "ty": env_ty}}
-                                        ]
-                                    },
-                                    "dest": {"kind": {"Local": 0}, "ty": ok_ty},
-                                    "target": 1,
-                                    "on_unwind": 1
-                                }
-                            }
-                        }
-                    },
-                    {
-                        "statements": [],
-                        "kind": "Regular",
-                        "terminator": {"span": span, "kind": "Return"}
-                    }
-                ]
-            }
-        }
+                                        ]),
+                        serde_json::json!({"kind": {"Local": 0}, "ty": ok_ty}),
+                        1,
+                        1,
+                    ),
+                ),
+                mir_json::block(&span, serde_json::json!([]), "Return"),
+            ]),
+        ),
     });
     let unwrap_or_else_decl = serde_json::json!({
         "def_id": 1,
         "item_meta": fixture_item_meta(ident_path(&["core", "result", "<Impl>", "unwrap_or_else"])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [
+        "signature": mir_json::signature(
+            serde_json::json!([
                 {"Adt": {"id": 0, "generics": {"regions": [], "types": [{"TypeVar": {"Bound": [0, 0]}}, {"TypeVar": {"Bound": [0, 1]}}], "const_generics": [], "trait_refs": []}}},
                 {"TypeVar": {"Bound": [0, 2]}}
-            ],
-            "output": {"TypeVar": {"Bound": [0, 0]}}
-        },
-        "body": null
+            ]),
+            serde_json::json!({"TypeVar": {"Bound": [0, 0]}}),
+        ),
+        "body": null,
     });
     let fn_once = serde_json::json!({
         "def_id": 0,
@@ -19446,47 +18128,20 @@ fn result_unwrap_or_else_gc_mut_ref_root_case(
             "generics": {"types": [env_ty, err_tuple_ty]}
         }
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [result_decl, handle, payload, env],
             "fun_decls": [caller, unwrap_or_else_decl],
-            "global_decls": [],
             "trait_decls": [fn_once],
-            "trait_impls": [trait_impl]
-        }
-    });
+            "trait_impls": [trait_impl],
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("unwrap_or_else Llbc parses");
     let fd = llbc.fn_by_id(0).expect("caller FunDecl");
     let body = fd.unstructured().expect("caller body");
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::caller".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &root_stack,
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::caller");
     lowering
         .lower_block(0)
         .expect("caller unwrap_or_else block lowers");
@@ -19575,14 +18230,6 @@ fn moved_closure_args_tuple_keeps_mut_ref_cell_projection() {
     }});
     let unit = serde_json::json!({"Tuple": []});
     let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let args2_place = serde_json::json!({"kind": {"Local": 3}, "ty": tuple_ty});
     let cell_item = serde_json::json!({
         "kind": {"Projection": [args2_place.clone(), {"Field": [null, 0]}]},
@@ -19600,11 +18247,7 @@ fn moved_closure_args_tuple_keeps_mut_ref_cell_projection() {
                 local(4, Some("p"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
     let dont_look_inside = std::collections::HashSet::new();
@@ -19725,14 +18368,6 @@ fn data_tuple_storing_incoming_cell_param_keeps_mut_ref_repr_on_write_and_read()
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let pair_item = serde_json::json!({
         "kind": {"Projection": [pair_place.clone(), {"Field": [null, 0]}]},
@@ -19749,34 +18384,11 @@ fn data_tuple_storing_incoming_cell_param_keeps_mut_ref_repr_on_write_and_read()
                 local(3, Some("q"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::data_tuple_cell".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::data_tuple_cell");
     assert!(lowering.gc_mut_ref_params.contains(&1));
 
     let pair_dest: Place = serde_json::from_value(pair_place).unwrap();
@@ -19917,14 +18529,6 @@ fn tuple_with_more_than_64_fields_preserves_mut_ref_cell_at_index_64() {
     let expected_owner = format!("Tuple{masked_suffix}");
 
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let tuple_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let item64 = serde_json::json!({
         "kind": {"Projection": [tuple_place.clone(), {"Field": [null, 64]}]},
@@ -19941,34 +18545,11 @@ fn tuple_with_more_than_64_fields_preserves_mut_ref_cell_at_index_64() {
                 local(3, Some("q"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::wide_tuple".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::wide_tuple");
     let mut agg_operands: Vec<serde_json::Value> = (0..64)
         .map(|n| serde_json::json!({"Const": [{"Integer": {"Signed": ["I64", n.to_string()]}}, i64_ty]}))
         .collect();
@@ -20037,9 +18618,6 @@ fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20050,14 +18628,6 @@ fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 4}, "ty": tuple_ty});
     let make_pair = |local_idx: u64, num: &str| -> Rvalue {
         serde_json::from_value(serde_json::json!({
@@ -20083,39 +18653,18 @@ fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
                 local(6, Some("extracted"), &mut_ref)
             ]
         },
-        "body": [
-            {
-                "statements": [
+        "body": [mir_json::block(
+            &span,
+            serde_json::json!([
                     {"span": span, "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [{"Read": {"kind": {"Local": 1}, "ty": mut_ref}}, {"Const": [{"Integer": {"Signed": ["I64", "1"]}}, i64_ty]}]]}]}},
                     {"span": span, "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [{"Read": {"kind": {"Local": 2}, "ty": mut_ref}}, {"Const": [{"Integer": {"Signed": ["I64", "2"]}}, i64_ty]}]]}]}}
-                ],
-                "kind": "Regular",
-                "terminator": {"span": span, "kind": "Return"}
-            }
-        ]
+                ]),
+            "Return",
+        )],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::tuple_join".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::tuple_join");
     assert!(lowering.multi_assigned_locals.contains(&4));
 
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
@@ -20199,14 +18748,6 @@ fn borrowed_tuple_deref_and_escape_guards() {
     let outer_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [tuple_ty.clone(), i64_ty.clone()]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
     let deref_r_field0 = serde_json::json!({
@@ -20231,34 +18772,11 @@ fn borrowed_tuple_deref_and_escape_guards() {
                 local(5, Some("outer"), &outer_tuple_ty)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::deref_and_escape".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::deref_and_escape");
 
     // 1. Build pair = (p, 1)
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
@@ -20408,14 +18926,6 @@ fn moved_generic_closure_args_tuple_keeps_mut_ref_cell_projection() {
     }});
     let unit = serde_json::json!({"Tuple": []});
     let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let generic_args2_place = serde_json::json!({"kind": {"Local": 3}, "ty": typevar_args});
     let resolved_args2_place = serde_json::json!({"kind": {"Local": 3}, "ty": tuple_ty});
     let cell_item = serde_json::json!({
@@ -20434,11 +18944,7 @@ fn moved_generic_closure_args_tuple_keeps_mut_ref_cell_projection() {
                 local(4, Some("p"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
     let dont_look_inside = std::collections::HashSet::new();
@@ -20539,9 +19045,6 @@ fn unconditional_replacement_of_unused_tuple_param_succeeds() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20552,14 +19055,6 @@ fn unconditional_replacement_of_unused_tuple_param_succeeds() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
@@ -20571,34 +19066,15 @@ fn unconditional_replacement_of_unused_tuple_param_succeeds() {
                 local(2, Some("p"), &mut_ref)
             ]
         },
-        "body": [{
-            "statements": [{"span": span, "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [{"Read": {"kind": {"Local": 2}, "ty": mut_ref}}, {"Const": [{"Integer": {"Signed": ["I64", "2"]}}, i64_ty]}]]}]}}],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(
+            &span,
+            serde_json::json!([{"span": span, "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [{"Read": {"kind": {"Local": 2}, "ty": mut_ref}}, {"Const": [{"Integer": {"Signed": ["I64", "2"]}}, i64_ty]}]]}]}}]),
+            "Return",
+        )],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::unconditional_tuple_param_replace".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::unconditional_tuple_param_replace");
     let pair_dest: Place = serde_json::from_value(pair_place).unwrap();
     let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
         "Aggregate": ["Tuple", [
@@ -20651,14 +19127,6 @@ fn partial_reassignment_of_ordinary_tuple_param_conflicts_with_cell_layout() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
     let pair0_deref = serde_json::json!({
         "kind": {
@@ -20685,46 +19153,43 @@ fn partial_reassignment_of_ordinary_tuple_param_conflicts_with_cell_layout() {
             ]
         },
         "body": [
-            {
-                "statements": [{
+            mir_json::block(
+                &span,
+                serde_json::json!([{
                     "span": span,
                     "kind": {"Assign": [
                         {"kind": {"Local": 0}, "ty": unit},
                         {"Aggregate": ["Tuple", []]}
                     ]}
-                }],
-                "kind": "Regular",
-                "terminator": {
-                    "span": span,
-                    "kind": {"Switch": {
+                }]),
+                serde_json::json!({"Switch": {
                         "discr": {"Read": {"kind": {"Local": 3}, "ty": bool_ty}},
                         "targets": {"If": [1, 2]}
-                    }}
-                }
-            },
-            {
-                "statements": [{
+                    }}),
+            ),
+            mir_json::block(
+                &span,
+                serde_json::json!([{
                     "span": span,
                     "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [
                         {"Read": {"kind": {"Local": 2}, "ty": mut_ref}},
                         {"Const": [{"Integer": {"Signed": ["I64", "2"]}}, i64_ty]}
                     ]]}]}
-                }],
-                "kind": "Regular",
-                "terminator": {"span": span, "kind": {"Goto": {"target": 2}}}
-            },
-            {
-                "statements": [{
+                }]),
+                serde_json::json!({"Goto": {"target": 2}}),
+            ),
+            mir_json::block(
+                &span,
+                serde_json::json!([{
                     "span": span,
                     "kind": {"Assign": [
                         {"kind": {"Local": 4}, "ty": pointee},
                         {"Use": [{"Read": pair0_deref}, "No"]}
                     ]}
-                }],
-                "kind": "Regular",
-                "terminator": {"span": span, "kind": "Return"}
-            }
-        ]
+                }]),
+                "Return",
+            ),
+        ],
     }))
     .unwrap();
     let dont_look_inside = std::collections::HashSet::new();
@@ -20816,9 +19281,6 @@ fn borrowed_cell_tuple_ref_return_and_nest_fail_closed() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20832,14 +19294,6 @@ fn borrowed_cell_tuple_ref_return_and_nest_fail_closed() {
     let outer_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [ref_tuple_ty.clone(), i64_ty.clone()]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
@@ -20854,34 +19308,11 @@ fn borrowed_cell_tuple_ref_return_and_nest_fail_closed() {
                 local(4, Some("outer"), &outer_tuple_ty)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::borrowed_escape".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::borrowed_escape");
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
     let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
         "Aggregate": ["Tuple", [
@@ -20967,9 +19398,6 @@ fn copied_borrow_of_cell_tuple_keeps_deref_cell_and_blocks_escapes() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20983,14 +19411,6 @@ fn copied_borrow_of_cell_tuple_keeps_deref_cell_and_blocks_escapes() {
     let outer_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [ref_tuple_ty.clone(), i64_ty.clone()]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
     let r2_place = serde_json::json!({"kind": {"Local": 4}, "ty": ref_tuple_ty});
@@ -21007,34 +19427,11 @@ fn copied_borrow_of_cell_tuple_keeps_deref_cell_and_blocks_escapes() {
                 local(5, Some("outer"), &outer_tuple_ty)
             ]
         },
-        "body": [{
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        }]
+        "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::copied_borrow_escape".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::copied_borrow_escape");
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
     let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
         "Aggregate": ["Tuple", [

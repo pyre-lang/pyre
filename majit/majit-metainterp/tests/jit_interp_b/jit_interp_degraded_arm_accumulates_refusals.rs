@@ -167,7 +167,7 @@ fn classifying_the_head_requires_splitting_first() {
 /// classification assertions live in this file's other tests; this one is not
 /// an oracle for the refusal and must not be cited as one.
 #[test]
-fn the_degraded_arm_runs_without_panicking() {
+fn the_degraded_arm_runs_interpreted() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let _ = dispatch_accum(&program_for(3), 4);
+    assert_eq!(dispatch_accum(&program_for(3), 4), 0, "the arm zeroes regs");
 }

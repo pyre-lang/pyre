@@ -1649,28 +1649,10 @@ mod tests {
         let mut graph = FunctionGraph::new("caller_store");
         let entry = graph.startblock;
         let ptr = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "p".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("p", ValueType::Ref(None)), true)
             .unwrap();
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "v".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("v", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, ptr.clone());
         graph.push_inputarg_var(entry, value.clone());
@@ -1752,16 +1734,7 @@ mod tests {
         let mut graph = FunctionGraph::new("caller_load");
         let entry = graph.startblock;
         let ptr = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "p".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("p", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, ptr.clone());
         graph
@@ -1894,28 +1867,10 @@ mod tests {
         let mut graph = FunctionGraph::new("caller_store");
         let entry = graph.startblock;
         let ptr = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "p".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("p", ValueType::Int), true)
             .unwrap();
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "v".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("v", ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(entry, ptr.clone());
         graph.push_inputarg_var(entry, value.clone());
@@ -2030,40 +1985,13 @@ mod tests {
         let mut graph = FunctionGraph::new("get_slot_mut_store");
         let entry = graph.startblock;
         let entries = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "entries".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("entries", ValueType::Ref(None)), true)
             .unwrap();
         let index = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "v".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("v", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, entries.clone());
         graph.push_inputarg_var(entry, index.clone());
@@ -2169,28 +2097,10 @@ mod tests {
         let mut graph = FunctionGraph::new("unsigned_interior_index");
         let entry = graph.startblock;
         let entries = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "entries".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("entries", ValueType::Ref(None)), true)
             .unwrap();
         let index = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("i", ValueType::Unsigned), true)
             .unwrap();
         index.set_concretetype(Some(LowLevelType::Unsigned));
         graph.push_inputarg_var(entry, entries.clone());
@@ -2263,16 +2173,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2347,16 +2248,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2431,16 +2323,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2518,16 +2401,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2630,16 +2504,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2764,16 +2629,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2855,16 +2711,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -2938,16 +2785,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -3033,16 +2871,7 @@ mod tests {
         let entry = graph.startblock;
         let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
             graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input(name, ty), true)
                 .unwrap()
         };
         let entries = input(&mut graph, "entries", ValueType::Ref(None));
@@ -3111,16 +2940,7 @@ mod tests {
         let mut graph = FunctionGraph::new("unstamped_interior_ptr");
         let entry = graph.startblock;
         let array = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "entries".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("entries", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, array);
         let interior = graph
@@ -3181,16 +3001,7 @@ mod tests {
         let mut graph = FunctionGraph::new("unstamped_interior_words");
         let entry = graph.startblock;
         let array = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "entries".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("entries", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, array);
         let interior = graph
@@ -3312,16 +3123,7 @@ mod tests {
         let mut graph = FunctionGraph::new("named_interior");
         let entry = graph.startblock;
         let a = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "a".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("a", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, a.clone());
         let interior = graph
@@ -3391,29 +3193,11 @@ mod tests {
         let mut graph = FunctionGraph::new("cell_getitem");
         let entry = graph.startblock;
         let array = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "array".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("array", ValueType::Ref(None)), true)
             .unwrap();
         array.set_concretetype(Some(array_ct));
         let index = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "index".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("index", ValueType::Int), true)
             .unwrap();
         index.set_concretetype(Some(LowLevelType::Signed));
         graph.push_inputarg_var(entry, array.clone());

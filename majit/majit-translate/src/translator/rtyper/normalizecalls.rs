@@ -1166,6 +1166,7 @@ mod tests {
     use crate::annotator::description::DescKey;
     use crate::annotator::model::{SomeInteger, SomeValue};
     use crate::flowspace::model::{FunctionGraph, GraphFunc, HostObject};
+    use crate::test_support::rtyping::initialized_rtyper;
 
     fn empty_shape() -> CallShape {
         CallShape {
@@ -1606,13 +1607,8 @@ mod tests {
         // through the legacy walker.
         use crate::translator::rtyper::rclass::{ClassReprArc, getclassrepr_arc};
         use crate::translator::rtyper::rmodel::Repr;
-        use crate::translator::rtyper::rtyper::RPythonTyper;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let root = register_classdef(&ann, "pkg.Root", None);
         assign_inheritance_ids(&ann);

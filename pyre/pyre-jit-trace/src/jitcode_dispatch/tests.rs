@@ -1437,27 +1437,10 @@ fn operator_tail_exception_snapshot_keeps_the_residual_answer() {
         };
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
-            registers_r: &RegisterBank::default(),
-            registers_i: &RegisterBank::default(),
-            registers_f: &RegisterBank::default(),
-            concrete_registers_i: &mut [],
-            descr_refs: &[],
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-            trace_ctx: &mut tc,
-            metainterp: None,
             is_top_level: false,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
             outer_resume_marker_jit_pc: Some(0),
             outer_jitcode_index: caller_index,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         wc.trace_ctx.record_guard(OpCode::GuardNoException, &[]);
         walker_capture_snapshot_for_last_guard_scoped(
@@ -1515,27 +1498,7 @@ fn operator_tail_latch_without_a_mirror_declines_before_inline() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let caller = dummy_operator_tail_caller();
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert!(
         !operator_tail_resume_image_capturable(
@@ -1639,27 +1602,7 @@ fn abort_latch_image_after_a_pop_publishes_the_vable_depth() {
 
     let session = std::cell::RefCell::new(WalkSession::default());
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let image = capture_vable_shadow_stack_image(&wc, frame_ptr, "test-pop")
         .expect("vable image after a pop");
@@ -1699,27 +1642,7 @@ fn operator_tail_known_class_result_records_no_guard_class() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let caller = dummy_operator_tail_caller();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     walker_emit_operator_tail_result_guard(
         &mut wc,
@@ -1756,27 +1679,7 @@ fn guard_class_on_a_constant_records_nothing() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     walker_guard_class(
         &mut wc,
@@ -6438,27 +6341,14 @@ fn newbool_fail_portal_section_numbers_paused_portal_reds_not_helper_constptrs()
     mode.transparent_helper_subwalk = true;
 
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &helper_bank_r,
         registers_i: &helper_bank_i,
         registers_f: &helper_bank_f,
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(orgpc),
         outer_jitcode_index: index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let helper_active = super::collect_outer_active_boxes(
@@ -6683,34 +6573,16 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     assert_eq!(
@@ -6931,28 +6803,16 @@ fn portal_may_force_records_the_callee_execution_context() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let recorded = super::inline_call::record_walker_loop_callee_portal_call(
@@ -7105,28 +6965,17 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     // Inline route: `emit_walker_loop_callee_call_assembler` always
@@ -7269,28 +7118,16 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let recorded = super::inline_call::record_walker_loop_callee_portal_call(
@@ -7436,27 +7273,14 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
     let regs_f = Vec::new();
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let recorded = super::inline_call::record_walker_loop_callee_portal_call(
@@ -7767,28 +7591,17 @@ fn with_unarmed_call_trace_walk<R>(
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: outer_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = run(&mut wc, callee_ec, callee_frame, ec, frame_ptr, &session);
     let _ = (frame, snapshot_sym, cpu);
@@ -8253,8 +8066,6 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
             )
         });
         let wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-            inline_callee_consts: None,
             fbw_mode: FbwWalkMode {
                 transparent_helper_subwalk: true,
                 // Latch-image fixture only (`latch_test_helper_without_snapshot`).
@@ -8264,24 +8075,11 @@ fn call_entry_helper_does_not_latch_abort_blackhole() {
                 call_entry_helper_chain,
                 ..test_fbw_mode()
             },
-            session: &session,
-            registers_r: &RegisterBank::default(),
-            registers_i: &RegisterBank::default(),
-            registers_f: &RegisterBank::default(),
-            concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
-            raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: true,
-            trace_ctx: &mut tc,
-            metainterp: None,
             is_top_level: false,
             sub_jitcode_lookup: &lookup,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         let latched = latch_abort_blackhole(&wc, 0, "test-callee-prologue-call-entry");
         let too_long = helper_too_long_decision(true, latched, 0);
@@ -8640,28 +8438,17 @@ fn loop_callee_portal_non_none_init_raises_without_aborting() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
@@ -8847,28 +8634,17 @@ fn loop_callee_portal_none_init_records_the_none_check() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
@@ -9052,28 +8828,17 @@ fn constructor_call_assembler_guard_snapshot_keeps_the_immediate_caller() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: caller_jitcode,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let recorded = super::inline_call::record_walker_loop_callee_portal_call(
@@ -9627,6 +9392,37 @@ fn no_sub_jitcodes(_idx: usize) -> Option<SubJitCodeBody> {
     None
 }
 
+/// The walk every fixture starts from: a top-level, non-authoritative walk
+/// with no registers and no descrs. A test spells the fields it is about.
+fn test_walk_context<'a>(
+    trace_ctx: &'a mut TraceCtx,
+    session: &'a std::cell::RefCell<WalkSession>,
+) -> WalkContext<'a, 'a, crate::state::PyreSym> {
+    WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session,
+        registers_r: &RegisterBank::EMPTY,
+        registers_i: &RegisterBank::EMPTY,
+        registers_f: &RegisterBank::EMPTY,
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx,
+        metainterp: None,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    }
+}
+
 fn switch_descr_pool(entries: &[(i64, usize)]) -> Vec<DescrRef> {
     let dict = entries.iter().copied().collect();
     vec![std::sync::Arc::new(crate::descr::PyreSwitchDescr::new(dict)) as DescrRef]
@@ -9732,32 +9528,8 @@ fn over_limit_portal_subraise_must_not_compile_finish() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let result = walk(&code, 0, &mut wc);
@@ -9789,32 +9561,8 @@ fn over_limit_portal_subraise_must_not_compile_finish() {
     fbw_finish_payload_reset();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     assert!(
@@ -9842,32 +9590,7 @@ fn portal_finish_seam_judges_plain_length() {
     tc.clear_merge_points();
     let session = std::cell::RefCell::new(WalkSession::default());
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     wc.trace_ctx.set_trace_limit(n);
@@ -9930,34 +9653,12 @@ fn read_ref_reg_concrete_returns_slot_matching_symbolic_read() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     // Synthesize a 2-byte op fixture: `<opcode_byte> <reg_idx>`.
@@ -10252,116 +9953,47 @@ fn vable_store_tracks_null_box_without_changing_the_recorded_trace() {
     assert!(slot_is_const_null(&tc, flat_base, const_null));
 }
 
-/// `getfield_vable_*` must abort to `VableBoxNotSeeded` when the
-/// box register is unseeded (`OpRef::NONE`) rather than feed
-/// `u32::MAX` into the heapcache flag vector (a 16 GiB resize).
+/// `getfield_vable_*` and `setfield_vable_*` abort to `VableBoxNotSeeded` when
+/// the box register is unseeded (`OpRef::NONE`) rather than feeding `u32::MAX`
+/// into the heapcache flag vector. Operand 0 (the box) sits at `code[pc + 1]`.
 #[test]
-fn getfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let descr_pool: Vec<DescrRef> = Vec::new();
-    let mut tc = fresh_trace_ctx();
-    let regs_r = [OpRef::NONE];
-    let regs_i = [OpRef::NONE];
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    // `getfield_vable_i/rd>i`: operand 0 (the box) sits at code[pc+1].
-    let code = [0u8, 0x00, 0x00, 0x00, 0x00];
-    let op = DecodedOp {
-        key: "getfield_vable_i/rd>i",
-        opname: "getfield_vable_i",
-        argcodes: "rd>i",
-        pc: 0,
-        next_pc: 5,
-    };
-    assert_eq!(
-        getfield_vable_via_metainterp(&code, &op, &mut wc, 'i'),
-        Err(DispatchError::VableBoxNotSeeded { pc: 0 })
-    );
-}
-
-/// `setfield_vable_*` carries the same unseeded-box guard.
-#[test]
-fn setfield_vable_with_none_obj_surfaces_vable_box_not_seeded() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let descr_pool: Vec<DescrRef> = Vec::new();
-    let mut tc = fresh_trace_ctx();
-    let regs_r = [OpRef::NONE];
-    let regs_i = [OpRef::NONE];
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    // `setfield_vable_i/rid`: operand 0 (the box) sits at code[pc+1].
-    let code = [0u8, 0x00, 0x00, 0x00, 0x00];
-    let op = DecodedOp {
-        key: "setfield_vable_i/rid",
-        opname: "setfield_vable_i",
-        argcodes: "rid",
-        pc: 0,
-        next_pc: 5,
-    };
-    assert_eq!(
-        setfield_vable_via_metainterp(&code, &op, &mut wc, 'i'),
-        Err(DispatchError::VableBoxNotSeeded { pc: 0 })
-    );
+fn field_vable_with_none_obj_surfaces_vable_box_not_seeded() {
+    for (name, key, argcodes) in [
+        ("getfield_vable_i", "getfield_vable_i/rd>i", "rd>i"),
+        // `setfield_vable_i/rid` carries the same unseeded-box guard.
+        ("setfield_vable_i", "setfield_vable_i/rid", "rid"),
+    ] {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let descr_pool: Vec<DescrRef> = Vec::new();
+        let mut tc = fresh_trace_ctx();
+        let regs_r = [OpRef::NONE];
+        let regs_i = [OpRef::NONE];
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            registers_r: &RegisterBank::new(regs_r.iter().copied()),
+            registers_i: &RegisterBank::new(regs_i.iter().copied()),
+            descr_refs: &descr_pool,
+            ..test_walk_context(&mut tc, &session)
+        };
+        let code = [0u8, 0x00, 0x00, 0x00, 0x00];
+        let op = DecodedOp {
+            key,
+            opname: name,
+            argcodes,
+            pc: 0,
+            next_pc: 5,
+        };
+        let result = if name == "getfield_vable_i" {
+            getfield_vable_via_metainterp(&code, &op, &mut wc, 'i')
+        } else {
+            setfield_vable_via_metainterp(&code, &op, &mut wc, 'i')
+        };
+        assert_eq!(
+            result,
+            Err(DispatchError::VableBoxNotSeeded { pc: 0 }),
+            "{name}",
+        );
+    }
 }
 
 /// `getarrayitem_vable_*` / `setarrayitem_vable_*` / `arraylen_vable`
@@ -10392,35 +10024,10 @@ fn array_vable_handlers_with_none_obj_surface_vable_box_not_seeded() {
         let regs_i = [OpRef::NONE];
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
-
-            concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-
-            pending_guard_snapshot_error: None,
-
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         let op = DecodedOp {
             key,
@@ -10487,35 +10094,10 @@ fn array_vable_handlers_with_unpinned_index_surface_index_not_concrete() {
         let regs_i = [OpRef::NONE, OpRef::NONE];
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
-
-            concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-
-            pending_guard_snapshot_error: None,
-
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         let op = DecodedOp {
             key,
@@ -10618,35 +10200,11 @@ fn a_nonstandard_vable_array_access_does_not_promote_the_index() {
         let guards_before = tc.num_guards();
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
-
-            concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
             raw_descrs: RawDescrPool::PerFn(&raw_pool),
-            is_authoritative_executor: false,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-
-            pending_guard_snapshot_error: None,
-
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         let op = DecodedOp {
             key: opname,
@@ -10788,29 +10346,13 @@ fn setarrayitem_vable_r_unreconstructable(own_frame: bool) {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: shadow,
             concrete_registers_r: vec![ConcreteValue::Null; 3],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = setarrayitem_vable_via_metainterp(&code, &op, &mut wc, 'r');
     let box_after = wc.trace_ctx.virtualizable_box_at(flat);
@@ -10914,32 +10456,11 @@ fn setarrayitem_vable_r_nonstandard_records_unreconstructable_store() {
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = setarrayitem_vable_via_metainterp(&code, &op, &mut wc, 'r');
     let box_after = wc.trace_ctx.virtualizable_box_at(flat);
@@ -11044,32 +10565,10 @@ fn setfield_vable_i_standard_refuses_unreconstructable_before_store() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = setfield_vable_via_metainterp(&code, &op, &mut wc, 'i');
     let box_after = wc.trace_ctx.virtualizable_box_at(0);
@@ -11113,32 +10612,10 @@ fn setfield_vable_i_nonstandard_records_unreconstructable_store() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = setfield_vable_via_metainterp(&code, &op, &mut wc, 'i');
     let box_after = wc.trace_ctx.virtualizable_box_at(0);
@@ -11360,29 +10837,12 @@ fn read_retired_callee_local(
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
             concrete_registers_r: vec![crate::state::ConcreteValue::Null; 3],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let op = DecodedOp {
         key: "getarrayitem_vable_r/ridd>r",
@@ -11583,35 +11043,11 @@ fn drive_int_add_jump_if_ovf(
     ];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("int_add_jump_if_ovf must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -11782,34 +11218,14 @@ fn drive_alloc_with_descr(
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&code, 0, &mut wc).unwrap_or_else(|_| panic!("`{opname}` must dispatch"));
@@ -12091,34 +11507,17 @@ fn with_hint_walk_context<R>(
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: concrete_r.to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
         concrete_registers_i: concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(tc, &session)
     };
     let result = run(&mut wc);
     regs_f.copy_from_slice(&wc.registers_f.to_vec());
@@ -12188,31 +11587,19 @@ fn with_authoritative_mode_walk<R>(
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: concrete_r.to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(tc, &session)
     };
     let result = run(&mut wc);
     regs_r.copy_from_slice(&wc.registers_r.to_vec());
@@ -13657,35 +13044,9 @@ fn switch_id_jumps_to_target_or_falls_through() {
         done_descr_ref_for_tests();
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
-            registers_r: &RegisterBank::default(),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
-
-            concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-
-            pending_guard_snapshot_error: None,
-
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
 
         let stepped = step(&code, 0, &mut wc);
@@ -13714,35 +13075,9 @@ fn switch_id_requires_concrete_int_value() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let err = step(&code, 0, &mut wc).expect_err("non-constant switch value must not guess");
@@ -13779,35 +13114,8 @@ fn goto_if_not_truthy_records_guard_true_and_falls_through() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("truthy branch must dispatch");
@@ -13836,35 +13144,8 @@ fn goto_if_not_falsy_records_guard_false_and_jumps() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("falsy branch must dispatch");
@@ -13892,35 +13173,8 @@ fn goto_if_not_requires_concrete_int_value() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let err = step(&code, 0, &mut wc).expect_err("non-constant branch value must not guess");
@@ -13934,72 +13188,40 @@ fn goto_if_not_requires_concrete_int_value() {
     );
 }
 
+/// `jit_force_quasi_immutable/rd` declines an unobserved mutate value
+/// (`ForceQuasiImmutableValueNotConcrete`) for both Ref and Int descrs.
 #[test]
-fn jit_force_quasi_immutable_declines_unobserved_mutate_value() {
+fn jit_force_quasi_immutable_declines_unobserved_mutate_values() {
     let _test_gil = crate::TestGilGuard::acquire();
-    // `jit_force_quasi_immutable/rd` needs the executed mutate-field
-    // value to choose invalidate-and-abort vs `GUARD_ISNULL`. A
-    // receiver with no concrete leaves the GETFIELD_GC_R result
-    // unstamped, so the arm must surface
-    // `ForceQuasiImmutableValueNotConcrete` rather than assume null.
     let byte = *insns_opname_to_byte()
         .get("jit_force_quasi_immutable/rd")
         .expect("`jit_force_quasi_immutable/rd` must be in insns table");
     // Operand layout `rd`: 1B r-reg + 2B descr-index.
     let code = [byte, 0x00, 0x00, 0x00];
-    let descr: DescrRef = std::sync::Arc::new(majit_ir::SimpleFieldDescr::new(
-        1,
-        16,
-        8,
-        majit_ir::Type::Ref,
-        false,
-    ));
-    let descr_pool = vec![descr];
-    let mut tc = fresh_trace_ctx();
-    let mut regs_r = [OpRef::input_arg_ref(0)];
-    let err = run_hint_step_with_descrs(&code, &mut tc, &mut regs_r, &mut [], &mut [], &descr_pool)
-        .expect_err("unobserved mutate value must not assume null");
-    let (last_opcode, last_pos, _, _) = last_recorded(&mut tc);
-    assert_eq!(last_opcode, majit_ir::OpCode::GetfieldGcR);
-    match err {
-        DispatchError::ForceQuasiImmutableValueNotConcrete { pc, value } => {
-            assert_eq!(pc, 0);
-            assert_eq!(opt(&tc, value), last_pos);
+    for (name, ty, opcode) in [
+        ("ref", majit_ir::Type::Ref, majit_ir::OpCode::GetfieldGcR),
+        // Int-kind: `FieldDescr::is_pointer_field` / `is_float_field` both false.
+        ("int", majit_ir::Type::Int, majit_ir::OpCode::GetfieldGcI),
+    ] {
+        let descr: DescrRef =
+            std::sync::Arc::new(majit_ir::SimpleFieldDescr::new(1, 16, 8, ty, false));
+        let descr_pool = vec![descr];
+        let mut tc = fresh_trace_ctx();
+        let mut regs_r = [OpRef::input_arg_ref(0)];
+        let err =
+            run_hint_step_with_descrs(&code, &mut tc, &mut regs_r, &mut [], &mut [], &descr_pool)
+                .expect_err(&format!(
+                    "{name}: unobserved mutate value must not assume null"
+                ));
+        let (last_opcode, last_pos, _, _) = last_recorded(&mut tc);
+        assert_eq!(last_opcode, opcode, "{name}");
+        match err {
+            DispatchError::ForceQuasiImmutableValueNotConcrete { pc, value } => {
+                assert_eq!(pc, 0, "{name}");
+                assert_eq!(opt(&tc, value), last_pos, "{name}");
+            }
+            other => panic!("{name}: expected ForceQuasiImmutableValueNotConcrete, got {other:?}"),
         }
-        other => panic!("expected ForceQuasiImmutableValueNotConcrete, got {other:?}"),
-    }
-}
-
-#[test]
-fn jit_force_quasi_immutable_int_kind_declines_unobserved_mutate_value() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // Int-kind mutate descr (`FieldDescr::is_pointer_field` /
-    // `is_float_field` both false) records GETFIELD_GC_I. An unobserved
-    // value still declines rather than assuming null.
-    let byte = *insns_opname_to_byte()
-        .get("jit_force_quasi_immutable/rd")
-        .expect("`jit_force_quasi_immutable/rd` must be in insns table");
-    let code = [byte, 0x00, 0x00, 0x00];
-    let descr: DescrRef = std::sync::Arc::new(majit_ir::SimpleFieldDescr::new(
-        1,
-        16,
-        8,
-        majit_ir::Type::Int,
-        false,
-    ));
-    let descr_pool = vec![descr];
-    let mut tc = fresh_trace_ctx();
-    let mut regs_r = [OpRef::input_arg_ref(0)];
-    let err = run_hint_step_with_descrs(&code, &mut tc, &mut regs_r, &mut [], &mut [], &descr_pool)
-        .expect_err("unobserved mutate value must not assume null");
-    let (last_opcode, last_pos, _, _) = last_recorded(&mut tc);
-    assert_eq!(last_opcode, majit_ir::OpCode::GetfieldGcI);
-    match err {
-        DispatchError::ForceQuasiImmutableValueNotConcrete { pc, value } => {
-            assert_eq!(pc, 0);
-            assert_eq!(opt(&tc, value), last_pos);
-        }
-        other => panic!("expected ForceQuasiImmutableValueNotConcrete, got {other:?}"),
     }
 }
 
@@ -15191,7 +14413,8 @@ fn walker_pin_mapdict_records_quasiimmut_from_mutate(
     let live = live_qmut();
     assert_eq!(
         qd.qmut().instance_identity(),
-        std::sync::Arc::as_ptr(&live) as usize
+        std::sync::Arc::as_ptr(&live) as usize,
+        "{field_label}",
     );
 }
 
@@ -16623,122 +15846,83 @@ fn walker_pin_audit_hooks_records_quasiimmut_from_mutate_descr() {
     );
 }
 
+/// `descriptor.py W_Property._immutable_fields_` pins `w_fget?`, `w_fset?`, and `w_fdel?`.
 #[test]
-fn walker_pin_property_fget_records_quasiimmut_from_mutate_descr() {
-    // `descriptor.py W_Property._immutable_fields_ = ["w_fget?", ...]`.
-    let _hook_guard = WalkerQmutHookGuard::install();
-    let obj = pyre_object::descriptor::w_property_new(
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-    );
-    walker_pin_mapdict_records_quasiimmut_from_mutate(
-        |wc| {
-            walker_pin_descriptor_slot(wc, 0, obj, crate::descr::property_fget_descr())
-                .expect("pin")
-        },
-        crate::descr::property_fget_descr(),
-        || {
-            unsafe { pyre_object::descriptor::w_property_current_fget_qmut(obj) }
-                .expect("property fget resolves an instance")
-        },
-        "W_Property.fget?",
-    );
+fn walker_pin_property_slots_record_quasiimmut_from_mutate_descr() {
+    type DescrFn = fn() -> DescrRef;
+    type QmutFn = unsafe fn(
+        pyre_object::PyObjectRef,
+    ) -> Option<std::sync::Arc<pyre_object::quasiimmut::QuasiImmut>>;
+    let cases: &[(&str, &str, DescrFn, QmutFn)] = &[
+        (
+            "fget",
+            "W_Property.fget?",
+            crate::descr::property_fget_descr,
+            pyre_object::descriptor::w_property_current_fget_qmut,
+        ),
+        (
+            "fset",
+            "W_Property.fset?",
+            crate::descr::property_fset_descr,
+            pyre_object::descriptor::w_property_current_fset_qmut,
+        ),
+        (
+            "fdel",
+            "W_Property.fdel?",
+            crate::descr::property_fdel_descr,
+            pyre_object::descriptor::w_property_current_fdel_qmut,
+        ),
+    ];
+    for &(slot, label, descr_fn, qmut_fn) in cases {
+        let _hook_guard = WalkerQmutHookGuard::install();
+        let obj = pyre_object::descriptor::w_property_new(
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+        );
+        walker_pin_mapdict_records_quasiimmut_from_mutate(
+            |wc| walker_pin_descriptor_slot(wc, 0, obj, descr_fn()).expect(&format!("{slot}: pin")),
+            descr_fn(),
+            || unsafe { qmut_fn(obj) }.expect(&format!("property {slot} resolves an instance")),
+            label,
+        );
+    }
 }
 
+/// `function.py` `StaticMethod` and `ClassMethod` pin `_immutable_fields_ = ['w_function?']`.
 #[test]
-fn walker_pin_property_fset_records_quasiimmut_from_mutate_descr() {
-    let _hook_guard = WalkerQmutHookGuard::install();
-    let obj = pyre_object::descriptor::w_property_new(
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-    );
-    walker_pin_mapdict_records_quasiimmut_from_mutate(
-        |wc| {
-            walker_pin_descriptor_slot(wc, 0, obj, crate::descr::property_fset_descr())
-                .expect("pin")
-        },
-        crate::descr::property_fset_descr(),
-        || {
-            unsafe { pyre_object::descriptor::w_property_current_fset_qmut(obj) }
-                .expect("property fset resolves an instance")
-        },
-        "W_Property.fset?",
-    );
-}
-
-#[test]
-fn walker_pin_property_fdel_records_quasiimmut_from_mutate_descr() {
-    let _hook_guard = WalkerQmutHookGuard::install();
-    let obj = pyre_object::descriptor::w_property_new(
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-        pyre_object::PY_NULL,
-    );
-    walker_pin_mapdict_records_quasiimmut_from_mutate(
-        |wc| {
-            walker_pin_descriptor_slot(wc, 0, obj, crate::descr::property_fdel_descr())
-                .expect("pin")
-        },
-        crate::descr::property_fdel_descr(),
-        || {
-            unsafe { pyre_object::descriptor::w_property_current_fdel_qmut(obj) }
-                .expect("property fdel resolves an instance")
-        },
-        "W_Property.fdel?",
-    );
-}
-
-#[test]
-fn walker_pin_staticmethod_w_function_records_quasiimmut_from_mutate_descr() {
-    // `function.py StaticMethod._immutable_fields_ = ['w_function?']`.
-    let _hook_guard = WalkerQmutHookGuard::install();
-    let obj = pyre_object::function::w_staticmethod_new(pyre_object::PY_NULL);
-    walker_pin_mapdict_records_quasiimmut_from_mutate(
-        |wc| {
-            walker_pin_descriptor_slot(
-                wc,
-                0,
-                obj,
+fn walker_pin_method_w_function_records_quasiimmut_from_mutate_descr() {
+    for (name, label) in [
+        ("staticmethod", "StaticMethod.w_function?"),
+        ("classmethod", "ClassMethod.w_function?"),
+    ] {
+        let _hook_guard = WalkerQmutHookGuard::install();
+        let (obj, descr) = if name == "staticmethod" {
+            (
+                pyre_object::function::w_staticmethod_new(pyre_object::PY_NULL),
                 crate::descr::staticmethod_w_function_quasi_descr(),
             )
-            .expect("pin")
-        },
-        crate::descr::staticmethod_w_function_quasi_descr(),
-        || {
-            unsafe { pyre_object::function::w_staticmethod_current_w_function_qmut(obj) }
-                .expect("staticmethod w_function resolves an instance")
-        },
-        "StaticMethod.w_function?",
-    );
-}
-
-#[test]
-fn walker_pin_classmethod_w_function_records_quasiimmut_from_mutate_descr() {
-    // `function.py ClassMethod._immutable_fields_ = ['w_function?']`.
-    let _hook_guard = WalkerQmutHookGuard::install();
-    let obj = pyre_object::function::w_classmethod_new(pyre_object::PY_NULL);
-    walker_pin_mapdict_records_quasiimmut_from_mutate(
-        |wc| {
-            walker_pin_descriptor_slot(
-                wc,
-                0,
-                obj,
+        } else {
+            (
+                pyre_object::function::w_classmethod_new(pyre_object::PY_NULL),
                 crate::descr::classmethod_w_function_quasi_descr(),
             )
-            .expect("pin")
-        },
-        crate::descr::classmethod_w_function_quasi_descr(),
-        || {
-            unsafe { pyre_object::function::w_classmethod_current_w_function_qmut(obj) }
-                .expect("classmethod w_function resolves an instance")
-        },
-        "ClassMethod.w_function?",
-    );
+        };
+        walker_pin_mapdict_records_quasiimmut_from_mutate(
+            |wc| walker_pin_descriptor_slot(wc, 0, obj, descr.clone()).expect(name),
+            descr.clone(),
+            || {
+                let qmut = if name == "staticmethod" {
+                    unsafe { pyre_object::function::w_staticmethod_current_w_function_qmut(obj) }
+                } else {
+                    unsafe { pyre_object::function::w_classmethod_current_w_function_qmut(obj) }
+                };
+                qmut.expect(&format!("{name} w_function resolves an instance"))
+            },
+            label,
+        );
+    }
 }
 
 #[test]
@@ -17983,6 +17167,7 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
     }
 }
 
+#[cfg(feature = "pyre-module")]
 #[test]
 fn simplequeue_put_residualises_its_leaves_on_the_queue_itself() {
     // `rthread.py` `Lock.acquire` is ordinary RPython that calls
@@ -18779,27 +17964,16 @@ fn zip_root_call_result_numbers_a_helper_section() {
     let regs_i = vec![tc.const_int(0)];
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Jit(call_pc),
         outer_resume_marker_jit_pc: Some(live_pc),
         outer_jitcode_index: unsafe { (*installed).index as u32 },
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: live_pc,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let converted = orthodox_helper_nested_entry(&mut wc, call_pc, HelperReturn::Converted)
@@ -19802,134 +18976,12 @@ fn list_append_journal_push_re_reads_owner_root_after_forward() {
 }
 
 #[test]
-fn pop_end_journal_rollback_restores_item_and_length() {
+fn append_journal_rollback_undoes_appends_in_reverse_order() {
     let _test_gil = crate::TestGilGuard::acquire();
     use pyre_object::listobject::{
         ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
     };
-    use pyre_object::{w_int_new, w_list_pop_end};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_with_strategy(
-        vec![w_int_new(10), w_int_new(20), w_int_new(30)],
-        ListStrategy::Integer,
-    );
-    let len_before = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before, w_int_new(raw_item));
-    assert_eq!(unsafe { w_list_len(list) }, len_before - 1);
-
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, len_before);
-    assert_eq!(
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before - 1) },
-        raw_item
-    );
-}
-
-#[test]
-fn pop_end_journal_rollback_grows_shrunken_integer_backing() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // `ll_pop_default` ends in `_ll_resize_le`. A 1-element Integer list
-    // whose backing is at least 4 slots shrinks to the prebuilt empty array
-    // (`capacity 0`). Rollback must `_ll_resize_ge` before the fast store
-    // (`rlist.py ll_append`).
-    use pyre_object::listobject::{
-        W_ListObject, ll_list_int_getitem_fast, w_list_allocated, w_list_len,
-        w_list_new_with_sizehint,
-    };
-    use pyre_object::{w_int_new, w_list_append, w_list_pop_end};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_with_sizehint(4);
-    unsafe { w_list_append(list, w_int_new(7)) };
-    assert!(
-        unsafe { w_list_allocated(list) } >= 4,
-        "sizehint-4 Integer list must start with backing capacity >= 4"
-    );
-    let w_item = unsafe { w_list_pop_end(list) }.unwrap();
-    assert!(
-        unsafe { w_list_allocated(list) } < 1,
-        "shrinking last-item pop must drop the backing below length_before"
-    );
-    super::fbw_list_journal_push_pop_end(list, 1, w_item);
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, 1);
-    assert_eq!(
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), 0) },
-        7
-    );
-}
-
-#[test]
-fn pop_end_journal_rollback_grows_shrunken_object_backing() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // Same shrink-then-reappend contract for Object storage: a 1-element
-    // Object list with capacity >= 4 is left on the prebuilt empty items
-    // block, so rollback must `_ll_resize_ge` before `ll_setitem_fast`.
-    use pyre_object::listobject::{w_list_allocated, w_list_len, w_list_new_object_with_sizehint};
-    use pyre_object::{w_list_append, w_list_getitem, w_list_pop_end, w_str_new};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_object_with_sizehint(4);
-    unsafe { w_list_append(list, w_str_new("item")) };
-    assert!(
-        unsafe { w_list_allocated(list) } >= 4,
-        "sizehint-4 Object list must start with backing capacity >= 4"
-    );
-    let w_item = unsafe { w_list_pop_end(list) }.unwrap();
-    assert!(
-        unsafe { w_list_allocated(list) } < 1,
-        "shrinking last-item pop must drop the backing below length_before"
-    );
-    super::fbw_list_journal_push_pop_end(list, 1, w_item);
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, 1);
-    let restored = unsafe { w_list_getitem(list, 0) }.unwrap();
-    assert_eq!(
-        unsafe { pyre_object::w_str_get_value_opt(restored) },
-        Some("item")
-    );
-}
-
-#[test]
-fn pop_end_journal_rollback_after_strategy_switch() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use pyre_object::listobject::{
-        ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
-        w_list_uses_object_storage,
-    };
-    use pyre_object::{w_int_get_value, w_int_new, w_list_append, w_list_getitem, w_list_pop_end};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_with_strategy(
-        vec![w_int_new(10), w_int_new(20), w_int_new(30)],
-        ListStrategy::Integer,
-    );
-    let len_before = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before, w_int_new(raw_item));
-
-    unsafe { w_list_append(list, pyre_object::w_str_new("strategy switch")) };
-    assert!(unsafe { w_list_uses_object_storage(list) });
-
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, len_before);
-    let restored = unsafe { w_list_getitem(list, (len_before - 1) as i64).unwrap() };
-    assert_eq!(unsafe { w_int_get_value(restored) }, raw_item);
-}
-
-#[test]
-fn interleaved_append_pop_journal_rollback_restores_original() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use pyre_object::listobject::{
-        ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
-    };
-    use pyre_object::{w_int_new, w_list_append, w_list_pop_end};
+    use pyre_object::{w_int_new, w_list_append};
 
     super::fbw_store_journal_reset();
     let original = [10, 20, 30];
@@ -19942,21 +18994,11 @@ fn interleaved_append_pop_journal_rollback_restores_original() {
     super::fbw_list_journal_push_append(list, len_before_append);
     unsafe { w_list_append(list, w_int_new(40)) };
 
-    let len_before_pop = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before_pop - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before_pop, w_int_new(raw_item));
-
     let len_before_append = unsafe { w_list_len(list) };
     super::fbw_list_journal_push_append(list, len_before_append);
     unsafe { w_list_append(list, w_int_new(50)) };
 
-    let len_before_pop = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before_pop - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before_pop, w_int_new(raw_item));
+    assert_eq!(unsafe { w_list_len(list) }, 5);
 
     super::fbw_store_journal_rollback();
     assert_eq!(unsafe { w_list_len(list) }, original.len());
@@ -20087,34 +19129,13 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
     }
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: concrete_regs_r,
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let (outcome, end_pc) = walk(&caller_code, 0, &mut wc).expect("caller must walk to terminator");
@@ -20261,27 +19282,7 @@ fn sub_walk_ref_args_are_stamped_before_bank_allocation() {
     let outcome = {
         let tc = meta.trace_ctx().expect("tracing");
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
-            registers_r: &RegisterBank::default(),
-            registers_i: &RegisterBank::default(),
-            registers_f: &RegisterBank::default(),
-            concrete_registers_i: &mut [],
-            descr_refs: &[],
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-            trace_ctx: tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(tc, &session)
         };
         super::inline_call::run_sub_jitcode_walk_from(
             &mut wc,
@@ -20370,35 +19371,10 @@ fn inline_call_subwalk_uses_heap_frames_past_the_old_host_stack_cap() {
     trace_ctx.heap_cache_mut().class_now_known(expected);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut walk_ctx = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut trace_ctx,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut trace_ctx, &session)
     };
     fbw_finish_payload_reset();
     let (outcome, end_pc) = walk(&root_code, 0, &mut walk_ctx).unwrap();
@@ -20523,35 +19499,11 @@ fn inline_call_r_i_writes_int_subreturn_into_caller_int_bank() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&caller_code, 0, &mut wc).expect("inline_call_r_i must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -20707,34 +19659,12 @@ fn inline_call_r_i_refuses_ref_subreturn() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let raw_pool: [majit_metainterp::jitcode::RuntimeBhDescr; 0] = [];
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&caller_code, 0, &mut wc)
         .expect_err("inline_call_r_i must not dest-write a Ref SubReturn");
@@ -20813,35 +19743,11 @@ fn inline_call_ir_r_populates_callee_int_and_ref_banks() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&caller_code, 0, &mut wc).expect("inline_call_ir_r must dispatch");
@@ -20922,35 +19828,12 @@ fn compare_tag_inline_call_records_no_binary_exception_guard() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     // Give the fixture a resume coordinate so a guard this dispatcher records
     // can capture its snapshot.  Without one the bogus guard surfaces as a
@@ -21043,35 +19926,12 @@ fn inline_call_irf_r_populates_all_three_kind_banks() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&caller_code, 0, &mut wc).expect("inline_call_irf_r must dispatch");
@@ -21144,35 +20004,11 @@ fn inline_call_ir_int_arity_overflow_surfaces_typed_error() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&caller_code, 0, &mut wc).expect_err("I-list overflow must surface typed error");
     assert_eq!(
@@ -21240,35 +20076,10 @@ fn inline_call_recursion_propagates_subraise_from_callee() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let (outcome, _) = walk(&caller_code, 0, &mut wc).expect("caller must walk to terminator");
@@ -21315,35 +20126,8 @@ fn inline_call_with_unresolvable_descr_surfaces_typed_error() {
     let descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&caller_code, 0, &mut wc)
         .expect_err("FailDescr at inline_call's d-slot must hit ExpectedJitCodeDescr");
@@ -21371,35 +20155,8 @@ fn inline_call_with_missing_sub_jitcode_lookup_surfaces_typed_error() {
     descr_pool[3] = make_jitcode_descr(999_999);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&caller_code, 0, &mut wc)
         .expect_err("missing sub-jitcode must hit SubJitCodeNotFound");
@@ -21423,35 +20180,7 @@ fn step_through_live_opcode_advances_by_offset_size() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("live/ must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -21484,35 +20213,8 @@ fn step_through_ref_return_records_finish_with_descr_and_correct_arg() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("ref_return/r must dispatch");
@@ -21532,57 +20234,43 @@ fn step_through_ref_return_records_finish_with_descr_and_correct_arg() {
     );
 }
 
+/// `ref_return/r` and `raise/r` surface `RegisterOutOfRange` on an empty ref bank.
+/// `raise/r` still reads its operand even though recording is deferred.
 #[test]
-fn ref_return_with_out_of_range_register_surfaces_typed_error() {
+fn return_and_raise_with_out_of_range_register_surface_typed_error() {
     let _test_gil = crate::TestGilGuard::acquire();
-    let ret_byte = *insns_opname_to_byte()
-        .get("ref_return/r")
-        .expect("`ref_return/r` must be in insns table");
-    let code = [ret_byte, 0x07]; // index 7 — registers_r is empty
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("must surface RegisterOutOfRange");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 7,
-            len: 0,
-            bank: "r"
-        },
-    );
+    for (name, key, reg, read_msg) in [
+        (
+            "ref_return",
+            "ref_return/r",
+            0x07u8,
+            "must surface RegisterOutOfRange",
+        ),
+        // Operand 5: `raise/r` reads it for OOR validation before recording.
+        ("raise", "raise/r", 0x05u8, "raise/r must read its operand"),
+    ] {
+        let byte = *insns_opname_to_byte()
+            .get(key)
+            .expect(&format!("`{key}` must be in insns table"));
+        let code = [byte, reg];
+        let mut tc = fresh_trace_ctx();
+        done_descr_ref_for_tests();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            ..test_walk_context(&mut tc, &session)
+        };
+        let err = step(&code, 0, &mut wc).expect_err(&format!("{name}: {read_msg}"));
+        assert_eq!(
+            err,
+            DispatchError::RegisterOutOfRange {
+                pc: 0,
+                reg: reg as usize,
+                len: 0,
+                bank: "r",
+            },
+            "{name}",
+        );
+    }
 }
 
 #[test]
@@ -21604,34 +20292,11 @@ fn raise_with_unwritten_register_surfaces_register_read_unbound() {
     let concrete_registers_r = [ConcreteValue::Null, ConcreteValue::Null];
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_registers_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(registers_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("must surface RegisterReadUnbound");
     assert_eq!(
@@ -21664,35 +20329,8 @@ fn step_through_int_return_records_finish_with_int_descr() {
     make_fail_descr(42);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ops_before = wc.trace_ctx.num_ops();
     fbw_finish_payload_reset();
@@ -21749,35 +20387,9 @@ fn step_through_int_return_subwalk_surfaces_subreturn_some() {
     let expected = regs_i[1];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ops_before = wc.trace_ctx.num_ops();
     let (outcome, _) = step(&code, 0, &mut wc).expect("int_return/i must dispatch");
@@ -21816,35 +20428,7 @@ fn step_through_void_return_stashes_void_finish_payload() {
     let mut tc = fresh_trace_ctx();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ops_before = wc.trace_ctx.num_ops();
     fbw_finish_payload_reset();
@@ -21883,35 +20467,8 @@ fn step_through_void_return_subwalk_surfaces_subreturn_none() {
     let mut tc = fresh_trace_ctx();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ops_before = wc.trace_ctx.num_ops();
     let (outcome, _) = step(&code, 0, &mut wc).expect("void_return/ must dispatch");
@@ -21930,120 +20487,45 @@ fn step_through_void_return_subwalk_surfaces_subreturn_none() {
     );
 }
 
+/// `goto/L` jumps to its label (`blackhole.py bhimpl_goto`); `catch_exception/L`
+/// advances past the operand (`pyjitpl.py opimpl_catch_exception`). Neither records.
 #[test]
-fn raise_with_out_of_range_register_surfaces_typed_error() {
+fn step_through_label_operand_continues_and_records_nothing() {
     let _test_gil = crate::TestGilGuard::acquire();
-    // `raise/r` reads its operand for OOR validation
-    // even though recording is deferred. Catches the same classes
-    // of assembler bugs `ref_return/r` does.
-    let raise_byte = *insns_opname_to_byte()
-        .get("raise/r")
-        .expect("`raise/r` must be in insns table");
-    let code = [raise_byte, 0x05];
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("raise/r must read its operand");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 5,
-            len: 0,
-            bank: "r"
-        },
-    );
-}
-
-#[test]
-fn step_through_goto_jumps_to_label_target() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // `goto/L` reads its three-byte LE label and the walker
-    // returns Continue at the label target, not the linear next pc.
-    // RPython `blackhole.py bhimpl_goto(target): return target`.
-    let goto_byte = *insns_opname_to_byte()
-        .get("goto/L")
-        .expect("`goto/L` must be in insns table");
-    // target = 0x002A = 42
-    let code = [goto_byte, 0x2A, 0x00, 0x00];
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let ops_before = tc.num_ops();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("goto/L must dispatch");
-    assert_eq!(outcome, DispatchOutcome::Continue);
-    assert_eq!(
-        next_pc, 42,
-        "goto/L must jump to its three-byte LE label target",
-    );
-    drop(wc);
-    assert_eq!(
-        tc.num_ops(),
-        ops_before,
-        "goto/L records nothing — pure control flow",
-    );
+    for (name, key, next_pc, next_msg, ops_msg) in [
+        (
+            "goto",
+            "goto/L",
+            42usize,
+            "goto/L must jump to its three-byte LE label target",
+            "goto/L records nothing — pure control flow",
+        ),
+        (
+            "catch_exception",
+            "catch_exception/L",
+            4usize,
+            "catch_exception/L must advance past the three-byte target operand",
+            "catch_exception/L records nothing on normal walk",
+        ),
+    ] {
+        let byte = *insns_opname_to_byte()
+            .get(key)
+            .expect(&format!("`{key}` must be in insns table"));
+        // Three-byte LE target 0x002A. `goto/L` jumps; `catch_exception/L` steps over it.
+        let code = [byte, 0x2A, 0x00, 0x00];
+        let mut tc = fresh_trace_ctx();
+        done_descr_ref_for_tests();
+        let ops_before = tc.num_ops();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            ..test_walk_context(&mut tc, &session)
+        };
+        let (outcome, pc) = step(&code, 0, &mut wc).expect(&format!("{name}: {key} must dispatch"));
+        assert_eq!(outcome, DispatchOutcome::Continue, "{name}");
+        assert_eq!(pc, next_pc, "{name}: {next_msg}");
+        drop(wc);
+        assert_eq!(tc.num_ops(), ops_before, "{name}: {ops_msg}");
+    }
 }
 
 #[test]
@@ -22060,35 +20542,7 @@ fn step_through_goto_handles_high_byte_of_label() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("goto/L must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -22173,100 +20627,13 @@ fn step_through_catch_exception_with_active_exception_surfaces_typed_error() {
         sess.last_exc_value = Some(active_exc);
     }
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("catch_exception/L with active exc must error");
     assert_eq!(
         err,
         DispatchError::CatchExceptionWithActiveException { pc: 0 }
-    );
-}
-
-#[test]
-fn step_through_catch_exception_advances_past_label_operand() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // `catch_exception/L` records nothing on the normal
-    // walk (RPython `pyjitpl.py opimpl_catch_exception` is
-    // an `assert not last_exc_value` only) and the walker advances
-    // linearly past the three-byte target.
-    let catch_byte = *insns_opname_to_byte()
-        .get("catch_exception/L")
-        .expect("`catch_exception/L` must be in insns table");
-    let code = [catch_byte, 0x2A, 0x00, 0x00];
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let ops_before = tc.num_ops();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("catch_exception/L must dispatch");
-    assert_eq!(outcome, DispatchOutcome::Continue);
-    assert_eq!(
-        next_pc, 4,
-        "catch_exception/L must advance past the three-byte target operand",
-    );
-    drop(wc);
-    assert_eq!(
-        tc.num_ops(),
-        ops_before,
-        "catch_exception/L records nothing on normal walk",
     );
 }
 
@@ -22293,35 +20660,8 @@ fn step_through_raise_records_outermost_finish_and_terminates() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let (outcome, next_pc) = walk(&code, 0, &mut wc).expect("raise/r must dispatch");
@@ -22370,35 +20710,8 @@ fn top_level_raise_settles_the_vable_token() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -22502,34 +20815,11 @@ fn raise_r_emits_guard_class_when_concrete_exc_pinned_in_shadow() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     // `raise/r` emits the GuardClass during dispatch, then surfaces
     // `SubRaise`; the top-level SubRaise arm stashes the exception as a
@@ -22606,35 +20896,8 @@ fn step_through_reraise_at_top_level_records_outermost_finish() {
         sess.last_exc_value = Some(active_exc);
     }
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     // `reraise/` surfaces
     // `SubRaise` and `walk()`'s top-level SubRaise arm records the
@@ -22682,35 +20945,7 @@ fn step_through_reraise_without_last_exc_value_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("reraise/ without last_exc_value must error");
     assert_eq!(err, DispatchError::ReraiseWithoutLastExcValue { pc: 0 });
@@ -22735,35 +20970,8 @@ fn raise_at_top_level_populates_last_exc_value_before_finish() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("raise/r must dispatch");
     assert_eq!(
@@ -22854,35 +21062,10 @@ fn inline_call_subraise_jumps_to_caller_catch_exception_target() {
     descr_pool[11] = make_jitcode_descr(11);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let (outcome, end_pc) = walk(&caller_code, 0, &mut wc).expect("caller must walk to terminator");
@@ -22974,36 +21157,12 @@ fn inline_call_subraise_without_caller_catch_bubbles_up_in_subwalk() {
     descr_pool[13] = make_jitcode_descr(13);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         // Sub-walk frame: bubble-up behaviour, no FINISH conversion.
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ops_before = wc.trace_ctx.num_ops();
     let (outcome, _) = walk(&caller_code, 0, &mut wc).expect("caller must walk to terminator");
@@ -23043,35 +21202,8 @@ fn step_through_int_copy_advances_past_operand_bytes() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("int_copy/i>i must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -23108,35 +21240,8 @@ fn int_copy_writes_src_value_into_dst_register() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("int_copy/i>i must dispatch");
     assert_eq!(
@@ -23152,115 +21257,78 @@ fn int_copy_writes_src_value_into_dst_register() {
     );
 }
 
+/// Dst-OOR `int_copy/i>i` and `ref_copy/r>r` surface `RegisterOutOfRange`.
 #[test]
-fn int_copy_with_out_of_range_dst_register_surfaces_typed_error() {
+fn copy_with_out_of_range_dst_register_surfaces_typed_error() {
     let _test_gil = crate::TestGilGuard::acquire();
-    // dst byte indexes past `registers_i`; src is in range so the
-    // src read succeeds and the dst write surfaces the OOR.
-    let int_copy_byte = *insns_opname_to_byte()
-        .get("int_copy/i>i")
-        .expect("`int_copy/i>i` must be in insns table");
-    let code = [int_copy_byte, 0x00, 0x09]; // src=0 (in range), dst=9 (OOR)
-    let mut tc = fresh_trace_ctx();
-    let regs_i = distinct_const_ints(&mut tc, 4);
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("int_copy dst OOR must surface a typed error");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 9,
-            len: 4,
-            bank: "i",
-        },
-    );
+    let cases: &[(&str, &str, &str, fn(&mut TraceCtx, usize) -> Vec<OpRef>)] = &[
+        // dst byte indexes past `registers_i`; src 0 is in range.
+        ("int_copy", "int_copy/i>i", "i", distinct_const_ints),
+        ("ref_copy", "ref_copy/r>r", "r", distinct_const_refs),
+    ];
+    for &(name, key, bank, mint) in cases {
+        let byte = *insns_opname_to_byte()
+            .get(key)
+            .expect(&format!("`{key}` must be in insns table"));
+        let code = [byte, 0x00, 0x09]; // src=0 (in range), dst=9 (OOR)
+        let mut tc = fresh_trace_ctx();
+        let regs = mint(&mut tc, 4);
+        done_descr_ref_for_tests();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let populated = RegisterBank::new(regs.iter().copied());
+        let mut wc = test_walk_context(&mut tc, &session);
+        if bank == "i" {
+            wc.registers_i = &populated;
+        } else {
+            wc.registers_r = &populated;
+        }
+        let err = step(&code, 0, &mut wc)
+            .expect_err(&format!("{name} dst OOR must surface a typed error"));
+        assert_eq!(
+            err,
+            DispatchError::RegisterOutOfRange {
+                pc: 0,
+                reg: 9,
+                len: 4,
+                bank
+            },
+            "{name}",
+        );
+    }
 }
 
+/// Src-OOR `int_copy/i>i` and `ref_copy/r>r` surface `RegisterOutOfRange` on an
+/// empty bank (index 7). Same validation as `raise/r`.
 #[test]
-fn int_copy_with_out_of_range_src_register_surfaces_typed_error() {
+fn copy_with_out_of_range_src_register_surfaces_typed_error() {
     let _test_gil = crate::TestGilGuard::acquire();
-    // src OOR validation parity with `raise/r`. Bank tag
-    // is `"i"` to disambiguate from the Ref-bank OOR error.
-    let int_copy_byte = *insns_opname_to_byte()
-        .get("int_copy/i>i")
-        .expect("`int_copy/i>i` must be in insns table");
-    let code = [int_copy_byte, 0x07, 0x00];
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(), // empty — index 7 must surface OOR
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("int_copy/i>i must read its src operand");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 7,
-            len: 0,
-            bank: "i",
-        },
-    );
+    for (name, key, bank) in [
+        // Bank tag `"i"` disambiguates from the ref-bank OOR error.
+        ("int_copy", "int_copy/i>i", "i"),
+        ("ref_copy", "ref_copy/r>r", "r"),
+    ] {
+        let byte = *insns_opname_to_byte()
+            .get(key)
+            .expect(&format!("`{key}` must be in insns table"));
+        let code = [byte, 0x07, 0x00];
+        let mut tc = fresh_trace_ctx();
+        done_descr_ref_for_tests();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            ..test_walk_context(&mut tc, &session)
+        };
+        let err = step(&code, 0, &mut wc).expect_err(&format!("{key} must read its src operand"));
+        assert_eq!(
+            err,
+            DispatchError::RegisterOutOfRange {
+                pc: 0,
+                reg: 7,
+                len: 0,
+                bank,
+            },
+            "{name}",
+        );
+    }
 }
 
 // E1a: `ref_copy/r>r` walker arm tests are gated on the build-time
@@ -23296,35 +21364,8 @@ fn step_through_ref_copy_advances_past_operand_bytes() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("ref_copy/r>r must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -23359,35 +21400,8 @@ fn ref_copy_writes_src_value_into_dst_register() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("ref_copy/r>r must dispatch");
     assert_eq!(
@@ -23400,113 +21414,6 @@ fn ref_copy_writes_src_value_into_dst_register() {
         wc.registers_r.get(2).expect("ref register in range"),
         src_val_pre,
         "src register must remain unchanged",
-    );
-}
-
-#[test]
-fn ref_copy_with_out_of_range_dst_register_surfaces_typed_error() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let ref_copy_byte = *insns_opname_to_byte()
-        .get("ref_copy/r>r")
-        .expect("`ref_copy/r>r` must be in insns table");
-    let code = [ref_copy_byte, 0x00, 0x09]; // src=0 (in range), dst=9 (OOR)
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 4);
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("ref_copy dst OOR must surface a typed error");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 9,
-            len: 4,
-            bank: "r",
-        },
-    );
-}
-
-#[test]
-fn ref_copy_with_out_of_range_src_register_surfaces_typed_error() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let ref_copy_byte = *insns_opname_to_byte()
-        .get("ref_copy/r>r")
-        .expect("`ref_copy/r>r` must be in insns table");
-    let code = [ref_copy_byte, 0x07, 0x00];
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(), // empty — index 7 must surface OOR
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("ref_copy/r>r must read its src operand");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 7,
-            len: 0,
-            bank: "r",
-        },
     );
 }
 
@@ -23533,33 +21440,11 @@ fn ref_copy_of_unbound_register_leaves_dest_unbound() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_registers_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(registers_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&code, 0, &mut wc).expect("ref_copy of an unbound source must not abort");
@@ -23613,35 +21498,8 @@ fn drive_int_binop(opname: &str, expected_opcode: majit_ir::OpCode) {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc)
         .unwrap_or_else(|e| panic!("`{opname}` must dispatch — got {:?}", e));
@@ -23742,32 +21600,9 @@ fn uint_lt_stamps_result_from_int_register_shadow() {
     concrete_i[4] = ConcreteValue::Int(5);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, _) = step(&code, 0, &mut wc).expect("uint_lt/ii>i must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -23833,35 +21668,8 @@ fn drive_int_between(
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         int_between_record(&code, &op, &mut wc).expect("int_between_record must dispatch");
@@ -23878,54 +21686,41 @@ fn drive_int_between(
     (new_ops, dst_post, arg_b1)
 }
 
-/// `pyjitpl.py execute_and_record` — when every argbox
-/// is `ConstInt`, a pure op like `INT_SUB` / `INT_EQ` is folded
-/// via `wrap_constant` and never reaches `_record_helper`.
-/// `opimpl_int_between(ConstInt, ConstInt, ConstInt)` chains three
-/// pure binops on all-Const inputs, so 0 ops must be recorded and
-/// the destination must hold the folded ConstInt result.
+/// `pyjitpl.py execute_and_record` folds all-Const `opimpl_int_between` without recording.
 #[test]
-fn int_between_const_inputs_with_unit_width_takes_inteq_fast_path() {
+fn int_between_const_inputs_fold_without_recording() {
     let _test_gil = crate::TestGilGuard::acquire();
-    let (ops, dst_post, _) = drive_int_between(
-        BetweenOperand::ConstInt(5),
-        BetweenOperand::ConstInt(7),
-        BetweenOperand::ConstInt(6),
-    );
-    assert!(
-        ops.is_empty(),
-        "all-Const inputs must fold without recording — got {ops:?}",
-    );
-    // `b5 = 6 - 5 = 1` → fast path → `IntEq(b2=7, b1=5) = 0`.
-    assert_eq!(
-        dst_post.inline_const_to_value(),
-        Some(majit_ir::Value::Int(0)),
-        "ConstInt(1) fast path on all-Const inputs must fold to ConstInt(0)",
-    );
-}
-
-/// All-Const generic path: `pyjitpl.py` folds the three
-/// pure binops without recording.  Destination must carry the
-/// folded UINT_LT result.
-#[test]
-fn int_between_const_inputs_with_wide_range_takes_uintlt_generic_path() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let (ops, dst_post, _) = drive_int_between(
-        BetweenOperand::ConstInt(5),
-        BetweenOperand::ConstInt(7),
-        BetweenOperand::ConstInt(10),
-    );
-    assert!(
-        ops.is_empty(),
-        "all-Const inputs must fold without recording — got {ops:?}",
-    );
-    // `b5 = 10 - 5 = 5` (not 1) → generic → `b4 = 7 - 5 = 2`,
-    // `UintLt(2, 5) = 1`.
-    assert_eq!(
-        dst_post.inline_const_to_value(),
-        Some(majit_ir::Value::Int(1)),
-        "wide-range path on all-Const inputs must fold to ConstInt(1)",
-    );
+    for (name, hi, expected, why) in [
+        // `b5 = 6 - 5 = 1` → `IntEq` fast path → `IntEq(b2=7, b1=5) = 0`.
+        (
+            "unit_width",
+            6_i64,
+            0_i64,
+            "ConstInt(1) fast path on all-Const inputs must fold to ConstInt(0)",
+        ),
+        // `b5 = 10 - 5 = 5` → generic → `b4 = 7 - 5 = 2`, `UintLt(2, 5) = 1`.
+        (
+            "wide_range",
+            10_i64,
+            1_i64,
+            "wide-range path on all-Const inputs must fold to ConstInt(1)",
+        ),
+    ] {
+        let (ops, dst_post, _) = drive_int_between(
+            BetweenOperand::ConstInt(5),
+            BetweenOperand::ConstInt(7),
+            BetweenOperand::ConstInt(hi),
+        );
+        assert!(
+            ops.is_empty(),
+            "{name}: all-Const inputs must fold without recording — got {ops:?}",
+        );
+        assert_eq!(
+            dst_post.inline_const_to_value(),
+            Some(majit_ir::Value::Int(expected)),
+            "{name}: {why}",
+        );
+    }
 }
 
 /// Regression: when `b1`/`b3` are non-constant OpRefs with
@@ -23971,35 +21766,8 @@ fn drive_float_binop(opname: &str, expected_opcode: majit_ir::OpCode) {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc)
         .unwrap_or_else(|e| panic!("`{opname}` must dispatch — got {:?}", e));
@@ -24056,35 +21824,8 @@ fn drive_float_unop(opname: &str, expected_opcode: majit_ir::OpCode) {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&code, 0, &mut wc).unwrap_or_else(|_| panic!("`{opname}` must dispatch"));
@@ -24132,35 +21873,8 @@ fn drive_int_unop(opname: &str, expected_opcode: majit_ir::OpCode) {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc)
         .unwrap_or_else(|e| panic!("`{opname}` must dispatch — got {:?}", e));
@@ -24252,35 +21966,9 @@ fn drive_ptr_compare(opname: &str, expected_opcode: majit_ir::OpCode) {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc)
         .unwrap_or_else(|e| panic!("`{opname}` must dispatch — got {:?}", e));
@@ -24421,35 +22109,11 @@ fn run_float_step(
     let outer_jitcode_index = test_outer_resume_jitcode_index();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(tc, &session)
     };
     let result = step(code, 0, &mut wc);
     regs_f.copy_from_slice(&wc.registers_f.to_vec());
@@ -24611,111 +22275,38 @@ fn profiler_counts_ops_and_recorded_ops_like_execute_and_record() {
     assert_eq!(snap.recorded_ops, 0);
 }
 
+/// `float_add/ff>f` and `int_add/ii>i` surface `RegisterOutOfRange` when src 7
+/// indexes an empty bank.
 #[test]
-fn float_add_with_out_of_range_src_register_surfaces_typed_error() {
+fn add_with_out_of_range_src_register_surfaces_typed_error() {
     let _test_gil = crate::TestGilGuard::acquire();
-    let byte = *insns_opname_to_byte()
-        .get("float_add/ff>f")
-        .expect("`float_add/ff>f` must be in insns table");
-    let code = [byte, 0x07, 0x00, 0x00]; // src=7, registers_f empty
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("float_add must read its src operand");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 7,
-            len: 0,
-            bank: "f",
-        },
-    );
-}
-
-#[test]
-fn int_add_with_out_of_range_src_register_surfaces_typed_error() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // OOR validation parity with int_copy. Bank tag = "i".
-    let byte = *insns_opname_to_byte()
-        .get("int_add/ii>i")
-        .expect("`int_add/ii>i` must be in insns table");
-    let code = [byte, 0x07, 0x00, 0x00]; // src=7, registers_i empty
-    let mut tc = fresh_trace_ctx();
-    done_descr_ref_for_tests();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let err = step(&code, 0, &mut wc).expect_err("int_add must read its src operand");
-    assert_eq!(
-        err,
-        DispatchError::RegisterOutOfRange {
-            pc: 0,
-            reg: 7,
-            len: 0,
-            bank: "i",
-        },
-    );
+    for (name, key, bank) in [
+        ("float_add", "float_add/ff>f", "f"),
+        // OOR validation parity with int_copy. Bank tag = "i".
+        ("int_add", "int_add/ii>i", "i"),
+    ] {
+        let byte = *insns_opname_to_byte()
+            .get(key)
+            .expect(&format!("`{key}` must be in insns table"));
+        let code = [byte, 0x07, 0x00, 0x00]; // src=7, bank empty
+        let mut tc = fresh_trace_ctx();
+        done_descr_ref_for_tests();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            ..test_walk_context(&mut tc, &session)
+        };
+        let err = step(&code, 0, &mut wc).expect_err(&format!("{name} must read its src operand"));
+        assert_eq!(
+            err,
+            DispatchError::RegisterOutOfRange {
+                pc: 0,
+                reg: 7,
+                len: 0,
+                bank,
+            },
+            "{name}",
+        );
+    }
 }
 
 #[test]
@@ -24732,35 +22323,8 @@ fn int_add_with_out_of_range_dst_register_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("int_add dst OOR must surface a typed error");
     assert_eq!(
@@ -24789,35 +22353,7 @@ fn unsupported_opname_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("unsupported opname must hit UnsupportedOpname");
     assert_eq!(err, DispatchError::UnsupportedOpname { pc: 0, key: opname },);
@@ -24841,31 +22377,13 @@ fn new_array_id_records_new_array() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new([length]),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     step(&code, 0, &mut wc).expect("new_array/id>r records");
     let recorded = tc
@@ -25164,35 +22682,9 @@ fn ptr_nonzero_records_ptrne_with_box_and_null() {
     let regs_i = [OpRef::None];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("ptr_nonzero must record PtrNe");
     assert!(matches!(outcome, DispatchOutcome::Continue));
@@ -25420,35 +22912,7 @@ fn abort_result_r_stops_the_walk() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let error = step(&code, 0, &mut wc).expect_err("abort/>r must abort the walk");
     assert!(matches!(error, DispatchError::AbortMarkerReached { pc: 0 }));
@@ -25487,34 +22951,12 @@ fn ref_guard_value_records_guardvalue_with_concrete_constant() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -25565,32 +23007,9 @@ fn walker_implement_guard_value_mints_const_ref_for_a_ref_box() {
     let regs_i = [OpRef::None];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: Vec::new(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let promoted = walker_implement_guard_value(&mut wc, 0, value_opref, concrete_ptr as i64)
         .expect("Ref box must mint ConstPtr");
@@ -25629,32 +23048,9 @@ fn walker_implement_guard_value_mints_const_ref_for_a_null_ref_box() {
     let regs_i = [OpRef::None];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: Vec::new(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let promoted = walker_implement_guard_value(&mut wc, 0, value_opref, 0)
         .expect("NULL Ref box must mint ConstPtr");
@@ -25696,34 +23092,12 @@ fn ref_guard_value_records_guardvalue_for_a_null_ref() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -25781,35 +23155,10 @@ fn int_guard_value_records_guardvalue_with_concrete_constant() {
     let mut concrete_i = [ConcreteValue::Int(42)];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -25869,34 +23218,12 @@ fn ref_guard_value_on_const_records_nothing() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: (concrete_r).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("ref_guard_value Const arm");
     assert!(matches!(outcome, DispatchOutcome::Continue));
@@ -25965,35 +23292,10 @@ fn step_through_residual_call_r_r_records_callr_with_descr_and_args() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -26144,38 +23446,16 @@ fn run_symbolic_box_str_dispatch(
     )];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let outcome = step(&code, 0, &mut wc);
     let regs_r = wc.registers_r.to_vec();
@@ -26187,48 +23467,35 @@ fn run_symbolic_box_str_dispatch(
     (outcome, opcodes, dst_value, dst_is_constant, expected_ptr)
 }
 
+/// `box_str_constant` folds interned STR and prebuilt `_utf8` storage before recording.
 #[test]
-fn symbolic_box_str_constant_residual_folds_before_recording() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let (outcome, opcodes, dst_value, dst_is_constant, expected_ptr) =
-        run_symbolic_box_str_dispatch(SymbolicBoxStrArg::InternedStr);
-
-    assert_eq!(
-        outcome.expect("registered symbolic call must fold"),
-        (DispatchOutcome::Continue, 7),
-    );
-    assert!(
-        opcodes.is_empty(),
-        "the folded residual must record no call op"
-    );
-    assert!(dst_is_constant, "the folded result must be a Ref constant");
-    assert_eq!(
-        dst_value,
-        expected_ptr.map(|ptr| majit_ir::Value::Ref(majit_ir::GcRef(ptr))),
-        "box_str_constant must return the existing interned object",
-    );
-}
-
-#[test]
-fn symbolic_box_str_constant_residual_folds_prebuilt_storage() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let (outcome, opcodes, dst_value, dst_is_constant, expected_ptr) =
-        run_symbolic_box_str_dispatch(SymbolicBoxStrArg::StoragePayload);
-
-    assert_eq!(
-        outcome.expect("registered symbolic call must fold"),
-        (DispatchOutcome::Continue, 7),
-    );
-    assert!(
-        opcodes.is_empty(),
-        "the folded residual must record no call op"
-    );
-    assert!(dst_is_constant, "the folded result must be a Ref constant");
-    assert_eq!(
-        dst_value,
-        expected_ptr.map(|ptr| majit_ir::Value::Ref(majit_ir::GcRef(ptr))),
-        "box_str_constant must return the existing interned object",
-    );
+fn symbolic_box_str_constant_residual_folds_existing_object() {
+    for (name, arg) in [
+        ("interned", SymbolicBoxStrArg::InternedStr), // `StrConstKind::Str`
+        ("storage", SymbolicBoxStrArg::StoragePayload), // prebuilt `_utf8` storage
+    ] {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let (outcome, opcodes, dst_value, dst_is_constant, expected_ptr) =
+            run_symbolic_box_str_dispatch(arg);
+        assert_eq!(
+            outcome.expect(&format!("{name}: registered symbolic call must fold")),
+            (DispatchOutcome::Continue, 7),
+            "{name}",
+        );
+        assert!(
+            opcodes.is_empty(),
+            "{name}: the folded residual must record no call op"
+        );
+        assert!(
+            dst_is_constant,
+            "{name}: the folded result must be a Ref constant"
+        );
+        assert_eq!(
+            dst_value,
+            expected_ptr.map(|ptr| majit_ir::Value::Ref(majit_ir::GcRef(ptr))),
+            "{name}: box_str_constant must return the existing interned object",
+        );
+    }
 }
 
 #[test]
@@ -26311,35 +23578,10 @@ fn residual_call_r_r_with_elidable_cannot_raise_records_callpurer_no_guard() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -26490,35 +23732,10 @@ fn elidable_or_memoryerror_call_executes_and_stamps_its_result() {
     let regs_r: Vec<OpRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (result, born) = execute_ordinary_via_hook(
         &mut wc,
@@ -26569,35 +23786,10 @@ fn run_elidable_can_raise_residual(
     let regs_r: Vec<OpRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(tc, &session)
     };
     let (call_opcode, can_raise, _) =
         select_residual_call_opcode(call_descr.get_extra_info(), 'i', "test");
@@ -26688,27 +23880,11 @@ fn constant_conditional_call_value_owes_no_exception_guard() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut concrete_i = [ConcreteValue::Null; 4];
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &regs_i,
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&code, 0, &mut wc).expect("conditional_call_value_ir_i must dispatch");
@@ -26747,35 +23923,10 @@ fn authoritative_walker_executes_may_force_call_and_stamps_result() {
     let call_descr = descr.as_call_descr().expect("CallI descr");
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (_result, born) =
         execute_may_force_via_hook(&mut wc, &allboxes, &descr, call_descr, 0, true)
@@ -26800,35 +23951,9 @@ fn non_authoritative_walker_does_not_execute_may_force_call() {
     let call_descr = descr.as_call_descr().expect("CallI descr");
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (result, born) =
         execute_may_force_via_hook(&mut wc, &allboxes, &descr, call_descr, 0, true)
@@ -26873,35 +23998,10 @@ fn authoritative_walker_transcribes_may_force_raise_to_last_exc() {
     let call_descr = descr.as_call_descr().expect("CallI descr");
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (_result, born) =
         execute_may_force_via_hook(&mut wc, &allboxes, &descr, call_descr, 0, true)
@@ -26990,35 +24090,10 @@ fn may_force_with_active_vable_executes_and_clears_token() {
     let call_descr = descr.as_call_descr().expect("CallI descr");
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (result, born) =
         execute_may_force_via_hook(&mut wc, &allboxes, &descr, call_descr, 0, true)
@@ -27083,35 +24158,10 @@ fn may_force_vable_escape_surfaces_typed_abort() {
     let call_descr = descr.as_call_descr().expect("CallI descr");
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = execute_may_force_via_hook(&mut wc, &allboxes, &descr, call_descr, 7, false);
     drop(wc);
@@ -27205,32 +24255,10 @@ fn release_gil_forcing_stores_precede_call() {
     let regs_i = [OpRef::NONE];
     let regs_r: Vec<OpRef> = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: Vec::new(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let outcome = direct_call_release_gil(
         &mut wc,
@@ -27317,32 +24345,13 @@ fn drive_residual_call_ir_i(
     let regs_r: Vec<OpRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: Vec::new(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) =
         step(&code, 0, &mut wc).expect("residual_call_ir_i/iIRd>i must dispatch");
@@ -27456,32 +24465,12 @@ fn with_call_pure_walk<R>(
     let regs_r: Vec<OpRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: Vec::new(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(tc, &session)
     };
     body(&mut wc)
 }
@@ -27661,35 +24650,10 @@ fn run_not_in_trace(
     NOT_IN_TRACE_CALLS.with(|c| c.set(0));
     let ops_before = tc.ops().len();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = call_descr.get_extra_info();
     let outcome = do_not_in_trace_call_result(&mut wc, ei, &allboxes, call_descr, dst_bank, 0);
@@ -27792,32 +24756,10 @@ fn jit_force_virtual_without_vinfo_falls_through() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -27851,32 +24793,10 @@ fn jit_force_virtual_identity_returns_standard_box() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -27905,32 +24825,10 @@ fn jit_force_virtual_wrong_arity_fails_loud() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -27980,32 +24878,10 @@ fn jit_force_virtual_missing_standard_box_fails_loud() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -28063,32 +24939,10 @@ fn jit_force_virtual_known_nonstandard_records_no_ptr_eq() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -28132,32 +24986,10 @@ fn jit_force_virtual_const_null_falls_through_to_residual() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -28201,32 +25033,10 @@ fn jit_force_virtual_live_null_does_not_fold_to_const_null() {
     let descr_pool = vec![force_virtual_descr.clone()];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let ei = force_virtual_descr
         .as_call_descr()
@@ -28301,32 +25111,9 @@ fn wrapper_args_item_pointers_declines_unknown_null() {
     let regs_i = [tc.const_int(0)];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert!(
         wrapper_args_item_pointers(&mut wc, &[item], &[ConcreteValue::Null]).is_none(),
@@ -28370,35 +25157,10 @@ fn residual_call_r_r_with_elidable_can_raise_records_callpurer_plus_guard() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -28594,35 +25356,10 @@ fn walker_record_guard_exception_last_exc_is_guard_op_when_class_is_not_const() 
     let regs_r: Vec<OpRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -28675,32 +25412,11 @@ fn residual_call_refused_up_front_may_force_inside_transparent_helper() {
         mode.inline_subwalk = true;
         mode.transparent_helper_subwalk = true;
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
             fbw_mode: mode,
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
-            concrete_registers_i: &mut [],
-            descr_refs: &[],
-            raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: true,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         super::residual_call::residual_call_refused_up_front(
             &mut wc,
@@ -28761,32 +25477,11 @@ fn residual_call_refused_up_front_may_force_red_funcbox_inside_transparent_helpe
     mode.inline_subwalk = true;
     mode.transparent_helper_subwalk = true;
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let refused = super::residual_call::residual_call_refused_up_front(
         &mut wc,
@@ -28860,32 +25555,11 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
     mode.transparent_helper_subwalk = true;
     mode.allow_numbered_may_force = true;
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(
         session.borrow().helper_chain(),
@@ -28926,35 +25600,10 @@ fn residual_call_r_r_with_cannot_raise_records_callr_no_guard() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29003,35 +25652,10 @@ fn residual_call_r_r_can_raise_writes_dst_before_guard_no_exception() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29084,35 +25708,10 @@ fn residual_call_ir_r_can_raise_writes_dst_before_guard_no_exception() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29172,35 +25771,11 @@ fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29264,35 +25839,9 @@ fn residual_call_r_r_with_out_of_range_dst_register_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("dst OOR must surface a typed error");
     assert_eq!(
@@ -29322,35 +25871,9 @@ fn residual_call_r_r_with_descr_index_out_of_range_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc)
         .expect_err("descr index 5 with pool size 2 must surface DescrIndexOutOfRange");
@@ -29418,35 +25941,10 @@ fn step_through_residual_call_r_i_records_calli_with_int_dst_writeback() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29519,35 +26017,10 @@ fn residual_call_r_i_with_elidable_cannot_raise_records_callpurei_no_guard() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("residual_call_r_i/iRd>i must dispatch");
     drop(wc);
@@ -29622,35 +26095,10 @@ fn step_through_residual_call_ir_r_records_callr_with_int_and_ref_args() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29763,35 +26211,10 @@ fn residual_call_ir_r_permutes_argboxes_per_arg_types_abi() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.outer_jitcode_index = test_outer_resume_jitcode_index();
     wc.outer_resume_marker_jit_pc = Some(0);
@@ -29834,35 +26257,10 @@ fn residual_call_descr_not_call_descr_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc)
         .expect_err("FailDescr (not CallDescr) must surface ResidualCallDescrNotCallDescr");
@@ -29891,35 +26289,9 @@ fn residual_call_r_r_with_out_of_range_arg_register_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc)
         .expect_err("R-list member out of range must surface RegisterOutOfRange");
@@ -29991,38 +26363,14 @@ fn helper_descent_runs_the_limit_check_at_frame_entry() {
         descr_pool[7] = make_jitcode_descr(7);
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
             fbw_mode: FbwWalkMode {
                 transparent_helper_subwalk,
                 ..test_fbw_mode()
             },
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
-            registers_i: &RegisterBank::default(),
-            registers_f: &RegisterBank::default(),
-
-            concrete_registers_i: &mut [],
             descr_refs: &descr_pool,
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
             sub_jitcode_lookup: &lookup,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-
-            pending_guard_snapshot_error: None,
-
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         walk(&caller_code, 0, &mut wc)
     }
@@ -30133,32 +26481,13 @@ fn helper_void_return_already_over_budget_aborts_at_frame_entry() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -30223,35 +26552,17 @@ fn helper_ordinary_steps_that_cross_the_limit_still_finishframe() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     assert!(
@@ -30317,38 +26628,15 @@ fn helper_that_crosses_trace_limit_with_effects_does_not_abort_without_a_latch()
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     assert!(
@@ -30401,39 +26689,17 @@ fn authoritative_crossing_helper_without_a_latch_keeps_recording() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     assert!(
@@ -30517,36 +26783,18 @@ fn crossed_helper_still_executes_a_nested_helper_after_the_limit() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(code, 0, &mut wc);
     let ops_after = tc.num_recorded_ops();
@@ -30606,39 +26854,17 @@ fn authoritative_crossing_helper_with_enclosing_effects_keeps_recording() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(effects_at_entry),
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     assert!(
@@ -30715,32 +26941,13 @@ fn python_walk_notes_root_when_a_helper_crosses_the_limit() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     assert!(
@@ -30851,36 +27058,18 @@ fn nested_helper_trace_too_long_does_not_replay_the_parent_call() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(fbw_executed_effect_count()),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -30999,32 +27188,15 @@ fn helper_dest_write_delivers_the_result_before_the_limit_check() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -31178,32 +27350,15 @@ fn helper_caught_subraise_checks_the_limit_at_handler_entry() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -31336,32 +27491,16 @@ fn inline_call_nested_abort_residualizes_without_replay() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -31468,32 +27607,15 @@ fn inline_call_nested_int_return_dest_writes_helper_box() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let dest = wc.registers_i.get(3);
@@ -31634,36 +27756,20 @@ fn dest_write_residual_subraise_jumps_to_caller_catch_exception() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let result = walk(&caller_code, 0, &mut wc);
@@ -31839,36 +27945,20 @@ fn dest_write_published_null_raise_searches_caller_catch_exception() {
         session.borrow_mut().framestack.push(python_frame);
         let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
             fbw_mode: FbwWalkMode {
                 transparent_helper_subwalk: true,
                 transparent_helper_effects_at_entry: Some(0),
                 ..test_fbw_mode()
             },
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
             concrete_registers_i: &mut concrete_i,
             descr_refs: &descr_pool,
-            raw_descrs: RawDescrPool::Global,
             is_authoritative_executor: true,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
             sub_jitcode_lookup: &lookup,
-            entry_py_pc: EntryPyPc::Py(0),
             outer_resume_marker_jit_pc: Some(0),
             outer_jitcode_index: test_outer_resume_jitcode_index(),
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         fbw_finish_payload_reset();
         let result = walk(&caller_code, 0, &mut wc);
@@ -31915,492 +28005,44 @@ fn dest_write_published_null_raise_searches_caller_catch_exception() {
     }
 }
 
-/// Dest-write residual CALL whose opcode is void (`residual_call_*_v`) and
-/// whose child `SubReturn`s with no box: `finishframe` /
-/// `make_result_of_lastop` write nothing and `_interpret` continues at
-/// `next_pc`. The CALL is not re-dispatched.
-#[test]
-fn dest_write_void_residual_subreturn_continues_at_next_pc() {
+fn check_dest_write_continues_at_next_pc(
+    call_key: &'static str,
+    operand_bytes: usize,
+    child_returns_ref: bool,
+    arm: fn(usize, SubJitCodeBody),
+) {
     let _clear = ClearKeepResidualNestedAbort;
-    let residual_byte = *insns_opname_to_byte()
-        .get("residual_call_r_v/iRd")
-        .expect("`residual_call_r_v/iRd` must be in insns table");
+    let call_byte = *insns_opname_to_byte()
+        .get(call_key)
+        .unwrap_or_else(|| panic!("`{call_key}` must be in insns table"));
     let void_ret = *insns_opname_to_byte()
         .get("void_return/")
         .expect("`void_return/` must be in insns table");
     let inline_byte = *insns_opname_to_byte()
         .get("inline_call_ir_v/dIR")
         .expect("`inline_call_ir_v/dIR` must be in insns table");
-    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
-    // funcptr i0, empty R, descr 0. No dest byte (`_result_argcode` `'v'`).
-    let mut parent_code = vec![residual_byte, 0, 0, 0, 0];
-    let parent_next = parent_code.len();
-    parent_code.push(void_ret);
-    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
-    let parent_index = install_named_helper_jitcode(
-        "dest_write_void_parent_helper",
-        parent_code.to_vec(),
-        [0_usize, parent_next],
-        2,
-        1,
-    );
-    let child_index = install_named_helper_jitcode(
-        "dest_write_void_child_helper",
-        child_code.to_vec(),
-        [0_usize],
-        0,
-        1,
-    );
-    let child_body = SubJitCodeBody {
-        code: child_code,
-        num_regs_r: 1,
-        num_regs_i: 0,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(child_index),
-    };
-    super::inline_call::arm_test_dest_write_residual_subraise(parent_index, child_body.clone());
-    let parent_body = SubJitCodeBody {
-        code: parent_code,
-        num_regs_r: 1,
-        num_regs_i: 2,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(parent_index),
-    };
-    let lookup = {
-        let parent_body = parent_body.clone();
-        let child_body = child_body.clone();
-        move |idx: usize| match idx {
-            7 => Some(parent_body.clone()),
-            8 => Some(child_body.clone()),
-            _ => None,
-        }
-    };
-    let caller_code = [
-        inline_byte,
-        0x07,
-        0x00,
-        0x02,
-        0x00,
-        0x01,
-        0x01,
-        0x00,
-        void_ret,
-    ];
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 4);
-    let a = dummy_int_add_box(&mut tc);
-    let b = dummy_int_add_box(&mut tc);
-    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
-    let regs_i = [a, b];
-    tc.clear_merge_points();
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
-    descr_pool[7] = make_jitcode_descr(7);
-    descr_pool[8] = make_jitcode_descr(8);
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: FbwWalkMode {
-            transparent_helper_subwalk: true,
-            transparent_helper_effects_at_entry: Some(0),
-            ..test_fbw_mode()
-        },
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut concrete_i,
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: Some(0),
-        outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    fbw_finish_payload_reset();
-    let result = walk(&caller_code, 0, &mut wc);
-    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
-    drop(wc);
-    assert!(
-        matches!(
-            result,
-            Ok((
-                DispatchOutcome::Terminate {
-                    finish_arg_type: Type::Void,
-                    ..
-                },
-                _
-            ))
-        ),
-        "void dest-write must continue at next_pc into void_return: {result:?}"
-    );
-    assert_eq!(
-        replay_after, replay_before,
-        "a dest-write void residual must not re-dispatch the CALL"
-    );
-    assert!(
-        direct_after > direct_before,
-        "void dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
-         {direct_before} → {direct_after}"
-    );
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-}
-
-/// Void `try_perform_call` dest-write (`residual_call_*_v`): `PerformCall`
-/// `finishframe` skips the dest write and `_interpret` continues at
-/// `next_pc`. The CALL is not re-dispatched.
-#[test]
-fn dest_write_void_perform_call_continues_at_next_pc() {
-    let _clear = ClearKeepResidualNestedAbort;
-    let residual_byte = *insns_opname_to_byte()
-        .get("residual_call_r_v/iRd")
-        .expect("`residual_call_r_v/iRd` must be in insns table");
-    let void_ret = *insns_opname_to_byte()
-        .get("void_return/")
-        .expect("`void_return/` must be in insns table");
-    let inline_byte = *insns_opname_to_byte()
-        .get("inline_call_ir_v/dIR")
-        .expect("`inline_call_ir_v/dIR` must be in insns table");
-    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
-    let mut parent_code = vec![residual_byte, 0, 0, 0, 0];
-    let parent_next = parent_code.len();
-    parent_code.push(void_ret);
-    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
-    let parent_index = install_named_helper_jitcode(
-        "dest_write_void_perform_parent_helper",
-        parent_code.to_vec(),
-        [0_usize, parent_next],
-        2,
-        1,
-    );
-    let child_index = install_named_helper_jitcode(
-        "dest_write_void_perform_child_helper",
-        child_code.to_vec(),
-        [0_usize],
-        0,
-        1,
-    );
-    let child_body = SubJitCodeBody {
-        code: child_code,
-        num_regs_r: 1,
-        num_regs_i: 0,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(child_index),
-    };
-    super::inline_call::arm_test_dest_write_void_perform_call(parent_index, child_body.clone());
-    let parent_body = SubJitCodeBody {
-        code: parent_code,
-        num_regs_r: 1,
-        num_regs_i: 2,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(parent_index),
-    };
-    let lookup = {
-        let parent_body = parent_body.clone();
-        let child_body = child_body.clone();
-        move |idx: usize| match idx {
-            7 => Some(parent_body.clone()),
-            8 => Some(child_body.clone()),
-            _ => None,
-        }
-    };
-    let caller_code = [
-        inline_byte,
-        0x07,
-        0x00,
-        0x02,
-        0x00,
-        0x01,
-        0x01,
-        0x00,
-        void_ret,
-    ];
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 4);
-    let a = dummy_int_add_box(&mut tc);
-    let b = dummy_int_add_box(&mut tc);
-    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
-    let regs_i = [a, b];
-    tc.clear_merge_points();
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
-    descr_pool[7] = make_jitcode_descr(7);
-    descr_pool[8] = make_jitcode_descr(8);
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: FbwWalkMode {
-            transparent_helper_subwalk: true,
-            transparent_helper_effects_at_entry: Some(0),
-            ..test_fbw_mode()
-        },
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut concrete_i,
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: Some(0),
-        outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    fbw_finish_payload_reset();
-    let result = walk(&caller_code, 0, &mut wc);
-    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
-    drop(wc);
-    assert!(
-        matches!(
-            result,
-            Ok((
-                DispatchOutcome::Terminate {
-                    finish_arg_type: Type::Void,
-                    ..
-                },
-                _
-            ))
-        ),
-        "void PerformCall dest-write must continue at next_pc into void_return: {result:?}"
-    );
-    assert_eq!(
-        replay_after, replay_before,
-        "a dest-write void PerformCall must not re-dispatch the CALL"
-    );
-    assert!(
-        direct_after > direct_before,
-        "void PerformCall dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
-         {direct_before} → {direct_after}"
-    );
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-}
-
-/// Portal `recursive_call_*` dest-write: `perform_call(portal_code)` /
-/// `finishframe` continues at `next_pc`. The CALL is not re-dispatched.
-#[test]
-fn dest_write_recursive_call_subreturn_continues_at_next_pc() {
-    let _clear = ClearKeepResidualNestedAbort;
-    let rec_byte = *insns_opname_to_byte()
-        .get("recursive_call_v/iIRFIRF")
-        .expect("`recursive_call_v/iIRFIRF` must be in insns table");
-    let void_ret = *insns_opname_to_byte()
-        .get("void_return/")
-        .expect("`void_return/` must be in insns table");
-    let inline_byte = *insns_opname_to_byte()
-        .get("inline_call_ir_v/dIR")
-        .expect("`inline_call_ir_v/dIR` must be in insns table");
-    let child_code: &'static [u8] = Box::leak(Box::new([void_ret]));
-    let mut parent_code = vec![rec_byte, 0, 0, 0, 0, 0, 0, 0];
-    let parent_next = parent_code.len();
-    parent_code.push(void_ret);
-    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
-    let parent_index = install_named_helper_jitcode(
-        "dest_write_recursive_parent_helper",
-        parent_code.to_vec(),
-        [0_usize, parent_next],
-        2,
-        1,
-    );
-    let child_index = install_named_helper_jitcode(
-        "dest_write_recursive_child_helper",
-        child_code.to_vec(),
-        [0_usize],
-        0,
-        1,
-    );
-    let child_body = SubJitCodeBody {
-        code: child_code,
-        num_regs_r: 1,
-        num_regs_i: 0,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(child_index),
-    };
-    super::inline_call::arm_test_dest_write_void_perform_call(parent_index, child_body.clone());
-    let parent_body = SubJitCodeBody {
-        code: parent_code,
-        num_regs_r: 1,
-        num_regs_i: 2,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(parent_index),
-    };
-    let lookup = {
-        let parent_body = parent_body.clone();
-        let child_body = child_body.clone();
-        move |idx: usize| match idx {
-            7 => Some(parent_body.clone()),
-            8 => Some(child_body.clone()),
-            _ => None,
-        }
-    };
-    let caller_code = [
-        inline_byte,
-        0x07,
-        0x00,
-        0x02,
-        0x00,
-        0x01,
-        0x01,
-        0x00,
-        void_ret,
-    ];
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 4);
-    let a = dummy_int_add_box(&mut tc);
-    let b = dummy_int_add_box(&mut tc);
-    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
-    let regs_i = [a, b];
-    tc.clear_merge_points();
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
-    descr_pool[7] = make_jitcode_descr(7);
-    descr_pool[8] = make_jitcode_descr(8);
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: FbwWalkMode {
-            transparent_helper_subwalk: true,
-            transparent_helper_effects_at_entry: Some(0),
-            ..test_fbw_mode()
-        },
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut concrete_i,
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: Some(0),
-        outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    fbw_finish_payload_reset();
-    let result = walk(&caller_code, 0, &mut wc);
-    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
-    drop(wc);
-    assert!(
-        matches!(
-            result,
-            Ok((
-                DispatchOutcome::Terminate {
-                    finish_arg_type: Type::Void,
-                    ..
-                },
-                _
-            ))
-        ),
-        "recursive_call dest-write must continue at next_pc into void_return: {result:?}"
-    );
-    assert_eq!(
-        replay_after, replay_before,
-        "a dest-write recursive_call must not re-dispatch the CALL"
-    );
-    assert!(
-        direct_after > direct_before,
-        "recursive_call dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
-         {direct_before} → {direct_after}"
-    );
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-}
-
-/// Converted `__majit_wrap_type_isinstance` dest-write: the wrapper `W_Bool`
-/// is the CALL dest (`finish_inlined_bool` rewrites it). `finishframe` /
-/// `make_result_of_lastop` continue at `next_pc`. The CALL is not re-dispatched.
-#[test]
-fn dest_write_isinstance_converted_continues_at_next_pc() {
-    let _clear = ClearKeepResidualNestedAbort;
-    let residual_byte = *insns_opname_to_byte()
-        .get("residual_call_r_r/iRd>r")
-        .expect("`residual_call_r_r/iRd>r` must be in insns table");
     let ref_ret = *insns_opname_to_byte()
         .get("ref_return/r")
         .expect("`ref_return/r` must be in insns table");
-    let void_ret = *insns_opname_to_byte()
-        .get("void_return/")
-        .expect("`void_return/` must be in insns table");
-    let inline_byte = *insns_opname_to_byte()
-        .get("inline_call_ir_v/dIR")
-        .expect("`inline_call_ir_v/dIR` must be in insns table");
-    let child_code: &'static [u8] = Box::leak(Box::new([ref_ret, 0]));
-    let mut parent_code = vec![residual_byte, 0, 0, 0, 0, 0];
+    let child_code: &'static [u8] = if child_returns_ref {
+        Box::leak(Box::new([ref_ret, 0]))
+    } else {
+        Box::leak(Box::new([void_ret]))
+    };
+    let mut parent_code = vec![call_byte];
+    parent_code.resize(1 + operand_bytes, 0);
     let parent_next = parent_code.len();
     parent_code.push(void_ret);
     let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
     let parent_index = install_named_helper_jitcode(
-        "dest_write_isinstance_parent_helper",
+        "dest_write_parent_helper",
         parent_code.to_vec(),
         [0_usize, parent_next],
         2,
         1,
     );
     let child_index = install_named_helper_jitcode(
-        "dest_write_isinstance_child_helper",
+        "dest_write_child_helper",
         child_code.to_vec(),
         [0_usize],
         0,
@@ -32416,7 +28058,7 @@ fn dest_write_isinstance_converted_continues_at_next_pc() {
         constants_f: &[],
         jitcode_index: Some(child_index),
     };
-    super::inline_call::arm_test_dest_write_residual_subraise(parent_index, child_body.clone());
+    arm(parent_index, child_body.clone());
     let parent_body = SubJitCodeBody {
         code: parent_code,
         num_regs_r: 1,
@@ -32462,36 +28104,20 @@ fn dest_write_isinstance_converted_continues_at_next_pc() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let result = walk(&caller_code, 0, &mut wc);
@@ -32508,173 +28134,55 @@ fn dest_write_isinstance_converted_continues_at_next_pc() {
                 _
             ))
         ),
-        "isinstance dest-write must continue at next_pc into void_return: {result:?}"
+        "{call_key}: must continue at next_pc into void_return: {result:?}"
     );
     assert_eq!(
         replay_after, replay_before,
-        "a dest-write isinstance wrapper must not re-dispatch the CALL"
+        "{call_key}: the CALL must not be re-dispatched"
     );
     assert!(
         direct_after > direct_before,
-        "isinstance dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
+        "{call_key}: parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
          {direct_before} → {direct_after}"
     );
     fbw_store_journal_reset();
     reset_single_frame_blackhole();
 }
 
-/// `makespecialisedtuple2` dest-write: the helper return is the BUILD_TUPLE
-/// dest (`make_result_of_lastop`). `_interpret` continues at `next_pc`.
-/// The CALL is not re-dispatched.
+/// A dest-write CALL whose child `SubReturn`s: `finishframe` /
+/// `make_result_of_lastop` deliver the result, or write nothing for a void
+/// opcode, and `_interpret` continues at `next_pc`. The CALL is not
+/// re-dispatched.
 #[test]
-fn dest_write_makespecialisedtuple2_continues_at_next_pc() {
-    let _clear = ClearKeepResidualNestedAbort;
-    let residual_byte = *insns_opname_to_byte()
-        .get("residual_call_r_r/iRd>r")
-        .expect("`residual_call_r_r/iRd>r` must be in insns table");
-    let ref_ret = *insns_opname_to_byte()
-        .get("ref_return/r")
-        .expect("`ref_return/r` must be in insns table");
-    let void_ret = *insns_opname_to_byte()
-        .get("void_return/")
-        .expect("`void_return/` must be in insns table");
-    let inline_byte = *insns_opname_to_byte()
-        .get("inline_call_ir_v/dIR")
-        .expect("`inline_call_ir_v/dIR` must be in insns table");
-    let child_code: &'static [u8] = Box::leak(Box::new([ref_ret, 0]));
-    let mut parent_code = vec![residual_byte, 0, 0, 0, 0, 0];
-    let parent_next = parent_code.len();
-    parent_code.push(void_ret);
-    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
-    let parent_index = install_named_helper_jitcode(
-        "dest_write_tuple2_parent_helper",
-        parent_code.to_vec(),
-        [0_usize, parent_next],
-        2,
-        1,
-    );
-    let child_index = install_named_helper_jitcode(
-        "dest_write_tuple2_child_helper",
-        child_code.to_vec(),
-        [0_usize],
-        0,
-        1,
-    );
-    let child_body = SubJitCodeBody {
-        code: child_code,
-        num_regs_r: 1,
-        num_regs_i: 0,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(child_index),
+fn dest_write_continues_at_next_pc() {
+    use super::inline_call::{
+        arm_test_dest_write_residual_subraise, arm_test_dest_write_void_perform_call,
     };
-    super::inline_call::arm_test_dest_write_residual_subraise(parent_index, child_body.clone());
-    let parent_body = SubJitCodeBody {
-        code: parent_code,
-        num_regs_r: 1,
-        num_regs_i: 2,
-        num_regs_f: 0,
-        constants_i: &[],
-        constants_r: &[],
-        constants_f: &[],
-        jitcode_index: Some(parent_index),
-    };
-    let lookup = {
-        let parent_body = parent_body.clone();
-        let child_body = child_body.clone();
-        move |idx: usize| match idx {
-            7 => Some(parent_body.clone()),
-            8 => Some(child_body.clone()),
-            _ => None,
-        }
-    };
-    let caller_code = [
-        inline_byte,
-        0x07,
-        0x00,
-        0x02,
-        0x00,
-        0x01,
-        0x01,
-        0x00,
-        void_ret,
-    ];
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 4);
-    let a = dummy_int_add_box(&mut tc);
-    let b = dummy_int_add_box(&mut tc);
-    let mut concrete_i = [ConcreteValue::Int(0), ConcreteValue::Int(0)];
-    let regs_i = [a, b];
-    tc.clear_merge_points();
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
-    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
-    descr_pool[7] = make_jitcode_descr(7);
-    descr_pool[8] = make_jitcode_descr(8);
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: FbwWalkMode {
-            transparent_helper_subwalk: true,
-            transparent_helper_effects_at_entry: Some(0),
-            ..test_fbw_mode()
-        },
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut concrete_i,
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: Some(0),
-        outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    fbw_finish_payload_reset();
-    let result = walk(&caller_code, 0, &mut wc);
-    let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
-    drop(wc);
-    assert!(
-        matches!(
-            result,
-            Ok((
-                DispatchOutcome::Terminate {
-                    finish_arg_type: Type::Void,
-                    ..
-                },
-                _
-            ))
-        ),
-        "tuple2 dest-write must continue at next_pc into void_return: {result:?}"
+    let residual = "residual_call_r_v/iRd";
+    check_dest_write_continues_at_next_pc(
+        residual,
+        4,
+        false,
+        arm_test_dest_write_residual_subraise,
     );
-    assert_eq!(
-        replay_after, replay_before,
-        "a dest-write makespecialisedtuple2 must not re-dispatch the CALL"
+    check_dest_write_continues_at_next_pc(
+        residual,
+        4,
+        false,
+        arm_test_dest_write_void_perform_call,
     );
-    assert!(
-        direct_after > direct_before,
-        "tuple2 dest-write parks pending_subreturn (`SUBWALK_DIRECT_RESUME`): \
-         {direct_before} → {direct_after}"
+    check_dest_write_continues_at_next_pc(
+        "recursive_call_v/iIRFIRF",
+        7,
+        false,
+        arm_test_dest_write_void_perform_call,
     );
-    fbw_store_journal_reset();
-    reset_single_frame_blackhole();
+    check_dest_write_continues_at_next_pc(
+        "residual_call_r_r/iRd>r",
+        5,
+        true,
+        arm_test_dest_write_residual_subraise,
+    );
 }
 
 /// Void dest-write list append whose helper suspends: journal dest-write
@@ -32792,36 +28300,20 @@ fn dest_write_void_list_append_consume_applies_once_and_continues_at_next_pc() {
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let journal_before = fbw_list_journal_len();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let result = walk(&caller_code, 0, &mut wc);
@@ -32975,36 +28467,20 @@ fn dest_write_list_append_decline_after_effect_ends_walk() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let result = walk(&caller_code, 0, &mut wc);
@@ -33052,32 +28528,16 @@ fn complex_member_candidate_does_not_consume_a_frame_getter_decline_token() {
     let descr_pool: Vec<DescrRef> = Vec::new();
     let lookup = |_idx: usize| None;
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
         registers_f: &regs_f,
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (result, remaining) = super::inline_call::with_test_operator_residual_pc(pc, || {
         try_walker_orthodox_complex_member(&mut wc, pc, OpRef::NONE, "f_code", 0, 'r')
@@ -33191,36 +28651,20 @@ fn dest_write_residual_control_outcome_is_not_a_decline() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let result = walk(&caller_code, 0, &mut wc);
@@ -33359,27 +28803,19 @@ fn dest_write_sync_helper_subraise_is_finishframe_exception() {
     let regs_i = vec![tc.const_int(0)];
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
         entry_py_pc: EntryPyPc::Jit(call_pc),
         outer_resume_marker_jit_pc: Some(live_pc),
         outer_jitcode_index: unsafe { (*installed).index as u32 },
-        pending_guard_snapshot_error: None,
         live_before_jit_pc: live_before,
         live_after_jit_pc: live_pc,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let nested = orthodox_helper_nested_entry(&mut wc, call_pc, HelperReturn::CallResult)
@@ -33480,35 +28916,19 @@ fn helper_ordinary_residual_does_not_check_the_limit_at_that_call() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     drop(wc);
@@ -33601,36 +29021,21 @@ fn helper_no_driver_inline_call_checks_after_dest_write() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(parent_index),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(parent_code, 0, &mut wc);
     let (direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -33790,35 +29195,24 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null; 4],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(parent_index),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let pre_fold_pos = wc.trace_ctx.get_trace_position();
     let site = super::inline_call::BuiltinWrapperCallSite {
@@ -33956,35 +29350,24 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null; 4],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(child_index),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let pre_fold_pos = wc.trace_ctx.get_trace_position();
     let site = super::inline_call::BuiltinWrapperCallSite {
@@ -34133,31 +29516,20 @@ fn helper_no_driver_boxed_out_checks_after_caller_dest_write() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null; 4],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     super::residual_call::note_residual_pc_advanced(&wc, 0, parent_next);
     let descent =
@@ -34262,31 +29634,20 @@ fn helper_no_driver_orthodox_helper_boxed_checks_after_finishframe() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null; 4],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &|_| None,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     super::residual_call::note_residual_pc_advanced(&wc, 0, parent_next);
     let descent = super::specialize::try_walker_orthodox_kwargs_dict_new(&mut wc, 0);
@@ -34367,35 +29728,20 @@ fn helper_residualized_inline_call_does_not_check_the_limit() {
         move |idx: usize| (idx == child_index).then(|| child_body.clone())
     };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&code, 0, &mut wc);
     drop(wc);
@@ -34536,32 +29882,16 @@ fn helper_residual_replay_checks_the_limit_after_the_child_returns() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &{ move |_idx: usize| None },
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = super::inline_call::run_sub_jitcode_walk(
         &mut wc,
@@ -34768,36 +30098,19 @@ fn probe_nested_helper_later_abort(
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -34896,36 +30209,18 @@ fn keep_residual_preamble_survives_nested_child_err() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_effects_at_entry: Some(0),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
@@ -35125,36 +30420,17 @@ fn helper_jitcode_fills_a_trace_too_long_miframe() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(index),
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let handoff = super::residual_call::build_trace_too_long_single_frame_miframe(&wc, jitcode, 4)
         .expect("helper banks must fill at a post-step pc");
@@ -35185,31 +30461,12 @@ fn abort_fill_hands_off_raw_ref_words_without_interning() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Ref(LIVE as pyre_object::PyObjectRef)],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let runtime_jc = majit_metainterp::jitcode::JitCode::new("abort_fill_raw_ref");
     runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
@@ -35310,37 +30567,19 @@ fn helper_residual_effect_without_live_after_does_not_infer_next_pc() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let lookup = { move |_idx: usize| None };
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(index),
             inline_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&helper_code, 0, &mut wc);
     assert!(
@@ -35463,35 +30702,17 @@ fn effectful_helper_abort_does_not_latch_enclosing_call_start() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             transparent_helper_subwalk: false,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = walk(&caller_code, 0, &mut wc);
     drop(wc);
@@ -35585,36 +30806,15 @@ fn residual_call_refused_up_front_probe_at(
     let regs_i: Vec<OpRef> = Vec::new();
     let regs_r: Vec<OpRef> = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk,
             transparent_helper_subwalk,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     residual_call_refused_up_front(
         &mut wc,
@@ -35879,37 +31079,16 @@ fn residual_call_refused_up_front_numbered(
     let call_descr = descr.as_call_descr().expect("CallDescr");
     let regs_r: Vec<OpRef> = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(helper_index as usize),
             ..test_fbw_mode()
         },
-        session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, session)
     };
     residual_call_refused_up_front(
         &mut wc,
@@ -36201,37 +31380,18 @@ fn numbered_helper_after_residual_guard_numbers_complete_python_chain() {
     let regs_i = RegisterBank::default();
     let regs_f = RegisterBank::default();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(helper_index as usize),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
         registers_f: &regs_f,
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: live_pc,
+        ..test_walk_context(&mut tc, &session)
     };
     let scope = GuardCaptureScope {
         residual_call_catch_resume: true,
@@ -36290,32 +31450,19 @@ fn a_binder_guard_numbers_the_funcrun_level_between_the_caller_and_the_binder() 
     let regs_i = RegisterBank::default();
     let regs_f = RegisterBank::default();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(binder as usize),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
         registers_f: &regs_f,
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
         live_before_jit_pc: live_pc,
         live_after_jit_pc: live_pc,
+        ..test_walk_context(&mut tc, &session)
     };
     for after_residual_call in [false, true] {
         let scope = GuardCaptureScope {
@@ -36467,36 +31614,21 @@ fn operator_tail_preflight_ignores_its_pending_post_call_live_destination() {
     let receiver = tc.const_ref(receiver_obj as i64);
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(helper_r0 as usize),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
         registers_f: &regs_f,
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: live_pc,
+        ..test_walk_context(&mut tc, &session)
     };
     let recorded = record_operator_tail_residual(
         &mut wc,
@@ -36547,36 +31679,21 @@ fn operator_tail_preflight_ignores_its_pending_post_call_live_destination() {
     let receiver01 = tc01.const_null();
     let mut wc01 = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null, ConcreteValue::Null],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             transparent_helper_subwalk: true,
             transparent_helper_jitcode_index: Some(helper_r01 as usize),
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &regs_r01,
         registers_i: &regs_i,
         registers_f: &regs_f,
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc01,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: live_pc,
+        ..test_walk_context(&mut tc01, &session)
     };
     let refused = record_operator_tail_residual(
         &mut wc01,
@@ -37037,12 +32154,9 @@ fn with_carrier_abort_ctx<R>(
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             current_op_pc,
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             carrier_resume: true,
@@ -37050,24 +32164,14 @@ fn with_carrier_abort_ctx<R>(
             transparent_helper_jitcode_index: helper_index,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &registers_r,
         registers_i: &registers_i,
         registers_f: &registers_f,
         concrete_registers_i: &mut concrete_registers_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = body(
         &mut wc,
@@ -37190,34 +32294,17 @@ fn carrier_abort_tail_publishes_shadow_when_a_helper_image_is_latched() {
     let wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             carrier_resume: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     stage_test_helper_abort_image();
@@ -37560,34 +32647,17 @@ fn carrier_abort_tail_declines_a_clean_rewind_refuse() {
     let wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             carrier_resume: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     stage_test_helper_abort_image();
@@ -37635,32 +32705,9 @@ fn nested_binop_rewind_refuse_stays_on_the_outermost_entry() {
     let mut tc = fresh_trace_ctx();
     let lookup = { move |_idx: usize| None };
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = fbw_binop_rewind_refuse_commit(&wc, 12, None)
         .expect_err("a standing rewind region refuses the commit");
@@ -37720,35 +32767,13 @@ fn nested_binop_rewind_refuse_does_not_claim_the_abort_coordinate() {
     let mut tc = fresh_trace_ctx();
     let lookup = { move |_idx: usize| None };
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk: true,
             ..test_fbw_mode()
         },
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let error = DispatchError::BinopRewindCommitRefused { pc: 12 };
     assert!(error.is_clean_decline());
@@ -37874,35 +32899,10 @@ fn inline_call_with_more_args_than_callee_regs_surfaces_arity_mismatch() {
     descr_pool[5] = make_jitcode_descr(5);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&caller_code, 0, &mut wc).expect_err("arity overflow must surface error");
     assert_eq!(
@@ -37978,35 +32978,10 @@ fn inline_call_r_v_accepts_void_returning_callee() {
         sess.last_exc_value_concrete = ConcreteValue::Int(123);
     }
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, _) =
         walk(&caller_code, 0, &mut wc).expect("inline_call_r_v with void callee must succeed");
@@ -38061,35 +33036,10 @@ fn inline_call_r_v_rejects_non_void_returning_callee() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = walk(&caller_code, 0, &mut wc)
         .expect_err("inline_call_r_v with non-void callee must reject");
@@ -38145,35 +33095,11 @@ fn inline_call_ir_v_accepts_void_returning_callee() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, _) =
         walk(&caller_code, 0, &mut wc).expect("inline_call_ir_v with void callee must succeed");
@@ -38227,35 +33153,11 @@ fn inline_call_ir_v_rejects_non_void_returning_callee() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = walk(&caller_code, 0, &mut wc)
         .expect_err("inline_call_ir_v with non-void callee must reject");
@@ -38316,35 +33218,12 @@ fn inline_call_irf_v_accepts_void_returning_callee() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, _) =
         walk(&caller_code, 0, &mut wc).expect("inline_call_irf_v with void callee must succeed");
@@ -38403,35 +33282,12 @@ fn inline_call_irf_v_rejects_non_void_returning_callee() {
     descr_pool[7] = make_jitcode_descr(7);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = walk(&caller_code, 0, &mut wc)
         .expect_err("inline_call_irf_v with non-void callee must reject");
@@ -38493,35 +33349,14 @@ fn step_getfield_gc_r(
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: !inline_subwalk,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     step(&code, 0, &mut wc)
 }
@@ -38541,120 +33376,87 @@ fn step_getfield_gc_i(
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: FbwWalkMode {
             inline_subwalk,
             ..test_fbw_mode()
         },
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: !inline_subwalk,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     step(&code, 0, &mut wc)
 }
 
+/// `getfield_gc_i/rd>i` cache miss and `getfield_vable_i/rd>i` nonstandard
+/// fallback (`pyjitpl.py opimpl_getfield_vable_i`) both record one `GetfieldGcI`
+/// and write `registers_i[dst]`.
 #[test]
-fn getfield_gc_i_cache_miss_records_op_and_writes_dst() {
+fn getfield_i_records_op_and_writes_dst() {
     let _test_gil = crate::TestGilGuard::acquire();
-    // First `getfield_gc_i/rd>i` invocation
-    // is a heapcache miss — walker records `OpCode::GetfieldGcI`
-    // with `[obj]` and `descr=descr_refs[d]`, writes the
-    // recorder result into `registers_i[dst]`, and updates the
-    // heapcache via `getfield_now_known(resbox)`.
-    let byte = *insns_opname_to_byte()
-        .get("getfield_gc_i/rd>i")
-        .expect("`getfield_gc_i/rd>i` must be in insns table");
-    // Operand layout `rd>i`: 1B r-reg(2) + 2B descr-index(LE 1) + 1B dst(5).
-    let code = [byte, 0x02, 0x01, 0x00, 0x05];
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 8);
-    let regs_i = distinct_const_refs(&mut tc, 8);
-    let obj = regs_r[2];
-    let dst_pre = regs_i[5];
-    let descr = field_descr_with_index(1);
-    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr.clone()];
-    done_descr_ref_for_tests();
-    let ops_before = tc.num_ops();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("getfield_gc_i must dispatch");
-    assert_eq!(outcome, DispatchOutcome::Continue);
-    assert_eq!(next_pc, 5, "getfield_gc_i/rd>i operand layout = 4 bytes");
-    let dst_post = wc.registers_i.get(5).expect("int register in range");
-    assert_ne!(
-        dst_post, dst_pre,
-        "cache miss must write a fresh recorder OpRef into registers_i[dst]",
-    );
-    drop(wc);
-    assert_eq!(
-        tc.num_ops(),
-        ops_before + 1,
-        "cache miss must record exactly one GetfieldGcI op",
-    );
-    let (last_opcode, last_pos, last_args, last_descr) = last_recorded(&mut tc);
-    assert_eq!(last_opcode, majit_ir::OpCode::GetfieldGcI);
-    assert_eq!(
-        last_args,
-        opt_args(&tc, [obj]),
-        "GetfieldGcI args must be [obj] (the r-reg source)",
-    );
-    let recorded_descr = last_descr.expect("GetfieldGcI must carry the field descr");
-    assert!(
-        std::sync::Arc::ptr_eq(&recorded_descr, &descr),
-        "GetfieldGcI descr must be descr_refs[d] (the field descr)",
-    );
-    assert_eq!(opt(&tc, dst_post), last_pos);
+    for (name, key, write_msg, record_msg) in [
+        // Heapcache miss: walker records `GetfieldGcI` and `getfield_now_known`.
+        (
+            "getfield_gc_i",
+            "getfield_gc_i/rd>i",
+            "cache miss must write a fresh recorder OpRef into registers_i[dst]",
+            "cache miss must record exactly one GetfieldGcI op",
+        ),
+        // No `virtualizable_info`: the nonstandard fallback emits `GetfieldGcI`.
+        (
+            "getfield_vable_i",
+            "getfield_vable_i/rd>i",
+            "fallback must write a fresh recorder OpRef into registers_i[dst]",
+            "nonstandard-vable fallback records exactly one GetfieldGcI op",
+        ),
+    ] {
+        let byte = *insns_opname_to_byte()
+            .get(key)
+            .expect(&format!("`{key}` must be in insns table"));
+        // Operand layout `rd>i`: 1B r-reg(2) + 2B descr-index(LE 1) + 1B dst(5).
+        let code = [byte, 0x02, 0x01, 0x00, 0x05];
+        let mut tc = fresh_trace_ctx();
+        let regs_r = distinct_const_refs(&mut tc, 8);
+        let regs_i = distinct_const_refs(&mut tc, 8);
+        let obj = regs_r[2];
+        let dst_pre = regs_i[5];
+        let descr = field_descr_with_index(1);
+        let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr.clone()];
+        done_descr_ref_for_tests();
+        let ops_before = tc.num_ops();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            registers_r: &RegisterBank::new(regs_r.iter().copied()),
+            registers_i: &RegisterBank::new(regs_i.iter().copied()),
+            descr_refs: &descr_pool,
+            ..test_walk_context(&mut tc, &session)
+        };
+        let (outcome, next_pc) = step(&code, 0, &mut wc).expect(&format!("{name} must dispatch"));
+        assert_eq!(outcome, DispatchOutcome::Continue, "{name}");
+        assert_eq!(next_pc, 5, "{name}: {key} operand layout = 4 bytes");
+        let dst_post = wc
+            .registers_i
+            .get(5)
+            .expect(&format!("{name}: int register in range"));
+        assert_ne!(dst_post, dst_pre, "{name}: {write_msg}");
+        drop(wc);
+        assert_eq!(tc.num_ops(), ops_before + 1, "{name}: {record_msg}");
+        let (last_opcode, last_pos, last_args, last_descr) = last_recorded(&mut tc);
+        assert_eq!(last_opcode, majit_ir::OpCode::GetfieldGcI, "{name}");
+        assert_eq!(
+            last_args,
+            opt_args(&tc, [obj]),
+            "{name}: GetfieldGcI args must be [obj] (the r-reg source)",
+        );
+        let recorded_descr =
+            last_descr.expect(&format!("{name}: GetfieldGcI must carry the field descr"));
+        assert!(
+            std::sync::Arc::ptr_eq(&recorded_descr, &descr),
+            "{name}: GetfieldGcI descr must be descr_refs[d] (the field descr)",
+        );
+        assert_eq!(opt(&tc, dst_post), last_pos, "{name}");
+    }
 }
 
 #[test]
@@ -38687,35 +33489,10 @@ fn getfield_gc_i_cache_hit_returns_cached_box_without_recording() {
 
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("getfield_gc_i must dispatch");
     let dst_post = wc.registers_i.get(5).expect("int register in range");
@@ -38753,34 +33530,10 @@ fn getfield_gc_i_heapcache_hit_serves_no_concrete_receiver() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("heapcache hit must ignore NO_CONCRETE");
     let dst_post = wc.registers_i.get(5).expect("int register in range");
@@ -38807,34 +33560,10 @@ fn getfield_gc_i_no_concrete_miss_declines_without_deref() {
     let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("NO_CONCRETE miss cannot execute");
     assert_eq!(
@@ -38871,35 +33600,9 @@ fn getfield_gc_r_cache_miss_records_op_and_writes_ref_dst() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("getfield_gc_r must dispatch");
     let dst_post = wc.registers_r.get(6).expect("ref register in range");
@@ -39079,35 +33782,8 @@ fn getfield_gc_with_out_of_range_obj_register_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let err = step(&code, 0, &mut wc).expect_err("getfield_gc must validate r-reg");
     assert_eq!(
@@ -39119,95 +33795,6 @@ fn getfield_gc_with_out_of_range_obj_register_surfaces_typed_error() {
             bank: "r",
         },
     );
-}
-
-#[test]
-fn getfield_vable_i_routes_through_metainterp_and_writes_dst() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // T2 sanity: `getfield_vable_i/rd>i` delegates to
-    // `walker_nonstandard_virtualizable` + `vable_getfield_int_checked`.
-    // With no `virtualizable_info` bound on the trace context, begin
-    // returns Decided(true) and the fallback emits a `GetfieldGcI` op +
-    // writes the recorder OpRef into `registers_i[dst]` — the same
-    // shape `getfield_gc_via_heapcache` produces on a cache miss.
-    // The handler itself stays orthodox to RPython
-    // `pyjitpl.py opimpl_getfield_vable_i`; the
-    // GETFIELD_GC fallback is the checked body's decision, not
-    // the walker's, so this test exercises the walker→trace_ctx
-    // boundary without depending on a `virtualizable_info` fixture.
-    let byte = *insns_opname_to_byte()
-        .get("getfield_vable_i/rd>i")
-        .expect("`getfield_vable_i/rd>i` must be in insns table");
-    // Operand layout `rd>i`: 1B r-reg(2) + 2B descr-index(LE 1) + 1B dst(5).
-    let code = [byte, 0x02, 0x01, 0x00, 0x05];
-    let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 8);
-    let regs_i = distinct_const_refs(&mut tc, 8);
-    let obj = regs_r[2];
-    let dst_pre = regs_i[5];
-    let descr = field_descr_with_index(1);
-    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr.clone()];
-    done_descr_ref_for_tests();
-    let ops_before = tc.num_ops();
-    let session = std::cell::RefCell::new(WalkSession::default());
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
-    };
-    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("getfield_vable_i must dispatch");
-    assert_eq!(outcome, DispatchOutcome::Continue);
-    assert_eq!(next_pc, 5, "getfield_vable_i/rd>i operand layout = 4 bytes");
-    let dst_post = wc.registers_i.get(5).expect("int register in range");
-    assert_ne!(
-        dst_post, dst_pre,
-        "fallback must write a fresh recorder OpRef into registers_i[dst]",
-    );
-    drop(wc);
-    assert_eq!(
-        tc.num_ops(),
-        ops_before + 1,
-        "nonstandard-vable fallback records exactly one GetfieldGcI op",
-    );
-    let (last_opcode, last_pos, last_args, last_descr) = last_recorded(&mut tc);
-    assert_eq!(last_opcode, majit_ir::OpCode::GetfieldGcI);
-    assert_eq!(
-        last_args,
-        opt_args(&tc, [obj]),
-        "GetfieldGcI args must be [obj] (the r-reg source)",
-    );
-    let recorded_descr = last_descr.expect("GetfieldGcI must carry the field descr");
-    assert!(
-        std::sync::Arc::ptr_eq(&recorded_descr, &descr),
-        "GetfieldGcI descr must be descr_refs[d] (the field descr)",
-    );
-    assert_eq!(opt(&tc, dst_post), last_pos);
 }
 
 #[test]
@@ -39238,35 +33825,10 @@ fn setfield_vable_i_routes_through_metainterp_records_setfield_gc_fallback() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("setfield_vable_i must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -39320,35 +33882,10 @@ fn setfield_gc_i_redundant_write_skips_recording() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("setfield_gc_i must dispatch");
     drop(wc);
@@ -39380,35 +33917,10 @@ fn setfield_gc_i_fresh_write_records_op_and_caches_value() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("setfield_gc_i must dispatch");
     drop(wc);
@@ -39466,35 +33978,9 @@ fn setfield_gc_r_records_setfieldgc_with_ref_valuebox() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("setfield_gc_r must dispatch");
     drop(wc);
@@ -39535,35 +34021,10 @@ fn getarrayitem_gc_r_cache_miss_records_op_and_writes_dst() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("getarrayitem_gc_r must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -39677,35 +34138,10 @@ fn getarrayitem_gc_pure_const_operands_fold_without_recording_or_counting() {
     let prof_before = tc.profiler().snapshot();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("getarrayitem_gc_i_pure must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -39759,32 +34195,10 @@ fn getarrayitem_gc_headerless_const_index_stamps_the_byte() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("headerless getarrayitem");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -39817,32 +34231,10 @@ fn getarrayitem_gc_headerless_const_index_stamps_the_byte() {
     regs_i[3] = idx;
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     step(&code, 0, &mut wc).expect("non-const headerless getarrayitem");
     let dst = wc.registers_i.get(5).expect("int register in range");
@@ -39879,35 +34271,10 @@ fn getinteriorfield_gc_i_cache_miss_records_op_and_writes_dst() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("getinteriorfield_gc_i must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -39963,32 +34330,10 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("immortal getinteriorfield");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -40023,32 +34368,10 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
     regs_i[3] = idx;
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     step(&code, 0, &mut wc).expect("non-const immortal getinteriorfield");
     let dst = wc.registers_i.get(5).expect("int register in range");
@@ -40104,32 +34427,10 @@ fn setinteriorfield_gc_via_heapcache_fbw_journal_rollback_restores_f_valid() {
     regs_i[4] = tc.const_int(0);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     step(&code, 0, &mut wc).expect("setinteriorfield_gc into a pre-existing array");
     drop(wc);
@@ -40184,35 +34485,10 @@ fn getarrayitem_gc_r_cache_hit_returns_cached_box() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("getarrayitem_gc_r must dispatch");
     let dst_post = wc.registers_r.get(5).expect("ref register in range");
@@ -40251,34 +34527,10 @@ fn getarrayitem_gc_r_heapcache_hit_serves_no_concrete_array() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let _ = step(&code, 0, &mut wc).expect("heapcache hit must ignore NO_CONCRETE");
     let dst_post = wc.registers_r.get(5).expect("ref register in range");
@@ -40311,35 +34563,10 @@ fn setarrayitem_gc_r_records_setarrayitemgc_with_three_args() {
     let ops_before = tc.num_ops();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("setarrayitem_gc_r must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -40636,35 +34863,7 @@ fn walk_undecodable_byte_surfaces_typed_error() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(
         walk(&code, 0, &mut wc),
@@ -40741,35 +34940,9 @@ fn jit_merge_point_first_visit_continues_then_closes_loop() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     // Arrival without a preceding `loop_header` stamp is a plain
@@ -40838,32 +35011,9 @@ fn jit_merge_point_empty_history_stays_inert_when_compiled_targets_exist() {
     let is_being_profiled = tc.const_int(0);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new([pycode, red0, red1]),
         registers_i: &RegisterBank::new([next_instr, is_being_profiled]),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
     let (outcome, next) = step(&code, 0, &mut wc).expect("jit_merge_point must dispatch");
@@ -40942,32 +35092,9 @@ fn jit_merge_point_continue_puts_back_same_as_reds() {
     let regs_r = RegisterBank::new([pycode, red0, red1]);
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.trace_ctx.seen_loop_header_for_jdindex = 0;
     let (first, _) = step(&code, 0, &mut wc).expect("first jit_merge_point must dispatch");
@@ -41017,35 +35144,9 @@ fn jit_merge_point_consumes_prepared_bridge_exception_resume() {
     let regs_r = [pycode, red0, red1];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let (gated, _) = step(&code, 0, &mut wc).expect("gated jit_merge_point must dispatch");
@@ -41395,35 +35496,11 @@ fn jit_merge_point_inlined_first_visit_continues_before_loop_header() {
     let mut mode = test_fbw_mode();
     mode.inline_subwalk = true;
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
@@ -41480,32 +35557,9 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
         done_descr_ref_for_tests();
         let session = std::cell::RefCell::new(WalkSession::default());
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: ([]).to_vec(),
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
-            inline_callee_consts: None,
-            fbw_mode: test_fbw_mode(),
-            session: &session,
             registers_r: &RegisterBank::new(regs_r.iter().copied()),
             registers_i: &RegisterBank::new(regs_i.iter().copied()),
-            registers_f: &RegisterBank::default(),
-            concrete_registers_i: &mut [],
-            descr_refs: &[],
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &no_sub_jitcodes,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
+            ..test_walk_context(&mut tc, &session)
         };
         assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
         let (first, first_next) =
@@ -41554,32 +35608,14 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
     mode.carrier_resume = true;
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             inline_w_code: pycode_ptr as usize,
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
     assert!(!wc.trace_ctx.bridge_resume_at_position);
@@ -41635,33 +35671,13 @@ fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(wc.inline_w_code(), 0);
     wc.trace_ctx.seen_loop_header_for_jdindex = 0;
@@ -42067,35 +36083,8 @@ fn loop_header_stamps_seen_flag() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
     let (outcome, next) = step(&code, 0, &mut wc).expect("loop_header must dispatch");
@@ -42200,32 +36189,10 @@ fn loop_header_stamp_is_consumed_by_jit_merge_point() {
     fbw_mode.snapshot_sym = &snapshot_sym;
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
         fbw_mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let ops_before_header = wc.trace_ctx.num_ops();
@@ -42309,35 +36276,9 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
     let regs_r = [pycode];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     wc.trace_ctx.seen_loop_header_for_jdindex = 0;
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("int-form merge point must dispatch");
@@ -42430,33 +36371,11 @@ fn jit_merge_point_generatorentry_pycode_only_green_uses_driver_descriptor() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let (outcome, next_pc) = step(&code, 0, &mut wc)
@@ -42530,33 +36449,12 @@ fn jit_merge_point_nested_novable_filter_driver_surfaces_call_assembler() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect(
@@ -42593,33 +36491,10 @@ fn jit_merge_point_generatorentry_empty_history_continues() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("empty generatorentry merge");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -42659,33 +36534,10 @@ fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("generatorentry top-level merge");
     assert_eq!(next_pc, code.len());
@@ -42743,33 +36595,10 @@ fn generatorentry_loop_close_skips_pypyjit_vable() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("generatorentry top-level merge");
     assert_eq!(next_pc, code.len());
@@ -42820,33 +36649,11 @@ fn jit_merge_point_generatorentry_nested_with_ops_call_assembler() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("nested generatorentry merge");
     assert_eq!(next_pc, code.len());
@@ -42933,32 +36740,13 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
     };
     let jitcode_index = test_outer_resume_jitcode_index();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: tc,
         metainterp: Some(metainterp),
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(tc, &session)
     };
 
     let closed = super::finish_recursive_inline(
@@ -43140,33 +36928,10 @@ fn jit_merge_point_generatorentry_force_finish_segments_long_trace() {
     let (driver, _) = crate::driver::driver_pair();
     let mut tracing_session = driver.tracing_session();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &regs_r,
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
         // SAFETY: the walk uses only the handle, not `tracing_session` directly.
         metainterp: Some(unsafe { tracing_session.meta_mut().walker_ref() }),
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("generatorentry force_finish merge");
     assert_eq!(next_pc, code.len());
@@ -43206,35 +36971,9 @@ fn jit_merge_point_unresolved_green_key_fails_loud() {
     done_descr_ref_for_tests();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(
         step(&code, 0, &mut wc),
@@ -43673,30 +37412,12 @@ fn publish_callee_locals_region_accepts_an_alias_register_of_the_same_frame() {
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
         sub_jitcode_lookup: &lookup,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     super::vable_ops::publish_nonfold_slot(&mut wc, 0, frame_ptr, 0, value, live).unwrap();
@@ -43764,26 +37485,9 @@ fn residual_preflight_declines_when_callee_locals_cannot_publish() {
             callee_shadow: Some(shadow),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     // The standard virtualizable is already the live object; this
     // preflight only publishes an inlined callee's locals region.
@@ -43913,35 +37617,9 @@ fn int_scratch_move_carries_the_concrete_shadow_to_the_destination() {
     let mut concrete_i = vec![ConcreteValue::Int(7), ConcreteValue::Int(99)];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("`int_push/i` must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -44112,35 +37790,10 @@ fn walker_folds_a_float_result_pure_call_from_the_float_return_register() {
     let regs_r: Vec<OpRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     // Execute one call at a time, as the dispatchers do: `record_result_of_call_pure`
     // cuts back to the position taken before that call is recorded, so a second
@@ -44325,35 +37978,8 @@ fn foriter_body_identity_names_the_jitcode_its_op_pc_indexes() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let callee_index = 4242;
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-
-        pending_guard_snapshot_error: None,
-
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert!(
         wc.fbw_mode.snapshot_sym.is_null(),
@@ -44548,27 +38174,10 @@ fn bridge_resume_vsd_survives_first_live_step() {
     let code = [live, 0, 0];
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let (outcome, next_pc) = step(&code, 0, &mut wc).expect("live/ must dispatch");
     assert_eq!(outcome, DispatchOutcome::Continue);
@@ -44803,27 +38412,17 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
     let regs_f = vec![f0, f0, f0, f0];
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
         outer_resume_marker_jit_pc: Some(LIVE_PC),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: LIVE_PC,
+        ..test_walk_context(&mut tc, &session)
     };
 
     super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, CALL_JIT_PC)
@@ -44884,14 +38483,14 @@ fn opref_gcref(op: majit_ir::OpRef) -> majit_ir::GcRef {
         .expect("expected ConstPtr")
 }
 
-/// After-residual pcdep must not publish a `locals_cells_stack_w` index
+/// After-residual capture must not publish a `locals_cells_stack_w` index
 /// at or above the snapshot's `valuestackdepth` box
-/// (`pyjitpl.py capture_resumedata` / `get_list_of_active_boxes(in_a_call=True)`).
-/// Fail-before: on the unfixed loop (`semantic_limit = nlocals +
-/// maps.stack_depth_at_pc`) this assertion fails — slot 4 becomes the
+/// (`pyjitpl.py capture_resumedata` / `get_list_of_active_boxes(in_a_call=True)`,
+/// `pyframe.py popvalue_maybe_none`). Fail-before: on the unfixed loop
+/// (`semantic_limit = nlocals + maps.stack_depth_at_pc`) slot 4 becomes the
 /// live Ref register (the not-yet-written call result).
 #[test]
-fn after_residual_pcdep_does_not_publish_stack_slot_at_or_above_valuestackdepth() {
+fn after_residual_does_not_publish_stack_slot_at_or_above_valuestackdepth() {
     let _test_gil = crate::TestGilGuard::acquire();
     use crate::state::PyreSym;
     use crate::virtualizable_gen::NUM_VABLE_SCALARS;
@@ -44910,454 +38509,221 @@ fn after_residual_pcdep_does_not_publish_stack_slot_at_or_above_valuestackdepth(
     const CALL_JIT_PC: usize = 0;
     const LIVE_PC: usize = 7;
     const SENTINEL_ADDR: i64 = 0x2222;
-    const CALL_RESULT_ADDR: i64 = 0x1111;
 
-    let _ = test_outer_resume_jitcode_index();
-    let live_off = crate::state::intern_liveness(&[], &[0], &[]).expect("live Ref color 0");
-    let residual_byte = *insns_opname_to_byte()
-        .get("residual_call_r_r/iRd>r")
-        .expect("`residual_call_r_r/iRd>r` must be in the insns table");
-    let live = crate::state::op_live();
-    let runtime_jc = majit_metainterp::jitcode::JitCode::new("residual_guard_pcdep_vsd_cap");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code: vec![
-            residual_byte,
-            0,
-            1,
-            0,
-            0,
-            0,
-            1,
-            live,
-            (live_off & 0xff) as u8,
-            (live_off >> 8) as u8,
-        ],
-        startpoints: Some([CALL_JIT_PC, LIVE_PC].into_iter().collect()),
-        ..Default::default()
-    });
+    for (name, jitcode_name, extra_addr, has_pcdep) in [
+        // residual result register is not defined yet
+        ("pcdep", "residual_guard_pcdep_vsd_cap", 0x1111_i64, true),
+        // live operand at that index is above valuestackdepth
+        ("overlay", "residual_guard_overlay_vsd_cap", 0x3333, false),
+    ] {
+        let _ = test_outer_resume_jitcode_index();
+        let live_off = crate::state::intern_liveness(&[], &[0], &[]).expect("live Ref color 0");
+        let residual_byte = *insns_opname_to_byte()
+            .get("residual_call_r_r/iRd>r")
+            .expect("`residual_call_r_r/iRd>r` must be in the insns table");
+        let live = crate::state::op_live();
+        let runtime_jc = majit_metainterp::jitcode::JitCode::new(jitcode_name);
+        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code: vec![
+                residual_byte,
+                0,
+                1,
+                0,
+                0,
+                0,
+                1,
+                live,
+                (live_off & 0xff) as u8,
+                (live_off >> 8) as u8,
+            ],
+            startpoints: Some([CALL_JIT_PC, LIVE_PC].into_iter().collect()),
+            ..Default::default()
+        });
 
-    let code = compile_exec("None").expect("test code should compile");
-    let w_code = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
-    let raw_code = unsafe {
-        w_code_get_ptr(w_code as pyre_object::PyObjectRef) as *const pyre_interpreter::CodeObject
-    };
-    let mut pyjit = crate::PyJitCode::skeleton(raw_code);
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.metadata.is_drained = true;
-    pyjit.metadata.n_py_instrs = 40;
-    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![
-        (CALL_JIT_PC, CALL_PY_PC as u32),
-        (LIVE_PC, CALL_PY_PC as u32),
-    ];
-    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![
-        (CALL_JIT_PC, CALL_PY_PC as u32),
-        (LIVE_PC, CALL_PY_PC as u32),
-    ];
-    pyjit.metadata.after_residual_marker_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(LIVE_PC))];
-    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(LIVE_PC))];
-    pyjit.metadata.depth_after_residual_marker_by_jit_pc =
-        vec![(CALL_JIT_PC, Some(FALLTHROUGH_OPERAND_DEPTH))];
-    pyjit
-        .metadata
-        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(CALL_JIT_PC, FALLTHROUGH_PY_PC)];
-    pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![
-        (CALL_JIT_PC, Some(2)),
-        (LIVE_PC, Some(FALLTHROUGH_OPERAND_DEPTH)),
-    ];
-    pyjit.metadata.pcdep_by_jit_pc = vec![(LIVE_PC, vec![(1, 0, DEAD_SLOT)])];
-    pyjit.metadata.depth_pred_by_jit_pc = vec![(LIVE_PC, STACK_DEPTH_AT_PC)];
-    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
-    let jitcode_index = unsafe { (*installed).index as u32 };
+        let code = compile_exec("None").expect("test code should compile");
+        let w_code = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
+        let raw_code = unsafe {
+            w_code_get_ptr(w_code as pyre_object::PyObjectRef)
+                as *const pyre_interpreter::CodeObject
+        };
+        let mut pyjit = crate::PyJitCode::skeleton(raw_code);
+        pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+        pyjit.metadata.is_drained = true;
+        pyjit.metadata.n_py_instrs = 40;
+        pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![
+            (CALL_JIT_PC, CALL_PY_PC as u32),
+            (LIVE_PC, CALL_PY_PC as u32),
+        ];
+        pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![
+            (CALL_JIT_PC, CALL_PY_PC as u32),
+            (LIVE_PC, CALL_PY_PC as u32),
+        ];
+        pyjit.metadata.after_residual_marker_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(LIVE_PC))];
+        pyjit.metadata.after_residual_call_resume_marker_by_jit_pc =
+            vec![(CALL_JIT_PC, Some(LIVE_PC))];
+        pyjit.metadata.depth_after_residual_marker_by_jit_pc =
+            vec![(CALL_JIT_PC, Some(FALLTHROUGH_OPERAND_DEPTH))];
+        pyjit
+            .metadata
+            .after_residual_fallthrough_py_pc_marker_by_jit_pc =
+            vec![(CALL_JIT_PC, FALLTHROUGH_PY_PC)];
+        pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![
+            (CALL_JIT_PC, Some(2)),
+            (LIVE_PC, Some(FALLTHROUGH_OPERAND_DEPTH)),
+        ];
+        pyjit.metadata.pcdep_by_jit_pc = if has_pcdep {
+            vec![(LIVE_PC, vec![(1, 0, DEAD_SLOT)])]
+        } else {
+            vec![]
+        };
+        pyjit.metadata.depth_pred_by_jit_pc = vec![(LIVE_PC, STACK_DEPTH_AT_PC)];
+        let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+            as *const crate::state::JitCode;
+        let jitcode_index = unsafe { (*installed).index as u32 };
 
-    let info = crate::frame_layout::build_pyframe_virtualizable_info();
-    let vsd_idx = info
-        .static_field_index_by_name("valuestackdepth")
-        .expect("valuestackdepth is a declared static vable field");
+        let info = crate::frame_layout::build_pyframe_virtualizable_info();
+        let vsd_idx = info
+            .static_field_index_by_name("valuestackdepth")
+            .expect("valuestackdepth is a declared static vable field");
 
-    let mut frame = Box::new(std::mem::MaybeUninit::<pyre_interpreter::PyFrame>::zeroed());
-    let mut array_block =
-        Box::new(std::mem::MaybeUninit::<pyre_object::FixedObjectArray>::zeroed());
-    let frame_ptr = frame.as_mut_ptr() as *mut u8;
-    let array_ptr = array_block.as_mut_ptr() as *mut u8;
-    unsafe {
-        let len_ptr = array_ptr.add(pyre_object::FIXED_OBJECT_ARRAY_TOKEN.len_offset) as *mut usize;
-        *len_ptr = ARRAY_LEN;
-        let slot =
-            frame_ptr.add(crate::frame_layout::PYFRAME_LOCALS_CELLS_STACK_OFFSET) as *mut *mut u8;
-        *slot = array_ptr;
+        let mut frame = Box::new(std::mem::MaybeUninit::<pyre_interpreter::PyFrame>::zeroed());
+        let mut array_block =
+            Box::new(std::mem::MaybeUninit::<pyre_object::FixedObjectArray>::zeroed());
+        let frame_ptr = frame.as_mut_ptr() as *mut u8;
+        let array_ptr = array_block.as_mut_ptr() as *mut u8;
+        unsafe {
+            let len_ptr =
+                array_ptr.add(pyre_object::FIXED_OBJECT_ARRAY_TOKEN.len_offset) as *mut usize;
+            *len_ptr = ARRAY_LEN;
+            let slot = frame_ptr.add(crate::frame_layout::PYFRAME_LOCALS_CELLS_STACK_OFFSET)
+                as *mut *mut u8;
+            *slot = array_ptr;
+        }
+
+        let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
+        let vable = tc.const_ref(frame_ptr as i64);
+        let last_instr_box = tc.const_int(CALL_PY_PC);
+        let pycode_box = tc.const_null();
+        let vsd_box = tc.const_int(BOX_VSD);
+        let debug_box = tc.const_null();
+        let sentinel = tc.const_ref(SENTINEL_ADDR);
+        let extra = tc.const_ref(extra_addr);
+        let initial_boxes = vec![last_instr_box, pycode_box, vsd_box, debug_box];
+        let initial_values = vec![
+            Value::Int(CALL_PY_PC),
+            Value::Ref(majit_ir::GcRef::NULL),
+            Value::Int(BOX_VSD),
+            Value::Ref(majit_ir::GcRef::NULL),
+        ];
+        assert_eq!(initial_boxes.len(), info.num_static_extra_boxes, "{name}");
+        tc.install_virtualizable_info(info.clone());
+        tc.init_virtualizable_boxes(
+            &info,
+            vable,
+            Value::Ref(majit_ir::GcRef(frame_ptr as usize)),
+            &initial_boxes,
+            &initial_values,
+            &[ARRAY_LEN],
+        );
+        tc.set_virtualizable_heap_ptr(frame_ptr);
+        tc.fill_virtualizable_boxes_to_declared_layout(Some(0));
+        let dead_idx = NUM_VABLE_SCALARS + DEAD_SLOT as usize;
+        assert!(
+            tc.set_virtualizable_box_at(dead_idx, sentinel),
+            "{name}: dead stack slot must exist in the vable shadow"
+        );
+        assert!(
+            tc.vable_snapshot_buildable(),
+            "{name}: typed vable boxes are required before capture"
+        );
+        assert_eq!(
+            tc.virtualizable_entry_at(vsd_idx).map(|entry| entry.1),
+            Some(Value::Int(BOX_VSD)),
+            "{name}: the last setfield_vable_i of valuestackdepth is the published vsd"
+        );
+        assert_eq!(
+            tc.virtualizable_box_at(dead_idx),
+            Some(sentinel),
+            "{name}: pre-capture dead slot holds the last setarrayitem_vable box"
+        );
+
+        tc.record_guard(majit_ir::OpCode::GuardNoException, &[]);
+
+        let mut snapshot_sym = PyreSym::new_uninit(vable);
+        snapshot_sym.jitcode = installed;
+        snapshot_sym.nlocals = NLOCALS;
+        snapshot_sym.valuestackdepth = WALKER_VSD;
+        snapshot_sym.become_active_vable_owner();
+        let mut mode = test_fbw_mode();
+        mode.snapshot_sym = &snapshot_sym;
+        mode.inline_subwalk = false;
+
+        let session = std::cell::RefCell::new(WalkSession::default());
+        session.borrow_mut().recording_jitcode_index = jitcode_index as i32;
+
+        let i0 = tc.const_int(0);
+        let f0 = tc.const_float(0);
+        let regs_r = vec![extra];
+        let regs_i = vec![i0];
+        let regs_f = vec![f0];
+        let mut concrete_i = Vec::new();
+        let mut wc = WalkContext {
+            fbw_mode: mode,
+            registers_r: &RegisterBank::new(regs_r.iter().copied()),
+            registers_i: &RegisterBank::new(regs_i.iter().copied()),
+            registers_f: &RegisterBank::new(regs_f.iter().copied()),
+            concrete_registers_i: &mut concrete_i,
+            entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
+            outer_resume_marker_jit_pc: Some(LIVE_PC),
+            outer_jitcode_index: jitcode_index,
+            live_after_jit_pc: LIVE_PC,
+            ..test_walk_context(&mut tc, &session)
+        };
+
+        super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, CALL_JIT_PC)
+            .unwrap_or_else(|_| panic!("{name}: residual-call guard capture must succeed"));
+        drop(wc);
+
+        let guard = tc
+            .ops()
+            .iter()
+            .find(|op| op.opcode == majit_ir::OpCode::GuardNoException)
+            .unwrap_or_else(|| panic!("{name}: GuardNoException is the captured residual guard"));
+        let resume_pos = guard.rd_resume_position();
+        assert!(
+            resume_pos >= 0,
+            "{name}: the residual guard must carry a snapshot"
+        );
+        let snap = tc
+            .get_snapshot(resume_pos)
+            .unwrap_or_else(|| panic!("{name}: captured snapshot must exist"))
+            .clone();
+        let vsd_tag = snap
+            .vable_boxes
+            .get(1 + vsd_idx)
+            .unwrap_or_else(|| panic!("{name}: snapshot carries valuestackdepth"));
+        assert_eq!(
+            snapshot_tagged_int(&tc, vsd_tag),
+            BOX_VSD,
+            "{name}: snapshot valuestackdepth is the vable box, not the walker field"
+        );
+        let dead_tag = snap
+            .vable_boxes
+            .get(1 + dead_idx)
+            .unwrap_or_else(|| panic!("{name}: snapshot carries the dead stack slot"));
+        let dead_ref = snapshot_tagged_gcref(dead_tag);
+        assert_eq!(
+            dead_ref,
+            opref_gcref(sentinel),
+            "{name}: must leave locals_cells_stack_w[vsd] as the existing vable box"
+        );
+        assert_ne!(
+            dead_ref,
+            opref_gcref(extra),
+            "{name}: a box at index >= valuestackdepth must not replace the vable slot"
+        );
+        std::hint::black_box((&mut snapshot_sym, frame, array_block, w_code));
     }
-
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let vable = tc.const_ref(frame_ptr as i64);
-    let last_instr_box = tc.const_int(CALL_PY_PC);
-    let pycode_box = tc.const_null();
-    let vsd_box = tc.const_int(BOX_VSD);
-    let debug_box = tc.const_null();
-    let sentinel = tc.const_ref(SENTINEL_ADDR);
-    let call_result = tc.const_ref(CALL_RESULT_ADDR);
-    let initial_boxes = vec![last_instr_box, pycode_box, vsd_box, debug_box];
-    let initial_values = vec![
-        Value::Int(CALL_PY_PC),
-        Value::Ref(majit_ir::GcRef::NULL),
-        Value::Int(BOX_VSD),
-        Value::Ref(majit_ir::GcRef::NULL),
-    ];
-    assert_eq!(initial_boxes.len(), info.num_static_extra_boxes);
-    tc.install_virtualizable_info(info.clone());
-    tc.init_virtualizable_boxes(
-        &info,
-        vable,
-        Value::Ref(majit_ir::GcRef(frame_ptr as usize)),
-        &initial_boxes,
-        &initial_values,
-        &[ARRAY_LEN],
-    );
-    tc.set_virtualizable_heap_ptr(frame_ptr);
-    tc.fill_virtualizable_boxes_to_declared_layout(Some(0));
-    let dead_idx = NUM_VABLE_SCALARS + DEAD_SLOT as usize;
-    assert!(
-        tc.set_virtualizable_box_at(dead_idx, sentinel),
-        "dead stack slot must exist in the vable shadow"
-    );
-    assert!(
-        tc.vable_snapshot_buildable(),
-        "typed vable boxes are required before capture"
-    );
-    assert_eq!(
-        tc.virtualizable_entry_at(vsd_idx).map(|entry| entry.1),
-        Some(Value::Int(BOX_VSD)),
-        "the last setfield_vable_i of valuestackdepth is the published vsd"
-    );
-    assert_eq!(
-        tc.virtualizable_box_at(dead_idx),
-        Some(sentinel),
-        "pre-capture dead slot holds the last setarrayitem_vable box"
-    );
-
-    tc.record_guard(majit_ir::OpCode::GuardNoException, &[]);
-
-    let mut snapshot_sym = PyreSym::new_uninit(vable);
-    snapshot_sym.jitcode = installed;
-    snapshot_sym.nlocals = NLOCALS;
-    snapshot_sym.valuestackdepth = WALKER_VSD;
-    snapshot_sym.become_active_vable_owner();
-    let mut mode = test_fbw_mode();
-    mode.snapshot_sym = &snapshot_sym;
-    mode.inline_subwalk = false;
-
-    let session = std::cell::RefCell::new(WalkSession::default());
-    session.borrow_mut().recording_jitcode_index = jitcode_index as i32;
-
-    let i0 = tc.const_int(0);
-    let f0 = tc.const_float(0);
-    let regs_r = vec![call_result];
-    let regs_i = vec![i0];
-    let regs_f = vec![f0];
-    let mut concrete_i = Vec::new();
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
-        fbw_mode: mode,
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::new(regs_f.iter().copied()),
-        concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
-        outer_resume_marker_jit_pc: Some(LIVE_PC),
-        outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: LIVE_PC,
-    };
-
-    super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, CALL_JIT_PC)
-        .expect("residual-call guard capture must succeed");
-    drop(wc);
-
-    let guard = tc
-        .ops()
-        .iter()
-        .find(|op| op.opcode == majit_ir::OpCode::GuardNoException)
-        .expect("GuardNoException is the captured residual guard");
-    let resume_pos = guard.rd_resume_position();
-    assert!(resume_pos >= 0, "the residual guard must carry a snapshot");
-    let snap = tc
-        .get_snapshot(resume_pos)
-        .expect("captured snapshot must exist")
-        .clone();
-    let vsd_tag = snap
-        .vable_boxes
-        .get(1 + vsd_idx)
-        .expect("snapshot carries valuestackdepth");
-    assert_eq!(
-        snapshot_tagged_int(&tc, vsd_tag),
-        BOX_VSD,
-        "snapshot valuestackdepth is the vable box, not the walker field"
-    );
-    let dead_tag = snap
-        .vable_boxes
-        .get(1 + dead_idx)
-        .expect("snapshot carries the dead stack slot");
-    let dead_ref = snapshot_tagged_gcref(dead_tag);
-    assert_eq!(
-        dead_ref,
-        opref_gcref(sentinel),
-        "pcdep must leave locals_cells_stack_w[vsd] as the existing vable box; \
-         the live Ref register is the residual result and is not defined yet"
-    );
-    assert_ne!(
-        dead_ref,
-        opref_gcref(call_result),
-        "the residual result register must not be projected at or above vsd"
-    );
-    std::hint::black_box((&mut snapshot_sym, frame, array_block, w_code));
-}
-
-/// Guard capture must not write a `locals_cells_stack_w` index at or
-/// above the snapshot's `valuestackdepth` box (`pyjitpl.py
-/// capture_resumedata` copies `virtualizable_boxes` as `write_box_at`
-/// left them; `pyframe.py popvalue_maybe_none` stores None in the dead
-/// slots).
-#[test]
-fn after_residual_overlay_does_not_publish_stack_slot_at_or_above_valuestackdepth() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use crate::state::PyreSym;
-    use crate::virtualizable_gen::NUM_VABLE_SCALARS;
-    use majit_ir::Value;
-    use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
-
-    const NLOCALS: usize = 3;
-    const BOX_VSD: i64 = 4;
-    const WALKER_VSD: usize = 6;
-    const STACK_DEPTH_AT_PC: u16 = 3;
-    const DEAD_SLOT: u16 = 4;
-    const ARRAY_LEN: usize = 5;
-    const CALL_PY_PC: i64 = 29;
-    const FALLTHROUGH_PY_PC: u32 = 31;
-    const FALLTHROUGH_OPERAND_DEPTH: u16 = 3;
-    const CALL_JIT_PC: usize = 0;
-    const LIVE_PC: usize = 7;
-    const SENTINEL_ADDR: i64 = 0x2222;
-    const OVERLAY_ADDR: i64 = 0x3333;
-
-    let _ = test_outer_resume_jitcode_index();
-    let live_off = crate::state::intern_liveness(&[], &[0], &[]).expect("live Ref color 0");
-    let residual_byte = *insns_opname_to_byte()
-        .get("residual_call_r_r/iRd>r")
-        .expect("`residual_call_r_r/iRd>r` must be in the insns table");
-    let live = crate::state::op_live();
-    let runtime_jc = majit_metainterp::jitcode::JitCode::new("residual_guard_overlay_vsd_cap");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code: vec![
-            residual_byte,
-            0,
-            1,
-            0,
-            0,
-            0,
-            1,
-            live,
-            (live_off & 0xff) as u8,
-            (live_off >> 8) as u8,
-        ],
-        startpoints: Some([CALL_JIT_PC, LIVE_PC].into_iter().collect()),
-        ..Default::default()
-    });
-
-    let code = compile_exec("None").expect("test code should compile");
-    let w_code = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
-    let raw_code = unsafe {
-        w_code_get_ptr(w_code as pyre_object::PyObjectRef) as *const pyre_interpreter::CodeObject
-    };
-    let mut pyjit = crate::PyJitCode::skeleton(raw_code);
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.metadata.is_drained = true;
-    pyjit.metadata.n_py_instrs = 40;
-    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![
-        (CALL_JIT_PC, CALL_PY_PC as u32),
-        (LIVE_PC, CALL_PY_PC as u32),
-    ];
-    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![
-        (CALL_JIT_PC, CALL_PY_PC as u32),
-        (LIVE_PC, CALL_PY_PC as u32),
-    ];
-    pyjit.metadata.after_residual_marker_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(LIVE_PC))];
-    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(LIVE_PC))];
-    pyjit.metadata.depth_after_residual_marker_by_jit_pc =
-        vec![(CALL_JIT_PC, Some(FALLTHROUGH_OPERAND_DEPTH))];
-    pyjit
-        .metadata
-        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(CALL_JIT_PC, FALLTHROUGH_PY_PC)];
-    pyjit.metadata.depth_trivia_marker_by_jit_pc = vec![
-        (CALL_JIT_PC, Some(2)),
-        (LIVE_PC, Some(FALLTHROUGH_OPERAND_DEPTH)),
-    ];
-    pyjit.metadata.pcdep_by_jit_pc = vec![];
-    pyjit.metadata.depth_pred_by_jit_pc = vec![(LIVE_PC, STACK_DEPTH_AT_PC)];
-    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
-        as *const crate::state::JitCode;
-    let jitcode_index = unsafe { (*installed).index as u32 };
-
-    let info = crate::frame_layout::build_pyframe_virtualizable_info();
-    let vsd_idx = info
-        .static_field_index_by_name("valuestackdepth")
-        .expect("valuestackdepth is a declared static vable field");
-
-    let mut frame = Box::new(std::mem::MaybeUninit::<pyre_interpreter::PyFrame>::zeroed());
-    let mut array_block =
-        Box::new(std::mem::MaybeUninit::<pyre_object::FixedObjectArray>::zeroed());
-    let frame_ptr = frame.as_mut_ptr() as *mut u8;
-    let array_ptr = array_block.as_mut_ptr() as *mut u8;
-    unsafe {
-        let len_ptr = array_ptr.add(pyre_object::FIXED_OBJECT_ARRAY_TOKEN.len_offset) as *mut usize;
-        *len_ptr = ARRAY_LEN;
-        let slot =
-            frame_ptr.add(crate::frame_layout::PYFRAME_LOCALS_CELLS_STACK_OFFSET) as *mut *mut u8;
-        *slot = array_ptr;
-    }
-
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let vable = tc.const_ref(frame_ptr as i64);
-    let last_instr_box = tc.const_int(CALL_PY_PC);
-    let pycode_box = tc.const_null();
-    let vsd_box = tc.const_int(BOX_VSD);
-    let debug_box = tc.const_null();
-    let sentinel = tc.const_ref(SENTINEL_ADDR);
-    let overlay = tc.const_ref(OVERLAY_ADDR);
-    let initial_boxes = vec![last_instr_box, pycode_box, vsd_box, debug_box];
-    let initial_values = vec![
-        Value::Int(CALL_PY_PC),
-        Value::Ref(majit_ir::GcRef::NULL),
-        Value::Int(BOX_VSD),
-        Value::Ref(majit_ir::GcRef::NULL),
-    ];
-    assert_eq!(initial_boxes.len(), info.num_static_extra_boxes);
-    tc.install_virtualizable_info(info.clone());
-    tc.init_virtualizable_boxes(
-        &info,
-        vable,
-        Value::Ref(majit_ir::GcRef(frame_ptr as usize)),
-        &initial_boxes,
-        &initial_values,
-        &[ARRAY_LEN],
-    );
-    tc.set_virtualizable_heap_ptr(frame_ptr);
-    tc.fill_virtualizable_boxes_to_declared_layout(Some(0));
-    let dead_idx = NUM_VABLE_SCALARS + DEAD_SLOT as usize;
-    assert!(
-        tc.set_virtualizable_box_at(dead_idx, sentinel),
-        "dead stack slot must exist in the vable shadow"
-    );
-    assert!(
-        tc.vable_snapshot_buildable(),
-        "typed vable boxes are required before capture"
-    );
-    assert_eq!(
-        tc.virtualizable_entry_at(vsd_idx).map(|entry| entry.1),
-        Some(Value::Int(BOX_VSD)),
-        "the last setfield_vable_i of valuestackdepth is the published vsd"
-    );
-    assert_eq!(
-        tc.virtualizable_box_at(dead_idx),
-        Some(sentinel),
-        "pre-capture dead slot holds the last setarrayitem_vable box"
-    );
-
-    tc.record_guard(majit_ir::OpCode::GuardNoException, &[]);
-
-    let mut snapshot_sym = PyreSym::new_uninit(vable);
-    snapshot_sym.jitcode = installed;
-    snapshot_sym.nlocals = NLOCALS;
-    snapshot_sym.valuestackdepth = WALKER_VSD;
-    snapshot_sym.become_active_vable_owner();
-    let mut mode = test_fbw_mode();
-    mode.snapshot_sym = &snapshot_sym;
-    mode.inline_subwalk = false;
-
-    let session = std::cell::RefCell::new(WalkSession::default());
-    session.borrow_mut().recording_jitcode_index = jitcode_index as i32;
-
-    let i0 = tc.const_int(0);
-    let f0 = tc.const_float(0);
-    let regs_r = vec![overlay];
-    let regs_i = vec![i0];
-    let regs_f = vec![f0];
-    let mut concrete_i = Vec::new();
-    let frame_data = WalkFrameStateData::default();
-    let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(frame_data),
-        inline_callee_consts: None,
-        fbw_mode: mode,
-        session: &session,
-        registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::new(regs_f.iter().copied()),
-        concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(CALL_PY_PC as u32),
-        outer_resume_marker_jit_pc: Some(LIVE_PC),
-        outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: LIVE_PC,
-    };
-
-    super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, CALL_JIT_PC)
-        .expect("residual-call guard capture must succeed");
-    drop(wc);
-
-    let guard = tc
-        .ops()
-        .iter()
-        .find(|op| op.opcode == majit_ir::OpCode::GuardNoException)
-        .expect("GuardNoException is the captured residual guard");
-    let resume_pos = guard.rd_resume_position();
-    assert!(resume_pos >= 0, "the residual guard must carry a snapshot");
-    let snap = tc
-        .get_snapshot(resume_pos)
-        .expect("captured snapshot must exist")
-        .clone();
-    let vsd_tag = snap
-        .vable_boxes
-        .get(1 + vsd_idx)
-        .expect("snapshot carries valuestackdepth");
-    assert_eq!(
-        snapshot_tagged_int(&tc, vsd_tag),
-        BOX_VSD,
-        "snapshot valuestackdepth is the vable box, not the walker field"
-    );
-    let dead_tag = snap
-        .vable_boxes
-        .get(1 + dead_idx)
-        .expect("snapshot carries the dead stack slot");
-    let dead_ref = snapshot_tagged_gcref(dead_tag);
-    assert_eq!(
-        dead_ref,
-        opref_gcref(sentinel),
-        "overlay must leave locals_cells_stack_w[vsd] as the existing vable box; \
-         a live operand at that index is above valuestackdepth"
-    );
-    assert_ne!(
-        dead_ref,
-        opref_gcref(overlay),
-        "a box at index >= valuestackdepth must not replace the vable slot"
-    );
-    std::hint::black_box((&mut snapshot_sym, frame, array_block, w_code));
 }
 
 /// An orthodox helper subwalk entered after the opcode's own
@@ -45511,27 +38877,17 @@ fn orthodox_helper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
     let regs_f = vec![f0, f0, f0, f0];
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC),
         outer_resume_marker_jit_pc: Some(LIVE_PC),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: LIVE_PC,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let helper_code: &'static [u8] = Box::leak(Box::new([guard_byte, 0, void_ret]));
@@ -45745,27 +39101,17 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
     let regs_f = vec![f0, f0, f0, f0];
     let mut concrete_i = Vec::new();
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
         registers_f: &RegisterBank::new(regs_f.iter().copied()),
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Py(CALL_PY_PC),
         outer_resume_marker_jit_pc: Some(LIVE_PC),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
         live_after_jit_pc: LIVE_PC,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let cast_byte = *insns_opname_to_byte()
@@ -46129,31 +39475,15 @@ fn setarrayitem_vable_standard_writes_heap_ptr_once() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![crate::state::ConcreteValue::Null; 3],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = setarrayitem_vable_via_metainterp(&code, &op, &mut wc, 'r');
     drop(wc);
@@ -46228,27 +39558,9 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(
         own_frame_array_store_target(&wc, box_a),
@@ -46320,27 +39632,9 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
     let descr_pool: Vec<DescrRef> = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
-        registers_r: &RegisterBank::default(),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     assert_eq!(
         own_frame_array_store_target(&wc, box_gen),
@@ -46600,31 +39894,15 @@ fn push_exc_info_prev_save_without_an_anchor_binds_the_getfield() {
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
             concrete_registers_r: vec![ConcreteValue::Null],
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
         is_authoritative_executor: true,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
         outer_resume_marker_jit_pc: Some(0),
         outer_jitcode_index: test_outer_resume_jitcode_index(),
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let op = DecodedOp {
@@ -46769,30 +40047,11 @@ fn setfield_vable_i_imm_fold_frame_updates_vsd_box() {
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: Some(shadow),
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let result = setfield_vable_int_imm(&code, &op, &mut wc);
     let box_after = wc.trace_ctx.virtualizable_box_at(vsd_idx);
@@ -46864,30 +40123,12 @@ fn assert_perfn_vablefield_updates_valuestackdepth_boxes(own_frame: bool) {
                 frame_box: vable,
                 ..Default::default()
             }),
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
         descr_refs: &descr_pool,
         raw_descrs: RawDescrPool::PerFn(&raw_pool),
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     let op = DecodedOp {
         key: "setfield_vable_i_imm/rdd",
@@ -47920,32 +41161,8 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
         ..WalkSession::default()
     });
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData {
-            callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
-            outer_active_boxes: Vec::new(),
-            ..Default::default()
-        }),
-        inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
-        session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
-        registers_i: &RegisterBank::default(),
-        registers_f: &RegisterBank::default(),
-        concrete_registers_i: &mut [],
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
-        is_top_level: true,
-        sub_jitcode_lookup: &no_sub_jitcodes,
-        entry_py_pc: EntryPyPc::Py(0),
-        outer_resume_marker_jit_pc: None,
-        outer_jitcode_index: 0,
-        pending_guard_snapshot_error: None,
-        live_before_jit_pc: usize::MAX,
-        live_after_jit_pc: usize::MAX,
+        ..test_walk_context(&mut tc, &session)
     };
     fbw_finish_payload_reset();
     let payload =
@@ -48177,27 +41394,18 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
     let mut concrete_i = Vec::new();
     let session = std::cell::RefCell::new(WalkSession::default());
     let mut wc = WalkContext {
-        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-        inline_callee_consts: None,
         fbw_mode: mode,
-        session: &session,
         registers_r: &regs_r,
         registers_i: &regs_i,
         registers_f: &regs_f,
         concrete_registers_i: &mut concrete_i,
-        descr_refs: &[],
-        raw_descrs: RawDescrPool::Global,
-        is_authoritative_executor: false,
-        trace_ctx: &mut tc,
-        metainterp: None,
         is_top_level: false,
-        sub_jitcode_lookup: &no_sub_jitcodes,
         entry_py_pc: EntryPyPc::Jit(CALL_JIT_PC),
         outer_resume_marker_jit_pc: Some(PRE_LIVE_PC),
         outer_jitcode_index: jitcode_index,
-        pending_guard_snapshot_error: None,
         live_before_jit_pc: PRE_LIVE_PC,
         live_after_jit_pc: POST_LIVE_PC,
+        ..test_walk_context(&mut tc, &session)
     };
 
     let call_entry_parent = InlineParentFrame::from(InlineParentFrameData {

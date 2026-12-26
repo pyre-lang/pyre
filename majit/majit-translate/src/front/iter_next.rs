@@ -2055,14 +2055,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: container_segments,
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(container_segments),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2073,14 +2066,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".to_string(), "slice".to_string(), "iter".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "iter"]),
                     args: crate::model::call_args(vec![container]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2590,18 +2576,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "some".to_string(),
-                            "container".to_string(),
-                            "make".to_string(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "container", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2612,14 +2587,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".to_string(), "slice".to_string(), "iter".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "iter"]),
                     args: crate::model::call_args(vec![container]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2807,17 +2775,11 @@ mod tests {
     }
 
     fn chars_next_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "str", "iter", "<Impl>", "next"]
+        CallTarget::function_path(
+            ["core", "str", "iter", "<Impl>", "next"]
                 .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| (*s).to_string()),
+        )
     }
 
     /// `while let Some(ch) = s.chars().next()`: the iterator originates from
@@ -2833,14 +2795,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["some".to_string(), "str".to_string(), "make".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "str", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -2851,14 +2806,9 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![crate::runtime_names::shims::UTF8_ITER.to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(vec![
+                        crate::runtime_names::shims::UTF8_ITER.to_string(),
+                    ]),
                     args: crate::model::call_args(vec![s]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3031,14 +2981,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["some".to_string(), "str".to_string(), "make".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "str", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3049,14 +2992,9 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![crate::runtime_names::shims::UTF8_ITER.to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(vec![
+                        crate::runtime_names::shims::UTF8_ITER.to_string(),
+                    ]),
                     args: crate::model::call_args(vec![s]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3218,14 +3156,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["some".to_string(), "str".to_string(), "make".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["some", "str", "make"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3236,14 +3167,9 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![crate::runtime_names::shims::UTF8_ITER.to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(vec![
+                        crate::runtime_names::shims::UTF8_ITER.to_string(),
+                    ]),
                     args: crate::model::call_args(vec![s]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -3364,17 +3290,11 @@ mod tests {
             .push_op_var(
                 right,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: ["core", "option", "Option", "Some"]
+                    target: CallTarget::function_path(
+                        ["core", "option", "Option", "Some"]
                             .iter()
-                            .map(|s| (*s).to_string())
-                            .collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                            .map(|s| (*s).to_string()),
+                    ),
                     args: crate::model::call_args(vec![k]),
                     result_ty: ValueType::Ref(None),
                 },

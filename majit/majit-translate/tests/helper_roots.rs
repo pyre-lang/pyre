@@ -23,14 +23,7 @@ fn helper_roots_compile_their_callees_without_a_portal_or_unrelated_graphs() {
         .push_op_var(
             graph.startblock,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: callee.segments.clone(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: majit_translate::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(callee.segments.clone()),
                 args: Vec::new(),
                 result_ty: ValueType::Int,
             },

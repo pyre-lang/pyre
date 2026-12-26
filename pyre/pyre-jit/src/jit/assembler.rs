@@ -3149,30 +3149,33 @@ mod tests {
         ));
     }
 
+    /// A ref op accepts a word-aligned `ConstRef` and pools it at `num_regs_r + idx`.
     #[test]
-    fn assemble_ref_return_accepts_const_ref() {
+    fn assemble_ref_ops_accept_const_ref() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let mut ssarepr = SSARepr::new("ref_return_const");
-        ssarepr
-            .insns
-            .push(Insn::op("ref_return", vec![Operand::ConstRef(42)]));
-
-        let jitcode = assemble(
-            &mut ssarepr,
-            JitCodeBuilder::default(),
-            Some(NumRegs {
-                ref_: 2,
-                ..NumRegs::default()
-            }),
-        );
-
-        let opcode = *majit_metainterp::jitcode::wellknown_bh_insns()
-            .get("ref_return/r")
-            .expect("ref_return must be registered in wellknown insns");
-        // The constant routes into the ref constant pool; the operand byte
-        // resolves to `num_regs_r + pool_idx` (2 + 0) in the const window.
-        assert_eq!(jitcode.code, vec![opcode, 2]);
-        assert_eq!(jitcode.constants_r, vec![42]);
+        for (label, opname, constant, key) in [
+            ("ref_return_const", "ref_return", 42_i64, "ref_return/r"),
+            // Low bit clear. An odd value is a tagged int (`untag_const_ref_value`).
+            ("raise_const", "raise", 8_i64, "raise/r"),
+        ] {
+            let mut ssarepr = SSARepr::new(label);
+            ssarepr
+                .insns
+                .push(Insn::op(opname, vec![Operand::ConstRef(constant)]));
+            let jitcode = assemble(
+                &mut ssarepr,
+                JitCodeBuilder::default(),
+                Some(NumRegs {
+                    ref_: 2,
+                    ..NumRegs::default()
+                }),
+            );
+            let opcode = *majit_metainterp::jitcode::wellknown_bh_insns()
+                .get(key)
+                .expect(key);
+            assert_eq!(jitcode.code, vec![opcode, 2], "{label}");
+            assert_eq!(jitcode.constants_r, vec![constant], "{label}");
+        }
     }
 
     #[test]
@@ -3198,33 +3201,6 @@ mod tests {
             .get("ref_return/r")
             .expect("ref_return must be registered in wellknown insns");
         assert_eq!(jitcode.code, vec![opcode, 0]);
-    }
-
-    #[test]
-    fn assemble_raise_accepts_const_ref() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let mut ssarepr = SSARepr::new("raise_const");
-        // A `ConstRef` sentinel models a real gcref: word-aligned, low bit
-        // clear. An odd value would read as a tagged int immediate and be
-        // re-realized into a fresh heap box by `untag_const_ref_value`.
-        ssarepr
-            .insns
-            .push(Insn::op("raise", vec![Operand::ConstRef(8)]));
-
-        let jitcode = assemble(
-            &mut ssarepr,
-            JitCodeBuilder::default(),
-            Some(NumRegs {
-                ref_: 2,
-                ..NumRegs::default()
-            }),
-        );
-
-        let opcode = *majit_metainterp::jitcode::wellknown_bh_insns()
-            .get("raise/r")
-            .expect("raise must be registered in wellknown insns");
-        assert_eq!(jitcode.code, vec![opcode, 2]);
-        assert_eq!(jitcode.constants_r, vec![8]);
     }
 
     #[test]

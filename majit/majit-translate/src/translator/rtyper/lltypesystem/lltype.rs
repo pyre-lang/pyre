@@ -7414,9 +7414,8 @@ impl crate::annotator::model::SomeObjectTrait for SomePtr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flowspace::model::{
-        Block, ConstValue, Constant, FunctionGraph, GraphFunc, Variable,
-    };
+    use crate::flowspace::model::{Block, ConstValue, Constant, FunctionGraph, GraphFunc};
+    use crate::test_support::rtyping::typed_var;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -7881,8 +7880,7 @@ mod tests {
     #[test]
     fn functionptr_keeps_graph_on_funcobj() {
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(LowLevelType::Void));
+        let ret = typed_var(LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "f",
             start,
@@ -7907,8 +7905,7 @@ mod tests {
         // yields the graph via `graph_ref()`.
         let ptr = {
             let start = Rc::new(RefCell::new(Block::new(vec![])));
-            let ret = Variable::new();
-            ret.set_concretetype(Some(LowLevelType::Void));
+            let ret = typed_var(LowLevelType::Void);
             let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
                 "owned_after_drop",
                 start,
@@ -7928,8 +7925,7 @@ mod tests {
 
     fn void_funcptr_with_graph(name: &str) -> _ptr {
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(LowLevelType::Void));
+        let ret = typed_var(LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             name,
             start,
@@ -7988,12 +7984,9 @@ mod tests {
             Ok(LowLevelType::Void)
         }
 
-        let a0 = Variable::new();
-        a0.set_concretetype(Some(LowLevelType::Signed));
-        let a1 = Variable::new();
-        a1.set_concretetype(Some(LowLevelType::Bool));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(LowLevelType::Void));
+        let a0 = typed_var(LowLevelType::Signed);
+        let a1 = typed_var(LowLevelType::Bool);
+        let ret = typed_var(LowLevelType::Void);
         let start = Rc::new(RefCell::new(Block::new(vec![
             Hlvalue::Variable(a0),
             Hlvalue::Variable(a1),
@@ -8022,8 +8015,7 @@ mod tests {
     #[test]
     fn getfunctionptr_copies_llfnobjattrs_from_graph_func() {
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(LowLevelType::Void));
+        let ret = typed_var(LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "graph_name",
             start,

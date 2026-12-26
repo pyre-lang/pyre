@@ -955,16 +955,7 @@ mod tests {
     fn a_128_bit_result_type_is_unsupported() {
         let mut g = FunctionGraph::new("wide");
         let entry = g.startblock;
-        g.push_op_var(
-            entry,
-            OpKind::Input {
-                name: "x".into(),
-                ty: ValueType::Int128,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        g.push_op_var(entry, OpKind::input("x", ValueType::Int128), true);
         assert!(contains_unsupported_variable_type(&g, true, true, true));
     }
 
@@ -1009,16 +1000,7 @@ mod tests {
     fn a_singlefloat_is_unsupported_unless_the_cpu_supports_one() {
         let mut g = FunctionGraph::new("narrow_float");
         let entry = g.startblock;
-        g.push_op_var(
-            entry,
-            OpKind::Input {
-                name: "x".into(),
-                ty: ValueType::SingleFloat,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        g.push_op_var(entry, OpKind::input("x", ValueType::SingleFloat), true);
         assert!(contains_unsupported_variable_type(&g, true, true, false));
         assert!(!contains_unsupported_variable_type(&g, true, true, true));
     }
@@ -1049,31 +1031,13 @@ mod tests {
             ValueType::Void,
             ValueType::Ref(None),
         ] {
-            g.push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            );
+            g.push_op_var(entry, OpKind::input("x", ty), true);
         }
         assert!(!contains_unsupported_variable_type(&g, true, true, true));
         assert!(contains_unsupported_variable_type(&g, false, false, false));
 
         let mut ints = FunctionGraph::new("ints");
-        ints.push_op_var(
-            ints.startblock,
-            OpKind::Input {
-                name: "x".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        ints.push_op_var(ints.startblock, OpKind::input("x", ValueType::Int), true);
         assert!(!contains_unsupported_variable_type(
             &ints, false, false, false
         ));
@@ -1087,16 +1051,7 @@ mod tests {
         let mut policy = DefaultJitPolicy::new();
         let mut g = FunctionGraph::new("wide");
         let entry = g.startblock;
-        g.push_op_var(
-            entry,
-            OpKind::Input {
-                name: "x".into(),
-                ty: ValueType::UInt128,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        g.push_op_var(entry, OpKind::input("x", ValueType::UInt128), true);
         assert!(!policy.look_inside_graph(&g));
     }
 
@@ -1115,17 +1070,7 @@ mod tests {
             let mut g = FunctionGraph::new("store_value");
             let entry = g.startblock;
             let input = |g: &mut FunctionGraph, name: &str, ty: ValueType| {
-                g.push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
-                .unwrap()
+                g.push_op_var(entry, OpKind::input(name, ty), true).unwrap()
             };
             let entries = input(&mut g, "entries", ValueType::Ref(None));
             let index = input(&mut g, "i", ValueType::Int);

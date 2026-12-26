@@ -1036,18 +1036,14 @@ mod tests {
     use crate::front::mir::tests::{
         adt_node, fixture_item_meta, ident_path, llbc_with_types, option_adt_node, option_enum,
     };
+    use crate::test_support::mir_json;
 
     fn word() -> u64 {
         crate::layout::target_word_size() as u64
     }
 
     fn empty_generics() -> Value {
-        serde_json::json!({
-            "regions": [],
-            "types": [],
-            "const_generics": [],
-            "trait_refs": []
-        })
+        mir_json::no_generics()
     }
 
     fn cow_shaped_decls() -> Vec<Value> {

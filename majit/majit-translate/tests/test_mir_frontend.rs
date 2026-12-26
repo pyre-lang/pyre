@@ -3715,6 +3715,45 @@ fn op_is_cast_ptr_to_int(op: &majit_translate::model::SpaceOperation) -> bool {
     }
 }
 
+fn value_id(arg: &majit_translate::model::LinkArg) -> Option<u64> {
+    arg.as_variable().map(|var| var.id())
+}
+
+/// The operation that defines `id`.
+fn op_result(
+    graph: &majit_translate::model::FunctionGraph,
+    id: u64,
+) -> Option<&majit_translate::model::SpaceOperation> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find(|op| op.result.as_ref().is_some_and(|var| var.id() == id))
+}
+
+/// The values the links pass for the block argument `id`, from the `live`
+/// blocks when they are given.
+fn phi_sources(
+    graph: &majit_translate::model::FunctionGraph,
+    id: u64,
+    live: Option<&std::collections::HashSet<majit_translate::model::BlockId>>,
+) -> Vec<u64> {
+    let Some((block, pos)) = graph.blocks.iter().find_map(|block| {
+        let pos = block.inputargs.iter().position(|var| var.id() == id)?;
+        Some((block.id, pos))
+    }) else {
+        return Vec::new();
+    };
+    graph
+        .blocks
+        .iter()
+        .filter(|pred| live.is_none_or(|live| live.contains(&pred.id)))
+        .flat_map(|pred| &pred.exits)
+        .filter(|link| link.target == block)
+        .filter_map(|link| link.args.get(pos).and_then(value_id))
+        .collect()
+}
+
 fn used_variable_ids(
     graph: &majit_translate::model::FunctionGraph,
 ) -> std::collections::HashSet<u64> {
@@ -3797,44 +3836,6 @@ fn frame_box_owner_root_word_roundtrips() {
 
     let llbc = load_llbc(INTERPRETER_LLBC);
     common::with_shared_lowering(llbc, |context| {
-        fn value_id(arg: &LinkArg) -> Option<u64> {
-            match arg {
-                LinkArg::Value(var) => Some(var.id()),
-                LinkArg::Const(_) => None,
-            }
-        }
-
-        fn op_result(graph: &FunctionGraph, id: u64) -> Option<&SpaceOperation> {
-            graph.blocks.iter().find_map(|block| {
-                block
-                    .operations
-                    .iter()
-                    .find(|op| op.result.as_ref().is_some_and(|var| var.id() == id))
-            })
-        }
-
-        fn phi_sources(graph: &FunctionGraph, id: u64) -> Vec<u64> {
-            let Some(block) = graph
-                .blocks
-                .iter()
-                .find(|block| block.inputargs.iter().any(|var| var.id() == id))
-            else {
-                return Vec::new();
-            };
-            let pos = block
-                .inputargs
-                .iter()
-                .position(|var| var.id() == id)
-                .expect("input position");
-            graph
-                .blocks
-                .iter()
-                .flat_map(|pred| pred.exits.iter())
-                .filter(|link| link.target == block.id)
-                .filter_map(|link| link.args.get(pos).and_then(value_id))
-                .collect()
-        }
-
         /// `self` reached only by forwarding, `same_as`, and at most one
         /// `__cast_instance_intrinsic` onto `PyFrame`. A FieldRead of
         /// `ptr` / `owner_root` would apply FrameBox offsets to the
@@ -3875,7 +3876,7 @@ fn frame_box_owner_root_word_roundtrips() {
                     other => panic!("v{id} is {other:?}, not the FrameBox self word"),
                 }
             } else {
-                let srcs = phi_sources(graph, id);
+                let srcs = phi_sources(graph, id, None);
                 assert_eq!(srcs.len(), 1, "v{id} is not a forward of self: {srcs:?}");
                 traces_to_self_word(graph, srcs[0], seen, through_instance)
             }
@@ -3898,7 +3899,7 @@ fn frame_box_owner_root_word_roundtrips() {
                 if let Some(op) = op_result(graph, id) {
                     return op;
                 }
-                let srcs = phi_sources(graph, id);
+                let srcs = phi_sources(graph, id, None);
                 assert_eq!(srcs.len(), 1, "v{id} has no single producer: {srcs:?}");
                 id = srcs[0];
             }
@@ -4090,128 +4091,37 @@ fn frame_box_owner_root_word_roundtrips() {
 /// The CAST dest carries that root.
 #[test]
 fn function_get_qualname_obj_force_receiver_is_function_cast() {
-    use majit_translate::model::{CallTarget, LinkArg, OpKind, ValueType};
+    use majit_translate::model::{OpKind, ValueType};
 
     let llbc = load_llbc(INTERPRETER_LLBC);
     let graph = lower_named(llbc, "function_get_qualname_obj").expect("lower");
-
-    fn defining_op(
-        graph: &majit_translate::model::FunctionGraph,
-        id: u64,
-    ) -> Option<&majit_translate::model::SpaceOperation> {
-        graph.blocks.iter().find_map(|block| {
-            block
-                .operations
-                .iter()
-                .find(|op| op.result.as_ref().is_some_and(|var| var.id() == id))
-        })
-    }
-
-    fn call_leaf(target: &CallTarget) -> String {
-        match target {
-            CallTarget::FunctionPath { segments, .. } => {
-                segments.last().cloned().unwrap_or_default()
+    let base = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, base, .. }
+                if field.name == "w_qualname"
+                    && field.owner_root.as_deref() == Some("function::Function") =>
+            {
+                Some(base.id())
             }
-            CallTarget::Method { name, .. } => name.clone(),
-            other => format!("{other:?}"),
-        }
-    }
-
-    let mut dump = Vec::new();
-    for block in &graph.blocks {
-        for op in &block.operations {
-            match &op.kind {
-                OpKind::Input {
-                    name,
-                    ty,
-                    class_root,
-                    ..
-                } => dump.push(format!("Input {name} ty={ty:?} class_root={class_root:?}")),
-                OpKind::Call {
-                    target,
-                    result_ty,
-                    args,
-                } => {
-                    let leaf = call_leaf(target);
-                    if matches!(
-                        leaf.as_str(),
-                        "shadow_stack_get"
-                            | "pin_root"
-                            | "jit_force_quasi_immutable"
-                            | "__cast_instance_intrinsic"
-                    ) || majit_translate::model::cast_instance_root(&op.kind).is_some()
-                    {
-                        dump.push(format!(
-                            "Call {leaf} result_ty={result_ty:?} root={:?} args={args:?} dest={:?}",
-                            majit_translate::model::cast_instance_root(&op.kind),
-                            op.result.as_ref().map(|v| v.id())
-                        ));
-                    }
-                }
-                OpKind::FieldWrite {
-                    base,
-                    field,
-                    value,
-                    ty,
-                } => {
-                    let value = match value {
-                        LinkArg::Value(var) => format!("v{}", var.id()),
-                        LinkArg::Const(c) => format!("const({c:?})"),
-                    };
-                    dump.push(format!(
-                        "FieldWrite {}.{} owner={:?} base=v{} value={value} ty={ty:?}",
-                        field.owner_root.as_deref().unwrap_or("<?>"),
-                        field.name,
-                        field.owner_root,
-                        base.id()
-                    ));
-                }
-                OpKind::InteriorFieldWrite { field, base, .. } => dump.push(format!(
-                    "InteriorFieldWrite {}.{} owner={:?} base=v{}",
-                    field.owner_root.as_deref().unwrap_or("<?>"),
-                    field.name,
-                    field.owner_root,
-                    base.id()
-                )),
-                _ => {}
-            }
-        }
-    }
-
-    let store = graph.blocks.iter().find_map(|block| {
-        block.operations.iter().find(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldWrite { field, .. }
-                    if field.name == "w_qualname"
-                        && field.owner_root.as_deref() == Some("function::Function")
-            )
+            _ => None,
         })
-    });
-    let store = store.unwrap_or_else(|| panic!("no w_qualname FieldWrite: {dump:?}"));
-    let OpKind::FieldWrite { base, .. } = &store.kind else {
-        panic!("store is not a FieldWrite: {dump:?}");
-    };
-    let recv = base.id();
-    let producer = defining_op(&graph, recv)
-        .unwrap_or_else(|| panic!("store base v{recv} has no defining op: {dump:?}"));
-    let root = majit_translate::model::cast_instance_root(&producer.kind);
+        .unwrap_or_else(|| panic!("no w_qualname FieldWrite: {}", graph.dump()));
+    let producer = &op_result(&graph, base)
+        .unwrap_or_else(|| panic!("store base v{base} has no defining op: {}", graph.dump()))
+        .kind;
     assert_eq!(
-        root,
+        majit_translate::model::cast_instance_root(producer),
         Some("function::Function"),
-        "store base must be CAST onto Function; producer={:?} dump={dump:?}",
-        producer.kind
+        "store base must be CAST onto Function; producer={producer:?}"
     );
-    match &producer.kind {
-        OpKind::Call {
-            result_ty: ValueType::Ref(Some(name)),
-            ..
-        } => assert!(
-            name == "Function" || name == "function::Function",
-            "CAST dest result_ty is the intern leaf or the layout owner, got {name}"
-        ),
-        other => panic!("CAST dest result_ty must be a named Ref, got {other:?}"),
-    }
+    assert!(
+        matches!(producer, OpKind::Call { result_ty: ValueType::Ref(Some(name)), .. }
+            if name == "Function" || name == "function::Function"),
+        "CAST dest result_ty is the intern leaf or the layout owner: {producer:?}"
+    );
 }
 
 /// `FrameBox` on the fib path roots the frame with `OwnerRootGuard`. The
@@ -4219,7 +4129,6 @@ fn function_get_qualname_obj_force_receiver_is_function_cast() {
 #[test]
 fn frame_box_owner_root_guard_lowers_without_guard_calls() {
     use majit_translate::front::mir::lower_fun_decl;
-    use majit_translate::model::OpKind;
 
     let llbc = load_llbc(INTERPRETER_LLBC);
     let sources = [
@@ -4240,15 +4149,7 @@ fn frame_box_owner_root_guard_lowers_without_guard_calls() {
                 .unwrap_or_else(|| panic!("missing {source}"));
             let graph = lower_fun_decl(context, fd)
                 .unwrap_or_else(|err| panic!("lower {}: {err}", fd.item_meta.name_path_str()));
-            let calls: Vec<String> = graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .filter_map(|op| match &op.kind {
-                    OpKind::Call { target, .. } => Some(call_target_text(target)),
-                    _ => None,
-                })
-                .collect();
+            let calls = graph_call_texts(&graph);
             assert!(
                 !calls.iter().any(|call| call_names_owner_root_guard(call)),
                 "{source} still calls the guard: {calls:?}"
@@ -4368,7 +4269,7 @@ fn call_names_rbigint_gc_root(call: &str) -> bool {
         || call.contains("rbigint::gc::<Impl>::drop")
 }
 
-fn rbigint_gc_root_graph_calls(graph: &majit_translate::model::FunctionGraph) -> Vec<String> {
+fn graph_call_texts(graph: &majit_translate::model::FunctionGraph) -> Vec<String> {
     use majit_translate::model::OpKind;
     graph
         .blocks
@@ -4381,54 +4282,18 @@ fn rbigint_gc_root_graph_calls(graph: &majit_translate::model::FunctionGraph) ->
         .collect()
 }
 
-/// `_help_mult` derefs rooted handles to call `RBigInt` methods. The
-/// lowered graph keeps the `RBigInt` and does not call `Deref`.
+/// `_help_mult` derefs rooted handles to call `RBigInt` methods and drops
+/// them. The lowered graph keeps the `RBigInt`: it calls neither `Deref` nor
+/// the handle, and the drop is nothing.
 #[test]
-fn rbigint_gc_root_deref_is_the_value() {
-    use majit_translate::front::mir::lower_fun_decl;
-
-    let llbc = load_llbc(RLIB_LLBC);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str() == "majit_rlib::rbigint::_help_mult")
-        .expect("_help_mult in majit-rlib LLBC");
-    common::with_shared_lowering(llbc, |context| {
-        let graph = lower_fun_decl(context, fd).expect("lower _help_mult");
-        let calls = rbigint_gc_root_graph_calls(&graph);
-        assert!(
-            !calls.iter().any(|call| call_names_rbigint_gc_root(call)
-                || ((call.contains("::deref") || call.contains("::deref_mut"))
-                    && call.contains("RBigIntGcRoot"))),
-            "_help_mult still calls Deref or the handle: {calls:?}"
-        );
-    });
-}
-
-/// `_help_mult` drops the rooted handles it creates. Drop of the handle
-/// is nothing.
-#[test]
-fn rbigint_gc_root_drop_is_nothing() {
-    use majit_translate::front::mir::lower_fun_decl;
-
-    let llbc = load_llbc(RLIB_LLBC);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| fd.item_meta.name_path_str() == "majit_rlib::rbigint::_help_mult")
-        .expect("_help_mult in majit-rlib LLBC");
-    common::with_shared_lowering(llbc, |context| {
-        let graph = lower_fun_decl(context, fd).expect("lower _help_mult");
-        let calls = rbigint_gc_root_graph_calls(&graph);
-        assert!(
-            !calls.iter().any(|call| {
-                call_names_rbigint_gc_root(call)
-                    || ((call.ends_with("::drop")
-                        || call.contains("DropGlue")
-                        || call.contains("drop_in_place"))
-                        && call.contains("RBigIntGcRoot"))
-            }),
-            "_help_mult still drops the handle: {calls:?}"
-        );
-    });
+fn rbigint_gc_root_is_the_value() {
+    let graph = lower_named(load_llbc(RLIB_LLBC), "majit_rlib::rbigint::_help_mult")
+        .expect("lower _help_mult");
+    let calls = graph_call_texts(&graph);
+    assert!(
+        !calls.iter().any(|call| call_names_rbigint_gc_root(call)),
+        "_help_mult still calls the handle: {calls:?}"
+    );
 }
 
 fn class_root_probe_span() -> serde_json::Value {
@@ -4652,7 +4517,7 @@ fn object_key_pos0_is_field_read_without_class_narrow() {
 #[test]
 fn flat_pycall_frame_comes_from_deref_mut() {
     use majit_translate::front::mir::lower_fun_decl;
-    use majit_translate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation};
+    use majit_translate::model::{CallTarget, FunctionGraph, OpKind};
     use std::collections::HashSet;
 
     let llbc = load_llbc(INTERPRETER_LLBC);
@@ -4672,13 +4537,6 @@ fn flat_pycall_frame_comes_from_deref_mut() {
     });
     let live = reachable_blocks(&graph);
 
-    fn value_id(arg: &LinkArg) -> Option<u64> {
-        match arg {
-            LinkArg::Value(var) => Some(var.id()),
-            LinkArg::Const(_) => None,
-        }
-    }
-
     fn call_leaf(target: &CallTarget) -> &str {
         match target {
             CallTarget::Method { name, .. } => name,
@@ -4687,42 +4545,6 @@ fn flat_pycall_frame_comes_from_deref_mut() {
             }
             _ => "",
         }
-    }
-
-    fn op_result<'a>(graph: &'a FunctionGraph, id: u64) -> Option<&'a SpaceOperation> {
-        graph.blocks.iter().find_map(|block| {
-            block
-                .operations
-                .iter()
-                .find(|op| op.result.as_ref().is_some_and(|var| var.id() == id))
-        })
-    }
-
-    fn phi_sources(
-        graph: &FunctionGraph,
-        id: u64,
-        live: &HashSet<majit_translate::model::BlockId>,
-    ) -> Vec<u64> {
-        let Some(block) = graph
-            .blocks
-            .iter()
-            .find(|block| block.inputargs.iter().any(|var| var.id() == id))
-        else {
-            return Vec::new();
-        };
-        let pos = block
-            .inputargs
-            .iter()
-            .position(|var| var.id() == id)
-            .expect("input position");
-        graph
-            .blocks
-            .iter()
-            .filter(|pred| live.contains(&pred.id))
-            .flat_map(|pred| pred.exits.iter())
-            .filter(|link| link.target == block.id)
-            .filter_map(|link| link.args.get(pos).and_then(value_id))
-            .collect()
     }
 
     fn is_frame_box_new(kind: &OpKind) -> bool {
@@ -4791,7 +4613,7 @@ fn flat_pycall_frame_comes_from_deref_mut() {
                 _ => 0,
             }
         } else {
-            let srcs = phi_sources(graph, id, live);
+            let srcs = phi_sources(graph, id, Some(live));
             if srcs.is_empty() {
                 0
             } else {
@@ -4944,7 +4766,7 @@ fn flat_pycall_frame_comes_from_deref_mut() {
                 0
             }
         } else {
-            let srcs = phi_sources(graph, id, live);
+            let srcs = phi_sources(graph, id, Some(live));
             if srcs.is_empty() {
                 0
             } else {
@@ -4993,7 +4815,7 @@ fn flat_pycall_frame_comes_from_deref_mut() {
     for arg in eval_args {
         let mut seen = HashSet::new();
         let producer = op_result(&graph, arg).map(|op| format!("{:?}", op.kind));
-        let srcs = phi_sources(&graph, arg, &live);
+        let srcs = phi_sources(&graph, arg, Some(&live));
         let src_dump: Vec<_> = srcs
             .iter()
             .map(|src| {

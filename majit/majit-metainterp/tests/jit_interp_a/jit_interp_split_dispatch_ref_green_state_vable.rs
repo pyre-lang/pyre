@@ -189,21 +189,27 @@ fn split_dispatch_with_ref_green_emits_vable_ops() {
     );
 }
 
+/// A ref-green compiled loop matches the interpreter.
 #[test]
-fn split_dispatch_ref_green_compiled_loop_matches_interpreter() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let extra = 0x1000usize;
-    let cold = split_ref_green(&program(), extra, u32::MAX, N);
-    assert_eq!(cold, ADD_BY * N);
-
-    COMPILES_SPLIT.store(0, Ordering::Relaxed);
-    let warm = split_ref_green(&program(), extra, 3, N);
-    assert!(
-        COMPILES_SPLIT.load(Ordering::Relaxed) >= 1,
-        "loop must compile (compiles={})",
-        COMPILES_SPLIT.load(Ordering::Relaxed)
-    );
-    assert_eq!(warm, cold, "compiled acc must match interpreter");
+fn ref_green_compiled_loop_matches_interpreter() {
+    for (name, run, compiles) in [
+        (
+            "split",
+            split_ref_green as fn(&Bytecode, usize, u32, i64) -> i64,
+            &COMPILES_SPLIT,
+        ),
+        ("virt", virt_ref_green, &COMPILES_VIRT),
+    ] {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+        let extra = 0x1000usize;
+        let cold = run(&program(), extra, u32::MAX, N);
+        assert_eq!(cold, ADD_BY * N, "{name}");
+        compiles.store(0, Ordering::Relaxed);
+        let warm = run(&program(), extra, 3, N);
+        assert!(compiles.load(Ordering::Relaxed) >= 1, "{name}");
+        assert_eq!(warm, cold, "{name}");
+    }
 }
 
 #[test]
@@ -216,21 +222,4 @@ fn virt_array_identity_sits_after_the_ref_green() {
         Some(2),
         "program at r0, extra green at r1; extra-pushed identity at r2"
     );
-}
-
-#[test]
-fn virt_array_ref_green_compiled_loop_matches_interpreter() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let extra = 0x1000usize;
-    let cold = virt_ref_green(&program(), extra, u32::MAX, N);
-    assert_eq!(cold, ADD_BY * N);
-
-    COMPILES_VIRT.store(0, Ordering::Relaxed);
-    let warm = virt_ref_green(&program(), extra, 3, N);
-    assert!(
-        COMPILES_VIRT.load(Ordering::Relaxed) >= 1,
-        "loop must compile (compiles={})",
-        COMPILES_VIRT.load(Ordering::Relaxed)
-    );
-    assert_eq!(warm, cold, "compiled acc must match interpreter");
 }

@@ -68,14 +68,7 @@ mod tests {
 
     fn str_const_call(payload: String) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec!["__str_const".to_string(), payload],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(vec!["__str_const".to_string(), payload]),
             args: vec![],
             result_ty: ValueType::Ref(None),
         }

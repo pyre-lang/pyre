@@ -6803,48 +6803,34 @@ mod tests {
             .collect()
     }
 
+    /// `rlib/jit.py promote` of a reference receiver is the pointer.
+    /// The UFCS trampoline still rebuilds the reference from an i64 ABI word.
     #[test]
-    fn elidable_promote_shared_receiver_binds_promoted_pointer() {
-        let func = parse_fn("fn leaf(&self, x: i64) -> i64 { x }");
-        let tokens = expand_elidable_promote(func, "all").expect("expand");
-        let compact = compact_tokens(&tokens);
-        assert!(
-            compact.contains("let__majit_self=unsafe{&*majit_ir::jit::promote(selfas*constSelf)}"),
-            "{compact}"
-        );
-        assert!(
-            compact.contains("__majit_self._orig_leaf_unlikely_name(x)"),
-            "{compact}"
-        );
-        // `rlib/jit.py promote` of `&self` is the pointer (`*const Self`).
-        // The UFCS trampoline still rebuilds `&Self` from an i64 ABI word.
-        assert!(
-            !compact.contains("promote(selfas*const_asusize)")
-                && !compact.contains("promote(selfas*constSelfasusize)"),
-            "{compact}"
-        );
-    }
-
-    #[test]
-    fn elidable_promote_mut_receiver_binds_promoted_pointer() {
-        let func = parse_fn("fn leaf(&mut self, x: i64) -> i64 { x }");
-        let tokens = expand_elidable_promote(func, "all").expect("expand");
-        let compact = compact_tokens(&tokens);
-        assert!(
-            compact.contains("let__majit_self=unsafe{&mut*majit_ir::jit::promote(selfas*mutSelf)}"),
-            "{compact}"
-        );
-        assert!(
-            compact.contains("__majit_self._orig_leaf_unlikely_name(x)"),
-            "{compact}"
-        );
-        // `rlib/jit.py promote` of `&mut self` is the pointer (`*mut Self`).
-        // The UFCS trampoline still rebuilds `&mut Self` from an i64 ABI word.
-        assert!(
-            !compact.contains("promote(selfas*mut_asusize)")
-                && !compact.contains("promote(selfas*mutSelfasusize)"),
-            "{compact}"
-        );
+    fn elidable_promote_reference_receiver_binds_promoted_pointer() {
+        let mut_src = "fn leaf(&mut self, x: i64) -> i64 { x }";
+        for (name, src, ptr_mut, ref_prefix) in [
+            ("shared", "fn leaf(&self, x: i64) -> i64 { x }", "const", ""),
+            ("mut", mut_src, "mut", "mut"),
+        ] {
+            let func = parse_fn(src);
+            let tokens = expand_elidable_promote(func, "all")
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+            let compact = compact_tokens(&tokens);
+            let bound = format!(
+                "let__majit_self=unsafe{{&{ref_prefix}*majit_ir::jit::promote(selfas*{ptr_mut}Self)}}"
+            );
+            assert!(compact.contains(&bound), "{name}: {compact}");
+            assert!(
+                compact.contains("__majit_self._orig_leaf_unlikely_name(x)"),
+                "{name}: {compact}"
+            );
+            let absent_cast = format!("promote(selfas*{ptr_mut}_asusize)");
+            let absent_self = format!("promote(selfas*{ptr_mut}Selfasusize)");
+            assert!(
+                !compact.contains(&absent_cast) && !compact.contains(&absent_self),
+                "{name}: {compact}"
+            );
+        }
     }
 
     #[test]
@@ -6991,51 +6977,37 @@ mod tests {
     }
 
     #[test]
-    fn float_returning_impl_method_exports_f64_wasm_import() {
-        let func = parse_fn("fn value(&self) -> f64 { 0.0 }");
-        let (_, _, tokens) =
-            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
-                .expect("emit")
-                .expect("trampoline");
-        let text = tokens.to_string();
-        assert!(
-            text.contains("fn __majit_call_target_value (__majit_arg_0 : i64) -> f64"),
-            "{text}"
-        );
-        assert!(
-            text.contains("fn __majit_impl_trampoline_import (__majit_arg_0 : i64) -> f64"),
-            "wasm import must match the f64 trampoline: {text}"
-        );
-        assert!(text.contains("export_name"), "{text}");
-        assert!(text.contains("register_impl_method"), "{text}");
-        assert!(text.contains("line ! ()"), "{text}");
-        assert!(text.contains("column ! ()"), "{text}");
-    }
-
-    #[test]
-    fn float_argument_impl_method_publishes_declaration_order_abi() {
-        let func = parse_fn("fn value(&self, x: f64) -> i64 { 0 }");
-        let (_, _, tokens) =
-            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
-                .expect("emit")
-                .expect("trampoline");
-        let text = tokens.to_string();
-        assert!(
-            text.contains(
-                "fn __majit_fnaddr_target_value (__majit_arg_0 : i64 , __majit_arg_1 : f64) -> i64"
+    fn float_impl_method_publishes_the_float_abi() {
+        for (name, src, target_sig, import_sig) in [
+            (
+                "f64 trampoline",
+                "fn value(&self) -> f64 { 0.0 }",
+                "fn __majit_call_target_value (__majit_arg_0 : i64) -> f64",
+                "fn __majit_impl_trampoline_import (__majit_arg_0 : i64) -> f64",
             ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "fn __majit_impl_trampoline_import (__majit_arg_0 : i64 , __majit_arg_1 : f64) -> i64"
+            (
+                "float-ABI trampoline",
+                "fn value(&self, x: f64) -> i64 { 0 }",
+                "fn __majit_fnaddr_target_value (__majit_arg_0 : i64 , __majit_arg_1 : f64) -> i64",
+                "fn __majit_impl_trampoline_import (__majit_arg_0 : i64 , __majit_arg_1 : f64) -> i64",
             ),
-            "wasm import must match the float-ABI trampoline: {text}"
-        );
-        assert!(text.contains("register_impl_method"), "{text}");
-        assert!(text.contains("export_name"), "{text}");
-        assert!(text.contains("line ! ()"), "{text}");
-        assert!(text.contains("column ! ()"), "{text}");
+        ] {
+            let func = parse_fn(src);
+            let (_, _, tokens) =
+                emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
+                    .unwrap_or_else(|err| panic!("{name}: {err:?}"))
+                    .unwrap_or_else(|| panic!("{name}: trampoline"));
+            let text = tokens.to_string();
+            assert!(text.contains(target_sig), "{name}: {text}");
+            assert!(
+                text.contains(import_sig),
+                "{name}: wasm import must match: {text}"
+            );
+            assert!(text.contains("export_name"), "{name}: {text}");
+            assert!(text.contains("register_impl_method"), "{name}: {text}");
+            assert!(text.contains("line ! ()"), "{name}: {text}");
+            assert!(text.contains("column ! ()"), "{name}: {text}");
+        }
     }
 
     fn specialize_argtype_tokens(attr: &str, src: &str) -> proc_macro2::TokenStream {

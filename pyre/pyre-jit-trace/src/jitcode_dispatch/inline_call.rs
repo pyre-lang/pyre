@@ -1856,71 +1856,6 @@ fn descent_decline(
     summary.blocker_after_effect.map(DescentDecline::Helper)
 }
 
-/// Callee answer for a blackhole `inline_call_*`: a callable `fnaddr` runs
-/// natively (`bhimpl_inline_call_*`) and contributes only its effect;
-/// otherwise the callee is interpreted. `recursive` is the in-progress
-/// blackhole scan's `seen` / `cycle_hits`; without it the callee starts a
-/// fresh memoized summary.
-///
-/// The callee is the same `JitCode` `read_inline_call_jitcode` would
-/// execute (`helper_resume_inline_callee` / `descr_at` +
-/// `as_jitcode_owned`). Do not resolve it through
-/// `helper_resume_descr_at` / `as_jitcode_descr()`: a Python body's `d`
-/// is a per-code pool index.
-fn blackhole_inline_callee_summary(
-    callee: Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>>,
-    recursive: Option<(&mut Vec<usize>, &mut u64)>,
-) -> Option<DescentBlockerSummary> {
-    callee.map(|callee| {
-        // `bhimpl_inline_call_*` calls `jitcode.fnaddr` and does not
-        // interpret this body; the native call can still allocate, raise
-        // or write the heap.
-        let calls_native = !blackhole_interprets_inline_callee(callee.fnaddr);
-        if calls_native {
-            DescentBlockerSummary {
-                may_execute_effect: true,
-                ..DescentBlockerSummary::default()
-            }
-        } else {
-            let callee_index = match callee.try_index() {
-                Some(index) => index,
-                None => return body_not_walked(),
-            };
-            if let Some((seen, cycle_hits)) = recursive {
-                summarize_blackhole_blockers_cached(callee_index, seen, cycle_hits)
-            } else {
-                blackhole_blocker_summary(callee_index)
-            }
-        }
-    })
-}
-
-/// [`blackhole_inline_callee_summary`] for a body with no `PyJitCode`
-/// payload: a build-time-table JitCode names its `inline_call_*` callee by
-/// an index into the global descr table, which `helper_resume_descr_at(None, ..)`
-/// reads (`blackhole.py` `read_descr`). A callee the blackhole calls natively
-/// (`bhimpl_inline_call_*` on a callable `jitcode.fnaddr`) contributes only
-/// its possible effect.
-fn blackhole_table_callee_summary(
-    descr_index: usize,
-    recursive: Option<(&mut Vec<usize>, &mut u64)>,
-) -> Option<DescentBlockerSummary> {
-    let callee_index = helper_resume_descr_at(None, descr_index)
-        .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))?;
-    let calls_native = jitcode_fnaddr_for_descr_in(None, descr_index)
-        .is_some_and(|fnaddr| !blackhole_interprets_inline_callee(fnaddr));
-    Some(if calls_native {
-        DescentBlockerSummary {
-            may_execute_effect: true,
-            ..DescentBlockerSummary::default()
-        }
-    } else if let Some((seen, cycle_hits)) = recursive {
-        summarize_blackhole_blockers_cached(callee_index, seen, cycle_hits)
-    } else {
-        blackhole_blocker_summary(callee_index)
-    })
-}
-
 /// Whether the blackhole, resuming the helper body `jitcode_index` at `pc`,
 /// can reach a residual or conditional call whose funcbox may be a symbolic
 /// placeholder (`is_symbolic_fnaddr`), an `abort` opcode (`bhimpl_abort`),
@@ -2931,99 +2866,6 @@ pub(super) fn descent_summary_for_payload(
         .expect("completed descent component")
 }
 
-/// Whole-body summary under blackhole execution: an `inline_call_*` callee
-/// with a callable fnaddr runs natively (`bhimpl_inline_call_*`) and
-/// contributes only its effect.
-pub(crate) fn blackhole_blocker_summary(jitcode_index: usize) -> DescentBlockerSummary {
-    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
-        return body_not_walked();
-    };
-    jitcode.blackhole_blocker_summary(|| {
-        let mut cycle_hits = 0;
-        summarize_blackhole_blockers_inner(jitcode_index, &mut Vec::new(), &mut cycle_hits)
-    })
-}
-
-/// [`summarize_blackhole_blockers_inner`] for a callee, memoized on the
-/// callee's body when the answer belongs to that body.
-///
-/// A body already on this blackhole scan's stack answers "executes an effect,
-/// names no blocker" for the occurrence that opened the cycle. `cycle_hits`
-/// prevents caching any answer that depends on that active-path result.
-fn summarize_blackhole_blockers_cached(
-    jitcode_index: usize,
-    seen: &mut Vec<usize>,
-    cycle_hits: &mut u64,
-) -> DescentBlockerSummary {
-    if seen.contains(&jitcode_index) {
-        return summarize_blackhole_blockers_inner(jitcode_index, seen, cycle_hits);
-    }
-    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
-        return summarize_blackhole_blockers_inner(jitcode_index, seen, cycle_hits);
-    };
-    if let Some(cached) = jitcode.blackhole_blocker_summary_if_computed() {
-        return cached;
-    }
-    let cycles_before = *cycle_hits;
-    let summary = summarize_blackhole_blockers_inner(jitcode_index, seen, cycle_hits);
-    if *cycle_hits == cycles_before {
-        jitcode.blackhole_blocker_summary(|| summary);
-    }
-    summary
-}
-
-fn summarize_blackhole_blockers_inner(
-    jitcode_index: usize,
-    seen: &mut Vec<usize>,
-    cycle_hits: &mut u64,
-) -> DescentBlockerSummary {
-    if seen.contains(&jitcode_index) {
-        *cycle_hits += 1;
-        return DescentBlockerSummary {
-            may_execute_effect: true,
-            ..DescentBlockerSummary::default()
-        };
-    }
-    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
-        return body_not_walked();
-    };
-    seen.push(jitcode_index);
-    let payload = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32);
-    let payload_descrs = payload.as_deref().and_then(helper_resume_codeless_descrs);
-    let descr_refs = payload_descrs.unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index));
-    let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
-    let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
-    let mut callee_fnaddr = |index| match payload.as_deref() {
-        Some(p) => helper_resume_inline_callee(p, index).map(|jc| jc.fnaddr),
-        None => jitcode_fnaddr_for_descr_in(None, index),
-    };
-    let summary = summarize_body_blockers_from(
-        None,
-        jitcode.code.as_slice(),
-        jitcode.num_regs_i(),
-        jitcode.constants_i.as_slice(),
-        |descr_index, _caller_effect, _entry_lens| match payload.as_deref() {
-            Some(p) => blackhole_inline_callee_summary(
-                helper_resume_inline_callee(p, descr_index),
-                Some((&mut *seen, &mut *cycle_hits)),
-            ),
-            None => {
-                blackhole_table_callee_summary(descr_index, Some((&mut *seen, &mut *cycle_hits)))
-            }
-        },
-        &mut |_blocker, _effect| true,
-        &mut call_effect_free,
-        &mut switch_targets,
-        &[],
-        &mut callee_fnaddr,
-        descr_refs,
-        HelperResumeScan::Cfg,
-        None,
-    );
-    seen.pop();
-    summary
-}
-
 /// One reachable point of [`walk_descent_body`]'s dataflow.
 ///
 /// The carried facts only lose information when two paths meet — `effect` goes
@@ -3464,26 +3306,6 @@ fn residual_call_is_effect_free_in(
         return false;
     };
     residual_is_rewindable(call)
-}
-
-/// Whether a residual is identity-elidable for [`DescentSummaryAnalysis`].
-///
-/// [`extra_info_is_rewindable_allocation`] also spares `CanRaise` with a
-/// known-empty write set (the allocation shape). Writeanalyze reports that
-/// same empty set for a `dont_look_inside` helper whose body it never saw,
-/// so the walk odometer and a scan that used that predicate would miss an
-/// effect the helper still performs. Elidable extraeffects are blanked by
-/// `EffectInfo.__new__`; those are the residuals this scan may spare.
-/// [`effect_free_residual_fnaddr`] still spares root-bracket helpers by
-/// address, independently of the descr.
-fn residual_call_is_elidable(descr_index: usize) -> bool {
-    let Some(descr) = helper_resume_descr_at(None, descr_index) else {
-        return false;
-    };
-    let Some(call) = descr.as_call_descr() else {
-        return false;
-    };
-    extra_info_is_elidable(call.get_extra_info())
 }
 
 /// The arm targets of the `switch/id` whose descr is `descr_index`, in key
@@ -5207,185 +5029,6 @@ pub(crate) fn collect_callee_active_boxes_excluding(
     )
 }
 
-/// Whether a loop-carried operand parked below the call keeps the fold
-/// worthwhile.
-///
-/// A numeric accumulator (`a` in `a += r(d)`) does: the fold's resume rebuilds
-/// it from the caller's own register writeback, and folding the call is what
-/// turns a residual recursion back into an assembler-to-assembler jump.
-///
-/// A live iterator does not, for a recursive callee.  Folding a self-call that
-/// sits under a `FOR_ITER` iterator costs the caller a compiled loop and a
-/// bridge — measured on
-/// `recursive_call_frame_relocation` (`for k in range(n): r += cat(n - 1)`) as
-/// `loops_compiled 3 -> 2`.  The residual path keeps that loop, so leave the
-/// iterator-bearing shape to it.  `do_recursive_call(..., assembler_call=True)`
-/// (`pyjitpl.py`) is the inlined callee's own header, keyed at `next_instr`,
-/// not this CALL-site fold's `pc = 0` token.
-fn loop_carried_slot_keeps_fold_profitable<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    slot: OpRef,
-) -> bool {
-    match ctx.trace_ctx.box_value(slot) {
-        Some(majit_ir::Value::Int(_)) | Some(majit_ir::Value::Float(_)) => true,
-        Some(majit_ir::Value::Ref(r)) => {
-            let obj = r.as_usize();
-            obj != 0 && unsafe { pyre_object::is_int(obj as pyre_object::PyObjectRef) }
-        }
-        _ => false,
-    }
-}
-
-/// Operand-stack depth at `jit_pc` from the containing-opcode table, then
-/// `LiveVars.stack_depth_at`.
-fn table_operand_depth_at_jit_pc<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    jit_pc: usize,
-) -> Option<usize> {
-    let index = ctx.walk_jitcode_index()?;
-    let pjc = crate::state::pyjitcode_for_jitcode_index(index as i32)?;
-    if pjc.depth_containing_populated() {
-        return pjc
-            .depth_containing_for_jitcode_pc(jit_pc)
-            .map(|depth| depth as usize);
-    }
-    let py_pc = crate::py_coord::containing_py_pc_for_jitcode_pc(&pjc.metadata, jit_pc) as usize;
-    crate::liveness::liveness_for(pjc.code_ptr).stack_depth_at(py_pc)
-}
-
-fn walk_stack_base<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> Option<usize> {
-    let index = ctx.walk_jitcode_index()?;
-    let pjc = crate::state::pyjitcode_for_jitcode_index(index as i32)?;
-    if pjc.code_ptr.is_null() {
-        return None;
-    }
-    let code = unsafe { &*pjc.code_ptr };
-    Some(code.varnames.len() + pyre_interpreter::ncells(code))
-}
-
-/// `virtualizable_boxes[num_static_extra_boxes + stack_base + slot]`, the
-/// index math `capture_vable_shadow_stack_image` uses for
-/// `locals_cells_stack_w`.
-fn vable_stack_box_at<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    stack_base: usize,
-    slot: usize,
-) -> Option<OpRef> {
-    let info = ctx.trace_ctx.virtualizable_info()?;
-    ctx.trace_ctx
-        .virtualizable_box_at(info.num_static_extra_boxes + stack_base + slot)
-}
-
-/// Loop-carried operand-stack slots below a CALL. On the virtualizable
-/// owner they are `virtualizable_boxes` (`capture_vable_shadow_stack_image`
-/// index math: `num_static_extra_boxes + stack_base + slot`); an inlined
-/// frame is not the owner, so its slots are the `registers_r` colors the
-/// pcdep map names at this jitcode pc (`get_list_of_active_boxes`). Depth is
-/// the containing opcode's static table at this jitcode pc
-/// (`depth_containing_for_jitcode_pc` / `LiveVars.stack_depth_at`).
-fn vable_loop_carried_below_call_declines<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    jit_pc: usize,
-    nargs: usize,
-) -> bool {
-    let Some(operand_depth) = table_operand_depth_at_jit_pc(ctx, jit_pc) else {
-        return false;
-    };
-    let kept_below = operand_depth.saturating_sub(nargs);
-    if kept_below == 0 {
-        return false;
-    }
-    let Some(stack_base) = walk_stack_base(ctx) else {
-        return false;
-    };
-    let pjc = if ctx.fbw_mode.inline_subwalk {
-        let Some(index) = ctx.walk_jitcode_index() else {
-            return false;
-        };
-        let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(index as i32) else {
-            return false;
-        };
-        Some(pjc)
-    } else {
-        None
-    };
-    for slot in 0..kept_below {
-        let box_ref = match &pjc {
-            Some(pjc) => pjc
-                .pcdep_for_jitcode_pc(jit_pc)
-                .and_then(|pcdep| {
-                    crate::state::semantic_slot_color_for_ref_slot(&pcdep, stack_base + slot)
-                })
-                .and_then(|color| ctx.registers_r.get(color)),
-            None => vable_stack_box_at(ctx, stack_base, slot),
-        };
-        let Some(box_ref) = box_ref else {
-            continue;
-        };
-        if box_ref.is_input_arg() && !loop_carried_slot_keeps_fold_profitable(ctx, box_ref) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a callee that is not the walk's own code may take `CALL_ASSEMBLER`.
-///
-/// `_opimpl_recursive_call` (`pyjitpl.py`) falls through to
-/// `do_recursive_call(assembler_call=True)` with no extra callee screens.
-/// `direct_assembler_call` records `CALL_ASSEMBLER` to
-/// `warmstate.get_assembler_token(greenargs)`; the callee's compiled loop
-/// already contains its handlers. A raise that crosses the boundary is
-/// `handle_possible_exception` (`GUARD_NO_EXCEPTION`).
-///
-/// The `has_abort_permanent` decline (and the missing-facts decline) is a
-/// pyre-only screen with no upstream counterpart. `guess_call_kind`
-/// (`call.py`) returns `'recursive'` for a portal-runner call before any
-/// look-inside policy.
-fn foreign_callee_admits_call_assembler(w_code: *const ()) -> bool {
-    let Some(facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return false;
-    };
-    foreign_callee_facts_admit_call_assembler(facts)
-}
-
-fn foreign_callee_facts_admit_call_assembler(facts: crate::pyjitcode::InlineBodyFacts) -> bool {
-    !facts.has_abort_permanent
-}
-
-#[cfg(test)]
-mod foreign_call_assembler_admission_tests {
-    use super::*;
-    use crate::pyjitcode::InlineBodyFacts;
-
-    fn facts(has_exception_table: bool, has_abort_permanent: bool) -> InlineBodyFacts {
-        InlineBodyFacts {
-            contains_raise: false,
-            has_abort_permanent,
-            exc_override_straight_line: true,
-            exc_override_sample_safe: false,
-            index_sample_safe: false,
-            exc_override_has_nested_call: false,
-            owns_loop_header: false,
-            has_exception_table,
-        }
-    }
-
-    #[test]
-    fn callee_exception_table_does_not_block_call_assembler() {
-        // `_opimpl_recursive_call` fall-through has no callee-table screen.
-        // The `has_abort_permanent` decline is a pyre-only screen with no
-        // upstream counterpart (`guess_call_kind` returns `'recursive'` for
-        // a portal-runner call before any look-inside policy).
-        assert!(foreign_callee_facts_admit_call_assembler(facts(
-            true, false
-        )));
-        assert!(!foreign_callee_facts_admit_call_assembler(facts(
-            false, true
-        )));
-    }
-}
-
 /// #62: full-body-walk direct `CALL_ASSEMBLER` for a self-recursive call
 /// at the inline recursion-bound boundary.
 ///
@@ -5570,7 +5213,6 @@ pub(crate) fn try_walker_call_assembler_self_recursive<Sym: WalkSym>(
     if sym_ptr.is_null() {
         return Ok(None);
     }
-    let sym = unsafe { &*sym_ptr };
     // `_opimpl_recursive_call` (`pyjitpl.py`) puts no condition on
     // `assembler_call` once control reaches the fall-through above; builder
     // checks below still apply.
@@ -8250,15 +7892,6 @@ impl SubWalkRewind {
             == self.effects_before
     }
 
-    /// Effect count is unchanged since this mark.
-    /// `nothing_applied` also requires `!unjournaled_before`. A declined
-    /// LoadAttr residual in the callee sets the unjournaled flag without
-    /// bumping the odometer; RANGE still residualizes when no interpreter
-    /// effect ran.
-    fn no_new_effects(&self) -> bool {
-        fbw_executed_effect_count() == self.effects_before
-    }
-
     /// Drop this descent's recorded ops and put the unjournaled counts and
     /// `crossed_inline_subwalk` back to the snapshot taken at entry.
     /// Residuals the walk recorded without executing are gone with the cut,
@@ -9157,7 +8790,6 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
         }
     };
-    let resolved_callable = pyre_object::gc_roots::shadow_stack_get(early_base + 1);
     let args_box = std::rc::Rc::new(parsed);
     let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
     // One `pin_roots` for the three `make_sure_not_resized` twins
@@ -9313,14 +8945,13 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     // Last collecting call was the scope-block malloc. Reload every
     // copied default pointer (`framework.py pop_roots`). `pre` already
     // pins `arguments_w` / `keywords_w`; overwrite the `ConcreteValue::Ref`
-    // concretes `pos_ops` / `kw_ops` (and `live_receiver`) read later.
+    // concretes `pos_ops` / `kw_ops` read later.
     for i in 0..ndef {
         defaults_w[i] = pyre_object::gc_roots::shadow_stack_get(pre_base + defaults_off + i);
     }
     for i in 0..nkw {
         keyword_name_objs[i] = pyre_object::gc_roots::shadow_stack_get(pre_base + names_off + i);
     }
-    w_code = pyre_object::gc_roots::shadow_stack_get(pre_base + w_code_off) as *const ();
     if let (Some(bound), Some((fn_off, recv_off))) = (bound_method.as_mut(), pre_bound_offs) {
         bound.function = pyre_object::gc_roots::shadow_stack_get(pre_base + fn_off);
         bound.receiver = pyre_object::gc_roots::shadow_stack_get(pre_base + recv_off);
@@ -9335,11 +8966,6 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             cell_pair.1 = pyre_object::gc_roots::shadow_stack_get(pre_base + exp_off);
         }
     }
-    let live_receiver = if receiver_obj.is_some() {
-        pyre_object::gc_roots::shadow_stack_get(pre_base + args_w_off)
-    } else {
-        pyre_object::PY_NULL
-    };
     for i in 0..n_pos {
         arg_concretes[3 + i] = ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(
             pre_base + args_w_off + recv_in_args + i,
@@ -12390,179 +12016,6 @@ fn emit_wrapper_args_array<Sym: WalkSym>(
     Ok((args_array, block_slot))
 }
 
-fn record_wrapper_args_array_with<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    wrapper_items: &[OpRef],
-    allocate: impl FnOnce(usize) -> Option<*mut pyre_object::object_array::ItemsBlock>,
-) -> Result<OpRef, DispatchError> {
-    // `MetaInterp.execute_and_record`: execute first.  The allocation result
-    // is an ordinary live GC value across `_record_helper`; pin it because
-    // appending the trace op may allocate and minor-collect.
-    let roots = pyre_object::gc_roots::push_roots();
-    let Some(block) = allocate(wrapper_items.len()) else {
-        return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op_pc });
-    };
-    let block_slot = roots.base();
-    let _ = roots.pin_root(block as pyre_object::PyObjectRef);
-
-    let array_descr = crate::state::pyobject_gcarray_descr();
-    let len = ctx.trace_ctx.const_int(wrapper_items.len() as i64);
-    let args_array =
-        ctx.trace_ctx
-            .record_op_with_descr(OpCode::NewArrayClear, &[len], array_descr.clone());
-    let block = roots.get(block_slot) as *mut pyre_object::object_array::ItemsBlock;
-    ctx.trace_ctx.set_opref_concrete(
-        args_array,
-        majit_ir::Value::Ref(majit_ir::GcRef(block as usize)),
-    );
-    ctx.trace_ctx
-        .heap_cache_mut()
-        .new_array(args_array, len, true);
-
-    for (index, &item) in wrapper_items.iter().enumerate() {
-        let index = ctx.trace_ctx.const_int(index as i64);
-        ctx.trace_ctx.record_op_with_descr(
-            OpCode::SetarrayitemGc,
-            &[args_array, index, item],
-            array_descr.clone(),
-        );
-        ctx.trace_ctx
-            .heapcache_setarrayitem(args_array, index, array_descr.index(), item);
-    }
-    Ok(args_array)
-}
-
-fn record_wrapper_args_array<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    wrapper_items: &[OpRef],
-) -> Result<OpRef, DispatchError> {
-    record_wrapper_args_array_with(ctx, op_pc, wrapper_items, |len| unsafe {
-        pyre_object::object_array::alloc_cleared_ref_items_block_gc(len)
-    })
-}
-
-#[cfg(test)]
-mod record_wrapper_args_array_tests {
-    use super::*;
-
-    /// Existing WalkContext fixture shape from sibling dispatcher tests.
-    fn wrapper_args_test_context<R>(
-        run: impl FnOnce(&mut WalkContext<'_, '_, crate::state::PyreSym>, OpRef) -> R,
-    ) -> R {
-        let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-        let null = tc.const_null();
-        let item = tc.record_op(OpCode::PtrEq, &[null, null]);
-        let session = std::cell::RefCell::new(WalkSession::default());
-        let regs_r = RegisterBank::default();
-        let regs_i = RegisterBank::default();
-        let regs_f = RegisterBank::default();
-        let mut concrete_i: [ConcreteValue; 0] = [];
-        let mut ctx = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData::default()),
-            inline_callee_consts: None,
-            fbw_mode: FbwWalkMode::default(),
-            session: &session,
-            registers_r: &regs_r,
-            registers_i: &regs_i,
-            registers_f: &regs_f,
-            concrete_registers_i: &mut concrete_i,
-            descr_refs: &[],
-            raw_descrs: RawDescrPool::Global,
-            is_authoritative_executor: false,
-            trace_ctx: &mut tc,
-            metainterp: None,
-            is_top_level: true,
-            sub_jitcode_lookup: &|_| None,
-            entry_py_pc: EntryPyPc::Py(0),
-            outer_resume_marker_jit_pc: None,
-            outer_jitcode_index: 0,
-            pending_guard_snapshot_error: None,
-            live_before_jit_pc: usize::MAX,
-            live_after_jit_pc: usize::MAX,
-        };
-        run(&mut ctx, item)
-    }
-
-    #[test]
-    fn wrapper_args_allocation_failure_records_nothing() {
-        wrapper_args_test_context(|ctx, item| {
-            let before = ctx.trace_ctx.get_trace_position();
-            let ops_before = ctx.trace_ctx.opcode_at_len();
-            let unescaped_before = ctx.trace_ctx.heap_cache().is_unescaped(item);
-            let saw_before = ctx.trace_ctx.heap_cache().saw_allocation(item);
-
-            let err = record_wrapper_args_array_with(ctx, 17, &[item], |_| None)
-                .expect_err("allocation failure aborts before recording");
-
-            assert!(matches!(
-                err,
-                DispatchError::ConcreteShadowAllocationFailed { pc: 17 }
-            ));
-            assert_eq!(ctx.trace_ctx.get_trace_position(), before);
-            assert_eq!(ctx.trace_ctx.opcode_at_len(), ops_before);
-            assert_eq!(
-                ctx.trace_ctx.heap_cache().is_unescaped(item),
-                unescaped_before
-            );
-            assert_eq!(ctx.trace_ctx.heap_cache().saw_allocation(item), saw_before);
-            assert!(
-                !(0..ctx.trace_ctx.opcode_at_len()).any(|i| matches!(
-                    ctx.trace_ctx.opcode_at(i),
-                    Some(OpCode::NewArrayClear | OpCode::SetarrayitemGc)
-                )),
-                "allocation failure must not append NEW_ARRAY_CLEAR or SETARRAYITEM_GC"
-            );
-        });
-    }
-
-    #[test]
-    fn wrapper_args_allocation_precedes_new_array_record() {
-        // Recorder has no append hook.  The allocation closure runs first:
-        // failure records nothing (sibling test); success stamps the
-        // allocated block onto NEW_ARRAY_CLEAR, which precedes every
-        // SETARRAYITEM_GC.
-        wrapper_args_test_context(|ctx, item| {
-            let mut events = Vec::new();
-            let block = 0x1000usize as *mut pyre_object::object_array::ItemsBlock;
-            let args_array = record_wrapper_args_array_with(ctx, 3, &[item], |_| {
-                events.push("allocate");
-                Some(block)
-            })
-            .expect("allocation succeeds");
-
-            assert_eq!(events, ["allocate"]);
-            assert_eq!(
-                ctx.trace_ctx.opcode_of(args_array),
-                Some(OpCode::NewArrayClear)
-            );
-            assert_eq!(
-                ctx.trace_ctx.box_value(args_array),
-                Some(majit_ir::Value::Ref(majit_ir::GcRef(block as usize)))
-            );
-
-            let mut new_pos = None;
-            let mut first_set_pos = None;
-            for i in 0..ctx.trace_ctx.opcode_at_len() {
-                match ctx.trace_ctx.opcode_at(i) {
-                    Some(OpCode::NewArrayClear) if new_pos.is_none() => new_pos = Some(i),
-                    Some(OpCode::SetarrayitemGc) if first_set_pos.is_none() => {
-                        first_set_pos = Some(i)
-                    }
-                    _ => {}
-                }
-            }
-            let new_pos = new_pos.expect("NEW_ARRAY_CLEAR recorded");
-            let first_set_pos = first_set_pos.expect("SETARRAYITEM_GC recorded");
-            assert!(
-                new_pos < first_set_pos,
-                "NEW_ARRAY_CLEAR must precede every SETARRAYITEM_GC"
-            );
-        });
-    }
-}
-
 /// Stamp wrapper arguments, walk the generated body, restore the caller
 /// frame, and handle SubReturn / SubRaise.  Shared by CALL
 /// (`try_walker_inline_builtin_call`) and LOAD_ATTR
@@ -15114,7 +14567,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     // allocates on every iteration — segfaulted on cranelift under CI's macOS
     // runner with the reads in place).  Comparing against such a constant is
     // fine; that is why the `code?` marker below covers this arm instead.
-    let mut guards_the_callee_function =
+    let guards_the_callee_function =
         !callable_guard_op.is_constant() && pinned_object_is_the_callee;
     // The `__call__` arm pins the instance it dispatched on by class and type
     // version, and that pin selects the resolved `__call__` the way
@@ -15523,7 +14976,7 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     let in_helper = ctx.fbw_mode.transparent_helper_subwalk
         || ctx.fbw_mode.transparent_helper_jitcode_index.is_some()
         || ctx.session.borrow().helper_chain() == super::HelperChain::Numbered;
-    let mut helper_inline_parents = if in_helper {
+    let helper_inline_parents = if in_helper {
         let parents = recursive_portal_inline_parents(ctx, op.pc);
         if parents.is_empty() {
             return resolved_inline_decline(op.pc, line!());
@@ -17401,7 +16854,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // bracket below — the OpRef alone cannot carry it out of the seed block.
     #[allow(unused_assignments)]
     let mut ca_concrete_frame = std::ptr::null_mut::<pyre_interpreter::PyFrame>();
-    let mut concrete_frame_pin: Option<majit_gc::shadow_stack::OwnerRootGuard> = None;
+    let concrete_frame_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>;
     // A strict straight-line callee is seeded the same way, so its in-callee
     // guards route through the multi-frame snapshot. A deeper callee beyond the
     // supported resume chain was residualized before this block.
@@ -18351,7 +17804,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 resume_residual_by_dest_write: ResidualDestWrite::No,
                 declined_residual_pc: None,
             });
-            match yield_pending_subwalk_frame(ctx, frame, op.pc, true)? {}
+            match yield_pending_subwalk_frame(frame, op.pc, true)? {}
         }
         let mut sub_wc = WalkContext {
             frame_state: callee_state,
@@ -25062,7 +24515,6 @@ fn walk_generator_resume<Sym: WalkSym>(
     if cannot_inline {
         gen_resume_decline("cannot_inline");
     }
-    let w_pycode = pin.get() as *const ();
     let Some((callee_descr_refs, callee_perfn_descrs, callee_lookup)) =
         crate::state::sub_jitcode_descr_pool_for_code(code_pin.get() as *const ())
     else {
@@ -30883,24 +30335,6 @@ pub(crate) fn subwalk_driver_is_active() -> bool {
     SUBWALK_DRIVER.with(|slot| !slot.get().is_null())
 }
 
-/// Drop a nested `run_sub_jitcode_walk_from` frame that published `pending`
-/// and yielded `SubWalkSuspended` but was never pushed. Cell-fold helpers
-/// residualize instead of becoming the parent CALL's callee.
-pub(crate) fn drop_unpublished_pending_subwalk<Sym: WalkSym>(
-    session: &std::cell::RefCell<WalkSession>,
-) {
-    SUBWALK_DRIVER.with(|slot| {
-        let pointer = slot.get();
-        if pointer.is_null() {
-            return;
-        }
-        // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
-        let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
-        let _dropped = exchange.pending.take();
-    });
-    clear_pending_inline_levels(session);
-}
-
 /// Push the helper level a helper sub-walk runs under. Refreshes parent
 /// concretes first: the level is built before guards / NewArrayClear,
 /// which may collect, and is not a `walk_session_roots` root until it is
@@ -32760,7 +32194,6 @@ fn take_protocol_cont<'a, Sym: WalkSym>() -> Option<ParkedProtocolCont<'a>> {
 /// Publish `frame` onto the active driver's pending slot and yield
 /// (`perform_call` / `newframe` / `ChangeFrame`).
 fn yield_pending_subwalk_frame<'a, Sym: WalkSym>(
-    ctx: &WalkContext<'_, 'a, Sym>,
     frame: Box<SubWalkFrame<'a, Sym>>,
     caller_pc: usize,
     is_python_portal: bool,
@@ -34915,7 +34348,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         // portal that is the driver's root entered its `MIFrame` on the
         // caller's stack and left pending empty (`nested_loop`,
         // `spectral_norm`).
-        match yield_pending_subwalk_frame(ctx, frame, pc, is_python_portal)? {}
+        match yield_pending_subwalk_frame(frame, pc, is_python_portal)? {}
     }
 
     let descent_journal_before = fbw_store_journal_len();

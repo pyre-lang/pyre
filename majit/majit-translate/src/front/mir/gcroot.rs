@@ -3438,30 +3438,6 @@ pub(in crate::front::mir) fn fn_def_of_const(
     regular_call_from_fn_def(kind.get("FnDef")?)
 }
 
-/// Visit every `FnDef` constant under a statement or operand.
-pub(in crate::front::mir) fn for_each_fn_def_const(
-    llbc: &Llbc,
-    v: &serde_json::Value,
-    visit: &mut impl FnMut(&RegularCall),
-) {
-    match v {
-        serde_json::Value::Object(map) => {
-            if let Some(reg) = map.get("Const").and_then(|c| fn_def_of_const(llbc, c)) {
-                visit(&reg);
-            }
-            for nested in map.values() {
-                for_each_fn_def_const(llbc, nested, visit);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for nested in items {
-                for_each_fn_def_const(llbc, nested, visit);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Return `true` as soon as `pred` matches any `FnDef` constant under `v`.
 pub(in crate::front::mir) fn any_fn_def_const(
     llbc: &Llbc,

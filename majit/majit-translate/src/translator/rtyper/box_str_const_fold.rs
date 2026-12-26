@@ -155,14 +155,7 @@ mod tests {
 
     fn str_const_call(payload: &str) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec!["__str_const".to_string(), payload.to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(vec!["__str_const".to_string(), payload.to_string()]),
             args: crate::model::call_args(vec![]),
             result_ty: ValueType::Ref(None),
         }
@@ -170,14 +163,7 @@ mod tests {
 
     fn box_str_constant_call(arg: Variable) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec()),
             args: crate::model::call_args(vec![arg]),
             result_ty: ValueType::Ref(None),
         }
@@ -190,14 +176,7 @@ mod tests {
         let mut graph = FunctionGraph::new("box_const_operand");
         let entry = graph.startblock;
         let call = |value: ConstValue| OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec()),
             args: vec![LinkArg::from(value)],
             result_ty: ValueType::Ref(None),
         };
@@ -284,14 +263,7 @@ mod tests {
         let mut graph = FunctionGraph::new("box_constant");
         let entry = graph.startblock;
         let original = OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec()),
             args: vec![LinkArg::from(crate::flowspace::model::ConstValue::None)],
             result_ty: ValueType::Ref(None),
         };
@@ -307,16 +279,7 @@ mod tests {
         let mut graph = FunctionGraph::new("box_dynamic");
         let entry = graph.startblock;
         let input = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".to_string(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Str), true)
             .expect("input must produce a value");
         let original = box_str_constant_call(input);
         graph.push_op_var(entry, original.clone(), true);
@@ -326,52 +289,38 @@ mod tests {
         assert_eq!(graph.block(entry).operations[1].kind, original);
     }
 
-    /// `dunder_overridden`'s caller boxes the literal, then passes the ref.
+    /// Callers box a special-method name literal; the fold rewrites the box
+    /// to `ConstInternedStr`.
     #[test]
-    fn folds_dunder_overridden_caller_literal() {
-        let mut graph = FunctionGraph::new("dunder_overridden_caller");
-        let entry = graph.startblock;
-        let literal = graph
-            .push_op_var(entry, str_const_call("__add__"), true)
-            .expect("string literal must produce a value");
-        let boxed = graph
-            .push_op_var(entry, box_str_constant_call(literal), true)
-            .expect("box call must produce a value");
+    fn folds_special_method_caller_literals() {
+        for (graph_name, lit) in [
+            // `dunder_overridden`'s caller boxes the literal, then passes the ref.
+            ("dunder_overridden_caller", "__add__"),
+            // `try_reflected_binary_special`'s caller boxes the reflected literal.
+            ("reflected_binary_special_caller", "__radd__"),
+        ] {
+            let mut graph = FunctionGraph::new(graph_name);
+            let entry = graph.startblock;
+            let literal = graph
+                .push_op_var(entry, str_const_call(lit), true)
+                .unwrap_or_else(|| panic!("{graph_name}: string literal must produce a value"));
+            let boxed = graph
+                .push_op_var(entry, box_str_constant_call(literal), true)
+                .unwrap_or_else(|| panic!("{graph_name}: box call must produce a value"));
 
-        fold_box_str_constants(&mut graph);
+            fold_box_str_constants(&mut graph);
 
-        assert_eq!(
-            graph.block(entry).operations[1].kind,
-            OpKind::ConstInternedStr(b"__add__".to_vec())
-        );
-        assert_eq!(
-            graph.block(entry).operations[1].result.as_ref(),
-            Some(&boxed)
-        );
-    }
-
-    /// `try_reflected_binary_special`'s caller boxes the reflected literal.
-    #[test]
-    fn folds_reflected_binary_special_caller_literal() {
-        let mut graph = FunctionGraph::new("reflected_binary_special_caller");
-        let entry = graph.startblock;
-        let literal = graph
-            .push_op_var(entry, str_const_call("__radd__"), true)
-            .expect("string literal must produce a value");
-        let boxed = graph
-            .push_op_var(entry, box_str_constant_call(literal), true)
-            .expect("box call must produce a value");
-
-        fold_box_str_constants(&mut graph);
-
-        assert_eq!(
-            graph.block(entry).operations[1].kind,
-            OpKind::ConstInternedStr(b"__radd__".to_vec())
-        );
-        assert_eq!(
-            graph.block(entry).operations[1].result.as_ref(),
-            Some(&boxed)
-        );
+            assert_eq!(
+                graph.block(entry).operations[1].kind,
+                OpKind::ConstInternedStr(lit.as_bytes().to_vec()),
+                "{graph_name}"
+            );
+            assert_eq!(
+                graph.block(entry).operations[1].result.as_ref(),
+                Some(&boxed),
+                "{graph_name}"
+            );
+        }
     }
 
     /// `try_lookup_unaryop` is reached from a per-arm literal. Each arm has
@@ -381,16 +330,7 @@ mod tests {
         let mut graph = FunctionGraph::new("lookup_unaryop_arms");
         let entry = graph.startblock;
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "neg".to_string(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("neg", ValueType::Bool), true)
             .expect("cond must produce a value");
         let neg_arm = graph.create_block();
         let pos_arm = graph.create_block();

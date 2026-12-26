@@ -1538,37 +1538,47 @@ mod tests {
         );
     }
 
+    /// Owned lists and tee links are traced, and `GcType::SIZE` matches.
     #[test]
-    fn w_combinations_gc_descriptor_traces_all_owned_lists() {
-        assert_eq!(
-            W_COMBINATIONS_GC_PTR_OFFSETS,
-            [
-                std::mem::offset_of!(W_Combinations, ob.w_class),
-                std::mem::offset_of!(W_Combinations, pool_w),
-                std::mem::offset_of!(W_Combinations, indices),
-                std::mem::offset_of!(W_Combinations, last_result_w),
-            ]
+    fn gc_descriptors_trace_owned_lists_and_tee_links() {
+        check_gc_offsets::<W_Combinations>(
+            "combinations",
+            &W_COMBINATIONS_GC_PTR_OFFSETS,
+            W_COMBINATIONS_OBJECT_SIZE,
+            std::mem::offset_of!(W_Combinations, ob.w_class),
+            std::mem::offset_of!(W_Combinations, pool_w),
+            std::mem::offset_of!(W_Combinations, indices),
+            Some(std::mem::offset_of!(W_Combinations, last_result_w)),
         );
-        assert_eq!(
-            <W_Combinations as crate::lltype::GcType>::SIZE,
-            W_COMBINATIONS_OBJECT_SIZE
+        check_gc_offsets::<W_CombinationsWithReplacement>(
+            "combinations_with_replacement",
+            &W_COMBINATIONS_WITH_REPLACEMENT_GC_PTR_OFFSETS,
+            W_COMBINATIONS_WITH_REPLACEMENT_OBJECT_SIZE,
+            std::mem::offset_of!(W_CombinationsWithReplacement, ob.w_class),
+            std::mem::offset_of!(W_CombinationsWithReplacement, pool_w),
+            std::mem::offset_of!(W_CombinationsWithReplacement, indices),
+            Some(std::mem::offset_of!(
+                W_CombinationsWithReplacement,
+                last_result_w
+            )),
         );
-    }
-
-    #[test]
-    fn w_combinations_with_replacement_gc_descriptor_traces_all_owned_lists() {
-        assert_eq!(
-            W_COMBINATIONS_WITH_REPLACEMENT_GC_PTR_OFFSETS,
-            [
-                std::mem::offset_of!(W_CombinationsWithReplacement, ob.w_class),
-                std::mem::offset_of!(W_CombinationsWithReplacement, pool_w),
-                std::mem::offset_of!(W_CombinationsWithReplacement, indices),
-                std::mem::offset_of!(W_CombinationsWithReplacement, last_result_w),
-            ]
+        check_gc_offsets::<W_TeeChainedListNode>(
+            "tee_dataobject",
+            &W_TEE_DATAOBJECT_GC_PTR_OFFSETS,
+            W_TEE_DATAOBJECT_OBJECT_SIZE,
+            std::mem::offset_of!(W_TeeChainedListNode, ob.w_class),
+            std::mem::offset_of!(W_TeeChainedListNode, w_next),
+            std::mem::offset_of!(W_TeeChainedListNode, w_obj),
+            Some(std::mem::offset_of!(W_TeeChainedListNode, lifeline)),
         );
-        assert_eq!(
-            <W_CombinationsWithReplacement as crate::lltype::GcType>::SIZE,
-            W_COMBINATIONS_WITH_REPLACEMENT_OBJECT_SIZE
+        check_gc_offsets::<W_TeeIterable>(
+            "tee_iterable",
+            &W_TEE_ITERABLE_GC_PTR_OFFSETS,
+            W_TEE_ITERABLE_OBJECT_SIZE,
+            std::mem::offset_of!(W_TeeIterable, ob.w_class),
+            std::mem::offset_of!(W_TeeIterable, w_iterator),
+            std::mem::offset_of!(W_TeeIterable, w_chained_list),
+            Some(std::mem::offset_of!(W_TeeIterable, lifeline)),
         );
     }
 
@@ -1610,94 +1620,90 @@ mod tests {
     }
 
     #[test]
-    fn w_groupby_iterator_gc_descriptor_traces_parent_and_key() {
-        assert_eq!(
-            W_GROUPBY_ITERATOR_GC_PTR_OFFSETS,
-            [
-                std::mem::offset_of!(W_GroupByIterator, ob.w_class),
-                std::mem::offset_of!(W_GroupByIterator, groupby),
-                std::mem::offset_of!(W_GroupByIterator, w_tgtkey),
-            ]
+    fn gc_descriptors_trace_iterator_and_adjacent_field() {
+        check_gc_offsets::<W_GroupByIterator>(
+            "groupby",
+            &W_GROUPBY_ITERATOR_GC_PTR_OFFSETS,
+            W_GROUPBY_ITERATOR_OBJECT_SIZE,
+            std::mem::offset_of!(W_GroupByIterator, ob.w_class),
+            std::mem::offset_of!(W_GroupByIterator, groupby),
+            std::mem::offset_of!(W_GroupByIterator, w_tgtkey),
+            None,
         );
-        assert_eq!(
-            <W_GroupByIterator as crate::lltype::GcType>::SIZE,
-            W_GROUPBY_ITERATOR_OBJECT_SIZE
-        );
-    }
-
-    #[test]
-    fn w_tee_dataobject_gc_descriptor_traces_item_and_next() {
-        assert_eq!(
-            W_TEE_DATAOBJECT_GC_PTR_OFFSETS,
-            [
-                std::mem::offset_of!(W_TeeChainedListNode, ob.w_class),
-                std::mem::offset_of!(W_TeeChainedListNode, w_next),
-                std::mem::offset_of!(W_TeeChainedListNode, w_obj),
-                std::mem::offset_of!(W_TeeChainedListNode, lifeline),
-            ]
-        );
-        assert_eq!(
-            <W_TeeChainedListNode as crate::lltype::GcType>::SIZE,
-            W_TEE_DATAOBJECT_OBJECT_SIZE
+        check_gc_offsets::<W_Pairwise>(
+            "pairwise",
+            &W_PAIRWISE_GC_PTR_OFFSETS,
+            W_PAIRWISE_OBJECT_SIZE,
+            std::mem::offset_of!(W_Pairwise, ob.w_class),
+            std::mem::offset_of!(W_Pairwise, w_iterator),
+            std::mem::offset_of!(W_Pairwise, w_prev),
+            None,
         );
     }
 
-    #[test]
-    fn w_tee_iterable_gc_descriptor_traces_source_and_cursor() {
-        assert_eq!(
-            W_TEE_ITERABLE_GC_PTR_OFFSETS,
-            [
-                std::mem::offset_of!(W_TeeIterable, ob.w_class),
-                std::mem::offset_of!(W_TeeIterable, w_iterator),
-                std::mem::offset_of!(W_TeeIterable, w_chained_list),
-                std::mem::offset_of!(W_TeeIterable, lifeline),
-            ]
-        );
-        assert_eq!(
-            <W_TeeIterable as crate::lltype::GcType>::SIZE,
-            W_TEE_ITERABLE_OBJECT_SIZE
-        );
+    fn check_gc_offsets<T: crate::lltype::GcType>(
+        name: &str,
+        offsets: &[usize],
+        size: usize,
+        e0: usize,
+        e1: usize,
+        e2: usize,
+        e3: Option<usize>,
+    ) {
+        assert!(offsets.len() >= 3, "{name}");
+        assert_eq!(offsets[0], e0, "{name}");
+        assert_eq!(offsets[1], e1, "{name}");
+        assert_eq!(offsets[2], e2, "{name}");
+        if let Some(e3) = e3 {
+            assert_eq!(offsets.len(), 4, "{name}");
+            assert_eq!(offsets[3], e3, "{name}");
+        } else {
+            assert_eq!(offsets.len(), 3, "{name}");
+        }
+        assert_eq!(<T as crate::lltype::GcType>::SIZE, size, "{name}");
     }
 
+    /// Class plus two owned pointers are traced, and `GcType::SIZE` matches.
+    /// Cycle and chain are AUTO-ID: the tid is stamped at JIT-driver init.
     #[test]
-    fn w_compress_gc_descriptor_traces_both_iterator_fields() {
-        assert_eq!(W_COMPRESS_GC_PTR_OFFSETS.len(), 3);
-        assert_eq!(
-            W_COMPRESS_GC_PTR_OFFSETS[0],
-            std::mem::offset_of!(W_Compress, ob.w_class)
+    fn gc_descriptors_trace_both_pointer_fields() {
+        check_gc_offsets::<W_Compress>(
+            "compress",
+            &W_COMPRESS_GC_PTR_OFFSETS,
+            W_COMPRESS_OBJECT_SIZE,
+            std::mem::offset_of!(W_Compress, ob.w_class),
+            std::mem::offset_of!(W_Compress, w_data),
+            std::mem::offset_of!(W_Compress, w_selectors),
+            None,
         );
-        assert_eq!(
-            W_COMPRESS_GC_PTR_OFFSETS[1],
-            std::mem::offset_of!(W_Compress, w_data)
+        check_gc_offsets::<W_StarMap>(
+            "starmap",
+            &W_STARMAP_GC_PTR_OFFSETS,
+            W_STARMAP_OBJECT_SIZE,
+            std::mem::offset_of!(W_StarMap, ob.w_class),
+            std::mem::offset_of!(W_StarMap, w_fun),
+            std::mem::offset_of!(W_StarMap, w_iterable),
+            None,
         );
-        assert_eq!(
-            W_COMPRESS_GC_PTR_OFFSETS[2],
-            std::mem::offset_of!(W_Compress, w_selectors)
+        // AUTO-ID edges: source `w_iterable` and the owned `saved` buffer.
+        check_gc_offsets::<W_Cycle>(
+            "cycle",
+            &W_CYCLE_GC_PTR_OFFSETS,
+            W_CYCLE_OBJECT_SIZE,
+            std::mem::offset_of!(W_Cycle, ob.w_class),
+            std::mem::offset_of!(W_Cycle, w_iterable),
+            std::mem::offset_of!(W_Cycle, saved),
+            None,
         );
-        assert_eq!(
-            <W_Compress as crate::lltype::GcType>::SIZE,
-            W_COMPRESS_OBJECT_SIZE
-        );
-    }
-
-    #[test]
-    fn w_starmap_gc_descriptor_traces_function_and_iterator() {
-        assert_eq!(W_STARMAP_GC_PTR_OFFSETS.len(), 3);
-        assert_eq!(
-            W_STARMAP_GC_PTR_OFFSETS[0],
-            std::mem::offset_of!(W_StarMap, ob.w_class)
-        );
-        assert_eq!(
-            W_STARMAP_GC_PTR_OFFSETS[1],
-            std::mem::offset_of!(W_StarMap, w_fun)
-        );
-        assert_eq!(
-            W_STARMAP_GC_PTR_OFFSETS[2],
-            std::mem::offset_of!(W_StarMap, w_iterable)
-        );
-        assert_eq!(
-            <W_StarMap as crate::lltype::GcType>::SIZE,
-            W_STARMAP_OBJECT_SIZE
+        // AUTO-ID edges: `w_iterables` and the current sub-iterator `w_it`.
+        check_gc_offsets::<W_Chain>(
+            "chain",
+            &W_CHAIN_GC_PTR_OFFSETS,
+            W_CHAIN_OBJECT_SIZE,
+            std::mem::offset_of!(W_Chain, ob.w_class),
+            std::mem::offset_of!(W_Chain, w_iterables),
+            std::mem::offset_of!(W_Chain, w_it),
+            None,
         );
     }
 
@@ -1734,75 +1740,6 @@ mod tests {
         assert_eq!(
             <W_ZipLongest as crate::lltype::GcType>::SIZE,
             W_ZIP_LONGEST_OBJECT_SIZE
-        );
-    }
-
-    #[test]
-    fn w_pairwise_gc_descriptor_traces_iterator_and_previous_item() {
-        assert_eq!(
-            W_PAIRWISE_GC_PTR_OFFSETS,
-            [
-                std::mem::offset_of!(W_Pairwise, ob.w_class),
-                std::mem::offset_of!(W_Pairwise, w_iterator),
-                std::mem::offset_of!(W_Pairwise, w_prev),
-            ]
-        );
-        assert_eq!(
-            <W_Pairwise as crate::lltype::GcType>::SIZE,
-            W_PAIRWISE_OBJECT_SIZE
-        );
-    }
-
-    // W_Cycle is registered in AUTO-ID mode (no `type_id = N`), so the GC
-    // tid is stamped at JIT-driver init rather than asserted against a
-    // constant.  What must hold is that both traced edges — the source
-    // `w_iterable` and the owned `saved` replay buffer — are reported to
-    // the collector, and that the descriptor reflects the struct's size.
-    #[test]
-    fn w_cycle_gc_descriptor_traces_both_pointer_fields() {
-        assert_eq!(W_CYCLE_GC_PTR_OFFSETS.len(), 3);
-        assert_eq!(
-            W_CYCLE_GC_PTR_OFFSETS[0],
-            std::mem::offset_of!(W_Cycle, ob.w_class)
-        );
-        assert_eq!(
-            W_CYCLE_GC_PTR_OFFSETS[1],
-            std::mem::offset_of!(W_Cycle, w_iterable)
-        );
-        assert_eq!(
-            W_CYCLE_GC_PTR_OFFSETS[2],
-            std::mem::offset_of!(W_Cycle, saved)
-        );
-        assert_eq!(
-            <W_Cycle as crate::lltype::GcType>::SIZE,
-            W_CYCLE_OBJECT_SIZE
-        );
-    }
-
-    // W_Chain is registered in AUTO-ID mode (no `type_id = N`), so the GC
-    // tid is stamped at JIT-driver init rather than asserted against a
-    // constant.  What must hold is that both traced edges — the source
-    // `w_iterables` iterator and the current sub-iterator `w_it` — are
-    // reported to the collector, and that the descriptor reflects the
-    // struct's size.
-    #[test]
-    fn w_chain_gc_descriptor_traces_both_pointer_fields() {
-        assert_eq!(W_CHAIN_GC_PTR_OFFSETS.len(), 3);
-        assert_eq!(
-            W_CHAIN_GC_PTR_OFFSETS[0],
-            std::mem::offset_of!(W_Chain, ob.w_class)
-        );
-        assert_eq!(
-            W_CHAIN_GC_PTR_OFFSETS[1],
-            std::mem::offset_of!(W_Chain, w_iterables)
-        );
-        assert_eq!(
-            W_CHAIN_GC_PTR_OFFSETS[2],
-            std::mem::offset_of!(W_Chain, w_it)
-        );
-        assert_eq!(
-            <W_Chain as crate::lltype::GcType>::SIZE,
-            W_CHAIN_OBJECT_SIZE
         );
     }
 }

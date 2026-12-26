@@ -927,17 +927,11 @@ mod tests {
     /// = `__discriminant` switch; Some arm reads `opt.__pos_0`; None arm
     /// (overflow) dead-threads `opt`.
     fn checked_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "num", "<Impl>", "checked_add"]
+        CallTarget::function_path(
+            ["core", "num", "<Impl>", "checked_add"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     /// The rewrite emits a machine-word `*_ovf`, so only the atoms whose

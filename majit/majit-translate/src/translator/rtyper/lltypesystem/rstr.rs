@@ -15215,6 +15215,9 @@ pub(crate) fn sub_helper_funcptr_constant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::{
+        called_function, empty_llops, initialized_rtyper, operation, typed_var,
+    };
 
     /// `STR` resolves to a GcStruct named `rpy_string` with the two
     /// upstream fields `(hash: Signed, chars: Array(Char, ...))` and
@@ -16588,81 +16591,120 @@ mod tests {
         );
     }
 
-    /// The synthesised `ll_streq` graph carries the helper-identity
-    /// `name` on both `FunctionGraph.name` and `func.name`, exposes
-    /// the two `s1` / `s2` input slots via the startblock's
-    /// inputargs, and returns Bool. Mirrors the existing
-    /// `build_ll_strlen_helper_carries_name_and_input_s_variable`
-    /// covenant so callers (`gen_eq_function`) can dedupe by
-    /// `(name, args)`.
+    /// The synthesised `ll_streq` / `ll_strcmp` / `ll_startswith` /
+    /// `ll_endswith` graphs carry the helper-identity `name` on both
+    /// `FunctionGraph.name` and `func.name`, expose the two `s1` / `s2`
+    /// input slots, and return Bool (Signed for `ll_strcmp`). Callers
+    /// (`gen_eq_function`) dedupe by `(name, args)`.
     #[test]
-    fn build_ll_streq_carries_name_two_inputs_and_bool_return() {
-        let helper = build_ll_streq_helper_graph("ll_streq", STRPTR.clone()).unwrap();
-        assert_eq!(helper.func.name, "ll_streq");
-        let inner = helper.graph.borrow();
-        assert_eq!(inner.name, "ll_streq");
-        let startblock = inner.startblock.borrow();
-        assert_eq!(startblock.inputargs.len(), 2);
-        for (i, expected) in ["s1", "s2"].iter().enumerate() {
-            let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
-                panic!("startblock input {i} must be a Variable");
+    fn build_ll_str_compare_helpers_carry_name_two_inputs_and_return_type() {
+        type Build = fn(&str, LowLevelType) -> Result<PyGraph, TyperError>;
+        for (name, build, ret_ty) in [
+            (
+                "ll_streq",
+                build_ll_streq_helper_graph as Build,
+                LowLevelType::Bool,
+            ),
+            // diff / len-diff branches return Signed
+            (
+                "ll_strcmp",
+                build_ll_strcmp_helper_graph as Build,
+                LowLevelType::Signed,
+            ),
+            (
+                "ll_startswith",
+                build_ll_startswith_helper_graph as Build,
+                LowLevelType::Bool,
+            ),
+            (
+                "ll_endswith",
+                build_ll_endswith_helper_graph as Build,
+                LowLevelType::Bool,
+            ),
+        ] {
+            let helper = build(name, STRPTR.clone()).unwrap();
+            assert_eq!(helper.func.name, name, "{name}");
+            let inner = helper.graph.borrow();
+            assert_eq!(inner.name, name, "{name}");
+            let startblock = inner.startblock.borrow();
+            assert_eq!(startblock.inputargs.len(), 2, "{name}");
+            for (i, expected) in ["s1", "s2"].iter().enumerate() {
+                let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
+                    panic!("{name}: startblock input {i} must be a Variable");
+                };
+                assert!(
+                    v.name().starts_with(expected),
+                    "{name}: input {i} variable name = {:?}, expected prefix {expected}",
+                    v.name()
+                );
+            }
+            let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
+                panic!("{name}: returnblock inputarg must be a Variable");
             };
-            assert!(
-                v.name().starts_with(expected),
-                "input {i} variable name = {:?}, expected prefix {expected}",
-                v.name()
+            assert_eq!(
+                ret.concretetype.borrow().clone(),
+                Some(ret_ty.clone()),
+                "{name} must return {ret_ty:?}"
             );
         }
-        let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
-        };
-        assert_eq!(
-            ret.concretetype.borrow().clone(),
-            Some(LowLevelType::Bool),
-            "ll_streq must return Bool"
-        );
     }
 
-    /// `LLHelpers.ll_streq` `@jit.elidable` +
-    /// `@jit.oopspec('stroruni.equal(s1, s2)')`.
-    #[test]
-    fn streq_helper_carries_stroruni_equal_oopspec() {
-        let helper = build_ll_streq_helper_graph("ll_streq", STRPTR.clone())
-            .expect("build_ll_streq_helper_graph");
+    /// `LLHelpers.ll_streq` / `LLHelpers.ll_strconcat` `@jit.elidable` +
+    /// `@jit.oopspec('stroruni.equal(s1, s2)')` /
+    /// `@jit.oopspec('stroruni.concat(s1, s2)')`.
+    fn check_stroruni_oopspec(name: &str, helper: PyGraph, oopspec: &str) {
         assert_eq!(
             helper.func.oopspec.as_deref(),
-            Some("stroruni.equal(s1, s2)"),
-            "builder stamps `ll_streq.oopspec` (`LLHelpers.ll_streq`)"
+            Some(oopspec),
+            "{name}: builder stamps `{name}.oopspec` (`LLHelpers.{name}`)"
         );
         assert!(
             helper.func._elidable_function_,
-            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+            "{name}: rlib/jit.py elidable stamps GraphFunc._elidable_function_"
         );
         let inner = helper.graph.borrow();
         assert_eq!(
             inner.func.as_ref().and_then(|func| func.oopspec.as_deref()),
-            Some("stroruni.equal(s1, s2)"),
-            "graph.func.oopspec is the same stamp `guess_call_kind` reads"
+            Some(oopspec),
+            "{name}: graph.func.oopspec is the same stamp `guess_call_kind` reads"
         );
         assert!(
             inner
                 .func
                 .as_ref()
                 .is_some_and(|func| func._elidable_function_),
-            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
+            "{name}: graph.func._elidable_function_ is the same stamp getcalldescr reads"
         );
         let startblock = inner.startblock.borrow();
-        assert_eq!(startblock.inputargs.len(), 2);
+        assert_eq!(startblock.inputargs.len(), 2, "{name}");
         for (i, expected) in ["s1", "s2"].iter().enumerate() {
             let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
-                panic!("startblock input {i} must be a Variable");
+                panic!("{name}: startblock input {i} must be a Variable");
             };
             assert!(
                 v.name().starts_with(expected),
-                "input {i} variable name = {:?}, expected prefix {expected}",
+                "{name}: input {i} variable name = {:?}, expected prefix {expected}",
                 v.name()
             );
         }
+    }
+
+    #[test]
+    fn stroruni_helpers_carry_oopspec() {
+        check_stroruni_oopspec(
+            "ll_streq",
+            build_ll_streq_helper_graph("ll_streq", STRPTR.clone())
+                .expect("build_ll_streq_helper_graph"),
+            "stroruni.equal(s1, s2)",
+        );
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = RPythonTyper::new(&ann);
+        check_stroruni_oopspec(
+            "ll_strconcat",
+            build_ll_strconcat_helper_graph(&rtyper, "ll_strconcat", STRPTR.clone())
+                .expect("build_ll_strconcat_helper_graph"),
+            "stroruni.concat(s1, s2)",
+        );
     }
 
     /// Passing a non-Ptr lltype should be rejected — propagated from
@@ -16856,40 +16898,6 @@ mod tests {
         );
     }
 
-    /// The synthesised `ll_strcmp` graph carries the helper-identity
-    /// `name` on both `FunctionGraph.name` and `func.name`, exposes
-    /// the two `s1` / `s2` input slots via the startblock's
-    /// inputargs, and returns `Signed` (since the diff / len-diff
-    /// branches return raw integers and the NULL-pair branches feed
-    /// `Signed(1)` / `Signed(0)` into the same slot).
-    #[test]
-    fn build_ll_strcmp_carries_name_two_inputs_and_signed_return() {
-        let helper = build_ll_strcmp_helper_graph("ll_strcmp", STRPTR.clone()).unwrap();
-        assert_eq!(helper.func.name, "ll_strcmp");
-        let inner = helper.graph.borrow();
-        assert_eq!(inner.name, "ll_strcmp");
-        let startblock = inner.startblock.borrow();
-        assert_eq!(startblock.inputargs.len(), 2);
-        for (i, expected) in ["s1", "s2"].iter().enumerate() {
-            let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
-                panic!("startblock input {i} must be a Variable");
-            };
-            assert!(
-                v.name().starts_with(expected),
-                "input {i} variable name = {:?}, expected prefix {expected}",
-                v.name()
-            );
-        }
-        let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
-        };
-        assert_eq!(
-            ret.concretetype.borrow().clone(),
-            Some(LowLevelType::Signed),
-            "ll_strcmp must return Signed"
-        );
-    }
-
     /// Passing a non-Ptr lltype should be rejected — propagated from
     /// the shared `chars_array_ptr_lltype_from_strptr` guard.
     #[test]
@@ -16899,28 +16907,14 @@ mod tests {
         assert!(format!("{err:?}").contains("Ptr(STR/UNICODE)"));
     }
 
-    /// `ll_startswith` synthesised against `Ptr(STR)` produces the
-    /// expected 3-block-plus-returnblock CFG. start (getsubstruct ×2,
-    /// getarraysize ×2, int_lt) → block_loop_cond (int_lt) →
-    /// block_loop_body (getarrayitem ×2, char_eq, int_add). Loop body
-    /// True branch cycles back to loop_cond.
+    /// `ll_startswith` / `ll_endswith` synthesised against `Ptr(STR)`
+    /// produce the 3-block-plus-returnblock CFG. startswith start is
+    /// getsubstruct ×2, getarraysize ×2, int_lt; endswith inserts
+    /// `int_sub` for the suffix offset. Loop cond is int_lt; loop body
+    /// compares chars (`char_eq`) and the True branch cycles back to
+    /// loop_cond.
     #[test]
-    fn build_ll_startswith_synthesizes_length_check_then_loop_cfg_for_str() {
-        let helper = build_ll_startswith_helper_graph("ll_startswith", STRPTR.clone())
-            .expect("build_ll_startswith_helper_graph for STR");
-        assert!(
-            helper.func._elidable_function_,
-            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
-        );
-        let inner = helper.graph.borrow();
-        assert!(
-            inner
-                .func
-                .as_ref()
-                .is_some_and(|func| func._elidable_function_),
-            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
-        );
-
+    fn build_ll_startswith_and_endswith_synthesize_loop_cfg_for_str() {
         fn pick_exit_target(
             block: &crate::flowspace::model::BlockRef,
             want_true: bool,
@@ -16935,53 +16929,99 @@ mod tests {
             link.borrow().target.as_ref().unwrap().clone()
         }
 
-        // start: 4 chars/len ops + int_lt.
-        let startblock = inner.startblock.borrow();
-        let start_ops: Vec<&str> = startblock
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(
-            start_ops,
-            vec![
-                "getsubstruct",
-                "getarraysize",
-                "getsubstruct",
-                "getarraysize",
-                "int_lt",
-            ]
-        );
-        drop(startblock);
+        let cases: [(
+            &str,
+            fn(&str, LowLevelType) -> Result<PyGraph, TyperError>,
+            &str,
+            &[&str],
+            &[&str],
+        ); 2] = [
+            (
+                "startswith",
+                build_ll_startswith_helper_graph,
+                "ll_startswith",
+                &[
+                    "getsubstruct",
+                    "getarraysize",
+                    "getsubstruct",
+                    "getarraysize",
+                    "int_lt",
+                ],
+                &["getarrayitem", "getarrayitem", "char_eq", "int_add"],
+            ),
+            (
+                "endswith",
+                build_ll_endswith_helper_graph,
+                "ll_endswith",
+                &[
+                    "getsubstruct",
+                    "getarraysize",
+                    "getsubstruct",
+                    "getarraysize",
+                    "int_sub",
+                    "int_lt",
+                ],
+                &[
+                    "int_add",
+                    "getarrayitem",
+                    "getarrayitem",
+                    "char_eq",
+                    "int_add",
+                ],
+            ),
+        ];
+        for (name, builder, helper_name, expected_start, expected_body) in cases {
+            let helper = builder(helper_name, STRPTR.clone()).unwrap_or_else(|err| {
+                panic!("{name}: build_ll_{name}_helper_graph for STR: {err:?}")
+            });
+            assert!(
+                helper.func._elidable_function_,
+                "{name}: rlib/jit.py elidable stamps GraphFunc._elidable_function_"
+            );
+            let inner = helper.graph.borrow();
+            assert!(
+                inner
+                    .func
+                    .as_ref()
+                    .is_some_and(|func| func._elidable_function_),
+                "{name}: graph.func._elidable_function_ is the same stamp getcalldescr reads"
+            );
 
-        // start False (len1 >= len2) → block_loop_cond (int_lt).
-        let loop_cond = pick_exit_target(&inner.startblock, false);
-        let loop_cond_borrow = loop_cond.borrow();
-        let cond_ops: Vec<&str> = loop_cond_borrow
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(cond_ops, vec!["int_lt"]);
-        drop(loop_cond_borrow);
+            let startblock = inner.startblock.borrow();
+            let start_ops: Vec<&str> = startblock
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect();
+            assert_eq!(start_ops, expected_start, "{name}");
+            drop(startblock);
 
-        // block_loop_cond True → block_loop_body.
-        let loop_body = pick_exit_target(&loop_cond, true);
-        let loop_body_borrow = loop_body.borrow();
-        let body_ops: Vec<&str> = loop_body_borrow
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(
-            body_ops,
-            vec!["getarrayitem", "getarrayitem", "char_eq", "int_add"]
-        );
-        drop(loop_body_borrow);
+            let loop_cond = pick_exit_target(&inner.startblock, false);
+            let loop_cond_borrow = loop_cond.borrow();
+            let cond_ops: Vec<&str> = loop_cond_borrow
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect();
+            assert_eq!(cond_ops, vec!["int_lt"], "{name}");
+            drop(loop_cond_borrow);
 
-        // block_loop_body True (chars match) cycles back to loop_cond.
-        let body_true_target = pick_exit_target(&loop_body, true);
-        assert!(std::rc::Rc::ptr_eq(&body_true_target, &loop_cond));
+            let loop_body = pick_exit_target(&loop_cond, true);
+            let loop_body_borrow = loop_body.borrow();
+            let body_ops: Vec<&str> = loop_body_borrow
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect();
+            assert_eq!(body_ops, expected_body, "{name}");
+            drop(loop_body_borrow);
+
+            let body_true_target = pick_exit_target(&loop_body, true);
+            assert!(
+                std::rc::Rc::ptr_eq(&body_true_target, &loop_cond),
+                "{name}: loop body True branch cycles back to loop_cond"
+            );
+        }
     }
 
     /// `ll_startswith` against `Ptr(UNICODE)` differs only in the
@@ -17021,39 +17061,6 @@ mod tests {
         );
     }
 
-    /// The synthesised `ll_startswith` graph carries the helper-identity
-    /// `name` on both `FunctionGraph.name` and `func.name`, exposes the
-    /// two `s1` / `s2` input slots, and returns Bool. Mirrors the
-    /// existing `build_ll_streq_carries_name_two_inputs_and_bool_return`
-    /// covenant.
-    #[test]
-    fn build_ll_startswith_carries_name_two_inputs_and_bool_return() {
-        let helper = build_ll_startswith_helper_graph("ll_startswith", STRPTR.clone()).unwrap();
-        assert_eq!(helper.func.name, "ll_startswith");
-        let inner = helper.graph.borrow();
-        assert_eq!(inner.name, "ll_startswith");
-        let startblock = inner.startblock.borrow();
-        assert_eq!(startblock.inputargs.len(), 2);
-        for (i, expected) in ["s1", "s2"].iter().enumerate() {
-            let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
-                panic!("startblock input {i} must be a Variable");
-            };
-            assert!(
-                v.name().starts_with(expected),
-                "input {i} variable name = {:?}, expected prefix {expected}",
-                v.name()
-            );
-        }
-        let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
-        };
-        assert_eq!(
-            ret.concretetype.borrow().clone(),
-            Some(LowLevelType::Bool),
-            "ll_startswith must return Bool"
-        );
-    }
-
     /// Passing a non-Ptr lltype should be rejected — propagated from
     /// the shared `chars_array_ptr_lltype_from_strptr` guard.
     #[test]
@@ -17061,96 +17068,6 @@ mod tests {
         let err = build_ll_startswith_helper_graph("ll_startswith", LowLevelType::Char)
             .expect_err("non-Ptr input must fail");
         assert!(format!("{err:?}").contains("Ptr(STR/UNICODE)"));
-    }
-
-    /// `ll_endswith` synthesised against `Ptr(STR)` produces the
-    /// expected 3-block-plus-returnblock CFG. start (getsubstruct ×2,
-    /// getarraysize ×2, int_sub offset, int_lt) → block_loop_cond
-    /// (int_lt) → block_loop_body (int_add idx, getarrayitem ×2,
-    /// char_eq, int_add j_next). Loop body True branch cycles back to
-    /// loop_cond.
-    #[test]
-    fn build_ll_endswith_synthesizes_offset_loop_cfg_for_str() {
-        let helper = build_ll_endswith_helper_graph("ll_endswith", STRPTR.clone())
-            .expect("build_ll_endswith_helper_graph for STR");
-        assert!(
-            helper.func._elidable_function_,
-            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
-        );
-        let inner = helper.graph.borrow();
-        assert!(
-            inner
-                .func
-                .as_ref()
-                .is_some_and(|func| func._elidable_function_),
-            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
-        );
-
-        fn pick_exit_target(
-            block: &crate::flowspace::model::BlockRef,
-            want_true: bool,
-        ) -> crate::flowspace::model::BlockRef {
-            let target_value = ConstValue::Bool(want_true);
-            let block_borrow = block.borrow();
-            let link = block_borrow
-                .exits
-                .iter()
-                .find(|l| matches!(l.borrow().exitcase, Some(Hlvalue::Constant(ref c)) if c.value == target_value))
-                .expect("matching exit");
-            link.borrow().target.as_ref().unwrap().clone()
-        }
-
-        let startblock = inner.startblock.borrow();
-        let start_ops: Vec<&str> = startblock
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(
-            start_ops,
-            vec![
-                "getsubstruct",
-                "getarraysize",
-                "getsubstruct",
-                "getarraysize",
-                "int_sub",
-                "int_lt",
-            ]
-        );
-        drop(startblock);
-
-        let loop_cond = pick_exit_target(&inner.startblock, false);
-        let loop_cond_borrow = loop_cond.borrow();
-        let cond_ops: Vec<&str> = loop_cond_borrow
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(cond_ops, vec!["int_lt"]);
-        drop(loop_cond_borrow);
-
-        let loop_body = pick_exit_target(&loop_cond, true);
-        let loop_body_borrow = loop_body.borrow();
-        let body_ops: Vec<&str> = loop_body_borrow
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(
-            body_ops,
-            vec![
-                "int_add",
-                "getarrayitem",
-                "getarrayitem",
-                "char_eq",
-                "int_add",
-            ]
-        );
-        drop(loop_body_borrow);
-
-        // Loop body True branch (chars match) cycles back to loop_cond.
-        let body_true_target = pick_exit_target(&loop_body, true);
-        assert!(std::rc::Rc::ptr_eq(&body_true_target, &loop_cond));
     }
 
     /// `ll_endswith` against `Ptr(UNICODE)` differs only in the
@@ -17192,36 +17109,6 @@ mod tests {
                 "unichar_eq",
                 "int_add",
             ]
-        );
-    }
-
-    /// The synthesised `ll_endswith` graph carries the helper-identity
-    /// `name`, exposes the two `s1` / `s2` input slots, and returns Bool.
-    #[test]
-    fn build_ll_endswith_carries_name_two_inputs_and_bool_return() {
-        let helper = build_ll_endswith_helper_graph("ll_endswith", STRPTR.clone()).unwrap();
-        assert_eq!(helper.func.name, "ll_endswith");
-        let inner = helper.graph.borrow();
-        assert_eq!(inner.name, "ll_endswith");
-        let startblock = inner.startblock.borrow();
-        assert_eq!(startblock.inputargs.len(), 2);
-        for (i, expected) in ["s1", "s2"].iter().enumerate() {
-            let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
-                panic!("startblock input {i} must be a Variable");
-            };
-            assert!(
-                v.name().starts_with(expected),
-                "input {i} variable name = {:?}, expected prefix {expected}",
-                v.name()
-            );
-        }
-        let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
-        };
-        assert_eq!(
-            ret.concretetype.borrow().clone(),
-            Some(LowLevelType::Bool),
-            "ll_endswith must return Bool"
         );
     }
 
@@ -17583,13 +17470,7 @@ mod tests {
             .collect();
         assert_eq!(start_ops, vec!["getsubstruct", "direct_call"]);
 
-        // direct_call's first arg must be a funcptr Constant (LLPtr).
-        let direct_call_op = &startblock.operations[1];
-        let Hlvalue::Constant(c_func) = &direct_call_op.args[0] else {
-            panic!("direct_call arg[0] must be a Constant funcptr");
-        };
-        let dbg = format!("{:?}", c_func.value);
-        assert!(dbg.contains("LLPtr"), "expected LLPtr funcptr, got {dbg}");
+        assert_eq!(called_function(&startblock.operations[1]), "_hash_string");
     }
 
     /// `_ll_strhash` synthesised against `Ptr(STR)` produces a
@@ -18201,50 +18082,6 @@ mod tests {
             !has_inline_copy(&str_inner) && !has_inline_copy(&uni_inner),
             "no copystrcontent/copyunicodecontent"
         );
-    }
-
-    /// `LLHelpers.ll_strconcat` `@jit.elidable` +
-    /// `@jit.oopspec('stroruni.concat(s1, s2)')`.
-    #[test]
-    fn strconcat_helper_carries_stroruni_concat_oopspec() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = RPythonTyper::new(&ann);
-        let helper = build_ll_strconcat_helper_graph(&rtyper, "ll_strconcat", STRPTR.clone())
-            .expect("build_ll_strconcat_helper_graph");
-        assert_eq!(
-            helper.func.oopspec.as_deref(),
-            Some("stroruni.concat(s1, s2)"),
-            "builder stamps `ll_strconcat.oopspec` (`LLHelpers.ll_strconcat`)"
-        );
-        assert!(
-            helper.func._elidable_function_,
-            "rlib/jit.py elidable stamps GraphFunc._elidable_function_"
-        );
-        let inner = helper.graph.borrow();
-        assert_eq!(
-            inner.func.as_ref().and_then(|func| func.oopspec.as_deref()),
-            Some("stroruni.concat(s1, s2)"),
-            "graph.func.oopspec is the same stamp `guess_call_kind` reads"
-        );
-        assert!(
-            inner
-                .func
-                .as_ref()
-                .is_some_and(|func| func._elidable_function_),
-            "graph.func._elidable_function_ is the same stamp getcalldescr reads"
-        );
-        let startblock = inner.startblock.borrow();
-        assert_eq!(startblock.inputargs.len(), 2);
-        for (i, expected) in ["s1", "s2"].iter().enumerate() {
-            let Hlvalue::Variable(v) = &startblock.inputargs[i] else {
-                panic!("startblock input {i} must be a Variable");
-            };
-            assert!(
-                v.name().starts_with(expected),
-                "input {i} variable name = {:?}, expected prefix {expected}",
-                v.name()
-            );
-        }
     }
 
     /// `ll_count_char` synthesised against `Ptr(STR)` produces a
@@ -19449,37 +19286,23 @@ mod tests {
         use crate::translator::rtyper::pairtype::pair_rtype_mod;
         use crate::translator::rtyper::rint::unsigned_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Unsigned);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::ByteStr(b"%x".to_vec())));
         hop.args_s.borrow_mut().extend([
@@ -19568,37 +19391,23 @@ mod tests {
         use crate::translator::rtyper::pairtype::pair_rtype_mod;
         use crate::translator::rtyper::rint::signed_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Signed);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::ByteStr(b"%x".to_vec())));
         hop.args_s.borrow_mut().extend([
@@ -19646,37 +19455,23 @@ mod tests {
         use crate::annotator::model::{SomeInteger, SomeString, SomeValue};
         use crate::translator::rtyper::rint::unsigned_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Unsigned);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::UniStr("%x".to_string())));
         hop.args_s.borrow_mut().extend([
@@ -19706,37 +19501,23 @@ mod tests {
         use crate::translator::rtyper::pairtype::pair_rtype_mod;
         use crate::translator::rtyper::rint::unsigned_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Unsigned);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::ByteStr(b"<\xff%x>".to_vec())));
         hop.args_s.borrow_mut().extend([

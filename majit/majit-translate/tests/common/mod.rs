@@ -391,6 +391,13 @@ pub fn shared_context(llbc: &'static Llbc) -> &'static LowerContext<'static> {
     cached_lower_context(llbc)
 }
 
+/// A context of its own for a test that publishes other link-side effects on
+/// the artefact before it lowers. `LowerContext::new` derives the same metadata
+/// from every body again.
+pub fn own_context(llbc: &'static Llbc) -> LowerContext<'static> {
+    shared_context(llbc).clone()
+}
+
 /// `harvest_root_stack_touching_paths` of pyre-object, once per process.
 ///
 /// pyre-object declares the root-stack API, so `analyze_external_call`

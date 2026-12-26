@@ -34,9 +34,9 @@ mod common;
 
 use common::{
     INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, artifacts_present, interpreter_llbc,
-    load_llbc, module_llbc, object_llbc, object_root_stack_touching_paths, shared_context,
-    with_llbc_link_read, with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
-    with_shared_lowering_many,
+    load_llbc, module_llbc, object_llbc, object_root_stack_touching_paths, own_context,
+    shared_context, with_llbc_link_read, with_llbc_link_state, with_llbc_link_state_many,
+    with_llbc_link_write, with_shared_lowering, with_shared_lowering_many,
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
@@ -78,8 +78,8 @@ fn extras_for(llbc: &'static Llbc) -> Vec<&'static Llbc> {
     }
 }
 
-fn context_with_extras<'a>(llbc: &'a Llbc, extras: &[&Llbc]) -> LowerContext<'a> {
-    let mut context = LowerContext::new(llbc);
+fn context_with_extras(llbc: &'static Llbc, extras: &[&Llbc]) -> LowerContext<'static> {
+    let mut context = own_context(llbc);
     for extra in extras {
         context.note_loaded_crate_bodies(extra);
     }
@@ -174,6 +174,66 @@ fn calls_to(graph: &FunctionGraph, leaf: &str) -> usize {
             _ => false,
         })
         .count()
+}
+
+/// Calls that open, fill, read or close a root bracket.
+const ROOT_BRACKET_LEAVES: &[&str] = &[
+    "push_roots",
+    "pin_root",
+    "pin_roots",
+    "pin_block",
+    "publish",
+    "publish_roots",
+    "normalize",
+    "normalize_roots",
+    "shadow_stack_len",
+    "shadow_stack_get",
+    "shadow_stack_set",
+    "shadow_stack_copy_range",
+    "root_scope_close",
+];
+
+/// No call of a root bracket, nor of an `also` leaf, is left in the graph.
+#[track_caller]
+fn assert_no_root_bracket(graph: &FunctionGraph, name: &str, also: &[&str]) {
+    let left: Vec<_> = ROOT_BRACKET_LEAVES
+        .iter()
+        .chain(also)
+        .filter(|leaf| calls_to(graph, leaf) != 0)
+        .collect();
+    assert!(left.is_empty(), "{name} still calls {left:?}");
+}
+
+/// Run `f` on the interpreter artefact after pyre-object's root-stack effects
+/// are published on it, the order the production driver uses.
+fn with_object_effects(f: impl FnOnce(&'static Llbc, &LowerContext<'_>)) {
+    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
+        return;
+    }
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    with_llbc_link_state(interpreter, || {
+        let touching = object_root_stack_touching_paths().to_vec();
+        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
+        f(interpreter, &context_with_extras(interpreter, &[object]));
+    });
+}
+
+/// `with_object_effects` for pyre-module, which also sees the interpreter's.
+fn with_module_effects(f: impl FnOnce(&'static Llbc, &LowerContext<'_>)) {
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    let module = load_llbc(MODULE_LLBC);
+    with_llbc_link_state_many(&[object, interpreter, module], || {
+        let mut crates = Vec::new();
+        let mut touching = Vec::new();
+        for llbc in [object, interpreter, module] {
+            llbc.set_root_stack_effects(crates.clone(), touching.clone());
+            touching.extend(majit_translate::front::mir::harvest_root_stack_touching_paths(llbc));
+            crates.push(llbc.crate_name().to_string());
+        }
+        f(module, &context_with_extras(module, &[object, interpreter]));
+    });
 }
 
 fn assert_bracket_closes(llbc: &'static Llbc, leaf: &str) {
@@ -847,189 +907,78 @@ fn reachable_closes(graph: &FunctionGraph) -> usize {
 }
 
 /// A bracket whose slots are all constant offsets from the body's own depth
-/// leaves no shadow-stack call in the lowered graph:
-/// `w_range_iter_one_arg_new` opens a scope around its allocation.
+/// leaves no shadow-stack call in the lowered graph, so a walk of the body
+/// records its operations instead of a residual `push_roots`.
 #[test]
 fn a_constant_offset_bracket_is_scalar_replaced() {
-    let llbc = object_llbc();
-    let graph = lower_named(llbc, "w_range_iter_one_arg_new");
-    for leaf in [
-        "push_roots",
-        "shadow_stack_len",
-        "publish_roots",
-        "normalize_roots",
-        "shadow_stack_get",
-        "root_scope_close_word",
+    for name in [
+        "w_range_iter_one_arg_new",
+        "ll_listslice_inner",
+        "ll_listslice_new_int_list",
+        "install_ascii_items",
+        "format_int_decimal",
     ] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "w_range_iter_one_arg_new still calls {leaf} after the bracket was scalar-replaced"
-        );
+        assert_no_root_bracket(&lower_named(object_llbc(), name), name, &["base"]);
     }
-}
-
-/// `ll_listslice_inner` opens, pins, and closes on every return so a
-/// BINARY_SLICE caller can erase its own bracket and walk this body.
-#[test]
-fn ll_listslice_inner_is_depth_neutral() {
-    let llbc = object_llbc();
-    with_llbc_link_state(llbc, || {
-        majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
-        let names = majit_translate::front::mir::discover_depth_neutral_fns(llbc);
-        assert!(
-            names.iter().any(|id| {
-                id.split('|')
-                    .next()
-                    .is_some_and(|n| n.ends_with("::ll_listslice_inner"))
-            }),
-            "ll_listslice_inner must be depth-neutral, got {names:?}"
-        );
-    });
-}
-
-/// The inner list-copy body is scalar-replaced: the walk records the
-/// strategy copy, not residual `push_roots`.
-#[test]
-fn ll_listslice_inner_bracket_is_scalar_replaced() {
-    let llbc = object_llbc();
-    with_llbc_link_state(llbc, || {
-        majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
-        let graph = lower_named(llbc, "ll_listslice_inner");
-        for leaf in [
-            "push_roots",
-            "shadow_stack_len",
-            "publish_roots",
-            "normalize_roots",
-            "shadow_stack_get",
-            "pin_root",
-            "root_scope_close_word",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "ll_listslice_inner still calls {leaf} after the bracket was scalar-replaced"
-            );
-        }
-    });
+    for name in [
+        "eval_slice_index",
+        // Pins across `tuple_iter_descr_next`.
+        "zip_two_tuple_next",
+        // Batch-publishes the operands and calls `eval_slice_index`, which is
+        // stack-sensitive.
+        "binary_slice_values_inner",
+        // Publishes a 4-element array, then the incoming `args` slice.
+        "finish_for_call_with_globals_obj",
+        "get_and_call_function",
+        "get_and_call_function_slow",
+    ] {
+        assert_no_root_bracket(&lower_named(interpreter_llbc(), name), name, &[]);
+    }
 }
 
 /// `funccall_flat_from_args` pins 2..=6 slots per `match nargs` arm, so
 /// the join after that match is `AtMerge`. A later `match nargs` with
 /// matching suffix gets is the same scrutinee (`constfold.constant_diffuse`
-/// / `rewire_link_for_known_exitswitch`); erasure takes `push_roots` /
-/// `pin_roots` / `get` out of the jitcode.
+/// / `rewire_link_for_known_exitswitch`). `set_add_value` is inlined by
+/// BUILD_SET (`flatten.rs inline_call_targets::SET_ADD`).
 #[test]
-fn funccall_flat_from_args_bracket_is_scalar_replaced() {
+fn a_bracket_pinned_per_match_arm_is_scalar_replaced() {
     let llbc = interpreter_llbc();
     with_llbc_link_state(llbc, || {
-        majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
-        let fd = fun_decl_named(llbc, "funccall_flat_from_args");
-        let body = fd
-            .unstructured()
-            .expect("funccall_flat_from_args has an unstructured body");
-        match shadow_stack_erase_status(llbc, fd, &body) {
-            Ok(true) => {}
-            Ok(false) => panic!("funccall_flat_from_args has no bracket to erase"),
-            Err(reason) => panic!("funccall_flat_from_args erase refused: {reason}"),
-        }
-        let graph = lower_named(llbc, "funccall_flat_from_args");
-        for leaf in [
-            "push_roots",
-            "pin_roots",
-            "pin_root",
-            "get",
-            "shadow_stack_get",
-            "root_scope_close",
+        for (name, also) in [
+            ("funccall_flat_from_args", "get"),
+            ("set_add_value", "base"),
         ] {
+            let fd = fun_decl_named(llbc, name);
+            let body = fd.unstructured().expect("an unstructured body");
             assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "funccall_flat_from_args still calls {leaf} after the nargs-pin merge was erased"
+                shadow_stack_erase_status(llbc, fd, &body),
+                Ok(true),
+                "{name}"
             );
+            assert_no_root_bracket(&lower_named(llbc, name), name, &[also]);
         }
     });
 }
 
-/// `eval_slice_index` opens, pins, and closes on every return. The
-/// path-sensitive walk classifies that body as depth-neutral.
+/// A body that opens, pins, and closes on every return is depth-neutral, so
+/// a caller can erase its own bracket around the call.
 #[test]
-fn eval_slice_index_is_depth_neutral() {
-    let llbc = interpreter_llbc();
-    with_llbc_link_state(llbc, || {
-        majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
-        let names = majit_translate::front::mir::discover_depth_neutral_fns(llbc);
-        assert!(
-            names.iter().any(|id| {
-                id.split('|')
-                    .next()
-                    .is_some_and(|n| n.ends_with("::eval_slice_index"))
-            }),
-            "eval_slice_index must be depth-neutral, got {names:?}"
-        );
-        let graph = lower_named(llbc, "eval_slice_index");
-        for leaf in [
-            "push_roots",
-            "pin_root",
-            "shadow_stack_get",
-            "root_scope_close_word",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "eval_slice_index still calls {leaf} after the bracket was scalar-replaced"
-            );
-        }
-    });
-}
-
-/// `zip_two_tuple_next` pins across `tuple_iter_descr_next`. Observes
-/// inside its Open is erasable, so the helper jitcode has no root bracket.
-#[test]
-fn zip_two_tuple_next_bracket_is_scalar_replaced() {
-    let llbc = interpreter_llbc();
-    with_llbc_link_state(llbc, || {
-        majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
-        let graph = lower_named(llbc, "zip_two_tuple_next");
-        for leaf in [
-            "push_roots",
-            "shadow_stack_len",
-            "publish_roots",
-            "normalize_roots",
-            "shadow_stack_get",
-            "pin_root",
-            "root_scope_close_word",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "zip_two_tuple_next still calls {leaf} after the bracket was scalar-replaced"
-            );
-        }
-    });
-}
-
-/// `binary_slice_values_inner` opens a RootScope, batch-publishes the three
-/// operands, and calls `eval_slice_index`. A stack-sensitive callee used
-/// to refuse the whole rewrite; the walker then aborted on `push_roots`.
-#[test]
-fn binary_slice_values_inner_bracket_is_scalar_replaced() {
-    let llbc = interpreter_llbc();
-    let graph = lower_named(llbc, "binary_slice_values_inner");
-    for leaf in [
-        "push_roots",
-        "shadow_stack_len",
-        "publish_roots",
-        "normalize_roots",
-        "shadow_stack_get",
-        "pin_root",
-        "root_scope_close_word",
+fn a_body_that_closes_on_every_return_is_depth_neutral() {
+    for (llbc, name) in [
+        (object_llbc(), "::ll_listslice_inner"),
+        (interpreter_llbc(), "::eval_slice_index"),
     ] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "binary_slice_values_inner still calls {leaf} after the bracket was scalar-replaced"
-        );
+        with_llbc_link_state(llbc, || {
+            majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
+            let names = majit_translate::front::mir::discover_depth_neutral_fns(llbc);
+            assert!(
+                names
+                    .iter()
+                    .any(|id| id.split('|').next().is_some_and(|n| n.ends_with(name))),
+                "{name} must be depth-neutral, got {names:?}"
+            );
+        });
     }
 }
 
@@ -1074,21 +1023,7 @@ fn binary_slice_values_inner_erases_with_linked_object_sensitive_set() {
             interpreter.register_stack_depth_neutral_fns(neutral);
             interpreter.mark_stack_sensitive_fns_complete();
             let graph = lower_fun(interpreter, &context, "binary_slice_values_inner");
-            for leaf in [
-                "push_roots",
-                "shadow_stack_len",
-                "publish_roots",
-                "normalize_roots",
-                "shadow_stack_get",
-                "pin_root",
-                "root_scope_close_word",
-            ] {
-                assert_eq!(
-                    calls_to(&graph, leaf),
-                    0,
-                    "binary_slice_values_inner still calls {leaf} after the linked object set was published"
-                );
-            }
+            assert_no_root_bracket(&graph, "binary_slice_values_inner", &[]);
         })
     });
 }
@@ -1388,118 +1323,6 @@ fn a_captured_len_getter_lowers_once_root_stack_effects_are_published() {
             "a captured-len getter must lower once root-stack effects are published"
         );
     });
-}
-
-/// `install_ascii_items` pins the list and the fresh block around the
-/// owner barrier + field stores. `pin_block` / `UnicodeArray::install`
-/// as callees refuse the rewrite (`returns_index` / nested Open); the
-/// in-body `shadow_stack_len` + `pin_root` shape is the one
-/// `ll_listslice_new_int_list` uses, so the walked jitcode has no
-/// residual `push_roots`.
-#[test]
-fn install_ascii_items_bracket_is_scalar_replaced() {
-    let llbc = object_llbc();
-    let graph = lower_named(llbc, "install_ascii_items");
-    for leaf in [
-        "push_roots",
-        "shadow_stack_len",
-        "publish_roots",
-        "normalize_roots",
-        "shadow_stack_get",
-        "pin_root",
-        "pin_block",
-        "root_scope_close",
-    ] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "install_ascii_items still calls {leaf} after the bracket was scalar-replaced"
-        );
-    }
-}
-
-/// `ll_listslice_new_int_list` pins source and dest around `newlist` +
-/// `ll_arraycopy`. The native RootScope is scalar-replaced so a
-/// BINARY_SLICE sub-walk records the copy, not residual `pin_root`.
-#[test]
-fn ll_listslice_new_int_list_bracket_is_scalar_replaced() {
-    let llbc = object_llbc();
-    let graph = lower_named(llbc, "ll_listslice_new_int_list");
-    for leaf in [
-        "push_roots",
-        "shadow_stack_len",
-        "publish_roots",
-        "normalize_roots",
-        "shadow_stack_get",
-        "pin_root",
-        "root_scope_close_word",
-    ] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "ll_listslice_new_int_list still calls {leaf} after the bracket was scalar-replaced"
-        );
-    }
-}
-
-/// `format_int_decimal` roots the fill, the sign and the digits across the
-/// collecting `mallocstr` helpers. The FORMAT_WITH_SPEC int fold descends its
-/// body, so the bracket must be scalar-replaced rather than left as residual
-/// shadow-stack calls the sub-walk cannot trace.
-#[test]
-fn format_int_decimal_bracket_is_scalar_replaced() {
-    let llbc = object_llbc();
-    let graph = lower_named(llbc, "format_int_decimal");
-    for leaf in [
-        "push_roots",
-        "shadow_stack_len",
-        "publish_roots",
-        "pin_roots",
-        "shadow_stack_get",
-        "pin_root",
-        "base",
-        "shadow_stack_set",
-        "root_scope_close_word",
-    ] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "format_int_decimal still calls {leaf} after the bracket was scalar-replaced"
-        );
-    }
-}
-
-/// BUILD_SET inlines `set_add_value` (`flatten.rs
-/// inline_call_targets::SET_ADD`). A bracket left as residual shadow-stack
-/// calls makes the walker residualize the whole body through its fnaddr.
-#[test]
-fn set_add_value_bracket_is_scalar_replaced() {
-    let llbc = interpreter_llbc();
-    let fd = fun_decl_named(llbc, "set_add_value");
-    let body = fd
-        .unstructured()
-        .expect("set_add_value has an unstructured body");
-    match shadow_stack_erase_status(llbc, fd, &body) {
-        Ok(true) => {}
-        Ok(false) => panic!("set_add_value has no bracket to erase"),
-        Err(reason) => panic!("set_add_value erase refused: {reason}"),
-    }
-    let graph = lower_named(llbc, "set_add_value");
-    for leaf in [
-        "push_roots",
-        "shadow_stack_len",
-        "pin_roots",
-        "shadow_stack_get",
-        "pin_root",
-        "base",
-        "root_scope_close_word",
-    ] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "set_add_value still calls {leaf} after the bracket was scalar-replaced"
-        );
-    }
 }
 
 /// `wrap_set_element_hash_error` reads `err.message_wtf8()` through
@@ -2406,36 +2229,42 @@ fn w_list_adopt_int_items_fuses_to_new_with_vtable() {
     );
 }
 
-/// Nested exclusive RootScopes in `zip_two_tuple_next` close before they
-/// merge with a sibling that never opened them. Closing must drop that
-/// set's pin-count key; leftover keys refuse the rewrite and leave a
-/// residual unpublished `push_roots`. FOR_ITER over zip already calls
-/// `zip_two_tuple_next` as a residual; the body is not descended.
+/// Upstream `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots` run
+/// after `make_jitcodes`, so the codewriter never sees these brackets once
+/// pyre-object's root-stack effects are known.
 #[test]
-fn zip_two_tuple_next_erases_the_nested_root_brackets() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
-        let graph = lower_fun(interpreter, &context, "zip_two_tuple_next");
-        for leaf in [
-            "push_roots",
-            "pin_root",
-            "pin_roots",
-            "shadow_stack_len",
-            "shadow_stack_get",
-            "root_scope_close",
+fn a_bracket_is_erased_with_the_object_effects_published() {
+    with_object_effects(|interpreter, context| {
+        for name in [
+            // One bracket nested in another.
+            "zip_two_tuple_next",
+            // Free `pin_root` calls onto a `shadow_stack_len` base. Scalar
+            // replacement refuses the body for `__index__`; `RootBracketPlan`
+            // erases the bracket.
+            "slice_unpack",
+            // Closures capture the `pin_roots` index.
+            "long_rshift",
+            // Pins the incoming slice, then one more slot.
+            "__majit_wrap_dict_descr_keys",
+            "baseobjspace::isinstance",
         ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "zip_two_tuple_next still calls {leaf} after nested-scope erasure"
+            assert_no_root_bracket(&lower_fun(interpreter, context, name), name, &[]);
+        }
+        for name in [
+            "error::pyerror_from_exc_object",
+            "eval::handle_bytecode_except_operation_error",
+            "eval::handle_operation_error_attach_tb",
+            "pytraceback::w_pytraceback_for_frame",
+            "pytraceback::record_application_traceback",
+            // Reads the pinned arguments back through closures.
+            "importing::dunder_import_inner",
+        ] {
+            let outcome = majit_translate::front::mir::shadow_stack_erase_named(
+                interpreter,
+                &format!("::{name}"),
             );
+            assert_eq!(outcome, "erased", "{name}");
+            assert_no_root_bracket(&lower_fun(interpreter, context, name), name, &[]);
         }
     });
 }
@@ -2447,15 +2276,7 @@ fn zip_two_tuple_next_erases_the_nested_root_brackets() {
 /// the bracket is not a residual `push_roots`.
 #[test]
 fn frame_box_new_erases_the_explicit_drop_root_bracket() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+    with_object_effects(|interpreter, context| {
         let fd = interpreter
             .iter_local_fns()
             .find(|fd| {
@@ -2465,202 +2286,9 @@ fn frame_box_new_erases_the_explicit_drop_root_bracket() {
                     .is_some_and(|text| text.starts_with("fn new_placed(mut frame: PyFrame"))
             })
             .expect("FrameBox::new_placed");
-        let graph = lower_fun_decl(&context, fd)
+        let graph = lower_fun_decl(context, fd)
             .unwrap_or_else(|e| panic!("lower FrameBox::new_placed: {e:?}"));
-        let leftover: Vec<String> = graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .filter_map(|op| match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => {
-                    let leaf = segments.last().map(String::as_str).unwrap_or("");
-                    let forbidden = matches!(
-                        leaf,
-                        "push_roots"
-                            | "pin_root"
-                            | "publish"
-                            | "normalize"
-                            | "get"
-                            | "root_scope_close"
-                    ) || segments
-                        .iter()
-                        .map(String::as_str)
-                        .eq(["core", "mem", "drop"]);
-                    forbidden.then_some(segments.join("::"))
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "FrameBox::new_placed still calls root-bracket leaves after explicit-drop erasure: {leftover:?}"
-        );
-    });
-}
-
-/// Portal attach_tb helpers: one body, no residual rooting CALL. Upstream
-/// `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots` run after
-/// `make_jitcodes`, so the codewriter never sees the bracket.
-#[test]
-fn attach_tb_helpers_erase_root_brackets() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = context_with_extras(interpreter, &[object]);
-        let leaves = [
-            "push_roots",
-            "pin_root",
-            "pin_roots",
-            "shadow_stack_len",
-            "shadow_stack_get",
-            "shadow_stack_set",
-            "root_scope_close",
-            "root_scope_close_word",
-        ];
-        for suffix in [
-            "::error::pyerror_from_exc_object",
-            "::eval::handle_bytecode_except_operation_error",
-            "::eval::handle_operation_error_attach_tb",
-            "::pytraceback::w_pytraceback_for_frame",
-            "::pytraceback::record_application_traceback",
-        ] {
-            let outcome =
-                majit_translate::front::mir::shadow_stack_erase_named(interpreter, suffix);
-            let leaf = suffix.rsplit("::").next().unwrap();
-            let graph = lower_fun(interpreter, &context, leaf);
-            let leftover: Vec<String> = graph
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .filter_map(|op| match &op.kind {
-                    OpKind::Call {
-                        target: CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } => {
-                        let last = segments.last().map(String::as_str).unwrap_or("");
-                        leaves.contains(&last).then_some(segments.join("::"))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let calls: Vec<String> = graph
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .filter_map(|op| match &op.kind {
-                    OpKind::Call {
-                        target: CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } => Some(segments.join("::")),
-                    _ => None,
-                })
-                .collect();
-            eprintln!(
-                "[attach-tb-erase] {suffix} erase={outcome} leftover={leftover:?} calls={calls:?}"
-            );
-            assert_eq!(
-                outcome, "erased",
-                "{suffix} bracket must scalar-replace, got {outcome}; leftover={leftover:?} calls={calls:?}"
-            );
-            assert!(
-                leftover.is_empty(),
-                "{suffix} still calls root-bracket leaves after erasure: {leftover:?}"
-            );
-        }
-    });
-}
-
-/// `slice_unpack` pins with free `pin_root` onto a `shadow_stack_len` base.
-/// Scalar replacement refuses it (`calls-stack-sensitive-fn`: `__index__`),
-/// and [`RootBracketPlan`] erases the bracket, including the len call.
-#[test]
-fn slice_unpack_erases_the_len_named_free_pin_bracket() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = context_with_extras(interpreter, &[object]);
-        let graph = lower_fun(interpreter, &context, "slice_unpack");
-        for leaf in [
-            "push_roots",
-            "pin_root",
-            "pin_roots",
-            "shadow_stack_len",
-            "shadow_stack_get",
-            "root_scope_close_word",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "slice_unpack still calls {leaf} after the len-named free pins were erased"
-            );
-        }
-    });
-}
-
-/// `long_rshift` captures the `pin_roots` index in closures
-/// (`|| shadow_stack_get(base)` / `|| shadow_stack_get(base + 1)`).
-/// Scalar replacement answers those calls as slot copies so the
-/// codewriter never sees the bracket (`gctransform` `push_roots` runs
-/// after `make_jitcodes`).
-#[test]
-fn long_rshift_erases_the_closure_capture_bracket() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
-        let graph = lower_fun(interpreter, &context, "long_rshift");
-        for leaf in [
-            "push_roots",
-            "pin_roots",
-            "shadow_stack_get",
-            "root_scope_close",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "long_rshift still calls {leaf} after the closure capture was erased"
-            );
-        }
-    });
-}
-
-/// `__majit_wrap_dict_descr_keys` pins an incoming `&[PyObjectRef]` then
-/// a later `pin_root`. Scalar replacement answers `get(base)` from the
-/// list and `get(len)` from the extra slot so the codewriter never sees
-/// the bracket (`gctransform` `push_roots` runs after `make_jitcodes`).
-#[test]
-fn dict_descr_keys_erases_the_incoming_slice_bracket() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
-        let graph = lower_fun(interpreter, &context, "__majit_wrap_dict_descr_keys");
-        for leaf in [
-            "push_roots",
-            "pin_roots",
-            "shadow_stack_get",
-            "root_scope_close",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "__majit_wrap_dict_descr_keys still calls {leaf} after the incoming-slice bracket was erased"
-            );
-        }
+        assert_no_root_bracket(&graph, "FrameBox::new_placed", &["get", "drop"]);
     });
 }
 
@@ -2674,101 +2302,27 @@ fn dict_descr_keys_erases_the_incoming_slice_bracket() {
 /// wrap's pins in the jitcode.
 #[test]
 fn wrap_cdata_call_erases_the_incoming_slice_bracket() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    let module = load_llbc(MODULE_LLBC);
-    with_llbc_link_state(object, || {
-        with_llbc_link_state(interpreter, || {
-            with_llbc_link_state(module, || {
-                let mut crates = Vec::new();
-                let mut touching = Vec::new();
-                for llbc in [object, interpreter, module] {
-                    llbc.set_root_stack_effects(crates.clone(), touching.clone());
-                    touching.extend(
-                        majit_translate::front::mir::harvest_root_stack_touching_paths(llbc),
-                    );
-                    crates.push(llbc.crate_name().to_string());
-                }
-                let context = context_with_extras(module, &[object, interpreter]);
-                let graph = lower_fun(module, &context, "__majit_wrap_cdata_call");
-                for leaf in [
-                    "push_roots",
-                    "pin_roots",
-                    "pin_root",
-                    "shadow_stack_get",
-                    "shadow_stack_copy_range",
-                    "root_scope_close_word",
-                ] {
-                    assert_eq!(
-                        calls_to(&graph, leaf),
-                        0,
-                        "wrap still calls {leaf} after incoming-slice erasure"
-                    );
-                }
-                assert!(
-                    calls_to(&graph, "copy_object_slice_range_into_vec") > 0,
-                    "wrap must rewrite copy_range to copy_object_slice_range_into_vec"
-                );
-                assert!(
-                    calls_to(&graph, "call") > 0,
-                    "wrap must still reach ctypefunc::call"
-                );
-                assert!(
-                    calls_to(&graph, "ll_vec_alloc_and_set_r") > 0,
-                    "wrap must allocate the rest-args vec"
-                );
-                assert!(
-                    calls_to(&graph, "ll_vec_free_r") > 0,
-                    "wrap must free the rest-args vec; drop elaboration keeps the \
-         definitely-init Drop of rest and rewrite_op_free frees that header"
-                );
-            });
-        });
-    });
-}
-
-/// `finish_for_call_with_globals_obj` publishes a 4-element array then
-/// the incoming `args` slice. Both runs erase; a leftover `push_roots`
-/// would residualize the whole constructor before `new_frame.run`.
-#[test]
-fn finish_for_call_erases_the_published_slice_bracket() {
-    let llbc = interpreter_llbc();
-    let graph = lower_named(llbc, "finish_for_call_with_globals_obj");
-    for leaf in ["push_roots", "pin_roots", "publish", "root_scope_close"] {
-        assert_eq!(
-            calls_to(&graph, leaf),
-            0,
-            "finish_for_call still calls {leaf} after published-slice erasure"
+    with_module_effects(|module, context| {
+        let graph = lower_fun(module, context, "__majit_wrap_cdata_call");
+        assert_no_root_bracket(&graph, "__majit_wrap_cdata_call", &[]);
+        assert!(
+            calls_to(&graph, "copy_object_slice_range_into_vec") > 0,
+            "wrap must rewrite copy_range to copy_object_slice_range_into_vec"
         );
-    }
-}
-
-/// `get_and_call_function` keeps the Function/METHOD_DESCRIPTOR fast
-/// arms; the `space.get` / `space.call_args` tail lives in
-/// `get_and_call_function_slow` so that graph holds only the descriptor
-/// root bracket. Both must erase it: a leftover `push_roots` is the
-/// truncated-slot read after a TraceTooLong forward blackhole resume.
-#[test]
-fn get_and_call_function_erases_the_descriptor_bracket() {
-    let llbc = interpreter_llbc();
-    for name in ["get_and_call_function", "get_and_call_function_slow"] {
-        let graph = lower_named(llbc, name);
-        for leaf in [
-            "push_roots",
-            "pin_roots",
-            "publish",
-            "normalize",
-            "root_scope_close",
-            "root_scope_close_word",
-            "shadow_stack_get",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "{name} still calls {leaf} after descriptor-bracket erasure"
-            );
-        }
-    }
+        assert!(
+            calls_to(&graph, "call") > 0,
+            "wrap must still reach ctypefunc::call"
+        );
+        assert!(
+            calls_to(&graph, "ll_vec_alloc_and_set_r") > 0,
+            "wrap must allocate the rest-args vec"
+        );
+        assert!(
+            calls_to(&graph, "ll_vec_free_r") > 0,
+            "wrap must free the rest-args vec; drop elaboration keeps the \
+         definitely-init Drop of rest and rewrite_op_free frees that header"
+        );
+    });
 }
 
 fn callee_leaf<'a>(
@@ -2885,55 +2439,19 @@ fn into_generator_named_keeps_heap_frame_root_registration() {
 /// `pyframe.py Frame.__init__` livevars).
 #[test]
 fn do_call_erases_the_n1_incoming_elem_bracket() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    let module = load_llbc(MODULE_LLBC);
-    with_llbc_link_state(object, || {
-        with_llbc_link_state(interpreter, || {
-            with_llbc_link_state(module, || {
-                let mut crates = Vec::new();
-                let mut touching = Vec::new();
-                for llbc in [object, interpreter, module] {
-                    llbc.set_root_stack_effects(crates.clone(), touching.clone());
-                    touching.extend(
-                        majit_translate::front::mir::harvest_root_stack_touching_paths(llbc),
-                    );
-                    crates.push(llbc.crate_name().to_string());
-                }
-                let context = context_with_extras(module, &[object, interpreter]);
-                let graph = lower_fun(module, &context, "do_call");
-                assert_eq!(
-                    calls_to(&graph, "push_roots"),
-                    0,
-                    "n==1 incoming-elem and n>1 incoming-slice push_roots must both erase"
-                );
-                assert_eq!(
-                    calls_to(&graph, "pin_roots"),
-                    0,
-                    "n>1 pin_roots(args_w) must be erased as leftover-slice"
-                );
-                assert_eq!(
-                    calls_to(&graph, "pin_root"),
-                    0,
-                    "n==1 pin_root(args_w[0]) must be erased"
-                );
-                assert_eq!(
-                    calls_to(&graph, "base"),
-                    0,
-                    "n==1 base() must be erased with the incoming-elem bracket"
-                );
-                let array_reads = graph
-                    .blocks
-                    .iter()
-                    .flat_map(|b| b.operations.iter())
-                    .filter(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
-                    .count();
-                assert!(
-                    array_reads > 0,
-                    "get(base) / get(args_slot + i) must rewrite to getarrayitem of args_w"
-                );
-            });
-        });
+    with_module_effects(|module, context| {
+        let graph = lower_fun(module, context, "do_call");
+        assert_no_root_bracket(&graph, "do_call", &["base"]);
+        let array_reads = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
+            .count();
+        assert!(
+            array_reads > 0,
+            "get(base) / get(args_slot + i) must rewrite to getarrayitem of args_w"
+        );
     });
 }
 
@@ -2988,22 +2506,10 @@ fn variables_from_call(
 /// it keeps rewinds the helper's save point and no other.
 #[test]
 fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
-        let graph = lower_fun(interpreter, &context, "w_code_frame_stores_global");
+    with_object_effects(|interpreter, context| {
+        let graph = lower_fun(interpreter, context, "w_code_frame_stores_global");
         for leaf in ["push_roots", "pin_roots", "publish"] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "w_code_frame_stores_global still calls {leaf} after owned-scope erasure"
-            );
+            assert_eq!(calls_to(&graph, leaf), 0, "{leaf}");
         }
         assert!(
             calls_to(&graph, "publish_code_slot_store_rooting") > 0,
@@ -3044,16 +2550,8 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
 /// has no `cast_int_to_ptr` and the callee formals are `r,i,i,r,r`.
 #[test]
 fn publish_code_w_globals_has_no_cast_int_to_ptr() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
-        let graph = lower_fun(interpreter, &context, "publish_code_w_globals");
+    with_object_effects(|interpreter, context| {
+        let graph = lower_fun(interpreter, context, "publish_code_w_globals");
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(
             calls_to(&graph, "cast_int_to_ptr") == 0
@@ -3085,8 +2583,9 @@ fn publish_code_w_globals_has_no_cast_int_to_ptr() {
                 && args.iter().all(|arg| matches!(arg, LinkArg::Value(_)))),
             "owner, two offsets, expected, value: {cas_args:?}"
         );
-        let object_ctx = LowerContext::new(object);
-        let callee = lower_fun(object, &object_ctx, "publish_quasi_immut_cas");
+        let object = object_llbc();
+        let object_ctx = shared_context(object);
+        let callee = lower_fun(object, object_ctx, "publish_quasi_immut_cas");
         let formals = callee.block(callee.startblock).operations.iter();
         let classes: String = formals
             .map_while(|op| match &op.kind {
@@ -3102,75 +2601,6 @@ fn publish_code_w_globals_has_no_cast_int_to_ptr() {
     });
 }
 
-/// `isinstance` (`abstract_isinstance_w`) pins `obj` and `classinfo` across
-/// the `__instancecheck__` lookup and call. Its brackets must erase, or the
-/// `isinstance` gateway descent stops at a residual `push_roots`.
-#[test]
-fn isinstance_bracket_is_scalar_replaced() {
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = context_with_extras(interpreter, &[object]);
-        let graph = lower_fun(interpreter, &context, "baseobjspace::isinstance");
-        for leaf in [
-            "push_roots",
-            "pin_roots",
-            "pin_root",
-            "shadow_stack_get",
-            "root_scope_close_word",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "isinstance still calls {leaf} after the bracket was scalar-replaced"
-            );
-        }
-    });
-}
-
-/// `dunder_import_inner` pins the import arguments and reads them back
-/// through closures over those slots. The closures are slot getters, so
-/// `push_roots` / `pop_roots` (`ShadowStackFrameworkGCTransformer`, after
-/// `make_jitcodes`) must not remain in the lowered graph.
-#[test]
-fn dunder_import_inner_bracket_is_scalar_replaced() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = context_with_extras(interpreter, &[object]);
-        let outcome = majit_translate::front::mir::shadow_stack_erase_named(
-            interpreter,
-            "::importing::dunder_import_inner",
-        );
-        assert_eq!(
-            outcome, "erased",
-            "dunder_import_inner bracket must scalar-replace"
-        );
-        let graph = lower_fun(interpreter, &context, "importing::dunder_import_inner");
-        for leaf in [
-            "push_roots",
-            "pin_roots",
-            "pin_root",
-            "shadow_stack_get",
-            "shadow_stack_len",
-            "root_scope_close_word",
-        ] {
-            assert_eq!(
-                calls_to(&graph, leaf),
-                0,
-                "dunder_import_inner still calls {leaf} after the bracket was scalar-replaced"
-            );
-        }
-    });
-}
-
 /// `_check_not_duplicate_kwargs` passes `existingkeywords_w` itself to
 /// `contains_w_names`, which does not allocate: the looked-inside body opens
 /// no root bracket and builds no copy of the names. The public
@@ -3178,16 +2608,8 @@ fn dunder_import_inner_bracket_is_scalar_replaced() {
 /// `_orig_check_not_duplicate_kwargs`.
 #[test]
 fn check_not_duplicate_kwargs_reads_the_existing_names_without_a_copy() {
-    if !artifacts_present(&[OBJECT_LLBC, INTERPRETER_LLBC]) {
-        return;
-    }
-    let object = load_llbc(OBJECT_LLBC);
-    let interpreter = load_llbc(INTERPRETER_LLBC);
-    with_llbc_link_state(interpreter, || {
-        let touching = object_root_stack_touching_paths().to_vec();
-        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = context_with_extras(interpreter, &[object]);
-        let graph = lower_fun(interpreter, &context, "_orig_check_not_duplicate_kwargs");
+    with_object_effects(|interpreter, context| {
+        let graph = lower_fun(interpreter, context, "_orig_check_not_duplicate_kwargs");
         assert_eq!(calls_to(&graph, "contains_w_names"), 1, "{}", graph.dump());
         for leaf in ["push_roots", "publish", "alloc_args_array"] {
             assert_eq!(calls_to(&graph, leaf), 0, "{leaf}: {}", graph.dump());
@@ -3300,14 +2722,10 @@ fn quasi_immutable_traced_store_is_residual_invalidation_and_setfield() {
 /// `eval_loop_jit` by looking through wrapper bodies, without naming them.
 #[test]
 fn eval_loop_jit_erases_the_cached_slot_handle() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-jit.ullbc"
-    );
-    if !artifacts_present(&[path]) {
+    if !artifacts_present(&[JIT_LLBC]) {
         return;
     }
-    let llbc = Llbc::load(&path).expect("load pyre-jit");
+    let llbc = load_llbc(JIT_LLBC);
     // The portal body is `eval_loop_jit`. The erase pass looks through
     // wrapper bodies (`FrameView::reload`, `reload_loop_frame`) without
     // naming them (`warmspot.py` `gc_enter_roots_frame`).
@@ -3318,7 +2736,7 @@ fn eval_loop_jit_erases_the_cached_slot_handle() {
     let body = fd
         .unstructured()
         .unwrap_or_else(|| panic!("{} has an unstructured body", fd.item_meta.name_path()));
-    match shadow_stack_erase_status(&llbc, fd, &body) {
+    match shadow_stack_erase_status(llbc, fd, &body) {
         Ok(true) => {}
         other => panic!(
             "{} must erase the cached-slot handle, got {other:?}",

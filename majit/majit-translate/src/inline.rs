@@ -2208,16 +2208,7 @@ mod tests {
         let mut g = FunctionGraph::new("callee");
         let entry = g.startblock;
         let base_var = g
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "base".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("base", ValueType::Ref(None)), true)
             .unwrap();
         let idx_var = g.push_op_var(entry, OpKind::ConstInt(0), true).unwrap();
         let result = g.push_op_var(
@@ -2381,16 +2372,7 @@ mod tests {
         let mut caller = FunctionGraph::new("caller");
         let entry = caller.startblock;
         let base_var = caller
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "base".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("base", ValueType::Ref(None)), true)
             .unwrap();
         let result = caller.push_op_var(
             entry,
@@ -2523,16 +2505,7 @@ mod tests {
         let mut outer = FunctionGraph::new("outer");
         let entry = outer.startblock;
         let base_var = outer
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "base".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("base", ValueType::Ref(None)), true)
             .unwrap();
         let result = outer.push_op_var(
             entry,
@@ -2549,16 +2522,7 @@ mod tests {
         let mut caller = FunctionGraph::new("caller");
         let centry = caller.startblock;
         let x_var = caller
-            .push_op_var(
-                centry,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(centry, OpKind::input("x", ValueType::Ref(None)), true)
             .unwrap();
         let result = caller.push_op_var(
             centry,
@@ -2605,16 +2569,7 @@ mod tests {
         let mut caller = FunctionGraph::new("caller");
         let entry = caller.startblock;
         let base_var = caller
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "base".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("base", ValueType::Ref(None)), true)
             .unwrap();
         let result = caller.push_op_var(
             entry,

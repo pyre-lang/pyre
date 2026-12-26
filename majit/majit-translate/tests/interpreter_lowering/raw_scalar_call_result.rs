@@ -69,11 +69,10 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named, rlib_llbc,
-    with_shared_lowering,
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, build_semantic_program_from_llbc, load_llbc,
+    lower_named, rlib_llbc, with_shared_lowering,
 };
 use majit_charon_reader::{FunDecl, Llbc, TypeDeclSrc};
-use majit_translate::front::mir::build_semantic_program_from_llbc;
 use majit_translate::{
     CallPath, ErrorCarrierSpec, HostStaticAddrs,
     call::CallControl,
@@ -1110,8 +1109,8 @@ fn copy_string_to_raw_residual_keeps_gc_src_and_ccharp_dst() {
 /// of a residual fat slice and must not become FUNC.RESULT.
 #[test]
 fn int_array_as_slice_does_not_stamp_pair_slice_token() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("pyre-object.ullbc is already extracted");
-    let program = build_semantic_program_from_llbc(&llbc).expect("build object SemanticProgram");
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbc(llbc).expect("build object SemanticProgram");
     let func = program
         .functions
         .iter()
@@ -1131,8 +1130,8 @@ fn int_array_as_slice_does_not_stamp_pair_slice_token() {
 
 #[test]
 fn set_strategy_remove_key_ptr_returns_gcref() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("pyre-object.ullbc is already extracted");
-    let graph = lower_function(&llbc, "setobject::set_strategy_remove_key_ptr")
+    let llbc = load_llbc(OBJECT_LLBC);
+    let graph = lower_named(llbc, "setobject::set_strategy_remove_key_ptr")
         .expect("lower set_strategy_remove_key_ptr");
     let ret = returned_var(&graph);
     let ty = match defining_op(&graph, &ret) {
@@ -1860,28 +1859,27 @@ fn shared_borrow_of_i64_into_const_pointer_is_not_copied_out() {
     assert_address_spill(&graph, false, false);
 }
 
-/// Inlined wrapper `fwd(key: &i64)` forwards that parameter to a
-/// residual `leaf(key: &i64)`. The residual ABI publishes `&i64` as a
-/// pointer, so the operand (the Int word) is stored in a function-scope
-/// Char-varsize cell (`scoped_alloc`) and the cell address is passed.
-#[test]
-fn inlined_wrapper_forwards_i64_ref_to_residual_as_raw_cell() {
+/// Inlined wrapper forwards the Int word to a residual `leaf(key: &i64)`.
+/// The residual ABI publishes `&i64` as a pointer, so the operand is stored
+/// in a function-scope Char-varsize cell (`scoped_alloc`) and the cell
+/// address is passed. Specialized `&i64` is already the Int word.
+fn check_inlined_wrapper_forwards_i64_as_raw_cell(name: &str, wrapper_key_ty: &Value) {
     let (span, generics, meta, local) = probe_parts();
     let word = i64_ty();
     let key_ty = borrow_ty(&word, "Shared");
     let wrapper_locals = vec![
         local(0, None, &word),
-        local(1, Some("key"), &key_ty),
+        local(1, Some("key"), wrapper_key_ty),
         local(2, None, &word),
     ];
     let wrapper = json!({
         "def_id": 0,
-        "item_meta": meta(&["probe", "fwd"]),
-        "signature": {"is_unsafe": false, "inputs": [key_ty.clone()], "output": word.clone()},
+        "item_meta": meta(&["probe", name]),
+        "signature": {"is_unsafe": false, "inputs": [wrapper_key_ty.clone()], "output": word.clone()},
         "body": {"Unstructured": {"span": span, "locals": {"arg_count": 1, "locals": wrapper_locals}, "body": [
             {"statements": [], "terminator": {"span": span, "kind": {"Call": {
                 "call": {"func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                    "args": [{"Read": place(1, &key_ty)}]}, "dest": place(2, &word),
+                    "args": [{"Read": place(1, wrapper_key_ty)}]}, "dest": place(2, &word),
                 "target": 1, "on_unwind": 2
             }}}},
             {"statements": [{"span": span, "kind": {"Assign": [
@@ -1902,68 +1900,28 @@ fn inlined_wrapper_forwards_i64_ref_to_residual_as_raw_cell() {
         "global_decls": [], "trait_decls": [], "trait_impls": []
     }});
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("wrapper fixture parses");
-    let graph = lower_function(&llbc, "fwd").unwrap_or_else(|err| panic!("lower fwd: {err}"));
+    let graph = lower_function(&llbc, name).unwrap_or_else(|err| panic!("lower {name}: {err}"));
     let key = input_var(&graph, "key");
     match ops(&graph).find_map(|op| match &op.kind {
-        OpKind::Input { name, ty, .. } if name == "key" => Some(ty),
+        OpKind::Input {
+            name: input_name,
+            ty,
+            ..
+        } if input_name == "key" => Some(ty),
         _ => None,
     }) {
         Some(ValueType::Int) => {}
-        other => panic!("wrapper `&i64` param is the Int word, got {other:?}"),
+        other => panic!("{name}: wrapper param is the Int word, got {other:?}"),
     }
     assert_function_scope_char_cell(&graph, &key, "leaf", 8);
 }
 
-/// Specialized `&i64` is the Int word. The residual still takes `&i64`.
 #[test]
-fn inlined_wrapper_forwards_i64_value_to_residual_ref_as_raw_cell() {
-    let (span, generics, meta, local) = probe_parts();
+fn inlined_wrapper_forwards_i64_to_residual_ref_as_raw_cell() {
     let word = i64_ty();
     let key_ty = borrow_ty(&word, "Shared");
-    let wrapper_locals = vec![
-        local(0, None, &word),
-        local(1, Some("key"), &word),
-        local(2, None, &word),
-    ];
-    let wrapper = json!({
-        "def_id": 0,
-        "item_meta": meta(&["probe", "fwd_val"]),
-        "signature": {"is_unsafe": false, "inputs": [word.clone()], "output": word.clone()},
-        "body": {"Unstructured": {"span": span, "locals": {"arg_count": 1, "locals": wrapper_locals}, "body": [
-            {"statements": [], "terminator": {"span": span, "kind": {"Call": {
-                "call": {"func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                    "args": [{"Read": place(1, &word)}]}, "dest": place(2, &word),
-                "target": 1, "on_unwind": 2
-            }}}},
-            {"statements": [{"span": span, "kind": {"Assign": [
-                place(0, &word),
-                {"Use": [{"Read": place(2, &word)}, "Yes"]}
-            ]}}], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
-            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-        ]}}
-    });
-    let leaf = json!({
-        "def_id": 1,
-        "item_meta": meta(&["probe", "leaf"]),
-        "signature": {"is_unsafe": false, "inputs": [key_ty], "output": word},
-        "body": Value::Null
-    });
-    let file = json!({"charon_version": "0.1.201", "has_errors": false, "translated": {
-        "crate_name": "probe", "type_decls": [], "fun_decls": [wrapper, leaf],
-        "global_decls": [], "trait_decls": [], "trait_impls": []
-    }});
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("wrapper fixture parses");
-    let graph =
-        lower_function(&llbc, "fwd_val").unwrap_or_else(|err| panic!("lower fwd_val: {err}"));
-    let key = input_var(&graph, "key");
-    match ops(&graph).find_map(|op| match &op.kind {
-        OpKind::Input { name, ty, .. } if name == "key" => Some(ty),
-        _ => None,
-    }) {
-        Some(ValueType::Int) => {}
-        other => panic!("wrapper i64 param is the Int word, got {other:?}"),
-    }
-    assert_function_scope_char_cell(&graph, &key, "leaf", 8);
+    check_inlined_wrapper_forwards_i64_as_raw_cell("fwd", &key_ty);
+    check_inlined_wrapper_forwards_i64_as_raw_cell("fwd_val", &word);
 }
 
 /// Sibling `&Ctx` is not the cell. The raw-pointer alias walk would treat
@@ -3204,26 +3162,32 @@ fn lower_raw_alias(
     lower_function(&llbc, "write_hash")
 }
 
+/// A raw pointer or usize alias of the spilled place uses that address.
 #[test]
-fn raw_pointer_to_the_spilled_place_uses_that_address() {
-    let graph = lower_raw_alias(RawAlias::CastSamePlace).unwrap_or_else(|err| {
-        panic!("a raw pointer of the spilled place must use that address: {err}")
-    });
-    let ptrs = malloc_ptrs(&graph);
-    assert_eq!(
-        ptrs.len(),
-        1,
-        "one address for the place\n{}",
-        op_lines(&graph)
-    );
-    let call = sink_call(&graph);
-    assert_eq!(call_arg(call, 0), &ptrs[0]);
-    assert_eq!(call_arg(call, 1), &ptrs[0]);
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
+fn spilled_place_alias_uses_that_address() {
+    for (name, alias) in [
+        ("raw pointer", RawAlias::CastSamePlace),
+        ("usize alias", RawAlias::UsizeSamePlace),
+    ] {
+        let graph = lower_raw_alias(alias).unwrap_or_else(|err| {
+            panic!("{name} of the spilled place must use that address: {err}")
+        });
+        let ptrs = malloc_ptrs(&graph);
+        assert_eq!(
+            ptrs.len(),
+            1,
+            "{name}: one address for the place\n{}",
+            op_lines(&graph)
+        );
+        let call = sink_call(&graph);
+        assert_eq!(call_arg(call, 0), &ptrs[0], "{name}");
+        assert_eq!(call_arg(call, 1), &ptrs[0], "{name}");
+        assert!(
+            ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
+            "{name}: the spill is freed after the call\n{}",
+            op_lines(&graph)
+        );
+    }
 }
 
 #[test]
@@ -3275,28 +3239,6 @@ fn raw_pointer_covering_the_spilled_field_is_not_lowered() {
         .expect_err("a pointer that covers the spilled field must not lower");
     let msg = err.to_string();
     assert!(msg.contains("unspilled raw argument"), "{msg}");
-}
-
-#[test]
-fn usize_alias_of_the_spilled_place_uses_that_address() {
-    let graph = lower_raw_alias(RawAlias::UsizeSamePlace).unwrap_or_else(|err| {
-        panic!("a usize cast of the spilled place must use that address: {err}")
-    });
-    let ptrs = malloc_ptrs(&graph);
-    assert_eq!(
-        ptrs.len(),
-        1,
-        "one address for the place\n{}",
-        op_lines(&graph)
-    );
-    let call = sink_call(&graph);
-    assert_eq!(call_arg(call, 0), &ptrs[0]);
-    assert_eq!(call_arg(call, 1), &ptrs[0]);
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
 }
 
 #[test]
@@ -6135,27 +6077,56 @@ fn compare_through_clean_alias(op: &str) -> (Value, Value) {
     (body, helper)
 }
 
+/// An ordering or address-field alias of the spill is not lowered.
 #[test]
-fn read_of_an_ordering_through_a_clean_alias_is_not_lowered() {
+fn ordering_and_address_aliases_are_not_lowered() {
     let word = i64_ty();
-    let (body, helper) = compare_through_clean_alias("Lt");
-    let err = lower_returned_address_sink(&word, &[], None, Some(&body), &[helper])
-        .expect_err("read of p < 0 through the alias must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
+    let bits = u64_ty();
+    for (name, ty, (body, helper)) in [
+        ("alias_lt", word.clone(), compare_through_clean_alias("Lt")),
+        (
+            "helper_address",
+            bits.clone(),
+            field_of_pair_passed_to_helper(0),
+        ),
+        ("switch_lt", word.clone(), comparison_helper_switch("Lt")),
+        ("pair_address", bits, pair_field_return(0)),
+        ("returned_lt", word, returned_pointer_check("Lt")),
+    ] {
+        let err = match lower_returned_address_sink(&ty, &[], None, Some(&body), &[helper]) {
+            Err(err) => err,
+            Ok(_) => panic!("{name} must not lower"),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("spill address would escape"), "{name}: {msg}");
+    }
 }
 
+/// A clean alias, field, helper result, or returned pointer that is only
+/// null-checked still frees the spill.
 #[test]
-fn read_of_a_null_check_through_a_clean_alias_still_frees() {
+fn clean_aliases_still_free() {
     let word = i64_ty();
-    let (body, helper) = compare_through_clean_alias("Eq");
-    let graph = lower_returned_address_sink(&word, &[], None, Some(&body), &[helper])
-        .unwrap_or_else(|err| panic!("read of p == null through the alias must still free: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
+    let bits = u64_ty();
+    for (name, ty, (body, helper)) in [
+        ("alias_eq", word.clone(), compare_through_clean_alias("Eq")),
+        (
+            "helper_field",
+            bits.clone(),
+            field_of_pair_passed_to_helper(1),
+        ),
+        ("switch_eq", word.clone(), comparison_helper_switch("Eq")),
+        ("pair_field", bits, pair_field_return(1)),
+        ("returned_eq", word, returned_pointer_check("Eq")),
+    ] {
+        let graph = lower_returned_address_sink(&ty, &[], None, Some(&body), &[helper])
+            .unwrap_or_else(|err| panic!("{name} must still free: {err}"));
+        assert!(
+            ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
+            "{name}: the spill is freed after the call\n{}",
+            op_lines(&graph)
+        );
+    }
 }
 
 enum PackedAlias {
@@ -6977,29 +6948,6 @@ fn field_of_pair_passed_to_helper(field: u64) -> (Value, Value) {
     (body, helper)
 }
 
-#[test]
-fn clean_field_passed_to_a_helper_still_frees() {
-    let result = u64_ty();
-    let (body, helper) = field_of_pair_passed_to_helper(1);
-    let graph = lower_returned_address_sink(&result, &[], None, Some(&body), &[helper])
-        .unwrap_or_else(|err| panic!("a clean aggregate field must still free the spill: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
-}
-
-#[test]
-fn address_field_passed_to_a_helper_is_not_lowered() {
-    let result = u64_ty();
-    let (body, helper) = field_of_pair_passed_to_helper(0);
-    let err = lower_returned_address_sink(&result, &[], None, Some(&body), &[helper])
-        .expect_err("the address field of a passed aggregate must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
-}
-
 fn comparison_helper_switch(op: &str) -> (Value, Value) {
     let (span, generics, _, _) = probe_parts();
     let word = i64_ty();
@@ -7033,29 +6981,6 @@ fn comparison_helper_switch(op: &str) -> (Value, Value) {
         sink_unstructured(&word, &ptr, vec![compare_with_zero(op, 0, &word, 1, &ptr)]),
     );
     (body, helper)
-}
-
-#[test]
-fn comparison_helper_then_a_switch_is_not_lowered() {
-    let word = i64_ty();
-    let (body, helper) = comparison_helper_switch("Lt");
-    let err = lower_returned_address_sink(&word, &[], None, Some(&body), &[helper])
-        .expect_err("a switch on a comparison helper must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
-}
-
-#[test]
-fn null_check_helper_then_a_switch_still_frees() {
-    let word = i64_ty();
-    let (body, helper) = comparison_helper_switch("Eq");
-    let graph = lower_returned_address_sink(&word, &[], None, Some(&body), &[helper])
-        .unwrap_or_else(|err| panic!("a switch on p == null must still free the spill: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
 }
 
 #[test]
@@ -9253,25 +9178,34 @@ fn drop_of_a_clean_field_referent_still_frees() {
     );
 }
 
+/// Idle drop glue of a field or nested-field referent still frees the spill.
 #[test]
-fn idle_drop_of_a_field_referent_still_frees() {
+fn idle_drop_of_field_referents_still_frees() {
     let word = i64_ty();
-    let body = alias_in_wrapper_drop(true);
     let slot = raw_ptr(&word, "Mut");
-    let glue = probe_fun(
-        2,
-        &["probe", "drop_wrapper"],
-        vec![slot.clone()],
-        &word,
-        idle_body(&word, &[slot]),
-    );
-    let graph = lower_returned_address_sink(&word, &[], None, Some(&body), &[glue])
-        .unwrap_or_else(|err| panic!("idle drop glue must still free the spill: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
+    for (name, body, glue_name) in [
+        ("field", alias_in_wrapper_drop(true), "drop_wrapper"),
+        (
+            "nested_field",
+            nested_alias_in_wrapper_drop(true),
+            "drop_nested",
+        ),
+    ] {
+        let glue = probe_fun(
+            2,
+            &["probe", glue_name],
+            vec![slot.clone()],
+            &word,
+            idle_body(&word, &[slot.clone()]),
+        );
+        let graph = lower_returned_address_sink(&word, &[], None, Some(&body), &[glue])
+            .unwrap_or_else(|err| panic!("{name}: idle drop glue must still free: {err}"));
+        assert!(
+            ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
+            "{name}: the spill is freed after the call\n{}",
+            op_lines(&graph)
+        );
+    }
 }
 
 /// `aliases = [q; 1]; aliases[i] = stored; bits = p as usize; return *aliases[0]`.
@@ -9544,29 +9478,6 @@ fn pair_field_against(field: u64, helper_body: Value) -> (Value, Value) {
 }
 
 #[test]
-fn clean_field_of_a_returned_pair_still_frees() {
-    let bits = u64_ty();
-    let (body, helper) = pair_field_return(1);
-    let graph = lower_returned_address_sink(&bits, &[], None, Some(&body), &[helper])
-        .unwrap_or_else(|err| panic!("the clean field of a returned pair must still free: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
-}
-
-#[test]
-fn address_field_of_a_returned_pair_is_not_lowered() {
-    let bits = u64_ty();
-    let (body, helper) = pair_field_return(0);
-    let err = lower_returned_address_sink(&bits, &[], None, Some(&body), &[helper])
-        .expect_err("the address field of a returned pair must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
-}
-
-#[test]
 fn clean_field_after_a_later_pair_still_frees() {
     let bits = u64_ty();
     let (body, helper) = pair_field_against(1, pair_assigned_in_a_later_block());
@@ -9643,29 +9554,6 @@ fn returned_pointer_against(op: &str, helper_body: Value) -> (Value, Value) {
         helper_body,
     );
     (body, helper)
-}
-
-#[test]
-fn null_check_of_a_returned_pointer_still_frees() {
-    let word = i64_ty();
-    let (body, helper) = returned_pointer_check("Eq");
-    let graph = lower_returned_address_sink(&word, &[], None, Some(&body), &[helper])
-        .unwrap_or_else(|err| panic!("a null check of a returned pointer must still free: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
-}
-
-#[test]
-fn ordering_of_a_returned_pointer_is_not_lowered() {
-    let word = i64_ty();
-    let (body, helper) = returned_pointer_check("Lt");
-    let err = lower_returned_address_sink(&word, &[], None, Some(&body), &[helper])
-        .expect_err("an ordering of a returned pointer must not lower");
-    let msg = err.to_string();
-    assert!(msg.contains("spill address would escape"), "{msg}");
 }
 
 #[test]
@@ -10558,27 +10446,6 @@ fn scoped_bool_cell_address_returned_beyond_scope_stays_unlowered() {
     .expect_err("returning the cell address past StorageDead must stay unlowered");
     let msg = err.to_string();
     assert!(msg.contains("spill address would escape"), "{msg}");
-}
-
-#[test]
-fn idle_drop_of_a_nested_field_referent_still_frees() {
-    let word = i64_ty();
-    let body = nested_alias_in_wrapper_drop(true);
-    let slot = raw_ptr(&word, "Mut");
-    let glue = probe_fun(
-        2,
-        &["probe", "drop_nested"],
-        vec![slot.clone()],
-        &word,
-        idle_body(&word, &[slot]),
-    );
-    let graph = lower_returned_address_sink(&word, &[], None, Some(&body), &[glue])
-        .unwrap_or_else(|err| panic!("idle nested drop glue must still free the spill: {err}"));
-    assert!(
-        ops(&graph).any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-        "the spill is freed after the call\n{}",
-        op_lines(&graph)
-    );
 }
 
 /// `flatten.py` `getkind` of an untyped cell is `'r'`.

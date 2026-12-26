@@ -156,21 +156,19 @@ mod tests {
     }
 
     #[test]
-    fn test_add_with_int_arg() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let prog: Vec<&str> = "#1 5 ADD".split_whitespace().collect();
-        let result = interpret(&prog, &mut [Box::Int(20)]);
-        assert_eq!(repr_stack(&result), "25");
-    }
-
-    #[test]
-    fn test_add_with_float_arg() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let prog: Vec<&str> = "#1 5 ADD".split_whitespace().collect();
-        let result = interpret(&prog, &mut [Box::Float(3.2)]);
-        assert_eq!(repr_stack(&result), "8.2");
+    fn interpret_add_and_countdown() {
+        let countdown = "{ #1 #1 1 SUB ->#1 #1 }";
+        for (name, src, arg, expected) in [
+            ("int_arg", "#1 5 ADD", Box::Int(20), "25"),
+            ("float_arg", "#1 5 ADD", Box::Float(3.2), "8.2"),
+            ("countdown", countdown, Box::Int(5), "5 4 3 2 1"),
+        ] {
+            let _gil =
+                (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+            let prog: Vec<&str> = src.split_whitespace().collect();
+            let result = interpret(&prog, &mut [arg]);
+            assert_eq!(repr_stack(&result), expected, "{name}");
+        }
     }
 
     #[test]
@@ -214,14 +212,5 @@ mod tests {
             .collect();
         let result = interpret(&prog, &mut [Box::Int(1), Box::Int(1), Box::Int(11)]);
         assert_eq!(repr_stack(&result), "89");
-    }
-
-    #[test]
-    fn test_loop_countdown() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let prog: Vec<&str> = "{ #1 #1 1 SUB ->#1 #1 }".split_whitespace().collect();
-        let result = interpret(&prog, &mut [Box::Int(5)]);
-        assert_eq!(repr_stack(&result), "5 4 3 2 1");
     }
 }

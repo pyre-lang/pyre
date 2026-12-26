@@ -5,9 +5,10 @@ use crate::common;
 
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, load_llbc,
-    lower_named_with_static_addrs, with_shared_lowering,
+    lower_named_with_static_addrs, own_context, with_llbc_link_state, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
+use majit_charon_reader::ullbc::FunDecl;
 use majit_ir::descr::{ExtraEffect, OopSpecIndex};
 use majit_ir::value::Type;
 use majit_translate::annotator::bookkeeper::Bookkeeper;
@@ -15,10 +16,9 @@ use majit_translate::codewriter::call::{AnalysisCache, CallControl};
 use majit_translate::codewriter::codewriter::CodeWriter;
 use majit_translate::codewriter::jitcode::JitCode;
 use majit_translate::codewriter::jtransform::{Transformer, transform_graph};
+use majit_translate::front::llbc_hints::fun_decl_for_name;
 use majit_translate::front::mir::{
-    LowerContext, RootStackState, erased_root_bracket_guards, function_touches_root_stack,
-    lower_fun_decl_with_static_addrs, lower_function_with_static_addrs, pin_roots_published_locals,
-    shadow_stack_erase_status,
+    LowerContext, RootStackState, erased_root_bracket_guards, lower_fun_decl_with_static_addrs,
 };
 use majit_translate::model::{
     CallTarget, ExitCase, ExitSwitch, LinkArg, OpKind, SpaceOperation, ValueType,
@@ -27,7 +27,6 @@ use majit_translate::model::{
 use majit_translate::{CallPath, ErrorCarrierSpec, GraphTransformConfig, HostStaticAddrs};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
 
 /// Load `pyre-interpreter.ullbc` once and share it across every test.
 ///
@@ -52,38 +51,27 @@ const ERROR_CARRIER: ErrorCarrierSpec<'static> = ErrorCarrierSpec {
     from_exc_object: Some(("PyError", "from_exc_object")),
 };
 
-fn interp_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn lower_function_unlocked(
-    llbc: &Llbc,
-    function_name: &str,
-) -> Result<majit_translate::model::FunctionGraph, majit_translate::front::mir::LowerError> {
-    lower_function_with_static_addrs(
-        llbc,
-        function_name,
-        HostStaticAddrs {
-            error_carrier: ERROR_CARRIER,
-            ..Default::default()
-        },
-    )
+fn carrier_addrs() -> HostStaticAddrs<'static> {
+    HostStaticAddrs {
+        error_carrier: ERROR_CARRIER,
+        ..Default::default()
+    }
 }
 
 fn lower_function(
     llbc: &'static Llbc,
     function_name: &str,
 ) -> Result<majit_translate::model::FunctionGraph, majit_translate::front::mir::LowerError> {
-    let _guard = interp_lock();
-    lower_named_with_static_addrs(
-        llbc,
-        function_name,
-        HostStaticAddrs {
-            error_carrier: ERROR_CARRIER,
-            ..Default::default()
-        },
-    )
+    lower_named_with_static_addrs(llbc, function_name, carrier_addrs())
+}
+
+fn lower_decl(
+    llbc: &'static Llbc,
+    fd: &FunDecl,
+) -> Result<majit_translate::model::FunctionGraph, majit_translate::front::mir::LowerError> {
+    with_shared_lowering(llbc, |context| {
+        lower_fun_decl_with_static_addrs(context, fd, carrier_addrs())
+    })
 }
 
 /// [`lower_function`], then the codewriter's conversion of the carrier's
@@ -109,15 +97,27 @@ fn interp() -> &'static Llbc {
     load_llbc(INTERPRETER_LLBC)
 }
 
-/// `Llbc::set_root_stack_effects` writes the shared OnceLock artefact.
-/// Restore the empty table when the seeding test finishes, including on
-/// panic, so a later test still sees the unpublished default.
-struct ResetRootStackEffects<'a>(&'a Llbc);
-
-impl Drop for ResetRootStackEffects<'_> {
-    fn drop(&mut self) {
-        self.0.set_root_stack_effects(Vec::new(), Vec::new());
-    }
+/// Run `f` with the crates the product driver translates before the interpreter
+/// published as dependencies that leave the root stack alone
+/// (`set_root_stack_effects`). Lowering one artefact links none of them, so
+/// every foreign opaque callee would be charged otherwise.
+fn with_quiet_dependencies<R>(
+    llbc: &'static Llbc,
+    f: impl FnOnce(&LowerContext<'static>) -> R,
+) -> R {
+    with_llbc_link_state(llbc, || {
+        llbc.set_root_stack_effects(
+            vec![
+                "pyre_object".into(),
+                "core".into(),
+                "alloc".into(),
+                "std".into(),
+                "majit_rlib".into(),
+            ],
+            Vec::new(),
+        );
+        f(&own_context(llbc))
+    })
 }
 
 fn optional_module() -> &'static Llbc {
@@ -3575,214 +3575,22 @@ fn object_setattr_erases_with_roots_pin_run() {
     let body = fd
         .unstructured()
         .unwrap_or_else(|| panic!("{path} has an unstructured body"));
-    // Single-artefact lowering has no linked table, so every foreign opaque
-    // is charged.  The product driver publishes the dependency crates first
-    // (`set_root_stack_effects`); seed the same shape so `force` is judged
-    // from its own body, not from `core::ptr::is_null`.
-    let _interp_guard = interp_lock();
-    llbc.set_root_stack_effects(
-        vec![
-            "pyre_object".into(),
-            "core".into(),
-            "alloc".into(),
-            "std".into(),
-            "majit_rlib".into(),
-        ],
-        Vec::new(),
+    let (erased, graph) = with_quiet_dependencies(llbc, |context| {
+        let root_stack_state = RootStackState::new(llbc);
+        (
+            erased_root_bracket_guards(context, fd, &body, &root_stack_state),
+            lower_fun_decl_with_static_addrs(context, fd, carrier_addrs()),
+        )
+    });
+    assert!(
+        erased.contains(&7),
+        "{path}: first with_roots (local 7) not erased; erased={erased:?}"
     );
-    let _reset = ResetRootStackEffects(llbc);
-    let context = LowerContext::new(llbc);
-    let erase_status = shadow_stack_erase_status(llbc, fd, &body);
-    let force_path = "pyre_interpreter::module::_weakref::interp__weakref::force";
-    let force_sensitive = llbc.is_stack_sensitive_fn(force_path);
-    let root_stack_state = RootStackState::new(llbc);
-    let erased = erased_root_bracket_guards(&context, fd, &body, &root_stack_state);
-    if !erased.contains(&7) {
-        use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, TermKind};
-        let callee_of = |call: &majit_charon_reader::ullbc::CallPayload| -> String {
-            match &call.func {
-                CallFunc::Regular(reg) => match &reg.kind {
-                    CallKind::Fun(FunId::Regular { id }) => llbc
-                        .fn_by_id(*id)
-                        .map(|f| f.item_meta.name_path())
-                        .unwrap_or_else(|| format!("fun#{id}")),
-                    other => format!("{other:?}"),
-                },
-                other => format!("{other:?}"),
-            }
-        };
-        let mut dump = String::new();
-        dump.push_str(&format!(
-            "erase_status={erase_status:?} force_sensitive={force_sensitive} force_touches={:?} proxy_touches={:?} deref_touches={:?}\n",
-            function_touches_root_stack(llbc, force_path),
-            function_touches_root_stack(
-                llbc,
-                "pyre_interpreter::module::_weakref::interp__weakref::is_w_abstract_proxy",
-            ),
-            function_touches_root_stack(
-                llbc,
-                "pyre_interpreter::module::_weakref::interp__weakref::dereference",
-            ),
-        ));
-        dump.push_str("--- object_setattr stack/root calls ---\n");
-        for (bb_idx, bb) in body.body().iter().enumerate() {
-            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
-                continue;
-            };
-            let callee = callee_of(call);
-            let leaf = callee.rsplit("::").next().unwrap_or("");
-            if !(leaf == "push_roots"
-                || leaf == "pin_roots"
-                || leaf == "pin_root"
-                || leaf == "get"
-                || leaf == "force"
-                || leaf == "is_true"
-                || callee.contains("gc_roots"))
-            {
-                continue;
-            }
-            dump.push_str(&format!(
-                "bb{bb_idx} CALL {callee} dest={:?} nargs={} sensitive={}\n",
-                call.dest.kind,
-                call.args.len(),
-                llbc.is_stack_sensitive_fn(&callee)
-            ));
-        }
-        if let Some(force_fd) = llbc
-            .iter_fun_decls()
-            .find(|fd| fd.item_meta.name_path() == force_path)
-            && let Some(force_body) = force_fd.unstructured()
-        {
-            dump.push_str("--- force callees ---\n");
-            for (bb_idx, bb) in force_body.body().iter().enumerate() {
-                let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
-                    continue;
-                };
-                let callee = callee_of(call);
-                let has_body = match &call.func {
-                    CallFunc::Regular(reg) => match &reg.kind {
-                        CallKind::Fun(FunId::Regular { id }) => {
-                            llbc.fn_by_id(*id).and_then(|f| f.unstructured()).is_some()
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                dump.push_str(&format!(
-                    "force bb{bb_idx} CALL {callee} nargs={} sensitive={} body={has_body} touches={:?}\n",
-                    call.args.len(),
-                    llbc.is_stack_sensitive_fn(&callee),
-                    function_touches_root_stack(llbc, &callee)
-                ));
-            }
-        }
-        for helper in [
-            "pyre_interpreter::module::_weakref::interp__weakref::is_w_abstract_proxy",
-            "pyre_interpreter::module::_weakref::interp__weakref::dereference",
-            "pyre_interpreter::module::_weakref::interp__weakref::weakref_obj_weak",
-            "pyre_interpreter::typedef::type",
-        ] {
-            dump.push_str(&format!("--- {helper} callees ---\n"));
-            if let Some(helper_fd) = llbc
-                .iter_fun_decls()
-                .find(|fd| fd.item_meta.name_path() == helper)
-                && let Some(helper_body) = helper_fd.unstructured()
-            {
-                for (bb_idx, bb) in helper_body.body().iter().enumerate() {
-                    let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
-                        continue;
-                    };
-                    let callee = callee_of(call);
-                    let (has_body, is_local) = match &call.func {
-                        CallFunc::Regular(reg) => match &reg.kind {
-                            CallKind::Fun(FunId::Regular { id }) => llbc
-                                .fn_by_id(*id)
-                                .map(|f| (f.unstructured().is_some(), f.item_meta.is_local))
-                                .unwrap_or((false, false)),
-                            _ => (false, false),
-                        },
-                        _ => (false, false),
-                    };
-                    dump.push_str(&format!(
-                        "  bb{bb_idx} CALL {callee} sensitive={} touches={:?} body={has_body} local={is_local}\n",
-                        llbc.is_stack_sensitive_fn(&callee),
-                        function_touches_root_stack(llbc, &callee),
-                    ));
-                }
-            }
-        }
-        dump.push_str(&format!(
-            "pin_slice_10={:?} pin_slice_8={:?} assigned_hint={:?}\n",
-            pin_roots_published_locals(llbc, &body, 10),
-            pin_roots_published_locals(llbc, &body, 8),
-            pin_roots_published_locals(llbc, &body, 9),
-        ));
-        dump.push_str("--- bb0-bb10 terminators ---\n");
-        for bb_idx in 0..11 {
-            let Some(bb) = body.body().get(bb_idx) else {
-                break;
-            };
-            match bb.term_ref(llbc) {
-                Ok(TermKind::Call {
-                    call,
-                    target,
-                    on_unwind,
-                }) => {
-                    dump.push_str(&format!(
-                        "bb{bb_idx} CALL {} dest={:?} nargs={} target={target} unwind={on_unwind}\n",
-                        callee_of(call),
-                        call.dest.kind,
-                        call.args.len(),
-                    ));
-                }
-                Ok(TermKind::Drop {
-                    place,
-                    fn_ptr,
-                    target,
-                    on_unwind,
-                }) => {
-                    let drop_path = match &fn_ptr.kind {
-                        CallKind::Fun(FunId::Regular { id }) => llbc
-                            .fn_by_id(*id)
-                            .map(|f| f.item_meta.name_path())
-                            .unwrap_or_else(|| format!("fun#{id}")),
-                        other => format!("{other:?}"),
-                    };
-                    dump.push_str(&format!(
-                        "bb{bb_idx} DROP {drop_path} place={:?} touches={:?} target={target} unwind={on_unwind}\n",
-                        place.kind,
-                        function_touches_root_stack(llbc, &drop_path)
-                    ));
-                }
-                Ok(other) => dump.push_str(&format!(
-                    "bb{bb_idx} TERM {}\n",
-                    format!("{other:?}").chars().take(180).collect::<String>()
-                )),
-                Err(_) => dump.push_str(&format!("bb{bb_idx} TERM-unparsed\n")),
-            }
-            for (si, stmt) in bb.statements.iter().enumerate() {
-                match stmt.stmt_kind_ref() {
-                    Ok(majit_charon_reader::ullbc::StmtKind::StorageLive(_))
-                    | Ok(majit_charon_reader::ullbc::StmtKind::StorageDead(_))
-                    | Ok(majit_charon_reader::ullbc::StmtKind::Borrowck(_)) => {}
-                    Ok(majit_charon_reader::ullbc::StmtKind::Assign(place, _))
-                        if matches!(
-                            place.kind,
-                            majit_charon_reader::ullbc::PlaceKind::Local(_)
-                        ) => {}
-                    other => dump.push_str(&format!("bb{bb_idx}.{si} NON-LOCAL {other:?}\n")),
-                }
-            }
-        }
-        panic!(
-            "{path}: first with_roots (local 7) not erased; erased={erased:?}. MIR dump:\n{dump}"
-        );
-    }
     // Later brackets (`is_true` of `__abstractmethods__`, descriptor
     // lookup) may still residualize: those callees can pin. Lowering
     // the body must succeed once the first `with_roots!(value, w_name
     // => force(obj))` is answered from SSA.
-    let graph = lower_function_unlocked(llbc, path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
+    let graph = graph.unwrap_or_else(|e| panic!("lower {path}: {e}"));
     let mut promoted = Vec::new();
     for block in &graph.blocks {
         for op in &block.operations {
@@ -4000,19 +3808,11 @@ fn object_setattr_erases_with_roots_pin_run() {
 fn get_and_call_function_publish_retargets_to_publish_roots() {
     let path = "pyre_interpreter::baseobjspace::get_and_call_function_slow";
     let llbc = interp();
-    let _interp_guard = interp_lock();
-    llbc.set_root_stack_effects(
-        vec![
-            "pyre_object".into(),
-            "core".into(),
-            "alloc".into(),
-            "std".into(),
-            "majit_rlib".into(),
-        ],
-        Vec::new(),
-    );
-    let _reset = ResetRootStackEffects(llbc);
-    let graph = lower_function_unlocked(llbc, path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
+    let fd = fun_decl_for_name(llbc, path).unwrap_or_else(|| panic!("{path} in the shipped LLBC"));
+    let graph = with_quiet_dependencies(llbc, |context| {
+        lower_fun_decl_with_static_addrs(context, fd, carrier_addrs())
+    })
+    .unwrap_or_else(|e| panic!("lower {path}: {e}"));
     let mut method_publish = Vec::new();
     for block in &graph.blocks {
         for op in &block.operations {
@@ -4186,78 +3986,51 @@ fn flat_pycall_empty_slice_is_a_cleared_object_gcarray() {
     );
 }
 
-/// `readinto_impl` returns `Result<i64, PyError>`. `Ok(0)` is `CONST_0`
-/// (`history.py`); coercing that payload to `ConstRefNull` made the CFG
-/// return kind `r` against `FUNC.RESULT=i`.
+/// `Ok(0)` of an `Int` Result payload is `CONST_0` (`history.py`), not
+/// `ConstRefNull`. `readinto_impl` returns `Result<i64, PyError>`;
+/// `classify_callable` returns `Result<CallableKind, PyError>` whose
+/// fieldless enum discriminant 0 is the same `CONST_0`.
 #[test]
-fn readinto_impl_ok_zero_stays_int() {
-    let path = "buffered_random::<Impl>::readinto_impl";
-    let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
-    let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
-    let mut null_returns = 0usize;
-    for block in &transformed.blocks {
-        for link in &block.exits {
-            if link.target != transformed.returnblock {
-                continue;
-            }
-            for arg in &link.args {
-                let Some(var) = arg.as_variable() else {
+fn result_ok_zero_stays_int() {
+    for (name, path) in [
+        ("readinto_impl", "buffered_random::<Impl>::readinto_impl"),
+        (
+            "classify_callable",
+            "pyre_interpreter::runtime_ops::classify_callable",
+        ),
+    ] {
+        let graph =
+            lower_function(interp(), path).unwrap_or_else(|e| panic!("{name}: lower {path}: {e}"));
+        let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
+        let mut null_returns = 0usize;
+        for block in &transformed.blocks {
+            for link in &block.exits {
+                if link.target != transformed.returnblock {
                     continue;
-                };
-                if transformed
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.operations)
-                    .any(|op| {
-                        op.result.as_ref() == Some(var) && matches!(op.kind, OpKind::ConstRefNull)
-                    })
-                {
-                    null_returns += 1;
+                }
+                for arg in &link.args {
+                    let Some(var) = arg.as_variable() else {
+                        continue;
+                    };
+                    if transformed
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.operations)
+                        .any(|op| {
+                            op.result.as_ref() == Some(var)
+                                && matches!(op.kind, OpKind::ConstRefNull)
+                        })
+                    {
+                        null_returns += 1;
+                    }
                 }
             }
         }
+        assert_eq!(
+            null_returns, 0,
+            "{path}: Ok(0) must not return ConstRefNull"
+        );
     }
-    assert_eq!(
-        null_returns, 0,
-        "{path}: Ok(0) must not return ConstRefNull"
-    );
-}
-
-/// `classify_callable` returns `Result<CallableKind, PyError>`.
-/// `CallableKind` is a fieldless enum (`Int`); `Ok(CallableKind::Builtin)`
-/// is discriminant 0, `CONST_0`, not `CONST_NULL`.
-#[test]
-fn classify_callable_ok_kind_stays_int() {
-    let path = "pyre_interpreter::runtime_ops::classify_callable";
-    let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
-    let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
-    let mut null_returns = 0usize;
-    for block in &transformed.blocks {
-        for link in &block.exits {
-            if link.target != transformed.returnblock {
-                continue;
-            }
-            for arg in &link.args {
-                let Some(var) = arg.as_variable() else {
-                    continue;
-                };
-                if transformed
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.operations)
-                    .any(|op| {
-                        op.result.as_ref() == Some(var) && matches!(op.kind, OpKind::ConstRefNull)
-                    })
-                {
-                    null_returns += 1;
-                }
-            }
-        }
-    }
-    assert_eq!(
-        null_returns, 0,
-        "{path}: Ok(CallableKind) must not return ConstRefNull"
-    );
 }
 
 /// `prepare_frame_resume` reads `PyFrame.w_yielding_from` (a GCREF) and
@@ -4665,17 +4438,9 @@ fn root_scope_new_decl(llbc: &Llbc) -> Option<&majit_charon_reader::ullbc::FunDe
     })
 }
 
-fn lower_root_scope_new(llbc: &Llbc) -> Option<majit_translate::model::FunctionGraph> {
+fn lower_root_scope_new(llbc: &'static Llbc) -> Option<majit_translate::model::FunctionGraph> {
     let fd = root_scope_new_decl(llbc)?;
-    let context = LowerContext::new(llbc);
-    let static_addrs = HostStaticAddrs {
-        error_carrier: ERROR_CARRIER,
-        ..Default::default()
-    };
-    Some(
-        lower_fun_decl_with_static_addrs(&context, fd, static_addrs)
-            .unwrap_or_else(|e| panic!("lower RootScope::new: {e}")),
-    )
+    Some(lower_decl(llbc, fd).unwrap_or_else(|e| panic!("lower RootScope::new: {e}")))
 }
 
 /// `RootScope::new` constructs the save_point word (`CFG i`). FUNC.RESULT
@@ -4765,11 +4530,6 @@ fn assert_root_scope_new_func_result(callee: &str, graph: &majit_translate::mode
 fn index_c_int_w_call_once_has_no_mutable_getfield_raw_r() {
     use majit_translate::model::{ConcreteType, FunctionGraph, ValueType};
     let llbc = interp();
-    let context = LowerContext::new(llbc);
-    let static_addrs = HostStaticAddrs {
-        error_carrier: ERROR_CARRIER,
-        ..Default::default()
-    };
     let mut raw_ref = Vec::new();
     let mut call_once = 0usize;
     for fd in llbc.iter_fun_decls() {
@@ -4777,8 +4537,7 @@ fn index_c_int_w_call_once_has_no_mutable_getfield_raw_r() {
         if !path.contains("index_c_int_w") || !path.ends_with("call_once") {
             continue;
         }
-        let graph = lower_fun_decl_with_static_addrs(&context, fd, static_addrs)
-            .unwrap_or_else(|e| panic!("lower {path}: {e}"));
+        let graph = lower_decl(llbc, fd).unwrap_or_else(|e| panic!("lower {path}: {e}"));
         call_once += 1;
         let mut check = |label: &str, graph: &FunctionGraph| {
             for op in graph.blocks.iter().flat_map(|b| b.operations.iter()) {
@@ -4830,8 +4589,7 @@ fn index_c_int_w_call_once_has_no_mutable_getfield_raw_r() {
                     path.contains("index_c_int_w") && path.ends_with(&format!("::{leaf}"))
                 })
                 .unwrap_or_else(|| panic!("no FunDecl for closure body {target}"));
-            let body = lower_fun_decl_with_static_addrs(&context, body, static_addrs)
-                .unwrap_or_else(|e| panic!("lower {target}: {e}"));
+            let body = lower_decl(llbc, body).unwrap_or_else(|e| panic!("lower {target}: {e}"));
             check("closure", &body);
             let body_path = CallPath::from_segments(segments.clone());
             cc.register_function_graph(body_path.clone(), body);
@@ -4858,19 +4616,13 @@ fn index_c_int_w_call_once_has_no_mutable_getfield_raw_r() {
 fn unpack_raw_struct_func_result_matches_cfg() {
     use majit_translate::model::{ConcreteType, FunctionGraph};
     let llbc = interp();
-    let context = LowerContext::new(llbc);
-    let static_addrs = HostStaticAddrs {
-        error_carrier: ERROR_CARRIER,
-        ..Default::default()
-    };
     let mut seen = 0usize;
     for fd in llbc.iter_fun_decls() {
         let path = fd.item_meta.name_path();
         if !path.contains("interp_textio") || !path.ends_with("unpack") {
             continue;
         }
-        let graph = lower_fun_decl_with_static_addrs(&context, fd, static_addrs)
-            .unwrap_or_else(|e| panic!("lower {path}: {e}"));
+        let graph = lower_decl(llbc, fd).unwrap_or_else(|e| panic!("lower {path}: {e}"));
         seen += 1;
         let check = |label: &str, graph: &FunctionGraph| {
             let cfg = match graph.block(graph.returnblock).inputargs.first() {
@@ -4913,11 +4665,6 @@ fn unpack_raw_struct_func_result_matches_cfg() {
 fn stage_ioctl_has_no_setfield_raw_r() {
     use majit_translate::model::{ConcreteType, FunctionGraph, ValueType};
     let llbc = optional_module();
-    let context = LowerContext::new(llbc);
-    let static_addrs = HostStaticAddrs {
-        error_carrier: ERROR_CARRIER,
-        ..Default::default()
-    };
     let mut raw_ref = Vec::new();
     let mut seen = 0usize;
     for fd in llbc.iter_fun_decls() {
@@ -4925,8 +4672,7 @@ fn stage_ioctl_has_no_setfield_raw_r() {
         if !path.contains("interp_fcntl") || !path.ends_with("stage_ioctl") {
             continue;
         }
-        let graph = lower_fun_decl_with_static_addrs(&context, fd, static_addrs)
-            .unwrap_or_else(|e| panic!("lower {path}: {e}"));
+        let graph = lower_decl(llbc, fd).unwrap_or_else(|e| panic!("lower {path}: {e}"));
         seen += 1;
         let mut check = |label: &str, graph: &FunctionGraph| {
             for op in graph.blocks.iter().flat_map(|b| b.operations.iter()) {

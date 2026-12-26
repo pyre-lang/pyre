@@ -5716,85 +5716,103 @@ mod tests {
 
     /// `direct_call(funcptr, size, 1280)` (the `ll_min` shape from `ll_new`:
     /// one Variable arg + one constant arg) → `Call{FunctionPath[callee]}`.
+    /// Void-typed operands are compile-time only
+    /// (`jtransform.py Transformer.make_three_lists`,
+    /// `call.py CallControl.getcalldescr`) and must not be materialised.
+    /// `lowlevel_type_const` is the `T` argument `ll_dict_lookup` receives.
     /// The callee name is read off the leading funcptr constant's
     /// `_func._name`; the `1280` constant argument materialises through the
     /// same `ConstInt` path the `int_*` arm uses because `OpKind::Call` takes
     /// `Variable`s.  The funcptr is a hand-built `._example()` LLPtr whose
-    /// `_func._name` is the marker `"<example>"` (a live rtyper carries the
-    /// real helper name); this exercises the extraction + materialisation
-    /// mechanism without the `None` callee `build_ll_new_helper_graph`'s test
-    /// wires in.
+    /// `_func._name` is the marker `"<example>"`.
     #[test]
-    fn lower_graph_lowers_direct_call_to_a_function_path_call() {
+    fn lower_graph_lowers_direct_call_and_drops_void_typed_constant_args() {
         use crate::translator::rtyper::lltypesystem::lltype::{FuncType, Ptr, PtrTarget};
 
-        let size = variable_with_lltype("size", LowLevelType::Unsigned);
-        let startblock = Block::shared(vec![Hlvalue::Variable(size.clone())]);
-        let return_var = variable_with_lltype("out", LowLevelType::Unsigned);
-        let graph = FlowGraph::with_return_var(
-            "ll_test_direct_call_fragment",
-            startblock.clone(),
-            Hlvalue::Variable(return_var),
-        );
+        for (name, graph_name, with_void_t) in [
+            ("function_path", "ll_test_direct_call_fragment", false),
+            ("void_t", "ll_test_direct_call_void_t", true), // Void T is dropped
+        ] {
+            let size = variable_with_lltype("size", LowLevelType::Unsigned);
+            let startblock = Block::shared(vec![Hlvalue::Variable(size.clone())]);
+            let return_var = variable_with_lltype("out", LowLevelType::Unsigned);
+            let graph = FlowGraph::with_return_var(
+                graph_name,
+                startblock.clone(),
+                Hlvalue::Variable(return_var),
+            );
 
-        // A funcptr constant `_func._name == "<example>"`.  The concretetype is
-        // inert to the name extraction, so a Void spelling suffices (matching
-        // the `dummy_funcptr_const` convention for callee consts).
-        let func_type = FuncType {
-            args: vec![LowLevelType::Unsigned, LowLevelType::Unsigned],
-            result: LowLevelType::Unsigned,
-        };
-        let funcptr = Ptr {
-            TO: PtrTarget::Func(func_type),
-        }
-        ._example();
-        let callee = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
+            let mut func_args = vec![LowLevelType::Unsigned, LowLevelType::Unsigned];
+            if with_void_t {
+                func_args.push(LowLevelType::Void);
+            }
+            let func_type = FuncType {
+                args: func_args,
+                result: LowLevelType::Unsigned,
+            };
+            let funcptr = Ptr {
+                TO: PtrTarget::Func(func_type),
+            }
+            ._example();
+            let callee =
+                constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
 
-        let out = variable_with_lltype("out", LowLevelType::Unsigned);
-        startblock.borrow_mut().operations.push(SpaceOperation::new(
-            "direct_call",
-            vec![
+            let out = variable_with_lltype("out", LowLevelType::Unsigned);
+            let mut call_args = vec![
                 callee,
                 Hlvalue::Variable(size),
                 constant_with_lltype(ConstValue::UInt(1280), LowLevelType::Unsigned),
-            ],
-            Hlvalue::Variable(out.clone()),
-        ));
-        startblock.closeblock(vec![
-            Link::new(
-                vec![Hlvalue::Variable(out)],
-                Some(graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
+            ];
+            if with_void_t {
+                call_args.push(lowlevel_type_const(LowLevelType::Unsigned));
+            }
+            startblock.borrow_mut().operations.push(SpaceOperation::new(
+                "direct_call",
+                call_args,
+                Hlvalue::Variable(out.clone()),
+            ));
+            startblock.closeblock(vec![
+                Link::new(
+                    vec![Hlvalue::Variable(out)],
+                    Some(graph.returnblock.clone()),
+                    None,
+                )
+                .into_ref(),
+            ]);
 
-        let model = lower_graph(&graph);
+            let model = lower_graph(&graph);
 
-        let mut calls = Vec::new();
-        let mut const_uints = 0;
-        let mut residual = Vec::new();
-        for block in &model.blocks {
-            for op in &block.operations {
-                match &op.kind {
-                    OpKind::Call { target, args, .. } => calls.push((target.clone(), args.len())),
-                    OpKind::ConstUInt(1280) => const_uints += 1,
-                    other => residual.push(format!("{other:?}")),
+            let mut calls = Vec::new();
+            let mut const_uints = 0;
+            let mut residual = Vec::new();
+            for block in &model.blocks {
+                for op in &block.operations {
+                    match &op.kind {
+                        OpKind::Call { target, args, .. } => {
+                            calls.push((target.clone(), args.len()))
+                        }
+                        OpKind::ConstUInt(1280) => const_uints += 1,
+                        other => residual.push(format!("{other:?}")),
+                    }
                 }
             }
+            assert_eq!(
+                const_uints, 1,
+                "{name}: the 1280 constant arg materialises as ConstUInt(1280)"
+            );
+            assert_eq!(calls.len(), 1, "{name}");
+            let (target, argc) = &calls[0];
+            assert_eq!(
+                *target,
+                crate::model::CallTarget::function_path(["<example>"]),
+                "{name}"
+            );
+            assert_eq!(*argc, 2, "{name}: size + the materialised 1280");
+            assert!(
+                residual.is_empty(),
+                "{name}: unexpected residual ops: {residual:?}"
+            );
         }
-        assert_eq!(
-            const_uints, 1,
-            "the 1280 constant arg materialises as ConstUInt(1280)"
-        );
-        assert_eq!(calls.len(), 1);
-        let (target, argc) = &calls[0];
-        assert_eq!(
-            *target,
-            crate::model::CallTarget::function_path(["<example>"])
-        );
-        assert_eq!(*argc, 2, "size + the materialised 1280");
-        assert!(residual.is_empty(), "unexpected residual ops: {residual:?}");
     }
 
     fn funcptr_named_with_graph(
@@ -5915,85 +5933,6 @@ mod tests {
             lowered_direct_call_target(&model),
             crate::model::CallTarget::function_path(["a", "<Impl>", "m"])
         );
-    }
-
-    /// Void-typed `direct_call` operands are compile-time only
-    /// (`jtransform.py Transformer.make_three_lists`,
-    /// `call.py CallControl.getcalldescr`) and must not be materialised.
-    /// `lowlevel_type_const` is the `T` argument `ll_dict_lookup` receives.
-    #[test]
-    fn lower_graph_skips_void_typed_direct_call_constant_args() {
-        use crate::translator::rtyper::lltypesystem::lltype::{FuncType, Ptr, PtrTarget};
-
-        let size = variable_with_lltype("size", LowLevelType::Unsigned);
-        let startblock = Block::shared(vec![Hlvalue::Variable(size.clone())]);
-        let return_var = variable_with_lltype("out", LowLevelType::Unsigned);
-        let graph = FlowGraph::with_return_var(
-            "ll_test_direct_call_void_t",
-            startblock.clone(),
-            Hlvalue::Variable(return_var),
-        );
-
-        let func_type = FuncType {
-            args: vec![
-                LowLevelType::Unsigned,
-                LowLevelType::Unsigned,
-                LowLevelType::Void,
-            ],
-            result: LowLevelType::Unsigned,
-        };
-        let funcptr = Ptr {
-            TO: PtrTarget::Func(func_type),
-        }
-        ._example();
-        let callee = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
-
-        let out = variable_with_lltype("out", LowLevelType::Unsigned);
-        startblock.borrow_mut().operations.push(SpaceOperation::new(
-            "direct_call",
-            vec![
-                callee,
-                Hlvalue::Variable(size),
-                constant_with_lltype(ConstValue::UInt(1280), LowLevelType::Unsigned),
-                lowlevel_type_const(LowLevelType::Unsigned),
-            ],
-            Hlvalue::Variable(out.clone()),
-        ));
-        startblock.closeblock(vec![
-            Link::new(
-                vec![Hlvalue::Variable(out)],
-                Some(graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-
-        let model = lower_graph(&graph);
-
-        let mut calls = Vec::new();
-        let mut const_uints = 0;
-        let mut residual = Vec::new();
-        for block in &model.blocks {
-            for op in &block.operations {
-                match &op.kind {
-                    OpKind::Call { target, args, .. } => calls.push((target.clone(), args.len())),
-                    OpKind::ConstUInt(1280) => const_uints += 1,
-                    other => residual.push(format!("{other:?}")),
-                }
-            }
-        }
-        assert_eq!(
-            const_uints, 1,
-            "the 1280 constant arg materialises as ConstUInt(1280)"
-        );
-        assert_eq!(calls.len(), 1);
-        let (target, argc) = &calls[0];
-        assert_eq!(
-            *target,
-            crate::model::CallTarget::function_path(["<example>"])
-        );
-        assert_eq!(*argc, 2, "size + the materialised 1280; Void T is dropped");
-        assert!(residual.is_empty(), "unexpected residual ops: {residual:?}");
     }
 
     /// `build_ll_call_lookup_function_helper_graph` calls each width's

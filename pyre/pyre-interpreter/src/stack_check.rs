@@ -1150,40 +1150,29 @@ mod tests {
         reset_all();
     }
 
+    /// Within max stack size the slowpath returns 0. A base above sp is the
+    /// thread-switch hit (stack.c within bounds) and stays; a base below sp is
+    /// the underflow case and is revised up to current.
     #[test]
-    fn slowpath_thread_switch_cache_hit() {
-        let _g = lock_tests();
-        reset_all();
-        // baseptr very close to current — within max_stack_size, slowpath
-        // should classify this as stack.c:47-50 "within bounds / thread
-        // switch" and return 0 without mutating stack_end.
-        let sp = current_sp();
-        let base = sp.saturating_add(4096);
-        plant_stack_end(base);
-        let overflow = pyre_stack_too_big_slowpath(sp);
-        assert_eq!(overflow, 0);
-        assert_eq!(
-            captured_base(),
-            base,
-            "within-bounds hit must not mutate base"
-        );
-        reset_all();
-    }
-
-    #[test]
-    fn slowpath_underflow_revises_base_upward() {
-        let _g = lock_tests();
-        reset_all();
-        // baseptr BELOW current within max_stack_size — stack.c:52-55
-        // underflow case. Slowpath should revise base upward to current
-        // and return 0.
-        let sp = current_sp();
-        let below = sp.wrapping_sub(4096);
-        plant_stack_end(below);
-        let overflow = pyre_stack_too_big_slowpath(sp);
-        assert_eq!(overflow, 0);
-        assert_eq!(captured_base(), sp, "underflow must revise base to current");
-        reset_all();
+    fn slowpath_within_stack_returns_zero() {
+        for (name, revise) in [
+            ("thread_switch", false), // within-bounds hit must not mutate base
+            ("underflow", true),      // underflow must revise base to current
+        ] {
+            let _g = lock_tests();
+            reset_all();
+            let sp = current_sp();
+            let (base, expected) = if revise {
+                (sp.wrapping_sub(4096), sp)
+            } else {
+                let base = sp.saturating_add(4096);
+                (base, base)
+            };
+            plant_stack_end(base);
+            assert_eq!(pyre_stack_too_big_slowpath(sp), 0, "{name}");
+            assert_eq!(captured_base(), expected, "{name}");
+            reset_all();
+        }
     }
 
     #[test]

@@ -2606,6 +2606,19 @@ pub enum OpKind {
     },
 }
 
+#[cfg(test)]
+impl OpKind {
+    /// An `Input` that names neither a class nor a declared parameter.
+    pub(crate) fn input(name: impl Into<String>, ty: ValueType) -> Self {
+        OpKind::Input {
+            name: name.into(),
+            ty,
+            class_root: None,
+            param: None,
+        }
+    }
+}
+
 impl OpKind {
     /// Empty `-live-` marker (`jtransform.py` residual-call live).
     pub fn live() -> Self {
@@ -12868,6 +12881,7 @@ impl FunctionGraph {
     /// The Variable this block defines for `var`'s value: `var` itself
     /// when created here, otherwise the inputarg whose incoming
     /// `Link.args` carry `var` or an SSI copy (`ssa.py` `SSA_to_SSI`).
+    #[cfg(test)]
     pub(crate) fn ssi_variable_at_block(
         &self,
         block: BlockId,
@@ -13195,15 +13209,6 @@ impl FunctionGraph {
     ) -> Option<crate::flowspace::model::Variable> {
         let (producer, is_origin) = self.chase_ssi_producer_origin_with_preds(var, preds);
         is_origin.then_some(producer)
-    }
-
-    /// Incoming links that lost extra SSI slots (one predecessor
-    /// `recloseblock`'d) are padded from a still-full sibling, chasing
-    /// each slot back to the producer `SSA_to_SSI` would append.
-    #[cfg(test)]
-    fn repair_short_incoming_links(&mut self) {
-        let preds = self.live_predecessor_map();
-        self.repair_short_incoming_links_with_preds(&preds);
     }
 
     fn repair_short_incoming_links_with_preds(&mut self, preds: &[Vec<(BlockId, usize)>]) {
@@ -14063,6 +14068,28 @@ pub(crate) fn assert_no_free_variables(graph: &FunctionGraph) {
 mod tests {
     use super::*;
 
+    fn field(
+        base: &crate::flowspace::model::Variable,
+        name: &str,
+        owner: &str,
+        value: &crate::flowspace::model::Variable,
+    ) -> OpKind {
+        OpKind::FieldWrite {
+            base: base.clone(),
+            field: FieldDescriptor::new(name, Some(owner.to_string())),
+            value: LinkArg::Value(value.clone()),
+            ty: ValueType::Ref(None),
+        }
+    }
+
+    fn ctor(name: &str) -> OpKind {
+        OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor(name),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some(name.into())),
+        }
+    }
+
     #[test]
     fn occupancy_and_unique_primitive_harvest_share_graph_key() {
         let identity = "core::num::<impl usize>::saturating_sub|usize,usize|usize|/rustc/library/core/src/num/mod.rs:1454:4||";
@@ -14709,16 +14736,7 @@ mod tests {
         let mut graph = FunctionGraph::new("demo");
         let entry = graph.startblock;
         let cond_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         let next = graph.create_block();
         graph.set_branch(entry, cond_var, next, vec![], next, vec![]);
@@ -14740,16 +14758,7 @@ mod tests {
         crate::flowspace::model::Variable,
     ) {
         let b = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: "b".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input("b", ValueType::Bool), true)
             .unwrap();
         let f = graph
             .push_op_var(block, OpKind::ConstBool(false), true)
@@ -14915,16 +14924,7 @@ mod tests {
         let mut graph = FunctionGraph::new("peel_bool_not_true_args");
         let entry = graph.startblock;
         let b = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "b".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("b", ValueType::Bool), true)
             .unwrap();
         let f = graph
             .push_op_var(entry, OpKind::ConstBool(false), true)
@@ -15033,16 +15033,7 @@ mod tests {
         let mut graph = FunctionGraph::new("demo");
         let entry = graph.startblock;
         let value_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         graph.set_return(entry, Some(value_var.clone()));
         // Upstream `flowspace/model.py Block` identifies the routed
@@ -15074,16 +15065,7 @@ mod tests {
         let entry = graph.startblock;
         let live = graph.create_block();
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
             .unwrap();
         let survivor = Link::from_variables(&graph, vec![], live, Some(ExitCase::Bool(false)))
             .with_llexitcase_from_exitcase();
@@ -15115,16 +15097,7 @@ mod tests {
             let live = graph.create_block();
             let raise = graph.create_block();
             let cond = graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: "cond".into(),
-                        ty: ValueType::Bool,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
                 .unwrap();
             graph.set_branch(entry, cond, raise, vec![], live, vec![]);
             let base = graph
@@ -15211,16 +15184,7 @@ mod tests {
         let mut graph = FunctionGraph::new("demo");
         let entry = graph.startblock;
         let cond_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Int), true)
             .unwrap();
         let target = graph.create_block();
         graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(cond_var.clone()));
@@ -15335,16 +15299,7 @@ mod tests {
         name: &str,
     ) -> crate::flowspace::model::Variable {
         let phi_var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(block, phi_var.clone());
         phi_var
@@ -15441,19 +15396,7 @@ mod tests {
             write_entry,
             OpKind::FieldWrite {
                 base,
-                field: FieldDescriptor {
-                    name: "value".into(),
-                    owner_root: Some("Owner".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("value", Some("Owner".into())),
                 value: LinkArg::Value(value),
                 ty: ValueType::Int,
             },
@@ -16101,19 +16044,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: tmp.clone(),
-                    field: FieldDescriptor {
-                        name: format!("__pos_{i}"),
-                        owner_root: Some("Tuple".into()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new(format!("__pos_{i}"), Some("Tuple".into())),
                     value: LinkArg::Value(v),
                     ty: ValueType::Ref(None),
                 },
@@ -16164,19 +16095,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: tmp.clone(),
-                field: FieldDescriptor {
-                    name: "__pos_0".into(),
-                    owner_root: Some("Tuple".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("__pos_0", Some("Tuple".into())),
                 value: LinkArg::Value(b0),
                 ty: ValueType::Ref(None),
             },
@@ -16222,19 +16141,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: aggregate.clone(),
-                field: FieldDescriptor {
-                    name: "item".into(),
-                    owner_root: Some("Payload".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("item", Some("Payload".into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Int,
             },
@@ -16255,14 +16162,7 @@ mod tests {
         graph.push_op_var(
             write_block,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "ptr".into(), "write".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "ptr", "write"]),
                 args: crate::model::call_args(vec![destination.clone(), carried[0].clone()]),
                 result_ty: ValueType::Void,
             },
@@ -16328,19 +16228,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: aggregate.clone(),
-                field: FieldDescriptor {
-                    name: "item".into(),
-                    owner_root: Some("Payload".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("item", Some("Payload".into())),
                 value: LinkArg::from(ConstValue::Int(7)),
                 ty: ValueType::Int,
             },
@@ -16359,14 +16247,7 @@ mod tests {
         graph.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "ptr".into(), "write".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "ptr", "write"]),
                 args: crate::model::call_args(vec![destination.clone(), aggregate]),
                 result_ty: ValueType::Void,
             },
@@ -16429,19 +16310,7 @@ mod tests {
             left,
             OpKind::FieldWrite {
                 base: left_args[0].clone(),
-                field: FieldDescriptor {
-                    name: "item".into(),
-                    owner_root: Some("Payload".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("item", Some("Payload".into())),
                 value: LinkArg::from(ConstValue::Int(7)),
                 ty: ValueType::Int,
             },
@@ -16456,14 +16325,7 @@ mod tests {
         graph.push_op_var(
             join,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "ptr".into(), "write".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "ptr", "write"]),
                 args: crate::model::call_args(vec![destination, joined[0].clone()]),
                 result_ty: ValueType::Void,
             },
@@ -16502,14 +16364,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".into(), "ptr".into(), "write".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "ptr", "write"]),
                     args: crate::model::call_args(vec![destination.clone(), source.clone()]),
                     result_ty: ValueType::Void,
                 },
@@ -16608,14 +16463,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".into(), "ptr".into(), "write".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "ptr", "write"]),
                     args: crate::model::call_args(vec![destination.clone(), source.clone()]),
                     result_ty: ValueType::Void,
                 },
@@ -16736,14 +16584,7 @@ mod tests {
         graph.push_op_var(
             write_block,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "ptr".into(), "write".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "ptr", "write"]),
                 args: crate::model::call_args(vec![write_args[0].clone(), write_args[1].clone()]),
                 result_ty: ValueType::Void,
             },
@@ -16814,14 +16655,7 @@ mod tests {
         graph.push_op_var(
             write_block,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "ptr".into(), "write".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "ptr", "write"]),
                 args: crate::model::call_args(vec![write_args[0].clone(), write_args[1].clone()]),
                 result_ty: ValueType::Void,
             },
@@ -16869,14 +16703,7 @@ mod tests {
                 .push_op_var(
                     entry,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: vec!["core".into(), "ptr".into(), "write".into()],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(["core", "ptr", "write"]),
                         args: crate::model::call_args(vec![destination.clone(), source.clone()]),
                         result_ty: ValueType::Void,
                     },
@@ -17023,14 +16850,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".into(), "ptr".into(), "write".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "ptr", "write"]),
                     args: crate::model::call_args(vec![destination.clone(), aggregate]),
                     result_ty: ValueType::Void,
                 },
@@ -17346,14 +17166,7 @@ mod tests {
             graph.push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".into(), "ptr".into(), "write".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "ptr", "write"]),
                     args: crate::model::call_args(vec![destination, source]),
                     result_ty: ValueType::Void,
                 },
@@ -17427,14 +17240,7 @@ mod tests {
             graph.push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".into(), "ptr".into(), "write".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "ptr", "write"]),
                     args: crate::model::call_args(vec![destination.clone(), aggregate]),
                     result_ty: ValueType::Void,
                 },
@@ -17954,19 +17760,7 @@ mod tests {
         type Var = crate::flowspace::model::Variable;
         let header_field = |base: &Var, name: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some("PyObject".into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some("PyObject".into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -17980,18 +17774,11 @@ mod tests {
             .push_op_var(
                 blk,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "runtime_object".into(),
-                            "object_model".into(),
-                            "get_instantiate".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        "runtime_object",
+                        "object_model",
+                        "get_instantiate",
+                    ]),
                     args: crate::model::call_args(vec![instantiate_arg]),
                     result_ty: ValueType::Ref(Some("object".into())),
                 },
@@ -18047,19 +17834,7 @@ mod tests {
             .unwrap();
         let field = |base: &Var, name: &str, value| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some("W_FloatObject".into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
             value,
             ty: ValueType::Ref(None),
         };
@@ -18081,19 +17856,7 @@ mod tests {
                 entry,
                 OpKind::FieldRead {
                     base: alias.clone(),
-                    field: FieldDescriptor {
-                        name: "floatval".into(),
-                        owner_root: Some("W_FloatObject".into()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("floatval", Some("W_FloatObject".into())),
                     ty: ValueType::Float,
                     pure: false,
                 },
@@ -18104,18 +17867,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -18218,19 +17974,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "ob_header".into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("ob_header", Some("W_FloatObject".into())),
                 value: LinkArg::Value(header),
                 ty: ValueType::Ref(None),
             },
@@ -18240,19 +17984,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "floatval".into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("floatval", Some("W_FloatObject".into())),
                 value: LinkArg::Value(v.clone()),
                 ty: ValueType::Ref(None),
             },
@@ -18262,18 +17994,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -18414,19 +18139,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "ob_header".into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("ob_header", Some("W_FloatObject".into())),
                 value: LinkArg::Value(header),
                 ty: ValueType::Ref(None),
             },
@@ -18436,19 +18149,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "floatval".into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("floatval", Some("W_FloatObject".into())),
                 value: LinkArg::Value(v.clone()),
                 ty: ValueType::Ref(None),
             },
@@ -18458,19 +18159,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "alloc".into(),
-                            "boxed".into(),
-                            "Box".into(),
-                            "new_uninit".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["alloc", "boxed", "Box", "new_uninit"]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -18480,14 +18169,7 @@ mod tests {
         graph.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "ptr".into(), "write".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["core", "ptr", "write"]),
                 args: crate::model::call_args(vec![uninit.clone(), agg.clone()]),
                 result_ty: ValueType::Void,
             },
@@ -18497,14 +18179,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["boxed".into(), "Box".into(), "assume_init".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["boxed", "Box", "assume_init"]),
                     args: crate::model::call_args(vec![uninit.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -18587,19 +18262,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: agg.clone(),
-                    field: FieldDescriptor {
-                        name: "ob_header".into(),
-                        owner_root: Some("W_FloatObject".into()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("ob_header", Some("W_FloatObject".into())),
                     value: LinkArg::Value(header),
                     ty: ValueType::Ref(None),
                 },
@@ -18609,19 +18272,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: agg.clone(),
-                    field: FieldDescriptor {
-                        name: "floatval".into(),
-                        owner_root: Some("W_FloatObject".into()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("floatval", Some("W_FloatObject".into())),
                     value: LinkArg::Value(v),
                     ty: ValueType::Ref(None),
                 },
@@ -18739,19 +18390,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "ob_header".into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("ob_header", Some("W_FloatObject".into())),
                 value: LinkArg::Value(header),
                 ty: ValueType::Ref(None),
             },
@@ -18761,19 +18400,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "floatval".into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("floatval", Some("W_FloatObject".into())),
                 value: LinkArg::Value(v),
                 ty: ValueType::Ref(None),
             },
@@ -18783,14 +18410,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["boxed".into(), "Box".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["boxed", "Box", "new"]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -18851,19 +18471,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: agg.clone(),
-                field: FieldDescriptor {
-                    name: "ob_header".into(),
-                    owner_root: Some("W_ComplexObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("ob_header", Some("W_ComplexObject".into())),
                 value: LinkArg::Value(header),
                 ty: ValueType::Ref(None),
             },
@@ -18874,19 +18482,7 @@ mod tests {
                 entry,
                 OpKind::FieldWrite {
                     base: agg.clone(),
-                    field: FieldDescriptor {
-                        name: name.into(),
-                        owner_root: Some("W_ComplexObject".into()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new(name, Some("W_ComplexObject".into())),
                     value: LinkArg::Value(v),
                     ty: ValueType::Ref(None),
                 },
@@ -18897,18 +18493,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ComplexObject".into())),
                 },
@@ -18974,18 +18563,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("SomeOtherStruct".into())),
                 },
@@ -19033,14 +18615,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -19064,19 +18639,7 @@ mod tests {
         fn cluster(feed: &dyn Fn(&mut FunctionGraph, BlockId) -> Var) -> FunctionGraph {
             let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             };
@@ -19264,14 +18827,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -19293,19 +18849,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -19434,14 +18978,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -19452,19 +18989,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -19569,17 +19094,9 @@ mod tests {
         graph.push_op_var(
             gc_arm,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: ["core", "ptr", "write"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(
+                    ["core", "ptr", "write"].iter().map(|s| s.to_string()),
+                ),
                 args: crate::model::call_args(vec![gc_args[1].clone(), gc_args[0].clone()]),
                 result_ty: ValueType::Void,
             },
@@ -19723,14 +19240,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -19741,19 +19251,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -20018,19 +19516,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -20049,18 +19535,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -20140,19 +19619,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -20170,18 +19637,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![base.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -20279,19 +19739,7 @@ mod tests {
         let header = push_boxing_header(&mut graph, body, FLOAT_TYPE_ADDR);
         let field = |base: &Var, name: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some("W_FloatObject".into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -20301,18 +19749,11 @@ mod tests {
             .push_op_var(
                 body,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![carried.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -20378,14 +19819,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -20396,19 +19830,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -20587,19 +20009,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -20632,18 +20042,11 @@ mod tests {
                 .push_op_var(
                     join,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: vec![
-                                "runtime_object".into(),
-                                "object_model".into(),
-                                "get_instantiate".into(),
-                            ],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path([
+                            "runtime_object",
+                            "object_model",
+                            "get_instantiate",
+                        ]),
                         args: crate::model::call_args(vec![instantiate_arg]),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -20677,18 +20080,11 @@ mod tests {
             .push_op_var(
                 join,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -20774,14 +20170,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -20792,19 +20181,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -20924,14 +20301,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -20953,19 +20323,7 @@ mod tests {
         fn field(base: &Var, name: &str, owner: &str, value: &Var) -> OpKind {
             OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             }
@@ -21096,19 +20454,7 @@ mod tests {
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
         let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some(owner.into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some(owner.into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -21136,18 +20482,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "runtime_object".into(),
-                            "object_model".into(),
-                            "get_instantiate".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        "runtime_object",
+                        "object_model",
+                        "get_instantiate",
+                    ]),
                     args: crate::model::call_args(vec![w_class_cast]),
                     result_ty: ValueType::Ref(Some("object".into())),
                 },
@@ -21202,18 +20541,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -21295,17 +20627,6 @@ mod tests {
         // `get_instantiate` of the type word, so it is kept as a store too.
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21354,18 +20675,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -21450,17 +20764,6 @@ mod tests {
     fn first_struct_chain_walks_past_eight_inline_parents() {
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "L9".to_string(),
@@ -21520,18 +20823,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("L0".into())),
                 },
@@ -21615,17 +20911,6 @@ mod tests {
         // the parent walk that flattens onto the outer owner.
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21674,18 +20959,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -21761,30 +21039,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn headerless_plan_declines_when_offset_zero_parent_declares_header() {
-        // `heaptracker.py has_gcstruct_a_vtable` walks `lltype.Struct._first_struct`.
-        // Derived has no direct header field, but field zero is an offset-0
-        // inline Base that declares `ob_header`. With no header store and no
-        // resolvable parent store, that is incomplete initialization, not a
-        // headerless `new`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
+    /// `has_gcstruct_a_vtable` walks `lltype.Struct._first_struct`. Derived has
+    /// no direct header field, but field zero is an offset-0 inline Base whose
+    /// first leaf is a header or typeptr word. With no header store and no
+    /// resolvable parent store, that is incomplete initialization, not a
+    /// headerless `new`.
+    fn check_headerless_plan_declines_offset_zero_parent(name: &str, header_field: &str) {
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
             vec![
-                ("ob_header".to_string(), ValueType::Ref(None)),
+                (header_field.to_string(), ValueType::Ref(None)),
                 ("args".to_string(), ValueType::Ref(None)),
             ],
         );
@@ -21813,18 +21078,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -21838,7 +21096,7 @@ mod tests {
                 test_inline_expansion(
                     true,
                     vec![(
-                        FieldDescriptor::new("ob_header", Some("Base".into())),
+                        FieldDescriptor::new(header_field, Some("Base".into())),
                         ValueType::Ref(None),
                     )],
                 )
@@ -21852,7 +21110,7 @@ mod tests {
                 &std::collections::HashMap::new(),
             ),
             0,
-            "an offset-zero parent that declares a header must not fuse to plain New"
+            "{name}: an offset-zero parent that declares a header must not fuse to plain New"
         );
         let ops = &graph.block(entry).operations;
         assert!(
@@ -21861,119 +21119,20 @@ mod tests {
                 OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
                     if segments.last().map(String::as_str) == Some("malloc_typed_managed")
             )),
-            "malloc_typed_managed must remain residual when the offset-zero parent declares a header"
+            "{name}: malloc_typed_managed must remain residual when the offset-zero parent declares a header"
         );
         assert!(
             !ops.iter()
                 .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "an unstored offset-zero parent header must not lower to New or NewWithVtable"
+            "{name}: an unstored offset-zero parent header must not lower to New or NewWithVtable"
         );
     }
 
     #[test]
-    fn headerless_plan_declines_when_offset_zero_parent_reaches_typeptr() {
-        // The offset-zero parent's first leaf is the typeptr word under a
-        // field name that is not `ob_header`/`ob`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
-        let mut attrs = numeric_boxing_attrs();
-        attrs.insert(
-            "Base".to_string(),
-            vec![
-                ("ob_type".to_string(), ValueType::Ref(None)),
-                ("args".to_string(), ValueType::Ref(None)),
-            ],
-        );
-        attrs.insert(
-            "Derived".to_string(),
-            vec![
-                ("base".to_string(), ValueType::Ref(Some("Base".into()))),
-                ("extra".to_string(), ValueType::Ref(None)),
-            ],
-        );
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let extra = graph.alloc_value_var();
-        graph.block_mut(entry).inputargs = vec![extra.clone()];
-        let unresolved_parent = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let agg = graph.push_op_var(entry, ctor("Derived"), true).unwrap();
-        graph.push_op_var(
-            entry,
-            field(&agg, "base", "Derived", &unresolved_parent),
-            false,
-        );
-        graph.push_op_var(entry, field(&agg, "extra", "Derived", &extra), false);
-        let raw = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("Derived".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(raw));
-
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "Derived" && field == "base").then(|| {
-                test_inline_expansion(
-                    true,
-                    vec![(
-                        FieldDescriptor::new("ob_type", Some("Base".into())),
-                        ValueType::Ref(None),
-                    )],
-                )
-            }))
-        };
-        assert_eq!(
-            fuse_boxing_alloc_with(
-                &mut graph,
-                &attrs,
-                &expand,
-                &std::collections::HashMap::new(),
-            ),
-            0,
-            "an offset-zero parent that declares a header must not fuse to plain New"
-        );
-        let ops = &graph.block(entry).operations;
-        assert!(
-            ops.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("malloc_typed_managed")
-            )),
-            "malloc_typed_managed must remain residual when the offset-zero parent declares a header"
-        );
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "an unstored offset-zero parent header must not lower to New or NewWithVtable"
-        );
+    fn headerless_plan_declines_when_offset_zero_parent_has_header_leaf() {
+        check_headerless_plan_declines_offset_zero_parent("ob_header", "ob_header");
+        // first leaf is the typeptr word, not `ob_header`/`ob`
+        check_headerless_plan_declines_offset_zero_parent("ob_type", "ob_type");
     }
 
     #[test]
@@ -21982,18 +21141,6 @@ mod tests {
         // Derived has no direct header field. Field zero is an offset-0 inline
         // Base whose first field is a scalar; `ob_header` sits second, so it is
         // off the offset-0 chain and the plan is headerless `new`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -22028,18 +21175,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -22105,18 +21245,6 @@ mod tests {
         // `heaptracker.has_gcstruct_a_vtable` needs a concrete
         // `lltype.Struct._first_struct` chain. Unknown field-zero shape is
         // not a proof of absence.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -22151,18 +21279,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -22208,18 +21329,6 @@ mod tests {
     fn headerless_plan_stays_residual_when_offset_zero_unknown() {
         // A resolved inline field whose Charon offset is unavailable is not
         // a concrete `_first_struct` hop (`lltype.Struct._first_struct`).
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -22254,18 +21363,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -22327,18 +21429,6 @@ mod tests {
         // Proven non-inline field zero is absence on a concrete layout:
         // `lltype.Struct._first_struct` does not recurse, so the plan is
         // headerless `new`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -22373,18 +21463,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -22436,17 +21519,6 @@ mod tests {
         // The fused payload for `args` must be A, never B.
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -22502,18 +21574,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
                 },
@@ -22593,19 +21658,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_SetObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_SetObject".into())),
                 value,
                 ty,
             };
@@ -22638,18 +21691,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_SetObject".into())),
                 },
@@ -22774,19 +21820,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -22829,18 +21863,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -22876,19 +21903,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Ref(None),
                     )],
                 ),
@@ -22930,237 +21945,231 @@ mod tests {
         );
     }
 
+    /// Residual `IntArray::empty()` has no inner `FieldWrite`s;
+    /// `heaptracker.all_fielddescrs` still numbers the leaves, so fusion
+    /// copies them as dotted payloads (`lower_inlined_struct_field_writes`).
+    /// A residual call of `nested` before or after the by-value copy does
+    /// not change the copied value: `FieldRead` sits at the copy
+    /// (`BaseMallocRemover.flowin_op`).
     #[test]
-    fn fuse_boxing_alloc_copies_finished_nested_struct_leaves() {
-        // Production `w_list_adopt_int_items` stores `IntArray::empty()`, a
-        // residual call, not a `SyntheticTransparentCtor`. There are no inner
-        // `FieldWrite`s on that result; `heaptracker.all_fielddescrs` still
-        // numbers the leaves, so fusion copies them as dotted payloads
-        // (`lower_inlined_struct_field_writes`).
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
-        let items = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
-        let nested = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "int_array".into(),
-                            "IntArray".into(),
-                            "empty".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
+    fn fuse_boxing_alloc_fuses_finished_nested_int_array_leaves() {
+        for (name, call_before_copy, call_after_copy) in [
+            ("finished_leaves", false, false),
+            ("call_after_copy", false, true),
+            ("call_before_copy", true, false),
+        ] {
+            let mut graph = FunctionGraph::new("test");
+            let entry = graph.startblock;
+            let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
+            let items = graph
+                .push_op_var(entry, OpKind::ConstRefAddr(0), true)
+                .unwrap();
+            let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+            let nested = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "int_array",
+                            "IntArray",
+                            "empty",
+                        ]),
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Ref(Some("IntArray".into())),
                     },
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("IntArray".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let header = push_boxing_header(&mut graph, entry, 4357049520);
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let field =
-            |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
-                base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
-                value,
-                ty,
-            };
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "ob_header",
-                LinkArg::Value(header),
-                ValueType::Ref(None),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "int_items",
-                LinkArg::Value(nested.clone()),
-                ValueType::Ref(Some("IntArray".into())),
-            ),
-            false,
-        );
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
+                    true,
+                )
+                .unwrap();
+            if call_before_copy {
+                graph.push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["helper", "touch_nested"]),
+                        args: crate::model::call_args(vec![nested.clone()]),
+                        result_ty: ValueType::Void,
                     },
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret.clone()));
-
-        let attrs = std::collections::HashMap::from([
-            (
-                "PyObject".to_string(),
-                vec![
-                    ("ob_type".to_string(), ValueType::Ref(None)),
-                    ("w_class".to_string(), ValueType::Ref(None)),
-                ],
-            ),
-            (
-                "W_ListObject".to_string(),
-                vec![
-                    ("ob_header".to_string(), ValueType::Ref(None)),
-                    ("allocated".to_string(), ValueType::Int),
-                    ("items".to_string(), ValueType::Ref(None)),
-                    ("strategy".to_string(), ValueType::Int),
-                    (
-                        "int_items".to_string(),
-                        ValueType::Ref(Some("IntArray".into())),
-                    ),
-                ],
-            ),
-        ]);
-        let leaf = |name: &str| FieldDescriptor {
-            name: name.into(),
-            owner_root: Some("IntArray".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
-                test_inline_expansion(
                     false,
+                );
+            }
+            let header = push_boxing_header(&mut graph, entry, 4357049520);
+            let agg = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Ref(Some("W_ListObject".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            let field = |base: &crate::flowspace::model::Variable, name: &str, value, ty| {
+                OpKind::FieldWrite {
+                    base: base.clone(),
+                    field: FieldDescriptor::new(name, Some("W_ListObject".into())),
+                    value,
+                    ty,
+                }
+            };
+            graph.push_op_var(
+                entry,
+                field(
+                    &agg,
+                    "ob_header",
+                    LinkArg::Value(header),
+                    ValueType::Ref(None),
+                ),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(
+                    &agg,
+                    "int_items",
+                    LinkArg::Value(nested.clone()),
+                    ValueType::Ref(Some("IntArray".into())),
+                ),
+                false,
+            );
+            if call_after_copy {
+                graph.push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["helper", "touch_nested"]),
+                        args: crate::model::call_args(vec![nested.clone()]),
+                        result_ty: ValueType::Void,
+                    },
+                    false,
+                );
+            }
+            let ret = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "lltype",
+                            "malloc_typed_managed",
+                        ]),
+                        args: crate::model::call_args(vec![agg.clone()]),
+                        result_ty: ValueType::Ref(Some("W_ListObject".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(ret.clone()));
+
+            let attrs = std::collections::HashMap::from([
+                (
+                    "PyObject".to_string(),
                     vec![
-                        (leaf("block"), ValueType::Ref(None)),
-                        (leaf("len"), ValueType::Int),
+                        ("ob_type".to_string(), ValueType::Ref(None)),
+                        ("w_class".to_string(), ValueType::Ref(None)),
                     ],
                 ),
-            ))
-        };
-        let copy_pos = graph
-            .block(entry)
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldWrite { base, field, .. }
-                        if base == &agg && field.name == "int_items"
-                )
-            })
-            .expect("the by-value copy of nested");
-        let fused = fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &expand,
-            &std::collections::HashMap::new(),
-        );
-        assert_eq!(fused, 1, "the list boxing cluster must fuse");
-
-        let ops = &graph.block(entry).operations;
-        for (k, leaf_name) in ["block", "len"].iter().enumerate() {
-            match &ops[copy_pos + k].kind {
-                OpKind::FieldRead { base, field, .. } => {
-                    assert_eq!(base, &nested);
-                    assert_eq!(field.name, *leaf_name);
-                }
-                other => panic!(
-                    "expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
+                (
+                    "W_ListObject".to_string(),
+                    vec![
+                        ("ob_header".to_string(), ValueType::Ref(None)),
+                        ("allocated".to_string(), ValueType::Int),
+                        ("items".to_string(), ValueType::Ref(None)),
+                        ("strategy".to_string(), ValueType::Int),
+                        (
+                            "int_items".to_string(),
+                            ValueType::Ref(Some("IntArray".into())),
+                        ),
+                    ],
                 ),
+            ]);
+            let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
+            let expand = |owner: &str, field: &str| {
+                test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
+                    test_inline_expansion(
+                        false,
+                        vec![
+                            (leaf("block"), ValueType::Ref(None)),
+                            (leaf("len"), ValueType::Int),
+                        ],
+                    ),
+                ))
+            };
+            let copy_pos = graph
+                .block(entry)
+                .operations
+                .iter()
+                .position(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { base, field, .. }
+                            if base == &agg && field.name == "int_items"
+                    )
+                })
+                .unwrap_or_else(|| panic!("{name}: the by-value copy of nested"));
+            let fused = fuse_boxing_alloc_with(
+                &mut graph,
+                &attrs,
+                &expand,
+                &std::collections::HashMap::new(),
+            );
+            assert_eq!(fused, 1, "{name}: the list boxing cluster must fuse");
+
+            let ops = &graph.block(entry).operations;
+            for (k, leaf_name) in ["block", "len"].iter().enumerate() {
+                match &ops[copy_pos + k].kind {
+                    OpKind::FieldRead { base, field, .. } => {
+                        assert_eq!(base, &nested, "{name}");
+                        assert_eq!(field.name, *leaf_name, "{name}");
+                    }
+                    other => panic!(
+                        "{name}: expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
+                    ),
+                }
             }
-        }
-        let nwv_pos = ops
-            .iter()
-            .position(|op| {
-                matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
-                    if owner == "W_ListObject" && *vtable == 4357049520)
-            })
-            .expect("NewWithVtable must be emitted with the captured type pointer");
-        let mut writes: Vec<String> = Vec::new();
-        for op in ops.iter().skip(nwv_pos + 1) {
-            if let OpKind::FieldWrite { base, field, .. } = &op.kind
-                && base == &ret
-            {
-                writes.push(field.name.clone());
+            let nwv_pos = ops
+                .iter()
+                .position(|op| {
+                    matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
+                        if owner == "W_ListObject" && *vtable == 4357049520)
+                })
+                .unwrap_or_else(|| {
+                    panic!("{name}: NewWithVtable must be emitted with the captured type pointer")
+                });
+            let mut writes: Vec<String> = Vec::new();
+            for op in ops.iter().skip(nwv_pos + 1) {
+                if let OpKind::FieldWrite { base, field, .. } = &op.kind
+                    && base == &ret
+                {
+                    writes.push(field.name.clone());
+                }
             }
+            assert_eq!(
+                writes,
+                vec![
+                    "allocated".to_string(),
+                    "items".to_string(),
+                    "strategy".to_string(),
+                    "int_items.block".to_string(),
+                    "int_items.len".to_string(),
+                ],
+                "{name}: finished nested IntArray leaves must become dotted payload stores"
+            );
         }
-        assert_eq!(
-            writes,
-            vec![
-                "allocated".to_string(),
-                "items".to_string(),
-                "strategy".to_string(),
-                "int_items.block".to_string(),
-                "int_items.len".to_string(),
-            ],
-            "finished nested IntArray leaves must become dotted payload stores"
-        );
     }
 
     #[test]
@@ -23178,19 +22187,12 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "int_array".into(),
-                            "IntArray".into(),
-                            "empty".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "int_array",
+                        "IntArray",
+                        "empty",
+                    ]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
                 },
@@ -23212,19 +22214,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -23267,18 +22257,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -23309,19 +22292,7 @@ mod tests {
                 ],
             ),
         ]);
-        let leaf = |name: &str| FieldDescriptor {
-            name: name.into(),
-            owner_root: Some("IntArray".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
         let expand = |owner: &str, field: &str| {
             test_field_shape(
                 (owner == "W_ListObject" && field == "int_items").then_some({
@@ -23372,19 +22343,7 @@ mod tests {
         let field =
             |base: &Var, name: &str, owner: &str, value: &Var, ty: ValueType| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty,
             };
@@ -23425,18 +22384,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
                 },
@@ -23499,19 +22451,12 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "int_array".into(),
-                            "IntArray".into(),
-                            "empty".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "int_array",
+                        "IntArray",
+                        "empty",
+                    ]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
                 },
@@ -23533,19 +22478,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -23602,18 +22535,11 @@ mod tests {
             .push_op_var(
                 alloc_block,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![alloc_args[0].clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -23644,19 +22570,7 @@ mod tests {
                 ],
             ),
         ]);
-        let leaf = |name: &str| FieldDescriptor {
-            name: name.into(),
-            owner_root: Some("IntArray".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
         let expand = |owner: &str, field: &str| {
             test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
                 test_inline_expansion(
@@ -23760,19 +22674,12 @@ mod tests {
                 .push_op_var(
                     entry,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: vec![
-                                crate::runtime_names::crates::OBJECT.into(),
-                                "payload".into(),
-                                "Payload".into(),
-                                "empty".into(),
-                            ],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "payload",
+                            "Payload",
+                            "empty",
+                        ]),
                         args: crate::model::call_args(vec![]),
                         result_ty: ValueType::Ref(Some("Payload".into())),
                     },
@@ -23794,19 +22701,7 @@ mod tests {
             let field = |base: &crate::flowspace::model::Variable, name: &str, value, ty| {
                 OpKind::FieldWrite {
                     base: base.clone(),
-                    field: FieldDescriptor {
-                        name: name.into(),
-                        owner_root: Some("W_ListObject".into()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                     value,
                     ty,
                 }
@@ -23850,18 +22745,11 @@ mod tests {
                 .push_op_var(
                     entry,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: vec![
-                                crate::runtime_names::crates::OBJECT.into(),
-                                "lltype".into(),
-                                "malloc_typed_managed".into(),
-                            ],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "lltype",
+                            "malloc_typed_managed",
+                        ]),
                         args: crate::model::call_args(vec![agg.clone()]),
                         result_ty: ValueType::Ref(Some("W_ListObject".into())),
                     },
@@ -23892,19 +22780,7 @@ mod tests {
                     ],
                 ),
             ]);
-            let payload_leaf = |name: &str| FieldDescriptor {
-                name: name.into(),
-                owner_root: Some("Payload".into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            };
+            let payload_leaf = |name: &str| FieldDescriptor::new(name, Some("Payload".into()));
             let expand = |owner: &str, field: &str| {
                 test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
                     test_inline_expansion(
@@ -24024,19 +22900,7 @@ mod tests {
         let nested_field =
             |name: &str, value: crate::flowspace::model::Variable| OpKind::FieldWrite {
                 base: nested.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("IntArray".into())),
                 value: LinkArg::Value(value),
                 ty: ValueType::Ref(None),
             };
@@ -24056,19 +22920,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -24112,18 +22964,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -24159,19 +23004,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Ref(None),
                     )],
                 ),
@@ -24254,19 +23087,7 @@ mod tests {
         let nested_field =
             |name: &str, value: crate::flowspace::model::Variable| OpKind::FieldWrite {
                 base: nested.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("IntArray".into())),
                 value: LinkArg::Value(value),
                 ty: ValueType::Ref(None),
             };
@@ -24285,19 +23106,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -24368,18 +23177,11 @@ mod tests {
             .push_op_var(
                 join,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -24415,19 +23217,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Ref(None),
                     )],
                 ),
@@ -24487,19 +23277,7 @@ mod tests {
         let nested_field =
             |name: &str, value: crate::flowspace::model::Variable| OpKind::FieldWrite {
                 base: nested.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("IntArray".into())),
                 value: LinkArg::Value(value),
                 ty: ValueType::Ref(None),
             };
@@ -24518,19 +23296,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -24601,18 +23367,11 @@ mod tests {
             .push_op_var(
                 join,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -24648,19 +23407,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Ref(None),
                     )],
                 ),
@@ -24709,507 +23456,6 @@ mod tests {
     }
 
     #[test]
-    fn fuse_boxing_alloc_nested_read_back_ignores_call_after_copy() {
-        // `nested` comes from a non-ctor helper. After the by-value copy
-        // into `outer.int_items`, a residual call takes `nested`. The
-        // `FieldRead` of a missing leaf is placed at the copy
-        // (`BaseMallocRemover.flowin_op`), so the later call does not
-        // change the copied value.
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
-        let items = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
-        let nested = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "int_array".into(),
-                            "IntArray".into(),
-                            "empty".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("IntArray".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let header = push_boxing_header(&mut graph, entry, 4357049520);
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let field =
-            |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
-                base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
-                value,
-                ty,
-            };
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "ob_header",
-                LinkArg::Value(header),
-                ValueType::Ref(None),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "int_items",
-                LinkArg::Value(nested.clone()),
-                ValueType::Ref(Some("IntArray".into())),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["helper".into(), "touch_nested".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
-                args: crate::model::call_args(vec![nested.clone()]),
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret.clone()));
-
-        let attrs = std::collections::HashMap::from([
-            (
-                "PyObject".to_string(),
-                vec![
-                    ("ob_type".to_string(), ValueType::Ref(None)),
-                    ("w_class".to_string(), ValueType::Ref(None)),
-                ],
-            ),
-            (
-                "W_ListObject".to_string(),
-                vec![
-                    ("ob_header".to_string(), ValueType::Ref(None)),
-                    ("allocated".to_string(), ValueType::Int),
-                    ("items".to_string(), ValueType::Ref(None)),
-                    ("strategy".to_string(), ValueType::Int),
-                    (
-                        "int_items".to_string(),
-                        ValueType::Ref(Some("IntArray".into())),
-                    ),
-                ],
-            ),
-        ]);
-        let leaf = |name: &str| FieldDescriptor {
-            name: name.into(),
-            owner_root: Some("IntArray".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
-                test_inline_expansion(
-                    false,
-                    vec![
-                        (leaf("block"), ValueType::Ref(None)),
-                        (leaf("len"), ValueType::Int),
-                    ],
-                ),
-            ))
-        };
-        let copy_pos = graph
-            .block(entry)
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldWrite { base, field, .. }
-                        if base == &agg && field.name == "int_items"
-                )
-            })
-            .expect("the by-value copy of nested");
-        let fused = fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &expand,
-            &std::collections::HashMap::new(),
-        );
-        assert_eq!(
-            fused, 1,
-            "a call of nested after the copy must not block read-back fusion"
-        );
-        let ops = &graph.block(entry).operations;
-        for (k, leaf_name) in ["block", "len"].iter().enumerate() {
-            match &ops[copy_pos + k].kind {
-                OpKind::FieldRead { base, field, .. } => {
-                    assert_eq!(base, &nested);
-                    assert_eq!(field.name, *leaf_name);
-                }
-                other => panic!(
-                    "expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
-                ),
-            }
-        }
-        let nwv_pos = ops
-            .iter()
-            .position(|op| {
-                matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
-                    if owner == "W_ListObject" && *vtable == 4357049520)
-            })
-            .expect("NewWithVtable must be emitted with the captured type pointer");
-        let mut writes: Vec<String> = Vec::new();
-        for op in ops.iter().skip(nwv_pos + 1) {
-            if let OpKind::FieldWrite { base, field, .. } = &op.kind
-                && base == &ret
-            {
-                writes.push(field.name.clone());
-            }
-        }
-        assert_eq!(
-            writes,
-            vec![
-                "allocated".to_string(),
-                "items".to_string(),
-                "strategy".to_string(),
-                "int_items.block".to_string(),
-                "int_items.len".to_string(),
-            ],
-            "finished nested IntArray leaves must become dotted payload stores"
-        );
-    }
-
-    #[test]
-    fn fuse_boxing_alloc_nested_read_back_ignores_call_before_copy() {
-        // The same residual call as the after-copy case, but it runs
-        // before the by-value copy. The `FieldRead` is placed at the copy
-        // (`BaseMallocRemover.flowin_op`) and still observes the copied value.
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
-        let items = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
-        let nested = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "int_array".into(),
-                            "IntArray".into(),
-                            "empty".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("IntArray".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_op_var(
-            entry,
-            OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["helper".into(), "touch_nested".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
-                args: crate::model::call_args(vec![nested.clone()]),
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        let header = push_boxing_header(&mut graph, entry, 4357049520);
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let field =
-            |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
-                base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
-                value,
-                ty,
-            };
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "ob_header",
-                LinkArg::Value(header),
-                ValueType::Ref(None),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "int_items",
-                LinkArg::Value(nested.clone()),
-                ValueType::Ref(Some("IntArray".into())),
-            ),
-            false,
-        );
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret.clone()));
-
-        let attrs = std::collections::HashMap::from([
-            (
-                "PyObject".to_string(),
-                vec![
-                    ("ob_type".to_string(), ValueType::Ref(None)),
-                    ("w_class".to_string(), ValueType::Ref(None)),
-                ],
-            ),
-            (
-                "W_ListObject".to_string(),
-                vec![
-                    ("ob_header".to_string(), ValueType::Ref(None)),
-                    ("allocated".to_string(), ValueType::Int),
-                    ("items".to_string(), ValueType::Ref(None)),
-                    ("strategy".to_string(), ValueType::Int),
-                    (
-                        "int_items".to_string(),
-                        ValueType::Ref(Some("IntArray".into())),
-                    ),
-                ],
-            ),
-        ]);
-        let leaf = |name: &str| FieldDescriptor {
-            name: name.into(),
-            owner_root: Some("IntArray".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
-                test_inline_expansion(
-                    false,
-                    vec![
-                        (leaf("block"), ValueType::Ref(None)),
-                        (leaf("len"), ValueType::Int),
-                    ],
-                ),
-            ))
-        };
-        let copy_pos = graph
-            .block(entry)
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldWrite { base, field, .. }
-                        if base == &agg && field.name == "int_items"
-                )
-            })
-            .expect("the by-value copy of nested");
-        let fused = fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &expand,
-            &std::collections::HashMap::new(),
-        );
-        assert_eq!(
-            fused, 1,
-            "a call of nested before the copy must not block read-back fusion"
-        );
-
-        let ops = &graph.block(entry).operations;
-        for (k, leaf_name) in ["block", "len"].iter().enumerate() {
-            match &ops[copy_pos + k].kind {
-                OpKind::FieldRead { base, field, .. } => {
-                    assert_eq!(base, &nested);
-                    assert_eq!(field.name, *leaf_name);
-                }
-                other => panic!(
-                    "expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
-                ),
-            }
-        }
-        let nwv_pos = ops
-            .iter()
-            .position(|op| {
-                matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
-                    if owner == "W_ListObject" && *vtable == 4357049520)
-            })
-            .expect("NewWithVtable must be emitted with the captured type pointer");
-        let mut writes: Vec<String> = Vec::new();
-        for op in ops.iter().skip(nwv_pos + 1) {
-            if let OpKind::FieldWrite { base, field, .. } = &op.kind
-                && base == &ret
-            {
-                writes.push(field.name.clone());
-            }
-        }
-        assert_eq!(
-            writes,
-            vec![
-                "allocated".to_string(),
-                "items".to_string(),
-                "strategy".to_string(),
-                "int_items.block".to_string(),
-                "int_items.len".to_string(),
-            ],
-            "finished nested IntArray leaves must become dotted payload stores"
-        );
-    }
-
-    #[test]
     fn fuse_boxing_reads_copied_leaf_before_the_copy() {
         // `nested` comes from a residual call. An alias is taken before
         // `outer.inner = nested`; a store through that alias after the
@@ -25226,19 +23472,12 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "int_array".into(),
-                            "IntArray".into(),
-                            "empty".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "int_array",
+                        "IntArray",
+                        "empty",
+                    ]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
                 },
@@ -25271,19 +23510,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -25327,19 +23554,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: alias,
-                field: FieldDescriptor {
-                    name: "block".into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("block", Some("IntArray".into())),
                 value: LinkArg::Value(nine.clone()),
                 ty: ValueType::Int,
             },
@@ -25349,18 +23564,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -25396,19 +23604,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Int,
                     )],
                 ),
@@ -25506,19 +23702,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: nested.clone(),
-                field: FieldDescriptor {
-                    name: "block".into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("block", Some("IntArray".into())),
                 value: LinkArg::Value(nested_block.clone()),
                 ty: ValueType::Ref(None),
             },
@@ -25539,19 +23723,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -25594,18 +23766,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -25641,19 +23806,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Ref(None),
                     )],
                 ),
@@ -25730,19 +23883,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_DictObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_DictObject".into())),
                 value,
                 ty,
             };
@@ -25795,18 +23936,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_DictObject".into())),
                 },
@@ -25902,18 +24036,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "young_nonmoving".into(),
-                            "alloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "young_nonmoving",
+                        "alloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -26005,18 +24132,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "young_nonmoving".into(),
-                            "alloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        generic_rust_args: Vec::new(),
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "young_nonmoving",
+                        "alloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -26131,18 +24251,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "young_nonmoving".into(),
-                            "alloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        generic_rust_args: Vec::new(),
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "young_nonmoving",
+                        "alloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -26178,18 +24291,11 @@ mod tests {
             .push_op_var(
                 fail,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        generic_rust_args: Vec::new(),
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![indexes]),
                     result_ty: ValueType::Ref(Some(
                         "rordereddict::RDict<i64,*mut PyObject,BuildHasherDefault<IntKeyHasher>>"
@@ -26265,18 +24371,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "young_nonmoving".into(),
-                            "alloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        generic_rust_args: Vec::new(),
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "young_nonmoving",
+                        "alloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -26314,18 +24413,11 @@ mod tests {
             .push_op_var(
                 fail,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        generic_rust_args: Vec::new(),
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![indexes]),
                     result_ty: ValueType::Ref(Some(
                         "rordereddict::RDict<i64,*mut PyObject,BuildHasherDefault<IntKeyHasher>>"
@@ -26399,18 +24491,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "young_nonmoving".into(),
-                            "alloc_raw".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "young_nonmoving",
+                        "alloc_raw",
+                    ]),
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -26522,14 +24607,7 @@ mod tests {
                 .push_op_var(
                     blk,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: path.iter().map(|s| (*s).to_string()).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(path.iter().map(|s| (*s).to_string())),
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
                     },
@@ -26542,19 +24620,7 @@ mod tests {
         fn cluster(header_owner: &str, w_class: &WClass) -> FunctionGraph {
             let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             };
@@ -26782,19 +24848,7 @@ mod tests {
         fn cluster(ob_type: &ObType, flavor: &str) -> FunctionGraph {
             let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some(owner.into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some(owner.into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Ref(None),
             };
@@ -26826,21 +24880,15 @@ mod tests {
                             .push_op_var(
                                 entry,
                                 OpKind::Call {
-                                    target: CallTarget::FunctionPath {
-                                        segments: [
+                                    target: CallTarget::function_path(
+                                        [
                                             crate::runtime_names::crates::OBJECT,
                                             "gc_roots",
                                             "shadow_stack_get",
                                         ]
                                         .iter()
-                                        .map(|s| (*s).to_string())
-                                        .collect(),
-                                        resolved_path: None,
-                                        fun_decl_id: None,
-                                        generic_rust_args: Vec::new(),
-                                        specialization: crate::parse::GraphSpecialization::Regular,
-                                        is_closure_body: false,
-                                    },
+                                        .map(|s| (*s).to_string()),
+                                    ),
                                     args: crate::model::call_args(vec![base]),
                                     result_ty: ValueType::Ref(Some("object".into())),
                                 },
@@ -26878,17 +24926,11 @@ mod tests {
                 .push_op_var(
                     entry,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: [crate::runtime_names::crates::OBJECT, "lltype", flavor]
+                        target: CallTarget::function_path(
+                            [crate::runtime_names::crates::OBJECT, "lltype", flavor]
                                 .iter()
-                                .map(|s| (*s).to_string())
-                                .collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                                .map(|s| (*s).to_string()),
+                        ),
                         args: crate::model::call_args(vec![agg]),
                         result_ty: ValueType::Ref(Some("W_IntObject".into())),
                     },
@@ -27045,19 +25087,7 @@ mod tests {
         type Var = crate::flowspace::model::Variable;
         let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some(owner.into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some(owner.into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -27082,18 +25112,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
                 },
@@ -27150,30 +25173,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fuse_boxing_alloc_without_layout_keeps_headerless_nonempty_struct_residual() {
-        // The layout-free wrapper classifies every field as Unknown, so a
-        // nonempty headerless struct is not proven Absent
-        // (`has_gcstruct_a_vtable` walks a concrete `_first_struct` chain).
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some(owner.into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
+    /// A nonempty headerless struct stays residual when every field is
+    /// Unknown (`has_gcstruct_a_vtable`) or the alloc is `malloc_typed`
+    /// (`rewrite_op_malloc` / `UnsupportedMallocFlags` on `nonmovable`).
+    fn check_fuse_boxing_alloc_keeps_headerless_struct_residual(
+        name: &str,
+        malloc: &str,
+        fuse_msg: &str,
+        residual_msg: &str,
+        no_new_msg: &str,
+    ) {
         let mut graph = FunctionGraph::new("test");
         let entry = graph.startblock;
         let payload = graph
@@ -27195,18 +25204,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        malloc,
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
                 },
@@ -27221,110 +25223,40 @@ mod tests {
         assert_eq!(
             fuse_boxing_alloc(&mut graph, &attrs),
             0,
-            "layout-free Unknown must not prove a nonempty headerless struct Absent"
+            "{name}: {fuse_msg}"
         );
         let ops = &graph.block(entry).operations;
         assert!(
             ops.iter().any(|op| matches!(
                 &op.kind,
                 OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("malloc_typed_managed")
+                    if segments.last().map(String::as_str) == Some(malloc)
             )),
-            "malloc_typed_managed must remain"
+            "{name}: {residual_msg}"
         );
         assert!(
             !ops.iter()
                 .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "neither New nor NewWithVtable may appear"
+            "{name}: {no_new_msg}"
         );
     }
 
     #[test]
-    fn fuse_boxing_alloc_keeps_a_nonmovable_headerless_struct_residual() {
+    fn fuse_boxing_alloc_keeps_headerless_nonempty_struct_residual() {
+        check_fuse_boxing_alloc_keeps_headerless_struct_residual(
+            "layout_free",
+            "malloc_typed_managed",
+            "layout-free Unknown must not prove a nonempty headerless struct Absent",
+            "malloc_typed_managed must remain",
+            "neither New nor NewWithVtable may appear",
+        );
         // `lltype::malloc_typed` is collector-external (immortal, never moves).
-        // `rewrite_op_malloc` raises `UnsupportedMallocFlags` on `nonmovable`;
-        // lowering it to `New` would re-flavor the object into a nursery block.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some(owner.into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let payload = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("Weakref"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("Weakref".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_op_var(entry, field(&agg, "weakptr", "Weakref", &payload), false);
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
-                    args: crate::model::call_args(vec![agg]),
-                    result_ty: ValueType::Ref(Some("Weakref".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret));
-        let attrs = std::collections::HashMap::from([(
-            "Weakref".to_string(),
-            vec![("weakptr".to_string(), ValueType::Ref(None))],
-        )]);
-        assert_eq!(
-            fuse_boxing_alloc(&mut graph, &attrs),
-            0,
-            "a nonmovable headerless cluster must stay residual"
-        );
-        let ops = &graph.block(entry).operations;
-        assert!(
-            ops.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("malloc_typed")
-            )),
-            "malloc_typed must survive"
-        );
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "nonmovable malloc_typed must not lower to New"
+        check_fuse_boxing_alloc_keeps_headerless_struct_residual(
+            "nonmovable",
+            "malloc_typed",
+            "a nonmovable headerless cluster must stay residual",
+            "malloc_typed must survive",
+            "nonmovable malloc_typed must not lower to New",
         );
     }
 
@@ -27336,19 +25268,7 @@ mod tests {
         type Var = crate::flowspace::model::Variable;
         let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some(owner.into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some(owner.into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -27371,18 +25291,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_IntObject".into())),
                 },
@@ -27486,19 +25399,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -27529,18 +25430,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -27620,19 +25514,7 @@ mod tests {
         let header = push_boxing_header(&mut graph, entry, 4357049520);
         let field = |base: &Var, name: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some("W_FloatObject".into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -27674,18 +25556,11 @@ mod tests {
             .push_op_var(
                 join,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![a.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -27769,19 +25644,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -27821,18 +25684,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -27894,19 +25750,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -27924,18 +25768,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed_managed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed_managed",
+                    ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -28035,19 +25872,7 @@ mod tests {
             entry,
             OpKind::FieldWrite {
                 base: nested.clone(),
-                field: FieldDescriptor {
-                    name: "block".into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("block", Some("IntArray".into())),
                 value: LinkArg::Value(nested_block),
                 ty: ValueType::Ref(None),
             },
@@ -28056,14 +25881,7 @@ mod tests {
         graph.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["helper".into(), "touch_nested".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["helper", "touch_nested"]),
                 args: crate::model::call_args(vec![nested.clone()]),
                 result_ty: ValueType::Void,
             },
@@ -28084,19 +25902,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -28139,18 +25945,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -28186,19 +25985,7 @@ mod tests {
                 test_inline_expansion(
                     false,
                     vec![(
-                        FieldDescriptor {
-                            name: "block".into(),
-                            owner_root: Some("IntArray".into()),
-                            owner_id: None,
-                            base_is_deref: None,
-                            taken_by_address: false,
-                            inline_vec: false,
-                            vec_part: None,
-                            owner_declared_gc: None,
-                            owner_typeptr_hint: false,
-                            host_index: None,
-                            scalar_word: None,
-                        },
+                        FieldDescriptor::new("block", Some("IntArray".into())),
                         ValueType::Ref(None),
                     )],
                 ),
@@ -28238,14 +26025,7 @@ mod tests {
         graph.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["helper".into(), "touch_header".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["helper", "touch_header"]),
                 args: crate::model::call_args(vec![header.clone()]),
                 result_ty: ValueType::Void,
             },
@@ -28265,19 +26045,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -28291,18 +26059,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -28359,19 +26120,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_FloatObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_FloatObject".into())),
                 value,
                 ty: ValueType::Ref(None),
             };
@@ -28397,18 +26146,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
                 },
@@ -28470,19 +26212,7 @@ mod tests {
         let nested_field =
             |name: &str, value: &crate::flowspace::model::Variable, ty| OpKind::FieldWrite {
                 base: nested.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("IntArray".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("IntArray".into())),
                 value: LinkArg::Value(value.clone()),
                 ty,
             };
@@ -28499,14 +26229,7 @@ mod tests {
         graph.push_op_var(
             entry,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["helper".into(), "touch_nested".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["helper", "touch_nested"]),
                 args: crate::model::call_args(vec![nested.clone()]),
                 result_ty: ValueType::Void,
             },
@@ -28527,19 +26250,7 @@ mod tests {
         let field =
             |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
                 base: base.clone(),
-                field: FieldDescriptor {
-                    name: name.into(),
-                    owner_root: Some("W_ListObject".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
                 value,
                 ty,
             };
@@ -28582,18 +26293,11 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::runtime_names::crates::OBJECT.into(),
-                            "lltype".into(),
-                            "malloc_typed".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        crate::runtime_names::crates::OBJECT,
+                        "lltype",
+                        "malloc_typed",
+                    ]),
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
                 },
@@ -28624,19 +26328,7 @@ mod tests {
                 ],
             ),
         ]);
-        let leaf = |name: &str| FieldDescriptor {
-            name: name.into(),
-            owner_root: Some("IntArray".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
         let expand = |owner: &str, field: &str| {
             test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
                 test_inline_expansion(
@@ -28678,19 +26370,8 @@ mod tests {
         // (`handle_getfield_typeptr`). A class-word read with another reader
         // stays.
         type Var = crate::flowspace::model::Variable;
-        let ob_type = || FieldDescriptor {
-            name: "ob_type".into(),
-            owner_root: Some("pyre_object::pyobject::PyObject".into()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let ob_type =
+            || FieldDescriptor::new("ob_type", Some("pyre_object::pyobject::PyObject".into()));
         let read = |base: &Var| OpKind::FieldRead {
             base: base.clone(),
             field: ob_type(),
@@ -28747,19 +26428,7 @@ mod tests {
         type Var = crate::flowspace::model::Variable;
         let field = |base: &Var, name: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: None,
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, None),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
@@ -28831,50 +26500,22 @@ mod tests {
         let cast_pytype = |arg: &Var| crate::model::cast_instance_call("PyType", arg.clone());
         let field = |base: &Var, name: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: Some("PyObject".into()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, Some("PyObject".into())),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
         let mut graph = FunctionGraph::new("test");
         let entry = graph.startblock;
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Float), true)
             .unwrap();
         graph.push_inputarg_var(entry, value.clone());
         let get_instantiate = |arg: &Var| OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "runtime_object".into(),
-                    "object_model".into(),
-                    "get_instantiate".into(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path([
+                "runtime_object",
+                "object_model",
+                "get_instantiate",
+            ]),
             args: crate::model::call_args(vec![arg.clone()]),
             result_ty: ValueType::Ref(Some("object".into())),
         };
@@ -29022,31 +26663,12 @@ mod tests {
         type Var = crate::flowspace::model::Variable;
         let field = |base: &Var, name: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),
-            field: FieldDescriptor {
-                name: name.into(),
-                owner_root: None,
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: FieldDescriptor::new(name, None),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         };
         let box_new_uninit = || OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec!["boxed".into(), "Box".into(), "new_uninit".into()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["boxed", "Box", "new_uninit"]),
             args: crate::model::call_args(vec![]),
             result_ty: ValueType::Ref(Some("Box".into())),
         };
@@ -29176,16 +26798,7 @@ mod tests {
         // Add an Input op at startblock that never gets read — emulates
         // an unused function parameter.
         let unused_param_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "param".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("param", ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(entry, unused_param_var.clone());
         graph.set_return(entry, None);
@@ -29294,12 +26907,7 @@ mod tests {
         let unused_param_var = graph
             .push_op_var(
                 orphan_entry,
-                OpKind::Input {
-                    name: "captured".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("captured", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -29743,16 +27351,7 @@ mod tests {
     fn ensure_variable_at_block_idempotent_on_existing_op_result() {
         let mut graph = FunctionGraph::new("ensure_var_idempotent_op");
         let block = graph.create_block();
-        let _v = graph.push_op_var(
-            block,
-            OpKind::Input {
-                name: "x".to_string(),
-                ty: ValueType::Unknown,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        let _v = graph.push_op_var(block, OpKind::input("x", ValueType::Unknown), true);
         let var = graph.block(block).operations[0]
             .result
             .as_ref()
@@ -29798,16 +27397,7 @@ mod tests {
         let target = graph.create_block();
         let v = Variable::new();
         // Define v in pred via an Input op result.
-        let _ = graph.push_op_var(
-            pred,
-            OpKind::Input {
-                name: "p".to_string(),
-                ty: ValueType::Unknown,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        let _ = graph.push_op_var(pred, OpKind::input("p", ValueType::Unknown), true);
         // Override the op result Variable to `v` so the definition
         // predicate matches.
         graph.block_mut(pred).operations[0].result = Some(v.clone());
@@ -29873,16 +27463,7 @@ mod tests {
         let mid = graph.create_block();
         let leaf = graph.create_block();
         let v = Variable::new();
-        let _ = graph.push_op_var(
-            root,
-            OpKind::Input {
-                name: "p".to_string(),
-                ty: ValueType::Unknown,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        let _ = graph.push_op_var(root, OpKind::input("p", ValueType::Unknown), true);
         graph.block_mut(root).operations[0].result = Some(v.clone());
         graph.set_goto(root, mid, vec![]);
         graph.set_goto(mid, leaf, vec![]);
@@ -29918,16 +27499,7 @@ mod tests {
         let header = graph.create_block();
         let body_tail = graph.create_block();
         let v = Variable::new();
-        let _ = graph.push_op_var(
-            entry,
-            OpKind::Input {
-                name: "p".to_string(),
-                ty: ValueType::Unknown,
-                class_root: None,
-                param: None,
-            },
-            true,
-        );
+        let _ = graph.push_op_var(entry, OpKind::input("p", ValueType::Unknown), true);
         graph.block_mut(entry).operations[0].result = Some(v.clone());
         graph.set_goto(entry, header, vec![]);
         graph.set_goto(header, body_tail, vec![]);
@@ -29991,12 +27563,7 @@ mod tests {
         let v = Variable::named("func_1");
         graph.block_mut(root).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "func_1".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("func_1", ValueType::Int),
         });
         graph.set_goto(root, switch_block, vec![]);
         graph.block_mut(switch_block).exitswitch = Some(ExitSwitch::Value(v.clone()));
@@ -30048,12 +27615,7 @@ mod tests {
         let w = switch_args[0].clone();
         graph.block_mut(root).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "func_1".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("func_1", ValueType::Int),
         });
         graph.set_goto(root, switch_block, vec![v.clone()]);
         graph.block_mut(switch_block).exitswitch = Some(ExitSwitch::Value(v.clone()));
@@ -30103,21 +27665,11 @@ mod tests {
         let w = switch_args[0].clone();
         graph.block_mut(root).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "func_1".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("func_1", ValueType::Int),
         });
         graph.block_mut(orphan).operations.push(SpaceOperation {
             result: Some(dummy.clone()),
-            kind: OpKind::Input {
-                name: "dummy".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("dummy", ValueType::Int),
         });
         graph.set_goto(root, switch_block, vec![v.clone()]);
         graph.set_goto(orphan, switch_block, vec![dummy]);
@@ -30178,12 +27730,7 @@ mod tests {
         let v = Variable::named("strategy_");
         graph.block_mut(root).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "strategy_".to_string(),
-                ty: ValueType::Ref(Some("object".into())),
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("strategy_", ValueType::Ref(Some("object".into()))),
         });
         graph.set_goto(root, mid, vec![]);
         graph.block_mut(leaf).inputargs.push(v.clone());
@@ -30239,12 +27786,7 @@ mod tests {
         let v = Variable::named("strategy_");
         graph.block_mut(pred).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "strategy_".into(),
-                ty: ValueType::Ref(Some("object".into())),
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("strategy_", ValueType::Ref(Some("object".into()))),
         });
         graph.set_goto(pred, target, vec![]);
         graph.block_mut(target).operations.push(SpaceOperation {
@@ -30288,28 +27830,10 @@ mod tests {
         let right = graph.create_block();
         let target = graph.create_block();
         let v = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "func_1".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("func_1", ValueType::Int), true)
             .unwrap();
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
             .unwrap();
         graph.set_branch(entry, cond, left, vec![], right, vec![]);
         graph.set_goto(left, target, vec![]);
@@ -30361,28 +27885,10 @@ mod tests {
         let right = graph.create_block();
         let join = graph.create_block();
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Float), true)
             .unwrap();
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
             .unwrap();
         graph.set_branch(entry, cond, left, vec![], right, vec![]);
         graph.set_goto(left, join, vec![]);
@@ -30402,19 +27908,7 @@ mod tests {
             result: None,
             kind: OpKind::FieldWrite {
                 base,
-                field: FieldDescriptor {
-                    name: "payload".into(),
-                    owner_root: Some("Box".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: FieldDescriptor::new("payload", Some("Box".into())),
                 value: LinkArg::Value(value.clone()),
                 ty: ValueType::Float,
             },
@@ -30467,29 +27961,11 @@ mod tests {
         let right = graph.create_block();
         let join = graph.create_block();
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
             .unwrap();
         graph.set_branch(entry, cond, left, vec![], right, vec![]);
         let value = graph
-            .push_op_var(
-                left,
-                OpKind::Input {
-                    name: "left_only".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(left, OpKind::input("left_only", ValueType::Float), true)
             .unwrap();
         graph.set_goto(left, join, vec![]);
         graph.set_goto(right, join, vec![]);
@@ -30529,33 +28005,14 @@ mod tests {
         let w = join_args[0].clone();
         graph.block_mut(entry).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "v".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("v", ValueType::Int),
         });
         graph.block_mut(entry).operations.push(SpaceOperation {
             result: Some(u.clone()),
-            kind: OpKind::Input {
-                name: "u".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("u", ValueType::Int),
         });
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
             .unwrap();
         graph.set_branch(entry, cond, left, vec![], right, vec![]);
         graph.set_goto(left, join, vec![v.clone()]);
@@ -30638,33 +28095,14 @@ mod tests {
         let u = Variable::named("u");
         graph.block_mut(entry).operations.push(SpaceOperation {
             result: Some(v.clone()),
-            kind: OpKind::Input {
-                name: "v".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("v", ValueType::Int),
         });
         graph.block_mut(entry).operations.push(SpaceOperation {
             result: Some(u.clone()),
-            kind: OpKind::Input {
-                name: "u".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("u", ValueType::Int),
         });
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("cond", ValueType::Bool), true)
             .unwrap();
         graph.set_branch(entry, cond, mid, vec![], right, vec![]);
         graph.set_goto(mid, left, vec![]);
@@ -30705,16 +28143,7 @@ mod tests {
         let dead = graph.create_block();
         let join = graph.create_block();
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Int), true)
             .unwrap();
         graph.set_goto(entry, join, vec![]);
         graph.set_goto(dead, join, vec![]);
@@ -30760,14 +28189,7 @@ mod tests {
             .push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["core".to_string(), "slice".to_string(), "iter".to_string()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "iter"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
                 },
@@ -30779,14 +28201,7 @@ mod tests {
         graph.block_mut(header).operations.push(SpaceOperation {
             result: Some(next_item),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__iter_next".to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["__iter_next"]),
                 args: crate::model::call_args(vec![iter_phi.clone()]),
                 result_ty: ValueType::Int,
             },

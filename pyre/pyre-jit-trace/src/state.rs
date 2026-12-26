@@ -3919,28 +3919,6 @@ pub(crate) fn stack_depth_at_resume_live_hiding(
     entry_depth.saturating_sub(n_pops)
 }
 
-/// Encode-side color→slot map. After pops a dest color must not name the
-/// opcode-entry local or a live operand-stack slot predecessor /
-/// fallthrough pcdep still reports: that slot's box is often a loop
-/// inputarg or the value below the call, and `collect_outer_active_boxes`
-/// would then prefer the shadow (`pos`, `self._i`) over the dest register
-/// (`get_list_of_active_boxes` `registers_r[index]`).
-pub(crate) fn snapshot_ref_slot_for_reg_color(
-    nlocals: usize,
-    stack_only: usize,
-    pcdep_entries: &[(u8, u16, u16)],
-    pop_dest_colors: &[u16],
-    hide_dest_locals: bool,
-    color: usize,
-) -> Option<usize> {
-    let slot = semantic_ref_slot_for_reg_color(nlocals, stack_only, pcdep_entries, color)?;
-    if hide_dest_locals && pop_dest_colors.iter().any(|&c| c as usize == color) {
-        None
-    } else {
-        Some(slot)
-    }
-}
-
 /// One pcdep row inverted to color → slot for this capture.
 ///
 /// `semantic_slot_for_reg_color` walks the row per live color; capture
@@ -18881,258 +18859,151 @@ mod tests {
     /// `ResumeDataBoxReader.virtuals_cache` is created in `_prepare_virtuals`
     /// and reused by a later TAGVIRTUAL `getvirtual_ptr`. `allocate()` runs
     /// setfields once; `setup_bridge_sym` must not SETFIELD a second
-    /// `wrappeditems` array.
+    /// `wrappeditems` array. Recording-only `getvirtual_ptr` parks an `OpRef`
+    /// without a concrete and must return the DirectReader object, not
+    /// `Value::Void`.
     #[test]
-    fn setup_bridge_sym_reuses_prepare_virtuals_cache_on_later_tagvirtual() {
+    fn setup_bridge_sym_hits_virtuals_cache_on_later_tagvirtual() {
         let _test_gil = crate::TestGilGuard::acquire();
         use majit_ir::resumedata::RebuiltValue;
 
-        ensure_test_callbacks();
         #[repr(C)]
         struct FieldTarget {
             value: i64,
         }
-        let mut field_target = FieldTarget { value: 0 };
-        let field: std::sync::Arc<dyn majit_ir::FieldDescr> = std::sync::Arc::new(
-            majit_ir::descr::SimpleFieldDescr::new(0, 0, 8, Type::Ref, false),
-        );
-        let size_descr: majit_ir::DescrRef = std::sync::Arc::new(
-            majit_ir::descr::SimpleSizeDescr::new(0, 16, 0)
-                .with_all_fielddescrs(vec![field.clone()]),
-        );
-        let pending_descr: majit_ir::DescrRef = std::sync::Arc::new(
-            majit_ir::descr::SimpleFieldDescr::new(1, 0, 8, Type::Ref, false),
-        );
-        let tagged_box = |index| {
-            majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGBOX)
-                .expect("small fail-argument index is taggable")
-        };
-        let tagged_virtual = |index| {
-            majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGVIRTUAL)
-                .expect("small virtual index is taggable")
-        };
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(size_descr),
-            type_id: 0,
-            known_class: None,
-            fielddescrs: vec![majit_ir::FieldDescrInfo {
-                index: 0,
-                offset: 0,
-                field_type: Type::Ref,
-                field_size: 8,
-            }],
-            fieldnums: vec![majit_ir::resumedata::NULLREF],
-            descr_size: 16,
-        })];
-        let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: pending_descr,
-            item_index: -1,
-            target: majit_ir::operand::Operand::None,
-            value: majit_ir::operand::Operand::None,
-            target_tagged: tagged_box(0),
-            value_tagged: tagged_virtual(0),
-        }];
-        let storage = majit_metainterp::resume::new_resume_storage(
-            majit_ir::NumberingRef::from_bytes(&[]),
-            vec![],
-            virtuals.clone(),
-            pending,
-        );
-        let fail_values = [&mut field_target as *mut FieldTarget as i64];
-        let fail_types = [Type::Ref];
-        let resume_data = majit_metainterp::ResumeDataResult {
-            frames: Vec::new().into(),
-            virtualizable_boxes: Vec::new().into(),
-            virtualref_values: Vec::new().into(),
-            storage: Some(storage),
-            num_failargs: fail_values.len() as i32,
-            fail_arg_types: fail_types.to_vec().into(),
-        };
-        let mut ctx = TraceCtx::for_test_types(&fail_types);
-        let mut sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
-        // One reader for `_prepare` and the later fill, as `start_bridge_tracing` builds it.
-        let mut reader = BridgeVirtualCache::new(virtuals.len());
-        <PyreJitState as majit_metainterp::JitState>::prepare_bridge_resume(
-            &mut sym,
-            &mut ctx,
-            &resume_data,
-            Some(&virtuals),
-            &fail_values,
-            &fail_types,
-            &mut reader,
-        );
-        let first = ctx
-            .bridge_virtual_op(0)
-            .expect("pending TAGVIRTUAL allocate()s once");
-        assert_eq!(reader.get_any(0), Some(first));
-        let ops_after_prepare = ctx.num_ops();
-        let mut resume_later = resume_data.clone();
-        resume_later.virtualref_values =
-            vec![RebuiltValue::Virtual(0), RebuiltValue::Box(0, Type::Ref)].into();
-        let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
-            &mut sym,
-            &mut ctx,
-            &resume_later,
-            Some(&virtuals),
-            &fail_values,
-            &fail_types,
-            &mut reader,
-        );
-        let virtualref_boxes: Vec<(OpRef, usize)> = boxes
-            .virtualref_boxes
-            .iter()
-            .map(|&(op, val)| (op, super::value_to_usize(&val)))
-            .collect();
-        majit_metainterp::reconnect_virtualrefs(&mut ctx, virtualref_boxes, &reader);
-        <PyreJitState as majit_metainterp::JitState>::setup_bridge_sym(
-            &mut sym,
-            &mut ctx,
-            &resume_later,
-            Some(&virtuals),
-            &fail_values,
-            &fail_types,
-            &mut reader,
-            &boxes,
-        );
-        assert_eq!(ctx.bridge_virtual_op(0), Some(first));
-        assert_eq!(
-            ctx.num_ops(),
-            ops_after_prepare,
-            "later TAGVIRTUAL is a virtuals_cache hit; allocate() must not SETFIELD again"
-        );
-    }
 
-    /// Recording-only `getvirtual_ptr` parks an `OpRef` without a concrete.
-    /// The reader was constructed with the object the DirectReader
-    /// allocated (`BridgeVirtualCache::recording`'s `all_virtuals`); a
-    /// later TAGVIRTUAL must return that object, not `Value::Void`.
-    #[test]
-    fn setup_bridge_sym_recovers_direct_reader_object_on_recording_only_hit() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use majit_ir::resumedata::RebuiltValue;
-
-        ensure_test_callbacks();
-        #[repr(C)]
-        struct FieldTarget {
-            value: i64,
+        for (name, recording_only) in [
+            ("prepare_cache", false), // one reader as `start_bridge_tracing` builds it
+            ("recording_only", true), // DirectReader object in `BridgeVirtualCache::recording`
+        ] {
+            ensure_test_callbacks();
+            let mut field_target = FieldTarget { value: 0 };
+            let field: std::sync::Arc<dyn majit_ir::FieldDescr> = std::sync::Arc::new(
+                majit_ir::descr::SimpleFieldDescr::new(0, 0, 8, Type::Ref, false),
+            );
+            let size_descr: majit_ir::DescrRef = std::sync::Arc::new(
+                majit_ir::descr::SimpleSizeDescr::new(0, 16, 0)
+                    .with_all_fielddescrs(vec![field.clone()]),
+            );
+            let pending_descr: majit_ir::DescrRef = std::sync::Arc::new(
+                majit_ir::descr::SimpleFieldDescr::new(1, 0, 8, Type::Ref, false),
+            );
+            let tagged_box = |index| {
+                majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGBOX)
+                    .expect("small fail-argument index is taggable")
+            };
+            let tagged_virtual = |index| {
+                majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGVIRTUAL)
+                    .expect("small virtual index is taggable")
+            };
+            let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
+                descr: Some(size_descr),
+                type_id: 0,
+                known_class: None,
+                fielddescrs: vec![majit_ir::FieldDescrInfo {
+                    index: 0,
+                    offset: 0,
+                    field_type: Type::Ref,
+                    field_size: 8,
+                }],
+                fieldnums: vec![majit_ir::resumedata::NULLREF],
+                descr_size: 16,
+            })];
+            let pending = vec![majit_ir::GuardPendingFieldEntry {
+                descr: pending_descr,
+                item_index: -1,
+                target: majit_ir::operand::Operand::None,
+                value: majit_ir::operand::Operand::None,
+                target_tagged: tagged_box(0),
+                value_tagged: tagged_virtual(0),
+            }];
+            let storage = majit_metainterp::resume::new_resume_storage(
+                majit_ir::NumberingRef::from_bytes(&[]),
+                vec![],
+                virtuals.clone(),
+                pending,
+            );
+            let fail_values = [&mut field_target as *mut FieldTarget as i64];
+            let fail_types = [Type::Ref];
+            let resume_data = majit_metainterp::ResumeDataResult {
+                frames: Vec::new().into(),
+                virtualizable_boxes: Vec::new().into(),
+                virtualref_values: Vec::new().into(),
+                storage: Some(storage),
+                num_failargs: fail_values.len() as i32,
+                fail_arg_types: fail_types.to_vec().into(),
+            };
+            let mut ctx = TraceCtx::for_test_types(&fail_types);
+            let mut sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
+            let direct_object = majit_ir::GcRef(&mut field_target as *mut FieldTarget as usize);
+            let mut reader = if recording_only {
+                BridgeVirtualCache::recording(
+                    virtuals.len(),
+                    &[Some(direct_object)],
+                    &fail_values,
+                    &fail_types,
+                )
+            } else {
+                BridgeVirtualCache::new(virtuals.len())
+            };
+            <PyreJitState as majit_metainterp::JitState>::prepare_bridge_resume(
+                &mut sym,
+                &mut ctx,
+                &resume_data,
+                Some(&virtuals),
+                &fail_values,
+                &fail_types,
+                &mut reader,
+            );
+            let first = ctx
+                .bridge_virtual_op(0)
+                .expect("pending TAGVIRTUAL allocate()s once");
+            if !recording_only {
+                assert_eq!(reader.get_any(0), Some(first), "{name}");
+            }
+            let ops_after_prepare = ctx.num_ops();
+            let mut resume_later = resume_data.clone();
+            resume_later.virtualref_values =
+                vec![RebuiltValue::Virtual(0), RebuiltValue::Box(0, Type::Ref)].into();
+            let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
+                &mut sym,
+                &mut ctx,
+                &resume_later,
+                Some(&virtuals),
+                &fail_values,
+                &fail_types,
+                &mut reader,
+            );
+            let virtualref_boxes: Vec<(OpRef, usize)> = boxes
+                .virtualref_boxes
+                .iter()
+                .map(|&(op, val)| (op, super::value_to_usize(&val)))
+                .collect();
+            majit_metainterp::reconnect_virtualrefs(&mut ctx, virtualref_boxes, &reader);
+            <PyreJitState as majit_metainterp::JitState>::setup_bridge_sym(
+                &mut sym,
+                &mut ctx,
+                &resume_later,
+                Some(&virtuals),
+                &fail_values,
+                &fail_types,
+                &mut reader,
+                &boxes,
+            );
+            assert_eq!(ctx.bridge_virtual_op(0), Some(first), "{name}");
+            assert_eq!(
+                ctx.num_ops(),
+                ops_after_prepare,
+                "{name}: later TAGVIRTUAL is a virtuals_cache hit; allocate() must not SETFIELD again"
+            );
+            if recording_only {
+                assert_eq!(
+                    reader.get_concrete_ptr(0),
+                    Some(direct_object),
+                    "{name}: getvirtual_ptr cache holds the DirectReader Box"
+                );
+            }
         }
-        let mut field_target = FieldTarget { value: 0 };
-        let field: std::sync::Arc<dyn majit_ir::FieldDescr> = std::sync::Arc::new(
-            majit_ir::descr::SimpleFieldDescr::new(0, 0, 8, Type::Ref, false),
-        );
-        let size_descr: majit_ir::DescrRef = std::sync::Arc::new(
-            majit_ir::descr::SimpleSizeDescr::new(0, 16, 0)
-                .with_all_fielddescrs(vec![field.clone()]),
-        );
-        let pending_descr: majit_ir::DescrRef = std::sync::Arc::new(
-            majit_ir::descr::SimpleFieldDescr::new(1, 0, 8, Type::Ref, false),
-        );
-        let tagged_box = |index| {
-            majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGBOX)
-                .expect("small fail-argument index is taggable")
-        };
-        let tagged_virtual = |index| {
-            majit_metainterp::resume::tag(index, majit_metainterp::resume::TAGVIRTUAL)
-                .expect("small virtual index is taggable")
-        };
-        let virtuals = vec![std::rc::Rc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(size_descr),
-            type_id: 0,
-            known_class: None,
-            fielddescrs: vec![majit_ir::FieldDescrInfo {
-                index: 0,
-                offset: 0,
-                field_type: Type::Ref,
-                field_size: 8,
-            }],
-            fieldnums: vec![majit_ir::resumedata::NULLREF],
-            descr_size: 16,
-        })];
-        let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: pending_descr,
-            item_index: -1,
-            target: majit_ir::operand::Operand::None,
-            value: majit_ir::operand::Operand::None,
-            target_tagged: tagged_box(0),
-            value_tagged: tagged_virtual(0),
-        }];
-        let storage = majit_metainterp::resume::new_resume_storage(
-            majit_ir::NumberingRef::from_bytes(&[]),
-            vec![],
-            virtuals.clone(),
-            pending,
-        );
-        let fail_values = [&mut field_target as *mut FieldTarget as i64];
-        let fail_types = [Type::Ref];
-        let resume_data = majit_metainterp::ResumeDataResult {
-            frames: Vec::new().into(),
-            virtualizable_boxes: Vec::new().into(),
-            virtualref_values: Vec::new().into(),
-            storage: Some(storage),
-            num_failargs: fail_values.len() as i32,
-            fail_arg_types: fail_types.to_vec().into(),
-        };
-        let mut ctx = TraceCtx::for_test_types(&fail_types);
-        let mut sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
-        let direct_object = majit_ir::GcRef(&mut field_target as *mut FieldTarget as usize);
-        let mut reader = BridgeVirtualCache::recording(
-            virtuals.len(),
-            &[Some(direct_object)],
-            &fail_values,
-            &fail_types,
-        );
-        <PyreJitState as majit_metainterp::JitState>::prepare_bridge_resume(
-            &mut sym,
-            &mut ctx,
-            &resume_data,
-            Some(&virtuals),
-            &fail_values,
-            &fail_types,
-            &mut reader,
-        );
-        let first = ctx
-            .bridge_virtual_op(0)
-            .expect("pending TAGVIRTUAL allocate()s once");
-        let ops_after_prepare = ctx.num_ops();
-        let mut resume_later = resume_data.clone();
-        resume_later.virtualref_values =
-            vec![RebuiltValue::Virtual(0), RebuiltValue::Box(0, Type::Ref)].into();
-        let boxes = <PyreJitState as majit_metainterp::JitState>::consume_vref_and_vable_boxes(
-            &mut sym,
-            &mut ctx,
-            &resume_later,
-            Some(&virtuals),
-            &fail_values,
-            &fail_types,
-            &mut reader,
-        );
-        let virtualref_boxes: Vec<(OpRef, usize)> = boxes
-            .virtualref_boxes
-            .iter()
-            .map(|&(op, val)| (op, super::value_to_usize(&val)))
-            .collect();
-        majit_metainterp::reconnect_virtualrefs(&mut ctx, virtualref_boxes, &reader);
-        <PyreJitState as majit_metainterp::JitState>::setup_bridge_sym(
-            &mut sym,
-            &mut ctx,
-            &resume_later,
-            Some(&virtuals),
-            &fail_values,
-            &fail_types,
-            &mut reader,
-            &boxes,
-        );
-        assert_eq!(ctx.bridge_virtual_op(0), Some(first));
-        assert_eq!(
-            ctx.num_ops(),
-            ops_after_prepare,
-            "later TAGVIRTUAL is a virtuals_cache hit; allocate() must not SETFIELD again"
-        );
-        assert_eq!(
-            reader.get_concrete_ptr(0),
-            Some(direct_object),
-            "getvirtual_ptr cache holds the DirectReader Box"
-        );
     }
 
     #[test]
@@ -19245,20 +19116,6 @@ mod tests {
         assert!(
             overlay_heap_slots_for_reg_color(nlocals, 2, &stack_pcdep, &pop_dests, true, 1)
                 .is_empty()
-        );
-        // Encode-side analog: after-pops dest color 1 must not name local
-        // `pos` or a fallthrough stack slot. Opcode-entry still does.
-        assert_eq!(
-            snapshot_ref_slot_for_reg_color(nlocals, stack_only, &pcdep, &pop_dests, true, 1),
-            None
-        );
-        assert_eq!(
-            snapshot_ref_slot_for_reg_color(nlocals, 2, &stack_pcdep, &pop_dests, true, 1),
-            None
-        );
-        assert_eq!(
-            snapshot_ref_slot_for_reg_color(nlocals, stack_only, &pcdep, &pop_dests, false, 1),
-            Some(1)
         );
         // Reconstruct inverse: dest color 1 never takes a frame-array slot.
         assert!(!reconstructed_local_may_seed_color(
@@ -21704,8 +21561,7 @@ mod indirectcalltargets_tests {
     //! process-global `METAINTERP_SD` singleton.
     use super::{
         MetaInterpStaticData, MetainterpSdGuard, code_for_jitcode_index,
-        pyjitcode_for_jitcode_index, raw_code_for_jitcode_index, walk_jitcode_code_roots_in,
-        walk_jitcode_constants_refs_in,
+        raw_code_for_jitcode_index, walk_jitcode_code_roots_in, walk_jitcode_constants_refs_in,
     };
     use majit_metainterp::jitcode::{JitCode, JitCodeBuilder};
     use pyre_interpreter::bytecode::CodeObject;

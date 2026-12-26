@@ -24717,86 +24717,54 @@ mod static_result_shell_tests {
         assert!(err.contains("non-matching __discriminant write"));
     }
 
-    /// `Ok(())` of a `Result<(), E>` whose payload type is `()` itself writes
+    /// `Ok(())` / `Ok(Zst)` of a `Result` whose payload field is Void writes
     /// no `__pos_0`: the return forwards the Void unit instead of the shell.
     #[test]
     fn payloadless_ok_shell_returns_the_unit() {
-        let mut graph = FunctionGraph::new("unit_result_shell");
-        let entry = graph.startblock;
-        let shell = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor_with_owner(
-                        vec!["core".into(), "result".into(), "Result<(),E>".into()],
-                        "Ok",
-                    )
-                    .with_payload_void(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::result::Result<(),E>::Ok".into())),
-                },
-                true,
-            )
-            .expect("shell");
-        let returnblock = graph.returnblock;
-        graph.set_goto(entry, returnblock, vec![shell.clone()]);
-        assert_eq!(
-            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-                .expect("payload-less Ok lowers"),
-            1
-        );
-        let ops = &graph.blocks[entry.0].operations;
-        let [unit_op] = ops.as_slice() else {
-            panic!("expected the ctor to become one unit constant: {ops:?}");
-        };
-        let (Some(unit), OpKind::ConstNone) = (&unit_op.result, &unit_op.kind) else {
-            panic!("expected ConstNone, got {unit_op:?}");
-        };
-        assert_eq!(
-            graph.blocks[entry.0].exits[0].args,
-            vec![LinkArg::Value(unit.clone())]
-        );
-    }
-
-    /// `Ok(Zst)` of a `Result<Zst, E>` whose payload field is Void writes
-    /// no `__pos_0`: the return forwards the Void unit instead of the shell.
-    #[test]
-    fn payloadless_zst_ok_shell_returns_the_unit() {
-        let mut graph = FunctionGraph::new("zst_result_shell");
-        let entry = graph.startblock;
-        let shell = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor_with_owner(
-                        vec!["core".into(), "result".into(), "Result<Zst,E>".into()],
-                        "Ok",
-                    )
-                    .with_payload_void(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::result::Result<Zst,E>::Ok".into())),
-                },
-                true,
-            )
-            .expect("shell");
-        let returnblock = graph.returnblock;
-        graph.set_goto(entry, returnblock, vec![shell.clone()]);
-        assert_eq!(
-            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-                .expect("payload-less Ok lowers"),
-            1
-        );
-        let ops = &graph.blocks[entry.0].operations;
-        let [unit_op] = ops.as_slice() else {
-            panic!("expected the ctor to become one unit constant: {ops:?}");
-        };
-        let (Some(unit), OpKind::ConstNone) = (&unit_op.result, &unit_op.kind) else {
-            panic!("expected ConstNone, got {unit_op:?}");
-        };
-        assert_eq!(
-            graph.blocks[entry.0].exits[0].args,
-            vec![LinkArg::Value(unit.clone())]
-        );
+        for (name, result_args) in [("unit_result_shell", "(),E"), ("zst_result_shell", "Zst,E")] {
+            let owner = format!("core::result::Result<{result_args}>");
+            let mut graph = FunctionGraph::new(name);
+            let entry = graph.startblock;
+            let shell = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::synthetic_transparent_ctor_with_owner(
+                            vec![
+                                "core".into(),
+                                "result".into(),
+                                format!("Result<{result_args}>"),
+                            ],
+                            "Ok",
+                        )
+                        .with_payload_void(),
+                        args: Vec::new(),
+                        result_ty: ValueType::Ref(Some(format!("{owner}::Ok"))),
+                    },
+                    true,
+                )
+                .unwrap_or_else(|| panic!("{name}: shell"));
+            let returnblock = graph.returnblock;
+            graph.set_goto(entry, returnblock, vec![shell.clone()]);
+            assert_eq!(
+                lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                    .unwrap_or_else(|err| panic!("{name}: payload-less Ok lowers: {err}")),
+                1,
+                "{name}"
+            );
+            let ops = &graph.blocks[entry.0].operations;
+            let [unit_op] = ops.as_slice() else {
+                panic!("{name}: expected the ctor to become one unit constant: {ops:?}");
+            };
+            let (Some(unit), OpKind::ConstNone) = (&unit_op.result, &unit_op.kind) else {
+                panic!("{name}: expected ConstNone, got {unit_op:?}");
+            };
+            assert_eq!(
+                graph.blocks[entry.0].exits[0].args,
+                vec![LinkArg::Value(unit.clone())],
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -25284,30 +25252,38 @@ mod static_result_shell_tests {
         );
     }
 
+    /// Forwarded `Option::Some` and `Ok` ctors share the root-scope epilogue
+    /// for Int and Float payloads.
     #[test]
-    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_int() {
-        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(EpiPayload::Int);
-        assert_eq!(
-            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-                .expect("shared int epilogue lowers"),
-            2
-        );
-        let inst = "Result<i64,PyError>";
-        assert_epilogue_payload_join(&graph, epilogue, inst, true);
-        let ok_ty = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .find_map(|op| match &op.kind {
-                OpKind::FieldRead { field, ty, .. }
-                    if field.name == "__pos_0"
-                        && field.owner_root.as_deref() == Some("Result<i64,PyError>::Ok") =>
-                {
-                    Some(ty.clone())
-                }
-                _ => None,
-            });
-        assert_eq!(ok_ty, Some(ValueType::Int));
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_int_and_float() {
+        for (kind, inst, expect) in [
+            (EpiPayload::Int, "Result<i64,PyError>", ValueType::Int),
+            (EpiPayload::Float, "Result<f64,PyError>", ValueType::Float),
+        ] {
+            let (mut graph, epilogue) = shared_root_scope_epilogue_graph(kind);
+            assert_eq!(
+                lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                    .unwrap_or_else(|err| panic!("{inst}: shared epilogue lowers: {err}")),
+                2,
+                "{inst}"
+            );
+            assert_epilogue_payload_join(&graph, epilogue, inst, true);
+            let ok_owner = format!("{inst}::Ok");
+            let ok_ty = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .find_map(|op| match &op.kind {
+                    OpKind::FieldRead { field, ty, .. }
+                        if field.name == "__pos_0"
+                            && field.owner_root.as_deref() == Some(ok_owner.as_str()) =>
+                    {
+                        Some(ty.clone())
+                    }
+                    _ => None,
+                });
+            assert_eq!(ok_ty, Some(expect.clone()), "{inst}");
+        }
     }
 
     fn assert_forwarded_wide_ok_payload(kind: EpiPayload, inst: &str, expect: ValueType) {
@@ -25361,32 +25337,6 @@ mod static_result_shell_tests {
             "Result<u128,PyError>",
             ValueType::UInt128,
         );
-    }
-
-    #[test]
-    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_float() {
-        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(EpiPayload::Float);
-        assert_eq!(
-            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
-                .expect("shared float epilogue lowers"),
-            2
-        );
-        let inst = "Result<f64,PyError>";
-        assert_epilogue_payload_join(&graph, epilogue, inst, true);
-        let ok_ty = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .find_map(|op| match &op.kind {
-                OpKind::FieldRead { field, ty, .. }
-                    if field.name == "__pos_0"
-                        && field.owner_root.as_deref() == Some("Result<f64,PyError>::Ok") =>
-                {
-                    Some(ty.clone())
-                }
-                _ => None,
-            });
-        assert_eq!(ok_ty, Some(ValueType::Float));
     }
 
     #[test]
@@ -26573,19 +26523,10 @@ mod static_result_shell_tests {
             result: None,
             kind: OpKind::FieldWrite {
                 base: shell.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "__discriminant".into(),
-                    owner_root: Some("core::result::Result<(),E>".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "__discriminant",
+                    Some("core::result::Result<(),E>".into()),
+                ),
                 value: LinkArg::Value(disc),
                 ty: ValueType::Int,
             },
@@ -29755,19 +29696,10 @@ mod rebuilt_shell_collapse_tests {
             result: None,
             kind: OpKind::FieldWrite {
                 base: shell.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "__discriminant".into(),
-                    owner_root: Some("core::result::Result<&[u8],PyError>".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "__discriminant",
+                    Some("core::result::Result<&[u8],PyError>".into()),
+                ),
                 value: LinkArg::Value(disc),
                 ty: ValueType::Int,
             },
@@ -29919,19 +29851,10 @@ mod rebuilt_shell_collapse_tests {
             result: None,
             kind: OpKind::FieldWrite {
                 base: shell.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "__discriminant".into(),
-                    owner_root: Some("core::result::Result<&[u8],PyError>".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "__discriminant",
+                    Some("core::result::Result<&[u8],PyError>".into()),
+                ),
                 value: LinkArg::Value(disc),
                 ty: ValueType::Int,
             },
@@ -38403,6 +38326,7 @@ mod merged_continue_tests {
         graph: &FunctionGraph,
         a: usize,
         fed_from_a: &Variable,
+        name: &str,
     ) {
         assert_model_links(graph);
         let reach = reachable_flags(graph);
@@ -38422,14 +38346,14 @@ mod merged_continue_tests {
         assert_eq!(
             holders.len(),
             1,
-            "exactly one reachable block holds a keepalive, got {holders:?}"
+            "{name}: exactly one reachable block holds a keepalive, got {holders:?}"
         );
         let ka = holders[0];
-        assert_ne!(ka, a, "keepalive must not become A's raising_op");
+        assert_ne!(ka, a, "{name}: keepalive must not become A's raising_op");
         let normal = &graph.blocks[a].exits[0];
         assert_eq!(
             normal.target.0, ka,
-            "keepalive block is A's normal successor"
+            "{name}: keepalive block is A's normal successor"
         );
         let ka_block = &graph.blocks[ka];
         let keepalives: Vec<&SpaceOperation> = ka_block
@@ -38437,59 +38361,47 @@ mod merged_continue_tests {
             .iter()
             .filter(|op| super::op_is_keepalive_until_here(&op.kind))
             .collect();
-        assert_eq!(keepalives.len(), 1, "survivor holds one keepalive");
+        assert_eq!(keepalives.len(), 1, "{name}: survivor holds one keepalive");
         let OpKind::Call { args, .. } = &keepalives[0].kind else {
-            panic!("keepalive is a Call");
+            panic!("{name}: keepalive is a Call");
         };
-        let operand = args[0].as_variable().expect("keepalive operand");
+        let operand = args[0]
+            .as_variable()
+            .unwrap_or_else(|| panic!("{name}: keepalive operand"));
         let pos = ka_block
             .inputargs
             .iter()
             .position(|v| v == operand)
-            .expect("operand is an inputarg of the survivor");
+            .unwrap_or_else(|| panic!("{name}: operand is an inputarg of the survivor"));
         assert_eq!(
             normal.args.get(pos).and_then(LinkArg::as_variable),
             Some(fed_from_a),
-            "A feeds the survivor the value it passed to B"
+            "{name}: A feeds the survivor the value it passed to B"
         );
     }
 
+    /// A keepalive in the discriminant block or the branch block of a `?`
+    /// diamond survives rewrite as a renamed inputarg of A's normal successor.
     #[test]
-    fn question_keepalive_in_discriminant_block_survives_renamed() {
-        let (mut graph, r, a, _b, c, extra) = question_keepalive_diamond();
-        graph.push_op_var(
-            BlockId(c),
-            keepalive_until_here(graph.blocks[c].inputargs[1].clone()),
-            false,
-        );
-        rewire_result_exc_call_sites(
-            &mut graph,
-            &[ResultExcCall::new(r, None, ValueType::Int)],
-            true,
-            crate::ErrorCarrierSpec::default(),
-            &mut [],
-        )
-        .expect("discriminant keepalive rewires");
-        assert_keepalive_survives_on_a_normal_successor(&graph, a, &extra);
-    }
-
-    #[test]
-    fn question_keepalive_in_branch_block_survives_renamed() {
-        let (mut graph, r, a, b, _c, extra) = question_keepalive_diamond();
-        graph.push_op_var(
-            BlockId(b),
-            keepalive_until_here(graph.blocks[b].inputargs[1].clone()),
-            false,
-        );
-        rewire_result_exc_call_sites(
-            &mut graph,
-            &[ResultExcCall::new(r, None, ValueType::Int)],
-            true,
-            crate::ErrorCarrierSpec::default(),
-            &mut [],
-        )
-        .expect("branch keepalive rewires");
-        assert_keepalive_survives_on_a_normal_successor(&graph, a, &extra);
+    fn question_keepalive_survives_renamed() {
+        for (name, use_discriminant) in [("discriminant", true), ("branch", false)] {
+            let (mut graph, r, a, b, c, extra) = question_keepalive_diamond();
+            let ka = if use_discriminant { c } else { b };
+            graph.push_op_var(
+                BlockId(ka),
+                keepalive_until_here(graph.blocks[ka].inputargs[1].clone()),
+                false,
+            );
+            rewire_result_exc_call_sites(
+                &mut graph,
+                &[ResultExcCall::new(r, None, ValueType::Int)],
+                true,
+                crate::ErrorCarrierSpec::default(),
+                &mut [],
+            )
+            .unwrap_or_else(|err| panic!("{name}: keepalive rewires: {err}"));
+            assert_keepalive_survives_on_a_normal_successor(&graph, a, &extra, name);
+        }
     }
 
     #[test]

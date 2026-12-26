@@ -910,6 +910,7 @@ fn rvalue_mark_used(rv: &Rvalue, only: &mut [bool]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mir_json;
     use majit_charon_reader::Llbc;
     use majit_charon_reader::ullbc::TermKind;
 
@@ -928,32 +929,16 @@ mod tests {
     }
 
     fn item_meta(path: &[&str], is_local: bool) -> serde_json::Value {
-        serde_json::json!({
-            "name": path.iter().map(|s| ident(s)).collect::<Vec<_>>(),
-            "span": span(),
-            "source_text": null,
-            "attr_info": {
-                "attributes": [],
-                "inline": null,
-                "rename": null,
-                "public": true
-            },
-            "is_local": is_local
-        })
+        mir_json::item_meta(
+            span(),
+            path.iter().map(|s| ident(s)).collect::<Vec<_>>(),
+            is_local,
+        )
     }
 
     fn unit_ty() -> serde_json::Value {
         serde_json::json!({
-            "Adt": {
-                "id": 0,
-                "builtin": "Tuple",
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()},
         })
     }
 
@@ -990,53 +975,29 @@ mod tests {
         statements: Vec<serde_json::Value>,
         terminator: serde_json::Value,
     ) -> serde_json::Value {
-        serde_json::json!({
-            "statements": statements,
-            "kind": "Regular",
-            "terminator": {"span": span(), "kind": terminator}
-        })
+        mir_json::block(span(), &statements, &terminator)
     }
 
     fn call_add_root(target: u64) -> serde_json::Value {
         let bool_ty = bool_ty();
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {
-                    "kind": {"Fun": 1},
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }},
-                "args": []
-            },
-            "dest": place_local(1, &bool_ty),
-            "target": target,
-            "on_unwind": 0
-        }})
+        mir_json::call(
+            mir_json::fun(1, mir_json::no_generics()),
+            serde_json::json!([]),
+            place_local(1, &bool_ty),
+            &target,
+            0,
+        )
     }
 
     fn call_mem_drop(operand_local: u64, ty: &serde_json::Value, target: u64) -> serde_json::Value {
         let unit = unit_ty();
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {
-                    "kind": {"Fun": 2},
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }},
-                "args": [{"Move": place_local(operand_local, ty)}]
-            },
-            "dest": place_local(0, &unit),
-            "target": target,
-            "on_unwind": 0
-        }})
+        mir_json::call(
+            mir_json::fun(2, mir_json::no_generics()),
+            serde_json::json!([{"Move": place_local(operand_local, ty)}]),
+            place_local(0, &unit),
+            &target,
+            0,
+        )
     }
 
     fn call_add_root_of(
@@ -1045,23 +1006,13 @@ mod tests {
         target: u64,
     ) -> serde_json::Value {
         let bool_ty = bool_ty();
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {
-                    "kind": {"Fun": 1},
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }},
-                "args": [{"Move": place_local(operand_local, ty)}]
-            },
-            "dest": place_local(1, &bool_ty),
-            "target": target,
-            "on_unwind": 0
-        }})
+        mir_json::call(
+            mir_json::fun(1, mir_json::no_generics()),
+            serde_json::json!([{"Move": place_local(operand_local, ty)}]),
+            place_local(1, &bool_ty),
+            &target,
+            0,
+        )
     }
 
     fn call_ptr_of(
@@ -1070,23 +1021,13 @@ mod tests {
         dest_local: u64,
         target: u64,
     ) -> serde_json::Value {
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {
-                    "kind": {"Fun": 3},
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }},
-                "args": [{"Move": place_local(operand_local, ty)}]
-            },
-            "dest": place_local(dest_local, ty),
-            "target": target,
-            "on_unwind": 0
-        }})
+        mir_json::call(
+            mir_json::fun(3, mir_json::no_generics()),
+            serde_json::json!([{"Move": place_local(operand_local, ty)}]),
+            place_local(dest_local, ty),
+            &target,
+            0,
+        )
     }
 
     fn wrapper_llbc(
@@ -1110,16 +1051,8 @@ mod tests {
         let wrapper = serde_json::json!({
             "def_id": 0,
             "item_meta": item_meta(&["fixture", "wrap"], true),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [],
-                "output": unit.clone()
-            },
-            "body": {"Unstructured": {
-                "span": span(),
-                "locals": {"arg_count": 0, "locals": locals},
-                "body": blocks
-            }}
+            "signature": mir_json::signature(serde_json::json!([]), unit.clone()),
+            "body": mir_json::unstructured(span(), 0, &locals, &blocks),
         });
         let add_root = serde_json::json!({
             "def_id": 1,
@@ -1127,37 +1060,21 @@ mod tests {
                 &["pyre_object", "gc_hook", "try_gc_add_root"],
                 false
             ),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [],
-                "output": bool_ty
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([]), &bool_ty),
+            "body": "Opaque",
         });
         let mem_drop = serde_json::json!({
             "def_id": 2,
             "item_meta": item_meta(&["core", "mem", "drop"], false),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [unit.clone()],
-                "output": unit.clone()
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([unit.clone()]), unit.clone()),
+            "body": "Opaque",
         });
         let mut fun_decls = vec![wrapper, add_root, mem_drop];
         fun_decls.extend(extra_funs);
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
-                "type_decls": [],
-                "fun_decls": fun_decls,
-                "global_decls": globals,
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({"fun_decls": fun_decls, "global_decls": globals}),
+        );
         let llbc = Llbc::from_slice_lenient(file.to_string().as_bytes())
             .expect("registration wrapper fixture parses");
         let mut errors = llbc.undecodable().into_iter();
@@ -1244,16 +1161,8 @@ mod tests {
     fn global_assignment_is_not_registration() {
         let i64_ty = i64_ty();
         let global_place = serde_json::json!({
-            "kind": {"Global": {
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                },
-                "id": 0
-            }},
-            "ty": i64_ty
+            "kind": {"Global": {"generics": mir_json::no_generics(), "id": 0}},
+            "ty": i64_ty,
         });
         let global = serde_json::json!({
             "def_id": 0,
@@ -1325,39 +1234,21 @@ mod tests {
 
     fn call_opaque_bool(fun_id: u64, dest_local: u64, target: u64) -> serde_json::Value {
         let bool_ty = bool_ty();
-        serde_json::json!({"Call": {
-            "call": {
-                "func": {"Regular": {
-                    "kind": {"Fun": fun_id},
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }},
-                "args": []
-            },
-            "dest": place_local(dest_local, &bool_ty),
-            "target": target,
-            "on_unwind": 0
-        }})
+        mir_json::call(
+            mir_json::fun(&fun_id, mir_json::no_generics()),
+            serde_json::json!([]),
+            place_local(dest_local, &bool_ty),
+            &target,
+            0,
+        )
     }
 
     fn drop_local(index: u64, ty: &serde_json::Value, target: u64) -> serde_json::Value {
         serde_json::json!({"Drop": {
             "place": place_local(index, ty),
-            "fn_ptr": {
-                "kind": {"Fun": 0},
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            },
+            "fn_ptr": {"kind": {"Fun": 0}, "generics": mir_json::no_generics()},
             "target": target,
-            "on_unwind": 0
+            "on_unwind": 0,
         }})
     }
 
@@ -1370,12 +1261,8 @@ mod tests {
         let query = serde_json::json!({
             "def_id": 3,
             "item_meta": item_meta(&["core", "ptr", "is_null"], false),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [],
-                "output": bool_ty
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([]), &bool_ty),
+            "body": "Opaque",
         });
         let llbc = wrapper_llbc_with_funs(
             vec![],
@@ -1438,12 +1325,8 @@ mod tests {
         let as_ptr = serde_json::json!({
             "def_id": 3,
             "item_meta": item_meta(&["fixture", "as_ptr"], false),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [ptr_ty.clone()],
-                "output": ptr_ty.clone()
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([ptr_ty.clone()]), ptr_ty.clone()),
+            "body": "Opaque",
         });
         let llbc = wrapper_llbc_with_funs(
             vec![local(2, &i64_ty), local(3, &ptr_ty), local(4, &ptr_ty)],
@@ -1490,18 +1373,7 @@ mod tests {
     #[test]
     fn drop_method_id_caches_first_drop_impl_per_adt() {
         let self_ty = serde_json::json!({
-            "Value": [0, {
-                "Adt": {
-                    "id": 7,
-                    "builtin": null,
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }
-            }]
+            "Value": [0, {"Adt": {"id": 7, "builtin": null, "generics": mir_json::no_generics()}}],
         });
         let raw = serde_json::json!({
             "charon_version": "t",
@@ -1551,54 +1423,48 @@ mod tests {
                 "fun_decls": [
                     {
                         "def_id": 0,
-                        "item_meta": {
-                            "name": [
+                        "item_meta": mir_json::item_meta(
+                            span(),
+                            serde_json::json!([
                                 ident("fixture"),
                                 {"Impl": {"Trait": 1}},
                                 ident("drop")
-                            ],
-                            "span": span(),
-                            "source_text": null,
-                            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                            "is_local": true
-                        },
-                        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
-                        "body": "Opaque"
+                            ]),
+                            true,
+                        ),
+                        "signature": mir_json::signature(serde_json::json!([]), unit_ty()),
+                        "body": "Opaque",
                     },
                     {
                         "def_id": 1,
-                        "item_meta": {
-                            "name": [
+                        "item_meta": mir_json::item_meta(
+                            span(),
+                            serde_json::json!([
                                 ident("fixture"),
                                 {"Impl": {"Trait": 0}},
                                 ident("drop")
-                            ],
-                            "span": span(),
-                            "source_text": null,
-                            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                            "is_local": true
-                        },
-                        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
-                        "body": "Opaque"
+                            ]),
+                            true,
+                        ),
+                        "signature": mir_json::signature(serde_json::json!([]), unit_ty()),
+                        "body": "Opaque",
                     },
                     {
                         "def_id": 2,
-                        "item_meta": {
-                            "name": [
+                        "item_meta": mir_json::item_meta(
+                            span(),
+                            serde_json::json!([
                                 ident("fixture"),
                                 {"Impl": {"Trait": 0}},
                                 ident("drop")
-                            ],
-                            "span": span(),
-                            "source_text": null,
-                            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                            "is_local": true
-                        },
-                        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
-                        "body": "Opaque"
-                    }
-                ]
-            }
+                            ]),
+                            true,
+                        ),
+                        "signature": mir_json::signature(serde_json::json!([]), unit_ty()),
+                        "body": "Opaque",
+                    },
+                ],
+            },
         });
         let llbc = Llbc::from_slice(raw.to_string().as_bytes()).expect("drop llbc");
         assert_eq!(drop_method_id(&llbc, 7), Some(1));

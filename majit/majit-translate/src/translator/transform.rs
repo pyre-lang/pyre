@@ -1069,6 +1069,7 @@ mod tests {
     use crate::flowspace::model::{
         Block, BlockRefExt, ConstValue, Constant, FunctionGraph, Hlvalue, Link, Variable,
     };
+    use crate::test_support::rtyping::typed_var;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1729,8 +1730,7 @@ mod tests {
         let block = Block::shared(vec![]);
 
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(lltype::LowLevelType::Void));
+        let ret = typed_var(lltype::LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "callee",
             start,

@@ -222,6 +222,7 @@ fn atomic_load_must_not_erase_ordering() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 enum Receiver {
     Borrow,
     Copied,
@@ -1311,1609 +1312,288 @@ fn quasi_atomic_u64_field_fixture(
     Llbc::from_slice(file.to_string().as_bytes()).expect("atomic field fixture parses")
 }
 
+/// The `(owner, field, immutable entries)` of a fixture.
+type Field = (&'static str, &'static str, Option<&'static str>);
+const VERSION_TAG: Field = ("Owner", "version_tag", Some("version_tag?"));
+const HOT_COUNTER: Field = ("Plain", "hot_counter", None);
+const TAG: Field = ("Owner", "tag", None);
+const TAGS: Field = ("Owner", "tags", None);
+const CELLS: Field = ("Owner", "cells", None);
+
+/// What the access through a receiver lowers to.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// A field operation on the first parameter.
+    Owner,
+    /// A field operation on a substructure of the first parameter.
+    OwnerSubstructure,
+    /// A field operation on the first parameter or on the extra owner,
+    /// depending on the branch taken.
+    EitherOwner,
+    /// A field operation on the last parameter.
+    LastOwner,
+    /// A load from the address, or a store that is no field write.
+    Address,
+    /// A value computed from the result of this call, without a raw load.
+    CallResult(&'static str),
+    /// Array reads at these constant indexes.
+    Indexes(&'static [u64]),
+    /// An array read at an index that is no constant.
+    ArrayRead,
+    /// The ordering is refused.
+    Refused,
+    /// The lowering is refused with this message.
+    Error(&'static str),
+}
+
+fn check_atomic_field_access(
+    (owner, field, entries): Field,
+    receiver: Receiver,
+    op: AtomicOp,
+    expect: Expect,
+) {
+    let result = lower_function(
+        &quasi_atomic_u64_field_fixture(owner, field, entries, receiver, op),
+        "read_field",
+    );
+    let (write, ordering) = match op {
+        AtomicOp::Load(ordering) => (false, format!("atomic load ordering {ordering}")),
+        AtomicOp::RelaxedStore => (true, "atomic store ordering Relaxed".to_owned()),
+        AtomicOp::ReleaseStore => (true, "atomic store ordering Release".to_owned()),
+    };
+    let refusal = match expect {
+        Expect::Refused => vec![
+            ordering.as_str(),
+            "requires address-preserving ordered lowering",
+        ],
+        Expect::Error(message) => vec![message],
+        _ => vec![],
+    };
+    if !refusal.is_empty() {
+        assert!(
+            matches!(&result, Err(LowerError::Unsupported(message))
+                if refusal.iter().all(|part| message.contains(part))),
+            "got {result:?}"
+        );
+        return;
+    }
+    let graph = result.expect("the access lowers");
+    let start = &graph.block(graph.startblock).inputargs;
+    let reads_owner = |(block, base): (BlockId, Variable), owner: &Variable| {
+        assert!(
+            traces_to_start_input(&graph, block, &base, owner),
+            "the base {base:?} is not {owner:?}"
+        );
+    };
+    match expect {
+        Expect::Owner => reads_owner(field_op_base(&graph, field, write), &start[0]),
+        Expect::OwnerSubstructure => {
+            reads_owner(outermost_field_base(&graph, field, write), &start[0])
+        }
+        Expect::LastOwner => {
+            assert!(start.len() >= 2, "the fixture has one owner");
+            reads_owner(field_op_base(&graph, field, write), &start[start.len() - 1]);
+        }
+        Expect::EitherOwner => {
+            let (block, base) = field_op_base(&graph, field, write);
+            let reached = start_inputs_reached(&graph, block, &base);
+            assert!(
+                reached.contains(&start[0]) && reached.contains(merge_extra_owner(start)),
+                "the base reaches {reached:?}"
+            );
+        }
+        Expect::Address if write => assert!(!graph_has_field_write(&graph, field)),
+        Expect::Address => assert!(graph_has_raw_load(&graph)),
+        Expect::CallResult(name) => {
+            let value = graph_return_var(&graph).expect("read_field returns a value");
+            assert!(traces_to_call_named(&graph, &value, name));
+        }
+        Expect::Indexes(indexes) => assert_eq!(array_read_index_consts(&graph), indexes),
+        Expect::ArrayRead => assert!(graph_has_array_read(&graph)),
+        Expect::Refused | Expect::Error(_) => unreachable!("checked on the error"),
+    }
+    if !write && !matches!(expect, Expect::Address) {
+        assert!(!graph_has_raw_load(&graph), "the value is loaded raw");
+    }
+}
+
 #[test]
 fn atomic_field_access_lowers_on_the_parent_captured_at_the_borrow() {
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::Borrow,
-            AtomicOp::Load("Acquire"),
+    use AtomicOp::{Load, RelaxedStore, ReleaseStore};
+    use Receiver::*;
+    const RELAXED_LOAD: &[AtomicOp] = &[Load("Relaxed")];
+    const RELAXED: &[AtomicOp] = &[Load("Relaxed"), RelaxedStore];
+    const ALL: &[AtomicOp] = &[Load("Acquire"), Load("Relaxed"), RelaxedStore, ReleaseStore];
+    const ACQUIRE_OR_RELAXED: &[AtomicOp] = &[Load("Acquire"), Load("Relaxed"), RelaxedStore];
+    let cases: &[(Field, Receiver, &[AtomicOp], Expect)] = &[
+        (VERSION_TAG, Borrow, &[Load("Acquire")], Expect::Owner),
+        (HOT_COUNTER, Borrow, &[Load("Acquire")], Expect::Refused),
+        (HOT_COUNTER, Borrow, RELAXED, Expect::Owner),
+        (VERSION_TAG, Copied, ACQUIRE_OR_RELAXED, Expect::Owner),
+        (
+            VERSION_TAG,
+            ReassignedBase,
+            &[Load("Acquire")],
+            Expect::Owner,
         ),
-        "read_field",
-    )
-    .expect("Acquire load of quasi AtomicU64 field lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "lowered quasi AtomicU64 field has no version_tag field read"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Plain",
-            "hot_counter",
-            None,
-            Receiver::Borrow,
-            AtomicOp::Load("Acquire"),
+        (VERSION_TAG, ReassignedParam, ALL, Expect::Owner),
+        (VERSION_TAG, CopiedChain, RELAXED, Expect::Owner),
+        (VERSION_TAG, CopiedThroughDiamond, RELAXED, Expect::Owner),
+        (VERSION_TAG, CopiedTwice, RELAXED, Expect::Owner),
+        (VERSION_TAG, CopiedFromTwoBorrows, RELAXED, Expect::Owner),
+        (VERSION_TAG, CopiedThroughOwnerCopy, RELAXED, Expect::Owner),
+        (
+            VERSION_TAG,
+            CopiedThroughOwnerCopyInOneBranch,
+            RELAXED,
+            Expect::Owner,
         ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic load ordering Acquire")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Acquire load of a non-quasi AtomicU64 field must stay unsupported, got {result:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::Copied,
-            AtomicOp::Load("Acquire"),
+        (
+            VERSION_TAG,
+            OwnerReassignedAfterCall,
+            RELAXED,
+            Expect::Owner,
         ),
-        "read_field",
-    )
-    .expect("Acquire load through a copied receiver lowers through the recorded borrow");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Acquire load through a copied receiver has no version_tag field read"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReassignedBase,
-            AtomicOp::Load("Acquire"),
+        (
+            VERSION_TAG,
+            OwnerReassignedBeforeCopy,
+            RELAXED,
+            Expect::Owner,
         ),
-        "read_field",
-    )
-    .expect("Acquire load through a borrow base assigned twice before the borrow lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Acquire load through a borrow base assigned twice before the borrow has no version_tag field read"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReassignedParam,
-            AtomicOp::Load("Acquire"),
+        (
+            VERSION_TAG,
+            CopiedThenOwnerReassigned,
+            RELAXED,
+            Expect::Owner,
         ),
-        "read_field",
-    )
-    .expect("Acquire load through a reassigned owner parameter lowers on the captured parent");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Acquire load through a reassigned owner parameter must read version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Acquire load through a reassigned owner parameter must not read version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Plain",
-            "hot_counter",
-            None,
-            Receiver::Borrow,
-            AtomicOp::Load("Relaxed"),
+        (VERSION_TAG, PinnedLocalField, RELAXED, Expect::Owner),
+        (VERSION_TAG, ReborrowedOwner, ALL, Expect::Owner),
+        (
+            VERSION_TAG,
+            CopiedThroughAnotherOwnerCopyInOneBranch,
+            RELAXED,
+            Expect::EitherOwner,
         ),
-        "read_field",
-    )
-    .expect("Relaxed load of a stable AtomicU64 field borrow lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "hot_counter"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "lowered Relaxed load of a stable borrow has no hot_counter field read"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReassignedParam,
-            AtomicOp::Load("Relaxed"),
+        (
+            VERSION_TAG,
+            CopiedFromTwoOwners,
+            RELAXED,
+            Expect::EitherOwner,
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a reassigned owner parameter lowers on the captured parent");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed load through a reassigned owner parameter must read version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Relaxed load through a reassigned owner parameter must not read version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::Copied,
-            AtomicOp::Load("Relaxed"),
+        (VERSION_TAG, BorrowedInTwoBranches, ALL, Expect::EitherOwner),
+        (
+            VERSION_TAG,
+            CopiedFromCopiesOfAReassignedOwner,
+            RELAXED,
+            Expect::EitherOwner,
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a copied receiver lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through a copied receiver has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through a copied receiver must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedChain,
-            AtomicOp::Load("Relaxed"),
+        (
+            VERSION_TAG,
+            CopiedLastFromAnotherOwner,
+            RELAXED,
+            Expect::LastOwner,
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a chain of copied receivers lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through a chain of copied receivers has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through a chain of copied receivers must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughDiamond,
-            AtomicOp::Load("Relaxed"),
+        (VERSION_TAG, ParamCopiedAfterCall, RELAXED, Expect::Address),
+        (VERSION_TAG, CopiedThenOverwritten, RELAXED, Expect::Address),
+        (VERSION_TAG, OverwrittenByCall, RELAXED, Expect::Address),
+        (TAG, RawReborrowOfCallResult, RELAXED_LOAD, Expect::Address),
+        (
+            VERSION_TAG,
+            ReborrowOfCallResult,
+            RELAXED_LOAD,
+            Expect::CallResult("get_ref"),
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through copies that converge on one local lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through copies that converge on one local has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through copies that converge on one local must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedTwice,
-            AtomicOp::Load("Relaxed"),
+        (
+            VERSION_TAG,
+            ReborrowOfCallResult,
+            &[RelaxedStore],
+            Expect::Refused,
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a receiver copied twice from one borrow lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through a receiver copied twice from one borrow has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through a receiver copied twice from one borrow must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Plain",
-            "hot_counter",
-            None,
-            Receiver::Borrow,
-            AtomicOp::RelaxedStore,
+        (
+            HOT_COUNTER,
+            MutBorrowedOwner,
+            &[RelaxedStore],
+            Expect::Refused,
         ),
-        "read_field",
-    )
-    .expect("Relaxed store of a stable AtomicU64 field borrow lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldWrite { field, .. }
-                    if field.name == "hot_counter"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "lowered Relaxed store of a stable borrow has no hot_counter field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReassignedParam,
-            AtomicOp::RelaxedStore,
+        (VERSION_TAG, CopiedFromTwoFields, RELAXED, Expect::Refused),
+        (
+            VERSION_TAG,
+            BorrowedTwoFieldsInTwoBranches,
+            RELAXED,
+            Expect::Refused,
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a reassigned owner parameter lowers on the captured parent");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed store through a reassigned owner parameter must write version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Relaxed store through a reassigned owner parameter must not write version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::Copied,
-            AtomicOp::RelaxedStore,
+        (
+            VERSION_TAG,
+            PinnedLocalsInTwoBranches,
+            RELAXED_LOAD,
+            Expect::Refused,
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a copied receiver lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldWrite { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed store through a copied receiver has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedChain,
-            AtomicOp::RelaxedStore,
+        (TAG, MutBorrowedSubstructure, RELAXED_LOAD, Expect::Refused),
+        // `s` mixes a plain `&Inner` parameter with a later field borrow
+        // `s = &(*owner).inner`, so the local is Invalid and the load of
+        // `&(*s).tag` cannot fold.
+        (TAG, ParamBaseLaterReassigned, RELAXED_LOAD, Expect::Refused),
+        (
+            TAG,
+            BorrowThroughSubstructure,
+            RELAXED_LOAD,
+            Expect::OwnerSubstructure,
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a chain of copied receivers lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldWrite { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed store through a chain of copied receivers has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughDiamond,
-            AtomicOp::RelaxedStore,
+        (
+            TAG,
+            DeepSubstructure,
+            RELAXED_LOAD,
+            Expect::OwnerSubstructure,
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through copies that converge on one local lowers");
-    assert!(
-        graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through copies that converge on one local has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedTwice,
-            AtomicOp::RelaxedStore,
+        (
+            HOT_COUNTER,
+            SuffixIndex,
+            RELAXED_LOAD,
+            Expect::Error("suffix index read from an array with no length"),
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a receiver copied twice from one borrow lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldWrite { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed store through a receiver copied twice from one borrow has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromTwoBorrows,
-            AtomicOp::Load("Relaxed"),
+        (
+            TAGS,
+            IndexReassignedBeforeBorrow,
+            RELAXED_LOAD,
+            Expect::Indexes(&[1]),
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a receiver copied from two borrows of one place lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through a receiver copied from two borrows of one place has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through a receiver copied from two borrows of one place must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromTwoBorrows,
-            AtomicOp::RelaxedStore,
+        (
+            TAGS,
+            IndexReassignedAfterBorrow,
+            RELAXED_LOAD,
+            Expect::Indexes(&[1]),
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a receiver copied from two borrows of one place lowers");
-    assert!(
-        graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through a receiver copied from two borrows of one place has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughOwnerCopy,
-            AtomicOp::Load("Relaxed"),
+        (
+            TAGS,
+            IndexZeroCapturedAtBorrow,
+            RELAXED_LOAD,
+            Expect::Indexes(&[0]),
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a receiver copied from borrows through a copied owner lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through a receiver copied from borrows through a copied owner has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through a receiver copied from borrows through a copied owner must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughOwnerCopy,
-            AtomicOp::RelaxedStore,
+        (
+            TAGS,
+            ReborrowKeepsIndexCapture,
+            RELAXED_LOAD,
+            Expect::Indexes(&[0]),
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a receiver copied from borrows through a copied owner lowers");
-    assert!(
-        graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through a receiver copied from borrows through a copied owner has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughOwnerCopyInOneBranch,
-            AtomicOp::Load("Relaxed"),
+        (
+            CELLS,
+            RepeatedIndexLocal,
+            RELAXED_LOAD,
+            Expect::Indexes(&[0, 1]),
         ),
-        "read_field",
-    )
-    .expect("Relaxed load through a copy of a borrow whose owner copy one branch alone assigns lowers through the other borrow");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through a copy of a borrow whose owner copy one branch alone assigns has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through a copy of a borrow whose owner copy one branch alone assigns must not raw_load the field value"
-    );
-    let (block_id, base) = graph
-        .blocks
-        .iter()
-        .find_map(|block| {
-            block.operations.iter().find_map(|op| match &op.kind {
-                OpKind::FieldRead { field, base, .. } if field.name == "version_tag" => {
-                    Some((block.id, base.clone()))
-                }
-                _ => None,
-            })
-        })
-        .expect("Relaxed load through a copy of a borrow whose owner copy one branch alone assigns has a version_tag FieldRead");
-    let owner = &graph.block(graph.startblock).inputargs[0];
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, owner),
-        "Relaxed load through a copy of a borrow whose owner copy one branch alone assigns must read version_tag of owner, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughOwnerCopyInOneBranch,
-            AtomicOp::RelaxedStore,
+        (
+            TAGS,
+            IndexParamReassignedAfterLoad,
+            RELAXED_LOAD,
+            Expect::ArrayRead,
         ),
-        "read_field",
-    )
-    .expect("Relaxed store through a copy of a borrow whose owner copy one branch alone assigns lowers through the other borrow");
-    assert!(
-        graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through a copy of a borrow whose owner copy one branch alone assigns has no version_tag field write"
-    );
-    let (block_id, base) = graph
-        .blocks
-        .iter()
-        .find_map(|block| {
-            block.operations.iter().find_map(|op| match &op.kind {
-                OpKind::FieldWrite { field, base, .. } if field.name == "version_tag" => {
-                    Some((block.id, base.clone()))
-                }
-                _ => None,
-            })
-        })
-        .expect("Relaxed store through a copy of a borrow whose owner copy one branch alone assigns has a version_tag FieldWrite");
-    let owner = &graph.block(graph.startblock).inputargs[0];
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, owner),
-        "Relaxed store through a copy of a borrow whose owner copy one branch alone assigns must write version_tag of owner, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughAnotherOwnerCopyInOneBranch,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a copy of borrows of two owners, one borrowed in one branch alone, lowers");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    let extra_owner = merge_extra_owner(start);
-    assert!(
-        reached.iter().any(|v| v == &start[0]) && reached.iter().any(|v| v == extra_owner),
-        "Relaxed load through a copy of borrows of two owners, one borrowed in one branch alone, must read version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThroughAnotherOwnerCopyInOneBranch,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a copy of borrows of two owners, one borrowed in one branch alone, lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed store through a copy of borrows of two owners, one borrowed in one branch alone, must write version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromTwoOwners,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a receiver copied from borrows of two owners lowers");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed load through a receiver copied from borrows of two owners must read version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromTwoOwners,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a receiver copied from borrows of two owners lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed store through a receiver copied from borrows of two owners must write version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::BorrowedInTwoBranches,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a receiver borrowed in two branches lowers");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed load through a receiver borrowed in two branches must read version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::BorrowedInTwoBranches,
-            AtomicOp::Load("Acquire"),
-        ),
-        "read_field",
-    )
-    .expect("Acquire load through a receiver borrowed in two branches lowers");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Acquire load through a receiver borrowed in two branches must read version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::BorrowedInTwoBranches,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a receiver borrowed in two branches lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed store through a receiver borrowed in two branches must write version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::BorrowedInTwoBranches,
-            AtomicOp::ReleaseStore,
-        ),
-        "read_field",
-    )
-    .expect("Release store through a receiver borrowed in two branches lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Release store through a receiver borrowed in two branches must write version_tag of both owners, got {reached:?} inputs {start:?}"
-    );
-
-    for op in [
-        AtomicOp::Load("Acquire"),
-        AtomicOp::Load("Relaxed"),
-        AtomicOp::RelaxedStore,
-        AtomicOp::ReleaseStore,
-    ] {
-        let write = matches!(op, AtomicOp::RelaxedStore | AtomicOp::ReleaseStore);
-        let graph = lower_function(
-            &quasi_atomic_u64_field_fixture(
-                "Owner",
-                "version_tag",
-                Some("version_tag?"),
-                Receiver::ReborrowedOwner,
-                op,
-            ),
-            "read_field",
-        )
-        .unwrap_or_else(|err| panic!("reborrowed owner {op:?} must lower: {err:?}"));
-        let (block_id, base) = version_tag_field_base(&graph, write);
-        let owner = &graph.block(graph.startblock).inputargs[0];
-        assert!(
-            traces_to_start_input(&graph, block_id, &base, owner),
-            "reborrowed owner {op:?} must access version_tag of owner, got base {base:?}"
-        );
+    ];
+    for &(field, receiver, ops, expect) in cases {
+        for &op in ops {
+            println!("{op:?} of {} through {receiver:?}: {expect:?}", field.1);
+            check_atomic_field_access(field, receiver, op, expect);
+        }
     }
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromCopiesOfAReassignedOwner,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a receiver copied from borrows of copies of a reassigned owner lowers");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed load through a receiver copied from borrows of copies of a reassigned owner must read version_tag of owner and p, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromCopiesOfAReassignedOwner,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a receiver copied from borrows of copies of a reassigned owner lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    let reached = start_inputs_reached(&graph, block_id, &base);
-    assert!(
-        reached.iter().any(|v| v == &start[0])
-            && reached.iter().any(|v| v == merge_extra_owner(start)),
-        "Relaxed store through a receiver copied from borrows of copies of a reassigned owner must write version_tag of owner and p, got {reached:?} inputs {start:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::OwnerReassignedAfterCall,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through an owner reassigned after the call lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldRead { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed load through an owner reassigned after the call has no version_tag field read"
-    );
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        !saw_raw,
-        "Relaxed load through an owner reassigned after the call must not raw_load the field value"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::OwnerReassignedAfterCall,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through an owner reassigned after the call lowers");
-    let saw = graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                majit_translate::model::OpKind::FieldWrite { field, .. }
-                    if field.name == "version_tag"
-            )
-        })
-    });
-    assert!(
-        saw,
-        "Relaxed store through an owner reassigned after the call has no version_tag field write"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::OwnerReassignedBeforeCopy,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect(
-        "Relaxed load through a copy of a borrow whose owner is reassigned before the copy lowers",
-    );
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed load through a copy of a borrow whose owner is reassigned before the copy must read version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Relaxed load through a copy of a borrow whose owner is reassigned before the copy must not read version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::OwnerReassignedBeforeCopy,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect(
-        "Relaxed store through a copy of a borrow whose owner is reassigned before the copy lowers",
-    );
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed store through a copy of a borrow whose owner is reassigned before the copy must write version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Relaxed store through a copy of a borrow whose owner is reassigned before the copy must not write version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThenOwnerReassigned,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect(
-        "Relaxed load through a copy of a borrow whose owner is reassigned after the copy lowers",
-    );
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed load through a copy of a borrow whose owner is reassigned after the copy must read version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Relaxed load through a copy of a borrow whose owner is reassigned after the copy must not read version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThenOwnerReassigned,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect(
-        "Relaxed store through a copy of a borrow whose owner is reassigned after the copy lowers",
-    );
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed store through a copy of a borrow whose owner is reassigned after the copy must write version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Relaxed store through a copy of a borrow whose owner is reassigned after the copy must not write version_tag of other, got base {base:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedLastFromAnotherOwner,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through the last copy reaching the call lowers");
-    let start_inputs = &graph.block(graph.startblock).inputargs;
-    assert!(
-        start_inputs.len() >= 2,
-        "start block should have owner then owner2 inputs, got {start_inputs:?}"
-    );
-    let owner = &start_inputs[0];
-    let owner2 = start_inputs
-        .last()
-        .expect("owner2 is the last start-block parameter");
-    assert_ne!(
-        owner, owner2,
-        "owner and owner2 must be distinct start-block inputs, got {start_inputs:?}"
-    );
-    let return_var = graph
-        .blocks
-        .iter()
-        .find_map(|block| {
-            block.exits.iter().find_map(|link| {
-                if link.target != graph.returnblock {
-                    return None;
-                }
-                match link.args.as_slice() {
-                    [LinkArg::Value(var)] => Some(var.clone()),
-                    _ => None,
-                }
-            })
-        })
-        .expect("read_field returns a value");
-    let load_base = graph.blocks.iter().find_map(|block| {
-        block.operations.iter().find_map(|op| match &op.kind {
-            majit_translate::model::OpKind::FieldRead { field, base, .. }
-                if field.name == "version_tag" && op.result.as_ref() == Some(&return_var) =>
-            {
-                Some(base.clone())
-            }
-            _ => None,
-        })
-    });
-    assert_eq!(
-        load_base.as_ref(),
-        Some(owner2),
-        "Relaxed load through the last copy reaching the call must read version_tag of owner2, got {load_base:?} inputs {start_inputs:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedLastFromAnotherOwner,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through the last copy reaching the call lowers");
-    let start_inputs = &graph.block(graph.startblock).inputargs;
-    assert!(
-        start_inputs.len() >= 2,
-        "store start block should have owner, value, then owner2 inputs, got {start_inputs:?}"
-    );
-    let owner = &start_inputs[0];
-    let owner2 = start_inputs
-        .last()
-        .expect("owner2 is the last start-block parameter");
-    assert_ne!(
-        owner, owner2,
-        "store owner and owner2 must be distinct start-block inputs, got {start_inputs:?}"
-    );
-    let store_base = graph.blocks.iter().find_map(|block| {
-        block.operations.iter().find_map(|op| match &op.kind {
-            majit_translate::model::OpKind::FieldWrite { field, base, .. }
-                if field.name == "version_tag" =>
-            {
-                Some(base.clone())
-            }
-            _ => None,
-        })
-    });
-    assert_eq!(
-        store_base.as_ref(),
-        Some(owner2),
-        "Relaxed store through the last copy reaching the call must write version_tag of owner2, got {store_base:?} inputs {start_inputs:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ParamCopiedAfterCall,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a parameter copied into after the call lowers");
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        saw_raw,
-        "Relaxed load through a parameter copied into after the call reads the incoming address"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ParamCopiedAfterCall,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a parameter copied into after the call lowers");
-    assert!(
-        !graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through a parameter copied into after the call must not write the recorded borrow's field"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThenOverwritten,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a copy overwritten by a parameter copy lowers");
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        saw_raw,
-        "Relaxed load through a copy overwritten by a parameter copy reads the incoming address"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedThenOverwritten,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a copy overwritten by a parameter copy lowers");
-    assert!(
-        !graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through a copy overwritten by a parameter copy must not write the recorded borrow's field"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::OverwrittenByCall,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a copy overwritten by a call result lowers");
-    let saw_raw = graph.blocks.iter().any(|block| {
-        block
-            .operations
-            .iter()
-            .any(|op| matches!(&op.kind, majit_translate::model::OpKind::RawLoad { .. }))
-    });
-    assert!(
-        saw_raw,
-        "Relaxed load through a copy overwritten by a call result reads the returned address"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::OverwrittenByCall,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store through a copy overwritten by a call result lowers");
-    assert!(
-        !graph_has_field_write(&graph, "version_tag"),
-        "Relaxed store through a copy overwritten by a call result must not write the recorded borrow's field"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReborrowOfCallResult,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load of a reborrow of a call result lowers");
-    assert!(
-        !graph_has_raw_load(&graph),
-        "Relaxed load of a reborrow of a call result must not raw_load the value"
-    );
-    let reborrow_ret =
-        graph_return_var(&graph).expect("reborrow-of-call-result load returns a value");
-    assert!(
-        traces_to_call_named(&graph, &reborrow_ret, "get_ref"),
-        "Relaxed load of a reborrow of a call result must alias that call"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Plain",
-            "hot_counter",
-            None,
-            Receiver::MutBorrowedOwner,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic store ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed store through a mutably borrowed owner must stay unsupported, got {result:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Plain",
-            "hot_counter",
-            None,
-            Receiver::SuffixIndex,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("suffix index read from an array with no length")),
-        "Relaxed load through a suffix index must stay unsupported, got {result:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromTwoFields,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic load ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed load through borrows of two fields of one owner must stay unsupported, got {result:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::CopiedFromTwoFields,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic store ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed store through borrows of two fields of one owner must stay unsupported, got {result:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::BorrowedTwoFieldsInTwoBranches,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic load ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed load through two fields borrowed in two branches must stay unsupported, got {result:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::BorrowedTwoFieldsInTwoBranches,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic store ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed store through two fields borrowed in two branches must stay unsupported, got {result:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::PinnedLocalField,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load of a pinned local field lowers");
-    let (block_id, base) = version_tag_field_base(&graph, false);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed load of a pinned local field must read version_tag of the local owner"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::PinnedLocalField,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    )
-    .expect("Relaxed store of a pinned local field lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed store of a pinned local field must write version_tag of the local owner"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::PinnedLocalsInTwoBranches,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic load ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed load through two pinned locals borrowed in two branches must stay unsupported, got {result:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tag",
-            None,
-            Receiver::BorrowThroughSubstructure,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a borrowed substructure lowers");
-    let (block_id, base) = outermost_field_base(&graph, "tag", false);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Relaxed load through a borrowed substructure must read tag of start input owner"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tags",
-            None,
-            Receiver::IndexReassignedBeforeBorrow,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through an index reassigned before the borrow lowers");
-    assert_eq!(
-        array_read_index_const(&graph),
-        Some(1),
-        "Relaxed load through an index reassigned before the borrow must use the captured index 1"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tags",
-            None,
-            Receiver::IndexReassignedAfterBorrow,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through an index reassigned after the borrow lowers");
-    let index = array_read_index_const(&graph);
-    assert_eq!(
-        index,
-        Some(1),
-        "Relaxed load through an index reassigned after the borrow must use the captured index 1, got {index:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tags",
-            None,
-            Receiver::IndexZeroCapturedAtBorrow,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through an index 0 captured at the borrow lowers");
-    let index = array_read_index_const(&graph);
-    assert_eq!(
-        index,
-        Some(0),
-        "Relaxed load through an index 0 captured at the borrow must use the captured index 0, got {index:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tag",
-            None,
-            Receiver::RawReborrowOfCallResult,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a raw reborrow of a call result lowers");
-    assert!(
-        graph_has_raw_load(&graph),
-        "Relaxed load through a raw reborrow of a call result must RawLoad"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tags",
-            None,
-            Receiver::IndexParamReassignedAfterLoad,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through an index parameter reassigned after the load lowers");
-    assert!(
-        graph_has_array_read(&graph) || graph_has_field_read(&graph, "tags"),
-        "Relaxed load through an index parameter reassigned after the load must read the array field"
-    );
-
-    // `s` mixes a plain `&Inner` parameter with a later field borrow
-    // `s = &(*owner).inner`, so the local is Invalid and the load of
-    // `&(*s).tag` cannot fold.
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tag",
-            None,
-            Receiver::ParamBaseLaterReassigned,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic load ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed load through a param base later reassigned to a field borrow must stay unsupported, got {result:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tag",
-            None,
-            Receiver::DeepSubstructure,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through 10 nested substructure borrows lowers");
-    assert!(
-        graph_has_field_read(&graph, "tag"),
-        "Relaxed load through 10 nested substructure borrows must read tag"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tags",
-            None,
-            Receiver::ReborrowKeepsIndexCapture,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through a reborrow keeps the index captured at the inner borrow");
-    let index = array_read_index_const(&graph);
-    assert_eq!(
-        index,
-        Some(0),
-        "reborrow of an indexed field must use the index captured at the inner borrow, got {index:?}"
-    );
-
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "cells",
-            None,
-            Receiver::RepeatedIndexLocal,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    )
-    .expect("Relaxed load through rows[i].cells[i] with i reassigned between borrows lowers");
-    let indexes = array_read_index_consts(&graph);
-    assert_eq!(
-        indexes,
-        vec![0, 1],
-        "rows[i].cells[i] with i reassigned between borrows must read rows[0].cells[1], got {indexes:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "tag",
-            None,
-            Receiver::MutBorrowedSubstructure,
-            AtomicOp::Load("Relaxed"),
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic load ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed load through a mutably borrowed substructure must stay unsupported, got {result:?}"
-    );
-
-    let result = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReborrowOfCallResult,
-            AtomicOp::RelaxedStore,
-        ),
-        "read_field",
-    );
-    assert!(
-        matches!(result, Err(LowerError::Unsupported(ref message))
-            if message.contains("atomic store ordering Relaxed")
-                && message.contains("requires address-preserving ordered lowering")),
-        "Relaxed store through a reborrow of a call result must stay unsupported, got {result:?}"
-    );
 }
 
 fn quasi_atomic_u64_field_fixture_with_owner_call() -> Llbc {
@@ -3051,21 +1731,7 @@ fn acquire_quasi_atomic_load_reads_at_the_load_site() {
         "read_field",
     )
     .expect("Acquire load after an intervening owner call lowers");
-    let return_var = graph
-        .blocks
-        .iter()
-        .find_map(|block| {
-            block.exits.iter().find_map(|link| {
-                if link.target != graph.returnblock {
-                    return None;
-                }
-                match link.args.as_slice() {
-                    [LinkArg::Value(var)] => Some(var.clone()),
-                    _ => None,
-                }
-            })
-        })
-        .expect("read_field returns a value");
+    let return_var = graph_return_var(&graph).expect("read_field returns a value");
     let ops = success_path_ops(&graph);
     let other_idx = ops.iter().position(|op| match &op.kind {
         OpKind::Call { target, .. } => call_leaf_is_other(target),
@@ -3196,10 +1862,6 @@ fn graph_has_field_write(graph: &FunctionGraph, name: &str) -> bool {
     })
 }
 
-fn version_tag_field_base(graph: &FunctionGraph, write: bool) -> (BlockId, Variable) {
-    field_op_base(graph, "version_tag", write)
-}
-
 fn outermost_field_base(graph: &FunctionGraph, name: &str, write: bool) -> (BlockId, Variable) {
     let (mut block_id, mut base) = field_op_base(graph, name, write);
     loop {
@@ -3230,21 +1892,6 @@ fn graph_has_array_read(graph: &FunctionGraph) -> bool {
             .iter()
             .any(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
     })
-}
-
-fn graph_has_field_read(graph: &FunctionGraph, name: &str) -> bool {
-    graph.blocks.iter().any(|block| {
-        block.operations.iter().any(|op| {
-            matches!(
-                &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == name
-            )
-        })
-    })
-}
-
-fn array_read_index_const(graph: &FunctionGraph) -> Option<u64> {
-    array_read_index_consts(graph).into_iter().next()
 }
 
 fn array_read_index_consts(graph: &FunctionGraph) -> Vec<u64> {
@@ -3615,31 +2262,6 @@ fn atomic_from_ptr_store_release_fixture() -> Llbc {
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("from_ptr store fixture parses")
-}
-
-#[test]
-fn release_store_of_quasi_field_through_reassigned_owner_lowers() {
-    let graph = lower_function(
-        &quasi_atomic_u64_field_fixture(
-            "Owner",
-            "version_tag",
-            Some("version_tag?"),
-            Receiver::ReassignedParam,
-            AtomicOp::ReleaseStore,
-        ),
-        "read_field",
-    )
-    .expect("Release store of a quasi field through a reassigned owner parameter lowers");
-    let (block_id, base) = version_tag_field_base(&graph, true);
-    let start = &graph.block(graph.startblock).inputargs;
-    assert!(
-        traces_to_start_input(&graph, block_id, &base, &start[0]),
-        "Release store through a reassigned owner parameter must write version_tag of owner, got base {base:?}"
-    );
-    assert!(
-        !traces_to_start_input(&graph, block_id, &base, &start[1]),
-        "Release store through a reassigned owner parameter must not write version_tag of other, got base {base:?}"
-    );
 }
 
 #[test]

@@ -551,6 +551,7 @@ pub trait JitWordArg: Sized {
     unsafe fn from_reg(reg: Self::Reg) -> Self;
 }
 
+#[allow(dead_code)]
 pub trait JitWordRet {
     type Reg: Copy;
     fn into_reg(self) -> Self::Reg;
@@ -691,11 +692,13 @@ impl JitWordRet for () {
 }
 /// `history.py` `getkind`: raw `Ptr(FuncType)` is one int word.
 #[inline(always)]
+#[allow(dead_code)]
 pub unsafe fn fnptr_from_reg<F>(reg: i64) -> F {
     const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()); }
     unsafe { core::mem::transmute_copy(&(reg as usize)) }
 }
 #[inline(always)]
+#[allow(dead_code)]
 pub fn fnptr_into_reg<F: Copy>(f: F) -> i64 {
     const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()); }
     unsafe { core::mem::transmute_copy::<F, usize>(&f) as i64 }
@@ -5476,63 +5479,43 @@ mod tests {
     }
 
     #[test]
-    fn noncopy_enum_arg_summary_is_arg_enum_by_value() {
-        let directory = std::env::temp_dir().join(format!(
-            "fnaddr-noncopy-enum-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        write_generated_fnaddr_adapters(
-            directory.to_str().unwrap(),
-            &[noncopy_arg_target(
+    fn noncopy_arg_summary_is_by_value() {
+        for (dir_tag, path, ty, kind, needle) in [
+            (
+                "fnaddr-noncopy-enum",
                 "baseobjspace::map_set_update_error",
-                adt_ty("pyre_object::setobject::SetUpdateError"),
+                "pyre_object::setobject::SetUpdateError",
                 'i',
-            )],
-            &[],
-        );
-        let summary =
-            std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt"))
-                .unwrap();
-        assert!(
-            summary.contains("map_set_update_error arg-shape arg-enum-by-value"),
-            "{summary}"
-        );
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn noncopy_record_arg_summary_is_arg_record_by_value() {
-        let directory = std::env::temp_dir().join(format!(
-            "fnaddr-noncopy-record-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        write_generated_fnaddr_adapters(
-            directory.to_str().unwrap(),
-            &[noncopy_arg_target(
+                "map_set_update_error arg-shape arg-enum-by-value",
+            ),
+            (
+                "fnaddr-noncopy-record",
                 "builtins::_retry_to_w_long",
-                adt_ty("majit_rlib::rbigint::NumberStringParser"),
+                "majit_rlib::rbigint::NumberStringParser",
                 'r',
-            )],
-            &[],
-        );
-        let summary =
-            std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt"))
-                .unwrap();
-        assert!(
-            summary.contains("_retry_to_w_long arg-shape arg-record-by-value"),
-            "{summary}"
-        );
-        std::fs::remove_dir_all(&directory).unwrap();
+                "_retry_to_w_long arg-shape arg-record-by-value",
+            ),
+        ] {
+            let directory = std::env::temp_dir().join(format!(
+                "{dir_tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            write_generated_fnaddr_adapters(
+                directory.to_str().unwrap(),
+                &[noncopy_arg_target(path, adt_ty(ty), kind)],
+                &[],
+            );
+            let summary =
+                std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt"))
+                    .unwrap();
+            assert!(summary.contains(needle), "{dir_tag}: {summary}");
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
     }
 
     #[test]
@@ -7082,27 +7065,38 @@ mod tests {
     }
 
     #[test]
-    fn rtyped_owned_void_field_is_rejected() {
-        let target = record_target(
-            "pyre_interpreter::call::owned",
-            adt_ty("pyre_interpreter::call::OwnedRecord"),
-        );
-        let plan = plan_adapter(&target).expect("plan");
-        let layouts = vec![size_spec(
-            0x3333,
-            8,
-            vec![field_spec(
+    fn rtyped_rejected_fields_are_owned() {
+        for (path, adt, id, size, field, flag) in [
+            (
+                "pyre_interpreter::call::owned",
+                "pyre_interpreter::call::OwnedRecord",
+                0x3333_u64,
+                8_usize,
                 "call::OwnedRecord.raw",
-                0,
-                8,
                 ArrayFlag::Void,
-                false,
-            )],
-        )];
-        assert_eq!(
-            attach_rtyped_layouts(&plan.result, &layouts),
-            Err("rtyped-owned-field")
-        );
+            ),
+            (
+                "pyre_interpreter::call::fat",
+                "pyre_interpreter::call::FatPtrRecord",
+                0x6666_u64,
+                16_usize,
+                "call::FatPtrRecord.slice",
+                ArrayFlag::Pointer,
+            ),
+        ] {
+            let target = record_target(path, adt_ty(adt));
+            let plan = plan_adapter(&target).expect(path);
+            let layouts = vec![size_spec(
+                id,
+                size,
+                vec![field_spec(field, 0, size, flag, false)],
+            )];
+            assert_eq!(
+                attach_rtyped_layouts(&plan.result, &layouts),
+                Err("rtyped-owned-field"),
+                "{field}"
+            );
+        }
     }
 
     /// The words of an inline `Vec` header are integers to the collector, so
@@ -7194,30 +7188,6 @@ mod tests {
                     false,
                 ),
             ],
-        )];
-        assert_eq!(
-            attach_rtyped_layouts(&plan.result, &layouts),
-            Err("rtyped-owned-field")
-        );
-    }
-
-    #[test]
-    fn rtyped_fat_pointer_field_is_rejected() {
-        let target = record_target(
-            "pyre_interpreter::call::fat",
-            adt_ty("pyre_interpreter::call::FatPtrRecord"),
-        );
-        let plan = plan_adapter(&target).expect("plan");
-        let layouts = vec![size_spec(
-            0x6666,
-            16,
-            vec![field_spec(
-                "call::FatPtrRecord.slice",
-                0,
-                16,
-                ArrayFlag::Pointer,
-                false,
-            )],
         )];
         assert_eq!(
             attach_rtyped_layouts(&plan.result, &layouts),
@@ -7760,35 +7730,23 @@ mod tests {
     }
 
     #[test]
-    fn tagged_option_raw_ptr_emits_two_word_adapter() {
-        let opt = TyShape::Adt {
-            path: "core::option::Option".to_string(),
-            args: vec![word_ptr()],
-            unsized_pointee_field: false,
-        };
-        let target = public_target(
-            "pyre_interpreter::takes_tagged_option",
-            "ww>v",
-            vec![opt],
-            TyShape::Unit,
-        );
-        assert_eq!(plan_adapter(&target), Err("arity"));
-    }
-
-    #[test]
-    fn tagged_option_raw_ptr_one_word_abi_is_arity() {
-        let opt = TyShape::Adt {
-            path: "core::option::Option".to_string(),
-            args: vec![word_ptr()],
-            unsized_pointee_field: false,
-        };
-        let target = public_target(
-            "pyre_interpreter::takes_tagged_option_one_word",
-            "w>v",
-            vec![opt],
-            TyShape::Unit,
-        );
-        assert_eq!(plan_adapter(&target), Err("arg-shape"));
+    fn tagged_option_raw_ptr_adapter_plan_rejects_word_abi() {
+        for (path, sig, err) in [
+            ("pyre_interpreter::takes_tagged_option", "ww>v", "arity"),
+            (
+                "pyre_interpreter::takes_tagged_option_one_word",
+                "w>v",
+                "arg-shape",
+            ),
+        ] {
+            let opt = TyShape::Adt {
+                path: "core::option::Option".to_string(),
+                args: vec![word_ptr()],
+                unsized_pointee_field: false,
+            };
+            let target = public_target(path, sig, vec![opt], TyShape::Unit);
+            assert_eq!(plan_adapter(&target), Err(err), "{path}");
+        }
     }
 
     #[test]

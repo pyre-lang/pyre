@@ -1834,10 +1834,6 @@ fn debruijn_var(var: &Value) -> Option<(u64, usize)> {
         .map(|index| (0, index as usize))
 }
 
-fn mentions_own_clause(v: &Value, llbc: &Llbc, space: Space) -> bool {
-    mentions_own_clause_at(v, llbc, space, None, 0, 0)
-}
-
 fn mentions_own_clause_at(
     v: &Value,
     llbc: &Llbc,
@@ -3290,6 +3286,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mir_json;
     use majit_charon_reader::ullbc::TyRef;
     use serde_json::json;
 
@@ -3352,28 +3349,25 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["fixture", 0]}, {"Ident": ["id", 0]}],
-                        "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}},
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [{"TypeVar": {"Bound": [0, 0]}}],
-                        "output": {"TypeVar": {"Bound": [0, 0]}}
-                    },
+                    "item_meta": mir_json::item_meta(
+                        json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}}),
+                        mir_json::idents(&["fixture", "id"]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(
+                        json!([{"TypeVar": {"Bound": [0, 0]}}]),
+                        json!({"TypeVar": {"Bound": [0, 0]}}),
+                    ),
                     "generics": {
                         "regions": [],
                         "types": [{"index": 0, "name": "T"}],
                         "const_generics": [],
                         "trait_clauses": []
                     },
-                    "body": null
+                    "body": null,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         Llbc::from_slice(file.to_string().as_bytes()).expect("generic id fixture")
     }
@@ -3423,7 +3417,7 @@ mod tests {
     #[test]
     fn spec_leaf_without_const_generics_keeps_its_name() {
         let llbc = empty_llbc();
-        let generics = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let generics = mir_json::no_generics();
         let name = spec_leaf("f", 7, &generics, &llbc);
         assert!(name.starts_with("f__spec_"), "{name}");
         let hash = name.strip_prefix("f__spec_").unwrap();
@@ -3474,22 +3468,16 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 1,
-                    "item_meta": {
-                        "name": [{"Ident": ["fixture", 0]}, {"Ident": ["f", 0]}],
-                        "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}},
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [],
-                        "output": {"Value": [7, inline]}
-                    },
-                    "body": null
+                    "item_meta": mir_json::item_meta(
+                        json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}}),
+                        mir_json::idents(&["fixture", "f"]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(json!([]), json!({"Value": [7, inline]})),
+                    "body": null,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let dedup = json!({"Deduplicated": 7});
@@ -3514,15 +3502,13 @@ mod tests {
         let decl = |def_id: u64, name: Value, body: Value| {
             json!({
                 "def_id": def_id,
-                "item_meta": {
-                    "name": name,
-                    "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}},
-                    "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": true
-                },
-                "signature": {"is_unsafe": false, "inputs": [], "output": ty},
-                "body": body
+                "item_meta": mir_json::item_meta(
+                    json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}}),
+                    &name,
+                    true,
+                ),
+                "signature": mir_json::signature(json!([]), &ty),
+                "body": body,
             })
         };
         let unstructured = json!({"Unstructured": {
@@ -3624,11 +3610,9 @@ mod tests {
         let i64 = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let bool_ty = json!({"Scalar": "Bool"});
         let usize_ty = json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-        let unary = json!({"FnPtr": {"skip_binder": {
-            "inputs": [i64.clone()],
-            "output": usize_ty.clone(),
-            "is_unsafe": false
-        }}});
+        let unary = json!({
+            "FnPtr": {"skip_binder": mir_json::signature(json!([i64.clone()]), usize_ty.clone())},
+        });
         let binary = json!({"FnPtr": {"skip_binder": {
             "inputs": [i64, bool_ty],
             "output": usize_ty,
@@ -3649,16 +3633,8 @@ mod tests {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
         let ident = |s: &str, n: u64| json!({"Ident": [s, n]});
-        let meta = |name: Vec<Value>| {
-            json!({
-                "name": name,
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
-        };
-        let sig = json!({"is_unsafe": false, "inputs": [], "output": {"Tuple": []}});
+        let meta = |name: Vec<Value>| mir_json::item_meta(&span, &name, true);
+        let sig = mir_json::signature(json!([]), json!({"Tuple": []}));
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -3692,7 +3668,7 @@ mod tests {
             }
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("llbc");
-        let generics = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let generics = mir_json::no_generics();
         let ty0 = json!({"FnDef": {"kind": {"Fun": 0}, "generics": generics.clone()}});
         let ty1 = json!({"FnDef": {"kind": {"Fun": 1}, "generics": generics}});
         let display0 = spec_type_name(&ty0, &llbc, 0, false);
@@ -3745,22 +3721,12 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [],
-                        "output": {"Value": [23, bound1]}
-                    },
-                    "body": null
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(json!([]), json!({"Value": [23, bound1]})),
+                    "body": null,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         assert_eq!(llbc.dedup_body(23), Some(&bound1));
@@ -3797,16 +3763,7 @@ mod tests {
             }
         });
         let replacement = json!({
-            "Adt": {
-                "id": 152,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                },
-                "builtin": null
-            }
+            "Adt": {"id": 152, "generics": mir_json::no_generics(), "builtin": null},
         });
         let file = json!({
             "charon_version": "t",
@@ -3815,22 +3772,15 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [{"Value": [2, typevar]}],
-                        "output": {"Value": [387, inner_adt]}
-                    },
-                    "body": null
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(
+                        json!([{"Value": [2, typevar]}]),
+                        json!({"Value": [387, inner_adt]}),
+                    ),
+                    "body": null,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         assert_eq!(
@@ -3886,24 +3836,21 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Scalar": {"Integer": {"Unsigned": "Usize"}}}},
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(
+                        json!([]),
+                        json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}}),
+                    ),
                     "generics": {
                         "regions": [],
                         "types": [],
                         "const_generics": [{"index": 0, "name": "N", "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}}}],
                         "trait_clauses": []
                     },
-                    "body": null
+                    "body": null,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let fd = llbc.fn_by_id(0).expect("f");
@@ -3930,19 +3877,15 @@ mod tests {
         let wrapper = json!({"Adt": {"id": 0, "generics": generics}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let impl_ref = json!({"kind": {"TraitImpl": {"id": 0, "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}}}});
-        let body = json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 0,
-                    "locals": [
-                        {"index": 0, "name": null, "span": span, "ty": {"Deduplicated": 11}},
-                        {"index": 1, "name": null, "span": span, "ty": {"Value": [11, wrapper]}}
-                    ]
-                },
-                "body": [{"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}]
-            }
-        });
+        let body = mir_json::unstructured(
+            &span,
+            0,
+            json!([
+                {"index": 0, "name": null, "span": span, "ty": {"Deduplicated": 11}},
+                {"index": 1, "name": null, "span": span, "ty": {"Value": [11, wrapper]}}
+            ]),
+            json!([mir_json::block(&span, json!([]), "Return")]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -3950,22 +3893,23 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Value": [11, wrapper]}},
-                    "body": body
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(json!([]), json!({"Value": [11, wrapper]})),
+                    "body": body,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let shared = llbc.dedup_body(11).expect("dedup 11").clone();
-        assert!(mentions_own_clause(&shared, &llbc, Space::Ty));
+        assert!(mentions_own_clause_at(
+            &shared,
+            &llbc,
+            Space::Ty,
+            None,
+            0,
+            0
+        ));
         assert!(contains_depth0_var(&shared, &llbc, Space::Ty, None, 0));
         let fd = llbc.fn_by_id(0).expect("f");
         let copied =
@@ -3996,16 +3940,8 @@ mod tests {
             "types_outlive": [],
             "skip_binder": {
                 "kind": {"Clause": [{"Bound": [1, 0]}, {"regions": []}]},
-                "trait_decl_ref": {
-                    "id": 0,
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }
-            }
+                "trait_decl_ref": {"id": 0, "generics": mir_json::no_generics()},
+            },
         });
         let generics = json!({
             "regions": [],
@@ -4019,26 +3955,18 @@ mod tests {
             "regions_outlive": [],
             "types_outlive": [],
             "skip_binder": {
-                "kind": {"TraitImpl": {"id": 7, "generics": {
-                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
-                }}},
-                "trait_decl_ref": {"id": 0, "generics": {
-                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
-                }}
-            }
+                "kind": {"TraitImpl": {"id": 7, "generics": mir_json::no_generics()}},
+                "trait_decl_ref": {"id": 0, "generics": mir_json::no_generics()},
+            },
         });
-        let body = json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 0,
-                    "locals": [
-                        {"index": 0, "name": null, "span": span, "ty": {"Value": [11, wrapper]}}
-                    ]
-                },
-                "body": [{"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}]
-            }
-        });
+        let body = mir_json::unstructured(
+            &span,
+            0,
+            json!([
+                {"index": 0, "name": null, "span": span, "ty": {"Value": [11, wrapper]}}
+            ]),
+            json!([mir_json::block(&span, json!([]), "Return")]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4046,18 +3974,15 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Scalar": {"Integer": {"Signed": "I64"}}}},
-                    "body": body
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(
+                        json!([]),
+                        json!({"Scalar": {"Integer": {"Signed": "I64"}}}),
+                    ),
+                    "body": body,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let fd = llbc.fn_by_id(0).expect("f");
@@ -4083,16 +4008,12 @@ mod tests {
         let span = json!({"Deduplicated": 11});
         let wrapper = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [{"TypeVar": {"Bound": [0, 0]}}], "const_generics": [], "trait_refs": []}}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let body = json!({
-            "Unstructured": {
-                "span": {"Value": [11, span_body]},
-                "locals": {
-                    "arg_count": 0,
-                    "locals": [{"index": 0, "name": null, "span": span, "ty": {"Value": [11, wrapper]}}]
-                },
-                "body": [{"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}]
-            }
-        });
+        let body = mir_json::unstructured(
+            json!({"Value": [11, span_body]}),
+            0,
+            json!([{"index": 0, "name": null, "span": span, "ty": {"Value": [11, wrapper]}}]),
+            json!([mir_json::block(&span, json!([]), "Return")]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4100,18 +4021,12 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Deduplicated": 11}},
-                    "body": body
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(json!([]), json!({"Deduplicated": 11})),
+                    "body": body,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         assert!(contains_depth0_var(
@@ -4143,44 +4058,37 @@ mod tests {
         let const_body = json!([{"Bool": false}, bool_ty]);
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let local = |index, ty| json!({"index": index, "name": null, "span": span, "ty": ty});
-        let ret = json!({"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}});
-        let body = json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 0,
-                    "locals": [
-                        local(0, bool_ty.clone()),
-                        local(1, json!({"Value": [11, type_body.clone()]})),
-                    ]
-                },
-                "body": [
-                    {
-                        "statements": [{
-                            "span": span,
-                            "kind": {"Assign": [
-                                {"kind": {"Local": 0}, "ty": bool_ty},
-                                {"Use": [{"Const": {"Value": [11, const_body]}}, "Yes"]}
-                            ]}
-                        }],
-                        "kind": "Regular",
-                        "terminator": {
-                            "span": span,
-                            "kind": {"Switch": {
-                                "data": {
-                                    "scrutinee": {"Value": {"Read": {"kind": {"Local": 0}, "ty": bool_ty}}},
-                                    "branches": [[{"Deduplicated": 11}, 1]],
-                                    "fallback": 0
-                                },
-                                "branches": [1, 2]
-                            }}
-                        }
-                    },
-                    ret,
-                    {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
-                ]
-            }
-        });
+        let ret = mir_json::block(&span, json!([]), "Return");
+        let body = mir_json::unstructured(
+            &span,
+            0,
+            json!([
+                local(0, bool_ty.clone()),
+                local(1, json!({"Value": [11, type_body.clone()]})),
+            ]),
+            json!([
+                mir_json::block(
+                    &span,
+                    json!([{
+                        "span": span,
+                        "kind": {"Assign": [
+                            {"kind": {"Local": 0}, "ty": bool_ty},
+                            {"Use": [{"Const": {"Value": [11, const_body]}}, "Yes"]}
+                        ]}
+                    }]),
+                    json!({"Switch": {
+                        "data": {
+                            "scrutinee": {"Value": {"Read": {"kind": {"Local": 0}, "ty": bool_ty}}},
+                            "branches": [[{"Deduplicated": 11}, 1]],
+                            "fallback": 0
+                        },
+                        "branches": [1, 2]
+                    }}),
+                ),
+                ret,
+                mir_json::block(&span, json!([]), "Return"),
+            ]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4188,18 +4096,12 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": bool_ty},
-                    "body": body
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(json!([]), &bool_ty),
+                    "body": body,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         assert_eq!(llbc.dedup_body(11).expect("type 11"), &type_body);
@@ -4285,19 +4187,7 @@ mod tests {
     fn to_string_str_unstructured_is_call_and_return() {
         let arg_ty = TyRef::Other(json!({"Adt": {"builtin": "Str"}}).into());
         let dest_ty = TyRef::Other(
-            json!({
-                "Adt": {
-                    "id": 0,
-                    "builtin": null,
-                    "generics": {
-                        "regions": [],
-                        "types": [],
-                        "const_generics": [],
-                        "trait_refs": []
-                    }
-                }
-            })
-            .into(),
+            json!({"Adt": {"id": 0, "builtin": null, "generics": mir_json::no_generics()}}).into(),
         );
         let u = to_string_str_unstructured(7, &arg_ty, &dest_ty).expect("str body");
         assert_eq!(u.locals.arg_count, 1);
@@ -4360,19 +4250,15 @@ mod tests {
     fn substituted_unstructured_keeps_cleanup_blocks() {
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let body = json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 0,
-                    "locals": [{"index": 0, "name": null, "span": span, "ty": i64_ty}]
-                },
-                "body": [
-                    {"statements": [], "terminator": {"span": span, "kind": "Return"}, "kind": "Regular"},
-                    {"statements": [], "terminator": {"span": span, "kind": "UnwindResume"}, "kind": "Cleanup"}
-                ]
-            }
-        });
+        let body = mir_json::unstructured(
+            &span,
+            0,
+            json!([{"index": 0, "name": null, "span": span, "ty": i64_ty}]),
+            json!([
+                mir_json::block(&span, json!([]), "Return"),
+                {"statements": [], "terminator": {"span": span, "kind": "UnwindResume"}, "kind": "Cleanup"},
+            ]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4380,18 +4266,16 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["lookup_for_store", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": i64_ty},
-                    "body": body
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        mir_json::idents(&["lookup_for_store"]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(json!([]), &i64_ty),
+                    "body": body,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let fd = llbc.fn_by_id(0).expect("lookup_for_store");
@@ -4416,26 +4300,22 @@ mod tests {
         let local =
             |index, ty: &Value| json!({"index": index, "name": null, "span": span, "ty": ty});
         let place = |index, ty: &Value| json!({"kind": {"Local": index}, "ty": ty});
-        let body = json!({
-            "Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 1,
-                    "locals": [local(0, &typevar), local(1, &typevar)]
-                },
-                "body": [{
-                    "statements": [{
-                        "span": span,
-                        "kind": {"Assign": [
-                            place(0, &typevar),
-                            {"Use": [{"Read": place(1, &typevar)}, "No"]}
-                        ]}
-                    }],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": "Return"}
-                }]
-            }
-        });
+        let body = mir_json::unstructured(
+            &span,
+            1,
+            json!([local(0, &typevar), local(1, &typevar)]),
+            json!([mir_json::block(
+                &span,
+                json!([{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(0, &typevar),
+                        {"Use": [{"Read": place(1, &typevar)}, "No"]}
+                    ]}
+                }]),
+                "Return",
+            )]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4443,18 +4323,12 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [{"Ident": ["f", 0]}],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [typevar], "output": typevar},
-                    "body": body
+                    "item_meta": mir_json::item_meta(&span, mir_json::idents(&["f"]), true),
+                    "signature": mir_json::signature(json!([typevar]), &typevar),
+                    "body": body,
                 }],
-                "files": []
-            }
+                "files": [],
+            },
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let fd = llbc.fn_by_id(0).expect("f");
@@ -4478,19 +4352,13 @@ mod tests {
     fn residual_spec_type_name_expands_nested_aliases() {
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
         let meta = |name: &str| {
-            json!({
-                "name": [{"Ident": ["fixture", 0]}, {"Ident": [name, 0]}],
-                "span": span.clone(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                span.clone(),
+                json!([{"Ident": ["fixture", 0]}, {"Ident": [name, 0]}]),
+                true,
+            )
         };
-        let adt = |id: u64| {
-            json!({"Adt": {"id": id, "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }}})
-        };
+        let adt = |id: u64| json!({"Adt": {"id": id, "generics": mir_json::no_generics()}});
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4609,9 +4477,8 @@ mod tests {
             }
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
-        let projection = json!({
-            "TraitType": [
-                {
+        let projection = json!({"TraitType": [
+            {
                     "kind": {"Clause": {"Bound": [0, 0]}},
                     "trait_decl_ref": {
                         "regions": [],
@@ -4626,10 +4493,9 @@ mod tests {
                         }
                     }
                 },
-                0,
-                {"const_generics": [], "regions": [], "trait_refs": [], "types": []}
-            ]
-        });
+            0,
+            mir_json::no_generics(),
+        ]});
         let name = spec_type_name(&projection, &llbc, 0, false);
         assert_eq!(name, "?TraitType");
         assert!(
@@ -4657,15 +4523,13 @@ mod tests {
         let meta = |path: &[&str], id: u64| {
             json!({
                 "def_id": id,
-                "item_meta": {
-                    "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                    "span": span,
-                    "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": false
-                },
+                "item_meta": mir_json::item_meta(
+                    &span,
+                    path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                    false,
+                ),
                 "kind": "Opaque",
-                "src": "Normal"
+                "src": "Normal",
             })
         };
         let llbc = |crate_name: &str, string_id: u64| {
@@ -4703,7 +4567,7 @@ mod tests {
                 dont_look_inside: crate::front::mir::empty_hint_set(),
             },
         ];
-        let string_ty = json!({"Adt": {"id": 1, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let string_ty = json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
         let (refs, types, consts) =
             remap_generics_to_llbc(&from, &to, &crates, &[], &[string_ty], &[]).expect("remap");
         assert!(refs.is_empty() && consts.is_empty());
@@ -4718,15 +4582,13 @@ mod tests {
         let meta = |path: &[&str], id: u64| {
             json!({
                 "def_id": id,
-                "item_meta": {
-                    "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                    "span": span,
-                    "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": false
-                },
+                "item_meta": mir_json::item_meta(
+                    &span,
+                    path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                    false,
+                ),
                 "kind": "Opaque",
-                "src": "Normal"
+                "src": "Normal",
             })
         };
         let llbc = |crate_name: &str, string_id: u64| {
@@ -4766,9 +4628,9 @@ mod tests {
         ];
         let owner_generics = json!({
             "regions": [],
-            "types": [{"Adt": {"id": 1, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}}],
+            "types": [{"Adt": {"id": 1, "generics": mir_json::no_generics()}}],
             "const_generics": [],
-            "trait_refs": []
+            "trait_refs": [],
         });
         let key = BindingKey::from_params([ParamBinding::FieldInterior(FieldInteriorDictKey {
             owner_id: None,
@@ -4836,15 +4698,13 @@ mod tests {
         let type_decl = |path: &[&str], id: u64, local: bool| {
             json!({
                 "def_id": id,
-                "item_meta": {
-                    "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                    "span": span,
-                    "source_text": null,
-                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                    "is_local": local
-                },
+                "item_meta": mir_json::item_meta(
+                    &span,
+                    path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                    local,
+                ),
                 "kind": "Opaque",
-                "src": "Normal"
+                "src": "Normal",
             })
         };
         let from_file = json!({
@@ -4887,7 +4747,7 @@ mod tests {
                 dont_look_inside: crate::front::mir::empty_hint_set(),
             },
         ];
-        let local_ty = json!({"Adt": {"id": 3, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let local_ty = json!({"Adt": {"id": 3, "generics": mir_json::no_generics()}});
         let err = remap_generics_to_llbc(&from, &to, &crates, &[], &[local_ty], &[])
             .expect_err("caller-local ADT");
         assert_eq!(err, "remap-adt-foreign-nominal");
@@ -4898,7 +4758,7 @@ mod tests {
     /// and overrides `inner`. `ClassDesc.lookup` / `specialize_argtype`.
     fn trait_default_self_call_llbc() -> (Llbc, Value) {
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let empty_g = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let empty_g = mir_json::no_generics();
         let adt_s = json!({"Adt": {"id": 0, "generics": empty_g, "builtin": null}});
         let self_ty = json!({"TypeVar": {"Bound": [0, 0]}});
         let impl_ref = json!({
@@ -4914,57 +4774,41 @@ mod tests {
             }}
         });
         let meta = |path: &[&str]| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|seg| json!({"Ident": [seg, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
         let local =
             |index: u64, ty: &Value| json!({"index": index, "name": null, "span": span, "ty": ty});
         let place = |id: u64, ty: &Value| json!({"kind": {"Local": id}, "ty": ty});
         let call_block = |func: Value, arg_ty: &Value, target: u64| {
-            json!({
-                "statements": [],
-                "kind": "Regular",
-                "terminator": {"span": span, "kind": {"Call": {
-                    "call": {
-                        "func": {"Regular": {"kind": func, "generics": empty_g}},
-                        "args": [{"Move": place(1, arg_ty)}]
-                    },
-                    "dest": place(0, &json!({"Scalar": "Bool"})),
-                    "target": target,
-                    "on_unwind": target
-                }}}
-            })
+            mir_json::block(
+                &span,
+                json!([]),
+                mir_json::call(
+                    json!({"Regular": {"kind": func, "generics": empty_g}}),
+                    json!([{"Move": place(1, arg_ty)}]),
+                    place(0, &json!({"Scalar": "Bool"})),
+                    &target,
+                    &target,
+                ),
+            )
         };
-        let ret = json!({
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span, "kind": "Return"}
-        });
+        let ret = mir_json::block(&span, json!([]), "Return");
         let body = |arg_ty: &Value, blocks: Vec<Value>| {
-            json!({"Unstructured": {
-                "span": span,
-                "locals": {
-                    "arg_count": 1,
-                    "locals": [
-                        local(0, &json!({"Scalar": "Bool"})),
-                        local(1, arg_ty)
-                    ]
-                },
-                "body": blocks
-            }})
+            mir_json::unstructured(
+                &span,
+                1,
+                json!([local(0, &json!({"Scalar": "Bool"})), local(1, arg_ty)]),
+                &blocks,
+            )
         };
-        let bool_out =
-            json!({"is_unsafe": false, "inputs": [adt_s.clone()], "output": {"Scalar": "Bool"}});
-        let default_sig = json!({
-            "is_unsafe": false,
-            "inputs": [self_ty.clone()],
-            "output": {"Scalar": "Bool"}
-        });
+        let bool_out = mir_json::signature(json!([adt_s.clone()]), json!({"Scalar": "Bool"}));
+        let default_sig = mir_json::signature(json!([self_ty.clone()]), json!({"Scalar": "Bool"}));
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -5174,12 +5018,7 @@ mod tests {
     }
 
     fn empty_generic_args() -> Value {
-        json!({
-            "regions": [],
-            "types": [],
-            "const_generics": [],
-            "trait_refs": []
-        })
+        mir_json::no_generics()
     }
 
     fn trait_impl_ref(id: u64, generics: Value) -> Value {
@@ -6178,21 +6017,9 @@ mod tests {
             ],
             "implied_trait_refs": []
         });
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
-                "type_decls": [],
-                "fun_decls": [],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": [row],
-            }
-        });
+        let file = mir_json::krate("fixture", json!({"trait_impls": [row]}));
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
-        let empty_generics =
-            json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let empty_generics = mir_json::no_generics();
         let projection = |ty: &Value, assoc: u64| {
             json!({
                 "TraitType": [

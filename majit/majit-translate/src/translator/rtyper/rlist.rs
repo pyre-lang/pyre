@@ -13554,6 +13554,9 @@ mod tests {
     use crate::annotator::listdef::ListDef;
     use crate::annotator::model::{SomeInteger, SomeList, SomeValue};
     use crate::flowspace::model::{Variable, c_last_exception, checkgraph};
+    use crate::test_support::rtyping::{
+        called_function, empty_llops, initialized_rtyper, only_call, operation, typed_var,
+    };
     use crate::translator::rtyper::pairtype::ReprClassId;
     use crate::translator::rtyper::rint::{IntegerRepr, signed_repr, unsigned_repr};
     use crate::translator::rtyper::rmodel::{inputconst, rtyper_makerepr};
@@ -13769,17 +13772,12 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_item: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_item).expect("ListRepr::new"));
         let r_hint: Arc<dyn Repr> = unsigned_repr();
-        let hint = Variable::new();
-        hint.set_concretetype(Some(LowLevelType::Unsigned));
+        let hint = typed_var(LowLevelType::Unsigned);
         let hint_h = Hlvalue::Variable(hint);
         let result = Variable::new();
         let spaceop = SpaceOperation::new(
@@ -13901,25 +13899,17 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_item: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_item).expect("ListRepr::new"));
-        let lst = Variable::new();
-        lst.set_concretetype(Some(r_list.lowleveltype().clone()));
-        let cp = Variable::new();
-        cp.set_concretetype(Some((*CCHARP).clone()));
-        let count = Variable::new();
-        count.set_concretetype(Some(LowLevelType::Signed));
+        let lst = typed_var(r_list.lowleveltype().clone());
+        let cp = typed_var((*CCHARP).clone());
+        let count = typed_var(LowLevelType::Signed);
         let lst_h = Hlvalue::Variable(lst);
         let cp_h = Hlvalue::Variable(cp);
         let count_h = Hlvalue::Variable(count);
-        let result = Variable::new();
-        result.set_concretetype(Some(LowLevelType::Void));
+        let result = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "extend_with_charp",
             vec![lst_h.clone(), cp_h.clone(), count_h.clone()],
@@ -14031,19 +14021,13 @@ mod tests {
 
         // Minting the `ll_newlist` / `ll_setitem_fast` helpers derefs the
         // typer's annotator weak ref, so `ann` must outlive the call.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
 
-        let v_a = Variable::new();
-        v_a.set_concretetype(Some(LowLevelType::Signed));
-        let v_b = Variable::new();
-        v_b.set_concretetype(Some(LowLevelType::Signed));
+        let v_a = typed_var(LowLevelType::Signed);
+        let v_b = typed_var(LowLevelType::Signed);
         let v_a_h = Hlvalue::Variable(v_a);
         let v_b_h = Hlvalue::Variable(v_b);
         let result_var = Variable::new();
@@ -14097,20 +14081,14 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> = Arc::new(
             FixedSizeListRepr::new(&rtyper, r_int.clone()).expect("FixedSizeListRepr::new"),
         );
 
-        let v_a = Variable::new();
-        v_a.set_concretetype(Some(LowLevelType::Signed));
-        let v_b = Variable::new();
-        v_b.set_concretetype(Some(LowLevelType::Signed));
+        let v_a = typed_var(LowLevelType::Signed);
+        let v_b = typed_var(LowLevelType::Signed);
         let v_a_h = Hlvalue::Variable(v_a);
         let v_b_h = Hlvalue::Variable(v_b);
         let result_var = Variable::new();
@@ -14179,21 +14157,15 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
 
         // Upstream `v_count, v_item = hop.inputargs(Signed, r_list.item_repr)`
         // — arg 0 is the runtime count, arg 1 is the fill item.
-        let v_count = Variable::new();
-        v_count.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
+        let v_count = typed_var(LowLevelType::Signed);
+        let v_item = typed_var(LowLevelType::Signed);
         let v_count_h = Hlvalue::Variable(v_count);
         let v_item_h = Hlvalue::Variable(v_item);
         let result_var = Variable::new();
@@ -14262,22 +14234,15 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(list_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
@@ -14357,22 +14322,15 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(list_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
@@ -14423,30 +14381,21 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype.clone()));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
-        let v_src = Variable::new();
-        v_src.set_concretetype(Some(list_lltype));
+        let v_lst = typed_var(list_lltype.clone());
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
+        let v_src = typed_var(list_lltype);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
         let v_src_h = Hlvalue::Variable(v_src);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "setslice".to_string(),
             vec![
@@ -14554,31 +14503,22 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> = Arc::new(
             FixedSizeListRepr::new(&rtyper, r_int.clone()).expect("FixedSizeListRepr::new"),
         );
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype.clone()));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
-        let v_src = Variable::new();
-        v_src.set_concretetype(Some(list_lltype));
+        let v_lst = typed_var(list_lltype.clone());
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
+        let v_src = typed_var(list_lltype);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
         let v_src_h = Hlvalue::Variable(v_src);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "setslice".to_string(),
             vec![
@@ -14648,28 +14588,20 @@ mod tests {
         use crate::flowspace::model::{Constant, SpaceOperation};
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype.clone()));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_src = Variable::new();
-        v_src.set_concretetype(Some(list_lltype));
+        let v_lst = typed_var(list_lltype.clone());
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_src = typed_var(list_lltype);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
         let v_src_h = Hlvalue::Variable(v_src);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "setslice".to_string(),
             vec![
@@ -14718,20 +14650,14 @@ mod tests {
         use crate::flowspace::model::{Constant, SpaceOperation};
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(list_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         // stop is a constant None (the [start:] shape).
@@ -14802,11 +14728,7 @@ mod tests {
         use crate::flowspace::model::{Constant, SpaceOperation};
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         // Both the source and the result are FIXED lists: the receiver is a
         // never-resized `&[T]`-shaped list and the slice result is likewise
@@ -14816,10 +14738,8 @@ mod tests {
         );
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(list_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
@@ -14895,18 +14815,13 @@ mod tests {
             SomeValue::Integer(si)
         }
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
+        let v_lst = typed_var(list_lltype);
         let v_lst_h = Hlvalue::Variable(v_lst);
         // start = const 0, stop = const -1 (the [:-1] shape).
         let c_start = Hlvalue::Constant(Constant::new(ConstValue::Int(0)));
@@ -14987,153 +14902,137 @@ mod tests {
         }
     }
 
-    /// rlist.py:247-267 nonneg + checkidx=False branch on an UNMUTATED
-    /// `FixedSizeListRepr` — `basegetitem = ll_getitem_foldable_nonneg`
-    /// (rlist.py:258), so `getitem` lowers to a `direct_call` of the foldable
-    /// `ll_fixed_getitem_fast_foldable` (a single `getarrayitem_pure` on the
-    /// `Ptr(GcArray)` receiver), preceded by `hop.exception_cannot_occur()`.
+    /// `rlist.py` `rtype_getitem` / `rtype_setitem`: the helper follows the
+    /// layout, whether the index is known non-negative, and whether an
+    /// IndexError is caught (`dum_checkidx`). Only an unmutated fixed-size
+    /// list reads through the foldable helper.
     #[test]
-    fn fixed_size_list_getitem_nonneg_unmutated_emits_foldable_helper() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-
-        // A single shared repr instance: `convertvar` short-circuits on
-        // `std::ptr::eq` of the `&dyn Repr`, so `args_r[0]` and the `self`
-        // routed through `rtype_getitem` must be the same object.
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_idx)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ false,
-                /* resized */ false,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = list_repr
-            .rtype_getitem(&hop)
-            .unwrap_or_else(|err| panic!("list getitem nonneg unmutated: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "checkidx=False path must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
+    fn list_item_operations_call_the_helper_for_the_index_and_layout() {
+        struct Case {
+            opname: &'static str,
+            resized: bool,
+            mutated: bool,
+            nonneg: bool,
+            catches_index_error: bool,
+            helper: &'static str,
+        }
+        let case = |opname, helper| Case {
+            opname,
+            resized: false,
+            mutated: true,
+            nonneg: true,
+            catches_index_error: false,
+            helper,
         };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_fixed_getitem_fast_foldable"),
-            "unmutated list must select the foldable helper, got {dbg}"
-        );
-    }
+        for case in [
+            Case {
+                mutated: false,
+                ..case("getitem", "ll_fixed_getitem_fast_foldable")
+            },
+            case("getitem", "ll_fixed_getitem_fast"),
+            Case {
+                mutated: false,
+                nonneg: false,
+                ..case("getitem", "ll_fixed_getitem_foldable")
+            },
+            Case {
+                mutated: false,
+                catches_index_error: true,
+                ..case("getitem", "ll_fixed_getitem_nonneg_checked_foldable")
+            },
+            Case {
+                resized: true,
+                ..case("getitem", "ll_getitem_fast")
+            },
+            case("setitem", "ll_fixed_setitem_fast"),
+            Case {
+                nonneg: false,
+                ..case("setitem", "ll_fixed_setitem")
+            },
+            Case {
+                resized: true,
+                ..case("setitem", "ll_setitem_fast")
+            },
+        ] {
+            let (_ann, rtyper) = initialized_rtyper();
+            // `convertvar` compares repr instances, so the operation gets the
+            // list's own `item_repr`.
+            let (list_repr, item_repr): (Arc<dyn Repr>, Arc<dyn Repr>) = if case.resized {
+                let repr = ListRepr::new(&rtyper, signed_repr()).expect("ListRepr::new");
+                let item = repr.item_repr.clone();
+                (Arc::new(repr), item)
+            } else {
+                let repr =
+                    FixedSizeListRepr::new(&rtyper, signed_repr()).expect("FixedSizeListRepr::new");
+                let item = repr.item_repr.clone();
+                (Arc::new(repr), item)
+            };
+            let write = case.opname == "setitem";
+            let signed = || Hlvalue::Variable(typed_var(LowLevelType::Signed));
+            let integer = |nonneg| SomeValue::Integer(SomeInteger::new(nonneg, false));
+            let list = Hlvalue::Variable(typed_var(list_repr.lowleveltype().clone()));
+            let mut args = vec![list, signed()];
+            let mut annotations = vec![
+                SomeValue::List(SomeList::new(ListDef::new(
+                    None,
+                    integer(false),
+                    case.mutated,
+                    case.resized,
+                ))),
+                integer(case.nonneg),
+            ];
+            let mut reprs: Vec<Option<Arc<dyn Repr>>> =
+                vec![Some(list_repr.clone()), Some(signed_repr())];
+            let result = if write {
+                args.push(signed());
+                annotations.push(integer(false));
+                reprs.push(Some(item_repr));
+                LowLevelType::Void
+            } else {
+                LowLevelType::Signed
+            };
+            let llops = empty_llops(&rtyper);
+            let mut hop = operation(
+                &rtyper,
+                &llops,
+                case.opname,
+                args,
+                Hlvalue::Variable(typed_var(result)),
+            );
+            if case.catches_index_error {
+                let index_error = crate::flowspace::model::HOST_ENV
+                    .lookup_exception_class("IndexError")
+                    .expect("IndexError class");
+                hop.exceptionlinks.push(Rc::new(RefCell::new(Link::new(
+                    vec![],
+                    Some(Rc::new(RefCell::new(Block::new(vec![])))),
+                    Some(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                        index_error,
+                    )))),
+                ))));
+            }
+            hop.args_s.borrow_mut().extend(annotations);
+            hop.args_r.borrow_mut().extend(reprs);
 
-    /// rlist.py — a MUTATED `FixedSizeListRepr` (in-place setitem
-    /// without resize) keeps `basegetitem = ll_getitem_fast`, so `getitem`
-    /// lowers to the NON-foldable `ll_fixed_getitem_fast` (plain
-    /// `getarrayitem`), proving the foldable selection is gated on
-    /// `listitem.mutated`, not on the Fixed layout.
-    #[test]
-    fn fixed_size_list_getitem_nonneg_mutated_emits_nonfoldable_helper() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_idx)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ false,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = list_repr
-            .rtype_getitem(&hop)
-            .unwrap_or_else(|err| panic!("list getitem nonneg mutated: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_fixed_getitem_fast") && !dbg.contains("_foldable"),
-            "mutated list must select the non-foldable helper, got {dbg}"
-        );
+            let result = if write {
+                list_repr.rtype_setitem(&hop)
+            } else {
+                list_repr.rtype_getitem(&hop)
+            }
+            .unwrap_or_else(|err| panic!("{}: {err:?}", case.helper));
+            assert!(result.is_some(), "{}", case.helper);
+            assert!(
+                write || matches!(result, Some(Hlvalue::Variable(_))),
+                "{}",
+                case.helper
+            );
+            assert_eq!(only_call(&llops), case.helper);
+            assert!(
+                llops.borrow()._called_exception_is_here_or_cannot_occur,
+                "{} is called without exception_is_here() or exception_cannot_occur()",
+                case.helper
+            );
+        }
     }
 
     /// The foldable helper body [`build_ll_fixed_getitem_fast_foldable_helper_graph`]
@@ -15143,11 +15042,7 @@ mod tests {
     /// `getarrayitem`.
     #[test]
     fn fixed_getitem_fast_foldable_body_emits_getarrayitem_pure() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
             .expect("FixedSizeListRepr::new");
         let ptr = repr.lowleveltype().clone();
@@ -15218,549 +15113,90 @@ mod tests {
         );
     }
 
-    /// rlist.py:247-267 negative-index branch (`args_s[1].nonneg == false`,
-    /// no caught IndexError → `dum_nocheck` `ll_getitem`) — `getitem` lowers
-    /// to a `direct_call` of the neg-fix helper `ll_fixed_getitem` (not the
-    /// `_fast` helper), preceded by `hop.exception_cannot_occur()`.
+    /// The resized `ll_getitem_fast` / `ll_setitem_fast` helper bodies
+    /// (`lltypesystem/rlist.py` `ll_getitem_fast` / `ll_setitem_fast`)
+    /// assert `index < l.length` then read the `items` array out of the
+    /// header: `getfield(l, "length")` → `int_lt` → `debug_assert` →
+    /// `getfield(l, "items")` → `getarrayitem` / `setarrayitem`.
     #[test]
-    fn fixed_size_list_getitem_negative_index_emits_direct_call_to_ll_fixed_getitem() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_idx)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ false,
-                /* resized */ false,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ false, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = list_repr
-            .rtype_getitem(&hop)
-            .unwrap_or_else(|err| panic!("list getitem neg: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "checkidx=False path must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_fixed_getitem") && !dbg.contains("ll_fixed_getitem_fast"),
-            "expected the neg helper 'll_fixed_getitem' (not '_fast') in {dbg}"
-        );
-    }
-
-    /// rlist.py:247-267 checkidx branch (`hop.has_implicit_exception(
-    /// "IndexError")`, nonneg index → `ll_getitem_nonneg` with
-    /// `dum_checkidx`) — `getitem` lowers to a `direct_call` of the
-    /// bound-checking helper `ll_fixed_getitem_nonneg_checked`, preceded by
-    /// `hop.exception_is_here()`.
-    #[test]
-    fn fixed_size_list_getitem_checkidx_emits_direct_call_to_nonneg_checked() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        // A caught IndexError exitcase on this getitem.
-        let exitblock = std::rc::Rc::new(std::cell::RefCell::new(Block::new(vec![])));
-        let cls_index = crate::flowspace::model::HOST_ENV
-            .lookup_exception_class("IndexError")
-            .expect("IndexError class");
-        let link_index = std::rc::Rc::new(std::cell::RefCell::new(Link::new(
-            vec![],
-            Some(exitblock),
-            Some(Hlvalue::Constant(Constant::new(ConstValue::HostObject(
-                cls_index,
-            )))),
-        )));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_idx)],
-                Hlvalue::Variable(v_result),
-            ),
-            vec![link_index],
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ false,
-                /* resized */ false,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-        let result = list_repr
-            .rtype_getitem(&hop)
-            .unwrap_or_else(|err| panic!("list getitem checkidx: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "checkidx=True path must call hop.exception_is_here()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_fixed_getitem_nonneg_checked"),
-            "expected 'll_fixed_getitem_nonneg_checked' in {dbg}"
-        );
-    }
-
-    /// rlist.py nonneg + dum_nocheck branch — `setitem` on a
-    /// `FixedSizeListRepr` lowers to a `direct_call` of
-    /// `ll_fixed_setitem_fast` (a single `setarrayitem` on the
-    /// `Ptr(GcArray)` receiver), preceded by `hop.exception_is_here()`.
-    #[test]
-    fn fixed_size_list_setitem_nonneg_emits_direct_call_to_ll_fixed_setitem_fast() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        // The third inputarg converts to `item_repr`; `convertvar`
-        // short-circuits on `std::ptr::eq`, so `args_r[2]` must be the
-        // exact stored `item_repr` instance.
-        let item_repr = list_repr.item_repr.clone();
-
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "setitem".to_string(),
-                vec![
-                    Hlvalue::Variable(v_list),
-                    Hlvalue::Variable(v_idx),
-                    Hlvalue::Variable(v_item),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ false,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-            Some(item_repr),
-        ]);
-
-        let result = list_repr
-            .rtype_setitem(&hop)
-            .unwrap_or_else(|err| panic!("list setitem nonneg: {err:?}"));
-        assert!(result.is_some());
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_setitem must call hop.exception_is_here()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_fixed_setitem_fast"),
-            "expected 'll_fixed_setitem_fast' in {dbg}"
-        );
-    }
-
-    /// rlist.py:272-284 negative-index branch (`args_s[1].nonneg == false`,
-    /// no caught IndexError → `dum_nocheck` `ll_setitem`) — `setitem` lowers
-    /// to a `direct_call` of the neg-fix helper `ll_fixed_setitem` (not the
-    /// `_fast` helper), preceded by `hop.exception_is_here()`.
-    #[test]
-    fn fixed_size_list_setitem_negative_index_emits_direct_call_to_ll_fixed_setitem() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let item_repr = list_repr.item_repr.clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "setitem".to_string(),
-                vec![
-                    Hlvalue::Variable(v_list),
-                    Hlvalue::Variable(v_idx),
-                    Hlvalue::Variable(v_item),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ false,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ false, false)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-            Some(item_repr),
-        ]);
-
-        let result = list_repr
-            .rtype_setitem(&hop)
-            .unwrap_or_else(|err| panic!("list setitem neg: {err:?}"));
-        assert!(result.is_some());
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_setitem must call hop.exception_is_here()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_fixed_setitem") && !dbg.contains("ll_fixed_setitem_fast"),
-            "expected the neg helper 'll_fixed_setitem' (not '_fast') in {dbg}"
-        );
-    }
-
-    /// rlist.py:247-267 nonneg + checkidx=False branch — `getitem` on a
-    /// resized `ListRepr` lowers to a `direct_call` of `ll_getitem_fast`
-    /// (the resized helper, distinct from `FixedSizeListRepr`'s
-    /// `ll_fixed_getitem_fast`), preceded by `hop.exception_cannot_occur()`.
-    #[test]
-    fn resized_list_getitem_nonneg_emits_direct_call_to_ll_getitem_fast() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-
-        let list_repr: Arc<ListRepr> = Arc::new(
-            ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_idx)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ false,
-                /* resized */ true,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = list_repr
-            .rtype_getitem(&hop)
-            .unwrap_or_else(|err| panic!("resized list getitem nonneg: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "checkidx=False path must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_getitem_fast"),
-            "expected 'll_getitem_fast' in {dbg}"
-        );
-    }
-
-    /// rlist.py nonneg + dum_nocheck branch — `setitem` on a
-    /// resized `ListRepr` lowers to a `direct_call` of `ll_setitem_fast`
-    /// (the resized helper, distinct from `FixedSizeListRepr`'s
-    /// `ll_fixed_setitem_fast`), preceded by `hop.exception_is_here()`.
-    #[test]
-    fn resized_list_setitem_nonneg_emits_direct_call_to_ll_setitem_fast() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-
-        let list_repr: Arc<ListRepr> = Arc::new(
-            ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let item_repr = list_repr.item_repr.clone();
-
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "setitem".to_string(),
-                vec![
-                    Hlvalue::Variable(v_list),
-                    Hlvalue::Variable(v_idx),
-                    Hlvalue::Variable(v_item),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ true,
-            ))),
-            SomeValue::Integer(SomeInteger::new(/* nonneg */ true, false)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(list_repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-            Some(item_repr),
-        ]);
-
-        let result = list_repr
-            .rtype_setitem(&hop)
-            .unwrap_or_else(|err| panic!("resized list setitem nonneg: {err:?}"));
-        assert!(result.is_some());
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_setitem must call hop.exception_is_here()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_setitem_fast"),
-            "expected 'll_setitem_fast' in {dbg}"
-        );
-    }
-
-    /// The resized `ll_getitem_fast` helper body asserts
-    /// `index < l.length` (`lltypesystem/rlist.py` `ll_getitem_fast`)
-    /// then reads the `items` array out of the header:
-    /// `getfield(l, "length")` → `int_lt` → `debug_assert` →
-    /// `getfield(l, "items")` → `getarrayitem(items, index)`.
-    #[test]
-    fn build_ll_getitem_fast_helper_reads_items_then_getarrayitem() {
+    fn build_ll_getitem_and_setitem_fast_helpers_read_items_then_array_op() {
+        type Build = fn(&str, LowLevelType, LowLevelType) -> Result<PyGraph, TyperError>;
         let rtyper = fresh_rtyper();
         let repr = ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new");
-        let pygraph = build_ll_getitem_fast_helper_graph(
-            "ll_getitem_fast",
-            repr.lowleveltype().clone(),
-            LowLevelType::Signed,
-        )
-        .expect("build_ll_getitem_fast_helper_graph");
-        let graph = pygraph.graph.borrow();
-        let ops: Vec<_> = graph
-            .startblock
-            .borrow()
-            .operations
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert_eq!(
-            ops,
-            vec![
-                "getfield",
-                "int_lt",
-                "debug_assert",
-                "getfield",
-                "getarrayitem"
-            ]
-        );
+        let ptr = repr.lowleveltype().clone();
+        for (name, build, last) in [
+            (
+                "getitem",
+                build_ll_getitem_fast_helper_graph as Build,
+                "getarrayitem",
+            ),
+            (
+                "setitem",
+                build_ll_setitem_fast_helper_graph as Build,
+                "setarrayitem",
+            ),
+        ] {
+            let helper_name = format!("ll_{name}_fast");
+            let pygraph = build(&helper_name, ptr.clone(), LowLevelType::Signed)
+                .unwrap_or_else(|_| panic!("{name}: build_ll_{name}_fast_helper_graph"));
+            let graph = pygraph.graph.borrow();
+            let ops: Vec<_> = graph
+                .startblock
+                .borrow()
+                .operations
+                .iter()
+                .map(|op| op.opname.clone())
+                .collect();
+            assert_eq!(
+                ops,
+                vec![
+                    "getfield".to_string(),
+                    "int_lt".to_string(),
+                    "debug_assert".to_string(),
+                    "getfield".to_string(),
+                    last.to_string(),
+                ],
+                "{name}"
+            );
+        }
     }
 
-    /// The resized `ll_setitem_fast` helper body reads the `items` array
-    /// out of the `length`/`items` header struct before storing:
-    /// `getfield(l, "items")` → `setarrayitem(items, index, item)`.
-    #[test]
-    fn build_ll_setitem_fast_helper_reads_items_then_setarrayitem() {
-        let rtyper = fresh_rtyper();
-        let repr = ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new");
-        let pygraph = build_ll_setitem_fast_helper_graph(
-            "ll_setitem_fast",
-            repr.lowleveltype().clone(),
-            LowLevelType::Signed,
-        )
-        .expect("build_ll_setitem_fast_helper_graph");
-        let graph = pygraph.graph.borrow();
-        let ops: Vec<_> = graph
-            .startblock
-            .borrow()
-            .operations
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert_eq!(
-            ops,
-            vec![
-                "getfield",
-                "int_lt",
-                "debug_assert",
-                "getfield",
-                "setarrayitem"
-            ]
+    fn check_list_reverse(
+        name: &str,
+        resized: bool,
+        make_repr: impl FnOnce(&Rc<RPythonTyper>) -> Arc<dyn Repr>,
+    ) {
+        let (_ann, rtyper) = initialized_rtyper();
+        let list_repr = make_repr(&rtyper);
+        let list_lltype = list_repr.lowleveltype().clone();
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(list_lltype);
+        let v_result = typed_var(LowLevelType::Void);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "simple_call",
+            vec![Hlvalue::Variable(v_list)],
+            Hlvalue::Variable(v_result),
+        );
+        hop.args_s
+            .borrow_mut()
+            .extend([SomeValue::List(SomeList::new(ListDef::new(
+                None,
+                SomeValue::Integer(SomeInteger::new(false, false)),
+                /* mutated */ true,
+                resized,
+            )))]);
+        hop.args_r.borrow_mut().extend([Some(list_repr.clone())]);
+
+        let result = list_repr
+            .rtype_method("reverse", &hop)
+            .unwrap_or_else(|err| panic!("{name}: list reverse: {err:?}"));
+        assert!(result.is_some(), "{name}");
+        assert_eq!(only_call(&llops), "ll_reverse", "{name}");
+        assert!(
+            llops.borrow()._called_exception_is_here_or_cannot_occur,
+            "{name}"
         );
     }
 
@@ -15769,64 +15205,18 @@ mod tests {
     /// returns `None` (void), and the path calls
     /// `hop.exception_cannot_occur()`.
     #[test]
-    fn fixed_size_list_reverse_emits_direct_call_to_ll_reverse() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
-                vec![Hlvalue::Variable(v_list)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s
-            .borrow_mut()
-            .extend([SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ false,
-            )))]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(list_repr.clone() as Arc<dyn Repr>)]);
-
-        let result = list_repr
-            .rtype_method("reverse", &hop)
-            .unwrap_or_else(|err| panic!("list reverse: {err:?}"));
-        assert!(result.is_some());
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_method_reverse must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(dbg.contains("ll_reverse"), "expected 'll_reverse' in {dbg}");
+    fn list_reverse_emits_direct_call_to_ll_reverse() {
+        check_list_reverse("fixed", false, |rtyper| {
+            Arc::new(
+                FixedSizeListRepr::new(rtyper, signed_repr() as Arc<dyn Repr>)
+                    .expect("FixedSizeListRepr::new"),
+            ) as Arc<dyn Repr>
+        });
+        check_list_reverse("resized", true, |rtyper| {
+            // ListRepr inherits reverse from the common base (`rlist.py`).
+            Arc::new(ListRepr::new(rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"))
+                as Arc<dyn Repr>
+        });
     }
 
     /// An unknown method name surfaces a `TyperError` so the subject stays
@@ -15838,14 +15228,9 @@ mod tests {
             FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
                 .expect("FixedSizeListRepr::new"),
         );
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_repr.lowleveltype().clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(list_repr.lowleveltype().clone());
+        let v_result = typed_var(LowLevelType::Void);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -15925,70 +15310,6 @@ mod tests {
             ]),
             "expected the read-both-before-write swap body, got {block_op_seqs:?}"
         );
-    }
-
-    /// The resized [`ListRepr`] inherits `reverse` from the common base
-    /// (`rlist.py:138-143`); it rtypes through `rtype_method("reverse")` to a
-    /// `direct_call(ll_reverse, v_lst)` just like `FixedSizeListRepr`, and the
-    /// path calls `hop.exception_cannot_occur()`.
-    #[test]
-    fn resized_list_reverse_emits_direct_call_to_ll_reverse() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let list_repr: Arc<ListRepr> = Arc::new(
-            ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
-                vec![Hlvalue::Variable(v_list)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s
-            .borrow_mut()
-            .extend([SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ true,
-            )))]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(list_repr.clone() as Arc<dyn Repr>)]);
-
-        let result = list_repr
-            .rtype_method("reverse", &hop)
-            .unwrap_or_else(|err| panic!("resized list reverse: {err:?}"));
-        assert!(result.is_some());
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_method_reverse must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(dbg.contains("ll_reverse"), "expected 'll_reverse' in {dbg}");
     }
 
     /// The resized `ll_reverse` is the same four-block swap loop as the
@@ -16092,11 +15413,7 @@ mod tests {
         // Keep `ann` alive for the duration: building the inner
         // `ll_*_getitem_fast` sub-helper annotates it through the typer's
         // weak annotator reference.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
             .expect("FixedSizeListRepr::new");
         let pygraph = build_ll_list_getitem_checked_helper_graph(
@@ -16146,11 +15463,7 @@ mod tests {
     #[test]
     fn build_ll_list_setitem_checked_helper_resized_reads_length_via_getfield() {
         // Keep `ann` alive (see the getitem-checked test above).
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new");
         let pygraph = build_ll_list_setitem_checked_helper_graph(
             &rtyper,
@@ -16525,11 +15838,7 @@ mod tests {
     /// v_lst)` (`rmodel.py` + `rlist.py:439-442`).  allow-line-citation
     #[test]
     fn fixed_size_list_iter_emits_direct_call_to_ll_listiter() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let list_repr: Arc<FixedSizeListRepr> = Arc::new(
             FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
@@ -16547,25 +15856,16 @@ mod tests {
         .lowleveltype()
         .clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(iter_lltype));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "iter".to_string(),
-                vec![Hlvalue::Variable(v_list)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(list_lltype);
+        let v_result = typed_var(iter_lltype);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "iter",
+            vec![Hlvalue::Variable(v_list)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s
             .borrow_mut()
             .push(SomeValue::List(SomeList::new(ListDef::new(
@@ -16582,17 +15882,7 @@ mod tests {
             .rtype_iter(&hop)
             .unwrap_or_else(|err| panic!("list iter: {err:?}"));
         assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_listiter"),
-            "expected 'll_listiter' in {dbg}"
-        );
+        assert_eq!(only_call(&llops), "ll_listiter");
     }
 
     /// `ll_listnext` over a fixed list: startblock bounds-checks via
@@ -16790,11 +16080,7 @@ mod tests {
     /// `StopIteration` (`rlist.py`).
     #[test]
     fn list_iterator_next_emits_direct_call_to_ll_listnext() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let list_repr = FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
             .expect("FixedSizeListRepr::new");
@@ -16810,25 +16096,16 @@ mod tests {
         );
         let iter_lltype = iter_repr.lowleveltype().clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_iter = Variable::new();
-        v_iter.set_concretetype(Some(iter_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "next".to_string(),
-                vec![Hlvalue::Variable(v_iter)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_iter = typed_var(iter_lltype);
+        let v_result = typed_var(LowLevelType::Signed);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "next",
+            vec![Hlvalue::Variable(v_iter)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s.borrow_mut().push(SomeValue::Iterator(
             crate::annotator::model::SomeIterator::new(
                 SomeValue::List(SomeList::new(ListDef::new(
@@ -16848,21 +16125,8 @@ mod tests {
             .rtype_next(&hop)
             .unwrap_or_else(|err| panic!("list next: {err:?}"));
         assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_next must call hop.exception_is_here()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_listnext"),
-            "expected 'll_listnext' in {dbg}"
-        );
+        assert_eq!(only_call(&llops), "ll_listnext");
+        assert!(llops.borrow()._called_exception_is_here_or_cannot_occur);
     }
 
     /// BFS the CFG from `start`, returning `(block_count, all_opnames)`.
@@ -17111,19 +16375,13 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
 
-        let v_count = Variable::new();
-        v_count.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
+        let v_count = typed_var(LowLevelType::Signed);
+        let v_item = typed_var(LowLevelType::Signed);
         let v_count_h = Hlvalue::Variable(v_count);
         let v_item_h = Hlvalue::Variable(v_item);
         let result_var = Variable::new();
@@ -17198,20 +16456,14 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> = Arc::new(
             FixedSizeListRepr::new(&rtyper, r_int.clone()).expect("FixedSizeListRepr::new"),
         );
 
-        let v_count = Variable::new();
-        v_count.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
+        let v_count = typed_var(LowLevelType::Signed);
+        let v_item = typed_var(LowLevelType::Signed);
         let v_count_h = Hlvalue::Variable(v_count);
         let v_item_h = Hlvalue::Variable(v_item);
         let result_var = Variable::new();
@@ -17614,11 +16866,7 @@ mod tests {
 
     #[test]
     fn ll_listeq_null_checks_before_length() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = FixedSizeListRepr::new(&rtyper, r_int).expect("FixedSizeListRepr");
         let ptr = repr.lowleveltype().clone();
@@ -17659,11 +16907,7 @@ mod tests {
 
     #[test]
     fn ll_listeq_unsigned_items_use_uint_eq() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_uint: Arc<dyn Repr> =
             Arc::new(IntegerRepr::new(LowLevelType::Unsigned, Some("uint_")));
         let repr = FixedSizeListRepr::new(&rtyper, r_uint).expect("FixedSizeListRepr");
@@ -18085,11 +17329,7 @@ mod tests {
     /// at `_ll_list_resize_hint_really` (the wrapper after decoration).
     #[test]
     fn build_ll_list_resize_ge_mints_look_inside_iff_family() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = ListRepr::new(&rtyper, r_int).expect("ListRepr::new");
         let ptr = repr.lowleveltype().clone();
@@ -18186,11 +17426,7 @@ mod tests {
     /// `_ll_list_resize_hint_really` calls `rgc.ll_arraycopy(items, newitems, 0, 0, p)`.
     #[test]
     fn ll_list_resize_hint_really_arraycopy_is_five_arg_with_zero_starts() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = ListRepr::new(&rtyper, r_int).expect("ListRepr::new");
         let ptr = repr.lowleveltype().clone();
@@ -18286,11 +17522,7 @@ mod tests {
     /// `direct_call(_ll_list_resize_le, l, start)` with no `setitem_fast`.
     #[test]
     fn ll_listdelslice_startonly_char_skips_nulling() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let ptr = resized_list_lltype();
         let item = LowLevelType::Char;
         let arraycopy = mint_ll_arraycopy(&rtyper, item.clone()).expect("ll_arraycopy");
@@ -18365,11 +17597,7 @@ mod tests {
     /// `_ll_list_resize_le`.
     #[test]
     fn ll_listdelslice_startonly_ptr_nulls_then_resize_le() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let ptr = resized_list_lltype();
         let item_ll = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
         assert!(
@@ -18467,11 +17695,7 @@ mod tests {
     /// then `_ll_list_resize_le` with no `setitem_fast`.
     #[test]
     fn ll_listdelslice_startstop_char_skips_nulling() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let ptr = resized_list_lltype();
         let item = LowLevelType::Char;
         let items_ptr = items_array_ptr_lltype(&item);
@@ -18580,11 +17804,7 @@ mod tests {
     /// Ptr items: startstop nulls from `length - 1` down to `newlength`.
     #[test]
     fn ll_listdelslice_startstop_ptr_nulls_then_resize_le() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let ptr = resized_list_lltype();
         let item_ll = crate::translator::rtyper::lltypesystem::lltype::GCREF.clone();
         let items_ptr = items_array_ptr_lltype(&item_ll);
@@ -18697,25 +17917,18 @@ mod tests {
         use crate::flowspace::model::{Constant, SpaceOperation};
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(list_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "delslice".to_string(),
             vec![v_lst_h.clone(), v_start_h.clone(), c_stop.clone()],
@@ -18832,27 +18045,19 @@ mod tests {
         use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let r_list: Arc<dyn Repr> =
             Arc::new(ListRepr::new(&rtyper, r_int.clone()).expect("ListRepr::new"));
         let list_lltype = r_list.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(list_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(list_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "delslice".to_string(),
             vec![v_lst_h.clone(), v_start_h.clone(), v_stop_h.clone()],
@@ -18976,11 +18181,7 @@ mod tests {
             "delslice marks the ListDef resized"
         );
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_list = rtyper.getrepr(&s).expect("getrepr Vec<u8> after resize");
         assert_eq!(
             r_list.class_name(),
@@ -18989,15 +18190,12 @@ mod tests {
         );
 
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(r_list.lowleveltype().clone()));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(r_list.lowleveltype().clone());
+        let v_start = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "delslice".to_string(),
             vec![v_lst_h.clone(), v_start_h.clone(), c_stop.clone()],
@@ -19078,37 +18276,23 @@ mod tests {
     /// `_ll_list_resize_ge`.
     #[test]
     fn resized_list_append_emits_direct_call_to_ll_append() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let list_repr: Arc<ListRepr> = Arc::new(
             ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
         );
         let list_lltype = list_repr.lowleveltype().clone();
         let item_repr = list_repr.item_repr.clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
-                vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_item)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(list_lltype);
+        let v_item = typed_var(LowLevelType::Signed);
+        let v_result = typed_var(LowLevelType::Void);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "simple_call",
+            vec![Hlvalue::Variable(v_list), Hlvalue::Variable(v_item)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s.borrow_mut().extend([
             SomeValue::List(SomeList::new(ListDef::new(
                 None,
@@ -19129,11 +18313,7 @@ mod tests {
         let ops = llops.borrow();
         assert_eq!(ops.ops.len(), 1);
         assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(dbg.contains("ll_append"), "expected 'll_append' in {dbg}");
+        assert_eq!(called_function(&ops.ops[0]), "ll_append");
         let graphs = ann.translator.graphs.borrow().clone();
         let names: Vec<String> = graphs.iter().map(|g| g.borrow().name.clone()).collect();
         for expected in [
@@ -19233,84 +18413,63 @@ mod tests {
         .expect("build_ll_pop_default_helper_graph")
     }
 
-    /// rlist.py `ll_pop_default` with `func is dum_checkidx`: empty list
-    /// raises IndexError; the live path calls `ll_getitem_fast` and
+    /// rlist.py `ll_pop_default`: `dum_checkidx` raises IndexError on an
+    /// empty list; `dum_nocheck` does not. Both call `ll_getitem_fast` and
     /// `_ll_list_resize_le`.
     #[test]
-    fn build_ll_pop_default_checked_raises_indexerror_on_empty() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let helper = mint_ll_pop_default_for_test(
-            &rtyper,
-            resized_list_lltype(),
-            LowLevelType::Signed,
-            /* checkidx */ true,
-        );
-        assert_eq!(helper.func.name, "ll_pop_default");
-        assert_eq!(
-            count_links_to_exceptblock(&helper),
-            1,
-            "checked ll_pop_default raises IndexError when length == 0"
-        );
-        let inner = helper.graph.borrow();
-        let callees = direct_call_callees(&inner);
-        assert!(
-            callees.iter().any(|(_, name)| name == "ll_getitem_fast"),
-            "checked ll_pop_default must call ll_getitem_fast, got {callees:?}"
-        );
-        assert!(
-            callees.iter().any(|(_, name)| name == "_ll_list_resize_le"),
-            "checked ll_pop_default must call _ll_list_resize_le, got {callees:?}"
-        );
-        let _keep = ann;
-    }
-
-    /// rlist.py `ll_pop_default` with `func is dum_nocheck`: no IndexError
-    /// raise, still calls `ll_getitem_fast` and `_ll_list_resize_le`.
-    #[test]
-    fn build_ll_pop_default_nocheck_has_no_indexerror_raise() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let helper = mint_ll_pop_default_for_test(
-            &rtyper,
-            resized_list_lltype(),
-            LowLevelType::Signed,
-            /* checkidx */ false,
-        );
-        assert_eq!(helper.func.name, "ll_pop_default_nocheck");
-        assert_eq!(
-            count_links_to_exceptblock(&helper),
-            0,
-            "nocheck ll_pop_default must not raise IndexError"
-        );
-        let inner = helper.graph.borrow();
-        let callees = direct_call_callees(&inner);
-        assert!(
-            callees.iter().any(|(_, name)| name == "ll_getitem_fast"),
-            "nocheck ll_pop_default must call ll_getitem_fast, got {callees:?}"
-        );
-        assert!(
-            callees.iter().any(|(_, name)| name == "_ll_list_resize_le"),
-            "nocheck ll_pop_default must call _ll_list_resize_le, got {callees:?}"
-        );
-        let _keep = ann;
+    fn build_ll_pop_default_checkidx_controls_indexerror_on_empty() {
+        for (name, checkidx, helper_name, excepts, except_msg) in [
+            (
+                "checked",
+                true,
+                "ll_pop_default",
+                1usize,
+                "checked ll_pop_default raises IndexError when length == 0",
+            ),
+            (
+                "nocheck",
+                false,
+                "ll_pop_default_nocheck",
+                0,
+                "nocheck ll_pop_default must not raise IndexError",
+            ),
+        ] {
+            let (ann, rtyper) = initialized_rtyper();
+            let helper = mint_ll_pop_default_for_test(
+                &rtyper,
+                resized_list_lltype(),
+                LowLevelType::Signed,
+                checkidx,
+            );
+            assert_eq!(helper.func.name, helper_name, "{name}");
+            assert_eq!(
+                count_links_to_exceptblock(&helper),
+                excepts,
+                "{name}: {except_msg}"
+            );
+            let inner = helper.graph.borrow();
+            let callees = direct_call_callees(&inner);
+            assert!(
+                callees
+                    .iter()
+                    .any(|(_, callee)| callee == "ll_getitem_fast"),
+                "{name}: {helper_name} must call ll_getitem_fast, got {callees:?}"
+            );
+            assert!(
+                callees
+                    .iter()
+                    .any(|(_, callee)| callee == "_ll_list_resize_le"),
+                "{name}: {helper_name} must call _ll_list_resize_le, got {callees:?}"
+            );
+            let _keep = ann;
+        }
     }
 
     /// `ll_null_item` is a nullptr for Ptr items (`rlist.py`): write it
     /// through `ll_setitem_fast`. Signed items skip that store.
     #[test]
     fn build_ll_pop_default_nulls_ptr_items_not_signed() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let ptr = resized_list_lltype();
         let signed = mint_ll_pop_default_for_test(
             &rtyper,
@@ -19348,23 +18507,14 @@ mod tests {
     /// and recasts the item result.
     #[test]
     fn resized_list_pop_default_emits_direct_call_to_ll_pop_default() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let list_repr: Arc<ListRepr> = Arc::new(
             ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
         );
         let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(list_lltype);
+        let v_result = typed_var(LowLevelType::Signed);
         let exitblock = std::rc::Rc::new(std::cell::RefCell::new(Block::new(vec![])));
         let cls_index = crate::flowspace::model::HOST_ENV
             .lookup_exception_class("IndexError")
@@ -19410,14 +18560,7 @@ mod tests {
             ops._called_exception_is_here_or_cannot_occur,
             "rtype_method_pop must call hop.exception_is_here()"
         );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_pop_default") && !dbg.contains("ll_pop_default_nocheck"),
-            "expected checked 'll_pop_default' in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), "ll_pop_default");
         let graphs = ann.translator.graphs.borrow().clone();
         let names: Vec<String> = graphs.iter().map(|g| g.borrow().name.clone()).collect();
         for expected in [
@@ -19438,25 +18581,15 @@ mod tests {
     /// (`ll_pop_zero` / `ll_pop_nonneg` / `ll_pop`).
     #[test]
     fn resized_list_pop_with_index_is_deferred() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let list_repr: Arc<ListRepr> = Arc::new(
             ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
         );
         let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(list_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(list_lltype);
+        let v_idx = typed_var(LowLevelType::Signed);
+        let v_result = typed_var(LowLevelType::Signed);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -19497,11 +18630,7 @@ mod tests {
     /// the OverflowError exit raises MemoryError.
     #[test]
     fn ll_extend_ovfcheck_is_int_add_ovf_on_last_exception() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = ListRepr::new(&rtyper, r_int).expect("ListRepr::new");
         let ptr = repr.lowleveltype().clone();
@@ -19723,11 +18852,7 @@ mod tests {
         assert_eq!(copy.func._jit_look_inside_, Some(false));
         drop(copy_start);
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let before = ann.translator.graphs.borrow().len();
         let items = [
             LowLevelType::Signed,
@@ -19929,11 +19054,7 @@ mod tests {
         assert_eq!(result.concretetype().as_ref(), Some(&header));
         drop(start);
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let equal = ll_vec_copy_from_fixed_list_helper(&rtyper, &*GCREF).expect("equal GCREF");
         let into = ll_vec_copy_from_fixed_list_into(&rtyper, &*GCREF, &header).expect("into");
         assert_eq!(equal.name, into.name);

@@ -2817,37 +2817,26 @@ mod tests {
         assert!(argtuple.is_empty());
     }
 
+    /// `support.py` `parse_oopspec` `argname2index` resolves spec identifiers
+    /// to Index slots, including when the spec lists them in a different order
+    /// than the callee declares them.
     #[test]
-    fn parse_oopspec_resolves_positional_identifiers_to_index_slots() {
-        // `support.py argname2index = dict(zip(argnames, [Index(n) for n in
-        // range(nb_args)])); argtuple = eval(args, argname2index)` — the
-        // dominant case where the spec's identifiers match the callee's
-        // parameter names in order.
-        let (name, argtuple) = super::parse_oopspec("int.py_mod(x, y)", &["x", "y"]);
-        assert_eq!(name, "int.py_mod");
-        assert_eq!(
-            argtuple,
-            vec![
-                super::NormalizeSlot::Index(0),
-                super::NormalizeSlot::Index(1)
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_oopspec_permutes_args_when_identifier_order_differs() {
-        // `support.py:713-714` — if the spec lists identifiers in a
-        // different order than the callee declares them, the eval
-        // result is a permuted Index sequence.
-        let (name, argtuple) = super::parse_oopspec("foo(y, x)", &["x", "y"]);
-        assert_eq!(name, "foo");
-        assert_eq!(
-            argtuple,
-            vec![
-                super::NormalizeSlot::Index(1),
-                super::NormalizeSlot::Index(0)
-            ]
-        );
+    fn parse_oopspec_resolves_identifiers_to_index_slots() {
+        for (spec, argnames, expected_name, slots) in [
+            ("int.py_mod(x, y)", ["x", "y"], "int.py_mod", [0usize, 1]),
+            ("foo(y, x)", ["x", "y"], "foo", [1, 0]),
+        ] {
+            let (name, argtuple) = super::parse_oopspec(spec, &argnames);
+            assert_eq!(name, expected_name, "{spec}");
+            assert_eq!(
+                argtuple,
+                vec![
+                    super::NormalizeSlot::Index(slots[0]),
+                    super::NormalizeSlot::Index(slots[1]),
+                ],
+                "{spec}"
+            );
+        }
     }
 
     #[test]
@@ -3271,71 +3260,46 @@ mod tests {
     }
 
     #[test]
-    fn seed_split_portal_keeps_signed_first_green() {
+    fn seed_split_portal_types_the_first_green() {
         use crate::model::Link;
 
-        let mut graph = FunctionGraph::new("list_extend_portal_portal");
-        let strategy = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let prefix = graph.startblock;
-        graph.block_mut(prefix).operations.push(SpaceOperation {
-            result: Some(strategy.clone()),
-            kind: OpKind::ConstInt(1),
-        });
+        for (name, const_val, expected) in [
+            ("signed", 1i64, ValueType::Int),
+            ("unsigned", 0, ValueType::Unsigned), // interp_jit.py next_instr = r_uint(self.last_instr)
+        ] {
+            let (graph_name, formal) = if name == "signed" {
+                ("list_extend_portal_portal", "strategy_type")
+            } else {
+                ("eval_loop_jit_portal", "next_instr")
+            };
+            let mut graph = FunctionGraph::new(graph_name);
+            let v = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let prefix = graph.startblock;
+            graph.block_mut(prefix).operations.push(SpaceOperation {
+                result: Some(v.clone()),
+                kind: OpKind::ConstInt(const_val),
+            });
 
-        let start = graph.create_block();
-        let strategy2 = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        graph.block_mut(start).inputargs = vec![strategy2];
-        let to_start = Link::from_variables(&graph, vec![strategy], start, None);
-        graph.recloseblock(prefix, vec![to_start]);
+            let start = graph.create_block();
+            let v2 = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            graph.block_mut(start).inputargs = vec![v2];
+            let to_start = Link::from_variables(&graph, vec![v], start, None);
+            graph.recloseblock(prefix, vec![to_start]);
 
-        seed_split_portal_input_ops(
-            &mut graph,
-            start,
-            &["strategy_type".into()],
-            &[Type::Int],
-            &[],
-            &[],
-            &[],
-        );
-        let OpKind::Input { ty, .. } = &graph.block(start).operations[0].kind else {
-            panic!("first formal must be a seeded Input");
-        };
-        assert_eq!(ty, &ValueType::Int);
-    }
-
-    #[test]
-    fn seed_split_portal_types_next_instr_unsigned() {
-        use crate::model::Link;
-
-        // `interp_jit.py` `next_instr = r_uint(self.last_instr)`. The JIT
-        // bank is Int; the portal startblock is Unsigned.
-        let mut graph = FunctionGraph::new("eval_loop_jit_portal");
-        let next_instr = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let prefix = graph.startblock;
-        graph.block_mut(prefix).operations.push(SpaceOperation {
-            result: Some(next_instr.clone()),
-            kind: OpKind::ConstInt(0),
-        });
-
-        let start = graph.create_block();
-        let next2 = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        graph.block_mut(start).inputargs = vec![next2];
-        let to_start = Link::from_variables(&graph, vec![next_instr], start, None);
-        graph.recloseblock(prefix, vec![to_start]);
-
-        seed_split_portal_input_ops(
-            &mut graph,
-            start,
-            &["next_instr".into()],
-            &[Type::Int],
-            &[],
-            &[],
-            &[],
-        );
-        let OpKind::Input { ty, .. } = &graph.block(start).operations[0].kind else {
-            panic!("first formal must be a seeded Input");
-        };
-        assert_eq!(ty, &ValueType::Unsigned);
+            seed_split_portal_input_ops(
+                &mut graph,
+                start,
+                &[formal.into()],
+                &[Type::Int],
+                &[],
+                &[],
+                &[],
+            );
+            let OpKind::Input { ty, .. } = &graph.block(start).operations[0].kind else {
+                panic!("{name}: first formal must be a seeded Input");
+            };
+            assert_eq!(ty, &expected, "{name}");
+        }
     }
 
     fn rewrite_jit_merge_point_portal_fixture(unsigned_result: bool) -> FunctionGraph {
@@ -3359,42 +3323,15 @@ mod tests {
         let mut graph = FunctionGraph::new("tuple_hash_portal").with_return_type(return_token);
         let start = graph.startblock;
         let acc = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "acc".into(),
-                    ty: result_vt,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("acc", result_vt), true)
             .unwrap();
         acc.set_concretetype(Some(result_ll.clone()));
         let i = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: index_vt.clone(),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("i", index_vt.clone()), true)
             .unwrap();
         i.set_concretetype(Some(index_ll.clone()));
         let len = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "len".into(),
-                    ty: index_vt,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("len", index_vt), true)
             .unwrap();
         len.set_concretetype(Some(index_ll));
         graph.block_mut(start).inputargs = vec![acc.clone(), i.clone(), len.clone()];
@@ -3446,26 +3383,34 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_jit_merge_point_keeps_unsigned_portal_result() {
-        let mut graph = rewrite_jit_merge_point_portal_fixture(true);
-        let roots = ["PyPyJitDriver".to_string()];
-        rewrite_jit_merge_point(
-            &mut graph,
-            &CallPath::from_segments(["portal_runner"]),
-            0,
-            3,
-            &roots,
-        );
-        let call = injected_portal_runner_call(&graph);
-        let OpKind::Call { result_ty, .. } = &call.kind else {
-            panic!("injected op must be a Call");
-        };
-        assert_eq!(result_ty, &ValueType::Unsigned);
-        assert_eq!(
-            call.result.as_ref().and_then(Variable::concretetype),
-            Some(LowLevelType::Unsigned)
-        );
-        crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
+    fn rewrite_jit_merge_point_keeps_portal_result_kind() {
+        for (name, unsigned) in [("unsigned", true), ("signed", false)] {
+            let (expected_ty, expected_ll) = if unsigned {
+                (ValueType::Unsigned, LowLevelType::Unsigned)
+            } else {
+                (ValueType::Int, LowLevelType::Signed)
+            };
+            let mut graph = rewrite_jit_merge_point_portal_fixture(unsigned);
+            let roots = ["PyPyJitDriver".to_string()];
+            rewrite_jit_merge_point(
+                &mut graph,
+                &CallPath::from_segments(["portal_runner"]),
+                0,
+                3,
+                &roots,
+            );
+            let call = injected_portal_runner_call(&graph);
+            let OpKind::Call { result_ty, .. } = &call.kind else {
+                panic!("{name}: injected op must be a Call");
+            };
+            assert_eq!(result_ty, &expected_ty, "{name}");
+            assert_eq!(
+                call.result.as_ref().and_then(Variable::concretetype),
+                Some(expected_ll),
+                "{name}"
+            );
+            crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
+        }
     }
 
     #[test]
@@ -3487,29 +3432,6 @@ mod tests {
         assert_eq!(
             call.result.as_ref().and_then(Variable::concretetype),
             Some(LowLevelType::Unsigned),
-        );
-        crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
-    }
-
-    #[test]
-    fn rewrite_jit_merge_point_keeps_signed_portal_result() {
-        let mut graph = rewrite_jit_merge_point_portal_fixture(false);
-        let roots = ["PyPyJitDriver".to_string()];
-        rewrite_jit_merge_point(
-            &mut graph,
-            &CallPath::from_segments(["portal_runner"]),
-            0,
-            3,
-            &roots,
-        );
-        let call = injected_portal_runner_call(&graph);
-        let OpKind::Call { result_ty, .. } = &call.kind else {
-            panic!("injected op must be a Call");
-        };
-        assert_eq!(result_ty, &ValueType::Int);
-        assert_eq!(
-            call.result.as_ref().and_then(Variable::concretetype),
-            Some(LowLevelType::Signed)
         );
         crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(&graph, None);
     }

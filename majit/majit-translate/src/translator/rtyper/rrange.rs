@@ -2965,6 +2965,9 @@ pub(crate) fn build_ll_rangenext_updown_helper_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::{
+        called_function, empty_llops, initialized_rtyper, operation, typed_var,
+    };
     use std::sync::Arc;
 
     use crate::translator::rtyper::pairtype::ReprClassId;
@@ -3072,45 +3075,28 @@ mod tests {
     /// the constant step appended as the trailing arg.
     #[test]
     fn rangerepr_getitem_nonneg_const_step_emits_direct_call_to_ll_rangeitem_nonneg() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::listdef::ListDef;
         use crate::annotator::model::{SomeInteger, SomeList, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::rint::signed_repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
 
         // step == 2 (constant step != 1) — the formula handles any step.
         let range_repr: Arc<AbstractRangeRepr> =
             Arc::new(AbstractRangeRepr::new(2).expect("AbstractRangeRepr::new(2)"));
         let range_lltype = range_repr.lowleveltype().clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_rng = Variable::new();
-        v_rng.set_concretetype(Some(range_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_rng), Hlvalue::Variable(v_idx)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_rng = typed_var(range_lltype);
+        let v_idx = typed_var(LowLevelType::Signed);
+        let v_result = typed_var(LowLevelType::Signed);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "getitem",
+            vec![Hlvalue::Variable(v_rng), Hlvalue::Variable(v_idx)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         // args_s[0] (the range sequence) is not inspected by rtype_getitem
         // (only args_s[1].nonneg); a generic SomeList stands in.
         hop.args_s.borrow_mut().extend([
@@ -3141,14 +3127,7 @@ mod tests {
             panic!("expected Constant step as last direct_call arg");
         };
         assert!(matches!(cstep.value, ConstValue::Int(2)));
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_rangeitem_nonneg"),
-            "expected 'll_rangeitem_nonneg' in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), "ll_rangeitem_nonneg");
     }
 
     /// rrange.py:22-30 — `len()` on a constant-step `range` with `step !=
@@ -3156,40 +3135,23 @@ mod tests {
     /// constant step baked as the trailing arg.
     #[test]
     fn rangerepr_len_const_step_emits_direct_call_to_ll_rangelen() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
-
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
 
         // step == 2 (constant step != 1) → general ll_rangelen.
         let range_repr: Arc<AbstractRangeRepr> =
             Arc::new(AbstractRangeRepr::new(2).expect("AbstractRangeRepr::new(2)"));
         let range_lltype = range_repr.lowleveltype().clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_rng = Variable::new();
-        v_rng.set_concretetype(Some(range_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "len".to_string(),
-                vec![Hlvalue::Variable(v_rng)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_rng = typed_var(range_lltype);
+        let v_result = typed_var(LowLevelType::Signed);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "len",
+            vec![Hlvalue::Variable(v_rng)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s
             .borrow_mut()
             .push(crate::annotator::model::SomeValue::Impossible);
@@ -3210,14 +3172,7 @@ mod tests {
             panic!("expected Constant step as last direct_call arg");
         };
         assert!(matches!(cstep.value, ConstValue::Int(2)));
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_rangelen"),
-            "expected 'll_rangelen' in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), "ll_rangelen");
     }
 
     /// rrange.py — `len()` on a variable-step `RANGEST` reads the
@@ -3226,40 +3181,23 @@ mod tests {
     /// result variable, not a baked constant.
     #[test]
     fn rangerepr_len_variable_step_reads_getstep_then_ll_rangelen() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
-
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
 
         // step == 0 (variable) → RANGEST; _getstep reads iter.step.
         let range_repr: Arc<AbstractRangeRepr> =
             Arc::new(AbstractRangeRepr::new(0).expect("AbstractRangeRepr::new(0)"));
         let range_lltype = range_repr.lowleveltype().clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_rng = Variable::new();
-        v_rng.set_concretetype(Some(range_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "len".to_string(),
-                vec![Hlvalue::Variable(v_rng)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_rng = typed_var(range_lltype);
+        let v_result = typed_var(LowLevelType::Signed);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "len",
+            vec![Hlvalue::Variable(v_rng)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s
             .borrow_mut()
             .push(crate::annotator::model::SomeValue::Impossible);
@@ -3279,44 +3217,26 @@ mod tests {
         // direct_call args: funcptr, v_rng, v_step (the getfield result).
         assert_eq!(ops.ops[1].args.len(), 3);
         assert!(matches!(ops.ops[1].args[2], Hlvalue::Variable(_)));
-        let Hlvalue::Constant(c) = &ops.ops[1].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_rangelen"),
-            "expected 'll_rangelen' in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[1]), "ll_rangelen");
     }
 
     /// Drive `rtype_getitem` for a given `(implicit IndexError, nonneg)` and
     /// return the funcptr-`Constant` debug string of the emitted `direct_call`.
     fn getitem_helper_name_for(checkidx: bool, nonneg: bool) -> String {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::listdef::ListDef;
         use crate::annotator::model::{SomeInteger, SomeList, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use crate::translator::rtyper::rint::signed_repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let range_repr: Arc<AbstractRangeRepr> =
             Arc::new(AbstractRangeRepr::new(1).expect("AbstractRangeRepr::new(1)"));
         let range_lltype = range_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_rng = Variable::new();
-        v_rng.set_concretetype(Some(range_lltype));
-        let v_idx = Variable::new();
-        v_idx.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
+        let llops = empty_llops(&rtyper);
+        let v_rng = typed_var(range_lltype);
+        let v_idx = typed_var(LowLevelType::Signed);
+        let v_result = typed_var(LowLevelType::Signed);
         // An IndexError exceptionlink makes `has_implicit_exception("IndexError")`
         // (the `dum_checkidx` selector) return true.
         let exc_links = if checkidx {
@@ -3469,33 +3389,23 @@ mod tests {
     /// result repr is `RangeRepr(step)` and return the funcptr-`Constant`
     /// debug string of the emitted `direct_call`.
     fn range_builtin_call_funcptr(nb_args: usize, step: i64) -> String {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use crate::translator::rtyper::rint::signed_repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let range_repr: Arc<AbstractRangeRepr> =
             Arc::new(AbstractRangeRepr::new(step).expect("AbstractRangeRepr::new"));
         let range_lltype = range_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
+        let llops = empty_llops(&rtyper);
 
         let mut call_args = Vec::new();
         for _ in 0..nb_args {
-            let v = Variable::new();
-            v.set_concretetype(Some(LowLevelType::Signed));
+            let v = typed_var(LowLevelType::Signed);
             call_args.push(Hlvalue::Variable(v));
         }
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(range_lltype));
+        let v_result = typed_var(range_lltype);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -3530,34 +3440,24 @@ mod tests {
     }
 
     fn range_builtin_list_call_funcptr(nb_args: usize) -> String {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use crate::translator::rtyper::rint::signed_repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let item_repr: Arc<dyn Repr> = signed_repr();
         let list_repr: Arc<ListRepr> =
             Arc::new(ListRepr::new(&rtyper, item_repr).expect("ListRepr::new"));
         let list_lltype = list_repr.lowleveltype().clone();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
+        let llops = empty_llops(&rtyper);
 
         let mut call_args = Vec::new();
         for _ in 0..nb_args {
-            let v = Variable::new();
-            v.set_concretetype(Some(LowLevelType::Signed));
+            let v = typed_var(LowLevelType::Signed);
             call_args.push(Hlvalue::Variable(v));
         }
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(list_lltype));
+        let v_result = typed_var(list_lltype);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -3856,39 +3756,22 @@ mod tests {
     /// constant `step` appended, preceded by `hop.exception_is_here()`
     /// (rrange.py:158-170).
     fn assert_rtype_next_emits_direct_call(step: i64, expected_name: &str) {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
-
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let r_rng = AbstractRangeRepr::new(step).unwrap();
         let iter_repr: Arc<RangeIteratorRepr> = Arc::new(RangeIteratorRepr::new(&r_rng).unwrap());
         let iter_lltype = iter_repr.lowleveltype().clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_iter = Variable::new();
-        v_iter.set_concretetype(Some(iter_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "next".to_string(),
-                vec![Hlvalue::Variable(v_iter)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_iter = typed_var(iter_lltype);
+        let v_result = typed_var(LowLevelType::Signed);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "next",
+            vec![Hlvalue::Variable(v_iter)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         // Non-constant binding so inputarg reaches convertvar (identity, no-op).
         hop.args_s
             .borrow_mut()
@@ -3907,14 +3790,7 @@ mod tests {
         assert!(ops._called_exception_is_here_or_cannot_occur);
         // direct_call args: funcptr, v_iter, cstep (the baked step).
         assert_eq!(ops.ops[0].args.len(), 3);
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains(expected_name),
-            "expected '{expected_name}' in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), expected_name);
         let Hlvalue::Constant(cstep) = &ops.ops[0].args[2] else {
             panic!("expected Constant step as last direct_call arg");
         };
@@ -3941,8 +3817,6 @@ mod tests {
     #[test]
     fn rangeiter_rtype_iter_returns_the_iterator_itself() {
         use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
 
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
@@ -3952,25 +3826,16 @@ mod tests {
         assert_eq!(iter_repr.repr_class_id(), ReprClassId::RangeIteratorRepr);
         let iter_lltype = iter_repr.lowleveltype().clone();
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_iter = Variable::new();
-        v_iter.set_concretetype(Some(iter_lltype.clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(iter_lltype));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "iter".to_string(),
-                vec![Hlvalue::Variable(v_iter)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_iter = typed_var(iter_lltype.clone());
+        let v_result = typed_var(iter_lltype);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "iter",
+            vec![Hlvalue::Variable(v_iter)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s
             .borrow_mut()
             .push(crate::annotator::model::SomeValue::Impossible);
@@ -4016,12 +3881,7 @@ mod tests {
         std::rc::Rc<crate::annotator::annrpython::RPythonAnnotator>,
         std::rc::Rc<RPythonTyper>,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         (ann, rtyper)
     }
 
@@ -4049,10 +3909,8 @@ mod tests {
     /// `newtuple`.
     #[test]
     fn enumerate_rtype_next_reads_the_index_before_listnext() {
-        use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::rint::signed_repr;
         use crate::translator::rtyper::rtuple::TupleRepr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
 
         let (_ann, rtyper) = live_rtyper();
         let repr = enumerate_list_iterator(&rtyper, Some(1));
@@ -4066,25 +3924,16 @@ mod tests {
             )
             .unwrap(),
         );
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_iter = Variable::new();
-        v_iter.set_concretetype(Some(repr.lowleveltype().clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(r_tuple.lowleveltype().clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "next".to_string(),
-                vec![Hlvalue::Variable(v_iter)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_iter = typed_var(repr.lowleveltype().clone());
+        let v_result = typed_var(r_tuple.lowleveltype().clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "next",
+            vec![Hlvalue::Variable(v_iter)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s
             .borrow_mut()
             .push(crate::annotator::model::SomeValue::Impossible);
@@ -4130,8 +3979,8 @@ mod tests {
     fn rtype_builtin_enumerate_is_the_list_newiter() {
         use crate::annotator::listdef::ListDef;
         use crate::annotator::model::{SomeInteger, SomeList, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
         let (_ann, rtyper) = live_rtyper();
         let r_enum = enumerate_list_iterator(&rtyper, None);
@@ -4143,14 +3992,9 @@ mod tests {
         )));
         let r_list = crate::translator::rtyper::rmodel::rtyper_makerepr(&s_list, &rtyper)
             .expect("list repr");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_list = Variable::new();
-        v_list.set_concretetype(Some(r_list.lowleveltype().clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(r_enum.lowleveltype().clone()));
+        let llops = empty_llops(&rtyper);
+        let v_list = typed_var(r_list.lowleveltype().clone());
+        let v_result = typed_var(r_enum.lowleveltype().clone());
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(

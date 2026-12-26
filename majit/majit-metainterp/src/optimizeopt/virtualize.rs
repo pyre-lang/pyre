@@ -5378,74 +5378,54 @@ mod tests {
         assert!(run_pass(&ops).is_empty());
     }
 
+    /// A type-word read off a zero vtable stays in the trace.
     #[test]
-    fn test_typeptr_read_with_zero_vtable_is_not_folded() {
-        let _test_gil = crate::test_gil();
-        let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 0);
-        let typeptr_descr: DescrRef = Arc::new(majit_ir::SimpleFieldDescr::new_with_name(
-            0,
-            0,
-            8,
-            Type::Int,
-            false,
-            majit_ir::ArrayFlag::Signed,
-            "object.typeptr".to_string(),
-            "typeptr",
-        ));
-        let mut ops = vec![
-            Op::with_descr(OpCode::NewWithVtable, &[], sd),
-            Op::with_descr(
+    fn zero_vtable_type_word_read_is_not_folded() {
+        for (name, field_type, flag, full_name, short_name, opcode) in [
+            // Folding to constant 0.
+            (
+                "typeptr",
+                Type::Int,
+                majit_ir::ArrayFlag::Signed,
+                "object.typeptr",
+                "typeptr",
                 OpCode::GetfieldGcI,
-                &[crate::history::test_support::rooted_resop_operand(
-                    Type::Ref,
-                    0,
-                )],
-                typeptr_descr,
             ),
-        ];
-        assign_positions(&mut ops);
-
-        let result = run_pass(&ops);
-        assert!(
-            result.iter().any(|op| op.opcode == OpCode::GetfieldGcI),
-            "a zero-vtable typeptr read must remain instead of folding to constant 0: {:?}",
-            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn test_ob_type_read_with_zero_vtable_is_not_folded() {
-        let _test_gil = crate::test_gil();
-        let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 0);
-        let typeptr_descr: DescrRef = Arc::new(majit_ir::SimpleFieldDescr::new_with_name(
-            0,
-            0,
-            8,
-            Type::Ref,
-            false,
-            majit_ir::ArrayFlag::Pointer,
-            "PyObject.ob_type".to_string(),
-            "ob_type",
-        ));
-        let mut ops = vec![
-            Op::with_descr(OpCode::NewWithVtable, &[], sd),
-            Op::with_descr(
+            // Folding to null.
+            (
+                "ob_type",
+                Type::Ref,
+                majit_ir::ArrayFlag::Pointer,
+                "PyObject.ob_type",
+                "ob_type",
                 OpCode::GetfieldGcR,
-                &[crate::history::test_support::rooted_resop_operand(
-                    Type::Ref,
-                    0,
-                )],
-                typeptr_descr,
             ),
-        ];
-        assign_positions(&mut ops);
-
-        let result = run_pass(&ops);
-        assert!(
-            result.iter().any(|op| op.opcode == OpCode::GetfieldGcR),
-            "a zero-vtable ob_type read must remain instead of folding to null: {:?}",
-            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
-        );
+        ] {
+            let _test_gil = crate::test_gil();
+            let sd: DescrRef = majit_ir::make_size_descr_with_vtable(1, 8, 0, 0);
+            let field: DescrRef = Arc::new(majit_ir::SimpleFieldDescr::new_with_name(
+                0,
+                0,
+                8,
+                field_type,
+                false,
+                flag,
+                full_name.to_string(),
+                short_name,
+            ));
+            let src = crate::history::test_support::rooted_resop_operand(Type::Ref, 0);
+            let mut ops = vec![
+                Op::with_descr(OpCode::NewWithVtable, &[], sd),
+                Op::with_descr(opcode, &[src], field),
+            ];
+            assign_positions(&mut ops);
+            let result = run_pass(&ops);
+            assert!(
+                result.iter().any(|op| op.opcode == opcode),
+                "{name}: zero-vtable read must remain, got {:?}",
+                result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -6832,75 +6812,82 @@ mod tests {
         );
     }
 
+    /// Residual CALL and escaping CALL_R both flush a lazy SETFIELD_GC
+    /// in front of the call (`force_from_effectinfo`, `emit_residual_call`,
+    /// `handle_side_effects`, `call_has_random_effects`, `clean_caches`).
     #[test]
-    fn test_default_pipeline_lazy_setfield_flushed_before_residual_call_descr() {
+    fn test_default_pipeline_lazy_setfield_flushed_before_call() {
         let _test_gil = crate::test_gil();
-        // heap.py `force_from_effectinfo`: a residual CALL
-        // whose descr lacks per-call write analysis must still flush
-        // any lazy_set on the cached fields it could touch. PyPy
-        // `effectinfo.py effectinfo_from_writeanalyze` force-promotes
-        // analyzer-absent EIs to `EF_RANDOM_EFFECTS` (`MOST_GENERAL`,
-        // `effectinfo.py`). `emit_residual_call` /
-        // `handle_side_effects` then see `call_has_random_effects` and
-        // route through `clean_caches`,
-        // so the per-cached-field flush runs and `setfield_gc` survives
-        // in front of the call. The test threads `MOST_GENERAL` directly
-        // rather than through `default_effect_info()`, which returns the
-        // same constant, so the assertion stays pinned to the shape
-        // under test.
-        let sd = size_descr(2);
-        let fd = field_descr(11);
-        let call_descr = crate::call_descr::make_call_descr_with_effect(
-            &[Type::Ref],
-            Type::Ref,
-            majit_ir::EffectInfo::MOST_GENERAL,
-        );
+        for (name, size, field, most_general) in [
+            // descr lacks per-call write analysis; `effectinfo_from_writeanalyze`
+            // force-promotes analyzer-absent EIs to `EF_RANDOM_EFFECTS`.
+            // Threads `MOST_GENERAL` directly (same constant as `default_effect_info()`).
+            ("residual_call_descr", 2u32, 11u32, true),
+            ("escaping_call_arg", 3, 12, false),
+        ] {
+            let sd = size_descr(size);
+            let fd = field_descr(field);
+            let effect = if most_general {
+                majit_ir::EffectInfo::MOST_GENERAL
+            } else {
+                majit_ir::EffectInfo::default()
+            };
+            let call_descr =
+                crate::call_descr::make_call_descr_with_effect(&[Type::Ref], Type::Ref, effect);
 
-        let mut ops = vec![
-            Op::with_descr(OpCode::NewWithVtable, &[], sd),
-            Op::with_descr(
-                OpCode::SetfieldGc,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    crate::history::test_support::rooted_inputarg_operand(Type::Int, 100),
-                ],
-                fd,
-            ),
-            Op::with_descr(
-                OpCode::CallR,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Int, 200),
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                ],
-                call_descr,
-            ),
-            Op::new(
-                OpCode::Finish,
-                &[crate::history::test_support::rooted_inputarg_operand(
-                    Type::Int,
-                    2,
-                )],
-            ),
-        ];
-        assign_positions(&mut ops);
+            let mut ops = vec![
+                Op::with_descr(OpCode::NewWithVtable, &[], sd),
+                Op::with_descr(
+                    OpCode::SetfieldGc,
+                    &[
+                        crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
+                        crate::history::test_support::rooted_inputarg_operand(Type::Int, 100),
+                    ],
+                    fd,
+                ),
+                Op::with_descr(
+                    OpCode::CallR,
+                    &[
+                        crate::history::test_support::rooted_inputarg_operand(Type::Int, 200),
+                        crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
+                    ],
+                    call_descr,
+                ),
+                Op::new(
+                    OpCode::Finish,
+                    &[crate::history::test_support::rooted_inputarg_operand(
+                        Type::Int,
+                        2,
+                    )],
+                ),
+            ];
+            assign_positions(&mut ops);
 
-        // The field value, call argument and finish operand are loop inputargs
-        // (Int) re-resolved by the residual call; bind them as typed inputargs.
-        let result = run_default_pipeline_typed(&ops, &[2, 100, 200], &[]);
-        let setfield_pos = result
-            .iter()
-            .position(|op| op.opcode == OpCode::SetfieldGc)
-            .expect("descrful CallR must not absorb the lazy SETFIELD_GC");
-        let call_pos = result
-            .iter()
-            .position(|op| op.opcode == OpCode::CallR)
-            .expect("descrful CallR must survive optimization");
-        assert!(
-            setfield_pos < call_pos,
-            "SETFIELD_GC must flush before a residual CALL whose descr has \
-             no per-call write analysis; got {:?}",
-            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
-        );
+            let result = run_default_pipeline_typed(&ops, &[2, 100, 200], &[]);
+            let setfield_pos = result
+                .iter()
+                .position(|op| op.opcode == OpCode::SetfieldGc)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: SETFIELD_GC must survive; got {:?}",
+                        result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+                    )
+                });
+            let call_pos = result
+                .iter()
+                .position(|op| op.opcode == OpCode::CallR)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: CallR must survive; got {:?}",
+                        result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+                    )
+                });
+            assert!(
+                setfield_pos < call_pos,
+                "{name}: SETFIELD_GC must flush before CALL_R; got {:?}",
+                result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -6953,63 +6940,6 @@ mod tests {
         assert!(
             setfield_pos < call_pos,
             "SETFIELD_GC must flush before the rewritten loop-invariant call; got {:?}",
-            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn test_default_pipeline_escaping_call_arg_flushes_materialization_store() {
-        let _test_gil = crate::test_gil();
-        let sd = size_descr(3);
-        let fd = field_descr(12);
-        let call_descr = crate::call_descr::make_call_descr_with_effect(
-            &[Type::Ref],
-            Type::Ref,
-            majit_ir::EffectInfo::default(),
-        );
-
-        let mut ops = vec![
-            Op::with_descr(OpCode::NewWithVtable, &[], sd),
-            Op::with_descr(
-                OpCode::SetfieldGc,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    crate::history::test_support::rooted_inputarg_operand(Type::Int, 100),
-                ],
-                fd,
-            ),
-            Op::with_descr(
-                OpCode::CallR,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Int, 200),
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                ],
-                call_descr,
-            ),
-            Op::new(
-                OpCode::Finish,
-                &[crate::history::test_support::rooted_inputarg_operand(
-                    Type::Int,
-                    2,
-                )],
-            ),
-        ];
-        assign_positions(&mut ops);
-
-        // The field value, call argument and finish operand are loop inputargs
-        // (Int) re-resolved by the escaping call; bind them as typed inputargs.
-        let result = run_default_pipeline_typed(&ops, &[2, 100, 200], &[]);
-        let setfield_pos = result
-            .iter()
-            .position(|op| op.opcode == OpCode::SetfieldGc)
-            .expect("escaping call argument must flush materialization store");
-        let call_pos = result
-            .iter()
-            .position(|op| op.opcode == OpCode::CallR)
-            .expect("escaping call must remain");
-        assert!(
-            setfield_pos < call_pos,
-            "SETFIELD_GC must initialize the escaping argument before CALL_R; got {:?}",
             result.iter().map(|op| op.opcode).collect::<Vec<_>>()
         );
     }
@@ -7655,17 +7585,15 @@ mod tests {
             .collect()
     }
 
+    /// Store then load, or store/overwrite/load, at the same offset on a
+    /// virtual raw buffer: stores are absorbed and the load is forwarded
+    /// (`test_raw_storage_int`).
     #[test]
-    fn test_raw_store_then_load_same_offset_forwarded() {
+    fn test_raw_store_same_offset_ops_removed() {
         let _test_gil = crate::test_gil();
-        // Mirrors RPython's test_raw_storage_int: store a value, then
-        // load from the same offset on a virtual buffer.
-        // raw_store(buf, offset=0, val, descr=arraydescr)
-        // i1 = raw_load_i(buf, offset=0, descr=arraydescr)
-        // -> i1 should be forwarded to val, both ops removed.
-        let ad = raw_arraydescr();
-        let mut ops = vec![
-            Op::with_descr(
+        for (name, overwrite) in [("store_then_load", false), ("overwrite", true)] {
+            let ad = raw_arraydescr();
+            let mut ops = vec![Op::with_descr(
                 OpCode::RawStore,
                 &[
                     crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
@@ -7673,28 +7601,38 @@ mod tests {
                     crate::history::test_support::rooted_resop_operand(Type::Int, 200),
                 ],
                 ad.clone(),
-            ),
-            Op::with_descr(
+            )];
+            if overwrite {
+                ops.push(Op::with_descr(
+                    OpCode::RawStore,
+                    &[
+                        crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
+                        crate::history::test_support::rooted_resop_operand(Type::Int, 100),
+                        crate::history::test_support::rooted_resop_operand(Type::Int, 201),
+                    ],
+                    ad.clone(),
+                ));
+            }
+            ops.push(Op::with_descr(
                 OpCode::RawLoadI,
                 &[
                     crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
                     crate::history::test_support::rooted_resop_operand(Type::Int, 100),
                 ],
                 ad,
-            ),
-        ];
-        assign_positions(&mut ops);
+            ));
+            assign_positions(&mut ops);
 
-        let constants = vec![(OpRef::int_op(100), Value::Int(0))]; // offset = 0
-        let raw_bufs = vec![(OpRef::input_arg_ref(0), 32)];
-
-        let result = run_pass_with_raw_buffer(&ops, &constants, &raw_bufs);
-        assert!(
-            result.is_empty(),
-            "raw_store + raw_load at same offset on virtual should be removed; got {} ops: {:?}",
-            result.len(),
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
+            let constants = vec![(OpRef::int_op(100), Value::Int(0))];
+            let raw_bufs = vec![(OpRef::input_arg_ref(0), 32)];
+            let result = run_pass_with_raw_buffer(&ops, &constants, &raw_bufs);
+            assert!(
+                result.is_empty(),
+                "{name}: raw_store + raw_load at same offset on virtual should be removed; got {} ops: {:?}",
+                result.len(),
+                result.iter().map(|o| o.opcode).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -7755,57 +7693,6 @@ mod tests {
         assert!(
             result.is_empty(),
             "all raw ops on virtual buffer should be removed; got {} ops: {:?}",
-            result.len(),
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn test_raw_store_overwrite_same_offset() {
-        let _test_gil = crate::test_gil();
-        // Store twice at the same offset, then load.
-        // raw_store(buf, 0, val_a, descr=arraydescr)
-        // raw_store(buf, 0, val_b, descr=arraydescr)   <- overwrites
-        // i1 = raw_load_i(buf, 0, descr=arraydescr)    -> val_b
-        let ad = raw_arraydescr();
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::RawStore,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    crate::history::test_support::rooted_resop_operand(Type::Int, 100),
-                    crate::history::test_support::rooted_resop_operand(Type::Int, 200),
-                ],
-                ad.clone(),
-            ),
-            Op::with_descr(
-                OpCode::RawStore,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    crate::history::test_support::rooted_resop_operand(Type::Int, 100),
-                    crate::history::test_support::rooted_resop_operand(Type::Int, 201),
-                ],
-                ad.clone(),
-            ),
-            Op::with_descr(
-                OpCode::RawLoadI,
-                &[
-                    crate::history::test_support::rooted_inputarg_operand(Type::Ref, 0),
-                    crate::history::test_support::rooted_resop_operand(Type::Int, 100),
-                ],
-                ad,
-            ),
-        ];
-        assign_positions(&mut ops);
-
-        let constants = vec![(OpRef::int_op(100), Value::Int(0))];
-        let raw_bufs = vec![(OpRef::input_arg_ref(0), 32)];
-
-        let result = run_pass_with_raw_buffer(&ops, &constants, &raw_bufs);
-        // All removed: stores absorbed into virtual, load forwarded.
-        assert!(
-            result.is_empty(),
-            "overwritten raw_store + load should be removed; got {} ops: {:?}",
             result.len(),
             result.iter().map(|o| o.opcode).collect::<Vec<_>>()
         );

@@ -2956,82 +2956,60 @@ mod tests {
         );
     }
 
-    /// `test_optimizeintbound.py` `test_int_is_true_is_zero`: after
-    /// `i2 = int_is_zero(i0); guard_false(i2)`, later `int_is_true(i0)`
-    /// is CONST_1 (`rewrite.py` `postprocess_GUARD_FALSE`).
+    /// `test_optimizeintbound.py` `test_int_is_true_is_zero`: a guard on
+    /// `int_is_zero` or `int_is_true` folds the opposite compare
+    /// (`rewrite.py` `postprocess_GUARD_FALSE` / `postprocess_GUARD_TRUE`).
     #[test]
-    fn guard_false_int_is_zero_folds_later_int_is_true() {
-        let mut b = crate::history::test_support::TraceBuilder::new();
-        let i0 = b.input(majit_ir::Type::Int, 0);
-        let i1 = b.op(OpCode::IntIsZero, &[i0.clone()]);
-        b.op(OpCode::GuardFalse, &[i1]);
-        let i2 = b.op(OpCode::IntIsTrue, &[i0.clone()]);
-        b.op(OpCode::Finish, &[i2]);
-        let (ops_rc, inputs, _arena) = b.build();
-        let ops: Vec<Op> = ops_rc.iter().map(|o| (**o).clone()).collect();
+    fn guard_on_int_truth_folds_the_opposite_compare() {
+        for (name, subject, guard, later, expected) in [
+            (
+                "guard_false",
+                OpCode::IntIsZero,
+                OpCode::GuardFalse,
+                OpCode::IntIsTrue,
+                1i64,
+            ),
+            (
+                "guard_true",
+                OpCode::IntIsTrue,
+                OpCode::GuardTrue,
+                OpCode::IntIsZero,
+                0,
+            ),
+        ] {
+            let mut b = crate::history::test_support::TraceBuilder::new();
+            let i0 = b.input(majit_ir::Type::Int, 0);
+            let i1 = b.op(subject, &[i0.clone()]);
+            b.op(guard, &[i1]);
+            let i2 = b.op(later, &[i0.clone()]);
+            b.op(OpCode::Finish, &[i2]);
+            let (ops_rc, inputs, _arena) = b.build();
+            let ops: Vec<Op> = ops_rc.iter().map(|o| (**o).clone()).collect();
 
-        let mut opt = Optimizer::new();
-        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
-        opt.add_pass(Box::new(OptRewrite::new()));
-        opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
-        opt.trace_inputargs = vec![i0.clone()];
-        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
-        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
-        opt.snapshot_boxes = snapshots;
-        let result = opt.optimize_with_constants_and_inputs(&ops, &mut constants, inputs.len());
+            let mut opt = Optimizer::new();
+            opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
+            opt.add_pass(Box::new(OptRewrite::new()));
+            opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
+            opt.trace_inputargs = vec![i0.clone()];
+            let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+            let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
+            opt.snapshot_boxes = snapshots;
+            let result = opt.optimize_with_constants_and_inputs(&ops, &mut constants, inputs.len());
 
-        assert!(
-            !result.iter().any(|o| o.opcode == OpCode::IntIsTrue),
-            "int_is_true after guard_false(int_is_zero) must fold to 1"
-        );
-        let finish = result
-            .iter()
-            .find(|o| o.opcode == OpCode::Finish)
-            .expect("FINISH must survive");
-        assert_eq!(
-            finish.arg_ref(0).const_value(),
-            Some(Value::Int(1)),
-            "int_is_true(i0) result is the constant 1"
-        );
-    }
-
-    /// `test_optimizeintbound.py` `test_int_is_true_is_zero`: after
-    /// `i1 = int_is_true(i0); guard_true(i1)`, later `int_is_zero(i0)`
-    /// is CONST_0 (`rewrite.py` `postprocess_GUARD_TRUE`).
-    #[test]
-    fn guard_true_int_is_true_folds_later_int_is_zero() {
-        let mut b = crate::history::test_support::TraceBuilder::new();
-        let i0 = b.input(majit_ir::Type::Int, 0);
-        let i1 = b.op(OpCode::IntIsTrue, &[i0.clone()]);
-        b.op(OpCode::GuardTrue, &[i1]);
-        let i2 = b.op(OpCode::IntIsZero, &[i0.clone()]);
-        b.op(OpCode::Finish, &[i2]);
-        let (ops_rc, inputs, _arena) = b.build();
-        let ops: Vec<Op> = ops_rc.iter().map(|o| (**o).clone()).collect();
-
-        let mut opt = Optimizer::new();
-        opt.add_pass(Box::new(crate::optimizeopt::intbounds::OptIntBounds::new()));
-        opt.add_pass(Box::new(OptRewrite::new()));
-        opt.add_pass(Box::new(crate::optimizeopt::pure::OptPure::new()));
-        opt.trace_inputargs = vec![i0.clone()];
-        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
-        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
-        opt.snapshot_boxes = snapshots;
-        let result = opt.optimize_with_constants_and_inputs(&ops, &mut constants, inputs.len());
-
-        assert!(
-            !result.iter().any(|o| o.opcode == OpCode::IntIsZero),
-            "int_is_zero after guard_true(int_is_true) must fold to 0"
-        );
-        let finish = result
-            .iter()
-            .find(|o| o.opcode == OpCode::Finish)
-            .expect("FINISH must survive");
-        assert_eq!(
-            finish.arg_ref(0).const_value(),
-            Some(Value::Int(0)),
-            "int_is_zero(i0) result is the constant 0"
-        );
+            assert!(
+                !result.iter().any(|o| o.opcode == later),
+                "{name}: later compare must fold"
+            );
+            let finish = result
+                .iter()
+                .find(|o| o.opcode == OpCode::Finish)
+                .unwrap_or_else(|| panic!("{name}: FINISH must survive"));
+            assert_eq!(
+                finish.arg_ref(0).const_value(),
+                Some(Value::Int(expected)),
+                "{name}"
+            );
+        }
     }
 
     /// `rewrite.py` splits GUARD_ISNULL in two: `optimize_GUARD_ISNULL` emits the
@@ -3497,28 +3475,27 @@ mod tests {
         assert_remove(&result);
     }
 
+    /// A constant condition turns `cond_call` into the direct call.
     #[test]
-    fn test_cond_call_constant_true_to_direct_call() {
-        // CondCallN(condition=1, func, arg1) -> CallN(func, arg1)
-        let (result, _, _ops) = run_one(
-            vec![
-                same_i(),
-                same_i(),
-                same_i(),
-                op_spec(OpCode::CondCallN, &[0, 1, 2]),
-            ],
-            3,
-            &[(OpRef::int_op(0), Value::Int(1))],
-        );
-        match result {
-            OptimizationResult::Replace(op) => {
-                assert_eq!(op.opcode, OpCode::CallN);
-                // Should have args [func, arg1] (condition arg stripped)
-                assert_eq!(op.num_args(), 2);
-                assert_eq!(op.arg_ref(0).to_opref(), OpRef::int_op(1));
-                assert_eq!(op.arg_ref(1).to_opref(), OpRef::int_op(2));
+    fn cond_call_of_a_constant_becomes_a_direct_call() {
+        for (name, opcode, cond, direct) in [
+            ("constant_true", OpCode::CondCallN, 1i64, OpCode::CallN),
+            ("value_null", OpCode::CondCallValueI, 0, OpCode::CallPureI),
+        ] {
+            let (result, _, _ops) = run_one(
+                vec![same_i(), same_i(), same_i(), op_spec(opcode, &[0, 1, 2])],
+                3,
+                &[(OpRef::int_op(0), Value::Int(cond))],
+            );
+            match result {
+                OptimizationResult::Replace(op) => {
+                    assert_eq!(op.opcode, direct, "{name}");
+                    assert_eq!(op.num_args(), 2, "{name}");
+                    assert_eq!(op.arg_ref(0).to_opref(), OpRef::int_op(1), "{name}");
+                    assert_eq!(op.arg_ref(1).to_opref(), OpRef::int_op(2), "{name}");
+                }
+                other => panic!("{name}: expected Replace, got {other:?}"),
             }
-            other => panic!("expected Replace(CallN), got {:?}", other),
         }
     }
 
@@ -3541,30 +3518,6 @@ mod tests {
         let resolved = Operand::from_bound_op(&ops[3]).get_box_replacement(false);
         assert!(resolved.is_constant());
         assert_eq!(ctx.get_constant_int_box(&resolved), Some(42));
-    }
-
-    #[test]
-    fn test_cond_call_value_null_to_direct_call() {
-        // CondCallValueI(value=0, func, arg1) -> CallPureI(func, arg1)
-        let (result, _, _ops) = run_one(
-            vec![
-                same_i(),
-                same_i(),
-                same_i(),
-                op_spec(OpCode::CondCallValueI, &[0, 1, 2]),
-            ],
-            3,
-            &[(OpRef::int_op(0), Value::Int(0))],
-        );
-        match result {
-            OptimizationResult::Replace(op) => {
-                assert_eq!(op.opcode, OpCode::CallPureI);
-                assert_eq!(op.num_args(), 2);
-                assert_eq!(op.arg_ref(0).to_opref(), OpRef::int_op(1));
-                assert_eq!(op.arg_ref(1).to_opref(), OpRef::int_op(2));
-            }
-            other => panic!("expected Replace(CallPureI), got {:?}", other),
-        }
     }
 
     // ── PTR_EQ / PTR_NE tests ──
@@ -3605,40 +3558,28 @@ mod tests {
         assert_int_const(&ops, 1, 0);
     }
 
+    /// A heap ref compared with an int-modelled address folds.
+    /// `execute_nonspec_const` reads the word out of either shape.
     #[test]
-    fn test_ptr_eq_ref_against_int_modelled_pointer_folds() {
-        // `py_type_check` compares a heap object's `ob_type` against a
-        // `&'static PyType`.  The field read is a `Value::Ref`; the static's
-        // address is a pointer to non-moving memory, which pyre models as
-        // `Value::Int` holding the same word.  Once the receiver itself is a
-        // constant both args are constant and the pure pass folds the compare,
-        // so the fold has to read the word out of either shape -- the
-        // `(Ref, Ref)`-only spelling reached `execute_nonspec_const` with no
-        // matching row and panicked as an unregistered opcode.
-        let (result, _ctx, ops) = run_one(
-            vec![same_r(), same_r(), bin_r(OpCode::PtrEq, 0, 1)],
-            2,
-            &[
-                (OpRef::ref_op(0), Value::Ref(GcRef(4330386864))),
-                (OpRef::ref_op(1), Value::Int(4330386864)),
-            ],
-        );
-        assert_remove(&result);
-        assert_int_const(&ops, 2, 1);
-    }
-
-    #[test]
-    fn test_ptr_ne_ref_against_distinct_int_modelled_pointer_folds() {
-        let (result, _ctx, ops) = run_one(
-            vec![same_r(), same_r(), bin_r(OpCode::PtrNe, 0, 1)],
-            2,
-            &[
-                (OpRef::ref_op(0), Value::Ref(GcRef(4330386864))),
-                (OpRef::ref_op(1), Value::Int(4330408704)),
-            ],
-        );
-        assert_remove(&result);
-        assert_int_const(&ops, 2, 1);
+    fn ptr_compare_folds_a_ref_against_an_int_modelled_pointer() {
+        for (name, opcode, other) in [
+            // Same word: eq is 1.
+            ("ptr_eq", OpCode::PtrEq, 4330386864i64),
+            // Distinct words: ne is 1.
+            ("ptr_ne", OpCode::PtrNe, 4330408704),
+        ] {
+            let (result, _ctx, ops) = run_one(
+                vec![same_r(), same_r(), bin_r(opcode, 0, 1)],
+                2,
+                &[
+                    (OpRef::ref_op(0), Value::Ref(GcRef(4330386864))),
+                    (OpRef::ref_op(1), Value::Int(other)),
+                ],
+            );
+            assert!(matches!(result, OptimizationResult::Remove), "{name}");
+            let got = Operand::from_bound_op(&ops[2]).get_box_replacement(false);
+            assert_eq!(got.const_int(), Some(1), "{name}");
+        }
     }
 
     #[test]

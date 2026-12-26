@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use common::{
     INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC,
     build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,
-    lower_function, lower_named, lower_named_with_static_addrs,
+    lower_function, lower_named, lower_named_with_static_addrs, with_llbc_link_state,
 };
 use majit_charon_reader::Llbc;
 use majit_translate::{
@@ -1242,32 +1242,34 @@ fn dunder_import_inner_erases_pin_roots() {
     // Production prepass publishes object effects before interpreter
     // bodies (`lib.rs` `set_root_stack_effects`). That is the graph the
     // crashing bridge looks inside.
-    let object = Llbc::load(OBJECT_LLBC).expect("load object");
-    let interpreter = Llbc::load(INTERPRETER_LLBC).expect("load interpreter");
-    let (sens, leaves, params, ret_idx, observes, neutrals) =
-        majit_translate::front::mir::discover_stack_fn_effects(&object);
-    interpreter.register_stack_sensitive_fns(sens);
-    interpreter.register_stack_leaves_above_fns(leaves);
-    interpreter.register_stack_param_slots_fns(params);
-    interpreter.register_stack_returns_index_fns(ret_idx);
-    interpreter.register_stack_observes_fns(observes);
-    interpreter.register_stack_depth_neutral_fns(neutrals);
-    let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(&object);
-    interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-    majit_translate::front::mir::mark_foreign_scope_owners(
-        &interpreter,
-        &majit_translate::front::mir::harvest_scope_owning_identities(&object),
-    );
-    let erase_named = majit_translate::front::mir::shadow_stack_erase_named(
-        &interpreter,
-        "::dunder_import_inner",
-    );
-    assert_eq!(
-        erase_named, "erased",
-        "dunder_import_inner CapturePlusArg of pin dest must erase"
-    );
-    let graph = lower_function(&interpreter, "dunder_import_inner")
-        .expect("lower dunder_import_inner with published effects");
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    let graph = with_llbc_link_state(interpreter, || {
+        let (sens, leaves, params, ret_idx, observes, neutrals) =
+            majit_translate::front::mir::discover_stack_fn_effects(object);
+        interpreter.register_stack_sensitive_fns(sens);
+        interpreter.register_stack_leaves_above_fns(leaves);
+        interpreter.register_stack_param_slots_fns(params);
+        interpreter.register_stack_returns_index_fns(ret_idx);
+        interpreter.register_stack_observes_fns(observes);
+        interpreter.register_stack_depth_neutral_fns(neutrals);
+        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
+        majit_translate::front::mir::mark_foreign_scope_owners(
+            interpreter,
+            &majit_translate::front::mir::harvest_scope_owning_identities(object),
+        );
+        let erase_named = majit_translate::front::mir::shadow_stack_erase_named(
+            interpreter,
+            "::dunder_import_inner",
+        );
+        assert_eq!(
+            erase_named, "erased",
+            "dunder_import_inner CapturePlusArg of pin dest must erase"
+        );
+        lower_function(interpreter, "dunder_import_inner")
+            .expect("lower dunder_import_inner with published effects")
+    });
     let (pin_p, get_p) = count_gc_leaves(&graph);
     assert_eq!(
         (pin_p, get_p),

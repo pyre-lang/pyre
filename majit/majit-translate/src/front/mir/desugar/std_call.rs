@@ -3633,24 +3633,6 @@ impl<'a> Lowering<'a> {
         Ok(repr_c_struct_field_offset(self.llbc, td, &subst, field_idx))
     }
 
-    /// Whether `payload` names an inlined struct field at offset 0 of
-    /// `base_ty` (`lltype.py` `_first_struct`). Unknown Charon offset of
-    /// declaration-order field 0 is offset 0
-    /// (`type_decl_field_at_offset_zero`).
-    pub(in crate::front::mir) fn struct_field_at_offset_zero(
-        &self,
-        base_ty: &TyRef,
-        payload: &serde_json::Value,
-    ) -> bool {
-        let Some((None, field_idx)) = indexed_field_parts(payload) else {
-            return false;
-        };
-        self.field_base_adt(base_ty)
-            .and_then(type_decl_ref_adt_id)
-            .and_then(|id| self.llbc.type_by_id(id))
-            .is_some_and(|td| type_decl_field_at_offset_zero(td, self.llbc, field_idx))
-    }
-
     /// Whole-enum move: switch on `__discriminant`, then copy that
     /// variant's fields. `new_value` stores into `place`; `None` reads
     /// `place` and returns the join phi.
@@ -5807,31 +5789,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Receiver of a Payload refs-keyed prebuilt: the `ConstRefAddr`
-    /// itself, or `__cast_instance_intrinsic` of that address when the
-    /// payload `T` is a STRUCT (`Bookkeeper.immutablevalue` of the
-    /// payload). Identity rows never qualify.
-    fn is_refs_payload_receiver(&self, recv: &Variable) -> bool {
-        if self.is_refs_payload_const_ref_addr(recv) {
-            return true;
-        }
-        self.graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| {
-                op.result.as_ref() == Some(recv)
-                    && crate::model::cast_instance_root(&op.kind).is_some()
-                    && match &op.kind {
-                        OpKind::Call { args, .. } => args
-                            .first()
-                            .and_then(|arg| arg.as_variable())
-                            .is_some_and(|operand| self.is_refs_payload_const_ref_addr(operand)),
-                        _ => false,
-                    }
-            })
-    }
-
     /// Receiver of a prebuilt OnceLock cell: any `ConstRefAddr` (refs row
     /// or immutable-static sentinel), or `__cast_instance_intrinsic` of
     /// that address when the payload `T` is a STRUCT
@@ -5854,22 +5811,6 @@ impl<'a> Lowering<'a> {
                             .is_some_and(|operand| self.is_const_ref_addr_cell(operand)),
                         _ => false,
                     }
-            })
-    }
-
-    fn is_refs_payload_const_ref_addr(&self, var: &Variable) -> bool {
-        self.graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| {
-                op.result.as_ref() == Some(var)
-                    && matches!(
-                        op.kind,
-                        OpKind::ConstRefAddr(addr)
-                            if self.static_addrs.ref_kind_for_addr(addr)
-                                == Some(crate::StaticRefKind::Payload)
-                    )
             })
     }
 

@@ -1477,6 +1477,7 @@ pub(crate) fn pair_repr_repr_rtype_is_(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, operation, typed_var};
     use crate::translator::rtyper::rbool::bool_repr;
     use crate::translator::rtyper::rfloat::float_repr;
     use crate::translator::rtyper::rint::signed_repr;
@@ -1780,20 +1781,13 @@ mod tests {
     #[test]
     fn pair_rtype_add_integer_integer_emits_int_add() {
         // rint.py rtype_add + rint.py _rtype_template.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::{ConstValue, Constant, SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -1840,121 +1834,69 @@ mod tests {
         // rint.py rtype_add_ovf + rint.py — overflow add goes through
         // `_rtype_template`, marks the llop as the raising point, and
         // emits `int_add_ovf` when neither argument is proven non-negative.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::{ConstValue, Constant, SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "add_ovf".to_string(),
-                vec![
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::Int(2),
-                        LowLevelType::Signed,
-                    )),
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::Int(-3),
-                        LowLevelType::Signed,
-                    )),
-                ],
-                Hlvalue::Variable(Variable::new()),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        let r_signed = signed_repr();
-        let r_signed_dyn: Arc<dyn Repr> = r_signed.clone();
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::Integer(SomeInteger::new(false, false)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(r_signed_dyn.clone()), Some(r_signed_dyn.clone())]);
-        *hop.s_result.borrow_mut() = Some(SomeValue::Integer(SomeInteger::new(false, false)));
-        *hop.r_result.borrow_mut() = Some(r_signed_dyn);
+        // A proven non-negative operand selects `add_nonneg_ovf`; the copied
+        // hop swaps the first two args when it is the first operand.
+        for (nonneg, args, opname, operands) in [
+            (false, [2, -3], "int_add_ovf", [2, -3]),
+            (true, [4, -5], "int_add_nonneg_ovf", [-5, 4]),
+        ] {
+            let (_ann, rtyper) = initialized_rtyper();
+            let llops = empty_llops(&rtyper);
+            let hop = HighLevelOp::new(
+                rtyper.clone(),
+                SpaceOperation::new(
+                    "add_ovf".to_string(),
+                    vec![
+                        Hlvalue::Constant(Constant::with_concretetype(
+                            ConstValue::Int(args[0]),
+                            LowLevelType::Signed,
+                        )),
+                        Hlvalue::Constant(Constant::with_concretetype(
+                            ConstValue::Int(args[1]),
+                            LowLevelType::Signed,
+                        )),
+                    ],
+                    Hlvalue::Variable(Variable::new()),
+                ),
+                Vec::new(),
+                llops.clone(),
+            );
+            let r_signed = signed_repr();
+            let r_signed_dyn: Arc<dyn Repr> = r_signed.clone();
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s.borrow_mut().extend([
+                SomeValue::Integer(SomeInteger::new(nonneg, false)),
+                SomeValue::Integer(SomeInteger::new(false, false)),
+            ]);
+            hop.args_r
+                .borrow_mut()
+                .extend([Some(r_signed_dyn.clone()), Some(r_signed_dyn.clone())]);
+            *hop.s_result.borrow_mut() = Some(SomeValue::Integer(SomeInteger::new(false, false)));
+            *hop.r_result.borrow_mut() = Some(r_signed_dyn);
 
-        let result = pair_rtype_add_ovf(r_signed.as_ref(), r_signed.as_ref(), &hop)
-            .expect("int add_ovf should rtype")
-            .expect("int add_ovf should return a value");
-        assert!(matches!(result, Hlvalue::Variable(_)));
-        let ops = llops.borrow();
-        assert!(ops._called_exception_is_here_or_cannot_occur);
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "int_add_ovf");
-    }
-
-    #[test]
-    fn pair_rtype_add_ovf_nonneg_arg_emits_int_add_nonneg_ovf() {
-        // rint.py:223-229 — for signed-int results, a proven non-negative
-        // operand selects `add_nonneg_ovf`; if it is the first operand,
-        // the copied hop swaps the first two args before template lowering.
-        use crate::annotator::annrpython::RPythonAnnotator;
-        use crate::annotator::model::{SomeInteger, SomeValue};
-        use crate::flowspace::model::{ConstValue, Constant, SpaceOperation, Variable};
-        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "add_ovf".to_string(),
-                vec![
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::Int(4),
-                        LowLevelType::Signed,
-                    )),
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::Int(-5),
-                        LowLevelType::Signed,
-                    )),
-                ],
-                Hlvalue::Variable(Variable::new()),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        let r_signed = signed_repr();
-        let r_signed_dyn: Arc<dyn Repr> = r_signed.clone();
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::Integer(SomeInteger::new(true, false)),
-            SomeValue::Integer(SomeInteger::new(false, false)),
-        ]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(r_signed_dyn.clone()), Some(r_signed_dyn.clone())]);
-        *hop.s_result.borrow_mut() = Some(SomeValue::Integer(SomeInteger::new(false, false)));
-        *hop.r_result.borrow_mut() = Some(r_signed_dyn);
-
-        let result = pair_rtype_add_ovf(r_signed.as_ref(), r_signed.as_ref(), &hop)
-            .expect("int add_ovf should rtype")
-            .expect("int add_ovf should return a value");
-        assert!(matches!(result, Hlvalue::Variable(_)));
-        let ops = llops.borrow();
-        assert!(ops._called_exception_is_here_or_cannot_occur);
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "int_add_nonneg_ovf");
+            let result = pair_rtype_add_ovf(r_signed.as_ref(), r_signed.as_ref(), &hop)
+                .expect("int add_ovf should rtype")
+                .expect("int add_ovf should return a value");
+            assert!(matches!(result, Hlvalue::Variable(_)));
+            let ops = llops.borrow();
+            assert!(ops._called_exception_is_here_or_cannot_occur);
+            assert_eq!(ops.ops.len(), 1);
+            assert_eq!(ops.ops[0].opname, opname);
+            let emitted: Vec<_> = ops.ops[0]
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    Hlvalue::Constant(c) => c.value.clone(),
+                    Hlvalue::Variable(v) => panic!("constant operand, got {v:?}"),
+                })
+                .collect();
+            assert_eq!(emitted, operands.map(ConstValue::Int));
+        }
     }
 
     #[test]
@@ -1962,20 +1904,13 @@ mod tests {
         // rint.py rtype_floordiv + rint.py _rtype_call_helper — integer `div` is an alias
         // for floordiv and must lower through `_rtype_call_helper`, not
         // through FloatRepr's `float_truediv` MRO fallback.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::{ConstValue, Constant, SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::lltype::{_ptr_obj, LowLevelType};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -2035,24 +1970,15 @@ mod tests {
         // FloatRepr)` there is no integer-pair `rtype_add`; pair_mro
         // reaches `(FloatRepr, FloatRepr)`, coercing the integer arg to
         // Float before emitting `float_add`.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeFloat, SomeInteger, SomeValue};
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_int = Variable::new();
-        v_int.set_concretetype(Some(LowLevelType::Signed));
-        let v_float = Variable::new();
-        v_float.set_concretetype(Some(LowLevelType::Float));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_int = typed_var(LowLevelType::Signed);
+        let v_float = typed_var(LowLevelType::Float);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -2098,7 +2024,6 @@ mod tests {
         use crate::annotator::description::{DescEntry, FunctionDesc};
         use crate::annotator::model::SomePBC;
         use crate::flowspace::argument::Signature;
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rpbc::FunctionRepr;
         use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
         use std::cell::RefCell as StdRefCell;
@@ -2130,10 +2055,8 @@ mod tests {
         )
         .unwrap();
 
-        let input_var = Variable::new();
-        input_var.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void,
-        ));
+        let input_var =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void);
         let v_in = Hlvalue::Variable(input_var);
 
         let converted =
@@ -2154,7 +2077,7 @@ mod tests {
         use crate::annotator::description::{DescEntry, FunctionDesc, GraphCacheKey};
         use crate::annotator::model::{SomeInteger, SomePBC, SomeValue};
         use crate::flowspace::argument::Signature;
-        use crate::flowspace::model::{ConstValue, Variable};
+        use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
         use crate::translator::rtyper::rpbc::{FunctionRepr, FunctionsPBCRepr};
         use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
@@ -2208,8 +2131,7 @@ mod tests {
         )
         .unwrap();
 
-        let input_var = Variable::new();
-        input_var.set_concretetype(Some(LowLevelType::Void));
+        let input_var = typed_var(LowLevelType::Void);
         let v_in = Hlvalue::Variable(input_var);
         let converted =
             pair_convert_from_to(r_from.as_ref(), r_to.as_ref(), &v_in, &mut llops).unwrap();
@@ -2233,7 +2155,6 @@ mod tests {
         use crate::annotator::description::{DescEntry, FunctionDesc, GraphCacheKey};
         use crate::annotator::model::{SomeInteger, SomePBC, SomeValue};
         use crate::flowspace::argument::Signature;
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rpbc::FunctionsPBCRepr;
         use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
         use std::cell::RefCell as StdRefCell;
@@ -2280,8 +2201,7 @@ mod tests {
         );
         let r: Arc<dyn Repr> = FunctionsPBCRepr::new(&rtyper, s_pbc).unwrap();
 
-        let input_var = Variable::new();
-        input_var.set_concretetype(Some(r.lowleveltype().clone()));
+        let input_var = typed_var(r.lowleveltype().clone());
         let v_in = Hlvalue::Variable(input_var);
         let converted = pair_convert_from_to(r.as_ref(), r.as_ref(), &v_in, &mut llops).unwrap();
         assert_eq!(converted, Some(v_in));
@@ -2300,19 +2220,13 @@ mod tests {
         // the rtyper's view (GcStruct { super, inst_ob_type, inst_w_class }),
         // so a conversion cannot emit getfield either. Inventing the pair
         // would compare a PyObject pointer against an rpy_string pointer.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::classdesc::ClassDef;
         use crate::flowspace::model::{ConstValue, Constant};
         use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
-        use std::rc::Rc;
+        use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (_ann, rtyper) = initialized_rtyper();
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let classdef = ClassDef::new_standalone("pyobject::PyObject", None);
         let r_from =
@@ -2352,22 +2266,14 @@ mod tests {
         // even if a conversion existed. The missing-pair error is the
         // honest wall; an rtype_eq arm that ptr_eq's the two pointers is
         // not a missing pairtype.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::classdesc::ClassDef;
         use crate::annotator::model::{SomeInstance, SomeString, SomeValue};
-        use crate::flowspace::model::{ConstValue, Constant, SpaceOperation, Variable};
+        use crate::flowspace::model::{ConstValue, Constant, Variable};
         use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let classdef = ClassDef::new_standalone("pyobject::PyObject", None);
         let r_inst =
             getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("PyObject InstanceRepr");
@@ -2376,26 +2282,22 @@ mod tests {
         let r_inst_dyn: Arc<dyn Repr> = r_inst.clone();
         let r_str_dyn: Arc<dyn Repr> = r_str.clone();
 
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "eq".to_string(),
-                vec![
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::None,
-                        r_inst.lowleveltype().clone(),
-                    )),
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::ByteStr(b"NFC".to_vec()),
-                        r_str.lowleveltype().clone(),
-                    )),
-                ],
-                Hlvalue::Variable(Variable::new()),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "eq",
+            vec![
+                Hlvalue::Constant(Constant::with_concretetype(
+                    ConstValue::None,
+                    r_inst.lowleveltype().clone(),
+                )),
+                Hlvalue::Constant(Constant::with_concretetype(
+                    ConstValue::ByteStr(b"NFC".to_vec()),
+                    r_str.lowleveltype().clone(),
+                )),
+            ],
+            Hlvalue::Variable(Variable::new()),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s.borrow_mut().extend([
             SomeValue::Instance(SomeInstance::new(
                 Some(classdef),

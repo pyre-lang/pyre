@@ -97,21 +97,6 @@ pub(crate) fn strip_alias_crate_prefix(segments: &[String]) -> Option<Vec<String
     strip_alias_crate_prefix_with(segments, &[])
 }
 
-/// Spellings [`crate::translator::rtyper::call_registry::CallRegistry::lookup`]
-/// accepts for `segments`: the verbatim path and, when a crate / local
-/// root prefixes it, the stripped path. `FunctionDesc::record_funcobj_key`
-/// and `fn_const_registered_host` share this set so a crate-prefixed
-/// identity that hits lookup also matches a stripped `funcobj_keys` row.
-pub(crate) fn call_registry_funcobj_spellings(segments: &[String]) -> Vec<Vec<String>> {
-    let mut out = vec![segments.to_vec()];
-    if let Some(stripped) = strip_alias_crate_prefix(segments)
-        && stripped != segments
-    {
-        out.push(stripped);
-    }
-    out
-}
-
 /// The path under a leading `crate` / local crate root, borrowed. `None`
 /// when the first segment is not such a root. Same rule as
 /// [`strip_alias_crate_prefix`], without the copy.
@@ -124,8 +109,12 @@ pub(crate) fn crate_alias_tail(segments: &[String]) -> Option<&[String]> {
     }
 }
 
-/// Whether [`call_registry_funcobj_spellings`] of `a` and of `b` share a
-/// spelling, without building either set.
+/// Whether the CallRegistry funcobj spellings of `a` and of `b` share a
+/// spelling, without building either set. Lookup accepts the verbatim path
+/// and, when a crate / local root prefixes it, the stripped path.
+/// `FunctionDesc::record_funcobj_key` and `fn_const_registered_host` share
+/// this set so a crate-prefixed identity that hits lookup also matches a
+/// stripped `funcobj_keys` row.
 pub(crate) fn call_registry_funcobj_spellings_eq(a: &[String], b: &[String]) -> bool {
     if a == b {
         return true;

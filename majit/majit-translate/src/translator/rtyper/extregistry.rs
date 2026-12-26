@@ -1646,6 +1646,7 @@ pub fn lookup_type(host: &HostObject) -> Option<ExtRegistryEntry> {
 mod tests {
     use super::*;
     use crate::flowspace::model::ConstValue;
+    use crate::test_support::rtyping::empty_llops;
     use crate::translator::rtyper::lltypesystem::lltype::{RUNTIME_TYPE_INFO, nullptr};
 
     fn sample_ptr() -> crate::translator::rtyper::lltypesystem::lltype::_ptr {
@@ -2485,13 +2486,12 @@ mod tests {
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::rint::signed_repr;
         use crate::translator::rtyper::rmodel::Repr;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
         use std::rc::Rc as StdRc;
 
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = StdRc::new(RPythonTyper::new(&ann));
-        let llops = StdRc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let args_v: Vec<Hlvalue> = arg_names.iter().map(|n| signed_arg(n)).collect();
         let result_var = Variable::named("v_result");
         result_var.set_concretetype(Some(lltype::LowLevelType::Void));

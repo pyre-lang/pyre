@@ -4434,16 +4434,7 @@ mod skip_arm_tdc_order_tests {
         callee.push_inputarg_var(entry, p0.clone());
         callee.push_inputarg_var(entry, p1.clone());
         callee.push_inputarg_var(entry, p2.clone());
-        callee.push_op_with_result_var(
-            entry,
-            OpKind::Input {
-                name: "self".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            p0,
-        );
+        callee.push_op_with_result_var(entry, OpKind::input("self", ValueType::Ref(None)), p0);
         callee.push_op_with_result_var(
             entry,
             OpKind::Input {
@@ -4454,16 +4445,7 @@ mod skip_arm_tdc_order_tests {
             },
             p1.clone(),
         );
-        callee.push_op_with_result_var(
-            entry,
-            OpKind::Input {
-                name: "w_arg".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            p2,
-        );
+        callee.push_op_with_result_var(entry, OpKind::input("w_arg", ValueType::Ref(None)), p2);
         if stamp {
             crate::front::mir::stamp_fn_ptr_spelling(
                 &p1,
@@ -4605,16 +4587,7 @@ mod skip_arm_tdc_order_tests {
             p.set_concretetype(formal);
         }
         callee.push_inputarg_var(entry, p.clone());
-        callee.push_op_with_result_var(
-            entry,
-            OpKind::Input {
-                name: "x".into(),
-                ty: crate::model::ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            p,
-        );
+        callee.push_op_with_result_var(entry, OpKind::input("x", crate::model::ValueType::Int), p);
         callee.set_return(entry, None);
         let mut cc = crate::codewriter::call::CallControl::new();
         cc.register_function_graph(crate::parse::CallPath::from_segments(["callee"]), callee);
@@ -4887,6 +4860,7 @@ mod opname_spine_prejit_tests {
     };
     use crate::model::{CallTarget, ExitSwitch, OpKind};
     use crate::parse::CallPath;
+    use crate::test_support::rtyping::initialized_rtyper;
     use crate::translator::rtyper::lltypesystem::lltype::{
         _ptr, _ptr_obj, FuncType, GCREF, LowLevelType, Ptr, PtrTarget, functionptr,
         functionptr_for_graph_with_type,
@@ -4910,7 +4884,6 @@ mod opname_spine_prejit_tests {
     };
     use crate::translator::translator::TranslationContext;
     use majit_ir::descr::{ExtraEffect, OopSpecIndex};
-    use std::rc::Rc;
 
     fn marked_int_graph(name: &str, marked: bool) -> crate::flowspace::model::GraphRef {
         let x = variable_with_lltype("x", LowLevelType::Signed);
@@ -5498,11 +5471,7 @@ mod opname_spine_prejit_tests {
     /// restricted to `rtyper.lowlevel_helper_graphs`).
     #[test]
     fn opname_spine_stringbuilder_helpers_resolve_by_specialized_graph_path() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let helper = rtyper
             .lowlevel_helper_function_with_builder(
@@ -6096,12 +6065,7 @@ mod opname_spine_prejit_tests {
         let arg = legacy.alloc_value_var_with_type(ConcreteType::GcRef);
         legacy.push_op_with_result_var(
             legacy.startblock,
-            OpKind::Input {
-                name: "array".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("array", ValueType::Ref(None)),
             arg,
         );
         let ret = legacy.alloc_value_var_with_type(ConcreteType::Signed);
@@ -6139,22 +6103,12 @@ mod opname_spine_prejit_tests {
         let p1 = callee.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
         callee.push_op_with_result_var(
             callee.startblock,
-            OpKind::Input {
-                name: "self".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("self", ValueType::Int),
             p0,
         );
         callee.push_op_with_result_var(
             callee.startblock,
-            OpKind::Input {
-                name: "item".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("item", ValueType::Ref(None)),
             p1,
         );
 
@@ -6597,12 +6551,7 @@ mod opname_spine_prejit_tests {
         let p0 = legacy.alloc_value_var_with_type(ConcreteType::GcRef);
         legacy.push_op_with_result_var(
             legacy.startblock,
-            OpKind::Input {
-                name: "obj".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("obj", ValueType::Ref(None)),
             p0,
         );
         legacy.return_type = Some("PyObjectRef".into());
@@ -7038,16 +6987,7 @@ mod opname_spine_prejit_tests {
         let mk_legacy = |name: &str| {
             let mut g = LegacyGraph::new(name);
             let p0 = g.alloc_value_var_with_type(ConcreteType::Signed);
-            g.push_op_with_result_var(
-                g.startblock,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                p0,
-            );
+            g.push_op_with_result_var(g.startblock, OpKind::input("x", ValueType::Int), p0);
             g.return_type = Some("i64".into());
             g
         };

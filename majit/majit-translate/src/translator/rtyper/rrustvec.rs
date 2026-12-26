@@ -1518,6 +1518,7 @@ pub fn rtype_ll_vec_copy_from_slice(hop: &HighLevelOp) -> RTypeResult {
 mod tests {
     use super::*;
     use crate::annotator::model::SomeValue;
+    use crate::test_support::rtyping::{called_function, empty_llops, operation, typed_var};
     use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
 
     #[test]
@@ -1806,14 +1807,7 @@ mod tests {
         let ops = llops.borrow();
         assert_eq!(ops.ops.len(), 1, "expected one direct_call");
         assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr, got {:?}", ops.ops[0].args[0]);
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains(&format!("\"{path}\"")),
-            "expected funcptr {path} in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), path);
     }
 
     /// `Vec<usize>` / `Vec<u64>` annotate as an unsigned integer item and
@@ -1903,8 +1897,7 @@ mod tests {
         assert!(!s_int.unsigned);
         assert_eq!(s_vec.item_kind(), Some(VecItemKind::Int));
 
-        let unsigned_result = Variable::new();
-        unsigned_result.set_concretetype(Some(rust_vec_lltype(&LowLevelType::Signed)));
+        let unsigned_result = typed_var(rust_vec_lltype(&LowLevelType::Signed));
         let unsigned_op = HLOperation {
             kind: OpKind::NewRustVec,
             args: vec![item_const(LowLevelType::Unsigned)],
@@ -1960,8 +1953,8 @@ mod tests {
     /// `ll_vec_newlist_*` (len=N, cap=N), not the hint helper.
     #[test]
     fn translate_operation_newrustvec_calls_the_ctor_helpers() {
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
         let (_ann, rtyper) = setup_rtyper();
         for kind in VecItemKind::ALL {
             let r = rust_vec_repr(&rtyper, kind);
@@ -1970,12 +1963,8 @@ mod tests {
                 ("newrustvec", VecOp::NewHint),
                 ("newrustvec_fixed", VecOp::NewFixed),
             ] {
-                let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-                    rtyper.clone(),
-                    None,
-                )));
-                let v_result = Variable::new();
-                v_result.set_concretetype(Some(r.lowleveltype().clone()));
+                let llops = empty_llops(&rtyper);
+                let v_result = typed_var(r.lowleveltype().clone());
                 let item = rust_vec_item_lltype(r.lowleveltype())
                     .expect("header item lltype")
                     .clone();
@@ -2011,15 +2000,14 @@ mod tests {
     /// `ll_vec_newlist_hint_*`.
     #[test]
     fn newrustvec_fixed_survives_hlop_round_trip_and_rtypes_newlist() {
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use crate::flowspace::operation::{HLOperation, OpKind};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
         let (_ann, rtyper) = setup_rtyper();
         let item_kind = VecItemKind::Int;
         let r = rust_vec_repr(&rtyper, item_kind);
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(r.lowleveltype().clone()));
+        let v_result = typed_var(r.lowleveltype().clone());
         let item = rust_vec_item_lltype(r.lowleveltype())
             .expect("header item lltype")
             .clone();
@@ -2051,10 +2039,7 @@ mod tests {
         let spaceop = hl.into_space_operation();
         assert_eq!(spaceop.opname, "newrustvec_fixed");
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops.clone());
         hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         *hop.r_result.borrow_mut() = Some(r);
@@ -2134,14 +2119,9 @@ mod tests {
             .iter()
             .find(|op| op.opname == "direct_call")
             .expect("alloc_and_set direct_call");
-        let Hlvalue::Constant(func) = &direct.args[0] else {
-            panic!("expected Constant funcptr, got {:?}", direct.args[0]);
-        };
-        let dbg = format!("{:?}", func.value);
-        let path = vec_helper_path(VecOp::AllocAndSet, VecItemKind::Ref);
-        assert!(
-            dbg.contains(&format!("\"{path}\"")),
-            "expected funcptr {path} in {dbg}"
+        assert_eq!(
+            called_function(direct),
+            vec_helper_path(VecOp::AllocAndSet, VecItemKind::Ref)
         );
         // The fill argument is the upcast, whose concretetype is `item_repr`.
         match &direct.args[2] {
@@ -2176,25 +2156,19 @@ mod tests {
         r_item: Arc<dyn Repr>,
     ) -> std::rc::Rc<std::cell::RefCell<crate::translator::rtyper::rtyper::LowLevelOpList>> {
         use crate::annotator::model::SomeValue;
-        use crate::flowspace::model::{SpaceOperation, Variable};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(r_vec.lowleveltype().clone()));
+        let llops = empty_llops(&rtyper);
+        let v_result = typed_var(r_vec.lowleveltype().clone());
         let item = rust_vec_item_lltype(r_vec.lowleveltype())
             .cloned()
             .expect("header item lltype");
         let item_const = Hlvalue::Constant(crate::flowspace::model::Constant::new(
             ConstValue::LowLevelType(Box::new(item)),
         ));
-        let v_count = Variable::new();
-        v_count.set_concretetype(Some(LowLevelType::Signed));
-        let v_item = Variable::new();
-        v_item.set_concretetype(Some(r_item.lowleveltype().clone()));
+        let v_count = typed_var(LowLevelType::Signed);
+        let v_item = typed_var(r_item.lowleveltype().clone());
         let v_count_h = Hlvalue::Variable(v_count);
         let v_item_h = Hlvalue::Variable(v_item);
         let hop = HighLevelOp::new(
@@ -2230,14 +2204,12 @@ mod tests {
     /// for an `Unsigned` target.
     #[test]
     fn pair_rustvec_integer_convert_from_to_signed_then_uint() {
-        use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rint::{signed_repr, unsigned_repr};
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
         let (_ann, rtyper) = setup_rtyper();
         let r_from = rust_vec_repr(&rtyper, VecItemKind::Int);
-        let v = Variable::new();
-        v.set_concretetype(Some(r_from.lowleveltype().clone()));
+        let v = typed_var(r_from.lowleveltype().clone());
         let v = Hlvalue::Variable(v);
 
         let mut signed_ops = LowLevelOpList::new(rtyper.clone(), None);
@@ -2309,10 +2281,7 @@ mod tests {
     ) {
         use crate::flowspace::model::{SpaceOperation, Variable};
         let r = rust_vec_repr(rtyper, VecItemKind::Int);
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -2347,8 +2316,7 @@ mod tests {
         let v_vec = Variable::new();
         let r_vec_ty = rust_vec_repr(&rtyper, VecItemKind::Int);
         v_vec.set_concretetype(Some(r_vec_ty.lowleveltype().clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Signed));
+        let v_n = typed_var(LowLevelType::Signed);
         let (hop, llops, r) = rust_vec_hop(
             &rtyper,
             "setattr",
@@ -2383,7 +2351,7 @@ mod tests {
     #[test]
     fn rtype_getattr_len_emits_getfield() {
         use crate::annotator::model::{SomeInteger, SomeRustVec};
-        use crate::flowspace::model::{Constant, Variable};
+        use crate::flowspace::model::Constant;
         use crate::translator::rtyper::llannotation::lltype_to_annotation;
         use crate::translator::rtyper::rint::signed_repr;
 
@@ -2402,8 +2370,7 @@ mod tests {
                 Some(ptr_ty),
             ),
         ] {
-            let v_vec = Variable::new();
-            v_vec.set_concretetype(Some(r_vec_ty.lowleveltype().clone()));
+            let v_vec = typed_var(r_vec_ty.lowleveltype().clone());
             let (hop, llops, r) = rust_vec_hop(
                 &rtyper,
                 "getattr",
@@ -2449,7 +2416,7 @@ mod tests {
     #[test]
     fn rtype_bltn_list_int_emits_ll_copy() {
         use crate::annotator::model::SomeValue;
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use std::cell::RefCell as StdRef;
         use std::collections::HashMap;
 
@@ -2457,11 +2424,9 @@ mod tests {
         let r_vec = rust_vec_repr(&rtyper, VecItemKind::Int);
         let vec_lltype = r_vec.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(vec_lltype.clone()));
+        let v_lst = typed_var(vec_lltype.clone());
         let v_lst_h = Hlvalue::Variable(v_lst);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(vec_lltype));
+        let result_var = typed_var(vec_lltype);
         let spaceop = SpaceOperation::new(
             "simple_call".to_string(),
             vec![v_lst_h.clone()],
@@ -2574,12 +2539,9 @@ mod tests {
         let r_vec = rust_vec_repr(&rtyper, VecItemKind::Ref);
         let vec_lltype = r_vec.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(vec_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(vec_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
@@ -2659,10 +2621,8 @@ mod tests {
         let r_vec = rust_vec_repr(&rtyper, VecItemKind::Ref);
         let vec_lltype = r_vec.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(vec_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(vec_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
@@ -2726,7 +2686,7 @@ mod tests {
     #[test]
     fn rtype_delslice_int_startonly_emits_look_inside_iff_wrapper() {
         use crate::annotator::model::{SomeInteger, SomeValue, s_none};
-        use crate::flowspace::model::{Constant, SpaceOperation, Variable};
+        use crate::flowspace::model::{Constant, SpaceOperation};
         use crate::translator::rtyper::rint::signed_repr;
         use std::cell::RefCell as StdRef;
 
@@ -2735,15 +2695,12 @@ mod tests {
         let r_vec = rust_vec_repr(&rtyper, VecItemKind::Int);
         let vec_lltype = r_vec.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(vec_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(vec_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let c_stop = Hlvalue::Constant(Constant::new(ConstValue::None));
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "delslice".to_string(),
             vec![v_lst_h.clone(), v_start_h.clone(), c_stop.clone()],
@@ -2810,7 +2767,7 @@ mod tests {
     #[test]
     fn rtype_delslice_ref_startstop_emits_startstop_helper() {
         use crate::annotator::model::{SomeInteger, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use crate::translator::rtyper::rint::signed_repr;
         use std::cell::RefCell as StdRef;
 
@@ -2819,17 +2776,13 @@ mod tests {
         let r_vec = rust_vec_repr(&rtyper, VecItemKind::Ref);
         let vec_lltype = r_vec.lowleveltype().clone();
 
-        let v_lst = Variable::new();
-        v_lst.set_concretetype(Some(vec_lltype));
-        let v_start = Variable::new();
-        v_start.set_concretetype(Some(LowLevelType::Signed));
-        let v_stop = Variable::new();
-        v_stop.set_concretetype(Some(LowLevelType::Signed));
+        let v_lst = typed_var(vec_lltype);
+        let v_start = typed_var(LowLevelType::Signed);
+        let v_stop = typed_var(LowLevelType::Signed);
         let v_lst_h = Hlvalue::Variable(v_lst);
         let v_start_h = Hlvalue::Variable(v_start);
         let v_stop_h = Hlvalue::Variable(v_stop);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let spaceop = SpaceOperation::new(
             "delslice".to_string(),
             vec![v_lst_h.clone(), v_start_h.clone(), v_stop_h.clone()],
@@ -2884,7 +2837,7 @@ mod tests {
     #[test]
     fn rtype_gcref_fixed_list_into_external_ref_vec() {
         use crate::annotator::model::SomeInstance;
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use std::collections::BTreeMap;
 
         let (_ann, rtyper) = setup_rtyper();
@@ -2901,14 +2854,9 @@ mod tests {
         assert_ne!(header_item, *GCREF);
         assert_eq!(vec_item_kind_of(&header_item), Some(VecItemKind::Ref));
 
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(fixed.lowleveltype().clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(r_vec.lowleveltype().clone()));
+        let llops = empty_llops(&rtyper);
+        let v_self = typed_var(fixed.lowleveltype().clone());
+        let v_result = typed_var(r_vec.lowleveltype().clone());
         let item_const = Hlvalue::Constant(crate::flowspace::model::Constant::new(
             ConstValue::LowLevelType(Box::new((*GCREF).clone())),
         ));
@@ -2992,16 +2940,11 @@ mod tests {
         use crate::annotator::model::{SomeChar, SomeRustVec};
         use crate::flowspace::model::{SpaceOperation, Variable};
         let r = char_vec_repr();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_vec = Variable::new();
-        v_vec.set_concretetype(Some(r.lowleveltype().clone()));
+        let llops = empty_llops(&rtyper);
+        let v_vec = typed_var(r.lowleveltype().clone());
         let mut args = vec![Hlvalue::Variable(v_vec)];
         for ty in extra_lltypes {
-            let v = Variable::new();
-            v.set_concretetype(Some(ty.clone()));
+            let v = typed_var(ty.clone());
             args.push(Hlvalue::Variable(v));
         }
         let hop = HighLevelOp::new(
@@ -3036,7 +2979,7 @@ mod tests {
     #[test]
     fn rtype_method_pop_zero_and_pop_nonneg_calls_the_helpers() {
         use crate::annotator::model::{SomeInteger, SomeRustVec, SomeValue};
-        use crate::flowspace::model::{Constant, SpaceOperation, Variable};
+        use crate::flowspace::model::Constant;
         use crate::translator::rtyper::rint::signed_repr;
 
         let (_ann, rtyper) = setup_rtyper();
@@ -3048,27 +2991,17 @@ mod tests {
         let r_item = r.item_repr().clone();
 
         let hop_pop = |index_s: SomeValue| {
-            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-                rtyper.clone(),
-                None,
-            )));
-            let v_vec = Variable::new();
-            v_vec.set_concretetype(Some(r.lowleveltype().clone()));
-            let v_idx = Variable::new();
-            v_idx.set_concretetype(Some(LowLevelType::Signed));
-            let v_result = Variable::new();
-            v_result.set_concretetype(Some(r_item.lowleveltype().clone()));
-            let hop = HighLevelOp::new(
-                rtyper.clone(),
-                SpaceOperation::new(
-                    "simple_call".to_string(),
-                    vec![Hlvalue::Variable(v_vec.clone()), Hlvalue::Variable(v_idx)],
-                    Hlvalue::Variable(v_result),
-                ),
-                Vec::new(),
-                llops.clone(),
+            let llops = empty_llops(&rtyper);
+            let v_vec = typed_var(r.lowleveltype().clone());
+            let v_idx = typed_var(LowLevelType::Signed);
+            let v_result = typed_var(r_item.lowleveltype().clone());
+            let hop = operation(
+                &rtyper,
+                &llops,
+                "simple_call",
+                vec![Hlvalue::Variable(v_vec.clone()), Hlvalue::Variable(v_idx)],
+                Hlvalue::Variable(v_result),
             );
-            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
             hop.args_s.borrow_mut().extend([
                 SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Ref)),
                 index_s,
@@ -3100,7 +3033,6 @@ mod tests {
     #[test]
     fn rtype_method_resize_and_clone_from_call_the_helpers() {
         use crate::annotator::model::{SomeInteger, SomeRustVec, SomeValue};
-        use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::translator::rtyper::rint::signed_repr;
 
         let (_ann, rtyper) = setup_rtyper();
@@ -3112,33 +3044,22 @@ mod tests {
         let r_item = r.item_repr().clone();
 
         let hop_resize = {
-            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-                rtyper.clone(),
-                None,
-            )));
-            let v_vec = Variable::new();
-            v_vec.set_concretetype(Some(r.lowleveltype().clone()));
-            let v_n = Variable::new();
-            v_n.set_concretetype(Some(LowLevelType::Signed));
-            let v_fill = Variable::new();
-            v_fill.set_concretetype(Some(r_item.lowleveltype().clone()));
-            let v_result = Variable::new();
-            v_result.set_concretetype(Some(LowLevelType::Void));
-            let hop = HighLevelOp::new(
-                rtyper.clone(),
-                SpaceOperation::new(
-                    "simple_call".to_string(),
-                    vec![
-                        Hlvalue::Variable(v_vec.clone()),
-                        Hlvalue::Variable(v_n),
-                        Hlvalue::Variable(v_fill),
-                    ],
-                    Hlvalue::Variable(v_result),
-                ),
-                Vec::new(),
-                llops.clone(),
+            let llops = empty_llops(&rtyper);
+            let v_vec = typed_var(r.lowleveltype().clone());
+            let v_n = typed_var(LowLevelType::Signed);
+            let v_fill = typed_var(r_item.lowleveltype().clone());
+            let v_result = typed_var(LowLevelType::Void);
+            let hop = operation(
+                &rtyper,
+                &llops,
+                "simple_call",
+                vec![
+                    Hlvalue::Variable(v_vec.clone()),
+                    Hlvalue::Variable(v_n),
+                    Hlvalue::Variable(v_fill),
+                ],
+                Hlvalue::Variable(v_result),
             );
-            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
             hop.args_s.borrow_mut().extend([
                 SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
                 SomeValue::Integer(SomeInteger::new(true, false)),
@@ -3158,27 +3079,17 @@ mod tests {
         assert_only_direct_call_to(&llops, vec_helper_path(VecOp::Resize, VecItemKind::Int));
 
         let hop_clone_from = {
-            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-                rtyper.clone(),
-                None,
-            )));
-            let v_dst = Variable::new();
-            v_dst.set_concretetype(Some(r.lowleveltype().clone()));
-            let v_src = Variable::new();
-            v_src.set_concretetype(Some(r.lowleveltype().clone()));
-            let v_result = Variable::new();
-            v_result.set_concretetype(Some(LowLevelType::Void));
-            let hop = HighLevelOp::new(
-                rtyper.clone(),
-                SpaceOperation::new(
-                    "simple_call".to_string(),
-                    vec![Hlvalue::Variable(v_dst), Hlvalue::Variable(v_src)],
-                    Hlvalue::Variable(v_result),
-                ),
-                Vec::new(),
-                llops.clone(),
+            let llops = empty_llops(&rtyper);
+            let v_dst = typed_var(r.lowleveltype().clone());
+            let v_src = typed_var(r.lowleveltype().clone());
+            let v_result = typed_var(LowLevelType::Void);
+            let hop = operation(
+                &rtyper,
+                &llops,
+                "simple_call",
+                vec![Hlvalue::Variable(v_dst), Hlvalue::Variable(v_src)],
+                Hlvalue::Variable(v_result),
             );
-            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
             hop.args_s.borrow_mut().extend([
                 SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
                 SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),

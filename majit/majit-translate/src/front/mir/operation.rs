@@ -18157,13 +18157,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// True when `place`'s post-projection type is a non-unit tuple
-    /// `(A, B, ...)` — a genuine Ref tuple whose `.N` reads extract
-    /// element N rather than aliasing the base.
-    pub(in crate::front::mir) fn place_is_tuple(&self, place: &Place) -> bool {
-        tyref_is_tuple(&place.ty, self.llbc)
-    }
-
     /// True when `place` is a bare local bound by a scalar
     /// [`Rvalue::BinaryOp`] (a `*Checked (value, bool)` result lowered to
     /// a single scalar Variable): its `.0` read must collapse to that
@@ -22416,30 +22409,6 @@ pub(in crate::front::mir) fn item_lltype_for_size(
             n as usize,
         )))
     }
-}
-
-/// Emit `simple_call(lltype.cast_ptr_to_int, p)` and return the Signed
-/// address integer. Shared by `p as usize` (`push_ptr_to_unsigned_cast`)
-/// and integer binops over a Ref. The result is stamped Signed —
-/// `rbuiltin.py rtype_cast_ptr_to_int` uses `resulttype=lltype.Signed`.
-/// Leaving it `Unknown` makes `get_value_kind_var` report `'r'` and
-/// jtransform re-inserts a second cast.
-/// Last path segment of a direct call, stripping a trailing turbofish
-/// and a `__spec_` specialization marker.
-pub(in crate::front::mir) fn call_target_leaf_is(target: &CallTarget, leaf: &str) -> bool {
-    let Some(name) = (match target {
-        CallTarget::Method { name, .. } => Some(name.as_str()),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
-        _ => None,
-    }) else {
-        return false;
-    };
-    let base = name.split("::<").next().unwrap_or(name);
-    let base = match base.split_once("__spec_") {
-        Some((name, _)) => name,
-        None => base,
-    };
-    base == leaf
 }
 
 /// The FunctionPath still names this FunDecl: the path's resolved

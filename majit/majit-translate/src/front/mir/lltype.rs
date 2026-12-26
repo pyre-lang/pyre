@@ -6306,6 +6306,12 @@ pub(in crate::front::mir) struct LlbcDerived {
         std::sync::OnceLock<Vec<(String, String, String)>>,
     /// `(overrides, plain)` of the EvalFn family (`discover_eval_hook_families`).
     pub(in crate::front::mir) eval_hook_families: std::sync::OnceLock<(Vec<String>, Vec<String>)>,
+    /// The `ProfileFunc` slot's type identities and spellings
+    /// (`profilefunc_type_info`).
+    pub(in crate::front::mir) profilefunc_type_info:
+        std::sync::OnceLock<super::desugar::callee::ProfileFuncTypeInfo>,
+    /// Members of the `ProfileFunc` family (`discover_profilefunc_graphs`).
+    pub(in crate::front::mir) profilefunc_graphs: std::sync::OnceLock<Vec<String>>,
     /// `(ItemMeta::name_path, <…> suffix)` of a harvested-foreign generic
     /// struct that has exactly one Instantiated TypeDecl copy and one
     /// collected use-site instantiation. Empty-args TyRefs of that
@@ -11477,26 +11483,6 @@ pub(in crate::front::mir) fn is_first_struct_field(field_idx: usize, offset: Opt
     field_idx == 0 && offset == Some(0)
 }
 
-/// Whether field `field_idx` of `td` is `_first_struct` at offset 0 of the
-/// object (`lltype.py` `Struct._first_struct`).
-///
-/// Declared field 0 with recorded offset `Some(0)` is `_first_struct`. A
-/// later field (`field_idx != 0`) is composition even when `repr(Rust)` places
-/// it at offset 0. An unknown Charon offset of declaration-order field 0 is
-/// treated as offset 0 (`_note_inlined_into` of the first field); a recorded
-/// nonzero offset or a later field with unknown offset is not. OnceLock
-/// payload offset still uses [`type_decl_struct_field_offset`] alone
-/// (`oncelock_fn_payload_offset`): that field is not field 0.
-pub(in crate::front::mir) fn type_decl_field_at_offset_zero(
-    td: &TypeDecl,
-    llbc: &Llbc,
-    field_idx: usize,
-) -> bool {
-    match type_decl_struct_field_offset(td, llbc, field_idx) {
-        Some(off) => is_first_struct_field(field_idx, Some(off)),
-        None => field_idx == 0,
-    }
-}
 fn usize_tyref() -> TyRef {
     serde_json::from_value(serde_json::json!({
         "Scalar": {"Integer": {"Unsigned": "Usize"}}

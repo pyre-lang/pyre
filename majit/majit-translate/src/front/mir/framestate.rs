@@ -747,14 +747,6 @@ impl PackedFrameState {
         Self::pack_parts(fs, Vec::new(), Vec::new(), true)
     }
 
-    /// Exit snapshot: Variables plus the Repr on each still-defined slot.
-    pub(in crate::front::mir) fn pack_exit(
-        fs: FrameState,
-        local_var: &[Option<LocalValue>],
-    ) -> Self {
-        Self::pack_exit_with_tuple_cells(fs, local_var, &[])
-    }
-
     /// Exit snapshot including flow-carried tuple cell provenance per slot.
     pub(in crate::front::mir) fn pack_exit_with_tuple_cells(
         fs: FrameState,

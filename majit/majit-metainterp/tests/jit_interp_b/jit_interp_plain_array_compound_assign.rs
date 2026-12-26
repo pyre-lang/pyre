@@ -5,7 +5,9 @@
 //! execution must match the interpreter on the result.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use majit_metainterp::jitcode::insns::{BC_GETARRAYITEM_RAW_I, BC_SETARRAYITEM_RAW_I};
+use majit_metainterp::jitcode::insns::{
+    BC_GETARRAYITEM_RAW_F, BC_GETARRAYITEM_RAW_I, BC_SETARRAYITEM_RAW_F, BC_SETARRAYITEM_RAW_I,
+};
 use majit_metainterp::{Assembler, JitCode, JitDriver};
 
 pub type Bytecode = [u8];
@@ -101,23 +103,33 @@ fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 }
 
 #[test]
-fn a_loop_carried_plain_int_compound_assign_emits_raw_get_and_set() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let dispatch_jc = build_cells_dispatch_jitcode();
-    majit_metainterp::assert_no_degraded_dispatch_arms("StoreCells");
-    let tree: Vec<&JitCode> = dispatch_tree(&dispatch_jc).collect();
-    assert!(
-        tree.iter()
-            .any(|code| code.code.contains(&BC_GETARRAYITEM_RAW_I)),
-        "the traced body must emit getarrayitem_raw_i; dispatch={:?}",
-        dispatch_jc.code
-    );
-    assert!(
-        tree.iter()
-            .any(|code| code.code.contains(&BC_SETARRAYITEM_RAW_I)),
-        "the traced body must emit setarrayitem_raw_i; dispatch={:?}",
-        dispatch_jc.code
-    );
+fn loop_carried_plain_compound_assign_emits_raw_get_and_set() {
+    for (name, state, get_op, set_op, build) in [
+        (
+            "int",
+            "StoreCells",
+            BC_GETARRAYITEM_RAW_I,
+            BC_SETARRAYITEM_RAW_I,
+            build_cells_dispatch_jitcode as fn() -> JitCode,
+        ),
+        (
+            "float",
+            "StoreVals",
+            BC_GETARRAYITEM_RAW_F,
+            BC_SETARRAYITEM_RAW_F,
+            float_vals::build_vals_dispatch_jitcode,
+        ),
+    ] {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+        let dispatch_jc = build();
+        majit_metainterp::assert_no_degraded_dispatch_arms(state);
+        let tree: Vec<&JitCode> = dispatch_tree(&dispatch_jc).collect();
+        let saw_get = tree.iter().any(|code| code.code.contains(&get_op));
+        let saw_set = tree.iter().any(|code| code.code.contains(&set_op));
+        assert!(saw_get, "{name}");
+        assert!(saw_set, "{name}");
+    }
 }
 
 #[test]
@@ -150,7 +162,6 @@ mod float_vals {
     use super::N;
     use super::PROGRAM;
     use core::sync::atomic::{AtomicU32, Ordering};
-    use majit_metainterp::jitcode::insns::{BC_GETARRAYITEM_RAW_F, BC_SETARRAYITEM_RAW_F};
     use majit_metainterp::{Assembler, JitCode, JitDriver};
 
     struct StoreVals {
@@ -228,43 +239,13 @@ mod float_vals {
         vals_fingerprint(&state.vals)
     }
 
-    fn build_vals_dispatch_jitcode() -> JitCode {
+    pub(super) fn build_vals_dispatch_jitcode() -> JitCode {
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
         __prebuild_jitcode_liveness_neighbor_add_float_compound(&mut asm);
         let _ = asm.ensure_canonical_liveness_offset();
         __dispatch_jitcode_neighbor_add_float_compound(&mut asm, 0i64)
             .expect("dispatch lower must succeed")
-    }
-
-    fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
-        std::iter::once(jc).chain(
-            jc.exec
-                .descrs
-                .iter()
-                .filter_map(|descr| descr.as_jitcode().map(|sub| sub.as_ref())),
-        )
-    }
-
-    #[test]
-    fn a_loop_carried_plain_float_compound_assign_emits_raw_get_and_set() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let dispatch_jc = build_vals_dispatch_jitcode();
-        majit_metainterp::assert_no_degraded_dispatch_arms("StoreVals");
-        let tree: Vec<&JitCode> = dispatch_tree(&dispatch_jc).collect();
-        assert!(
-            tree.iter()
-                .any(|code| code.code.contains(&BC_GETARRAYITEM_RAW_F)),
-            "the traced body must emit getarrayitem_raw_f; dispatch={:?}",
-            dispatch_jc.code
-        );
-        assert!(
-            tree.iter()
-                .any(|code| code.code.contains(&BC_SETARRAYITEM_RAW_F)),
-            "the traced body must emit setarrayitem_raw_f; dispatch={:?}",
-            dispatch_jc.code
-        );
     }
 
     #[test]

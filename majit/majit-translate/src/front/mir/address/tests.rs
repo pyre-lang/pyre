@@ -1,3 +1,4 @@
+use crate::test_support::mir_json;
 /// Widening integer storage keeps every address bit (`rbuiltin.py` `gen_cast`).
 #[test]
 fn int_scalar_width_covers_word_accepts_widening_integer() {
@@ -31,24 +32,16 @@ fn address_escape_walk_memo_matches_an_unmemoized_walk() {
         json!({"kind": {"Local": index}, "ty": {"Deduplicated": 0}})
     }
     fn bb(kind: Value) -> Value {
-        json!({
-            "statements": [],
-            "kind": "Regular",
-            "terminator": {"span": span(), "kind": kind}
-        })
+        mir_json::block(span(), json!([]), &kind)
     }
     fn call_term(fun: u64, target: u64, on_unwind: u64) -> Value {
-        json!({
-            "Call": {
-                "call": {
-                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                    "args": [{"Move": local_place(1)}]
-                },
-                "dest": local_place(0),
-                "target": target,
-                "on_unwind": on_unwind
-            }
-        })
+        mir_json::call(
+            mir_json::fun(&fun, json!({})),
+            json!([{"Move": local_place(1)}]),
+            local_place(0),
+            &target,
+            &on_unwind,
+        )
     }
     fn call_then_return(fun: u64) -> Vec<Value> {
         vec![
@@ -60,29 +53,20 @@ fn address_escape_walk_memo_matches_an_unmemoized_walk() {
     fn fun_decl(def_id: u64, name: &str, body: Vec<Value>) -> Value {
         json!({
             "def_id": def_id,
-            "item_meta": {
-                "name": [{"Ident": [name, 0]}],
-                "span": span(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [{"Deduplicated": 0}],
-                "output": {"Deduplicated": 0}
-            },
-            "body": {"Unstructured": {
-                "span": span(),
-                "locals": {
-                    "arg_count": 1,
-                    "locals": [
+            "item_meta": mir_json::item_meta(span(), json!([{"Ident": [name, 0]}]), true),
+            "signature": mir_json::signature(
+                json!([{"Deduplicated": 0}]),
+                json!({"Deduplicated": 0}),
+            ),
+            "body": mir_json::unstructured(
+                span(),
+                1,
+                json!([
                         {"index": 0, "name": null, "span": span(), "ty": {"Deduplicated": 0}},
                         {"index": 1, "name": "p", "span": span(), "ty": {"Deduplicated": 0}}
-                    ]
-                },
-                "body": body
-            }}
+                    ]),
+                &body,
+            ),
         })
     }
 
@@ -153,7 +137,7 @@ fn raw_scalar_bodyless_callee_refuses_a_bool_beside_an_unknown_raw_arg() {
     use serde_json::json;
 
     let span = fixture_span();
-    let generics = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+    let generics = mir_json::no_generics();
     let bool_ty = json!({"Scalar": "Bool"});
     let usize_ty = json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let bool_ptr = json!({"RawPtr": [bool_ty, "Mut"]});
@@ -164,81 +148,57 @@ fn raw_scalar_bodyless_callee_refuses_a_bool_beside_an_unknown_raw_arg() {
     let caller = json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["probe", "write_flag"])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [bool_ty.clone(), usize_ptr.clone()],
-            "output": ret.clone()
-        },
-        "body": {"Unstructured": {
-            "span": span,
-            "locals": {"arg_count": 2, "locals": [
+        "signature": mir_json::signature(json!([bool_ty.clone(), usize_ptr.clone()]), ret.clone()),
+        "body": mir_json::unstructured(
+            &span,
+            2,
+            json!([
                 local(0, None, &ret),
                 local(1, Some("flag"), &bool_ty),
                 local(2, Some("p"), &usize_ptr),
                 local(3, Some("b"), &bool_ptr),
                 local(4, None, &ret)
-            ]},
-            "body": [
-                {
-                    "statements": [
+            ]),
+            json!([
+                mir_json::block(
+                    &span,
+                    json!([
                         {"span": span, "kind": {"Assign": [place(3, &bool_ptr), {"RawPtr": {
                             "place": place(1, &bool_ty),
                             "kind": "Mut",
                             "ptr_metadata": null
                         }}]}}
-                    ],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": {"Call": {
-                        "call": {
-                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                            "args": [
+                    ]),
+                    mir_json::call(
+                        mir_json::fun(1, &generics),
+                        json!([
                                 {"Move": place(2, &usize_ptr)},
                                 {"Move": place(3, &bool_ptr)}
-                            ]
-                        },
-                        "dest": place(4, &ret),
-                        "target": 1,
-                        "on_unwind": 2
-                    }}}
-                },
-                {
-                    "statements": [{"span": span, "kind": {"Assign": [
+                            ]),
+                        place(4, &ret),
+                        1,
+                        2,
+                    ),
+                ),
+                mir_json::block(
+                    &span,
+                    json!([{"span": span, "kind": {"Assign": [
                         place(0, &ret),
                         {"Use": [{"Read": place(4, &ret)}, "Yes"]}
-                    ]}}],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": "Return"}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": "UnwindResume"}
-                }
-            ]
-        }}
+                    ]}}]),
+                    "Return",
+                ),
+                mir_json::block(&span, json!([]), "UnwindResume"),
+            ]),
+        ),
     });
     let sink = json!({
         "def_id": 1,
         "item_meta": fixture_item_meta(ident_path(&["probe", "sink"])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [usize_ptr.clone(), bool_ptr.clone()],
-            "output": ret.clone()
-        },
-        "body": null
+        "signature": mir_json::signature(json!([usize_ptr.clone(), bool_ptr.clone()]), ret.clone()),
+        "body": null,
     });
-    let file = json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "probe",
-            "type_decls": [],
-            "fun_decls": [caller, sink],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate("probe", json!({"fun_decls": [caller, sink]}));
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("probe fixture parses");
     let err = lower_function(&llbc, "write_flag").expect_err(
         "a body-less callee with a parameter bool and an unknown *mut usize must stay unlowered",
@@ -329,7 +289,7 @@ fn assert_integer_key_is_passed_as_the_word(leaf: &str) {
     use serde_json::json;
 
     let span = fixture_span();
-    let generics = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+    let generics = mir_json::no_generics();
     let i64 = i64_ty();
     let i64_ref = json!({"Ref": ["Erased", i64.clone(), "Shared"]});
     let place = |index: u64, ty: &serde_json::Value| json!({"kind": {"Local": index}, "ty": ty});
@@ -337,77 +297,53 @@ fn assert_integer_key_is_passed_as_the_word(leaf: &str) {
     let caller = json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["probe", "hash_key"])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [i64.clone()],
-            "output": i64.clone()
-        },
-        "body": {"Unstructured": {
-            "span": span,
-            "locals": {"arg_count": 1, "locals": [
+        "signature": mir_json::signature(json!([i64.clone()]), i64.clone()),
+        "body": mir_json::unstructured(
+            &span,
+            1,
+            json!([
                 local(0, None, &i64),
                 local(1, Some("key"), &i64),
                 local(2, Some("t"), &i64_ref),
                 local(3, None, &i64)
-            ]},
-            "body": [
-                {
-                    "statements": [
+            ]),
+            json!([
+                mir_json::block(
+                    &span,
+                    json!([
                         {"span": span, "kind": {"Assign": [place(2, &i64_ref), {"Ref": {
                             "place": place(1, &i64),
                             "kind": "Shared",
                             "ptr_metadata": null
                         }}]}}
-                    ],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": {"Call": {
-                        "call": {
-                            "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                            "args": [{"Move": place(2, &i64_ref)}]
-                        },
-                        "dest": place(3, &i64),
-                        "target": 1,
-                        "on_unwind": 2
-                    }}}
-                },
-                {
-                    "statements": [{"span": span, "kind": {"Assign": [
+                    ]),
+                    mir_json::call(
+                        mir_json::fun(1, &generics),
+                        json!([{"Move": place(2, &i64_ref)}]),
+                        place(3, &i64),
+                        1,
+                        2,
+                    ),
+                ),
+                mir_json::block(
+                    &span,
+                    json!([{"span": span, "kind": {"Assign": [
                         place(0, &i64),
                         {"Use": [{"Read": place(3, &i64)}, "Yes"]}
-                    ]}}],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": "Return"}
-                },
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span, "kind": "UnwindResume"}
-                }
-            ]
-        }}
+                    ]}}]),
+                    "Return",
+                ),
+                mir_json::block(&span, json!([]), "UnwindResume"),
+            ]),
+        ),
     });
     let hash = json!({
         "def_id": 1,
         "item_meta": fixture_item_meta(ident_path(&["probe", leaf])),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [i64_ref.clone()],
-            "output": i64.clone()
-        },
-        "body": null
+        "signature": mir_json::signature(json!([i64_ref.clone()]), i64.clone()),
+        "body": null,
     });
-    let file = json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "probe",
-            "type_decls": [],
-            "fun_decls": [caller, hash],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+    let file = mir_json::krate("probe", json!({"fun_decls": [caller, hash]}));
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
     let graph = lower_function(&llbc, "hash_key")
         .unwrap_or_else(|err| panic!("residual shared &i64 key must lower: {err}"));

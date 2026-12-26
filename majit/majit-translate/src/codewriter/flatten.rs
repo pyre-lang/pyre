@@ -1903,16 +1903,7 @@ mod tests {
         let mut graph = FunctionGraph::new("keepalive_live");
         let entry = graph.startblock;
         let owner = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "owner".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("owner", ValueType::Ref(None)), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&owner, ConcreteType::GcRef);
         graph.push_inputarg_var(entry, owner.clone());
@@ -2398,12 +2389,7 @@ mod tests {
         let input_var = graph
             .push_op_var(
                 entry,
-                OpKind::Input {
-                    name: "a".into(),
-                    ty: crate::model::ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("a", crate::model::ValueType::Int),
                 true,
             )
             .unwrap();
@@ -3365,24 +3351,14 @@ mod tests {
         let obj = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("obj", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let flag = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "flag".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("flag", ValueType::Int),
                 true,
             )
             .unwrap();

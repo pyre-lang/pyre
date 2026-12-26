@@ -3601,6 +3601,7 @@ mod tests {
     use super::*;
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::flowspace::model::{Block, BlockRefExt, HOST_ENV, LAST_EXCEPTION, Link};
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, operation, typed_var};
     use crate::translator::rtyper::lltypesystem::lltype::{
         _getconcretetype, Array, FuncType, GCREF, LowLevelType, Ptr, cast_opaque_ptr, functionptr,
         functionptr_for_graph_with_type, getfunctionptr, nullptr,
@@ -4960,11 +4961,7 @@ mod tests {
         // `LLFrame.op_int_add_ovf`: ovfcheck(x + y); OverflowError becomes
         // pending_exception via `make_llexception`. Keep the annotator
         // alive: `RPythonTyper` holds only a Weak to it.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         rtyper.finish_exceptiondata().expect("finish_exceptiondata");
         crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
         let interp = Rc::new(LLInterpreter::new(rtyper, false, None));
@@ -5041,11 +5038,7 @@ mod tests {
         // (`typer = self.llinterpreter.typer`). CURRENT_INTERPRETER stays
         // empty for the calling code.
         assert!(LLInterpreter::current_interpreter().is_none());
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         rtyper.finish_exceptiondata().expect("finish_exceptiondata");
         crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
         let interp = Rc::new(LLInterpreter::new(rtyper, false, None));
@@ -5136,35 +5129,23 @@ mod tests {
         use crate::annotator::model::{SomeInteger, SomeList, SomeValue};
         use crate::translator::rtyper::rint::IntegerRepr;
         use crate::translator::rtyper::rlist::ListRepr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
+        let (ann, rtyper) = initialized_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let list_repr: Arc<ListRepr> =
             Arc::new(ListRepr::new(&rtyper, r_int).expect("ListRepr::new"));
         let list_lltype = list_repr.lowleveltype().clone();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_l1 = Variable::new();
-        v_l1.set_concretetype(Some(list_lltype.clone()));
-        let v_l2 = Variable::new();
-        v_l2.set_concretetype(Some(list_lltype.clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
-                vec![Hlvalue::Variable(v_l1), Hlvalue::Variable(v_l2)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let llops = empty_llops(&rtyper);
+        let v_l1 = typed_var(list_lltype.clone());
+        let v_l2 = typed_var(list_lltype.clone());
+        let v_result = typed_var(LowLevelType::Void);
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "simple_call",
+            vec![Hlvalue::Variable(v_l1), Hlvalue::Variable(v_l2)],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s.borrow_mut().extend([
             SomeValue::List(SomeList::new(ListDef::new(
                 None,
@@ -7626,37 +7607,29 @@ mod tests {
         .expect("nested struct")
     }
 
+    /// `LLFrame.op_getfield` / `op_getinteriorfield`: a container field or
+    /// interior pointer raises AssertionError.
     #[test]
-    fn getfield_of_container_field_raises() {
-        // `LLFrame.op_getfield`: container field (inlined sub-struct) is
-        // `AssertionError`, not a value.
-        let mut frame = dummy_frame();
-        let p = nested_struct_ptr();
-        let err = frame
-            .getoperationhandler(
-                "getfield",
-                &[LLValue::Ptr(Box::new(p)), LLValue::Str("sub".into())],
-                None,
-            )
-            .expect_err("container field")
-            .into_task_error();
-        assert!(err.message.contains("AssertionError"), "{}", err.message);
-    }
-
-    #[test]
-    fn getinteriorfield_of_interior_pointer_raises() {
-        // `LLFrame.op_getinteriorfield`: walking to an inlined Raw sub-struct
-        // of a Gc parent lands on `_interior_ptr`.
-        let mut frame = dummy_frame();
-        let p = nested_struct_ptr();
-        let err = frame
-            .getoperationhandler(
-                "getinteriorfield",
-                &[LLValue::Ptr(Box::new(p)), LLValue::Str("sub".into())],
-                None,
-            )
-            .expect_err("interior pointer")
-            .into_task_error();
-        assert!(err.message.contains("AssertionError"), "{}", err.message);
+    fn getfield_and_getinteriorfield_of_container_raise() {
+        for (op, expect) in [
+            ("getfield", "container field"),
+            ("getinteriorfield", "interior pointer"),
+        ] {
+            let mut frame = dummy_frame();
+            let p = nested_struct_ptr();
+            let err = frame
+                .getoperationhandler(
+                    op,
+                    &[LLValue::Ptr(Box::new(p)), LLValue::Str("sub".into())],
+                    None,
+                )
+                .expect_err(expect)
+                .into_task_error();
+            assert!(
+                err.message.contains("AssertionError"),
+                "{op}: {}",
+                err.message
+            );
+        }
     }
 }

@@ -99,46 +99,6 @@ impl RegisterList {
             }
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn root_with(
-        &self,
-        owner: majit_metainterp::FrontendResrefOwner,
-    ) -> RegisterListRoot {
-        let payload = super::FrontendBoxArea::new(Rc::as_ptr(&self.0), owner);
-        let area = unsafe {
-            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
-                walk_register_list,
-                std::ptr::from_ref(payload.as_ref()).cast(),
-                "miframe_ref_list",
-            )
-        };
-        RegisterListRoot {
-            _area: area,
-            _payload: payload,
-            _owner: self.clone(),
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct RegisterListRoot {
-    _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
-    _payload: Box<super::FrontendBoxArea>,
-    _owner: RegisterList,
-}
-
-#[cfg(test)]
-unsafe fn walk_register_list(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    // Registered storage is Rc-owned, not part of a borrowed PyreSym. All
-    // mutator methods release the list borrow before any collecting call.
-    let area = unsafe { &*(data as *const super::FrontendBoxArea) };
-    let list = unsafe { &*(area.storage as *const RefCell<Option<Vec<OpRef>>>) };
-    if let Some(values) = list.borrow_mut().as_mut() {
-        for value in values {
-            super::walk_frontend_box(value, area.owner, visitor);
-        }
-    }
 }
 
 impl super::RegisterValues for RegisterList {

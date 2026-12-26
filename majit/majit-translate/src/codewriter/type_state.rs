@@ -1592,16 +1592,7 @@ mod tests {
         ty: ValueType,
     ) -> crate::flowspace::model::Variable {
         let var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: name.into(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input(name, ty), true)
             .unwrap();
         graph.push_inputarg_var(graph.startblock, var.clone());
         var

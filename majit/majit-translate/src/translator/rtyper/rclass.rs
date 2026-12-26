@@ -72,10 +72,8 @@ use crate::annotator::classdesc::{ClassDef, ClassDesc, ClassDictEntry};
 pub(crate) use crate::annotator::description::ClassDefKey;
 use crate::annotator::description::DescEntry;
 use crate::annotator::model::{DescKind, SomeInstance, SomePBC, SomeValue};
-use crate::codewriter::type_state::ConcreteType;
 use crate::flowspace::model::{ConstValue, Constant, Hlvalue, HostObject, Variable};
 use crate::front::semantic::LayoutKind;
-use crate::model::{BlockId, FunctionGraph, OpKind, SpaceOperation};
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     self, _ptr, ForwardReference, GcKind, LowLevelType, Ptr, PtrTarget, RUNTIME_TYPE_INFO, Struct,
@@ -2650,15 +2648,6 @@ impl InstanceRepr {
             .as_ref()
             .map(|cd| cd.borrow().name.clone())
             .unwrap_or_default()
-    }
-
-    /// This repr as the `Arc` cached in `rtyper.instance_reprs`.
-    fn arc_self(&self) -> Result<Arc<InstanceRepr>, TyperError> {
-        let rtyper = self
-            .rtyper
-            .upgrade()
-            .ok_or_else(|| TyperError::message("InstanceRepr.arc_self: rtyper weak ref expired"))?;
-        getinstancerepr(&rtyper, self.classdef.as_ref(), self.gcflavor)
     }
 
     fn no_typeptr_error(&self, op: &str) -> TyperError {
@@ -7297,6 +7286,7 @@ pub(crate) type InstanceReprKey = (Option<ClassDefKey>, Flavor);
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_support::rtyping::{initialized_rtyper, typed_var};
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
 
     #[test]
@@ -7578,12 +7568,7 @@ pub(crate) mod tests {
 
     #[test]
     fn root_class_repr_init_vtable_writes_subclassrange_and_rtti() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = rtyper
             .rootclass_repr
             .borrow()
@@ -7607,13 +7592,8 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_init_vtable_writes_subclassrange_from_classdef_minmax_id() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let host = HostObject::new_class("C", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
@@ -7680,13 +7660,8 @@ pub(crate) mod tests {
 
     #[test]
     fn cast_vtable_to_typeptr_walks_super_chain_to_object_vtable() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let host = HostObject::new_class("C", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
@@ -7727,7 +7702,6 @@ pub(crate) mod tests {
 
     #[test]
     fn root_class_repr_convert_desc_returns_vtable_constant() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
         // ClassRepr.convert_desc upstream is the conversion entry for
         // SomeType-typed values (which route through `get_type_repr →
@@ -7736,11 +7710,7 @@ pub(crate) mod tests {
         // `getruntime` assert. Non-root ClassRepr.convert_desc is
         // exercised only via the inherited shape but never reached
         // with a mismatched `expected_type`.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("C", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(class_rc) = &entry else {
@@ -7870,13 +7840,8 @@ pub(crate) mod tests {
 
     #[test]
     fn root_class_repr_convert_const_routes_through_bookkeeper() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("D", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(class_rc) = &entry else {
@@ -7904,13 +7869,8 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_convert_desc_rejects_unrelated_class() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         // Two unrelated classes (no common ancestor in HostObject mro
         // beyond `object`). The receiver `inst_a` rejects converting
         // for desc(B) because B is not a subclass of A.
@@ -7938,13 +7898,8 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_fromtypeptr_emits_cast_pointer_with_self_lowleveltype() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("E", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(rc) = &entry else {
@@ -7960,8 +7915,7 @@ pub(crate) mod tests {
         };
 
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-        let vcls = Variable::new();
-        vcls.set_concretetype(Some(CLASSTYPE.clone()));
+        let vcls = typed_var(CLASSTYPE.clone());
         let v = inst
             .fromtypeptr(Hlvalue::Variable(vcls), &mut llops)
             .expect("fromtypeptr");
@@ -7972,13 +7926,8 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_getclsfield_traverses_rbase_until_root_then_errors() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("F", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(rc) = &entry else {
@@ -7994,8 +7943,7 @@ pub(crate) mod tests {
         };
 
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-        let vcls = Variable::new();
-        vcls.set_concretetype(Some(CLASSTYPE.clone()));
+        let vcls = typed_var(CLASSTYPE.clone());
         // No clsfield named "missing_attr" anywhere in the chain →
         // routes through F → rbase (RootClassRepr) which terminates
         // with a MissingRTypeAttribute-style structured error.
@@ -8007,13 +7955,8 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_getpbcfield_internal_error_when_field_unknown() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("G", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(rc) = &entry else {
@@ -8029,8 +7972,7 @@ pub(crate) mod tests {
         };
 
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-        let vcls = Variable::new();
-        vcls.set_concretetype(Some(CLASSTYPE.clone()));
+        let vcls = typed_var(CLASSTYPE.clone());
         let err = inst
             .getpbcfield(Hlvalue::Variable(vcls), 0, "missing_pbc_attr", &mut llops)
             .unwrap_err();
@@ -8039,16 +7981,11 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_rtype_issubtype_const_branch_emits_direct_call_to_ll_issubclass_const() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{HostObject, SpaceOperation};
         use crate::flowspace::operation::OpKind;
         use crate::translator::rtyper::rtyper::HighLevelOp;
         use std::cell::RefCell as StdRef;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("Z", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(rc) = &entry else {
@@ -8069,14 +8006,12 @@ pub(crate) mod tests {
         // producing a CLASSTYPE-typed Constant whose value is the
         // vtable `_ptr`. The const-branch probe then reads
         // `subclassrange_min/max` off that vtable.
-        let v_cls1 = Variable::new();
-        v_cls1.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_cls1 = typed_var(CLASSTYPE.clone());
         let v_cls1_h = Hlvalue::Variable(v_cls1);
 
         let v_cls2_h = Hlvalue::Constant(Constant::new(ConstValue::HostObject(host)));
 
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Bool));
+        let result_var = typed_var(LowLevelType::Bool);
         let spaceop = SpaceOperation::new(
             OpKind::IsSubtype.opname(),
             vec![v_cls1_h.clone(), v_cls2_h.clone()],
@@ -8132,28 +8067,20 @@ pub(crate) mod tests {
 
     #[test]
     fn class_repr_rtype_issubtype_var_branch_emits_direct_call_to_ll_issubclass() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::SpaceOperation;
         use crate::flowspace::operation::OpKind;
         use crate::translator::rtyper::rtyper::HighLevelOp;
         use std::cell::RefCell as StdRef;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let root = rtyper.rootclass_repr.borrow().clone().unwrap();
         // Use rootclass to keep the example simple — the variable
         // branch doesn't need a subclass classdef.
 
-        let v_cls1 = Variable::new();
-        v_cls1.set_concretetype(Some(CLASSTYPE.clone()));
-        let v_cls2 = Variable::new();
-        v_cls2.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_cls1 = typed_var(CLASSTYPE.clone());
+        let v_cls2 = typed_var(CLASSTYPE.clone());
         let v_cls1_h = Hlvalue::Variable(v_cls1);
         let v_cls2_h = Hlvalue::Variable(v_cls2);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Bool));
+        let result_var = typed_var(LowLevelType::Bool);
         let spaceop = SpaceOperation::new(
             OpKind::IsSubtype.opname(),
             vec![v_cls1_h.clone(), v_cls2_h.clone()],
@@ -8211,26 +8138,18 @@ pub(crate) mod tests {
     /// path — not just the inherent method.
     #[test]
     fn translate_operation_issubtype_routes_through_root_class_repr_trait_override() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::SpaceOperation;
         use crate::flowspace::operation::OpKind;
         use crate::translator::rtyper::rtyper::HighLevelOp;
         use std::cell::RefCell as StdRef;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let root = rtyper.rootclass_repr.borrow().clone().unwrap();
 
-        let v_cls1 = Variable::new();
-        v_cls1.set_concretetype(Some(CLASSTYPE.clone()));
-        let v_cls2 = Variable::new();
-        v_cls2.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_cls1 = typed_var(CLASSTYPE.clone());
+        let v_cls2 = typed_var(CLASSTYPE.clone());
         let v_cls1_h = Hlvalue::Variable(v_cls1);
         let v_cls2_h = Hlvalue::Variable(v_cls2);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Bool));
+        let result_var = typed_var(LowLevelType::Bool);
         let spaceop = SpaceOperation::new(
             OpKind::IsSubtype.opname(),
             vec![v_cls1_h.clone(), v_cls2_h.clone()],
@@ -8264,12 +8183,7 @@ pub(crate) mod tests {
 
     #[test]
     fn root_class_repr_getruntime_returns_vtable() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = rtyper.rootclass_repr.borrow().clone().unwrap();
         let v1 = repr.getruntime(&CLASSTYPE.clone()).unwrap();
         let v2 = repr.getruntime(&CLASSTYPE.clone()).unwrap();
@@ -8281,12 +8195,7 @@ pub(crate) mod tests {
 
     #[test]
     fn instance_repr_none_classdef_carries_gc_object_type() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = InstanceRepr::new_rootinstance(&rtyper, Flavor::Gc);
         assert!(repr.classdef().is_none());
         assert_eq!(repr.gcflavor(), Flavor::Gc);
@@ -8299,27 +8208,17 @@ pub(crate) mod tests {
 
     #[test]
     fn instance_repr_none_classdef_setup_ok() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let repr = InstanceRepr::new_rootinstance(&rtyper, Flavor::Gc);
         Repr::setup(&repr).expect("setup classdef=None path");
     }
 
     #[test]
     fn generic_enum_variant_repr_contains_payload_after_constructor_setattr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
         use std::collections::HashMap;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let root = "option::Option<Vec<u8>>";
         let variant = "option::Option<Vec<u8>>::Some";
@@ -8380,18 +8279,13 @@ pub(crate) mod tests {
 
     #[test]
     fn enum_discriminant_read_lowers_to_instance_getfield() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInstance, SomeInteger, SomeString, SomeValue};
         use crate::flowspace::model::{Constant, SpaceOperation};
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::rint::signed_repr;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let mut fields = StructFieldRegistry::default();
         fields.fields.insert(
@@ -8411,15 +8305,13 @@ pub(crate) mod tests {
         let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("getinstancerepr");
         Repr::setup(repr.as_ref()).expect("setup");
 
-        let v_inst = Variable::new();
-        v_inst.set_concretetype(Some(repr.lowleveltype().clone()));
+        let v_inst = typed_var(repr.lowleveltype().clone());
         let v_inst_h = Hlvalue::Variable(v_inst);
         let v_attr = Hlvalue::Constant(Constant::with_concretetype(
             ConstValue::byte_str("__discriminant"),
             LowLevelType::Void,
         ));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Signed));
+        let v_result = typed_var(LowLevelType::Signed);
         let spaceop = SpaceOperation::new(
             "getattr",
             vec![v_inst_h.clone(), v_attr.clone()],
@@ -8472,16 +8364,11 @@ pub(crate) mod tests {
         Arc<InstanceRepr>,
         i64,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
         use std::collections::HashMap;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let mut fields = StructFieldRegistry::default();
         for base in [
@@ -8646,16 +8533,11 @@ pub(crate) mod tests {
         Arc<InstanceRepr>,
         i64,
     ) {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
         use crate::front::semantic::ClassIdentity;
         use std::collections::HashMap;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let mut fields = StructFieldRegistry::default();
         fields.fields.insert(
@@ -8841,15 +8723,10 @@ pub(crate) mod tests {
 
     #[test]
     fn enum_without_discriminant_stays_object_headed() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
         use crate::front::semantic::ClassIdentity;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let mut fields = StructFieldRegistry::default();
         fields.fields.insert(
@@ -8886,16 +8763,11 @@ pub(crate) mod tests {
 
     #[test]
     fn enum_wide_tag_keeps_typeptr_path() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
         use crate::front::semantic::ClassIdentity;
         use std::collections::HashMap;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let mut fields = StructFieldRegistry::default();
         fields.fields.insert(
@@ -8948,8 +8820,7 @@ pub(crate) mod tests {
     }
 
     fn dummy_instance(repr: &InstanceRepr) -> Hlvalue {
-        let v = Variable::new();
-        v.set_concretetype(Some(repr.lowleveltype().clone()));
+        let v = typed_var(repr.lowleveltype().clone());
         Hlvalue::Variable(v)
     }
 
@@ -9153,8 +9024,7 @@ pub(crate) mod tests {
         );
 
         let make_hop = |repr: &Arc<InstanceRepr>, classdef: Rc<RefCell<ClassDef>>| {
-            let v_obj = Variable::new();
-            v_obj.set_concretetype(Some(repr.lowleveltype().clone()));
+            let v_obj = typed_var(repr.lowleveltype().clone());
             let v_obj_h = Hlvalue::Variable(v_obj.clone());
             let v_result = Variable::new();
             let spaceop =
@@ -9252,11 +9122,9 @@ pub(crate) mod tests {
 
         let classdesc = variant_cd.borrow().classdesc.clone();
         let s_cls = SomeValue::PBC(SomePBC::new(vec![DescEntry::Class(classdesc)], false));
-        let v_obj = Variable::new();
-        v_obj.set_concretetype(Some(base_repr.lowleveltype().clone()));
+        let v_obj = typed_var(base_repr.lowleveltype().clone());
         let v_obj_h = Hlvalue::Variable(v_obj);
-        let v_cls = Variable::new();
-        v_cls.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_cls = typed_var(CLASSTYPE.clone());
         let v_result = Variable::new();
         let spaceop = SpaceOperation::new(
             "isinstance",
@@ -9300,8 +9168,7 @@ pub(crate) mod tests {
         assert_eq!(func._name, "ll_enum_isinstance_const");
 
         let hop_leaf = {
-            let v_obj = Variable::new();
-            v_obj.set_concretetype(Some(variant_repr.lowleveltype().clone()));
+            let v_obj = typed_var(variant_repr.lowleveltype().clone());
             let v_obj_h = Hlvalue::Variable(v_obj);
             let v_result = Variable::new();
             let spaceop = SpaceOperation::new(
@@ -9410,17 +9277,12 @@ pub(crate) mod tests {
 
     #[test]
     fn instance_repr_pyerror_to_exc_object_emits_residual_direct_call() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInstance, SomeObject, SomeValue};
         use crate::flowspace::model::{HostObject, SpaceOperation};
         use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
         use std::cell::RefCell as StdRef;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("pyre_interpreter.error.PyError", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(rc) = &entry else {
@@ -9430,11 +9292,9 @@ pub(crate) mod tests {
         let repr = getinstancerepr(&rtyper, Some(&cd), Flavor::Gc).unwrap();
         Repr::setup(repr.as_ref()).unwrap();
 
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(repr.lowleveltype().clone()));
+        let v_self = typed_var(repr.lowleveltype().clone());
         let v_self_h = Hlvalue::Variable(v_self);
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(OBJECTPTR.clone()));
+        let v_result = typed_var(OBJECTPTR.clone());
         let spaceop = SpaceOperation::new(
             "simple_call",
             vec![v_self_h.clone()],
@@ -9650,12 +9510,7 @@ pub(crate) mod tests {
     }
 
     fn fresh_rtyper() -> Rc<RPythonTyper> {
-        use crate::annotator::annrpython::RPythonAnnotator;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         rtyper
     }
 
@@ -9685,8 +9540,7 @@ pub(crate) mod tests {
         let repr = getinstancerepr(&rtyper, None, Flavor::Gc).expect("root instance repr");
         Repr::setup(repr.as_ref()).expect("setup root instance repr");
 
-        let v_obj = Variable::new();
-        v_obj.set_concretetype(Some(repr.lowleveltype().clone()));
+        let v_obj = typed_var(repr.lowleveltype().clone());
         let v_obj_h = Hlvalue::Variable(v_obj.clone());
         let v_result = Variable::new();
         let spaceop =
@@ -9722,13 +9576,8 @@ pub(crate) mod tests {
 
     #[test]
     fn instance_repr_get_reusable_prebuilt_instance_caches_and_writes_typeptr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let host = HostObject::new_class("ExcClass", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
@@ -9794,13 +9643,8 @@ pub(crate) mod tests {
         // recurse without bound on the instance graph, this overflows;
         // RPython's deferred-setup worklist + `None` recursion sentinel
         // keep it bounded.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         // Pure-instance cycle (no Vec/array fields, whose `ListRepr` is
         // not yet ported): Outer.obj -> Boxed.typ -> TypeObj.base ->
@@ -9847,13 +9691,8 @@ pub(crate) mod tests {
 
     #[test]
     fn instance_repr_create_instance_allocates_immortal_struct() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("Bare", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let crate::annotator::description::DescEntry::Class(rc) = &entry else {
@@ -9871,13 +9710,8 @@ pub(crate) mod tests {
         // rclass.py — `if value is None: return self.null_instance()`.
         // null_instance returns `nullptr(self.object_type)` wrapped as
         // ConstValue::LLPtr; concretetype tracks `self.lowleveltype`.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("init exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("Bare2", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let DescEntry::Class(rc) = &entry else {
@@ -9909,13 +9743,8 @@ pub(crate) mod tests {
         // concrete InstanceRepr and upcasts. For the root repr,
         // classdesc.py makes `classdef.commonbase(None) == None`,
         // so the guard is vacuously satisfied.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("init exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("RootDelegated", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let DescEntry::Class(rc) = &entry else {
@@ -9955,13 +9784,8 @@ pub(crate) mod tests {
         // initialize_prebuilt_data branch only writes the root
         // `typeptr`, so the cache identity is observable through the
         // resulting `LLPtr` `_identity` equality.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::HostObject;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("init exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("PrebuiltCls", vec![]);
         let entry = ann.bookkeeper.getdesc(&host).unwrap();
         let DescEntry::Class(rc) = &entry else {
@@ -10013,7 +9837,6 @@ pub(crate) mod tests {
         // whose type is `self.lowleveltype` (the instance struct ptr
         // `create_instance` would return), never a translation-time
         // malloc copy.
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{HostGetAttrError, HostObject, NativeInstanceDict};
         struct LiveRef {
             addr: i64,
@@ -10030,11 +9853,7 @@ pub(crate) mod tests {
             }
         }
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("init exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let class = HostObject::new_class("LiveCls", vec![]);
         let entry = ann.bookkeeper.getdesc(&class).unwrap();
         let DescEntry::Class(rc) = &entry else {
@@ -10076,13 +9895,10 @@ pub(crate) mod tests {
 
     #[test]
     fn prebuilt_data_defers_nested_initialization_and_reads_descriptors() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::HostObject;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
+        let (ann, rtyper) = initialized_rtyper();
         let host_class = HostObject::new_class("PrebuiltDescriptor", vec![]);
         let cd = ann.bookkeeper.getuniqueclassdef(&host_class).unwrap();
         ClassDef::generalize_attr(
@@ -10549,14 +10365,9 @@ pub(crate) mod tests {
 
     #[test]
     fn buildinstancerepr_returns_virtualizable_instance_repr_when_class_declares_it() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{ConstValue, HostObject};
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let mut members = indexmap::IndexMap::new();
         members.insert(
             "_virtualizable_".into(),
@@ -10588,15 +10399,10 @@ pub(crate) mod tests {
 
     #[test]
     fn virtualizable_setup_stamps_accessor_ranking_on_struct_hints() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::model::SomeInteger;
         use crate::flowspace::model::{ConstValue, HostObject};
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let mut members = indexmap::IndexMap::new();
         members.insert(
             "_virtualizable_".into(),
@@ -10979,13 +10785,7 @@ pub(crate) mod tests {
 
     #[test]
     fn buildinstancerepr_unboxedvalue_without_taggedpointers_falls_back_to_plain_instance_repr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
-
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let classdef = ClassDef::new_standalone("pkg.UnboxedValue", None);
 
         let repr =
@@ -11964,14 +11764,9 @@ pub(crate) mod tests {
     /// such edge.
     #[test]
     fn gc_opaque_ptr_converts_to_root_instance_by_cast_opaque_ptr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::translator::rtyper::lltypesystem::lltype::{OpaqueType, Ptr};
         use crate::translator::rtyper::rmodel::PtrRepr;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_root = getinstancerepr(&rtyper, None, Flavor::Gc).expect("root InstanceRepr");
 
         let gc_opaque = Ptr::from_container_type(LowLevelType::Opaque(Box::new(OpaqueType::gc(
@@ -11979,8 +11774,7 @@ pub(crate) mod tests {
         ))))
         .unwrap();
         let r_ptr = PtrRepr::new(gc_opaque.clone());
-        let v = Variable::new();
-        v.set_concretetype(Some(LowLevelType::Ptr(Box::new(gc_opaque))));
+        let v = typed_var(LowLevelType::Ptr(Box::new(gc_opaque)));
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let converted = super::super::pairtype::pair_convert_from_to(
             &r_ptr,
@@ -12004,8 +11798,7 @@ pub(crate) mod tests {
             Ptr::from_container_type(LowLevelType::Opaque(Box::new(OpaqueType::new("RAW"))))
                 .unwrap();
         let r_raw = PtrRepr::new(raw_opaque.clone());
-        let v_raw = Variable::new();
-        v_raw.set_concretetype(Some(LowLevelType::Ptr(Box::new(raw_opaque))));
+        let v_raw = typed_var(LowLevelType::Ptr(Box::new(raw_opaque)));
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let converted = super::super::pairtype::pair_convert_from_to(
             &r_raw,
@@ -12714,8 +12507,7 @@ pub(crate) mod tests {
             field.internal_repr.as_ref().unwrap().lowleveltype(),
             &field.storage_type
         );
-        let value = Variable::new();
-        value.set_concretetype(Some(LowLevelType::Signed));
+        let value = typed_var(LowLevelType::Signed);
         let mut llops = LowLevelOpList::new(rtyper, None);
         let converted = llops
             .convertvar(
@@ -12751,8 +12543,7 @@ pub(crate) mod tests {
             .getuniqueclassdef(&ok_host)
             .expect("Result::Ok classdef");
         let ok_repr = getinstancerepr(&rtyper, Some(&ok_cd), Flavor::Gc).expect("Result::Ok repr");
-        let v = Variable::new();
-        v.set_concretetype(Some(record_repr.lowleveltype().clone()));
+        let v = typed_var(record_repr.lowleveltype().clone());
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let err = llops
             .convertvar(Hlvalue::Variable(v), record_repr.as_ref(), ok_repr.as_ref())
@@ -12771,8 +12562,7 @@ pub(crate) mod tests {
 
         let other = ClassDef::new_standalone("fixture::Unrelated", None);
         let other_repr = getinstancerepr(&rtyper, Some(&other), Flavor::Gc).expect("unrelated");
-        let v2 = Variable::new();
-        v2.set_concretetype(Some(record_repr.lowleveltype().clone()));
+        let v2 = typed_var(record_repr.lowleveltype().clone());
         let mut llops2 = LowLevelOpList::new(rtyper, None);
         let err = llops2
             .convertvar(
@@ -12943,10 +12733,8 @@ pub(crate) mod tests {
         assert_eq!(field_repr.repr_class_id(), ReprClassId::RecordRepr);
         assert_eq!(field_repr.lowleveltype(), error_repr.lowleveltype());
 
-        let receiver = Variable::new();
-        receiver.set_concretetype(Some(err_repr.lowleveltype().clone()));
-        let value = Variable::new();
-        value.set_concretetype(Some(error_repr.lowleveltype().clone()));
+        let receiver = typed_var(err_repr.lowleveltype().clone());
+        let value = typed_var(error_repr.lowleveltype().clone());
         let mut llops = LowLevelOpList::new(rtyper, None);
         let converted = llops
             .convertvar(
@@ -12981,11 +12769,9 @@ pub(crate) mod tests {
             vec![],
             Flavor::Gc,
         );
-        let receiver = Variable::new();
-        receiver.set_concretetype(Some(repr.lowleveltype().clone()));
+        let receiver = typed_var(repr.lowleveltype().clone());
         let receiver_value = Hlvalue::Variable(receiver.clone());
-        let result = Variable::new();
-        result.set_concretetype(Some(repr.lowleveltype().clone()));
+        let result = typed_var(repr.lowleveltype().clone());
         let operation = SpaceOperation::new(
             "simple_call",
             vec![receiver_value.clone()],

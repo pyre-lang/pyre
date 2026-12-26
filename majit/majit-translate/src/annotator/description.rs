@@ -1269,7 +1269,7 @@ impl FunctionDesc {
     /// (`bookkeeper.py Bookkeeper.getdesc`). Identity selection for
     /// function-item constants reads these keys. Stores the registered
     /// path and the crate-stripped spelling
-    /// [`crate::local_crates::call_registry_funcobj_spellings`] accepts,
+    /// [`crate::local_crates::call_registry_funcobj_spellings_eq`] accepts,
     /// the same set `fn_const_registered_host` and
     /// `CallRegistry::lookup` compare through.
     pub(crate) fn record_funcobj_key(&mut self, path: &Rc<CallPath>) {

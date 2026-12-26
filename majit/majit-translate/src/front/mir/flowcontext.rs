@@ -506,7 +506,6 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// are not `&mut T`, so [`Lowering::gc_mut_ref_param_root`] keeps
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
-    pub(in crate::front::mir) closure_args_tuple_param: Option<usize>,
     /// Flow-carried `MutRef` cell provenance per tuple or tuple-borrow slot
     /// (`SomeTuple.union`). `None` before initialization or when empty in
     /// framestate mode.
@@ -3149,7 +3148,6 @@ impl<'a> Lowering<'a> {
             atomic_ref_place: std::collections::HashMap::new(),
             gc_mut_ref_params,
             gc_mut_ref_option_params,
-            closure_args_tuple_param,
             gc_mut_ref_tuple_fields,
             borrow_referents,
             gc_mut_ref_locals,

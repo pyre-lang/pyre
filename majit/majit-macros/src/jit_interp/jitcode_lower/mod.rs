@@ -4489,34 +4489,58 @@ mod tests {
     }
 
     #[test]
-    fn inline_helper_codegen_uses_canonical_r_surface() {
-        let helper = generate_inline_helper_jitcode_with_calls(
-            &parse_fn(
+    fn inline_helper_codegen_uses_canonical_call_surface() {
+        for (name, source, expected) in [
+            (
+                "r",
                 r#"
                 fn outer(arg: usize) -> usize {
                     callee(arg)
                 }
                 "#,
+                "inline_call_r_r",
             ),
-            &[inline_policy("callee")],
-            // ref_params, ref_fields, array_fields, int_fields,
-            // native_int_binops, native_tag_small, native_identity,
-            // headerless_structs, inlined_prefix — the surface these tests
-            // assert is the call encoding, which none of them participate in.
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .expect("jit_inline lowering should succeed")
-        .expect("helper should lower");
-        let body = helper.body.to_string();
-        assert!(body.contains("inline_call_r_r"));
+            (
+                "ir",
+                r#"
+                fn outer(lhs: usize, rhs: i64) -> i64 {
+                    callee(lhs, rhs)
+                }
+                "#,
+                "inline_call_ir_i",
+            ),
+            (
+                "irf",
+                r#"
+                fn outer(arg: f64) -> f64 {
+                    callee(arg)
+                }
+                "#,
+                "inline_call_irf_f",
+            ),
+        ] {
+            let helper = generate_inline_helper_jitcode_with_calls(
+                &parse_fn(source),
+                &[inline_policy("callee")],
+                // ref_params, ref_fields, array_fields, int_fields,
+                // native_int_binops, native_tag_small, native_identity,
+                // headerless_structs, inlined_prefix — the surface these tests
+                // assert is the call encoding, which none of them participate in.
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap_or_else(|err| panic!("{name}: jit_inline lowering should succeed: {err:?}"))
+            .unwrap_or_else(|| panic!("{name}: helper should lower"));
+            let body = helper.body.to_string();
+            assert!(body.contains(expected), "{name}: {body}");
+        }
     }
 
     /// A `native_identity` helper leaves no call behind: the argument's
@@ -4558,68 +4582,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_helper_codegen_uses_canonical_ir_surface() {
-        let helper = generate_inline_helper_jitcode_with_calls(
-            &parse_fn(
-                r#"
-                fn outer(lhs: usize, rhs: i64) -> i64 {
-                    callee(lhs, rhs)
-                }
-                "#,
-            ),
-            &[inline_policy("callee")],
-            // ref_params, ref_fields, array_fields, int_fields,
-            // native_int_binops, native_tag_small, native_identity,
-            // headerless_structs, inlined_prefix — the surface these tests
-            // assert is the call encoding, which none of them participate in.
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .expect("jit_inline lowering should succeed")
-        .expect("helper should lower");
-        let body = helper.body.to_string();
-        assert!(body.contains("inline_call_ir_i"));
-    }
-
-    #[test]
-    fn inline_helper_codegen_uses_canonical_irf_surface() {
-        let helper = generate_inline_helper_jitcode_with_calls(
-            &parse_fn(
-                r#"
-                fn outer(arg: f64) -> f64 {
-                    callee(arg)
-                }
-                "#,
-            ),
-            &[inline_policy("callee")],
-            // ref_params, ref_fields, array_fields, int_fields,
-            // native_int_binops, native_tag_small, native_identity,
-            // headerless_structs, inlined_prefix — the surface these tests
-            // assert is the call encoding, which none of them participate in.
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .expect("jit_inline lowering should succeed")
-        .expect("helper should lower");
-        let body = helper.body.to_string();
-        assert!(body.contains("inline_call_irf_f"));
-    }
-
-    #[test]
     fn inline_helper_param_layout_uses_dense_per_kind_banks() {
         let func = parse_fn(
             r#"
@@ -4655,45 +4617,34 @@ mod tests {
     }
 
     #[test]
-    fn explicit_inline_ref_policy_sets_ref_binding_kind() {
-        let call = parse_call("callee()");
-        let mut lowerer = Lowerer::new_with_call_policies(
-            None,
-            vec![(
-                vec!["callee".to_string()],
-                CallPolicySpec::Explicit(crate::jit_interp::CallPolicyKind::InlineRef),
-            )],
-            InferenceFailureMode::Panic,
-        );
-        let binding = lowerer
-            .lower_call_value(&call)
-            .expect("inline ref call should lower");
-        assert!(matches!(binding.kind, BindingKind::Ref));
-        let statements = &lowerer.statements;
-        let body = quote! { #(#statements)* }.to_string();
-        assert!(body.contains("add_sub_jitcode"));
-        assert!(body.contains("__sub_return_kind"));
-    }
-
-    #[test]
-    fn explicit_inline_float_policy_sets_float_binding_kind() {
-        let call = parse_call("callee()");
-        let mut lowerer = Lowerer::new_with_call_policies(
-            None,
-            vec![(
-                vec!["callee".to_string()],
-                CallPolicySpec::Explicit(crate::jit_interp::CallPolicyKind::InlineFloat),
-            )],
-            InferenceFailureMode::Panic,
-        );
-        let binding = lowerer
-            .lower_call_value(&call)
-            .expect("inline float call should lower");
-        assert!(matches!(binding.kind, BindingKind::Float));
-        let statements = &lowerer.statements;
-        let body = quote! { #(#statements)* }.to_string();
-        assert!(body.contains("add_sub_jitcode"));
-        assert!(body.contains("__sub_return_kind"));
+    fn explicit_inline_policy_sets_the_binding_kind() {
+        for (name, policy, kind) in [
+            (
+                "ref",
+                crate::jit_interp::CallPolicyKind::InlineRef,
+                BindingKind::Ref,
+            ),
+            (
+                "float",
+                crate::jit_interp::CallPolicyKind::InlineFloat,
+                BindingKind::Float,
+            ),
+        ] {
+            let call = parse_call("callee()");
+            let mut lowerer = Lowerer::new_with_call_policies(
+                None,
+                vec![(vec!["callee".to_string()], CallPolicySpec::Explicit(policy))],
+                InferenceFailureMode::Panic,
+            );
+            let binding = lowerer
+                .lower_call_value(&call)
+                .unwrap_or_else(|| panic!("{name}: the call should lower"));
+            assert_eq!(binding.kind, kind, "{name}");
+            let statements = &lowerer.statements;
+            let body = quote! { #(#statements)* }.to_string();
+            assert!(body.contains("add_sub_jitcode"), "{name}");
+            assert!(body.contains("__sub_return_kind"), "{name}");
+        }
     }
 
     #[test]

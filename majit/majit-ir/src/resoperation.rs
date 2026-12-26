@@ -7630,8 +7630,12 @@ mod tests {
         assert!(!OpCode::GuardTrue.is_guard_overflow());
     }
 
+    /// Plain calls, call_assembler, call_may_force, call_pure, call_release_gil,
+    /// call_loopinvariant, and cond_call_value are calls and have descriptors.
+    /// Backend helpers like CheckMemoryError and CallMallocNursery* are in the
+    /// call range but don't need descriptors.
     #[test]
-    fn test_call_subcategories() {
+    fn call_subcategories_are_calls_and_have_descriptors() {
         for op in all_opcodes() {
             if op.is_plain_call()
                 || op.is_call_assembler()
@@ -7641,11 +7645,8 @@ mod tests {
                 || op.is_call_loopinvariant()
                 || op.is_cond_call_value()
             {
-                assert!(
-                    op.is_call(),
-                    "{:?} is a call subcategory but not is_call()",
-                    op
-                );
+                assert!(op.is_call(), "{op:?}: is_call");
+                assert!(op.has_descr(), "{op:?}: has_descr");
             }
         }
     }
@@ -7833,26 +7834,6 @@ mod tests {
         for op in all_opcodes() {
             if op.is_guard() {
                 assert!(op.has_descr(), "guard {:?} should have has_descr=true", op);
-            }
-        }
-    }
-
-    #[test]
-    fn test_calls_have_descr() {
-        // All call subcategories (plain calls, call_assembler, call_may_force,
-        // call_pure, call_release_gil, call_loopinvariant, cond_call_value)
-        // must have descriptors. Backend helpers like CheckMemoryError and
-        // CallMallocNursery* are in the call range but don't need descriptors.
-        for op in all_opcodes() {
-            if op.is_plain_call()
-                || op.is_call_assembler()
-                || op.is_call_may_force()
-                || op.is_call_pure()
-                || op.is_call_release_gil()
-                || op.is_call_loopinvariant()
-                || op.is_cond_call_value()
-            {
-                assert!(op.has_descr(), "call {:?} should have has_descr=true", op);
             }
         }
     }

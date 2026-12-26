@@ -20251,10 +20251,11 @@ cache size\t: 8192 kB\n";
     #[test]
     fn ignore_finalizer_drops_an_unmanaged_address() {
         let mut gc = test_gc(4096);
-        let outside = Box::into_raw(Box::new([0usize; 4])) as usize;
-        GcAllocator::ignore_finalizer(&mut gc, GcRef(outside));
+        let mut outside = [0usize; 4];
+        let inner = &raw mut outside[2];
+        GcAllocator::ignore_finalizer(&mut gc, GcRef(inner as usize));
         GcAllocator::ignore_finalizer(&mut gc, GcRef::NULL);
-        unsafe { drop(Box::from_raw(outside as *mut [usize; 4])) };
+        assert_eq!(unsafe { (&raw const outside).read_volatile() }, [0; 4]);
     }
 
     /// incminimark.py `writebarrier_before_copy`: with no cards involved, a

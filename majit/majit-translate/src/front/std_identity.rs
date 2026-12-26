@@ -1041,14 +1041,7 @@ mod tests {
     use crate::model::{ValueType, call_args};
 
     fn path(segments: &[&str]) -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: segments.iter().map(|s| s.to_string()).collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+        CallTarget::function_path(segments.iter().map(|s| s.to_string()))
     }
 
     fn call(target: CallTarget, args: Vec<Variable>, result_ty: ValueType) -> OpKind {

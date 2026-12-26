@@ -242,42 +242,28 @@ impl Rtyper {
 mod tests {
     use super::*;
 
+    /// `get_standard_ll_exc_instance_by_class` resolves any standardexceptions
+    /// class the caller populates.
     #[test]
-    fn get_standard_ll_exc_instance_by_class_returns_resolved_overflow_pointer() {
+    fn get_standard_ll_exc_instance_by_class_returns_resolved_pointer() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let mut data = ExceptionData::new();
-        data.resolve_standard_exception_pointers(|name| match name {
-            "OverflowError" => Some(0xc0de),
-            _ => None,
-        });
-        let constant = data
-            .get_standard_ll_exc_instance_by_class("OverflowError")
-            .expect("OverflowError must be a standard exception");
-        match (&constant.value, constant.kind) {
-            (ConstantValue::Signed(p), Some(Kind::Ref)) => assert_eq!(*p, 0xc0de),
-            other => panic!("expected Signed(0xc0de)/Ref after resolve, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn get_standard_ll_exc_instance_by_class_returns_resolved_other_standard_pointer() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // R3 parity: RPython's get_standard_ll_exc_instance_by_class
-        // accepts any class in standardexceptions, not just
-        // OverflowError. Verify the generic lookup works for a
-        // second entry (the resolver decides which slots are
-        // populated).
-        let mut data = ExceptionData::new();
-        data.resolve_standard_exception_pointers(|name| match name {
-            "ZeroDivisionError" => Some(0xbeef),
-            _ => None,
-        });
-        let constant = data
-            .get_standard_ll_exc_instance_by_class("ZeroDivisionError")
-            .expect("ZeroDivisionError is a standard exception");
-        match (&constant.value, constant.kind) {
-            (ConstantValue::Signed(p), Some(Kind::Ref)) => assert_eq!(*p, 0xbeef),
-            other => panic!("expected Signed(0xbeef)/Ref, got {other:?}"),
+        for (name, ptr) in [
+            ("OverflowError", 0xc0de_i64),
+            ("ZeroDivisionError", 0xbeef_i64),
+        ] {
+            let mut data = ExceptionData::new();
+            data.resolve_standard_exception_pointers(
+                |exc| {
+                    if exc == name { Some(ptr) } else { None }
+                },
+            );
+            let constant = data
+                .get_standard_ll_exc_instance_by_class(name)
+                .expect(name);
+            match (&constant.value, constant.kind) {
+                (ConstantValue::Signed(p), Some(Kind::Ref)) => assert_eq!(*p, ptr, "{name}"),
+                other => panic!("{name}: expected Signed/Ref, got {other:?}"),
+            }
         }
     }
 

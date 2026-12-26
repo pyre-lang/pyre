@@ -9039,6 +9039,8 @@ mod tests {
     use super::*;
     use crate::flowspace::model::{ConstValue, HostObject};
     use crate::regalloc;
+    use crate::test_support::mir_json;
+    use crate::test_support::rtyping::initialized_rtyper;
 
     /// `heaptracker.py all_fielddescrs` skips `typeptr` only on the
     /// offset-0 first-field chain. A contained object's class word is a
@@ -12767,16 +12769,7 @@ mod tests {
     ) -> crate::flowspace::model::Variable {
         let block = graph.startblock;
         let var = graph
-            .push_op_var(
-                block,
-                crate::model::OpKind::Input {
-                    name: name.into(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, crate::model::OpKind::input(name, ty), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -14235,7 +14228,7 @@ mod tests {
         let inst = class
             .reusable_prebuilt_instance()
             .expect("empty class instance");
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class".into(),
             insns: vec![FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
                 crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
@@ -14271,7 +14264,7 @@ mod tests {
             .reusable_prebuilt_instance()
             .expect("empty class instance");
         let type_id = majit_ir::descr::StructId::from_canonical(owner).as_u64();
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class_prebuilt_size".into(),
             insns: vec![FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
                 crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
@@ -14309,7 +14302,7 @@ mod tests {
             .reusable_prebuilt_instance()
             .expect("same interned instance");
         assert_eq!(a.identity_id(), b.identity_id());
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class_dedup".into(),
             insns: vec![
                 FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
@@ -14338,7 +14331,7 @@ mod tests {
         let a = HostObject::new_instance(class.clone(), Vec::new());
         let b = HostObject::new_instance(class, Vec::new());
         assert_ne!(a.identity_id(), b.identity_id());
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class_two_hosts".into(),
             insns: vec![
                 FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
@@ -14376,7 +14369,7 @@ mod tests {
             empty_class_prebuilt_instance(&inst, Some(&cc)).is_none(),
             "a layout with instance fields is not convert_const's empty class"
         );
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "class_with_fields".into(),
             insns: vec![FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
                 crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
@@ -14438,7 +14431,7 @@ mod tests {
             ("interp_exceptions::EXC_EXCEPTION_TYPE", 0x20),
             ("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30),
         ]);
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "mismatch".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -14596,7 +14589,7 @@ mod tests {
             .expect("StopIteration");
         let mut cc = cc_with_exc_rows(&[("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30)]);
         cc.exception_class_hints = vec![hint];
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "minted_mismatch".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -14652,7 +14645,7 @@ mod tests {
         let other = HostObject::new_class("synth::E::C", vec![exception]);
         let mut cc = cc_with_exc_rows(&[("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30)]);
         cc.exception_class_hints = vec![hint];
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "other_host".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -14715,7 +14708,7 @@ mod tests {
             .lookup_exception_class("ValueError")
             .expect("ValueError");
         let cc = cc_with_exc_rows(&[("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30)]);
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "missing".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -15546,7 +15539,7 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&result_var, crate::model::ConcreteType::Signed);
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         asm
@@ -16037,7 +16030,7 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&base_var, crate::model::ConcreteType::GcRef);
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = flatten_graph(&graph, &mut regallocs);
+        let flat = flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
     }
@@ -16155,7 +16148,7 @@ mod tests {
         let mut rewritten = transformer.transform(&graph).graph;
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
 
@@ -16456,7 +16449,7 @@ mod tests {
         let mut rewritten = Transformer::new(&config).transform(&graph).graph;
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         asm.intern_type_static_addrs(intern);
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(cc));
@@ -17308,17 +17301,7 @@ mod tests {
             })
         };
         let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let s_ty = serde_json::json!({
-            "Adt": {
-                "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        });
+        let s_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let ref_ty = serde_json::json!({"Ref": ["Erased", s_ty, "Mut"]});
         let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
         let local =
@@ -17334,19 +17317,17 @@ mod tests {
         let use_copy = |src: serde_json::Value| serde_json::json!({"Use": [{"Read": src}, "No"]});
         let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span(), "kind": {"Assign": [dest, rvalue]}});
         let item_meta = |path: &[&str]| {
-            serde_json::json!({
-                "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                span(),
+                path.iter()
+                    .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "rawptr",
+        let file = mir_json::krate(
+            "rawptr",
+            serde_json::json!({
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": item_meta(&["rawptr", "S"]),
@@ -17368,40 +17349,29 @@ mod tests {
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": item_meta(&["rawptr", "bump"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [ref_ty],
-                        "output": i64_ty
-                    },
+                    "signature": mir_json::signature(serde_json::json!([ref_ty]), &i64_ty),
                     "src": "Normal",
-                    "body": {
-                        "Unstructured": {
-                            "span": span(),
-                            "locals": {
-                                "arg_count": 1,
-                                "locals": [
+                    "body": mir_json::unstructured(
+                        span(),
+                        1,
+                        serde_json::json!([
                                     {"index": 0, "name": null, "span": span(), "ty": i64_ty},
                                     {"index": 1, "name": "p", "span": span(), "ty": ref_ty},
                                     {"index": 2, "name": "tmp", "span": span(), "ty": i64_ty}
-                                ]
-                            },
-                            "body": [{
-                                "statements": [
-                                    assign(local(2, &i64_ty), use_copy(field(0))),
-                                    assign(field(1), use_copy(local(2, &i64_ty))),
-                                    assign(local(0, &i64_ty), use_copy(local(2, &i64_ty)))
-                                ],
-                                "kind": "Regular",
-                                "terminator": {"span": span(), "kind": "Return"}
-                            }]
-                        }
-                    }
+                                ]),
+                        serde_json::json!([mir_json::block(
+                            span(),
+                            serde_json::json!([
+                                assign(local(2, &i64_ty), use_copy(field(0))),
+                                assign(field(1), use_copy(local(2, &i64_ty))),
+                                assign(local(0, &i64_ty), use_copy(local(2, &i64_ty)))
+                            ]),
+                            "Return",
+                        )]),
+                    ),
                 }],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+            }),
+        );
         let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("raw pointer fixture parses");
         let fd = llbc
@@ -17527,7 +17497,7 @@ mod tests {
 
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         let keys: Vec<&String> = asm.insns.keys().collect();
@@ -17576,17 +17546,7 @@ mod tests {
         };
         let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
         let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
-        let pair_ty = serde_json::json!({
-            "Adt": {
-                "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        });
+        let pair_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let ref_ty = serde_json::json!({"Ref": ["Erased", pair_ty, "Mut"]});
         let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
         let local =
@@ -17602,19 +17562,17 @@ mod tests {
         let use_copy = |src: serde_json::Value| serde_json::json!({"Use": [{"Read": src}, "No"]});
         let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span(), "kind": {"Assign": [dest, rvalue]}});
         let item_meta = |path: &[&str]| {
-            serde_json::json!({
-                "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                span(),
+                path.iter()
+                    .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "rawopt",
+        let file = mir_json::krate(
+            "rawopt",
+            serde_json::json!({
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": item_meta(&["rawopt", "RawOptPair"]),
@@ -17642,43 +17600,32 @@ mod tests {
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": item_meta(&["rawopt", "bump"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [ref_ty],
-                        "output": u64_ty
-                    },
+                    "signature": mir_json::signature(serde_json::json!([ref_ty]), &u64_ty),
                     "src": "Normal",
-                    "body": {
-                        "Unstructured": {
-                            "span": span(),
-                            "locals": {
-                                "arg_count": 1,
-                                "locals": [
+                    "body": mir_json::unstructured(
+                        span(),
+                        1,
+                        serde_json::json!([
                                     {"index": 0, "name": null, "span": span(), "ty": u64_ty},
                                     {"index": 1, "name": "p", "span": span(), "ty": ref_ty},
                                     {"index": 2, "name": "lo", "span": span(), "ty": u32_ty},
                                     {"index": 3, "name": "hi", "span": span(), "ty": u64_ty}
-                                ]
-                            },
-                            "body": [{
-                                "statements": [
-                                    assign(local(2, &u32_ty), use_copy(field(0, &u32_ty))),
-                                    assign(local(3, &u64_ty), use_copy(field(1, &u64_ty))),
-                                    assign(field(0, &u32_ty), use_copy(local(2, &u32_ty))),
-                                    assign(field(1, &u64_ty), use_copy(local(3, &u64_ty))),
-                                    assign(local(0, &u64_ty), use_copy(local(3, &u64_ty)))
-                                ],
-                                "kind": "Regular",
-                                "terminator": {"span": span(), "kind": "Return"}
-                            }]
-                        }
-                    }
+                                ]),
+                        serde_json::json!([mir_json::block(
+                            span(),
+                            serde_json::json!([
+                                assign(local(2, &u32_ty), use_copy(field(0, &u32_ty))),
+                                assign(local(3, &u64_ty), use_copy(field(1, &u64_ty))),
+                                assign(field(0, &u32_ty), use_copy(local(2, &u32_ty))),
+                                assign(field(1, &u64_ty), use_copy(local(3, &u64_ty))),
+                                assign(local(0, &u64_ty), use_copy(local(3, &u64_ty)))
+                            ]),
+                            "Return",
+                        )]),
+                    ),
                 }],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+            }),
+        );
         let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("raw enum fixture parses");
         let fd = llbc
@@ -17846,7 +17793,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         let keys: Vec<&String> = asm.insns.keys().collect();
@@ -17889,17 +17836,7 @@ mod tests {
         };
         let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
         let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let enum_ty = serde_json::json!({
-            "Adt": {
-                "id": 1,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        });
+        let enum_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
         let ref_ty = serde_json::json!({"Ref": ["Erased", enum_ty, "Mut"]});
         let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
         let local =
@@ -17907,28 +17844,20 @@ mod tests {
         let arg = local(1, &ref_ty);
         let deref = place(serde_json::json!({"Projection": [arg, "Deref"]}), &enum_ty);
         let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span(), "kind": {"Assign": [dest, rvalue]}});
-        let ret = || {
-            serde_json::json!({
-                "statements": [],
-                "kind": "Regular",
-                "terminator": {"span": span(), "kind": "Return"}
-            })
-        };
+        let ret = || mir_json::block(span(), serde_json::json!([]), "Return");
         let scalar = |text: &str| serde_json::json!({"Scalar": {"Unsigned": ["U8", text]}});
         let item_meta = |path: &[&str]| {
-            serde_json::json!({
-                "name": path.iter().map(|seg| serde_json::json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                span(),
+                path.iter()
+                    .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "rawniche",
+        let file = mir_json::krate(
+            "rawniche",
+            serde_json::json!({
                 "type_decls": [null, {
                     "def_id": 1,
                     "item_meta": item_meta(&["rawniche", "E"]),
@@ -17966,24 +17895,17 @@ mod tests {
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": item_meta(&["rawniche", "classify"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [ref_ty],
-                        "output": i64_ty
-                    },
+                    "signature": mir_json::signature(serde_json::json!([ref_ty]), &i64_ty),
                     "src": "Normal",
-                    "body": {
-                        "Unstructured": {
-                            "span": span(),
-                            "locals": {
-                                "arg_count": 1,
-                                "locals": [
+                    "body": mir_json::unstructured(
+                        span(),
+                        1,
+                        serde_json::json!([
                                     {"index": 0, "name": null, "span": span(), "ty": i64_ty},
                                     {"index": 1, "name": "p", "span": span(), "ty": ref_ty},
                                     {"index": 2, "name": "tag", "span": span(), "ty": i64_ty}
-                                ]
-                            },
-                            "body": [
+                                ]),
+                        serde_json::json!([
                                 {
                                     "statements": [
                                         assign(
@@ -18017,15 +17939,11 @@ mod tests {
                                 ret(),
                                 ret(),
                                 ret()
-                            ]
-                        }
-                    }
+                            ]),
+                    ),
                 }],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+            }),
+        );
         let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("niche pointer fixture parses");
         let fd = llbc
@@ -18300,7 +18218,7 @@ mod tests {
         };
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let body = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         (body, asm)
@@ -18778,12 +18696,7 @@ mod tests {
         let base_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("block", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -19136,7 +19049,7 @@ mod tests {
         for mut rewritten in [graph_a, graph_b] {
             regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
             let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-            let mut flat = flatten_graph(&rewritten, &mut regallocs);
+            let flat = flatten_graph(&rewritten, &mut regallocs);
             let mut asm = Assembler::new();
             let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
             assert!(
@@ -19299,7 +19212,7 @@ mod tests {
 
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         for key in [
@@ -19418,7 +19331,7 @@ mod tests {
         }
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let body = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         let key = "setarrayitem_vable_i/riidd";
@@ -19583,26 +19496,12 @@ mod tests {
         let base_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("block", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let index_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let array_result_var = graph
             .push_op_var(
@@ -19856,12 +19755,7 @@ mod tests {
             name: "bad_input".into(),
             insns: vec![FlatOp::op(crate::model::SpaceOperation {
                 result: Some(vid_var),
-                kind: crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: crate::model::ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                kind: crate::model::OpKind::input("x", crate::model::ValueType::Int),
             })],
             num_blocks: 1,
             insns_pos: None,
@@ -19993,7 +19887,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         assert!(
@@ -20054,7 +19948,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         assert!(
@@ -20114,7 +20008,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
     }
@@ -20187,15 +20081,6 @@ mod tests {
             !ptr_target_is_object_vtable(&PtrTarget::Struct(fake)),
             "a field named super is not a class vtable"
         );
-    }
-
-    fn fresh_exception_typer() -> (Rc<RPythonAnnotator>, Rc<RPythonTyper>) {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        (ann, rtyper)
     }
 
     fn register_user_exception(
@@ -20296,7 +20181,7 @@ mod tests {
 
     #[test]
     fn emit_const_r_pools_reusable_prebuilt_exception_instance_by_class_name() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let names = ["KeyError", "StopIteration", "ValueError"];
         let interned: Vec<_> = names
             .iter()
@@ -20330,7 +20215,7 @@ mod tests {
 
     #[test]
     fn emit_const_r_ll_and_host_exception_instances_share_one_descriptor() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let (class, classdef) = intern_exception_classdef(&ann, "KeyError");
         assign_inheritance_ids(&ann);
         let ll_inst = reusable_prebuilt_exception(&rtyper, &classdef);
@@ -20436,7 +20321,7 @@ mod tests {
     fn rpython_exception_class_link_catches_subclass_misses_sibling() {
         use crate::flatten::{FlatOp, flatten_graph};
 
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let exception = HOST_ENV
             .lookup_builtin("Exception")
             .expect("HOST_ENV Exception");
@@ -20564,7 +20449,7 @@ mod tests {
             vec![normal_link, typed, catchall],
         );
         let mut regallocs = identity_int_regallocs(&graph);
-        let mut flat = flatten_graph(&graph, &mut regallocs);
+        let flat = flatten_graph(&graph, &mut regallocs);
         assert!(
             flat.insns.iter().any(|op| matches!(
                 op,
@@ -20604,7 +20489,7 @@ mod tests {
             HOST_ENV.lookup_exception_class("ArgErr").is_none(),
             "HOST_ENV must not already own ArgErr"
         );
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let exception = HOST_ENV
             .lookup_builtin("Exception")
             .expect("HOST_ENV Exception");
@@ -20702,7 +20587,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "inheritance ids are unset")]
     fn exception_class_llexitcase_panics_without_inheritance_ids() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let exception = HOST_ENV
             .lookup_builtin("Exception")
             .expect("HOST_ENV Exception");
@@ -20751,7 +20636,7 @@ mod tests {
     /// distinct vtable whose subclass range matches `minid`/`maxid`.
     #[test]
     fn minted_exception_hierarchy_ranges_and_vtables() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let bk = &ann.bookkeeper;
         bk.set_exception_carrier("error::PyErrorObject");
         let carrier = bk.exception_carrier_class().expect("carrier host");
@@ -20834,7 +20719,7 @@ mod tests {
     /// Exitcase `E::B` catches an `E::C` instance and misses `E::A`.
     #[test]
     fn minted_exception_exitcase_eb_catches_ec_misses_ea() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         ann.bookkeeper
             .mint_exception_class_hierarchies(&[hierarchy_e()]);
         let ea = ann
@@ -20880,7 +20765,7 @@ mod tests {
     /// key, bases `[Exception]`, and a later intern does not replace them.
     #[test]
     fn minted_exception_class_is_the_value_class() {
-        let (ann, _rtyper) = fresh_exception_typer();
+        let (ann, _rtyper) = initialized_rtyper();
         let mut reg = crate::front::StructFieldRegistry::default();
         reg.fields.insert(
             "argument::ArgErr".to_string(),

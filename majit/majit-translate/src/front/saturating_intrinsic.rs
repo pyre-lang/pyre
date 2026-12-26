@@ -807,14 +807,11 @@ mod tests {
         g.push_op_var(
             a,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "intrinsics".into(), leaf.into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(vec![
+                    "core".to_string(),
+                    "intrinsics".to_string(),
+                    leaf.to_string(),
+                ]),
                 args: crate::model::call_args(args),
                 result_ty,
             },

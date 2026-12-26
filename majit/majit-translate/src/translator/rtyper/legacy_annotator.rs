@@ -2588,14 +2588,6 @@ fn merge_some_pbc(dst: &Variable, incoming: &SomeValue) -> Result<bool, TyperErr
     }
 }
 
-fn merge_value_type(
-    dst: &Variable,
-    src_ty: ValueType,
-    bookkeeper: Option<&Rc<Bookkeeper>>,
-) -> Result<bool, TyperError> {
-    merge_binding(dst, Incoming::Flat(src_ty), bookkeeper)
-}
-
 /// Op-result binding (`annrpython.py consider_op` → `setbinding`): the
 /// op's annotation is recomputed, not unioned with a second source.
 /// `infer_op_type` is a `ValueType` projection with no flags or classdef,
@@ -3651,52 +3643,67 @@ mod tests {
     }
 
     #[test]
-    fn raw_const_ptr_input_is_instance_not_void() {
-        // `*const T` Input spelling is the intern key. A freeze class
-        // unique-interns Void (`rpbc.py` `getFrozenPBCRepr`); the live
-        // pointer-word argument is SomeInstance (`llannotation.py`
+    fn freeze_class_live_inputs_are_instance_not_void() {
+        // A freeze class unique-interns Void (`rpbc.py` `getFrozenPBCRepr`);
+        // a live Input is SomeInstance (`llannotation.py`
         // `lltype_to_annotation`).
         use crate::front::StructFieldRegistry;
         use std::collections::HashMap;
 
-        let bk = Rc::new(Bookkeeper::new());
-        // Freeze harvest names the class; intern fill's Input key is
-        // the pointer word (`*const T`).
-        let interned = bk.intern_class_by_qualname("*const Q2ExecCtx");
-        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "*const Q2ExecCtx".to_string(),
-            vec![("topframeref".to_string(), "i64".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
-            .expect("unique intern of pointer-word ClassDef");
+        for (name, intern_key, graph_name, input_name, classdef_msg) in [
+            (
+                "raw_const_ptr",
+                "*const Q2ExecCtx",
+                "raw_const_ptr_input",
+                "execution_context",
+                "*const Input must keep ClassDef",
+            ),
+            // MixLevel `self` only (`annlowlevel.py` `MixLevelHelperAnnotator`).
+            (
+                "classed_freeze_live",
+                "Q2ExecCtx",
+                "eval_loop_jit_portal",
+                "ec",
+                "live freeze-class Input keeps ClassDef",
+            ),
+        ] {
+            let bk = Rc::new(Bookkeeper::new());
+            let interned = bk.intern_class_by_qualname(intern_key);
+            bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
+            let mut reg = StructFieldRegistry::default();
+            reg.fields.insert(
+                intern_key.to_string(),
+                vec![("topframeref".to_string(), "i64".to_string())],
+            );
+            bk.set_struct_fields(Rc::new(reg));
+            let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+            bk.intern_prebuilt_instance(0x4000, &classdef)
+                .unwrap_or_else(|_| panic!("{name}: unique intern"));
 
-        let mut graph = FunctionGraph::new("raw_const_ptr_input");
-        let entry = graph.startblock;
-        let ctx_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "execution_context".into(),
-                    ty: ValueType::Ref(Some("*const Q2ExecCtx".into())),
-                    class_root: Some("*const Q2ExecCtx".into()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ctx_var.clone()));
-        annotate_with_bookkeeper(&graph, Some(&bk));
-        match read_binding_some(&ctx_var).as_deref() {
-            Some(SomeValue::Instance(inst)) => {
-                assert!(inst.classdef.is_some(), "*const Input must keep ClassDef");
+            let mut graph = FunctionGraph::new(graph_name);
+            let entry = graph.startblock;
+            let ctx_var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: input_name.into(),
+                        ty: ValueType::Ref(Some(intern_key.into())),
+                        class_root: Some(intern_key.into()),
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(ctx_var.clone()));
+            annotate_with_bookkeeper(&graph, Some(&bk));
+            match read_binding_some(&ctx_var).as_deref() {
+                Some(SomeValue::Instance(inst)) => {
+                    assert!(inst.classdef.is_some(), "{name}: {classdef_msg}");
+                }
+                other => panic!("{name}: expected SomeInstance, got {other:?}"),
             }
-            other => panic!("expected classed SomeInstance, got {other:?}"),
+            assert_ne!(read_binding(&ctx_var), ValueType::Void, "{name}");
         }
-        assert_ne!(read_binding(&ctx_var), ValueType::Void);
     }
 
     #[test]
@@ -3792,56 +3799,6 @@ mod tests {
                 .contains_key("*mut TypedItemsBlock"),
             "must not mint a synthetic *mut TypedItemsBlock ClassDef"
         );
-    }
-
-    #[test]
-    fn classed_freeze_live_input_is_instance_not_pbc() {
-        // Unique intern of a freeze class is MixLevel `self` only
-        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A live
-        // class-spelling Input is SomeInstance so leftover does not
-        // union PBC ∪ Instance (`rpbc.py` `getFrozenPBCRepr`).
-        use crate::front::StructFieldRegistry;
-        use std::collections::HashMap;
-
-        let bk = Rc::new(Bookkeeper::new());
-        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
-        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "Q2ExecCtx".to_string(),
-            vec![("topframeref".to_string(), "i64".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
-            .expect("unique intern of freeze class");
-
-        let mut graph = FunctionGraph::new("eval_loop_jit_portal");
-        let entry = graph.startblock;
-        let ctx_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "ec".into(),
-                    ty: ValueType::Ref(Some("Q2ExecCtx".into())),
-                    class_root: Some("Q2ExecCtx".into()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ctx_var.clone()));
-        annotate_with_bookkeeper(&graph, Some(&bk));
-        match read_binding_some(&ctx_var).as_deref() {
-            Some(SomeValue::Instance(inst)) => {
-                assert!(
-                    inst.classdef.is_some(),
-                    "live freeze-class Input keeps ClassDef"
-                );
-            }
-            other => panic!("expected live SomeInstance, got {other:?}"),
-        }
-        assert_ne!(read_binding(&ctx_var), ValueType::Void);
     }
 
     #[test]
@@ -4528,12 +4485,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "switch".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("switch", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -5372,16 +5324,7 @@ mod tests {
             .unwrap();
         let type_result = crate::front::exc_from_raise::push_type_of(&mut graph, pred_type, inst);
         let src_inst = graph
-            .push_op_var(
-                pred_inst,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_inst, OpKind::input("obj", ValueType::Ref(None)), true)
             .unwrap();
         if type_pred_is_true {
             branch_start_to_preds(&mut graph, pred_type, pred_inst);
@@ -6551,16 +6494,7 @@ mod tests {
         let entry = graph.startblock;
         let none = graph.push_const_none(entry);
         let void_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "v".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("v", ValueType::Void), true)
             .unwrap();
         let is_none = graph
             .push_op_var(
@@ -7178,7 +7112,7 @@ mod tests {
         });
         let identity = crate::parse::CallPath::from_segments(["crate_a", "mod", "f"]);
         // Lookup under `crate_a` so a stripped-suffix intersection
-        // (`call_registry_funcobj_spellings`) would also hit B's
+        // (`call_registry_funcobj_spellings_eq`) would also hit B's
         // `mod::f` row. Exact FunDecl identity must still pick A.
         with_local_crate_root("crate_a", || {
             let host = fn_const_registered_host(&bk, &identity)
@@ -7599,16 +7533,7 @@ mod tests {
             .push_op_var(pred_const, OpKind::ConstInt(2), true)
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_const, pred_unsigned);
         graph.set_goto(pred_const, join, vec![const_var]);
@@ -7633,16 +7558,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let base = graph
-            .push_op_var(
-                pred_len,
-                OpKind::Input {
-                    name: "arr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_len, OpKind::input("arr", ValueType::Ref(None)), true)
             .unwrap();
         let len_var = graph
             .push_op_var(
@@ -7658,16 +7574,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_len, pred_unsigned);
         graph.set_goto(pred_len, join, vec![len_var]);
@@ -7707,16 +7614,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_len, pred_unsigned);
         graph.set_goto(pred_len, join, vec![same_var]);
@@ -7753,16 +7651,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_get, pred_unsigned);
         graph.set_goto(pred_get, join, vec![get_var]);
@@ -7816,16 +7705,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_unsigned, pred_const);
         graph.set_goto(pred_unsigned, join, vec![unsigned_var]);
@@ -7954,16 +7834,7 @@ mod tests {
             )
             .unwrap();
         let str_var = graph
-            .push_op_var(
-                pred_str,
-                OpKind::Input {
-                    name: "op".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_str, OpKind::input("op", ValueType::Str), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_const, pred_str);
         graph.set_goto(pred_const, join, vec![const_var]);
@@ -7993,16 +7864,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let str_var = graph
-            .push_op_var(
-                pred_str,
-                OpKind::Input {
-                    name: "op".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_str, OpKind::input("op", ValueType::Str), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_str, pred_const);
         graph.set_goto(pred_str, join, vec![str_var]);
@@ -8166,12 +8028,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 pred_len,
-                OpKind::Input {
-                    name: "window".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("window", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -8189,16 +8046,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_len, pred_unsigned);
         graph.set_goto(pred_len, join, vec![len_var]);
@@ -8224,16 +8072,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let base = graph
-            .push_op_var(
-                pred_size,
-                OpKind::Input {
-                    name: "sub".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_size, OpKind::input("sub", ValueType::Ref(None)), true)
             .unwrap();
         let size_var = graph
             .push_op_var(
@@ -8248,16 +8087,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_size, pred_unsigned);
         graph.set_goto(pred_size, join, vec![size_var]);
@@ -8279,16 +8109,7 @@ mod tests {
         let mut graph = FunctionGraph::new("fatmeta_signed");
         let entry = graph.startblock;
         let base = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "slot".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("slot", ValueType::Ref(None)), true)
             .unwrap();
         let meta_var = graph
             .push_op_var(
@@ -8325,16 +8146,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let base = graph
-            .push_op_var(
-                pred_meta,
-                OpKind::Input {
-                    name: "slot".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_meta, OpKind::input("slot", ValueType::Ref(None)), true)
             .unwrap();
         let meta_var = graph
             .push_op_var(
@@ -8349,16 +8161,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_meta, pred_unsigned);
         graph.set_goto(pred_meta, join, vec![meta_var]);
@@ -8384,12 +8187,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 pred_add,
-                OpKind::Input {
-                    name: "window".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("window", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -8422,16 +8220,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_add, pred_unsigned);
         graph.set_goto(pred_add, join, vec![add_var]);
@@ -8459,12 +8248,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 pred_sub,
-                OpKind::Input {
-                    name: "window".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("window", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -8497,16 +8281,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_sub, pred_unsigned);
         graph.set_goto(pred_sub, join, vec![sub_var]);
@@ -8763,16 +8538,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let unsigned_src = graph
-            .push_op_var(
-                pred_cast,
-                OpKind::Input {
-                    name: "u".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_cast, OpKind::input("u", ValueType::Unsigned), true)
             .unwrap();
         let same_var = graph
             .push_op_var(
@@ -8786,16 +8552,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_cast, pred_unsigned);
         graph.set_goto(pred_cast, join, vec![same_var]);
@@ -8819,16 +8576,7 @@ mod tests {
         field: &str,
     ) -> Variable {
         let base = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input("obj", ValueType::Ref(None)), true)
             .unwrap();
         let ptr = graph
             .push_op_var(

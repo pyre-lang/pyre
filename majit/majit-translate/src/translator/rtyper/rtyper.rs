@@ -7187,6 +7187,7 @@ mod tests {
     use crate::flowspace::argument::Signature;
     use crate::flowspace::bytecode::HostCode;
     use crate::flowspace::model::{BlockKey, ConstValue, Constant, GraphFunc};
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, typed_var};
     use crate::translator::rtyper::rmodel::{PtrRepr, VoidRepr};
 
     #[test]
@@ -7219,11 +7220,7 @@ mod tests {
     fn initialize_exceptiondata_populates_rootclass_repr_and_instance_reprs() {
         use crate::translator::rtyper::rclass::{Flavor, OBJECT, OBJECTPTR};
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
 
         // rtyper.py — rootclass_repr set + setup.
         let root = rtyper
@@ -7274,11 +7271,7 @@ mod tests {
 
     #[test]
     fn finish_exceptiondata_sets_up_class_reprs_for_every_standard_exception() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         rtyper
             .finish_exceptiondata()
             .expect("finish_exceptiondata must succeed after initialize");
@@ -7353,11 +7346,7 @@ mod tests {
 
     #[test]
     fn specialize_more_blocks_resets_annmixlevel_per_pass() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
 
         // Seed the cache so we can observe the reset at pass entry.
         let _seeded = rtyper.getannmixlevel();
@@ -7376,11 +7365,7 @@ mod tests {
 
     #[test]
     fn get_standard_ll_exc_instance_returns_objectptr_constant_for_root_classdef() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let ed = rtyper.exceptiondata().expect("exceptiondata");
 
         // None classdef → root InstanceRepr; create_instance allocates
@@ -7401,11 +7386,7 @@ mod tests {
 
     #[test]
     fn get_standard_ll_exc_instance_by_class_unknown_raises_typererror() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let ed = rtyper.exceptiondata().expect("exceptiondata");
         let bogus = crate::flowspace::model::HostObject::new_class("NotAStandardException", vec![]);
         let err = ed
@@ -7416,11 +7397,7 @@ mod tests {
 
     #[test]
     fn get_standard_ll_exc_instance_by_class_known_returns_live_objectptr() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         rtyper.finish_exceptiondata().expect("finish_exceptiondata");
         // `fill_vtable_root` requires `classdef.minid/maxid`, which
         // `assign_inheritance_ids` populates. Upstream
@@ -7450,15 +7427,10 @@ mod tests {
 
     #[test]
     fn generate_exception_match_emits_getfield_then_int_between() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let ed = rtyper.exceptiondata().expect("exceptiondata");
 
-        let var_etype = Variable::new();
-        var_etype.set_concretetype(Some(crate::translator::rtyper::rclass::CLASSTYPE.clone()));
+        let var_etype = typed_var(crate::translator::rtyper::rclass::CLASSTYPE.clone());
         let var_etype_h = Hlvalue::Variable(var_etype);
 
         let const_etype = make_const_etype(7, 11);
@@ -7575,20 +7547,14 @@ mod tests {
 
     #[test]
     fn generate_exception_match_rejects_non_constant_etype() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let ed = rtyper.exceptiondata().expect("exceptiondata");
 
-        let var_etype = Variable::new();
-        var_etype.set_concretetype(Some(crate::translator::rtyper::rclass::CLASSTYPE.clone()));
+        let var_etype = typed_var(crate::translator::rtyper::rclass::CLASSTYPE.clone());
         let var_etype_h = Hlvalue::Variable(var_etype);
         // Pass a Variable as `const_etype` to violate the upstream
         // contract that it must carry a concrete `_ptr`.
-        let bad_const = Variable::new();
-        bad_const.set_concretetype(Some(crate::translator::rtyper::rclass::CLASSTYPE.clone()));
+        let bad_const = typed_var(crate::translator::rtyper::rclass::CLASSTYPE.clone());
         let bad_const_h = Hlvalue::Variable(bad_const);
 
         let mut oplist: Vec<SpaceOperation> = Vec::new();
@@ -7806,7 +7772,7 @@ mod tests {
         // empty until `setup()` runs (which pyre defers pending the
         // Repr-dispatch chain).
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             empty_spaceop("simple_call"),
@@ -7826,7 +7792,7 @@ mod tests {
     #[test]
     fn highlevelop_copy_clones_lists_and_shares_llops() {
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, empty_spaceop("nop"), Vec::new(), llops.clone());
         hop.args_v
             .borrow_mut()
@@ -7843,7 +7809,7 @@ mod tests {
     #[test]
     fn highlevelop_dispatch_routes_to_default_translate_operation() {
         let (_ann, rtyper) = make_live_rtyper();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             empty_spaceop("not_ported_yet"),
@@ -7860,12 +7826,11 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, Ptr, PtrTarget};
 
         let (_ann, rtyper) = make_live_rtyper();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let ptr = Ptr {
             TO: PtrTarget::Array(Array::new(LowLevelType::Signed)),
         };
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         let v_index = Constant::with_concretetype(ConstValue::Int(1), LowLevelType::Signed);
         let result = Variable::new();
         result
@@ -7908,11 +7873,9 @@ mod tests {
         // `uint_mul` opname.  `rint.py` `_rtype_template(..., 'mul')` on
         // Unsigned rebuilds `uint_mul` (`IntegerRepr.opprefix`).
         let (_ann, rtyper) = make_live_rtyper();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_lhs = Variable::new();
-        v_lhs.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_rhs = Variable::new();
-        v_rhs.set_concretetype(Some(LowLevelType::Unsigned));
+        let llops = empty_llops(&rtyper);
+        let v_lhs = typed_var(LowLevelType::Unsigned);
+        let v_rhs = typed_var(LowLevelType::Unsigned);
         let result = Variable::new();
         result
             .annotation
@@ -7976,7 +7939,7 @@ mod tests {
         }
         let spaceop = startblock.borrow().operations[0].clone();
         assert_eq!(spaceop.opname, "direct_call");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops.clone());
         hop.setup()
             .expect("stub direct_call hop.setup must populate reprs");
@@ -8034,7 +7997,7 @@ mod tests {
     #[test]
     fn highlevelop_inputarg_constant_uses_requested_repr() {
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, empty_spaceop("nop"), Vec::new(), llops);
         hop.args_v
             .borrow_mut()
@@ -8052,11 +8015,10 @@ mod tests {
     #[test]
     fn highlevelop_inputarg_variable_uses_convertvar() {
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, empty_spaceop("nop"), Vec::new(), llops);
         let repr: Arc<dyn Repr> = Arc::new(VoidRepr::new());
-        let var = Variable::new();
-        var.set_concretetype(Some(LowLevelType::Void));
+        let var = typed_var(LowLevelType::Void);
         let arg = Hlvalue::Variable(var.clone());
         hop.args_v.borrow_mut().push(arg.clone());
         hop.args_s.borrow_mut().push(SomeValue::Impossible);
@@ -8082,7 +8044,7 @@ mod tests {
     #[test]
     fn highlevelop_inputargs_checks_arity() {
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, empty_spaceop("nop"), Vec::new(), llops);
         let repr = VoidRepr::new();
         let err = hop.inputargs(vec![ConvertedTo::from(&repr)]).unwrap_err();
@@ -8096,7 +8058,7 @@ mod tests {
     fn highlevelop_r_s_pop_removes_trailing_element() {
         // rtyper.py r_s_pop: pop from args_v + args_r + args_s in lockstep.
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, empty_spaceop("nop"), Vec::new(), llops);
         hop.args_v
             .borrow_mut()
@@ -8119,7 +8081,7 @@ mod tests {
     fn highlevelop_swap_fst_snd_args_swaps_all_three_parallel_vecs() {
         // rtyper.py swap_fst_snd_args.
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, empty_spaceop("nop"), Vec::new(), llops);
         let a = Variable::new();
         let b = Variable::new();
@@ -8217,8 +8179,7 @@ mod tests {
         let rtyper = make_rtyper_rc();
         let mut llops = LowLevelOpList::new(rtyper, None);
         // Build a typed input arg so the concretetype assertion passes.
-        let input = Variable::new();
-        input.set_concretetype(Some(LowLevelType::Signed));
+        let input = typed_var(LowLevelType::Signed);
         let result = llops
             .genop(
                 "int_add",
@@ -8269,8 +8230,7 @@ mod tests {
         // do not require the typer (`genop`, `append`, `len`,
         // `is_empty`) work normally.
         let mut llops = LowLevelOpList::without_rtyper(None);
-        let input = Variable::new();
-        input.set_concretetype(Some(LowLevelType::Bool));
+        let input = typed_var(LowLevelType::Bool);
         let result = llops
             .genop(
                 "bool_not",
@@ -8305,7 +8265,7 @@ mod tests {
     fn exception_cannot_occur_sets_removed_sentinel() {
         // rtyper.py exception_cannot_occur.
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         // Build a dummy exceptionlink so the path executes (upstream
         // early-returns when exceptionlinks is empty).
         let exitblock = Rc::new(RefCell::new(crate::flowspace::model::Block::new(vec![])));
@@ -8331,7 +8291,7 @@ mod tests {
     #[test]
     fn exception_is_here_rejects_unchecked_exitcase() {
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         // Two exceptionlinks: IndexError (will be checked) +
         // ValueError (NOT checked) — sanity check must reject.
         let exitblock1 = Rc::new(RefCell::new(crate::flowspace::model::Block::new(vec![])));
@@ -8374,7 +8334,7 @@ mod tests {
     #[test]
     fn exception_is_here_accepts_all_checked_exitcases() {
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let exitblock = Rc::new(RefCell::new(crate::flowspace::model::Block::new(vec![])));
         let cls_index = HOST_ENV.lookup_exception_class("IndexError").unwrap();
         let link = Rc::new(RefCell::new(crate::flowspace::model::Link::new(
@@ -8399,7 +8359,7 @@ mod tests {
         // rtyper.py has_implicit_exception: issubclass(exc_cls, link.exitcase) records
         // every matching exception link and returns True.
         let rtyper = make_rtyper_rc();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let exitblock = Rc::new(RefCell::new(crate::flowspace::model::Block::new(vec![])));
         let catch_exception = HOST_ENV
             .lookup_exception_class("Exception")
@@ -8979,7 +8939,7 @@ mod tests {
             vec![Hlvalue::Variable(arg_var)],
             Hlvalue::Variable(result_var),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
         hop.setup().unwrap();
         assert_eq!(hop.args_v.borrow().len(), 1);
@@ -9023,7 +8983,7 @@ mod tests {
             vec![Hlvalue::Variable(arg_var)],
             Hlvalue::Variable(result_var),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
         let err = hop.setup().unwrap_err();
         assert!(err.is_missing_rtype_operation());
@@ -9049,7 +9009,7 @@ mod tests {
             vec![],
             Hlvalue::Variable(result_var),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
         *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
         assert_eq!(observer.concretetype(), None);
@@ -9075,7 +9035,7 @@ mod tests {
             vec![],
             Hlvalue::Variable(result_var),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
         *hop.s_result.borrow_mut() = Some(SomeValue::Integer(SomeInteger::new(true, false)));
         let err = rtyper.translate_no_return_value(&hop).unwrap_err();
@@ -9090,16 +9050,14 @@ mod tests {
         // RPython `RPythonTyper.translate_hl_to_ll` dispatches first even
         // when the result annotation is Impossible. An empty getattr has no
         // rtype binding, so reaching dispatch is observable as an error.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
+        let (_ann, rtyper) = initialized_rtyper();
         let result_var = Variable::new();
         result_var
             .annotation
             .replace(Some(Rc::new(SomeValue::Impossible)));
         let spaceop =
             SpaceOperation::new("getattr".to_string(), vec![], Hlvalue::Variable(result_var));
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
         *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
         let err = rtyper
@@ -9116,9 +9074,7 @@ mod tests {
         // rtyper.py always dispatches `simple_call`. An empty hop has
         // no rtype_simple_call binding, so dispatch errors — the
         // getattr-style skip would have returned Ok(Void) instead.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
+        let (_ann, rtyper) = initialized_rtyper();
         let result_var = Variable::new();
         result_var
             .annotation
@@ -9128,7 +9084,7 @@ mod tests {
             vec![],
             Hlvalue::Variable(result_var),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
         *hop.s_result.borrow_mut() = Some(SomeValue::Impossible);
         *hop.r_result.borrow_mut() =
@@ -9519,11 +9475,7 @@ mod tests {
         // populates classdef.repr for standard exceptions, both
         // specialize_more_blocks calls exit via the empty-pending
         // break).
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         rtyper.specialize(false).expect("specialize");
         let classdefs =
             crate::annotator::exception::standard_exception_classdefs(&ann.bookkeeper).unwrap();

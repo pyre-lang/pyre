@@ -8129,6 +8129,9 @@ mod tests {
         );
     }
 
+    /// Split-portal graph after `warmspot.py` `split_graph_and_record_jitdriver`.
+    const PYPYJIT_PORTAL_KEY: &str = "eval::eval_loop_jit_portal";
+
     /// Portal rewrite is the only red ABI: `jtransform.py`
     /// `autodetect_jit_markers_redvars` produces the list, `warmspot.py`
     /// `make_args_specification` / `split_graph_and_record_jitdriver`
@@ -8141,7 +8144,6 @@ mod tests {
         use crate::extend_state::LIST_EXTEND_PORTAL_KEY;
         use crate::filter_state::FILTER_PORTAL_KEY;
         use crate::genentry_state::GENENTRY_PORTAL_KEY;
-        use crate::pypyjit_driver_layout::PYPYJIT_PORTAL_KEY;
         use crate::sortkey_state::{
             SORTKEY_MARKER_REDS, SORTKEY_PORTAL_KEY, SortkeyJitState, sortkey_live_values,
         };

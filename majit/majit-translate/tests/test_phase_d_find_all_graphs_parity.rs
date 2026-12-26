@@ -41,14 +41,7 @@ fn build_caller_graph(name: &str, callee_path: &CallPath) -> FunctionGraph {
         .push(SpaceOperation {
             result: Some(result_var.clone()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: callee_path.segments.clone(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: majit_translate::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(callee_path.segments.clone()),
                 args: Vec::new(),
                 result_ty: ValueType::Int,
             },

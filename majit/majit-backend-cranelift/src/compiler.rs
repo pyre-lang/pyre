@@ -31426,49 +31426,60 @@ mod tests {
     // ── Call operation tests ──
 
     #[test]
-    fn test_call_i_simple_add() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
+    fn call_i_and_call_pure_i_return_the_helper_result() {
         extern "C" fn add_two(a: i64, b: i64) -> i64 {
             a + b
         }
+        extern "C" fn multiply(a: i64, b: i64) -> i64 {
+            a * b
+        }
 
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-        let descr = make_call_descr(vec![Type::Int, Type::Int], Type::Int);
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op_with_descr(
-                OpCode::CallI,
-                &[
-                    OpRef::const_int(add_two as *const () as i64),
-                    OpRef::input_arg_int(0),
-                    OpRef::input_arg_int(1),
-                ],
-                2,
-                descr,
-                &arena,
-            ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
+        let cases: [(&str, OpCode, extern "C" fn(i64, i64) -> i64, i64, i64, i64); 2] = [
+            ("call_i", OpCode::CallI, add_two, 20, 40, 2),
+            ("call_pure_i", OpCode::CallPureI, multiply, 21, 6, 7),
         ];
+        for (name, opcode, func, token_id, left, right) in cases {
+            let _test_gil = crate::test_gil();
+            let arena = CompileArena::new();
+            let backend = CraneliftBackend::new();
+            backend.attach_default_test_descrs();
+            let descr = make_call_descr(vec![Type::Int, Type::Int], Type::Int);
 
-        let token = JitCellToken::new(20);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+            let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
+            let ops = vec![
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+                mk_op_with_descr(
+                    opcode,
+                    &[
+                        OpRef::const_int(func as *const () as i64),
+                        OpRef::input_arg_int(0),
+                        OpRef::input_arg_int(1),
+                    ],
+                    2,
+                    descr,
+                    &arena,
+                ),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::int_op(2)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ];
 
-        let frame = backend.execute_token(&token, &[Value::Int(40), Value::Int(2)]);
-        assert_eq!(backend.get_int_value(&frame, 0), 42);
+            let token = JitCellToken::new(token_id);
+            backend
+                .compile_loop(&inputargs, &ops, &token)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+
+            let frame = backend.execute_token(&token, &[Value::Int(left), Value::Int(right)]);
+            assert_eq!(backend.get_int_value(&frame, 0), 42, "{name}");
+        }
     }
 
     /// `callbuilder.py` `load_result`: a 1-byte unsigned `'i'` result is
@@ -31508,52 +31519,6 @@ mod tests {
 
         let frame = backend.execute_token(&token, &[]);
         assert_eq!(backend.get_int_value(&frame, 0), 4);
-    }
-
-    #[test]
-    fn test_call_pure_i() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        extern "C" fn multiply(a: i64, b: i64) -> i64 {
-            a * b
-        }
-
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-        let descr = make_call_descr(vec![Type::Int, Type::Int], Type::Int);
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op_with_descr(
-                OpCode::CallPureI,
-                &[
-                    OpRef::const_int(multiply as *const () as i64),
-                    OpRef::input_arg_int(0),
-                    OpRef::input_arg_int(1),
-                ],
-                2,
-                descr,
-                &arena,
-            ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(21);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        let frame = backend.execute_token(&token, &[Value::Int(6), Value::Int(7)]);
-        assert_eq!(backend.get_int_value(&frame, 0), 42);
     }
 
     #[test]
@@ -32438,9 +32403,7 @@ mod tests {
     // ── Conditional call tests ──
 
     #[test]
-    fn test_cond_call_n_calls_when_nonzero() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
+    fn cond_call_n_calls_only_when_the_condition_is_nonzero() {
         static mut COND_CALL_RESULT: i64 = 0;
 
         extern "C" fn set_value(v: i64) {
@@ -32449,102 +32412,52 @@ mod tests {
             }
         }
 
-        unsafe {
-            COND_CALL_RESULT = 0;
-        }
-
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-        let descr = make_call_descr(vec![Type::Int], Type::Void);
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op_with_descr(
-                OpCode::CondCallN,
-                &[
-                    OpRef::input_arg_int(0),
-                    OpRef::const_int(set_value as *const () as i64),
-                    OpRef::input_arg_int(1),
-                ],
-                OpRef::NONE.raw(),
-                descr,
-                &arena,
-            ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(40);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        let frame = backend.execute_token(&token, &[Value::Int(1), Value::Int(99)]);
-        assert_eq!(backend.get_int_value(&frame, 0), 99);
-        assert_eq!(unsafe { COND_CALL_RESULT }, 99);
-    }
-
-    #[test]
-    fn test_cond_call_n_skips_when_zero() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        static mut COND_CALL_RESULT2: i64 = 0;
-
-        extern "C" fn set_value2(v: i64) {
+        for (name, token_id, cond, expected) in [("nonzero", 40, 1, 99), ("zero", 41, 0, 0)] {
+            let _test_gil = crate::test_gil();
             unsafe {
-                COND_CALL_RESULT2 = v;
+                COND_CALL_RESULT = 0;
             }
+            let arena = CompileArena::new();
+            let backend = CraneliftBackend::new();
+            backend.attach_default_test_descrs();
+            let descr = make_call_descr(vec![Type::Int], Type::Void);
+
+            let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
+            let ops = vec![
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+                mk_op_with_descr(
+                    OpCode::CondCallN,
+                    &[
+                        OpRef::input_arg_int(0),
+                        OpRef::const_int(set_value as *const () as i64),
+                        OpRef::input_arg_int(1),
+                    ],
+                    OpRef::NONE.raw(),
+                    descr,
+                    &arena,
+                ),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::input_arg_int(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ];
+
+            let token = JitCellToken::new(token_id);
+            backend
+                .compile_loop(&inputargs, &ops, &token)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+
+            let frame = backend.execute_token(&token, &[Value::Int(cond), Value::Int(99)]);
+            assert_eq!(backend.get_int_value(&frame, 0), 99, "{name}");
+            assert_eq!(unsafe { COND_CALL_RESULT }, expected, "{name}");
         }
-
-        unsafe {
-            COND_CALL_RESULT2 = 0;
-        }
-
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-        let descr = make_call_descr(vec![Type::Int], Type::Void);
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op_with_descr(
-                OpCode::CondCallN,
-                &[
-                    OpRef::input_arg_int(0),
-                    OpRef::const_int(set_value2 as *const () as i64),
-                    OpRef::input_arg_int(1),
-                ],
-                OpRef::NONE.raw(),
-                descr,
-                &arena,
-            ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(41);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        let frame = backend.execute_token(&token, &[Value::Int(0), Value::Int(99)]);
-        assert_eq!(backend.get_int_value(&frame, 0), 99);
-        assert_eq!(unsafe { COND_CALL_RESULT2 }, 0);
     }
 
     #[test]
@@ -33640,235 +33553,99 @@ mod tests {
     // ── Overflow detection tests ──
 
     #[test]
-    fn test_int_add_ovf_no_overflow() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
+    fn overflow_ops_return_the_result_when_they_do_not_overflow() {
+        for (name, opcode, token_id, left, right, expected) in [
+            ("add", OpCode::IntAddOvf, 80, 10, 20, 30), // 10 + 20 = 30 (no overflow)
+            ("sub", OpCode::IntSubOvf, 83, 100, 58, 42),
+            ("mul", OpCode::IntMulOvf, 84, 6, 7, 42),
+        ] {
+            let _test_gil = crate::test_gil();
+            let arena = CompileArena::new();
+            let backend = CraneliftBackend::new();
+            backend.attach_default_test_descrs();
 
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op(
-                OpCode::IntAddOvf,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                2,
-                &arena,
-            ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
+            let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
+            let ops = vec![
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+                mk_op(
+                    opcode,
+                    &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                    2,
+                    &arena,
+                ),
+                mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::int_op(2)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ];
 
-        let token = JitCellToken::new(80);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+            let token = JitCellToken::new(token_id);
+            backend
+                .compile_loop(&inputargs, &ops, &token)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
 
-        // 10 + 20 = 30 (no overflow)
-        let frame = backend.execute_token(&token, &[Value::Int(10), Value::Int(20)]);
-        let descr = backend.get_latest_descr(&frame);
-        assert!(descr.is_finish()); // Finish (guard passed)
-        assert_eq!(backend.get_int_value(&frame, 0), 30);
+            let frame = backend.execute_token(&token, &[Value::Int(left), Value::Int(right)]);
+            let descr = backend.get_latest_descr(&frame);
+            assert!(descr.is_finish(), "{name}"); // Finish (guard passed)
+            assert_eq!(backend.get_int_value(&frame, 0), expected, "{name}");
+        }
     }
 
     #[test]
-    fn test_int_add_ovf_overflow() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
+    fn overflow_ops_fail_the_guard_when_they_overflow() {
+        for (name, opcode, token_id, left, right) in [
+            ("add", OpCode::IntAddOvf, 81, i64::MAX, 1), // i64::MAX + 1 overflows
+            ("sub", OpCode::IntSubOvf, 82, i64::MIN, 1), // i64::MIN - 1 overflows
+            ("mul", OpCode::IntMulOvf, 85, i64::MAX, 2), // i64::MAX * 2 overflows
+        ] {
+            let _test_gil = crate::test_gil();
+            let arena = CompileArena::new();
+            let backend = CraneliftBackend::new();
+            backend.attach_default_test_descrs();
 
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op(
-                OpCode::IntAddOvf,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                2,
-                &arena,
-            ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
+            let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
+            let ops = vec![
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+                mk_op(
+                    opcode,
+                    &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                    2,
+                    &arena,
+                ),
+                mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::int_op(2)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ];
 
-        let token = JitCellToken::new(81);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+            let token = JitCellToken::new(token_id);
+            backend
+                .compile_loop(&inputargs, &ops, &token)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
 
-        // i64::MAX + 1 overflows
-        let frame = backend.execute_token(&token, &[Value::Int(i64::MAX), Value::Int(1)]);
-        latest_matches(&backend, &frame, &compiled_fail_descr(&token, 0));
-    }
-
-    #[test]
-    fn test_int_sub_ovf_overflow() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op(
-                OpCode::IntSubOvf,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                2,
-                &arena,
-            ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(82);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        // i64::MIN - 1 overflows
-        let frame = backend.execute_token(&token, &[Value::Int(i64::MIN), Value::Int(1)]);
-        latest_matches(&backend, &frame, &compiled_fail_descr(&token, 0));
-    }
-
-    #[test]
-    fn test_int_sub_ovf_no_overflow() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op(
-                OpCode::IntSubOvf,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                2,
-                &arena,
-            ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(83);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        let frame = backend.execute_token(&token, &[Value::Int(100), Value::Int(58)]);
-        let descr = backend.get_latest_descr(&frame);
-        assert!(descr.is_finish()); // Finish (guard passed)
-        assert_eq!(backend.get_int_value(&frame, 0), 42);
-    }
-
-    #[test]
-    fn test_int_mul_ovf_no_overflow() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op(
-                OpCode::IntMulOvf,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                2,
-                &arena,
-            ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(84);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        let frame = backend.execute_token(&token, &[Value::Int(6), Value::Int(7)]);
-        let descr = backend.get_latest_descr(&frame);
-        assert!(descr.is_finish()); // Finish (guard passed)
-        assert_eq!(backend.get_int_value(&frame, 0), 42);
-    }
-
-    #[test]
-    fn test_int_mul_ovf_overflow() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let backend = CraneliftBackend::new();
-        backend.attach_default_test_descrs();
-
-        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op(
-                OpCode::IntMulOvf,
-                &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
-                2,
-                &arena,
-            ),
-            mk_op(OpCode::GuardNoOverflow, &[], OpRef::NONE.raw(), &arena),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(2)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(85);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        // i64::MAX * 2 overflows
-        let frame = backend.execute_token(&token, &[Value::Int(i64::MAX), Value::Int(2)]);
-        latest_matches(&backend, &frame, &compiled_fail_descr(&token, 0));
+            let frame = backend.execute_token(&token, &[Value::Int(left), Value::Int(right)]);
+            assert_eq!(
+                majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
+                majit_ir::descr_identity(&compiled_fail_descr(&token, 0)),
+                "{name}",
+            );
+        }
     }
 
     #[test]
@@ -38574,128 +38351,81 @@ mod tests {
         assert_eq!(unsafe { *(raw as *const u64) }, 0xABCDEF01);
     }
 
+    /// `consider_cond_call` publishes `get_gcmap()` on the taken path, so a
+    /// collecting helper forwards live nursery refs even when EffectInfo says
+    /// the callee cannot collect.
     #[test]
-    fn test_cond_call_n_preserves_live_ref_inputs_across_collection() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let _const_ptr_guard = const_ptr_gc_test_guard();
-        let mut gc = MiniMarkGC::with_config(GcConfig {
-            nursery_size: 160,
-            large_object_threshold: 1024,
-            ..GcConfig::default()
-        });
-        gc.register_type(TypeInfo::simple(16));
-
-        let root = gc.alloc_with_type(0, 16);
-        assert!(gc.is_in_nursery(root.0));
-        unsafe {
-            *(root.0 as *mut u64) = 0xFACEB00C;
-        }
-
-        let backend = backend_with_gc(gc);
-
-        let descr = make_call_descr(vec![Type::Int], Type::Void);
-        let inputargs = vec![InputArg::new_ref_rc(0)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_ref(0)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op_with_descr(
-                OpCode::CondCallN,
-                &[
-                    OpRef::const_int(1),
-                    OpRef::const_int(collect_nursery_via_runtime_void as *const () as usize as i64),
-                    OpRef::const_int(0),
-                ],
-                OpRef::NONE.raw(),
-                descr,
-                &arena,
-            ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::input_arg_ref(0)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
+    fn cond_call_n_forwards_live_nursery_refs_across_collection() {
+        let cases: [(&str, fn(Vec<Type>, Type) -> majit_ir::DescrRef, i64); 2] = [
+            // Vestigial runtime_id arg, see comment on the previous test.
+            ("collects", make_call_descr, 1507),
+            ("cannot_collect", make_call_descr_cannot_collect, 15107),
         ];
+        for (name, make_descr, token_id) in cases {
+            let _test_gil = crate::test_gil();
+            let arena = CompileArena::new();
+            let _const_ptr_guard = const_ptr_gc_test_guard();
+            let mut gc = MiniMarkGC::with_config(GcConfig {
+                nursery_size: 160,
+                large_object_threshold: 1024,
+                ..GcConfig::default()
+            });
+            gc.register_type(TypeInfo::simple(16));
 
-        // Vestigial runtime_id arg, see comment on the previous test.
+            let root = gc.alloc_with_type(0, 16);
+            assert!(gc.is_in_nursery(root.0), "{name}");
+            unsafe {
+                *(root.0 as *mut u64) = 0xFACEB00C;
+            }
 
-        let token = JitCellToken::new(1507);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+            let backend = backend_with_gc(gc);
 
-        let frame = backend.execute_token(&token, &[Value::Ref(root)]);
-        let moved_root = backend.get_ref_value(&frame, 0);
+            let descr = make_descr(vec![Type::Int], Type::Void);
+            let inputargs = vec![InputArg::new_ref_rc(0)];
+            let ops = vec![
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_ref(0)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+                mk_op_with_descr(
+                    OpCode::CondCallN,
+                    &[
+                        OpRef::const_int(1),
+                        OpRef::const_int(
+                            collect_nursery_via_runtime_void as *const () as usize as i64,
+                        ),
+                        OpRef::const_int(0),
+                    ],
+                    OpRef::NONE.raw(),
+                    descr,
+                    &arena,
+                ),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::input_arg_ref(0)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ];
 
-        assert!(!moved_root.is_null());
-        assert_ne!(moved_root, root);
-        assert_eq!(unsafe { *(moved_root.0 as *const u64) }, 0xFACEB00C);
-    }
+            let token = JitCellToken::new(token_id);
+            backend
+                .compile_loop(&inputargs, &ops, &token)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
 
-    /// `consider_cond_call` publishes `get_gcmap()` on the taken path even
-    /// when the callee's EffectInfo says it cannot collect. A helper that
-    /// does collect (the list-resize slow path) would otherwise leave live
-    /// nursery refs unforwarded in JitFrame slots.
-    #[test]
-    fn test_cond_call_n_publishes_gcmap_when_effectinfo_cannot_collect() {
-        let _test_gil = crate::test_gil();
-        let arena = CompileArena::new();
-        let _const_ptr_guard = const_ptr_gc_test_guard();
-        let mut gc = MiniMarkGC::with_config(GcConfig {
-            nursery_size: 160,
-            large_object_threshold: 1024,
-            ..GcConfig::default()
-        });
-        gc.register_type(TypeInfo::simple(16));
+            let frame = backend.execute_token(&token, &[Value::Ref(root)]);
+            let moved_root = backend.get_ref_value(&frame, 0);
 
-        let root = gc.alloc_with_type(0, 16);
-        assert!(gc.is_in_nursery(root.0));
-        unsafe {
-            *(root.0 as *mut u64) = 0xFACEB00C;
+            assert!(!moved_root.is_null(), "{name}");
+            assert_ne!(moved_root, root, "{name}");
+            assert_eq!(
+                unsafe { *(moved_root.0 as *const u64) },
+                0xFACEB00C,
+                "{name}"
+            );
         }
-
-        let backend = backend_with_gc(gc);
-
-        let descr = make_call_descr_cannot_collect(vec![Type::Int], Type::Void);
-        let inputargs = vec![InputArg::new_ref_rc(0)];
-        let ops = vec![
-            mk_op(
-                OpCode::Label,
-                &[OpRef::input_arg_ref(0)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-            mk_op_with_descr(
-                OpCode::CondCallN,
-                &[
-                    OpRef::const_int(1),
-                    OpRef::const_int(collect_nursery_via_runtime_void as *const () as usize as i64),
-                    OpRef::const_int(0),
-                ],
-                OpRef::NONE.raw(),
-                descr,
-                &arena,
-            ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::input_arg_ref(0)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
-        ];
-
-        let token = JitCellToken::new(15107);
-        backend.compile_loop(&inputargs, &ops, &token).unwrap();
-
-        let frame = backend.execute_token(&token, &[Value::Ref(root)]);
-        let moved_root = backend.get_ref_value(&frame, 0);
-
-        assert!(!moved_root.is_null());
-        assert_ne!(moved_root, root);
-        assert_eq!(unsafe { *(moved_root.0 as *const u64) }, 0xFACEB00C);
     }
 
     #[test]
@@ -39250,7 +38980,7 @@ mod tests {
             ..GcConfig::default()
         });
         let type_id = gc.register_type(TypeInfo::simple(16));
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         let branch = mk_op_with_descr(
             OpCode::GuardTrue,

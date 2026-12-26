@@ -3565,42 +3565,23 @@ mod tests {
     }
 
     #[test]
-    fn getattr_constfold_declines_volatile_sys_attr() {
-        // upstream operation.py:22-35 — `sys.path` / `sys.modules`
-        // are runtime-variable (mutable state of the interpreter), so
-        // the NOT_REALLY_CONST guard must decline the fold even if
-        // the module exposes the attribute via `module_get`. Matches
-        // the `if w_obj in NOT_REALLY_CONST and w_name not in …`
-        // branch at operation.py:631-633.
+    fn getattr_constfold_sys_attrs_respect_not_really_const() {
+        // `NOT_REALLY_CONST` declines `sys.path` / `sys.modules`;
+        // `sys.maxint` is a real constant and folds when the module
+        // exposes it via `module_get`.
         use crate::flowspace::model::HostObject;
-        let sys = HostObject::new_module("sys");
-        sys.module_set(
-            "path".to_string(),
-            HostObject::new_module("path_placeholder"),
-        );
-        let op = HLOperation::new(
-            OpKind::GetAttr,
-            vec![c(ConstValue::HostObject(sys)), cs("path")],
-        );
-        assert!(op.constfold().unwrap().is_none());
-    }
-
-    #[test]
-    fn getattr_constfold_folds_allowlisted_sys_attr() {
-        // upstream operation.py:25 — `sys.maxint` is explicitly
-        // declared as a real constant. Folding must succeed when the
-        // module exposes it.
-        use crate::flowspace::model::HostObject;
-        let sys = HostObject::new_module("sys");
-        sys.module_set(
-            "maxint".to_string(),
-            HostObject::new_module("maxint_placeholder"),
-        );
-        let op = HLOperation::new(
-            OpKind::GetAttr,
-            vec![c(ConstValue::HostObject(sys)), cs("maxint")],
-        );
-        assert!(op.constfold().unwrap().is_some());
+        for (name, attr, folds) in [("path", "path", false), ("maxint", "maxint", true)] {
+            let sys = HostObject::new_module("sys");
+            sys.module_set(
+                attr.to_string(),
+                HostObject::new_module(format!("{attr}_placeholder")),
+            );
+            let op = HLOperation::new(
+                OpKind::GetAttr,
+                vec![c(ConstValue::HostObject(sys)), cs(attr)],
+            );
+            assert_eq!(op.constfold().unwrap().is_some(), folds, "{name}");
+        }
     }
 
     #[test]

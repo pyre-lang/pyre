@@ -1175,31 +1175,6 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// The `Vec<PyObjectRef>` header behind `var`: `var` itself, or the
-    /// header a call-edge list recast (`cast_instance`) was applied to.
-    pub(in crate::front::mir) fn object_vec_header_behind_recast(
-        &self,
-        var: &Variable,
-    ) -> Option<Variable> {
-        if self.var_is_object_vec_header(var) {
-            return Some(var.clone());
-        }
-        let (block_id, idx) = resolve_to_producer_op(&self.graph, var)?;
-        let op = self
-            .graph
-            .blocks
-            .iter()
-            .find(|block| block.id == block_id)
-            .and_then(|block| block.operations.get(idx))?;
-        crate::model::cast_instance_root(&op.kind)?;
-        let OpKind::Call { args, .. } = &op.kind else {
-            return None;
-        };
-        let source = args.first()?.as_variable()?;
-        self.var_is_object_vec_header(source)
-            .then(|| source.clone())
-    }
-
     /// Length receiver whose annotation is rstr `STR` (`SomeString`),
     /// not a GcArray / object list. `rstr.py` `LLHelpers.ll_strlen`
     /// (`len(s.chars)` / getarraysize). Decides from the bound value and
@@ -5707,97 +5682,6 @@ impl<'a> Lowering<'a> {
         });
         let len = self.emit_const_uint(mir_bb, len);
         Some((ptr, len, kind))
-    }
-
-    /// Whether `rvalue` produces the two-word `{data, vtable}` pair of a
-    /// fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait`: an
-    /// `Unsize` of a thin instance pointer whose `impl Trait for Src`
-    /// vtable key resolves against `dest_ty`, a copy or `RawPtr` of a
-    /// local already bound as that pair, a field of a registered fat-dyn
-    /// slot (`dyn_fat_field_parts`), or an `Unsize` of one (a
-    /// `VTableUpcast` keeps the same words). `rclass.py` `OBJECT.typeptr`.
-    /// Charon records `Unsize(tgt, VTable(impl), extra)`; the assignment
-    /// dest names the trait, not the metadata word. A field copy into a
-    /// dest without a `len_shadow` stays one word. An `Unsize` whose
-    /// vtable is unregistered stays one word.
-    pub(in crate::front::mir) fn rvalue_is_dyn_fat_pair(
-        &self,
-        rvalue: &Rvalue,
-        dest_ty: &TyRef,
-    ) -> bool {
-        match rvalue {
-            Rvalue::UnaryOp(cast, op) if cast_kind_is_unsize(cast) => {
-                self.unsize_rvalue_is_pair(op, dest_ty)
-            }
-            Rvalue::Cast(cast, op, _) if cast_kind_is_unsize(cast) => {
-                self.unsize_rvalue_is_pair(op, dest_ty)
-            }
-            Rvalue::UnaryOp(_, op) | Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
-                self.operand_is_dyn_fat_pair(op)
-            }
-            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
-                self.place_is_dyn_fat_pair(place)
-            }
-            _ => false,
-        }
-    }
-
-    fn unsize_rvalue_is_pair(&self, op: &Operand, dest_ty: &TyRef) -> bool {
-        match op {
-            Operand::Copy(src) | Operand::Move(src) if tyref_is_fat_dyn(&src.ty, self.llbc) => {
-                self.place_is_dyn_fat_pair(src)
-            }
-            Operand::Copy(src) | Operand::Move(src) => {
-                dyn_unsize_vtable_const_path(src, dest_ty, self.llbc).is_some()
-            }
-            _ => false,
-        }
-    }
-
-    fn operand_is_dyn_fat_pair(&self, op: &Operand) -> bool {
-        match op {
-            Operand::Copy(place) | Operand::Move(place) => {
-                tyref_is_fat_dyn(&place.ty, self.llbc) && self.place_is_dyn_fat_pair(place)
-            }
-            Operand::Const(_) => false,
-        }
-    }
-
-    fn place_is_dyn_fat_pair(&self, place: &Place) -> bool {
-        if place_is_fat_dyn_pair_field(place, self.llbc) {
-            return true;
-        }
-        let (local, ty) = match &place.kind {
-            PlaceKind::Local(local) => (*local as usize, &place.ty),
-            PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
-                return self.place_is_dyn_fat_pair(inner);
-            }
-            PlaceKind::Projection(_, elem)
-                if elem.field_payload().is_some() && tyref_is_fat_dyn(&place.ty, self.llbc) =>
-            {
-                return true;
-            }
-            _ => return false,
-        };
-        match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
-            Some(LocalValue::Pair(_, _, _, _)) => true,
-            Some(LocalValue::One(_) | LocalValue::Impossible(_))
-                if tyref_is_fat_dyn(ty, self.llbc) =>
-            {
-                self.len_shadow
-                    .get(local)
-                    .copied()
-                    .flatten()
-                    .and_then(|slot| {
-                        self.local_var
-                            .get(slot)
-                            .and_then(|entry| entry.as_ref())
-                            .and_then(|value| value.one().ok())
-                    })
-                    .is_some()
-            }
-            _ => false,
-        }
     }
 
     /// `{data, vtable}` of an rvalue whose dest type is fat `&dyn Trait`
@@ -15196,12 +15080,6 @@ pub(in crate::front::mir) fn is_std_vec_extend_from_slice(segments: &[String]) -
     rust_vec_std_leaf(segments) == Some("extend_from_slice")
 }
 
-/// [`is_std_vec_extend_from_slice`] on a FunDecl `name_path` spelling.
-pub(in crate::front::mir) fn is_std_vec_extend_from_slice_name(path: &str) -> bool {
-    let segs: Vec<String> = path.split("::").map(str::to_string).collect();
-    is_std_vec_extend_from_slice(&segs)
-}
-
 /// Whether `desugar/call.rs` lowers this std `Vec` call to an rlist op
 /// (`rlist.py` hl ops `newlist` / `len` / `getitem` / `append`) because
 /// [`tyref_rust_vec_item_kind`] is `None`.
@@ -15280,11 +15158,6 @@ pub(in crate::front::mir) fn rust_vec_slice_view(path: &str) -> Option<RustVecSl
 /// same spellings [`rust_vec_slice_view`] accepts for `deref`.
 pub(in crate::front::mir) fn rust_vec_clone_path(path: &str) -> bool {
     rust_vec_std_leaf(&path_segments_respecting_angles(path)) == Some("clone")
-}
-
-/// [`rust_vec_std_leaf`] restricted to `clone_from`.
-pub(in crate::front::mir) fn rust_vec_clone_from_path(path: &str) -> bool {
-    rust_vec_std_leaf(&path_segments_respecting_angles(path)) == Some("clone_from")
 }
 
 /// Split `path` on `::` outside `<...>`.

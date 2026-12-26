@@ -426,6 +426,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
 
 /// `from_type_strings` then `apply_exact_layout`: the conversion
 /// [`program_struct_layouts`] uses through [`HeuristicLayoutProvider::get_struct_layout_exact`].
+#[cfg(test)]
 pub(crate) fn struct_layout_from_rows_and_exact(
     rows: &[(String, String)],
     exact_offsets: &crate::front::semantic::ExactFieldMap,
@@ -1174,8 +1175,7 @@ mod tests {
     #[test]
     fn explicit_sum_shell_wasm32_pointer_payload_is_flag_pointer_word() {
         use crate::front::mir::{
-            sum_shell_discriminant_type, sum_shell_field_offset, sum_shell_size_for,
-            sum_shell_size_from_exact,
+            sum_shell_discriminant_type, sum_shell_field_offset, sum_shell_size_from_exact,
         };
         use crate::front::semantic::ExactFieldMap;
         use majit_ir::descr::ArrayFlag;
@@ -1185,7 +1185,6 @@ mod tests {
         let mut wasm_offsets = HashMap::new();
         wasm_offsets.insert("__discriminant".to_string(), 0);
         wasm_offsets.insert("__pos_0".to_string(), sum_shell_field_offset(wasm_word, 1));
-        assert_eq!(sum_shell_size_for(&wasm_offsets, wasm_word), 8);
         let mut wasm_exact = ExactFieldMap::from_offsets(wasm_offsets);
         wasm_exact.set_type_size("__pos_0", wasm_word);
         assert_eq!(wasm_exact.get("__pos_0").copied(), Some(4));

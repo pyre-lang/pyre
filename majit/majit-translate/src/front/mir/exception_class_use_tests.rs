@@ -1,6 +1,7 @@
 //! A marked enum value is the minted exception class at every use.
 //! An unmarked enum of the same shape keeps the tagged `__discriminant`.
 
+use crate::test_support::mir_json;
 use std::panic::AssertUnwindSafe;
 
 use crate::flowspace::model::Variable;
@@ -87,11 +88,7 @@ fn assign(dest: Value, rvalue: Value) -> Value {
 }
 
 fn regular(stmts: Vec<Value>, term: Value) -> Value {
-    json!({
-        "statements": stmts,
-        "kind": "Regular",
-        "terminator": {"span": span(), "kind": term}
-    })
+    mir_json::block(span(), &stmts, &term)
 }
 
 fn ret_block(stmts: Vec<Value>) -> Value {
@@ -135,19 +132,15 @@ fn switch_int(discr: Value, arms: &[(i64, u64)], default_bb: u64) -> Value {
 }
 
 fn unstructured(arg_count: u64, locals: Vec<Value>, body: Vec<Value>) -> Value {
-    json!({"Unstructured": {
-        "span": span(),
-        "locals": {"arg_count": arg_count, "locals": locals},
-        "body": body
-    }})
+    mir_json::unstructured(span(), &arg_count, &locals, &body)
 }
 
 fn fun(id: u64, path: &[&str], inputs: Vec<Value>, output: Value, body: Value) -> Value {
     json!({
         "def_id": id,
         "item_meta": super::window_meta(path, true),
-        "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
-        "body": body
+        "signature": mir_json::signature(&inputs, &output),
+        "body": body,
     })
 }
 
@@ -320,8 +313,9 @@ fn classify_fun(e_adt: &Value, e_ref: &Value) -> Value {
     let ret = local_place(0, &u);
     json!({
         "def_id": 7,
-        "item_meta": {
-            "name": [
+        "item_meta": mir_json::item_meta(
+            span(),
+            json!([
                 {"Ident": ["fixture", 0]},
                 {"Ident": ["synth", 0]},
                 {"Ident": ["E", 0]},
@@ -330,13 +324,10 @@ fn classify_fun(e_adt: &Value, e_ref: &Value) -> Value {
                     "kind": "InherentImplBlock"
                 }}},
                 {"Ident": ["classify", 0]}
-            ],
-            "span": span(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        },
-        "signature": {"is_unsafe": false, "inputs": [e_ref], "output": u},
+            ]),
+            true,
+        ),
+        "signature": mir_json::signature(json!([e_ref]), &u),
         "body": unstructured(
             1,
             vec![
@@ -358,7 +349,7 @@ fn classify_fun(e_adt: &Value, e_ref: &Value) -> Value {
                 ret_block(vec![assign(ret, const_usize_use("4"))]),
                 regular(vec![], json!({"Abort": "UndefinedBehavior"})),
             ],
-        )
+        ),
     })
 }
 
@@ -1667,8 +1658,9 @@ fn exception_class_string_attr_read_as_str_is_rstr() {
     );
     let reader = json!({
         "def_id": 1,
-        "item_meta": {
-            "name": [
+        "item_meta": mir_json::item_meta(
+            span(),
+            json!([
                 {"Ident": ["fixture", 0]},
                 {"Ident": ["BadStr", 0]},
                 {"Impl": {"Ty": {
@@ -1676,13 +1668,10 @@ fn exception_class_string_attr_read_as_str_is_rstr() {
                     "kind": "InherentImplBlock"
                 }}},
                 {"Ident": ["read_missing", 0]}
-            ],
-            "span": span(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": true
-        },
-        "signature": {"is_unsafe": false, "inputs": [enum_ref.clone()], "output": out.clone()},
+            ]),
+            true,
+        ),
+        "signature": mir_json::signature(json!([enum_ref.clone()]), out.clone()),
         "body": unstructured(
             1,
             vec![
@@ -1702,7 +1691,7 @@ fn exception_class_string_attr_read_as_str_is_rstr() {
                 regular(vec![], json!({"Abort": "UndefinedBehavior"})),
                 ret_block(vec![]),
             ],
-        )
+        ),
     });
     let llbc = enum_string_field_llbc("BadStr", true, vec![as_str, reader]);
     let graph = lower(&llbc, "read_missing");
@@ -1941,16 +1930,13 @@ fn box_string_index_as_str_is_interior_ptr_then_rtype_str() {
             vec![
                 regular(
                     vec![],
-                    json!({"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 0},
-                            "generics": super::window_empty_generics()
-                        }},
-                        "args": [{"Read": indexed}]},
-                        "dest": local_place(0, &out),
-                        "target": 2,
-                        "on_unwind": 1
-                    }}),
+                    mir_json::call(
+                        mir_json::fun(0, super::window_empty_generics()),
+                        json!([{"Read": indexed}]),
+                        local_place(0, &out),
+                        2,
+                        1,
+                    ),
                 ),
                 unwind,
                 ret,
@@ -3049,13 +3035,13 @@ fn vec_string_join_reader(enum_leaf: &str, fun_id: u64, join_fun_id: u64) -> Val
                 ),
                 regular(
                     vec![],
-                    json!({"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": join_fun_id},
-                            "generics": super::window_empty_generics()
-                        }},
-                        "args": [{"Read": field}, sep]
-                    }, "dest": ret, "target": 3, "on_unwind": 2}}),
+                    mir_json::call(
+                        mir_json::fun(&join_fun_id, super::window_empty_generics()),
+                        json!([{"Read": field}, sep]),
+                        &ret,
+                        3,
+                        2,
+                    ),
                 ),
                 regular(vec![], json!({"Abort": "UndefinedBehavior"})),
                 ret_block(vec![]),

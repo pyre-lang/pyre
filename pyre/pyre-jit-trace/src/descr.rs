@@ -13151,43 +13151,24 @@ mod tests {
     }
 
     #[test]
-    fn w_type_version_tag_canonical_descr_loads_with_acquire() {
+    fn w_type_version_tag_canonical_descr_uses_acquire_and_release() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let version = field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "version_tag");
-        let mutate =
-            field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "mutate_version_tag");
-        assert!(
-            version
+        for (name, acquire) in [("load", true), ("store", false)] {
+            let version = field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "version_tag");
+            let mutate =
+                field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "mutate_version_tag");
+            let version = version.as_field_descr().expect("version_tag is a field");
+            let mutate = mutate
                 .as_field_descr()
-                .expect("version_tag is a field")
-                .load_is_acquire()
-        );
-        assert!(
-            !mutate
-                .as_field_descr()
-                .expect("mutate_version_tag is a field")
-                .load_is_acquire()
-        );
-    }
-
-    #[test]
-    fn w_type_version_tag_canonical_descr_stores_with_release() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let version = field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "version_tag");
-        let mutate =
-            field_descr_from_group_named(&*W_TYPE_OBJECT_DESCR_GROUP, "mutate_version_tag");
-        assert!(
-            version
-                .as_field_descr()
-                .expect("version_tag is a field")
-                .store_is_release()
-        );
-        assert!(
-            !mutate
-                .as_field_descr()
-                .expect("mutate_version_tag is a field")
-                .store_is_release()
-        );
+                .expect("mutate_version_tag is a field");
+            let (version_flag, mutate_flag) = if acquire {
+                (version.load_is_acquire(), mutate.load_is_acquire())
+            } else {
+                (version.store_is_release(), mutate.store_is_release())
+            };
+            assert!(version_flag, "{name}: version_tag");
+            assert!(!mutate_flag, "{name}: mutate_version_tag");
+        }
     }
 
     #[test]
@@ -17685,37 +17666,26 @@ mod tests {
     }
 
     #[test]
-    fn descr_from_set_member_bridges_module_dict_version() {
+    fn descr_from_set_member_bridges_module_dict_version_fields() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let canonical = module_dict_version_descr();
-        let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
-            struct_id: majit_ir::descr::path_hash("pyre_object::celldict::ModuleDictStrategy"),
-            field_name: "version".into(),
-        });
-        let SetMemberLookup::Resolved(descr) = lookup else {
-            panic!("version Field member must resolve");
-        };
-        assert!(
-            std::sync::Arc::ptr_eq(&descr, &canonical),
-            "version Field member must bridge to the quasi descr",
-        );
-    }
-
-    #[test]
-    fn descr_from_set_member_bridges_module_dict_mutate_version() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let canonical = module_dict_mutate_version_descr();
-        let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
-            struct_id: majit_ir::descr::path_hash("pyre_object::celldict::ModuleDictStrategy"),
-            field_name: "mutate_version".into(),
-        });
-        let SetMemberLookup::Resolved(descr) = lookup else {
-            panic!("mutate_version Field member must resolve");
-        };
-        assert!(
-            std::sync::Arc::ptr_eq(&descr, &canonical),
-            "mutate_version Field member must bridge to the Type::Ref descr",
-        );
+        for (field, canonical) in [
+            ("version", module_dict_version_descr()),
+            ("mutate_version", module_dict_mutate_version_descr()),
+        ] {
+            let lookup = descr_from_set_member(&majit_ir::effectinfo::DescrSetMember::Field {
+                struct_id: majit_ir::descr::path_hash("pyre_object::celldict::ModuleDictStrategy"),
+                field_name: field.into(),
+            });
+            let SetMemberLookup::Resolved(descr) = lookup else {
+                panic!("{field} Field member must resolve");
+            };
+            let bridge_msg = if field == "version" {
+                "version Field member must bridge to the quasi descr"
+            } else {
+                "mutate_version Field member must bridge to the Type::Ref descr"
+            };
+            assert!(std::sync::Arc::ptr_eq(&descr, &canonical), "{bridge_msg}");
+        }
     }
 
     #[test]
@@ -20009,46 +19979,6 @@ fn simple_descr_group_from_bh_size(
     bind_own_fields_to_size(&group.size_descr, &own);
     bind_minted_size_descr(spec.type_id, &spec.owner, spec.vtable);
     group
-}
-
-/// `descr.py` `GcCache.setup_descrs` numbers the rows `get_size_descr` /
-/// `get_field_descr` already stored. A parented kind-0 field is one of those
-/// rows: the parent layout's `all_fielddescrs` is the list. Publishing that
-/// layout once fills `_cache_field`. Decoding the field slot again would
-/// deserialize the same names and drop the `DescrRef`.
-fn field_spec_from_owned_bh(
-    spec: majit_jitcode::jitcode::BhFieldSpec,
-) -> majit_ir::descr::SimpleFieldDescrSpec {
-    debug_assert_eq!(
-        spec.declaring_struct_key, 0,
-        "field_spec_from_owned_bh is a local-row conversion; a parent key must be routed first"
-    );
-    // `descr.py` `get_field_descr` keeps one display name. An empty field key
-    // is that name; moving it avoids the clone `simple_field_spec_from_bh`
-    // does for a borrowed spec.
-    let field_key = if spec.field_key.is_empty() {
-        spec.name.clone()
-    } else {
-        spec.field_key
-    };
-    let mut out = majit_ir::descr::SimpleFieldDescrSpec {
-        index: spec.index,
-        field_key,
-        name: spec.name,
-        offset: spec.offset,
-        field_size: spec.field_size,
-        field_type: spec.field_type,
-        is_immutable: spec.is_immutable,
-        is_quasi_immutable: spec.is_quasi_immutable,
-        flag: spec.field_flag,
-        virtualizable: false,
-        is_class_word: spec.is_class_word,
-        index_in_parent: spec.index_in_parent,
-        load_is_acquire: spec.load_is_acquire,
-        store_is_release: spec.store_is_release,
-    };
-    stamp_vtable_method_field_spec(&mut out);
-    out
 }
 
 /// Field counts for STRUCT rows that already carry a vtable.

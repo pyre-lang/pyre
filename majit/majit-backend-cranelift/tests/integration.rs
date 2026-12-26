@@ -762,90 +762,57 @@ fn test_vec_int_add_simd() {
     assert_eq!(backend.get_int_value(&frame, 1), -100); // 100 + (-200)
 }
 
-// Test 12: VecIntSub native SIMD
+// VecIntSub / VecIntMul native SIMD. Both lanes unpack.
 
 #[test]
-fn test_vec_int_sub_simd() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut rec = Trace::new();
-    let a = rec.record_input_arg(Type::Int);
-    let b = rec.record_input_arg(Type::Int);
-    let c = rec.record_input_arg(Type::Int);
-    let d = rec.record_input_arg(Type::Int);
+fn vec_int_binop_simd_unpacks_both_lanes() {
+    for (name, opcode, token_id, inputs, expected) in [
+        ("sub", OpCode::VecIntSub, 301, [10, 20, 3, 7], [7, 13]), // 10 - 3 = 7, 20 - 7 = 13
+        ("mul", OpCode::VecIntMul, 302, [5, 6, 7, 8], [35, 48]),  // 5 * 7 = 35, 6 * 8 = 48
+    ] {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+        let mut rec = Trace::new();
+        let a = rec.record_input_arg(Type::Int);
+        let b = rec.record_input_arg(Type::Int);
+        let c = rec.record_input_arg(Type::Int);
+        let d = rec.record_input_arg(Type::Int);
 
-    let const_0 = OpRef::const_int(0);
-    let const_1 = OpRef::const_int(1);
-    let const_2 = OpRef::const_int(2);
+        let const_0 = OpRef::const_int(0);
+        let const_1 = OpRef::const_int(1);
+        let const_2 = OpRef::const_int(2);
 
-    let vec0 = rec.record_op(OpCode::VecI, &[]);
-    let vec1 = rec.record_op(OpCode::VecPackI, &[vec0, a, const_0, const_2]);
-    let vec2 = rec.record_op(OpCode::VecPackI, &[vec1, b, const_1, const_2]);
-    let vec3 = rec.record_op(OpCode::VecI, &[]);
-    let vec4 = rec.record_op(OpCode::VecPackI, &[vec3, c, const_0, const_2]);
-    let vec5 = rec.record_op(OpCode::VecPackI, &[vec4, d, const_1, const_2]);
-    let vec6 = rec.record_op(OpCode::VecIntSub, &[vec2, vec5]);
-    let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
-    let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
-    rec.finish(&[r0, r1], make_finish());
-    let trace = rec.get_trace();
+        let vec0 = rec.record_op(OpCode::VecI, &[]);
+        let vec1 = rec.record_op(OpCode::VecPackI, &[vec0, a, const_0, const_2]);
+        let vec2 = rec.record_op(OpCode::VecPackI, &[vec1, b, const_1, const_2]);
+        let vec3 = rec.record_op(OpCode::VecI, &[]);
+        let vec4 = rec.record_op(OpCode::VecPackI, &[vec3, c, const_0, const_2]);
+        let vec5 = rec.record_op(OpCode::VecPackI, &[vec4, d, const_1, const_2]);
+        let vec6 = rec.record_op(opcode, &[vec2, vec5]);
+        let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
+        let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
+        rec.finish(&[r0, r1], make_finish());
+        let trace = rec.get_trace();
 
-    let backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
-    let token = JitCellToken::new(301);
-    backend
-        .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
-        .expect("compilation should succeed");
+        let token = JitCellToken::new(token_id);
+        backend
+            .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+            .unwrap_or_else(|err| panic!("{name}: compilation should succeed: {err:?}"));
 
-    // a=10, b=20, c=3, d=7 -> r0 = 10-3 = 7, r1 = 20-7 = 13
-    let frame = backend.execute_token(
-        &token,
-        &[Value::Int(10), Value::Int(20), Value::Int(3), Value::Int(7)],
-    );
-    assert_eq!(backend.get_int_value(&frame, 0), 7);
-    assert_eq!(backend.get_int_value(&frame, 1), 13);
-}
-
-// Test 13: VecIntMul native SIMD
-
-#[test]
-fn test_vec_int_mul_simd() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut rec = Trace::new();
-    let a = rec.record_input_arg(Type::Int);
-    let b = rec.record_input_arg(Type::Int);
-    let c = rec.record_input_arg(Type::Int);
-    let d = rec.record_input_arg(Type::Int);
-
-    let const_0 = OpRef::const_int(0);
-    let const_1 = OpRef::const_int(1);
-    let const_2 = OpRef::const_int(2);
-
-    let vec0 = rec.record_op(OpCode::VecI, &[]);
-    let vec1 = rec.record_op(OpCode::VecPackI, &[vec0, a, const_0, const_2]);
-    let vec2 = rec.record_op(OpCode::VecPackI, &[vec1, b, const_1, const_2]);
-    let vec3 = rec.record_op(OpCode::VecI, &[]);
-    let vec4 = rec.record_op(OpCode::VecPackI, &[vec3, c, const_0, const_2]);
-    let vec5 = rec.record_op(OpCode::VecPackI, &[vec4, d, const_1, const_2]);
-    let vec6 = rec.record_op(OpCode::VecIntMul, &[vec2, vec5]);
-    let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
-    let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
-    rec.finish(&[r0, r1], make_finish());
-    let trace = rec.get_trace();
-
-    let backend = CraneliftBackend::new();
-
-    let token = JitCellToken::new(302);
-    backend
-        .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
-        .expect("compilation should succeed");
-
-    // a=5, b=6, c=7, d=8 -> r0 = 5*7 = 35, r1 = 6*8 = 48
-    let frame = backend.execute_token(
-        &token,
-        &[Value::Int(5), Value::Int(6), Value::Int(7), Value::Int(8)],
-    );
-    assert_eq!(backend.get_int_value(&frame, 0), 35);
-    assert_eq!(backend.get_int_value(&frame, 1), 48);
+        let frame = backend.execute_token(
+            &token,
+            &[
+                Value::Int(inputs[0]),
+                Value::Int(inputs[1]),
+                Value::Int(inputs[2]),
+                Value::Int(inputs[3]),
+            ],
+        );
+        assert_eq!(backend.get_int_value(&frame, 0), expected[0], "{name}");
+        assert_eq!(backend.get_int_value(&frame, 1), expected[1], "{name}");
+    }
 }
 
 // Test 14: VecExpandI + VecIntAdd (broadcast + vector add)
@@ -1642,43 +1609,51 @@ fn raw_descr_float() -> DescrRef {
     })
 }
 
-// Test: RawStore + RawLoadI roundtrip (integer)
+// RawStore + RawLoadI roundtrip, including an unaligned byte offset.
 //
-// Mirrors RPython's test_raw_storage_int: allocate raw memory, store a value,
-// load it back, verify the result.
+// Mirrors `test_raw_storage_int` and `RawMemTests.test_raw_storage_int`:
+// store a Signed and load it back. Offset 3 is not naturally aligned for
+// an 8-byte item.
 
 #[test]
-fn test_raw_store_load_int_roundtrip() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let ad = raw_descr_int(8);
-    let const_offset = OpRef::const_int(0); // offset 0
+fn raw_store_load_int_roundtrips_at_any_byte_offset() {
+    for (name, token_id, offset, value) in [
+        ("aligned", 600, 0, 12345),
+        ("odd_offset", 606, 3, 24), // offset 3 is not naturally aligned
+    ] {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+        let ad = raw_descr_int(8);
+        let const_offset = OpRef::const_int(offset);
 
-    let mut rec = Trace::new();
-    let r0 = rec.record_input_arg(Type::Ref);
-    let i0 = rec.record_input_arg(Type::Int);
+        let mut rec = Trace::new();
+        let r0 = rec.record_input_arg(Type::Ref);
+        let i0 = rec.record_input_arg(Type::Int);
 
-    rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, i0], ad.clone());
-    let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, const_offset], ad.clone());
-    rec.finish(&[loaded], make_finish());
-    let trace = rec.get_trace();
+        rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, i0], ad.clone());
+        let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, const_offset], ad.clone());
+        rec.finish(&[loaded], make_finish());
+        let trace = rec.get_trace();
 
-    let backend = CraneliftBackend::new();
+        let backend = CraneliftBackend::new();
 
-    let token = JitCellToken::new(600);
-    backend
-        .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
-        .expect("raw int roundtrip compilation should succeed");
+        let token = JitCellToken::new(token_id);
+        backend
+            .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+            .unwrap_or_else(|err| {
+                panic!("{name}: raw int roundtrip compilation should succeed: {err:?}")
+            });
 
-    // Allocate a buffer and execute
-    let mut buf = vec![0u8; 16];
-    let ptr = buf.as_mut_ptr() as usize;
+        let mut buf = vec![0u8; 16];
+        let ptr = buf.as_mut_ptr() as usize;
 
-    let frame = backend.execute_token(&token, &[Value::Ref(GcRef(ptr)), Value::Int(12345)]);
-    assert_eq!(
-        backend.get_int_value(&frame, 0),
-        12345,
-        "raw_store then raw_load_i should roundtrip the integer value"
-    );
+        let frame = backend.execute_token(&token, &[Value::Ref(GcRef(ptr)), Value::Int(value)]);
+        assert_eq!(
+            backend.get_int_value(&frame, 0),
+            value,
+            "{name}: raw_store then raw_load_i should roundtrip the integer value",
+        );
+    }
 }
 
 // Test: RawStore + RawLoadF roundtrip (float)
@@ -1714,44 +1689,6 @@ fn test_raw_store_load_float_roundtrip() {
     assert!(
         (backend.get_float_value(&frame, 0) - 3.25).abs() < 1e-10,
         "raw_store then raw_load_f should roundtrip the float value"
-    );
-}
-
-// Test: RawStore + RawLoadI at an odd byte offset
-//
-// Mirrors RawMemTests.test_raw_storage_int: store and load a Signed at
-// offset 3, which is not naturally aligned for an 8-byte item.
-
-#[test]
-fn test_raw_store_load_int_odd_offset() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let ad = raw_descr_int(8);
-    let const_offset = OpRef::const_int(3);
-
-    let mut rec = Trace::new();
-    let r0 = rec.record_input_arg(Type::Ref);
-    let i0 = rec.record_input_arg(Type::Int);
-
-    rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, i0], ad.clone());
-    let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, const_offset], ad.clone());
-    rec.finish(&[loaded], make_finish());
-    let trace = rec.get_trace();
-
-    let backend = CraneliftBackend::new();
-
-    let token = JitCellToken::new(606);
-    backend
-        .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
-        .expect("raw int odd-offset roundtrip compilation should succeed");
-
-    let mut buf = vec![0u8; 16];
-    let ptr = buf.as_mut_ptr() as usize;
-
-    let frame = backend.execute_token(&token, &[Value::Ref(GcRef(ptr)), Value::Int(24)]);
-    assert_eq!(
-        backend.get_int_value(&frame, 0),
-        24,
-        "raw_store then raw_load_i at offset 3 should roundtrip the integer value"
     );
 }
 

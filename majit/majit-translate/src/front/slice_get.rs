@@ -717,14 +717,12 @@ mod tests {
         g.push_op_var(
             a,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "slice".into(), "<Impl>".into(), leaf.into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(vec![
+                    "core".to_string(),
+                    "slice".to_string(),
+                    "<Impl>".to_string(),
+                    leaf.to_string(),
+                ]),
                 args: crate::model::call_args(args),
                 result_ty: ValueType::Ref(None),
             },
@@ -1301,22 +1299,8 @@ mod tests {
             fun_decl_id: None,
             branch_payloads: None,
         };
-        let impl_path = CallTarget::FunctionPath {
-            segments: segs(&["core", "result", "<Impl>", "ok"]),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
-        let owner_path = CallTarget::FunctionPath {
-            segments: segs(&["core", "result", "Result", "ok"]),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
+        let impl_path = CallTarget::function_path(segs(&["core", "result", "<Impl>", "ok"]));
+        let owner_path = CallTarget::function_path(segs(&["core", "result", "Result", "ok"]));
         let option_ok = CallTarget::Method {
             name: "ok".into(),
             receiver_root: Some("Option".into()),
@@ -1324,14 +1308,7 @@ mod tests {
             fun_decl_id: None,
             branch_payloads: None,
         };
-        let unrelated = CallTarget::FunctionPath {
-            segments: segs(&["core", "option", "<Impl>", "ok"]),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
+        let unrelated = CallTarget::function_path(segs(&["core", "option", "<Impl>", "ok"]));
         assert!(is_result_ok_call_target(&method));
         assert!(is_result_ok_call_target(&impl_path));
         assert!(is_result_ok_call_target(&owner_path));

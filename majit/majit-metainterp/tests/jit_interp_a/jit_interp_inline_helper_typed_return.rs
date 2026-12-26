@@ -784,58 +784,37 @@ fn jitcode_contains_opcode(jitcode: &majit_metainterp::JitCode, key: &str) -> bo
     jitcode.code.contains(&opcode)
 }
 
-#[test]
-fn jit_inline_array_field_write_emits_setarrayitem_raw_i() {
+fn check_inline_array_field(
+    name: &str,
+    key: &str,
+    build: fn(&mut majit_metainterp::Assembler) -> majit_metainterp::JitCode,
+) {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = majit_metainterp::Assembler::new();
-    let jitcode = __majit_inline_jitcode_inline_array_stack_push_with_asm(&mut asm);
-    assert!(
-        jitcode_contains_opcode(&jitcode, "setarrayitem_raw_i/iiid"),
-        "`stack.data[sp] = value` should lower to setarrayitem_raw_i, not a residual call"
-    );
+    let jitcode = build(&mut asm);
+    assert!(jitcode_contains_opcode(&jitcode, key), "{name}");
     assert!(
         !jitcode_contains_opcode(&jitcode, "getfield_gc_r/rd>r"),
-        "a headerless `*mut T` base is `getfield_gc_i`, not getfield_gc_r; code={:?}",
+        "{name}: {:?}",
         jitcode.code
     );
-    // The struct ref stays in the ref bank. The buffer base is a raw
-    // address (`history.py` `getkind`), loaded through getfield_gc_i into
-    // the int bank with the index and the value.
-    assert!(
-        jitcode.c_num_regs_r >= 1,
-        "struct ref needs a ref register, got {}",
-        jitcode.c_num_regs_r
-    );
-    assert!(
-        jitcode.c_num_regs_i >= 2,
-        "the raw base and the index both need int registers, got {}",
-        jitcode.c_num_regs_i
-    );
+    assert!(jitcode.c_num_regs_r >= 1, "{name}");
+    assert!(jitcode.c_num_regs_i >= 2, "{name}");
 }
 
+/// An inline array field access emits the raw array opcode.
+/// The raw base is `getfield_gc_i` (`history.py` `getkind`).
 #[test]
-fn jit_inline_array_field_read_emits_getarrayitem_raw_i() {
-    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let mut asm = majit_metainterp::Assembler::new();
-    let jitcode = __majit_inline_jitcode_inline_array_stack_pop_with_asm(&mut asm);
-    assert!(
-        jitcode_contains_opcode(&jitcode, "getarrayitem_raw_i/iid>i"),
-        "`stack.data[sp]` should lower to getarrayitem_raw_i, not a residual call"
+fn inline_array_field_access_emits_raw_array_op() {
+    check_inline_array_field(
+        "write",
+        "setarrayitem_raw_i/iiid",
+        __majit_inline_jitcode_inline_array_stack_push_with_asm,
     );
-    assert!(
-        !jitcode_contains_opcode(&jitcode, "getfield_gc_r/rd>r"),
-        "a headerless `*mut T` base is `getfield_gc_i`, not getfield_gc_r; code={:?}",
-        jitcode.code
-    );
-    assert!(
-        jitcode.c_num_regs_r >= 1,
-        "struct ref needs a ref register, got {}",
-        jitcode.c_num_regs_r
-    );
-    assert!(
-        jitcode.c_num_regs_i >= 2,
-        "the raw base and the index both need int registers, got {}",
-        jitcode.c_num_regs_i
+    check_inline_array_field(
+        "read",
+        "getarrayitem_raw_i/iid>i",
+        __majit_inline_jitcode_inline_array_stack_pop_with_asm,
     );
 }
 

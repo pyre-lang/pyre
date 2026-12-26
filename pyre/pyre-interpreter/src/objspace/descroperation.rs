@@ -4451,27 +4451,6 @@ impl BinopDunder {
             Self::MatMul => ("__matmul__", "__rmatmul__"),
         }
     }
-
-    /// TypeError symbol `_make_binop_impl` bakes into the generated
-    /// function.  It is not a call argument — a `&str` is two words.
-    fn symbol(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Sub => "-",
-            Self::Mul => "*",
-            Self::FloorDiv => "//",
-            Self::Mod => "%",
-            Self::TrueDiv => "/",
-            Self::Pow => "**",
-            Self::DivMod => "divmod()",
-            Self::LShift => "<<",
-            Self::RShift => ">>",
-            Self::And => "&",
-            Self::Or => "|",
-            Self::Xor => "^",
-            Self::MatMul => "@",
-        }
-    }
 }
 
 /// Stamp `W_Root.shortcut___mod__` and siblings onto the builtin layouts
@@ -4510,15 +4489,6 @@ pub(crate) enum RepeatDunder {
     MulPair,
     /// `__imul__` alone; an in-place repeat has no reflected form.
     IMul,
-}
-
-impl RepeatDunder {
-    fn names(self) -> &'static [&'static str] {
-        match self {
-            Self::MulPair => &["__mul__", "__rmul__"],
-            Self::IMul => &["__imul__"],
-        }
-    }
 }
 
 /// Builtin sequence base selected by [`needs_seq_binop_dispatch`].  The

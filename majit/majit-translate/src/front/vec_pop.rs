@@ -742,17 +742,7 @@ mod tests {
     use crate::model::{ExitCase, FieldDescriptor, LinkArg, UnknownKind, ValueType};
 
     fn pop_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["vec", "Vec", "pop"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            specialization: crate::parse::GraphSpecialization::Regular,
-            generic_rust_args: Vec::new(),
-            is_closure_body: false,
-        }
+        CallTarget::function_path(["vec", "Vec", "pop"].iter().map(|s| s.to_string()))
     }
 
     fn is_residual_vec_pop_call(kind: &OpKind) -> bool {
@@ -789,14 +779,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -969,14 +952,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1058,14 +1034,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1135,14 +1104,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1193,14 +1155,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1242,14 +1197,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1328,14 +1276,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1391,14 +1332,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1501,14 +1435,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1532,18 +1459,11 @@ mod tests {
             .push_op_var(
                 c,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "option".into(),
-                            "Option".into(),
-                            "unwrap__spec_Global__isize__5bd3fc2ab18c1a49".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path([
+                        "option",
+                        "Option",
+                        "unwrap__spec_Global__isize__5bd3fc2ab18c1a49",
+                    ]),
                     args: crate::model::call_args(vec![opt_c.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1592,14 +1512,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },
@@ -1689,14 +1602,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["vec", "Vec", "new"]),
                     args: Vec::new(),
                     result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
                 },

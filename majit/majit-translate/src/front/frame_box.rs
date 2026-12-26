@@ -320,6 +320,7 @@ fn named_struct_ty(path: &[&str]) -> (Llbc, TyRef) {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::mir_json;
     use majit_charon_reader::ullbc::{Operand, TyRef, Unstructured};
 
     use super::{
@@ -389,16 +390,12 @@ mod tests {
     }
 
     fn construction_fixture() -> (majit_charon_reader::Llbc, TyRef, serde_json::Value) {
-        let generics = serde_json::json!({
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        });
+        let generics = mir_json::no_generics();
         let frame_adt = serde_json::json!({
             "Adt": {"id": 1, "generics": generics, "builtin": null}
         });
         let guard_adt = serde_json::json!({
-            "Adt": {"id": 3, "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }, "builtin": null}
+            "Adt": {"id": 3, "generics": mir_json::no_generics(), "builtin": null},
         });
         let ptr_ty = serde_json::json!({"RawPtr": [frame_adt, "Mut"]});
         let option_ty = serde_json::json!({
@@ -455,17 +452,17 @@ mod tests {
                 {"index": 0, "name": null, "span": span, "ty": ty},
                 {"index": local, "name": "owner_root", "span": span, "ty": ty}
             ]},
-            "body": [{
-                "statements": [{
+            "body": [mir_json::block(
+                &span,
+                serde_json::json!([{
                     "span": span,
                     "kind": {"Assign": [
                         {"kind": {"Local": local}, "ty": ty},
                         rvalue
                     ]}
-                }],
-                "kind": "Regular",
-                "terminator": {"span": span, "kind": "Return"}
-            }]
+                }]),
+                "Return",
+            )],
         }))
         .expect("Unstructured parses")
     }
@@ -536,11 +533,7 @@ mod tests {
                 {"index": 0, "name": null, "span": span, "ty": option_ty},
                 {"index": 1, "name": "owner_root", "span": span, "ty": option_ty}
             ]},
-            "body": [{
-                "statements": [],
-                "kind": "Regular",
-                "terminator": {"span": span, "kind": "Return"}
-            }]
+            "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
         }))
         .expect("Unstructured parses");
         let operands = dummy_operands(operand(serde_json::json!({

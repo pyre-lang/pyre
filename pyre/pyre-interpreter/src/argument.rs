@@ -3767,73 +3767,55 @@ mod tests {
             .collect()
     }
 
-    /// `_match_signature` collects every missing name in the look-inside
-    /// body (`ArgErrMissing.__init__(missing, positional)`); a slot past
-    /// index 64 is still in the list.
+    /// `_match_signature` / `ArgErrMissing.__init__` lists every missing name,
+    /// including a slot past index 64, for positional and keyword-only args.
     #[test]
-    fn match_signature_missing_positional_past_64_lists_both_names() {
-        crate::test_hooks::install_hash_hook();
-        let names = leaked_arg_names("a", 70);
-        let sig = crate::gateway::Signature::new(names.clone(), None, None, 0, 0);
-        let mut kw_names = Vec::new();
-        let mut kw_values = Vec::new();
-        for (i, name) in names.iter().enumerate() {
-            if i == 0 || i == 68 {
-                continue;
-            }
-            kw_names.push(pyre_object::w_str_new(name));
-            kw_values.push(pyre_object::w_int_new(1));
-        }
-        let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
-        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
-        match arguments.match_signature(
-            pyre_object::PY_NULL,
-            scope,
-            &sig,
-            &[],
-            pyre_object::PY_NULL,
-            0,
-        ) {
-            Err(err) => assert_arg_err(
-                &err,
-                ArgErrClass::Missing,
+    fn match_signature_missing_args_past_64_lists_both_names() {
+        for (prefix, kwonly, expected) in [
+            (
+                "a",
+                0usize,
                 "missing 2 required positional arguments: 'a0' and 'a68'",
             ),
-            Ok(()) => panic!("expected Missing"),
-        }
-    }
-
-    /// Same collection for keyword-only names past index 64.
-    #[test]
-    fn match_signature_missing_kwonly_past_64_lists_both_names() {
-        crate::test_hooks::install_hash_hook();
-        let names = leaked_arg_names("k", 70);
-        let sig = crate::gateway::Signature::new(names.clone(), None, None, 70, 0);
-        let mut kw_names = Vec::new();
-        let mut kw_values = Vec::new();
-        for (i, name) in names.iter().enumerate() {
-            if i == 0 || i == 68 {
-                continue;
-            }
-            kw_names.push(pyre_object::w_str_new(name));
-            kw_values.push(pyre_object::w_int_new(1));
-        }
-        let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
-        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
-        match arguments.match_signature(
-            pyre_object::PY_NULL,
-            scope,
-            &sig,
-            &[],
-            pyre_object::PY_NULL,
-            0,
-        ) {
-            Err(err) => assert_arg_err(
-                &err,
-                ArgErrClass::Missing,
+            (
+                "k",
+                70usize,
                 "missing 2 required keyword-only arguments: 'k0' and 'k68'",
             ),
-            Ok(()) => panic!("expected Missing"),
+        ] {
+            crate::test_hooks::install_hash_hook();
+            let names = leaked_arg_names(prefix, 70);
+            let sig = crate::gateway::Signature::new(names.clone(), None, None, kwonly, 0);
+            let mut kw_names = Vec::new();
+            let mut kw_values = Vec::new();
+            for (i, name) in names.iter().enumerate() {
+                if i == 0 || i == 68 {
+                    continue;
+                }
+                kw_names.push(pyre_object::w_str_new(name));
+                kw_values.push(pyre_object::w_int_new(1));
+            }
+            let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
+            let scope = alloc_scope_array(sig.scope_length()).expect(prefix);
+            match arguments.match_signature(
+                pyre_object::PY_NULL,
+                scope,
+                &sig,
+                &[],
+                pyre_object::PY_NULL,
+                0usize,
+            ) {
+                Err(err) => {
+                    assert_eq!(err.kind, crate::PyErrorKind::TypeError, "{prefix}");
+                    assert_eq!(err.arg_err, ArgErrClass::Missing, "{prefix}");
+                    assert_eq!(
+                        arg_err_getmsg(&err),
+                        rustpython_wtf8::Wtf8Buf::from(expected),
+                        "{prefix}"
+                    );
+                }
+                Ok(()) => panic!("{prefix}: expected Missing"),
+            }
         }
     }
 

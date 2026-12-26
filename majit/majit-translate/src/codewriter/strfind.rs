@@ -1524,28 +1524,10 @@ mod tests {
     fn contains_graph() -> crate::model::FunctionGraph {
         let mut graph = crate::model::FunctionGraph::new("contains_through_ll_find");
         let lhs = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("lhs", ValueType::Str), true)
             .unwrap();
         let rhs = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("rhs", ValueType::Str), true)
             .unwrap();
         let result = graph
             .push_op_var(

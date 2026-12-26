@@ -474,6 +474,7 @@ pub fn recursively_flatten(lst: &[StackElem]) -> Vec<Hlvalue> {
 mod test {
     use super::super::flowcontext::{FlowSignal, FrameBlockKind};
     use super::*;
+    use crate::test_support::rtyping::typed_var;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // RPython basis: `test/test_framestate.py`. Upstream tests drive
@@ -573,14 +574,10 @@ mod test {
     fn union_generalization_does_not_inherit_a_predecessor_type() {
         // `framestate.py union` returns Variable(), even when both input
         // Variables happen to carry an already assigned representation.
-        let typed = Variable::new();
-        typed.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
-        ));
-        let also_typed = Variable::new();
-        also_typed.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
-        ));
+        let typed =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed);
+        let also_typed =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed);
         for other in [
             Hlvalue::Variable(Variable::new()),
             Hlvalue::Variable(also_typed),

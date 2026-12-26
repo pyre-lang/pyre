@@ -48,10 +48,9 @@ impl<const N: usize> RegisterValues for [OpRef; N] {
 pub struct RegisterBank(Option<Rc<[Cell<OpRef>]>>, usize);
 
 #[cfg(test)]
-struct RegisterBankArea {
-    ptr: *const Cell<OpRef>,
-    len: usize,
-    owner: majit_metainterp::FrontendResrefOwner,
+impl RegisterBank {
+    /// A bank with no registers, for a borrow that outlives its expression.
+    pub(crate) const EMPTY: Self = Self(None, 0);
 }
 
 /// Extra-area payload: the box storage plus the MetaInterp that owns
@@ -83,29 +82,6 @@ pub(crate) fn walk_frontend_box(
 ) {
     op.walk_const_ptr_refs_mut(visitor);
     owner.forward(*op, visitor);
-}
-
-/// The translated stack root for MIFrame's register list. Publication owns
-/// the same list as execution, not a pointer into a borrowed PyreSym.
-#[cfg(test)]
-pub(crate) struct RegisterBankRoot {
-    // Retire the area before releasing its owner (field drop order).
-    _area: Option<majit_gc::shadow_stack::MutatorExtraAreaGuard>,
-    _payload: Option<Box<RegisterBankArea>>,
-    _owner: RegisterBank,
-}
-
-#[cfg(test)]
-unsafe fn walk_register_slots(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    let area = unsafe { &*(data as *const RegisterBankArea) };
-    let slots = unsafe { std::slice::from_raw_parts(area.ptr, area.len) };
-    for slot in slots.iter() {
-        let mut value = slot.get();
-        // history.py `ConstPtr.value` is inline on the Box; `RefFrontendOp._resref`
-        // is a field of that same Box in `MIFrame.registers_r`.
-        walk_frontend_box(&mut value, area.owner, visitor);
-        slot.set(value);
-    }
 }
 
 impl RegisterValues for RegisterBank {
@@ -168,36 +144,6 @@ impl RegisterBank {
     /// `[num_regs, len)` is `ConstClass(constants[i])` and is not a dest.
     pub fn num_regs(&self) -> usize {
         self.1
-    }
-
-    #[cfg(test)]
-    pub(crate) fn root_with(
-        &self,
-        owner: majit_metainterp::FrontendResrefOwner,
-    ) -> RegisterBankRoot {
-        let payload = self.0.as_ref().map(|slots| {
-            Box::new(RegisterBankArea {
-                ptr: slots.as_ptr(),
-                len: slots.len(),
-                owner,
-            })
-        });
-        let area = payload.as_ref().map(|payload| unsafe {
-            // The Rc allocation is stable and the returned guard retains it.
-            // The collector accesses only shared Cell slots, never a frame's
-            // exclusive borrow or Rc's reference count. Registry walks run
-            // synchronously on the owner or under foreign-mutator STW.
-            majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
-                walk_register_slots,
-                std::ptr::from_ref(payload.as_ref()).cast(),
-                "miframe_registers",
-            )
-        });
-        RegisterBankRoot {
-            _area: area,
-            _payload: payload,
-            _owner: self.clone(),
-        }
     }
 
     pub fn is_empty(&self) -> bool {

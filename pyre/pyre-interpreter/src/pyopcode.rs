@@ -4291,7 +4291,7 @@ mod tests {
         decode_instruction_forward_dispatch, decode_instruction_forward_packed,
         decode_instruction_forward_pc,
     };
-    use crate::bytecode::{CodeUnit, CodeUnits, Instruction, OpArgByte};
+    use crate::bytecode::{CodeObject, CodeUnit, CodeUnits, Instruction, OpArgByte};
     use crate::{OpArgState, compile_exec};
 
     #[test]
@@ -4378,21 +4378,32 @@ mod tests {
         assert_eq!(u32::from(fwd_target_arg), u32::from(target_arg));
     }
 
-    #[test]
-    fn decode_instruction_for_dispatch_rejects_malformed_extended_arg_chain() {
-        let code = compile_exec("x = 1").expect("compile failed");
+    /// Malformed-chain guard is `instruction_discriminant < 44`. END_FOR (9)
+    /// trips it; GET_ITER (70) would be a valid ExtendedArg prefix.
+    fn check_malformed_extended_arg_chain(
+        name: &str,
+        rejects: impl FnOnce(&CodeObject, usize) -> bool,
+    ) {
+        let code = compile_exec("x = 1").expect(name);
         assert!(
             code.instructions.len() >= 2,
-            "expected at least two instructions"
+            "{name}: expected at least two instructions"
         );
-        // The malformed-chain guard is `instruction_discriminant < 44`.
-        // GET_ITER is opcode 70 and takes an arg, so ExtendedArg+GetIter
-        // is a valid decode. END_FOR is opcode 9 and still trips the guard.
         unsafe {
             code.instructions.replace_op(0, Instruction::ExtendedArg);
             code.instructions.replace_op(1, Instruction::EndFor);
         }
-        assert!(decode_instruction_for_dispatch(&code, 0).is_err());
+        assert!(rejects(&code, 0), "{name}");
+    }
+
+    #[test]
+    fn decode_rejects_malformed_extended_arg_chain() {
+        check_malformed_extended_arg_chain("dispatch", |code, pc| {
+            decode_instruction_for_dispatch(code, pc).is_err()
+        });
+        check_malformed_extended_arg_chain("forward", |code, pc| {
+            decode_instruction_forward(code, pc).is_err()
+        });
     }
 
     /// An opcode byte the enum cannot spell decodes to `Reserved`, and the
@@ -4499,23 +4510,6 @@ mod tests {
             "expected the 400-assignment source to emit an ExtendedArg prefix"
         );
         assert!(real_opcodes > 0);
-    }
-
-    #[test]
-    fn decode_instruction_forward_rejects_malformed_extended_arg_chain() {
-        let code = compile_exec("x = 1").expect("compile failed");
-        assert!(
-            code.instructions.len() >= 2,
-            "expected at least two instructions"
-        );
-        // The malformed-chain guard is `instruction_discriminant < 44`.
-        // GET_ITER is opcode 70 and takes an arg, so ExtendedArg+GetIter
-        // is a valid decode. END_FOR is opcode 9 and still trips the guard.
-        unsafe {
-            code.instructions.replace_op(0, Instruction::ExtendedArg);
-            code.instructions.replace_op(1, Instruction::EndFor);
-        }
-        assert!(decode_instruction_forward(&code, 0).is_err());
     }
 
     #[test]

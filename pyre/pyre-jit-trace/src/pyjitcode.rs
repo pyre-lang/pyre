@@ -587,6 +587,7 @@ pub(crate) struct LoopScanIndex {
 }
 
 impl LoopScanIndex {
+    #[cfg(test)]
     pub(crate) fn build(code: &[u8]) -> Self {
         Self::from_decoded_ops_iter(crate::jitcode_runtime::decoded_ops(code), code)
     }
@@ -776,7 +777,6 @@ pub(crate) struct InlineCallerCallFacts {
     pub(crate) fallthrough_py_pc: u32,
     pub(crate) resume_marker_jit_pc: Option<usize>,
     pub(crate) depth_trivia: Option<usize>,
-    pub(crate) result_register: Option<(char, usize)>,
     pub(crate) call_result_register: crate::jitcode_dispatch::CallResultRegister,
 }
 

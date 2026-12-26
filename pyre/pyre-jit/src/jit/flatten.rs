@@ -11035,17 +11035,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn flatten_op_to_insn_with_lowering_dispatches_binary_op_hlop() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // the unified dispatcher must route a `add`
-        // BINARY_OP HLOp through `lower_binary_op_hlop_to_insn` and
-        // produce the same Insn shape the per-family helper produces
-        // on its own.
+    /// `add` goes through `lower_binary_op_hlop_to_insn` and `lt` through
+    /// `lower_compare_op_hlop_to_insn`, matching that helper's Insn even when
+    /// the other fn indices on the ctx are set.
+    fn check_flatten_value_hlop_dispatch(opname: &str, family: &str) {
         let lhs = Variable::new(VariableId(0), Kind::Ref);
         let rhs = Variable::new(VariableId(1), Kind::Ref);
         let result = Variable::new(VariableId(2), Kind::Ref);
-        let op = SpaceOperation::new("add", vec![lhs.into(), rhs.into()], Some(result.into()), 0);
+        let op = SpaceOperation::new(opname, vec![lhs.into(), rhs.into()], Some(result.into()), 0);
         let ctx = LoweringContext {
             binary_op_fn_idx: 7,
             compare_op_fn_idx: 19,
@@ -11058,40 +11055,21 @@ mod tests {
         let mut lower_constant = test_constant_lowering();
         let dispatched =
             flatten_op_to_insn_with_lowering(&op, &ctx, &mut get_register_a, &mut lower_constant)
-                .expect("BINARY_OP HLOp must lower via dispatcher");
-        let direct =
+                .expect(&format!("{family} HLOp must lower via dispatcher"));
+        let direct = if opname == "add" {
             lower_binary_op_hlop_to_insn(&op, &ctx, &mut get_register_b, &mut lower_constant)
-                .expect("BINARY_OP HLOp must lower directly");
-        assert_eq!(format!("{dispatched:?}"), format!("{direct:?}"));
+        } else {
+            lower_compare_op_hlop_to_insn(&op, &ctx, &mut get_register_b, &mut lower_constant)
+        }
+        .expect(&format!("{family} HLOp must lower directly"));
+        assert_eq!(format!("{dispatched:?}"), format!("{direct:?}"), "{opname}");
     }
 
     #[test]
-    fn flatten_op_to_insn_with_lowering_dispatches_compare_op_hlop() {
+    fn flatten_op_to_insn_with_lowering_dispatches_value_hlop() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // dispatcher routes `lt` through
-        // `lower_compare_op_hlop_to_insn` even when binary_op /
-        // truth / store_subscr fn indices are also set on the ctx.
-        let lhs = Variable::new(VariableId(0), Kind::Ref);
-        let rhs = Variable::new(VariableId(1), Kind::Ref);
-        let result = Variable::new(VariableId(2), Kind::Ref);
-        let op = SpaceOperation::new("lt", vec![lhs.into(), rhs.into()], Some(result.into()), 0);
-        let ctx = LoweringContext {
-            binary_op_fn_idx: 7,
-            compare_op_fn_idx: 19,
-            truth_fn_idx: 31,
-            store_subscr_fn_idx: 53,
-            ..Default::default()
-        };
-        let mut get_register_a = identity_register_mapper();
-        let mut get_register_b = identity_register_mapper();
-        let mut lower_constant = test_constant_lowering();
-        let dispatched =
-            flatten_op_to_insn_with_lowering(&op, &ctx, &mut get_register_a, &mut lower_constant)
-                .expect("COMPARE_OP HLOp must lower via dispatcher");
-        let direct =
-            lower_compare_op_hlop_to_insn(&op, &ctx, &mut get_register_b, &mut lower_constant)
-                .expect("COMPARE_OP HLOp must lower directly");
-        assert_eq!(format!("{dispatched:?}"), format!("{direct:?}"));
+        check_flatten_value_hlop_dispatch("add", "BINARY_OP");
+        check_flatten_value_hlop_dispatch("lt", "COMPARE_OP");
     }
 
     #[test]
@@ -12544,76 +12522,45 @@ mod tests {
     }
 
     #[test]
-    fn flatten_graph_canonical_four_arg_entry_works_without_lowering_ctx() {
+    fn flatten_graph_canonical_entry_returns_ssarepr() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // `flatten.py flatten_graph` orthodox 4-arg entry.  No
-        // `lowering_ctx` parameter; `cpu=None` so dispatcher is
-        // disabled and pre-rtype HLOp opnames passthrough.
+        // `flatten.py` `flatten_graph` orthodox entry. No `lowering_ctx`;
+        // `cpu=None` so the dispatcher is disabled and pre-rtype HLOp
+        // opnames passthrough.
         use crate::jit::flow::{Block, FunctionGraph};
-        let retval = Variable::new(VariableId(99), Kind::Ref);
-        let start = Block::shared(Vec::new());
-        let graph = FunctionGraph::new("orthodox4arg", start.clone(), Some(retval));
-        super::super::flow::push_op(
-            &start,
-            SpaceOperation::new("loop_header", vec![Constant::signed(11).into()], None, 0),
-        );
-        start.closeblock(vec![
-            super::super::flow::Link::new(
-                vec![retval.into()],
-                Some(graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-        let mut regallocs = super::super::regalloc::perform_register_allocation_all_kinds(&graph);
-        let ssarepr = flatten_graph(&graph, &mut regallocs, false, None);
-        assert_eq!(ssarepr.name, "orthodox4arg");
-        assert!(
-            ssarepr
-                .insns
-                .iter()
-                .any(|insn| matches!(insn, Insn::Op { opname, .. } if opname == "loop_header"))
-        );
-    }
-
-    #[test]
-    fn flatten_graph_with_regallocs_canonical_entry_returns_ssarepr() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `flatten.py flatten_graph` orthodox entry.
-        // Build a trivial portal-like graph with a single
-        // `loop_header` op (passthrough family — no LoweringContext
-        // arm needs to fire) and verify the canonical entry returns a
-        // populated `SSARepr` named after the graph.
-        use crate::jit::flow::{Block, FunctionGraph};
-        let retval = Variable::new(VariableId(0), Kind::Ref);
-        let start = Block::shared(Vec::new());
-        let graph = FunctionGraph::new("orthodox", start.clone(), Some(retval));
-        super::super::flow::push_op(
-            &start,
-            SpaceOperation::new("loop_header", vec![Constant::signed(7).into()], None, 0),
-        );
-        start.closeblock(vec![
-            super::super::flow::Link::new(
-                vec![retval.into()],
-                Some(graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-
-        let mut regallocs = super::super::regalloc::perform_register_allocation_all_kinds(&graph);
-        // Use the canonical `flatten_graph(graph, regallocs,
-        // include_all_exc_links, cpu)` entry — the loop_header op is a
-        // passthrough family and needs no LoweringContext arm to fire.
-        let ssarepr = flatten_graph(&graph, &mut regallocs, false, None);
-        assert_eq!(ssarepr.name, "orthodox");
-        assert!(
-            ssarepr
-                .insns
-                .iter()
-                .any(|insn| matches!(insn, Insn::Op { opname, .. } if opname == "loop_header")),
-            "canonical entry must walk graph.startblock and emit the `loop_header` op"
-        );
+        for (name, var_id, const_val) in [("orthodox4arg", 99u32, 11i64), ("orthodox", 0, 7)] {
+            let retval = Variable::new(VariableId(var_id), Kind::Ref);
+            let start = Block::shared(Vec::new());
+            let graph = FunctionGraph::new(name, start.clone(), Some(retval));
+            super::super::flow::push_op(
+                &start,
+                SpaceOperation::new(
+                    "loop_header",
+                    vec![Constant::signed(const_val).into()],
+                    None,
+                    0,
+                ),
+            );
+            start.closeblock(vec![
+                super::super::flow::Link::new(
+                    vec![retval.into()],
+                    Some(graph.returnblock.clone()),
+                    None,
+                )
+                .into_ref(),
+            ]);
+            let mut regallocs =
+                super::super::regalloc::perform_register_allocation_all_kinds(&graph);
+            let ssarepr = flatten_graph(&graph, &mut regallocs, false, None);
+            assert_eq!(ssarepr.name, name, "{name}");
+            assert!(
+                ssarepr
+                    .insns
+                    .iter()
+                    .any(|insn| matches!(insn, Insn::Op { opname, .. } if opname == "loop_header")),
+                "{name}: canonical entry must walk graph.startblock and emit the `loop_header` op"
+            );
+        }
     }
 
     #[test]
@@ -13137,72 +13084,82 @@ mod tests {
     }
 
     #[test]
-    fn lower_build_map_from_array_emits_build_map_fn_residual() {
+    fn lower_build_from_array_emits_fn_residual() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // `build_map_from_array(array)` →
-        // `residual_call_r_r(ConstInt(build_map_from_array_fn_idx),
-        // ListR([array]), Descr) → reg`, the BuildTuple-style array
-        // consumer (MayForce — dict key hashing runs user code).
-        let array_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "build_map_from_array",
-            vec![array_var.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_tuple_build_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("build_map_from_array lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(96)),
-                    "build_map_from_array_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            matches!(&list.content[..], [Operand::Register(r)] if r.index == 101),
-                            "ListR = [array], got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
+        // `{op}(array)` → residual_call_r_r(ConstInt(fn_idx), ListR([array]), Descr) → reg
+        for (hlop, fn_idx) in [
+            // BuildTuple-style array consumer (MayForce — dict key hashing runs user code).
+            ("build_map_from_array", 96),
+            // BuildMap-style array consumer (MayForce — set element hashing runs user code / may raise).
+            ("build_set_from_array", 100),
+            // BuildSet-style array consumer (CanRaise — a non-str fragment raises TypeError).
+            ("build_string_from_array", 103),
+        ] {
+            let array_var = Variable::new(VariableId(8), Kind::Ref);
+            let result_var = Variable::new(VariableId(9), Kind::Ref);
+            let (ctx, _, _) = load_attr_lowering_fixture();
+            let op = super::super::flow::SpaceOperation::new(
+                hlop,
+                vec![array_var.into()],
+                Some(result_var.into()),
+                0,
+            );
+            let mut get_register = |var: Variable| match var.id {
+                VariableId(8) => Register {
+                    kind: Kind::Ref,
+                    index: 101,
+                },
+                VariableId(9) => Register {
+                    kind: Kind::Ref,
+                    index: 102,
+                },
+                _ => panic!("{hlop}: unexpected var id {:?}", var.id),
+            };
+            let mut lower_constant = super::flatten_constant_operand_for_test;
+            let insn = super::lower_tuple_build_hlop_to_insn(
+                &op,
+                &ctx,
+                &mut get_register,
+                &mut lower_constant,
+            )
+            .unwrap_or_else(|| panic!("{hlop} lowering must succeed"));
+            match insn {
+                Insn::Op {
+                    opname,
+                    args,
                     result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
+                } => {
+                    assert_eq!(opname, "residual_call_r_r", "{hlop}");
+                    assert!(
+                        matches!(args[0], Operand::ConstInt(idx) if idx == fn_idx),
+                        "{hlop}_fn pool index, got {:?}",
+                        args[0]
+                    );
+                    match &args[1] {
+                        Operand::ListOfKind(list) => {
+                            assert_eq!(list.kind, Kind::Ref, "{hlop}");
+                            assert!(
+                                matches!(
+                                    &list.content[..],
+                                    [Operand::Register(r)] if r.index == 101
+                                ),
+                                "{hlop}: ListR = [array], got {:?}",
+                                list.content
+                            );
+                        }
+                        other => panic!("{hlop}: expected ListR, got {other:?}"),
+                    }
+                    assert_eq!(
+                        result,
+                        Some(Register {
+                            kind: Kind::Ref,
+                            index: 102
+                        }),
+                        "{hlop}",
+                    );
+                }
+                _ => panic!("{hlop}: expected Insn::Op, got {insn:?}"),
             }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
         }
     }
 
@@ -13480,146 +13437,6 @@ mod tests {
                                 "ListR must be [callable, null_or_self, kwnames, arg0, arg1], got {other:?}"
                             ),
                         }
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
-                    result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
-            }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_build_set_from_array_emits_build_set_fn_residual() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `build_set_from_array(array)` →
-        // `residual_call_r_r(ConstInt(build_set_from_array_fn_idx),
-        // ListR([array]), Descr) → reg`, the BuildMap-style array consumer
-        // (MayForce — set element hashing runs user code / may raise).
-        let array_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "build_set_from_array",
-            vec![array_var.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_tuple_build_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("build_set_from_array lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(100)),
-                    "build_set_from_array_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            matches!(&list.content[..], [Operand::Register(r)] if r.index == 101),
-                            "ListR = [array], got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
-                    result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
-            }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_build_string_from_array_emits_build_string_fn_residual() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `build_string_from_array(array)` →
-        // `residual_call_r_r(ConstInt(build_string_from_array_fn_idx),
-        // ListR([array]), Descr) → reg`, the BuildSet-style array consumer
-        // (CanRaise — a non-str fragment raises TypeError).
-        let array_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "build_string_from_array",
-            vec![array_var.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_tuple_build_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("build_string_from_array lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(103)),
-                    "build_string_from_array_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            matches!(&list.content[..], [Operand::Register(r)] if r.index == 101),
-                            "ListR = [array], got {:?}",
-                            list.content
-                        );
                     }
                     other => panic!("expected ListR, got {other:?}"),
                 }
@@ -14543,7 +14360,7 @@ mod tests {
     }
 
     #[test]
-    fn lower_unary_negative_hlop_emits_inline_call_or_residual_fallback() {
+    fn lower_unary_hlops_emit_inline_call_or_residual_fallback() {
         let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "neg",
@@ -14553,11 +14370,6 @@ mod tests {
                 super::lower_unary_negative_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
             },
         );
-    }
-
-    #[test]
-    fn lower_unary_invert_hlop_emits_inline_call_or_residual_fallback() {
-        let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "invert",
             "pyre_interpreter::objspace::descroperation::invert",
@@ -14566,17 +14378,20 @@ mod tests {
                 super::lower_unary_invert_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
             },
         );
-    }
-
-    #[test]
-    fn lower_unary_positive_hlop_emits_inline_call_or_residual_fallback() {
-        let _test_gil = crate::TestGilGuard::acquire();
         assert_unary_lowering_inlines_bound_body(
             "pos",
             "pyre_interpreter::objspace::descroperation::pos",
             118,
             |op, ctx, gr, lc| {
                 super::lower_unary_positive_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
+            },
+        );
+        assert_unary_lowering_inlines_bound_body(
+            "not_",
+            "pyre_interpreter::baseobjspace::not_",
+            110,
+            |op, ctx, gr, lc| {
+                super::lower_unary_not_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
             },
         );
     }
@@ -14629,19 +14444,6 @@ mod tests {
         assert_unary_lowering_emits_residual("list_to_tuple", 124, |op, ctx, gr, lc| {
             super::lower_list_to_tuple_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
         });
-    }
-
-    #[test]
-    fn lower_unary_not_hlop_emits_inline_call_or_residual_fallback() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        assert_unary_lowering_inlines_bound_body(
-            "not_",
-            "pyre_interpreter::baseobjspace::not_",
-            110,
-            |op, ctx, gr, lc| {
-                super::lower_unary_not_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
-            },
-        );
     }
 
     #[test]
@@ -14754,15 +14556,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lower_load_global_value_hlop_emits_inline_call_ir_r_when_bound() {
+    /// `load_*_value(frame, name, nameindex)` lowers to `inline_call_ir_r`
+    /// (`ListI([nameindex])`, `ListR([frame, name])`) when
+    /// `fully_bound_callee_body` returned Some; otherwise there is no residual
+    /// fallback (`set_display_new`).
+    fn check_load_value_hlop_emits_inline_call_ir_r_when_bound(
+        op_name: &str,
+        target: &'static str,
+        lower: impl FnOnce(
+            &super::super::flow::SpaceOperation,
+            &LoweringContext,
+            &mut dyn FnMut(Variable) -> Register,
+            &mut dyn FnMut(&Constant) -> Operand,
+        ) -> Option<Insn>,
+    ) {
         let _test_gil = crate::TestGilGuard::acquire();
-        // `load_global_value(frame, name, nameindex)` →
-        // `inline_call_ir_r(LOAD_GLOBAL_VALUE, ListI([nameindex]),
-        // ListR([frame, name])) → reg` when the body is fully bound.
-        // The opcode arm only records the HLOp after
-        // `fully_bound_callee_body` returned Some, so there is no residual
-        // fallback (`set_display_new`).
         let frame_var = Variable::new(VariableId(8), Kind::Ref);
         let result_var = Variable::new(VariableId(9), Kind::Ref);
         let (ctx, _, _) = load_attr_lowering_fixture();
@@ -14771,7 +14579,7 @@ mod tests {
             Some(Kind::Ref),
         );
         let op = super::super::flow::SpaceOperation::new(
-            "load_global_value",
+            op_name,
             vec![
                 frame_var.into(),
                 name_const.into(),
@@ -14789,36 +14597,32 @@ mod tests {
                 kind: Kind::Ref,
                 index: 102,
             },
-            _ => panic!("unexpected var id {:?}", var.id),
+            _ => panic!("{op_name}: unexpected var id {:?}", var.id),
         };
         let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_load_global_value_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        );
-        if super::fully_bound_callee_body(super::inline_call_targets::LOAD_GLOBAL_VALUE).is_some() {
-            let insn = insn.expect("bound load_global_value must lower to inline_call_ir_r");
+        let insn = lower(&op, &ctx, &mut get_register, &mut lower_constant);
+        if super::fully_bound_callee_body(target).is_some() {
+            let insn = insn.expect(&format!("bound {op_name} must lower to inline_call_ir_r"));
+            let access_direct = format!("{op_name}__AccessDirect_None");
             match insn {
                 Insn::Op {
                     opname,
                     args,
                     result,
                 } => {
-                    assert_eq!(opname, "inline_call_ir_r");
+                    assert_eq!(opname, "inline_call_ir_r", "{op_name}");
                     assert!(
                         matches!(&args[0], Operand::Descr(descr)
                             if matches!(&**descr, DescrOperand::JitCode(jc)
-                                if matches!(jc.name(), "load_global_value" | "load_global_value__AccessDirect_None"))),
-                        "LOAD_GLOBAL_VALUE jitcode, got {:?}",
+                                if jc.name() == op_name || jc.name() == access_direct)),
+                        "{op_name} jitcode, got {:?}",
                         args[0]
                     );
                     assert!(
                         matches!(&args[1], Operand::ListOfKind(list)
                             if list.kind == Kind::Int
                                 && matches!(&list.content[..], [Operand::ConstInt(3)])),
-                        "ListI = [nameindex], got {:?}",
+                        "{op_name} ListI = [nameindex], got {:?}",
                         args[1]
                     );
                     assert!(
@@ -14827,107 +14631,34 @@ mod tests {
                                 && matches!(&list.content[..],
                                     [Operand::Register(r), Operand::ConstRef(0x3000)]
                                     if r.index == 101)),
-                        "ListR = [frame, name], got {:?}",
+                        "{op_name} ListR = [frame, name], got {:?}",
                         args[2]
                     );
-                    assert_eq!(result.map(|r| r.index), Some(102));
+                    assert_eq!(result.map(|r| r.index), Some(102), "{op_name}");
                 }
-                _ => panic!("expected Insn::Op, got {insn:?}"),
+                _ => panic!("{op_name}: expected Insn::Op, got {insn:?}"),
             }
         } else {
-            assert!(
-                insn.is_none(),
-                "unbound load_global_value has no residual fallback"
-            );
+            assert!(insn.is_none(), "unbound {op_name} has no residual fallback");
         }
     }
 
     #[test]
-    fn lower_load_name_value_hlop_emits_inline_call_ir_r_when_bound() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `load_name_value(frame, name, nameindex)` →
-        // `inline_call_ir_r(LOAD_NAME_VALUE, ListI([nameindex]),
-        // ListR([frame, name])) → reg` when the body is fully bound.
-        // The opcode arm only records the HLOp after
-        // `fully_bound_callee_body` returned Some, so there is no residual
-        // fallback (`set_display_new`).
-        let frame_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let name_const = Constant::new(
-            super::super::flow::ConstantValue::Signed(0x3000),
-            Some(Kind::Ref),
+    fn lower_load_value_hlops_emit_inline_call_ir_r_when_bound() {
+        check_load_value_hlop_emits_inline_call_ir_r_when_bound(
+            "load_global_value",
+            super::inline_call_targets::LOAD_GLOBAL_VALUE,
+            |op, ctx, gr, lc| {
+                super::lower_load_global_value_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
+            },
         );
-        let op = super::super::flow::SpaceOperation::new(
+        check_load_value_hlop_emits_inline_call_ir_r_when_bound(
             "load_name_value",
-            vec![
-                frame_var.into(),
-                name_const.into(),
-                Constant::signed(3).into(),
-            ],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
+            super::inline_call_targets::LOAD_NAME_VALUE,
+            |op, ctx, gr, lc| {
+                super::lower_load_name_value_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
             },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_load_name_value_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
         );
-        if super::fully_bound_callee_body(super::inline_call_targets::LOAD_NAME_VALUE).is_some() {
-            let insn = insn.expect("bound load_name_value must lower to inline_call_ir_r");
-            match insn {
-                Insn::Op {
-                    opname,
-                    args,
-                    result,
-                } => {
-                    assert_eq!(opname, "inline_call_ir_r");
-                    assert!(
-                        matches!(&args[0], Operand::Descr(descr)
-                            if matches!(&**descr, DescrOperand::JitCode(jc)
-                                if matches!(jc.name(), "load_name_value" | "load_name_value__AccessDirect_None"))),
-                        "LOAD_NAME_VALUE jitcode, got {:?}",
-                        args[0]
-                    );
-                    assert!(
-                        matches!(&args[1], Operand::ListOfKind(list)
-                            if list.kind == Kind::Int
-                                && matches!(&list.content[..], [Operand::ConstInt(3)])),
-                        "ListI = [nameindex], got {:?}",
-                        args[1]
-                    );
-                    assert!(
-                        matches!(&args[2], Operand::ListOfKind(list)
-                            if list.kind == Kind::Ref
-                                && matches!(&list.content[..],
-                                    [Operand::Register(r), Operand::ConstRef(0x3000)]
-                                    if r.index == 101)),
-                        "ListR = [frame, name], got {:?}",
-                        args[2]
-                    );
-                    assert_eq!(result.map(|r| r.index), Some(102));
-                }
-                _ => panic!("expected Insn::Op, got {insn:?}"),
-            }
-        } else {
-            assert!(
-                insn.is_none(),
-                "unbound load_name_value has no residual fallback"
-            );
-        }
     }
 
     #[test]

@@ -978,9 +978,9 @@ fn lookup_int_strategy_is_looked_inside_from_checked() {
 /// `Hasher::finish` / `BuildHasher::build_hasher` run from their bodies.
 #[test]
 fn rdict_hash_of_is_looked_inside() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
+        std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &["dictmultiobject", "rordereddict"],
         &[
@@ -1111,9 +1111,9 @@ fn rdict_hash_of_is_looked_inside() {
 /// hasher's `write_*` (`core::hash`); identity is what that body does.
 #[test]
 fn integer_repr_hash_hash_is_int_inout() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
+        std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &["dictmultiobject", "rordereddict", "lowlevel_string"],
         &[
@@ -1270,9 +1270,9 @@ fn integer_repr_hash_hash_is_int_inout() {
 /// the hash value as an address.
 #[test]
 fn intkeyhasher_write_i64_is_setfield_not_raw_store() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
+        std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &["dictmultiobject"],
         &["write_i64"],
@@ -1436,14 +1436,14 @@ fn objectkey_setitem_lookup_done_orig_resolves_concretetype() {
     use majit_translate::translator::rtyper::legacy_annotator::annotate;
     use majit_translate::translator::rtyper::legacy_resolve::resolve_types;
 
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     // `dict_entries_insert_hashed` is the look-inside caller whose
     // `_orig_` body does `entries.insert(ObjectKey { .. }, value)`.
     // `FunctionDesc.cachedgraph` then builds
     // `ll_dict_setitem_lookup_done_orig__spec_ObjectKey_…`. The
     // display leaf of that copy is `SemanticFunction.name`.
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
+        std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &["dictmultiobject", "rordereddict"],
         &[
@@ -1567,9 +1567,9 @@ fn copy_struct_item_of_str_key_entry_has_a_graph() {
 /// drops the word.
 #[test]
 fn dict_get_set_graphs_drop_interior_malloc() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(&llbc),
+        std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
         &["dictmultiobject", "rordereddict"],
         &[
@@ -1618,13 +1618,13 @@ fn dict_get_set_graphs_drop_interior_malloc() {
 /// `ref_return` — no host window, no `__strlen` on an Int-kinded operand.
 #[test]
 fn byteskey_as_bytes_is_str_identity_not_window_strlen() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     let path = llbc
         .iter_local_fns()
         .map(|f| f.item_meta.name_path())
         .find(|p| p.contains("dictmultiobject") && p.ends_with("::as_bytes"))
         .expect("BytesKey::as_bytes in pyre-object.ullbc");
-    let graph = lower_function(&llbc, &path).expect("lower as_bytes");
+    let graph = lower_function(llbc, &path).expect("lower as_bytes");
     let ops = op_kinds(&graph);
     assert!(
         !ops.iter()
@@ -2596,9 +2596,9 @@ fn graph_calls_object_key_eq(graph: &majit_translate::model::FunctionGraph) -> b
 /// `int_or_float_encode_int` (`IntegerRepr.convert_from_to`).
 #[test]
 fn integer_to_int_or_float_passes_intmask_of_slice_getitem_to_encode_int() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let llbc = load_llbc(OBJECT_LLBC);
     let graph =
-        lower_function(&llbc, "integer_to_int_or_float").expect("lower integer_to_int_or_float");
+        lower_function(llbc, "integer_to_int_or_float").expect("lower integer_to_int_or_float");
     let mut encode_arg = None;
     let mut by_result = std::collections::HashMap::new();
     for op in graph.blocks.iter().flat_map(|b| &b.operations) {

@@ -259,53 +259,33 @@ fn fat_layout_adt_arg_is_skipped() {
 }
 
 #[test]
-fn tagged_option_raw_ptr_emits_two_word_adapter() {
-    let opt = TyShape::Adt {
-        path: "core::option::Option".to_string(),
-        args: vec![word_ptr()],
-        unsized_pointee_field: false,
-    };
-    let target = public_target(
-        "pyre_interpreter::takes_tagged_option",
-        "ww>v",
-        vec![opt],
-        TyShape::Unit,
-    );
-    let summary = write_summary(&[target]);
-    // Option<RawPtr> is one-word OptionNonNull; a two-word ABI is arity.
-    assert!(
-        summary.contains("0 emitted, 1 skipped (arity=1)"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("takes_tagged_option arity source-vs-abi"),
-        "{summary}"
-    );
-}
-
-#[test]
-fn tagged_option_raw_ptr_one_word_abi_is_arity() {
-    let opt = TyShape::Adt {
-        path: "core::option::Option".to_string(),
-        args: vec![word_ptr()],
-        unsized_pointee_field: false,
-    };
-    let target = public_target(
-        "pyre_interpreter::takes_tagged_option_one_word",
-        "w>v",
-        vec![opt],
-        TyShape::Unit,
-    );
-    let summary = write_summary(&[target]);
-    // Option<RawPtr> is not OptionNonNull; one word is arg-enum-by-value.
-    assert!(
-        summary.contains("0 emitted, 1 skipped (arg-shape=1 arg-enum-by-value=1)"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("takes_tagged_option_one_word arg-shape arg-enum-by-value"),
-        "{summary}"
-    );
+fn tagged_option_raw_ptr_summaries_skip_on_word_abi() {
+    for (path, sig, skipped, needle) in [
+        // Option<RawPtr> is one-word OptionNonNull; a two-word ABI is arity.
+        (
+            "pyre_interpreter::takes_tagged_option",
+            "ww>v",
+            "0 emitted, 1 skipped (arity=1)",
+            "takes_tagged_option arity source-vs-abi",
+        ),
+        // Option<RawPtr> is not OptionNonNull; one word is arg-enum-by-value.
+        (
+            "pyre_interpreter::takes_tagged_option_one_word",
+            "w>v",
+            "0 emitted, 1 skipped (arg-shape=1 arg-enum-by-value=1)",
+            "takes_tagged_option_one_word arg-shape arg-enum-by-value",
+        ),
+    ] {
+        let opt = TyShape::Adt {
+            path: "core::option::Option".to_string(),
+            args: vec![word_ptr()],
+            unsized_pointee_field: false,
+        };
+        let target = public_target(path, sig, vec![opt], TyShape::Unit);
+        let summary = write_summary(&[target]);
+        assert!(summary.contains(skipped), "{path}: {summary}");
+        assert!(summary.contains(needle), "{path}: {summary}");
+    }
 }
 
 #[test]
@@ -489,25 +469,21 @@ fn registered_external_target(
 }
 
 #[test]
-fn registered_external_is_decimal_emits_absolute_call_in_interpreter() {
-    let target = registered_external_target(
-        "rustpython_unicode::classify::is_decimal",
-        vec![TyShape::Char],
-        TyShape::Bool,
-        true,
-    );
-    let summary = write_summary(&[target.clone()]);
-    assert!(summary.contains("1 emitted, 0 skipped"), "{summary}");
-    let src = fnaddr_adapters::emit_adapter_source(
-        &target,
-        "::rustpython_unicode::classify::is_decimal",
-        "pyre_interpreter",
-        &[],
-    );
-    assert!(
-        src.contains("::rustpython_unicode::classify::is_decimal("),
-        "{src}"
-    );
+fn registered_external_emits_absolute_call() {
+    for (path, out) in [
+        ("rustpython_unicode::classify::is_decimal", TyShape::Bool),
+        ("rustpython_unicode::case::simple_lowercase", TyShape::Char),
+    ] {
+        let target = registered_external_target(path, vec![TyShape::Char], out, true);
+        let summary = write_summary(&[target.clone()]);
+        assert!(
+            summary.contains("1 emitted, 0 skipped"),
+            "{path}: {summary}"
+        );
+        let symbol = format!("::{path}");
+        let src = fnaddr_adapters::emit_adapter_source(&target, &symbol, "pyre_interpreter", &[]);
+        assert!(src.contains(&format!("{symbol}(")), "{path}: {src}");
+    }
 }
 
 #[test]
@@ -526,27 +502,5 @@ fn unmarked_foreign_is_decimal_skips_not_local() {
     assert!(
         summary.contains("rustpython_unicode::classify::is_decimal not-local"),
         "{summary}"
-    );
-}
-
-#[test]
-fn registered_external_simple_lowercase_emits_absolute_call() {
-    let target = registered_external_target(
-        "rustpython_unicode::case::simple_lowercase",
-        vec![TyShape::Char],
-        TyShape::Char,
-        true,
-    );
-    let summary = write_summary(&[target.clone()]);
-    assert!(summary.contains("1 emitted, 0 skipped"), "{summary}");
-    let src = fnaddr_adapters::emit_adapter_source(
-        &target,
-        "::rustpython_unicode::case::simple_lowercase",
-        "pyre_interpreter",
-        &[],
-    );
-    assert!(
-        src.contains("::rustpython_unicode::case::simple_lowercase("),
-        "{src}"
     );
 }

@@ -577,6 +577,7 @@ pub(super) fn residual_escape_census(llbc: &Llbc) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mir_json;
     use majit_charon_reader::ullbc::{Operand, Place, PlaceKind};
     use serde_json::json;
 
@@ -598,18 +599,11 @@ mod tests {
     fn item_meta(name: &[&str], def_id: u64) -> serde_json::Value {
         json!({
             "def_id": def_id,
-            "item_meta": {
-                "name": name.iter().copied().map(ident).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            }
+            "item_meta": mir_json::item_meta(
+                span(),
+                name.iter().copied().map(ident).collect::<Vec<_>>(),
+                true,
+            ),
         })
     }
 
@@ -647,11 +641,7 @@ mod tests {
         output: serde_json::Value,
     ) -> serde_json::Value {
         let mut fd = item_meta(name, def_id);
-        fd["signature"] = json!({
-            "is_unsafe": false,
-            "inputs": inputs,
-            "output": output
-        });
+        fd["signature"] = mir_json::signature(&inputs, &output);
         fd["body"] = json!("Opaque");
         fd
     }
@@ -677,37 +667,21 @@ mod tests {
                 "ty": ty
             }));
         }
-        fd["signature"] = json!({
-            "is_unsafe": false,
-            "inputs": inputs,
-            "output": output
-        });
-        fd["body"] = json!({"Unstructured": {
-            "span": span(),
-            "locals": {
-                "arg_count": locals.len() - 1,
-                "locals": locals
-            },
-            "body": [{
+        fd["signature"] = mir_json::signature(&inputs, &output);
+        fd["body"] = mir_json::unstructured(
+            span(),
+            locals.len() - 1,
+            &locals,
+            json!([{
                 "statements": [],
                 "terminator": {"span": span(), "kind": "Return"}
-            }]
-        }});
+            }]),
+        );
         fd
     }
 
     fn adt(id: u64) -> serde_json::Value {
-        json!({
-            "Adt": {
-                "id": id,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": id, "generics": mir_json::no_generics()}})
     }
 
     fn fixture() -> Llbc {
@@ -771,16 +745,9 @@ mod tests {
 
     fn trait_call_fixture() -> Llbc {
         let anchor_ref = json!({"Ref": ["Erased", adt(0), "Shared"]});
-        let unit = json!({"Adt": {
-            "id": 0,
-            "builtin": "Tuple",
-            "generics": {
-                "regions": [],
-                "types": [],
-                "const_generics": [],
-                "trait_refs": []
-            }
-        }});
+        let unit = json!({
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()},
+        });
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -803,21 +770,13 @@ mod tests {
                 "trait_decls": [],
                 "trait_impls": [{
                     "def_id": 0,
-                    "impl_trait": {
-                        "id": 0,
-                        "generics": {
-                            "regions": [],
-                            "types": [],
-                            "const_generics": [],
-                            "trait_refs": []
-                        }
-                    },
+                    "impl_trait": {"id": 0, "generics": mir_json::no_generics()},
                     "methods": [
                         {"kind": {"TraitMethod": [0, 0]}, "skip_binder": {"id": 1}}
                     ],
-                    "implied_trait_refs": []
-                }]
-            }
+                    "implied_trait_refs": [],
+                }],
+            },
         });
         Llbc::from_slice(file.to_string().as_bytes()).expect("trait-call fixture Llbc")
     }
@@ -1034,18 +993,11 @@ mod tests {
     }
 
     fn item_meta_path(path: &[&str], is_local: bool) -> serde_json::Value {
-        json!({
-            "name": path.iter().copied().map(ident_seg).collect::<Vec<_>>(),
-            "span": span_stmt(),
-            "source_text": null,
-            "attr_info": {
-                "attributes": [],
-                "inline": null,
-                "rename": null,
-                "public": true
-            },
-            "is_local": is_local
-        })
+        mir_json::item_meta(
+            span_stmt(),
+            path.iter().copied().map(ident_seg).collect::<Vec<_>>(),
+            is_local,
+        )
     }
 
     /// `new` aliases the frame argument and `Drop` of the dest emits no call.
@@ -1054,32 +1006,18 @@ mod tests {
         let frame = adt(1);
         let anchor = adt(0);
         let unit = json!({
-            "Adt": {
-                "id": 0,
-                "builtin": "Tuple",
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
+            "Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()},
         });
         let frame_ref = json!({"Ref": ["Erased", frame.clone(), "Mut"]});
         let place = |i: u64, ty: &serde_json::Value| json!({"kind": {"Local": i}, "ty": ty});
         let local = |i: u64, ty: &serde_json::Value| json!({"index": i, "name": null, "span": span_stmt(), "ty": ty});
-        let call_new = json!({"Call": {
-            "call": {
-                "func": {"Regular": {
-                    "kind": {"Fun": 1},
-                    "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
-                }},
-                "args": [{"Read": place(1, &frame_ref)}]
-            },
-            "dest": place(2, &anchor),
-            "target": 1,
-            "on_unwind": 3
-        }});
+        let call_new = mir_json::call(
+            mir_json::fun(1, mir_json::no_generics()),
+            json!([{"Read": place(1, &frame_ref)}]),
+            place(2, &anchor),
+            1,
+            3,
+        );
         let drop_anchor = json!({"Drop": {
             "place": place(2, &anchor),
             "fn_ptr": {"kind": {"Fun": 1}, "generics": {}},
@@ -1093,54 +1031,39 @@ mod tests {
         let subject = json!({
             "def_id": 0,
             "item_meta": item_meta_path(&["fixture", "frame_anchor_new_and_drop"], true),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [frame_ref.clone()],
-                "output": unit.clone()
-            },
-            "body": {"Unstructured": {
-                "span": span_stmt(),
-                "locals": {
-                    "arg_count": 1,
-                    "locals": [
-                        local(0, &unit),
-                        local(1, &frame_ref),
-                        local(2, &anchor)
-                    ]
-                },
-                "body": [
+            "signature": mir_json::signature(json!([frame_ref.clone()]), unit.clone()),
+            "body": mir_json::unstructured(
+                span_stmt(),
+                1,
+                json!([
+                    local(0, &unit),
+                    local(1, &frame_ref),
+                    local(2, &anchor)
+                ]),
+                json!([
                     {"statements": [], "terminator": {"span": span_stmt(), "kind": call_new}},
                     {"statements": [], "terminator": {"span": span_stmt(), "kind": drop_anchor}},
                     {"statements": [assign_unit], "terminator": {"span": span_stmt(), "kind": "Return"}},
                     {"statements": [], "terminator": {"span": span_stmt(), "kind": "UnwindResume"}, "kind": "Cleanup"}
-                ]
-            }}
+                ]),
+            ),
         });
         let new_fd = json!({
             "def_id": 1,
             "item_meta": item_meta_path(&["pyre_interpreter", "eval", "FrameAnchor", "new"], false),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [frame_ref],
-                "output": anchor
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(json!([frame_ref]), &anchor),
+            "body": "Opaque",
         });
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
+        let file = mir_json::krate(
+            "fixture",
+            json!({
                 "type_decls": [
                     frame_anchor_decl(0),
                     type_decl(1, &["pyre_interpreter", "pyframe", "PyFrame"])
                 ],
                 "fun_decls": [subject, new_fd],
-                "global_decls": [],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+            }),
+        );
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
         llbc.mark_stack_sensitive_fns_complete();
         let graph = crate::test_support::lower_function(&llbc, "frame_anchor_new_and_drop")
@@ -1162,7 +1085,7 @@ mod tests {
     }
 
     fn empty_generics() -> serde_json::Value {
-        json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []})
+        mir_json::no_generics()
     }
 
     fn trait_call(payload: serde_json::Value, args: Vec<Operand>, dest_ty: TyRef) -> CallPayload {
@@ -1181,17 +1104,8 @@ mod tests {
 
     fn unit_ty() -> TyRef {
         TyRef::Other(
-            json!({"Adt": {
-                "id": 0,
-                "builtin": "Tuple",
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }})
-            .into(),
+            json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": mir_json::no_generics()}})
+                .into(),
         )
     }
 
@@ -1203,20 +1117,8 @@ mod tests {
     fn concrete_trait_call_to_look_inside_impl_does_not_escape_frame_anchor() {
         let llbc = trait_call_fixture();
         let payload = json!([
-            {
-                "kind": {
-                    "TraitImpl": {
-                        "id": 0,
-                        "generics": {
-                            "regions": [],
-                            "types": [],
-                            "const_generics": [],
-                            "trait_refs": []
-                        }
-                    }
-                }
-            },
-            0
+            {"kind": {"TraitImpl": {"id": 0, "generics": mir_json::no_generics()}}},
+            0,
         ]);
         let call = trait_call(
             payload,

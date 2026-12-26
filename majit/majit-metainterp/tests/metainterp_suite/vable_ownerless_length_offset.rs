@@ -6,12 +6,10 @@ const TOKEN_OFFSET: usize = 0;
 mod len_at_zero {
     use super::TOKEN_OFFSET;
 
-    pub struct State;
-
     majit_macros::virtualizable! {
-        state = State,
+        state = u8,
         name = "len_at_zero",
-        heap_ptr = |_s: &State| std::ptr::null_mut::<u8>(),
+        heap_ptr = |_s: &u8| std::ptr::null_mut::<u8>(),
         token_offset = TOKEN_OFFSET,
         arrays = {
             items: int @ (0) {
@@ -25,12 +23,10 @@ mod len_at_zero {
 mod len_at_sixteen {
     use super::TOKEN_OFFSET;
 
-    pub struct State;
-
     majit_macros::virtualizable! {
-        state = State,
+        state = u8,
         name = "len_at_sixteen",
-        heap_ptr = |_s: &State| std::ptr::null_mut::<u8>(),
+        heap_ptr = |_s: &u8| std::ptr::null_mut::<u8>(),
         token_offset = TOKEN_OFFSET,
         arrays = {
             items: int @ (0) {

@@ -3372,54 +3372,41 @@ mod tests {
         assert_eq!(binding.kind, BindingKind::Ref);
     }
 
-    /// `hint_fresh_virtualizable` asks the following field accesses to stay
-    /// off the vable path, and this lowering holds no flag that could carry
-    /// that.  Answering it as an identity — which is what the suppression did
-    /// — leaves every access on the vable path with nothing emitted to say
-    /// so, so the statement is refused instead.
-    ///
-    /// The statement is built as `Stmt::Expr(Expr::Macro, semi)` rather than
-    /// parsed from `hint_fresh_virtualizable!(state);`, because syn parses
-    /// that spelling as `Stmt::Macro`, whose arm in `lower_stmt_dispatch`
-    /// recognises `can_enter_jit` / `jit_loop_header` and answers `None` for
-    /// everything else — so it never reaches `lower_vable_hint_suppress` and
-    /// the test would pass without exercising anything.  Expression position
-    /// is the only spelling that does reach it.
+    /// `hint_fresh_virtualizable` in expression position is refused, because
+    /// this lowering has no flag for staying off the vable path. The same
+    /// `Stmt::Expr(Expr::Macro, semi)` spelling of `hint_access_directly` is
+    /// still suppressed (`lower_vable_hint_suppress`).
     #[test]
-    fn a_fresh_virtualizable_hint_refuses_in_expression_position() {
-        let mut config = LowererConfig::inline_helper(&[], &[], &[], &[], &[], &[], &[], &[]);
-        config.vable_var = Some("state".to_string());
-        config.vable_input_ref_reg = Some(4);
-        let mut lowerer = Lowerer::new(Some(&config));
-        lowerer.install_vable_input_binding();
-        let mac: syn::ExprMacro = syn::parse_quote! { hint_fresh_virtualizable!(state) };
-        let stmt = Stmt::Expr(Expr::Macro(mac), Some(Default::default()));
-
-        assert!(
-            lowerer.lower_stmt(&stmt).is_none(),
-            "the fresh_virtualizable hint must refuse, not be suppressed"
-        );
-        assert!(lowerer.statements.is_empty());
-    }
-
-    /// The control for the test above: the same expression-position spelling
-    /// with `hint_access_directly` is still suppressed, which is what proves
-    /// the refusal is about the hint and not about the statement shape.
-    #[test]
-    fn an_access_directly_hint_is_still_suppressed_in_expression_position() {
-        let mut config = LowererConfig::inline_helper(&[], &[], &[], &[], &[], &[], &[], &[]);
-        config.vable_var = Some("state".to_string());
-        config.vable_input_ref_reg = Some(4);
-        let mut lowerer = Lowerer::new(Some(&config));
-        lowerer.install_vable_input_binding();
-        let mac: syn::ExprMacro = syn::parse_quote! { hint_access_directly!(state) };
-        let stmt = Stmt::Expr(Expr::Macro(mac), Some(Default::default()));
-
-        assert!(
-            lowerer.lower_stmt(&stmt).is_some(),
-            "the access_directly hint is dropped, as upstream drops it"
-        );
-        assert!(lowerer.statements.is_empty());
+    fn expression_position_vable_hints_refuse_or_suppress_by_hint() {
+        let fresh: syn::ExprMacro = syn::parse_quote! { hint_fresh_virtualizable!(state) };
+        let access: syn::ExprMacro = syn::parse_quote! { hint_access_directly!(state) };
+        for (name, mac, expect_lowered, message) in [
+            (
+                "fresh_virtualizable",
+                fresh,
+                false,
+                "the fresh_virtualizable hint must refuse, not be suppressed",
+            ),
+            (
+                "access_directly",
+                access,
+                true,
+                "the access_directly hint is dropped, as upstream drops it",
+            ),
+        ] {
+            let mut config = LowererConfig::inline_helper(&[], &[], &[], &[], &[], &[], &[], &[]);
+            config.vable_var = Some("state".to_string());
+            config.vable_input_ref_reg = Some(4);
+            let mut lowerer = Lowerer::new(Some(&config));
+            lowerer.install_vable_input_binding();
+            let stmt = Stmt::Expr(Expr::Macro(mac), Some(Default::default()));
+            assert_eq!(
+                lowerer.lower_stmt(&stmt).is_some(),
+                expect_lowered,
+                "{name}: {message}",
+            );
+            assert!(lowerer.statements.is_empty(), "{name}");
+        }
     }
 
     /// The same hint in value position.  The refusal has to reach the `let`,

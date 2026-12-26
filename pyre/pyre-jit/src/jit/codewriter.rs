@@ -21282,20 +21282,6 @@ mod tests {
         );
     }
 
-    fn function_code_named(source: &str, name: &str) -> CodeObject {
-        fn walk(code: &CodeObject, name: &str) -> Option<CodeObject> {
-            if code.obj_name.as_str() == name {
-                return Some(code.clone());
-            }
-            code.constants.iter().find_map(|constant| match constant {
-                ConstantData::Code { code } => walk(code, name),
-                _ => None,
-            })
-        }
-        let module = compile_exec(source).expect("compile failed");
-        walk(&module, name).unwrap_or_else(|| panic!("expected code object {name}"))
-    }
-
     fn assemble_portal(code: &CodeObject) -> std::sync::Arc<PyJitCode> {
         let w_code = pyre_interpreter::box_code_constant(code).unwrap();
         let code_ptr = unsafe {
@@ -22462,52 +22448,39 @@ mod tests {
         assert_eq!(result.kind, Some(Kind::Ref));
     }
 
-    #[test]
-    fn emit_frontend_newlist_records_all_items() {
+    fn check_frontend_collection(
+        opname: &str,
+        offset: i64,
+        emit: fn(&mut FunctionGraph, &crate::jit::flow::BlockRef, Vec<FlowValue>, i64) -> Variable,
+    ) {
         let _test_gil = crate::TestGilGuard::acquire();
         let start = Block::shared(Vec::new());
-        let mut graph = FunctionGraph::new("newlist", start.clone(), None);
+        let mut graph = FunctionGraph::new(opname, start.clone(), None);
         let item0 = Variable::new(VariableId(20), Kind::Ref);
         let item1 = Constant::signed(7);
         let item2 = Variable::new(VariableId(21), Kind::Ref);
-
-        let result = emit_frontend_newlist(
+        let result = emit(
             &mut graph,
             &start,
             vec![item0.into(), item1.clone().into(), item2.into()],
-            44,
+            offset,
         );
-
         let op = last_recorded_op(&start);
-        assert_eq!(op.opname, "newlist");
-        assert_eq!(op.offset, 44);
-        assert_eq!(op.args, vec![item0.into(), item1.into(), item2.into()]);
-        assert_eq!(op.result, Some(result.into()));
-        assert_eq!(result.kind, Some(Kind::Ref));
+        assert_eq!(op.opname, opname, "{opname}");
+        assert_eq!(op.offset, offset, "{opname}");
+        assert_eq!(
+            op.args,
+            vec![item0.into(), item1.into(), item2.into()],
+            "{opname}"
+        );
+        assert_eq!(op.result, Some(result.into()), "{opname}");
+        assert_eq!(result.kind, Some(Kind::Ref), "{opname}");
     }
 
     #[test]
-    fn emit_frontend_newtuple_records_all_items() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let start = Block::shared(Vec::new());
-        let mut graph = FunctionGraph::new("newtuple", start.clone(), None);
-        let item0 = Variable::new(VariableId(20), Kind::Ref);
-        let item1 = Constant::signed(7);
-        let item2 = Variable::new(VariableId(21), Kind::Ref);
-
-        let result = emit_frontend_newtuple(
-            &mut graph,
-            &start,
-            vec![item0.into(), item1.clone().into(), item2.into()],
-            45,
-        );
-
-        let op = last_recorded_op(&start);
-        assert_eq!(op.opname, "newtuple");
-        assert_eq!(op.offset, 45);
-        assert_eq!(op.args, vec![item0.into(), item1.into(), item2.into()]);
-        assert_eq!(op.result, Some(result.into()));
-        assert_eq!(result.kind, Some(Kind::Ref));
+    fn emit_frontend_collections_record_all_items() {
+        check_frontend_collection("newlist", 44, emit_frontend_newlist);
+        check_frontend_collection("newtuple", 45, emit_frontend_newtuple);
     }
 
     #[test]

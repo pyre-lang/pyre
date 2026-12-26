@@ -719,7 +719,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn extra_item_char_helpers_are_published() {
+    fn char_and_address_helpers_are_published() {
         let module = module_path!().trim_end_matches("::tests");
         let mut published = Vec::new();
         majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| published.push(desc.path));
@@ -732,6 +732,24 @@ mod tests {
             "raw_malloc_varsize_zero_extra_item_no_track_allocation",
             "raw_malloc_varsize_char_extra_item_add_memory_pressure_no_track_allocation",
             "raw_malloc_varsize_zero_extra_item_add_memory_pressure_no_track_allocation",
+            "raw_malloc_varsize_char_with_length",
+            "raw_malloc_varsize_zero_with_length",
+            "raw_malloc_varsize_char_with_length_add_memory_pressure",
+            "raw_malloc_varsize_zero_with_length_add_memory_pressure",
+            "raw_malloc_varsize_char_with_length_no_track_allocation",
+            "raw_malloc_varsize_zero_with_length_no_track_allocation",
+            "raw_malloc_varsize_char_with_length_add_memory_pressure_no_track_allocation",
+            "raw_malloc_varsize_zero_with_length_add_memory_pressure_no_track_allocation",
+            "raw_malloc_varsize_char_with_length_extra_item",
+            "raw_malloc_varsize_zero_with_length_extra_item",
+            "raw_malloc_varsize_char_with_length_extra_item_add_memory_pressure",
+            "raw_malloc_varsize_zero_with_length_extra_item_add_memory_pressure",
+            "raw_malloc_varsize_char_with_length_extra_item_no_track_allocation",
+            "raw_malloc_varsize_zero_with_length_extra_item_no_track_allocation",
+            "raw_malloc_varsize_char_with_length_extra_item_add_memory_pressure_no_track_allocation",
+            "raw_malloc_varsize_zero_with_length_extra_item_add_memory_pressure_no_track_allocation",
+            "get_raw_address_of_string",
+            "_get_raw_address_buf_from_string",
         ] {
             let path = format!("{module}::{leaf}");
             assert!(
@@ -849,38 +867,6 @@ mod tests {
         crate::rffi::ll_raw_free(extra as i64);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn length_bearing_char_helpers_are_published() {
-        let module = module_path!().trim_end_matches("::tests");
-        let mut published = Vec::new();
-        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| published.push(desc.path));
-        for leaf in [
-            "raw_malloc_varsize_char_with_length",
-            "raw_malloc_varsize_zero_with_length",
-            "raw_malloc_varsize_char_with_length_add_memory_pressure",
-            "raw_malloc_varsize_zero_with_length_add_memory_pressure",
-            "raw_malloc_varsize_char_with_length_no_track_allocation",
-            "raw_malloc_varsize_zero_with_length_no_track_allocation",
-            "raw_malloc_varsize_char_with_length_add_memory_pressure_no_track_allocation",
-            "raw_malloc_varsize_zero_with_length_add_memory_pressure_no_track_allocation",
-            "raw_malloc_varsize_char_with_length_extra_item",
-            "raw_malloc_varsize_zero_with_length_extra_item",
-            "raw_malloc_varsize_char_with_length_extra_item_add_memory_pressure",
-            "raw_malloc_varsize_zero_with_length_extra_item_add_memory_pressure",
-            "raw_malloc_varsize_char_with_length_extra_item_no_track_allocation",
-            "raw_malloc_varsize_zero_with_length_extra_item_no_track_allocation",
-            "raw_malloc_varsize_char_with_length_extra_item_add_memory_pressure_no_track_allocation",
-            "raw_malloc_varsize_zero_with_length_extra_item_add_memory_pressure_no_track_allocation",
-        ] {
-            let path = format!("{module}::{leaf}");
-            assert!(
-                published.contains(&path.as_str()),
-                "{path} is not published"
-            );
-        }
-    }
-
     fn alloc_fake_str(text: &[u8], extra_fill: u8) -> Vec<usize> {
         let nbytes = STR_CHARS_OFFSET + text.len() + 1;
         let nwords = (nbytes + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
@@ -994,23 +980,5 @@ mod tests {
             }
             assert!(majit_gc::gc_fq_next_dead(_StrFinalizerQueue::fq_index()).is_none());
         });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn get_raw_address_helpers_are_published() {
-        let module = module_path!().trim_end_matches("::tests");
-        let mut published = Vec::new();
-        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| published.push(desc.path));
-        for leaf in [
-            "get_raw_address_of_string",
-            "_get_raw_address_buf_from_string",
-        ] {
-            let path = format!("{module}::{leaf}");
-            assert!(
-                published.contains(&path.as_str()),
-                "{path} is not published"
-            );
-        }
     }
 }

@@ -388,64 +388,42 @@ mod tests {
         );
     }
 
+    /// `analyze_direct_call` walks the callee graph through
+    /// `analyze_simple_operation`: `int_add_ovf` (`canraise=("OverflowError",)`)
+    /// is True, `int_add` (`canraise=[]`) is False.
     #[test]
-    fn analyze_direct_call_walks_callee_graph_and_returns_true_on_raising_op() {
-        // `int_add_ovf` is a regular simple op with
-        // canraise=("OverflowError",). The framework should route the
-        // op through analyze_simple_operation and bubble up `True`
-        // through analyze_direct_call.
-        let translator = fixture();
-        let mut a = RaiseAnalyzer::new(&translator);
-        let v = Variable::named("x");
-        let start = Block::shared(vec![Hlvalue::Variable(v.clone())]);
-        let graph = FunctionGraph::new("f", start.clone());
-        start.borrow_mut().operations.push(SpaceOperation::new(
-            "int_add_ovf",
-            vec![
-                Hlvalue::Constant(Constant::new(ConstValue::Int(1))),
-                Hlvalue::Constant(Constant::new(ConstValue::Int(2))),
-            ],
-            Hlvalue::Variable(Variable::named("r")),
-        ));
-        start.closeblock(vec![
-            Link::new(
-                vec![Hlvalue::Variable(v)],
-                Some(graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-        let graph: GraphRef = Rc::new(RefCell::new(graph));
-        assert!(a.analyze_direct_call(&graph, None));
-    }
-
-    #[test]
-    fn analyze_direct_call_walks_callee_graph_and_returns_false_on_pure_op() {
-        // Build a single-graph callee whose only op is int_add.
-        // canraise=[] ⇒ False.
-        let translator = fixture();
-        let mut a = RaiseAnalyzer::new(&translator);
-        let v = Variable::named("x");
-        let start = Block::shared(vec![Hlvalue::Variable(v.clone())]);
-        let graph = FunctionGraph::new("f", start.clone());
-        start.borrow_mut().operations.push(SpaceOperation::new(
-            "int_add",
-            vec![
-                Hlvalue::Constant(Constant::new(ConstValue::Int(1))),
-                Hlvalue::Constant(Constant::new(ConstValue::Int(2))),
-            ],
-            Hlvalue::Variable(Variable::named("r")),
-        ));
-        start.closeblock(vec![
-            Link::new(
-                vec![Hlvalue::Variable(v)],
-                Some(graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-        let graph: GraphRef = Rc::new(RefCell::new(graph));
-        assert!(!a.analyze_direct_call(&graph, None));
+    fn analyze_direct_call_walks_callee_graph_and_returns_canraise_of_the_op() {
+        for (name, opname, expected) in
+            [("raising", "int_add_ovf", true), ("pure", "int_add", false)]
+        {
+            let translator = fixture();
+            let mut a = RaiseAnalyzer::new(&translator);
+            let v = Variable::named("x");
+            let start = Block::shared(vec![Hlvalue::Variable(v.clone())]);
+            let graph = FunctionGraph::new("f", start.clone());
+            start.borrow_mut().operations.push(SpaceOperation::new(
+                opname,
+                vec![
+                    Hlvalue::Constant(Constant::new(ConstValue::Int(1))),
+                    Hlvalue::Constant(Constant::new(ConstValue::Int(2))),
+                ],
+                Hlvalue::Variable(Variable::named("r")),
+            ));
+            start.closeblock(vec![
+                Link::new(
+                    vec![Hlvalue::Variable(v)],
+                    Some(graph.returnblock.clone()),
+                    None,
+                )
+                .into_ref(),
+            ]);
+            let graph: GraphRef = Rc::new(RefCell::new(graph));
+            assert_eq!(
+                a.analyze_direct_call(&graph, None),
+                expected,
+                "{name}: {opname}"
+            );
+        }
     }
 
     /// A `direct_call` op whose callee descriptor

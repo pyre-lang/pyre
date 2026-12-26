@@ -5896,33 +5896,42 @@ mod tests {
         );
     }
 
-    // ── Test 2: Two GETFIELDs on same object/field → second eliminated ──
-
+    /// A second read of the same field is removed. An immutable field is
+    /// cached the same way when the object is not a constant.
     #[test]
-    fn test_getfield_read_after_read() {
-        let _test_gil = crate::test_gil();
-        // i1 = getfield_gc_i(p0, descr=d0)
-        // i2 = getfield_gc_i(p0, descr=d0)   <- eliminated, reuse i1
-        let d = descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
+    fn getfield_second_read_is_cached() {
+        for (name, opcode, immutable) in [
+            ("read_after_read", OpCode::GetfieldGcI, false),
+            ("ref", OpCode::GetfieldGcR, false),
+            ("float", OpCode::GetfieldGcF, false),
+            // Immutable field, non-constant object, still read-cached.
+            ("immutable_no_constant", OpCode::GetfieldGcI, true),
+        ] {
+            let _test_gil = crate::test_gil();
+            let d = if immutable {
+                immutable_descr(0)
+            } else {
+                descr(0)
+            };
+            let mut ops = vec![
+                Op::with_descr(
+                    opcode,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                    d.clone(),
+                ),
+                Op::with_descr(
+                    opcode,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                    d.clone(),
+                ),
+                Op::new(OpCode::Jump, &[]),
+            ];
+            let result = run_heap_opt(&mut ops);
 
-        // Only the first GETFIELD + Jump.
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcI);
-        assert_eq!(result[1].opcode, OpCode::Jump);
+            assert_eq!(result.len(), 2, "{name}");
+            assert_eq!(result[0].opcode, opcode, "{name}");
+            assert_eq!(result[1].opcode, OpCode::Jump, "{name}");
+        }
     }
 
     // ── Test 3: SETFIELD then SETFIELD → first eliminated (write-after-write) ──
@@ -7213,92 +7222,42 @@ mod tests {
         assert_eq!(result[1].opcode, OpCode::Jump);
     }
 
-    // ── Test 12: Pure/overflow ops don't invalidate ──
-
+    /// A pure op or an overflow op does not drop the getfield read cache.
     #[test]
-    fn test_pure_ops_dont_invalidate() {
-        let _test_gil = crate::test_gil();
-        // i1 = getfield_gc_i(p0, descr=d0)
-        // i2 = int_add(i1, i1)              <- pure, no invalidation
-        // i3 = getfield_gc_i(p0, descr=d0)  <- still cached
-        let d = descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(
-                OpCode::IntAdd,
-                &[
-                    rooted_resop_operand(Type::Int, 0),
-                    rooted_resop_operand(Type::Int, 0),
-                ],
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d,
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
+    fn pure_and_overflow_ops_do_not_invalidate_getfield() {
+        for (name, opcode) in [
+            ("int_add", OpCode::IntAdd),
+            ("int_add_ovf", OpCode::IntAddOvf),
+        ] {
+            let _test_gil = crate::test_gil();
+            let d = descr(0);
+            let mut ops = vec![
+                Op::with_descr(
+                    OpCode::GetfieldGcI,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                    d.clone(),
+                ),
+                Op::new(
+                    opcode,
+                    &[
+                        rooted_resop_operand(Type::Int, 0),
+                        rooted_resop_operand(Type::Int, 0),
+                    ],
+                ),
+                Op::with_descr(
+                    OpCode::GetfieldGcI,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                    d,
+                ),
+                Op::new(OpCode::Jump, &[]),
+            ];
+            let result = run_heap_opt(&mut ops);
 
-        // GETFIELD + INT_ADD + Jump. Second GETFIELD eliminated.
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcI);
-        assert_eq!(result[1].opcode, OpCode::IntAdd);
-        assert_eq!(result[2].opcode, OpCode::Jump);
-    }
-
-    // ── Test 13: Ref and float field variants ──
-
-    #[test]
-    fn test_getfield_ref_cached() {
-        let _test_gil = crate::test_gil();
-        let d = descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcR,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcR,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcR);
-        assert_eq!(result[1].opcode, OpCode::Jump);
-    }
-
-    #[test]
-    fn test_getfield_float_cached() {
-        let _test_gil = crate::test_gil();
-        let d = descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcF,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcF,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcF);
-        assert_eq!(result[1].opcode, OpCode::Jump);
+            assert_eq!(result.len(), 3, "{name}");
+            assert_eq!(result[0].opcode, OpCode::GetfieldGcI, "{name}");
+            assert_eq!(result[1].opcode, opcode, "{name}");
+            assert_eq!(result[2].opcode, OpCode::Jump, "{name}");
+        }
     }
 
     // ── Test 14: Array write-after-write ──
@@ -7364,41 +7323,6 @@ mod tests {
         assert_eq!(result_opcodes, vec![OpCode::SetarrayitemGc, OpCode::Jump]);
     }
 
-    // ── Test 15: Overflow ops don't invalidate caches ──
-
-    #[test]
-    fn test_overflow_ops_dont_invalidate() {
-        let _test_gil = crate::test_gil();
-        let d = descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(
-                OpCode::IntAddOvf,
-                &[
-                    rooted_resop_operand(Type::Int, 0),
-                    rooted_resop_operand(Type::Int, 0),
-                ],
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d,
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        // GETFIELD + INT_ADD_OVF + Jump. Second GETFIELD eliminated.
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcI);
-        assert_eq!(result[1].opcode, OpCode::IntAddOvf);
-        assert_eq!(result[2].opcode, OpCode::Jump);
-    }
-
     // ── Test 16: Multiple fields on same object ──
 
     #[test]
@@ -7446,36 +7370,37 @@ mod tests {
 
     // ── Green field optimization tests ──
 
-    // ── Test 17: Immutable field cache survives call invalidation ──
-
+    /// An immutable field read stays cached across `call_n`.
     #[test]
-    fn test_immutable_field_survives_call() {
-        let _test_gil = crate::test_gil();
-        // i1 = getfield_gc_i(p0, descr=immutable_d0)
-        // call_n(...)                              <- invalidates mutable caches
-        // i2 = getfield_gc_i(p0, descr=immutable_d0) <- still cached (immutable)
-        let d = immutable_descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::CallN, &[rooted_inputarg_operand(Type::Ref, 200)]),
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
+    fn immutable_field_read_survives_call() {
+        for (name, opcode) in [
+            ("int", OpCode::GetfieldGcI),
+            ("ref", OpCode::GetfieldGcR),
+            ("float", OpCode::GetfieldGcF),
+        ] {
+            let _test_gil = crate::test_gil();
+            let d = immutable_descr(0);
+            let mut ops = vec![
+                Op::with_descr(
+                    opcode,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                    d.clone(),
+                ),
+                Op::new(OpCode::CallN, &[rooted_inputarg_operand(Type::Ref, 200)]),
+                Op::with_descr(
+                    opcode,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                    d.clone(),
+                ),
+                Op::new(OpCode::Jump, &[]),
+            ];
+            let result = run_heap_opt(&mut ops);
 
-        // GETFIELD + CALL + Jump. Second GETFIELD eliminated (immutable survives call).
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcI);
-        assert_eq!(result[1].opcode, OpCode::CallN);
-        assert_eq!(result[2].opcode, OpCode::Jump);
+            assert_eq!(result.len(), 3, "{name}");
+            assert_eq!(result[0].opcode, opcode, "{name}");
+            assert_eq!(result[1].opcode, OpCode::CallN, "{name}");
+            assert_eq!(result[2].opcode, OpCode::Jump, "{name}");
+        }
     }
 
     // ── Test 18: Mutable field cache is still invalidated by call ──
@@ -7557,89 +7482,6 @@ mod tests {
         assert_eq!(result[2].opcode, OpCode::CallN);
         assert_eq!(result[3].opcode, OpCode::GetfieldGcI); // mutable, re-emitted
         assert_eq!(result[4].opcode, OpCode::Jump);
-    }
-
-    // ── Test 20: Immutable field from non-constant object still gets read-cache ──
-
-    #[test]
-    fn test_immutable_field_read_cache_no_constant() {
-        let _test_gil = crate::test_gil();
-        // Even without a constant source object, immutable fields benefit from
-        // read-after-read caching that survives side effects.
-        let d = immutable_descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        // Only first GETFIELD + Jump.
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcI);
-        assert_eq!(result[1].opcode, OpCode::Jump);
-    }
-
-    // ── Test 21: Immutable Ref and Float field variants survive call ──
-
-    #[test]
-    fn test_immutable_field_ref_survives_call() {
-        let _test_gil = crate::test_gil();
-        let d = immutable_descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcR,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::CallN, &[rooted_inputarg_operand(Type::Ref, 200)]),
-            Op::with_descr(
-                OpCode::GetfieldGcR,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcR);
-        assert_eq!(result[1].opcode, OpCode::CallN);
-        assert_eq!(result[2].opcode, OpCode::Jump);
-    }
-
-    #[test]
-    fn test_immutable_field_float_survives_call() {
-        let _test_gil = crate::test_gil();
-        let d = immutable_descr(0);
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetfieldGcF,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::CallN, &[rooted_inputarg_operand(Type::Ref, 200)]),
-            Op::with_descr(
-                OpCode::GetfieldGcF,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0].opcode, OpCode::GetfieldGcF);
-        assert_eq!(result[1].opcode, OpCode::CallN);
-        assert_eq!(result[2].opcode, OpCode::Jump);
     }
 
     #[test]
@@ -7811,55 +7653,60 @@ mod tests {
         );
     }
 
-    // ── Test 26: Unescaped allocation's cache survives call ──
-
+    /// An unescaped allocation's GETFIELD cache is fully invalidated by a
+    /// write call (`heap.py` `force_lazy_set(can_cache=False)`), whether
+    /// one call or several.
     #[test]
-    fn test_unescaped_invalidated_by_call_write() {
-        let _test_gil = crate::test_gil();
-        // p0 = new()
-        // setfield_gc(p0, i10, descr=d0)
-        // call_n(some_func)               <- p0 NOT passed to call
-        // i1 = getfield_gc_i(p0, descr=d0) <- must re-emit
-        //
-        // heap.py: check_write_descr_field → force_lazy_set(can_cache=False)
-        // PyPy does a full invalidate on write, regardless of escape status.
-        let d = descr(0);
-        let mut ops = vec![
-            Op::new(OpCode::New, &[]), // pos=0 -> p0
-            Op::with_descr(
-                OpCode::SetfieldGc,
-                &[
-                    rooted_resop_operand(Type::Ref, 0),
-                    rooted_inputarg_operand(Type::Ref, 10),
-                ],
-                d.clone(),
-            ),
-            Op::with_descr(
-                OpCode::CallN,
-                &[rooted_inputarg_operand(Type::Ref, 200)],
-                plain_call_descr(100),
-            ),
-            Op::with_descr(
+    fn test_unescaped_invalidated_by_write_calls() {
+        for (name, extra_call) in [("call_write", false), ("multiple_calls", true)] {
+            let _test_gil = crate::test_gil();
+            // p0 = new()
+            // setfield_gc(p0, i10, descr=d0)
+            // call_n(...)  (p0 is not an argument)
+            // i1 = getfield_gc_i(p0, descr=d0)  <- must re-emit
+            let d = descr(0);
+            let mut ops = vec![
+                Op::new(OpCode::New, &[]), // pos=0 -> p0
+                Op::with_descr(
+                    OpCode::SetfieldGc,
+                    &[
+                        rooted_resop_operand(Type::Ref, 0),
+                        rooted_inputarg_operand(Type::Ref, 10),
+                    ],
+                    d.clone(),
+                ),
+                Op::with_descr(
+                    OpCode::CallN,
+                    &[rooted_inputarg_operand(Type::Ref, 200)],
+                    plain_call_descr(100),
+                ),
+            ];
+            if extra_call {
+                ops.push(Op::with_descr(
+                    OpCode::CallN,
+                    &[rooted_inputarg_operand(Type::Ref, 201)],
+                    plain_call_descr(101),
+                ));
+            }
+            ops.push(Op::with_descr(
                 OpCode::GetfieldGcI,
                 &[rooted_resop_operand(Type::Ref, 0)],
                 d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
+            ));
+            ops.push(Op::new(OpCode::Jump, &[]));
+            let result = run_heap_opt(&mut ops);
 
-        // heap.py: force_lazy_set(can_cache=False) invalidates ALL entries.
-        // GETFIELD must be re-emitted after call that writes the field.
-        let get_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GetfieldGcI)
-            .count();
-        assert_eq!(
-            get_count,
-            1,
-            "GETFIELD must be re-emitted after call writes field (full invalidate), got: {:?}",
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
+            let get_count = result
+                .iter()
+                .filter(|o| o.opcode == OpCode::GetfieldGcI)
+                .count();
+            assert_eq!(
+                get_count,
+                1,
+                "{name}: GETFIELD must be re-emitted after call writes field (full invalidate), got: {:?}",
+                result.iter().map(|o| o.opcode).collect::<Vec<_>>()
+            );
+        }
     }
 
     // ── Test 27: Escaped allocation's cache is invalidated by call ──
@@ -8088,84 +7935,29 @@ mod tests {
         );
     }
 
-    // ── Test 32: Multiple calls — unescaped object stays cached ──
-
-    #[test]
-    fn test_unescaped_invalidated_by_multiple_calls() {
-        let _test_gil = crate::test_gil();
-        // p0 = new()
-        // setfield_gc(p0, i10, descr=d0)
-        // call_n(f1)
-        // call_n(f2)
-        // i1 = getfield_gc_i(p0, descr=d0) <- must re-emit
-        //
-        // heap.py: full invalidate on write call, regardless of escape status.
-        let d = descr(0);
-        let mut ops = vec![
-            Op::new(OpCode::New, &[]),
-            Op::with_descr(
-                OpCode::SetfieldGc,
-                &[
-                    rooted_resop_operand(Type::Ref, 0),
-                    rooted_inputarg_operand(Type::Ref, 10),
-                ],
-                d.clone(),
-            ),
-            Op::with_descr(
-                OpCode::CallN,
-                &[rooted_inputarg_operand(Type::Ref, 200)],
-                plain_call_descr(100),
-            ),
-            Op::with_descr(
-                OpCode::CallN,
-                &[rooted_inputarg_operand(Type::Ref, 201)],
-                plain_call_descr(101),
-            ),
-            Op::with_descr(
-                OpCode::GetfieldGcI,
-                &[rooted_resop_operand(Type::Ref, 0)],
-                d.clone(),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        let get_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GetfieldGcI)
-            .count();
-        assert_eq!(
-            get_count,
-            1,
-            "GETFIELD must be re-emitted after calls that write field (full invalidate), got: {:?}",
-            result.iter().map(|o| o.opcode).collect::<Vec<_>>()
-        );
-    }
-
     // ── Nullity tracking tests ──
 
-    // ── Test 37: GuardNonnull after allocation is removed ──
-
+    /// `guard_nonnull` after an allocation is counted once.
     #[test]
-    fn test_guard_nonnull_after_allocation() {
-        let _test_gil = crate::test_gil();
-        // p0 = new()
-        // guard_nonnull(p0)   <- redundant, allocation is always non-null
-        let mut ops = vec![
-            Op::new(OpCode::New, &[]),
-            Op::new(OpCode::GuardNonnull, &[rooted_resop_operand(Type::Ref, 0)]),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
+    fn guard_nonnull_after_allocation_is_counted_once() {
+        for (name, opcode) in [
+            ("new", OpCode::New),
+            ("new_with_vtable", OpCode::NewWithVtable),
+        ] {
+            let _test_gil = crate::test_gil();
+            let mut ops = vec![
+                Op::new(opcode, &[]),
+                Op::new(OpCode::GuardNonnull, &[rooted_resop_operand(Type::Ref, 0)]),
+                Op::new(OpCode::Jump, &[]),
+            ];
+            let result = run_heap_opt(&mut ops);
 
-        let nonnull_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GuardNonnull)
-            .count();
-        assert_eq!(
-            nonnull_count, 1,
-            "guard_nonnull after allocation should be removed"
-        );
+            let nonnull_count = result
+                .iter()
+                .filter(|o| o.opcode == OpCode::GuardNonnull)
+                .count();
+            assert_eq!(nonnull_count, 1, "{name}");
+        }
     }
 
     // ── Test 38: GuardNonnull after GuardNonnull is removed ──
@@ -8195,37 +7987,38 @@ mod tests {
         assert_eq!(nonnull_count, 2, "second guard_nonnull should be removed");
     }
 
-    // ── Test 39: GuardNonnull after GuardClass is removed ──
-
+    /// A class, nonnull-class, or value guard implies non-null, so the
+    /// following `guard_nonnull` on the same input is counted once.
     #[test]
-    fn test_guard_nonnull_after_guard_class() {
-        let _test_gil = crate::test_gil();
-        // guard_class(p0, cls)  <- implies non-null
-        // guard_nonnull(p0)     <- redundant
-        let mut ops = vec![
-            Op::new(
-                OpCode::GuardClass,
-                &[
-                    rooted_inputarg_operand(Type::Ref, 100),
-                    rooted_inputarg_operand(Type::Ref, 101),
-                ],
-            ),
-            Op::new(
-                OpCode::GuardNonnull,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
+    fn guard_nonnull_after_class_like_guard_is_counted_once() {
+        for (name, opcode) in [
+            ("guard_class", OpCode::GuardClass),
+            ("guard_nonnull_class", OpCode::GuardNonnullClass),
+            ("guard_value", OpCode::GuardValue),
+        ] {
+            let _test_gil = crate::test_gil();
+            let mut ops = vec![
+                Op::new(
+                    opcode,
+                    &[
+                        rooted_inputarg_operand(Type::Ref, 100),
+                        rooted_inputarg_operand(Type::Ref, 101),
+                    ],
+                ),
+                Op::new(
+                    OpCode::GuardNonnull,
+                    &[rooted_inputarg_operand(Type::Ref, 100)],
+                ),
+                Op::new(OpCode::Jump, &[]),
+            ];
+            let result = run_heap_opt(&mut ops);
 
-        let nonnull_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GuardNonnull)
-            .count();
-        assert_eq!(
-            nonnull_count, 1,
-            "guard_nonnull after guard_class should be removed"
-        );
+            let nonnull_count = result
+                .iter()
+                .filter(|o| o.opcode == OpCode::GuardNonnull)
+                .count();
+            assert_eq!(nonnull_count, 1, "{name}");
+        }
     }
 
     // ── Test 40: GuardNonnull on unknown input arg is kept ──
@@ -8305,94 +8098,6 @@ mod tests {
         assert_eq!(
             nonnull_count, 2,
             "guard_nonnull after call should be re-emitted for non-allocation values"
-        );
-    }
-
-    // ── Test 43: GuardNonnull after GuardNonnullClass is removed ──
-
-    #[test]
-    fn test_guard_nonnull_after_guard_nonnull_class() {
-        let _test_gil = crate::test_gil();
-        // guard_nonnull_class(p0, cls) <- implies non-null
-        // guard_nonnull(p0)            <- redundant
-        let mut ops = vec![
-            Op::new(
-                OpCode::GuardNonnullClass,
-                &[
-                    rooted_inputarg_operand(Type::Ref, 100),
-                    rooted_inputarg_operand(Type::Ref, 101),
-                ],
-            ),
-            Op::new(
-                OpCode::GuardNonnull,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        let nonnull_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GuardNonnull)
-            .count();
-        assert_eq!(
-            nonnull_count, 1,
-            "guard_nonnull after guard_nonnull_class should be removed"
-        );
-    }
-
-    // ── Test 44: GuardNonnull after GuardValue is removed ──
-
-    #[test]
-    fn test_guard_nonnull_after_guard_value() {
-        let _test_gil = crate::test_gil();
-        // guard_value(p0, c) <- implies non-null
-        // guard_nonnull(p0)  <- redundant
-        let mut ops = vec![
-            Op::new(
-                OpCode::GuardValue,
-                &[
-                    rooted_inputarg_operand(Type::Ref, 100),
-                    rooted_inputarg_operand(Type::Ref, 101),
-                ],
-            ),
-            Op::new(
-                OpCode::GuardNonnull,
-                &[rooted_inputarg_operand(Type::Ref, 100)],
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        let nonnull_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GuardNonnull)
-            .count();
-        assert_eq!(
-            nonnull_count, 1,
-            "guard_nonnull after guard_value should be removed"
-        );
-    }
-
-    // ── Test 45: GuardNonnull after NewWithVtable is removed ──
-
-    #[test]
-    fn test_guard_nonnull_after_new_with_vtable() {
-        let _test_gil = crate::test_gil();
-        let mut ops = vec![
-            Op::new(OpCode::NewWithVtable, &[]),
-            Op::new(OpCode::GuardNonnull, &[rooted_resop_operand(Type::Ref, 0)]),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let result = run_heap_opt(&mut ops);
-
-        let nonnull_count = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GuardNonnull)
-            .count();
-        assert_eq!(
-            nonnull_count, 1,
-            "guard_nonnull after new_with_vtable should be removed"
         );
     }
 
@@ -9367,151 +9072,92 @@ mod tests {
         );
     }
 
+    /// CallMayForce with a variable-index GETARRAYITEM cache: an unrelated
+    /// array write bit keeps the cache, a matching write bit invalidates it
+    /// (`effectinfo` `_write_descrs_arrays`).
     #[test]
-    fn test_call_may_force_keeps_unaffected_variable_index_array_cache() {
-        let _test_gil = crate::test_gil();
-        let d0 = descr(0);
-        let d1 = descr(1);
-        let arr = rooted_resop_operand(Type::Int, 100);
-        let idx_box = rooted_resop_operand(Type::Int, 50);
-        let func = rooted_resop_operand(Type::Int, 200);
-        let call_d = call_descr(
-            73,
-            EffectInfo {
-                extraeffect: ExtraEffect::CanRaise,
-                _write_descrs_arrays: Some(vec![d1]),
-                write_descrs_arrays: Some(bitstring::make_bitstring(&[1])),
-                ..Default::default()
-            },
-        );
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetarrayitemGcI,
-                &[arr.clone(), idx_box.clone()],
-                d0.clone(),
-            ),
-            Op::with_descr(OpCode::CallMayForceN, &[func.clone()], call_d),
-            Op::new(OpCode::GuardNotForced, &[]),
-            Op::with_descr(OpCode::GetarrayitemGcI, &[arr.clone(), idx_box.clone()], d0),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let mut ctx = OptContext::new(ops.len() + 64);
-        assign_positions(&mut ops);
-        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
-        ctx.snapshot_boxes = snapshots;
-        let pass = OptHeap::new();
-        pass.setup();
+    fn test_call_may_force_variable_index_array_cache_follows_write_bits() {
+        for (name, call_id, write_bit, expected) in [
+            ("keeps_unaffected", 73u32, 1u32, 1usize),
+            // `_write_descrs_arrays` holds only d0; tests skip
+            // `compute_bitstrings`, so `ei_index` is set to 0 by hand.
+            ("invalidates_written", 74, 0, 2),
+        ] {
+            let _test_gil = crate::test_gil();
+            let d0 = descr(0);
+            let write_d = if write_bit == 0 {
+                d0.set_ei_index(0);
+                d0.clone()
+            } else {
+                descr(write_bit)
+            };
+            let arr = rooted_resop_operand(Type::Int, 100);
+            let idx_box = rooted_resop_operand(Type::Int, 50);
+            let func = rooted_resop_operand(Type::Int, 200);
+            let call_d = call_descr(
+                call_id,
+                EffectInfo {
+                    extraeffect: ExtraEffect::CanRaise,
+                    _write_descrs_arrays: Some(vec![write_d]),
+                    write_descrs_arrays: Some(bitstring::make_bitstring(&[write_bit])),
+                    ..Default::default()
+                },
+            );
+            let mut ops = vec![
+                Op::with_descr(
+                    OpCode::GetarrayitemGcI,
+                    &[arr.clone(), idx_box.clone()],
+                    d0.clone(),
+                ),
+                Op::with_descr(OpCode::CallMayForceN, &[func.clone()], call_d),
+                Op::new(OpCode::GuardNotForced, &[]),
+                Op::with_descr(OpCode::GetarrayitemGcI, &[arr.clone(), idx_box.clone()], d0),
+                Op::new(OpCode::Jump, &[]),
+            ];
+            let mut ctx = OptContext::new(ops.len() + 64);
+            assign_positions(&mut ops);
+            let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
+            ctx.snapshot_boxes = snapshots;
+            let pass = OptHeap::new();
+            pass.setup();
 
-        for op in &ops {
-            let resolved = op.clone();
-            // optimizer.py:651-652 setarg loop parity.
-            for i in 0..resolved.num_args() {
-                let arg = resolved.arg(i);
-                let rb = ctx.resolve_operand_operand_opt(&arg).unwrap_or(arg);
-                resolved.setarg(i, rb);
+            for op in &ops {
+                let resolved = op.clone();
+                // optimizer.py setarg loop parity.
+                for i in 0..resolved.num_args() {
+                    let arg = resolved.arg(i);
+                    let rb = ctx.resolve_operand_operand_opt(&arg).unwrap_or(arg);
+                    resolved.setarg(i, rb);
+                }
+                let op_rc = OpRc::new(resolved.clone());
+                match pass.propagate_forward(&resolved, &op_rc, &mut None, &mut ctx) {
+                    OptimizationResult::Emit(emitted) => {
+                        ctx.emit(emitted);
+                    }
+                    OptimizationResult::Remove => {}
+                    OptimizationResult::Replace(replaced)
+                    | OptimizationResult::Restart(replaced) => {
+                        ctx.emit(replaced);
+                    }
+                    OptimizationResult::PassOn => {
+                        ctx.emit_rc(op_rc);
+                    }
+                    OptimizationResult::InvalidLoop(_) => {
+                        panic!("{name}: unexpected InvalidLoop in test");
+                    }
+                }
             }
-            let op_rc = OpRc::new(resolved.clone());
-            match pass.propagate_forward(&resolved, &op_rc, &mut None, &mut ctx) {
-                OptimizationResult::Emit(emitted) => {
-                    ctx.emit(emitted);
-                }
-                OptimizationResult::Remove => {}
-                OptimizationResult::Replace(replaced) | OptimizationResult::Restart(replaced) => {
-                    ctx.emit(replaced);
-                }
-                OptimizationResult::PassOn => {
-                    ctx.emit_rc(op_rc);
-                }
-                OptimizationResult::InvalidLoop(_) => {
-                    panic!("unexpected InvalidLoop in test");
-                }
-            }
+
+            let get_count = ctx
+                .new_operations
+                .iter()
+                .filter(|o| o.opcode == OpCode::GetarrayitemGcI)
+                .count();
+            assert_eq!(
+                get_count, expected,
+                "{name}: CallMayForce variable-index GETARRAYITEM count"
+            );
         }
-
-        let get_count = ctx
-            .new_operations
-            .iter()
-            .filter(|o| o.opcode == OpCode::GetarrayitemGcI)
-            .count();
-        assert_eq!(
-            get_count, 1,
-            "CallMayForce with unrelated array write bit should preserve variable-index cache"
-        );
-    }
-
-    #[test]
-    fn test_call_may_force_invalidates_written_variable_index_array_cache() {
-        let _test_gil = crate::test_gil();
-        let d0 = descr(0);
-        // d0 is the only descr in `_write_descrs_arrays`, so PyPy
-        // `effectinfo.py:526` would assign `d0.ei_index = 0`. Tests skip
-        // compute_bitstrings, so we set it manually.
-        d0.set_ei_index(0);
-        let arr = rooted_resop_operand(Type::Int, 100);
-        let idx_box = rooted_resop_operand(Type::Int, 50);
-        let func = rooted_resop_operand(Type::Int, 200);
-        let call_d = call_descr(
-            74,
-            EffectInfo {
-                extraeffect: ExtraEffect::CanRaise,
-                _write_descrs_arrays: Some(vec![d0.clone()]),
-                write_descrs_arrays: Some(bitstring::make_bitstring(&[0])),
-                ..Default::default()
-            },
-        );
-        let mut ops = vec![
-            Op::with_descr(
-                OpCode::GetarrayitemGcI,
-                &[arr.clone(), idx_box.clone()],
-                d0.clone(),
-            ),
-            Op::with_descr(OpCode::CallMayForceN, &[func.clone()], call_d),
-            Op::new(OpCode::GuardNotForced, &[]),
-            Op::with_descr(OpCode::GetarrayitemGcI, &[arr.clone(), idx_box.clone()], d0),
-            Op::new(OpCode::Jump, &[]),
-        ];
-        let mut ctx = OptContext::new(ops.len() + 64);
-        assign_positions(&mut ops);
-        let (ops, snapshots) = super::super::seed_empty_guard_snapshots(&ops);
-        ctx.snapshot_boxes = snapshots;
-        let pass = OptHeap::new();
-        pass.setup();
-
-        for op in &ops {
-            let resolved = op.clone();
-            // optimizer.py:651-652 setarg loop parity.
-            for i in 0..resolved.num_args() {
-                let arg = resolved.arg(i);
-                let rb = ctx.resolve_operand_operand_opt(&arg).unwrap_or(arg);
-                resolved.setarg(i, rb);
-            }
-            let op_rc = OpRc::new(resolved.clone());
-            match pass.propagate_forward(&resolved, &op_rc, &mut None, &mut ctx) {
-                OptimizationResult::Emit(emitted) => {
-                    ctx.emit(emitted);
-                }
-                OptimizationResult::Remove => {}
-                OptimizationResult::Replace(replaced) | OptimizationResult::Restart(replaced) => {
-                    ctx.emit(replaced);
-                }
-                OptimizationResult::PassOn => {
-                    ctx.emit_rc(op_rc);
-                }
-                OptimizationResult::InvalidLoop(_) => {
-                    panic!("unexpected InvalidLoop in test");
-                }
-            }
-        }
-
-        let get_count = ctx
-            .new_operations
-            .iter()
-            .filter(|o| o.opcode == OpCode::GetarrayitemGcI)
-            .count();
-        assert_eq!(
-            get_count, 2,
-            "CallMayForce with matching array write bit must invalidate variable-index cache"
-        );
     }
 
     // ARRAYCOPY tests removed — RPython heap.py has no ARRAYCOPY special case.

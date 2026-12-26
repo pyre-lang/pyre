@@ -1121,12 +1121,7 @@ mod tests {
         let field = FieldDescriptor::new("imp", Some("DictStrategyRef".into()));
         graph.blocks[entry.0].operations.push(SpaceOperation {
             result: Some(strategy.clone()),
-            kind: OpKind::Input {
-                name: "strategy_".into(),
-                ty: ValueType::Ref(Some("object".into())),
-                class_root: None,
-                param: None,
-            },
+            kind: OpKind::input("strategy_", ValueType::Ref(Some("object".into()))),
         });
         graph.set_goto(entry, later, vec![]);
         graph.blocks[later.0].operations.push(SpaceOperation {

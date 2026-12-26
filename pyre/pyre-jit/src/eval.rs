@@ -7637,7 +7637,7 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
         let tracing_frame = if driver.has_live_metainterp_attempt() {
             // The walk that armed the frame is suspended below this residual
             // call with its tracing session open, so only read its history.
-            unsafe { driver.suspended_trace_ctx() }.and_then(|ctx| {
+            driver.suspended_trace_ctx().and_then(|ctx| {
                 traced_frame_escaped =
                     pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
                 ctx.virtualizable_heap_ptr()
@@ -11008,33 +11008,6 @@ fn portal_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyErro
     let _roots = pyre_object::gc_roots::push_roots();
     let live = pyre_object::gc_roots::pin_root(exc as pyre_object::PyObjectRef);
     Some(pyre_interpreter::pyerror_from_rpyexc_value(live))
-}
-
-/// `warmstate.py maybe_compile_and_run` at the portal's merge point: the
-/// jit is on (`increment_threshold != 0`), the cell is found, it is
-/// neither `JC_TRACING` nor `JC_TEMPORARY`, and it holds a procedure
-/// token. That cell is entered without ticking; anything else is
-/// `portal_ptr`, whose merge point counts.
-fn compiled_procedure_token_on_driver(
-    jd_no: usize,
-    green_key: u64,
-) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
-    use majit_metainterp::warmstate::JcFlags;
-    let (driver, _) = driver_pair();
-    let warm = driver.shared_meta().warm_state_ref_for_driver(jd_no)?;
-    if warm.back_edge_jit_is_off() {
-        return None;
-    }
-    let cell = warm.cell_by_key(green_key)?;
-    if cell
-        .flags
-        .get()
-        .intersects(JcFlags::JC_TRACING | JcFlags::JC_TEMPORARY)
-    {
-        return None;
-    }
-    cell.get_procedure_token()
-        .filter(|token| token.has_compiled_code())
 }
 
 /// `execute_assembler` for a compiled `generatorentry` cell.
@@ -24964,28 +24937,14 @@ mod tests {
             .unwrap_or_else(|| panic!("test source should contain function code {name}"))
     }
 
+    /// LIST_APPEND comprehension bodies and per-iteration updates of a
+    /// fresh container are admitted: Object-strategy append residuals
+    /// `list_write_barrier`; a per-element CALL is recovered like any
+    /// other body-built value; `SET_UPDATE` / `DICT_UPDATE` / `DICT_MERGE`
+    /// lower like `LIST_EXTEND`.
     #[test]
-    fn for_iter_bare_list_append_comprehension_body_is_jit_safe() {
+    fn for_iter_body_building_or_updating_a_container_is_jit_safe() {
         let _test_gil = crate::TestGilGuard::acquire();
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec("def f(n):\n    return [i for i in range(n)]\n")
-            .expect("test code should compile");
-        let code = function_code_from_module(&module, "f");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_value_producing_list_append_comprehension_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // A call-free LIST_APPEND body whose element is an Object-strategy value
-        // or an empty nested container is admitted: an Object-strategy append's
-        // only residual is the idempotent `list_write_barrier`, exempt from the
-        // FBW body-effect gate. An empty `[]` element is Empty-strategy (no
-        // backing block). A non-empty nested `BUILD_LIST` element (`[[i] …]`) is
-        // also admitted: with the
-        // trace-time single-executor forks retired the inner list's separately
-        // allocated backing block is bound at every guard-exit deopt without an
-        // extra resume-data root.
         use pyre_interpreter::compile_exec;
         for source in [
             "def f(n):\n    return [i + 1 for i in range(n)]\n",
@@ -24998,128 +24957,125 @@ mod tests {
             "def f(n):\n    return [[] for i in range(n)]\n",
             "def f(n):\n    return [[i] for i in range(n)]\n",
             "def f(n):\n    return [[i, i + 1] for i in range(n)]\n",
-        ] {
-            let module = compile_exec(source).expect("test code should compile");
-            let code = function_code_from_module(&module, "f");
-            assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-        }
-    }
-
-    #[test]
-    fn for_iter_call_bearing_list_append_comprehension_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // A per-element CALL no longer withholds LIST_APPEND. The element the
-        // call produces is reachable from the compiled loop's exit state like
-        // any other body-built value, and a mid-body abort recovers through the
-        // same Layer 2 defence that already admits `Call` on its own; the two
-        // opcodes together carry no hazard neither carries alone.
-        use pyre_interpreter::compile_exec;
-        for source in [
             "def f(n):\n    return [str(i) for i in range(n)]\n",
             "def f(n):\n    def g(x):\n        return x\n    return [g(i) for i in range(n)]\n",
-        ] {
-            let module = compile_exec(source).expect("test code should compile");
-            let code = function_code_from_module(&module, "f");
-            assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-        }
-    }
-
-    #[test]
-    fn for_iter_body_updating_a_fresh_container_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `SET_UPDATE`, `DICT_UPDATE` and `DICT_MERGE` lower like `LIST_EXTEND`
-        // -- one void accumulate residual over a container the same expression
-        // just built. A set display that must yield a mutable set emits
-        // `BUILD_SET 0` + `SET_UPDATE 1` even with constant elements, so
-        // declining it took the whole loop out of the JIT.
-        use pyre_interpreter::compile_exec;
-        for source in [
             "def f(n):\n    c = 0\n    for i in range(n):\n        s = {0, 1, 2, 3}\n        c += len(s)\n    return c\n",
             "def f(n):\n    c = 0\n    for i in range(n):\n        d = {**{'a': 1}, 'b': i}\n        c += len(d)\n    return c\n",
             "def f(n, g):\n    c = 0\n    for i in range(n):\n        c += g(**{'a': i})\n    return c\n",
         ] {
             let module = compile_exec(source).expect("test code should compile");
             let code = function_code_from_module(&module, "f");
-            assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
+            assert_eq!(
+                unsupported_jit_shape_of(&code),
+                UnsupportedJitShape::None,
+                "{source}"
+            );
         }
     }
 
     #[test]
-    fn for_iter_body_defining_a_class_is_jit_safe() {
+    fn frame_is_jit_safe() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def f(n):\n    c = 0\n    for i in range(n):\n        class C:\n            v = i\n        c += C.v\n    return c\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "f");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_flat_arithmetic_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def f(n):\n    s = 0\n    for i in range(n):\n        s = (s + i * i + 3) % 1000000007\n    return s\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "f");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_cached_import_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec("def f(n):\n    for _ in range(n):\n        import os\n")
-            .expect("test code should compile");
-        let code = function_code_from_module(&module, "f");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_nested_append_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // Both loop bodies are scanned; the inner LOAD_ATTR+CALL is admitted now
-        // that a mid-body method-call abort resumes exactly.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def g(n, acc):\n    for a in range(n):\n        for b in range(a):\n            acc.append(a)\n    return len(acc)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "g");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_single_level_explicit_append_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // LOAD_ATTR followed by CALL is admitted now that a mid-body method-call
-        // abort resumes exactly instead of dropping the remainder of the iteration.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def k(src, acc):\n    for x in src:\n        acc.append(x)\n    return len(acc)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "k");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_subscr_load_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // A subscript LOAD (`tbl[i]`) lowers to `BinaryOp(Subscr)`, a dispatching
-        // op: `__getitem__` runs in a separate user frame and recovers on a walk
-        // abort like any other `BinaryOp`, so the body is admitted. Only the
-        // mutating write `STORE_SUBSCR` is admitted by the direct-store widening.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def s(src, tbl):\n    acc = 0\n    for i in src:\n        acc = acc + tbl[i]\n    return acc\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "s");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
+        for (source, name) in [
+            ("def f(n):\n    return [i for i in range(n)]\n", "f"),
+            (
+                "def f(n):\n    for _ in range(n):\n        import os\n",
+                "f",
+            ),
+            // The direct STORE_ATTR is admitted through the direct-store widening.
+            (
+                "def w(src, o):\n    for i in src:\n        o.x = i\n    return o.x\n",
+                "w",
+            ),
+            (
+                "def f(n):\n    c = 0\n    for i in range(n):\n        class C:\n            v = i\n        c += C.v\n    return c\n",
+                "f",
+            ),
+            (
+                "def f(n):\n    s = 0\n    for i in range(n):\n        s = (s + i * i + 3) % 1000000007\n    return s\n",
+                "f",
+            ),
+            // Both loop bodies are scanned; the inner LOAD_ATTR+CALL is admitted now
+            // that a mid-body method-call abort resumes exactly.
+            (
+                "def g(n, acc):\n    for a in range(n):\n        for b in range(a):\n            acc.append(a)\n    return len(acc)\n",
+                "g",
+            ),
+            // LOAD_ATTR followed by CALL is admitted now that a mid-body method-call
+            // abort resumes exactly instead of dropping the remainder of the iteration.
+            (
+                "def k(src, acc):\n    for x in src:\n        acc.append(x)\n    return len(acc)\n",
+                "k",
+            ),
+            // A subscript LOAD (`tbl[i]`) lowers to `BinaryOp(Subscr)`, a dispatching
+            // op: `__getitem__` runs in a separate user frame and recovers on a walk
+            // abort like any other `BinaryOp`, so the body is admitted. Only the
+            // mutating write `STORE_SUBSCR` is admitted by the direct-store widening.
+            (
+                "def s(src, tbl):\n    acc = 0\n    for i in src:\n        acc = acc + tbl[i]\n    return acc\n",
+                "s",
+            ),
+            // The inner comprehension owns its call-free LIST_APPEND. Calls after
+            // that loop belong to the outer body and must not retroactively turn
+            // the inner append into a call-bearing comprehension. This is the
+            // nested-loop shape used by test_math.testDist.
+            (
+                "def f(rows, pred, sink):\n    for p in rows:\n        for q in rows:\n            diffs = [x for x in q]\n            if pred(diffs):\n                sink(diffs)\n            elif pred(q):\n                sink(q)\n",
+                "f",
+            ),
+            // The direct STORE_SUBSCR is admitted; a later mid-body abort resumes
+            // exactly, so the store commits once and the iteration tail is preserved.
+            (
+                "def w(src, buf):\n    for i in src:\n        buf[i] = i\n    return len(buf)\n",
+                "w",
+            ),
+            // Exact resume makes STORE_SUBSCR safe even in a body with a branch.
+            (
+                "def w(src, buf):\n    for i in src:\n        if i & 1:\n            buf[i] = i\n    return len(buf)\n",
+                "w",
+            ),
+            // Exact resume preserves the committed store and the tail when the call
+            // aborts the walk in a body containing both STORE_SUBSCR and append.
+            (
+                "def w(src, d, fn, acc):\n    total = 0\n    for i in src:\n        d[i % 8] = i\n        total += fn(i)\n        acc.append(i)\n    return total\n",
+                "w",
+            ),
+            // Exact resume preserves a committed delete and the tail when a call
+            // aborts the walk in a body that also contains a branch.
+            (
+                "def w(src, d, fn, acc):\n    for i in src:\n        if i & 1:\n            del d[i]\n        fn(i)\n        acc.append(i)\n    return len(d)\n",
+                "w",
+            ),
+            // DELETE_ATTR uses the same exact-resume path in a body containing a
+            // branch, an aborting user call, and an append tail.
+            (
+                "def w(src, o, fn, acc):\n    for i in src:\n        if i & 1:\n            del o.x\n        fn(i)\n        acc.append(i)\n    return len(acc)\n",
+                "w",
+            ),
+            (
+                "def w(objs):\n    s = 0\n    for o in objs:\n        s += o.bump()\n    return s\n",
+                "w",
+            ),
+            // A `with` block compiles to `WITH_EXCEPT_START` for its exception link,
+            // lowered as a residual with the exception disposition preserved across
+            // the guard-failure bridge. The frame is admitted for tracing.
+            // The body is kept free of `FOR_ITER` so the only classification axis
+            // is the `WITH_EXCEPT_START` shape.
+            (
+                "def wf(cm):\n    total = 0\n    with cm:\n        total += 1\n    return total\n",
+                "wf",
+            ),
+        ] {
+            let module = compile_exec(source)
+                .unwrap_or_else(|err| panic!("{source}: test code should compile: {err:?}"));
+            let code = function_code_from_module(&module, name);
+            assert_eq!(
+                unsupported_jit_shape_of(&code),
+                UnsupportedJitShape::None,
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -25133,23 +25089,6 @@ mod tests {
         let code = function_code_from_module(&module, "f");
 
         assert!(!nested_break_bridge_resume_hazard(&code));
-    }
-
-    #[test]
-    fn nested_comprehension_calls_after_it_stays_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // The inner comprehension owns its call-free LIST_APPEND. Calls after
-        // that loop belong to the outer body and must not retroactively turn
-        // the inner append into a call-bearing comprehension. This is the
-        // nested-loop shape used by test_math.testDist.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def f(rows, pred, sink):\n    for p in rows:\n        for q in rows:\n            diffs = [x for x in q]\n            if pred(diffs):\n                sink(diffs)\n            elif pred(q):\n                sink(q)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "f");
-
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
     }
 
     #[test]
@@ -25183,47 +25122,6 @@ mod tests {
     }
 
     #[test]
-    fn for_iter_straight_line_store_subscr_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // The direct STORE_SUBSCR is admitted; a later mid-body abort resumes
-        // exactly, so the store commits once and the iteration tail is preserved.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def w(src, buf):\n    for i in src:\n        buf[i] = i\n    return len(buf)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_store_subscr_with_branch_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // Exact resume makes STORE_SUBSCR safe even in a body with a branch.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def w(src, buf):\n    for i in src:\n        if i & 1:\n            buf[i] = i\n    return len(buf)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_store_subscr_with_call_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // Exact resume preserves the committed store and the tail when the call
-        // aborts the walk in a body containing both STORE_SUBSCR and append.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def w(src, d, fn, acc):\n    total = 0\n    for i in src:\n        d[i % 8] = i\n        total += fn(i)\n        acc.append(i)\n    return total\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
     fn for_iter_store_deref_with_branch_and_call_body_is_jit_safe() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::{Instruction, compile_exec};
@@ -25243,72 +25141,34 @@ mod tests {
     }
 
     #[test]
-    fn for_iter_delete_subscr_with_branch_and_call_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // Exact resume preserves a committed delete and the tail when a call
-        // aborts the walk in a body that also contains a branch.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def w(src, d, fn, acc):\n    for i in src:\n        if i & 1:\n            del d[i]\n        fn(i)\n        acc.append(i)\n    return len(d)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_delete_attr_with_branch_and_call_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // DELETE_ATTR uses the same exact-resume path in a body containing a
-        // branch, an aborting user call, and an append tail.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def w(src, o, fn, acc):\n    for i in src:\n        if i & 1:\n            del o.x\n        fn(i)\n        acc.append(i)\n    return len(acc)\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_straight_line_store_attr_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // The direct STORE_ATTR is admitted through the direct-store widening.
-        use pyre_interpreter::compile_exec;
-        let module =
-            compile_exec("def w(src, o):\n    for i in src:\n        o.x = i\n    return o.x\n")
-                .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_load_attr_method_body_is_jit_safe() {
+    fn for_iter_try_except_frame_still_jits() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def w(objs):\n    s = 0\n    for o in objs:\n        s += o.bump()\n    return s\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "w");
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_try_except_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // A `for` loop whose body raises and catches in-frame: the exception
-        // opcodes (RAISE_VARARGS / CHECK_EXC_MATCH / PUSH_EXC_INFO / POP_EXCEPT)
-        // are allow-listed, so the frame is admitted for tracing. The FOR_ITER
-        // is not inside the try range, so it is not finally-duplicated.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
+        for source in [
+            // A `for` loop whose body raises and catches in-frame: the exception
+            // opcodes (RAISE_VARARGS / CHECK_EXC_MATCH / PUSH_EXC_INFO / POP_EXCEPT)
+            // are allow-listed, so the frame is admitted for tracing. The FOR_ITER
+            // is not inside the try range, so it is not finally-duplicated.
             "def r(n):\n    acc = 0\n    for i in range(n):\n        try:\n            if i % 3 == 0:\n                raise ValueError\n            acc += i\n        except ValueError:\n            acc += 1\n    return acc\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "r");
-        assert!(!for_iter_frame_has_raising_named_handler(&code));
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
+            // The same `as` binding, but the handler only reads the exception. Its
+            // cleanup tail is never reached, so the frame keeps tracing. This is the
+            // common `except E as e:` idiom and must not be caught by the decline
+            // above — the `raise` here sits in the `try` block, not the handler.
+            "def r(n):\n    acc = 0\n    for i in range(n):\n        try:\n            if i % 3 == 0:\n                raise ValueError(i)\n        except ValueError as e:\n            acc += len(e.args)\n    return acc\n",
+            // `except ValueError:` binds no name, so there is no cleanup tail to
+            // re-abort on even though the handler raises.
+            "def r(n):\n    acc = 0\n    for i in range(n):\n        try:\n            try:\n                raise ValueError\n            except ValueError:\n                raise KeyError\n        except KeyError:\n            acc += 1\n    return acc\n",
+        ] {
+            let module = compile_exec(source)
+                .unwrap_or_else(|err| panic!("{source}: test code should compile: {err:?}"));
+            let code = function_code_from_module(&module, "r");
+            assert!(!for_iter_frame_has_raising_named_handler(&code), "{source}");
+            assert_eq!(
+                unsupported_jit_shape_of(&code),
+                UnsupportedJitShape::None,
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -25384,55 +25244,6 @@ mod tests {
         )
         .expect("test code should compile");
         assert!(for_iter_frame_has_raising_named_handler(&code));
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_frame_with_nonraising_named_handler_still_jits() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // The same `as` binding, but the handler only reads the exception. Its
-        // cleanup tail is never reached, so the frame keeps tracing. This is the
-        // common `except E as e:` idiom and must not be caught by the decline
-        // above — the `raise` here sits in the `try` block, not the handler.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def r(n):\n    acc = 0\n    for i in range(n):\n        try:\n            if i % 3 == 0:\n                raise ValueError(i)\n        except ValueError as e:\n            acc += len(e.args)\n    return acc\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "r");
-        assert!(!for_iter_frame_has_raising_named_handler(&code));
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn for_iter_frame_with_raising_unbound_handler_still_jits() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `except ValueError:` binds no name, so there is no cleanup tail to
-        // re-abort on even though the handler raises.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def r(n):\n    acc = 0\n    for i in range(n):\n        try:\n            try:\n                raise ValueError\n            except ValueError:\n                raise KeyError\n        except KeyError:\n            acc += 1\n    return acc\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "r");
-        assert!(!for_iter_frame_has_raising_named_handler(&code));
-        assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-    }
-
-    #[test]
-    fn with_block_frame_is_admitted() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // A `with` block compiles to `WITH_EXCEPT_START` for its exception link,
-        // lowered as a residual with the exception disposition preserved across
-        // the guard-failure bridge. The frame is admitted for tracing.
-        // The body is kept free of `FOR_ITER` so the only classification axis
-        // is the `WITH_EXCEPT_START` shape.
-        use pyre_interpreter::compile_exec;
-        let module = compile_exec(
-            "def wf(cm):\n    total = 0\n    with cm:\n        total += 1\n    return total\n",
-        )
-        .expect("test code should compile");
-        let code = function_code_from_module(&module, "wf");
         assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
     }
 

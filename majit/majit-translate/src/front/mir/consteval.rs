@@ -1900,15 +1900,6 @@ pub(in crate::front::mir) fn tyref_is_interior_mut_constructor(ty: &TyRef, llbc:
     adt_path_is_interior_mut_constructor(&td.item_meta.name_path(), &td.kind)
 }
 
-/// Declared interior mutability of a type: `UnsafeCell`, `Cell`, or a
-/// `sync::atomic` struct appears in the type tree. The static's binding
-/// name is not consulted.
-pub(in crate::front::mir) fn tyref_has_interior_mutability(ty: &TyRef, llbc: &Llbc) -> bool {
-    let mut seen = Vec::new();
-    tyref_node(ty, llbc)
-        .is_some_and(|node| type_node_has_interior_mutability(node, llbc, &mut seen))
-}
-
 pub(in crate::front::mir) fn type_has_interior_mutability(llbc: &Llbc, type_id: u64) -> bool {
     let mut seen = Vec::new();
     type_id_has_interior_mutability(llbc, type_id, &mut seen)

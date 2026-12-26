@@ -117,20 +117,6 @@ pub(crate) fn is_core_hasher_finish_path(path: &str) -> bool {
     )
 }
 
-/// `Hasher::write_i64`. IntegerRepr (`IntKeyHasher` / `ObjectKeyHasher`)
-/// is `self.0 = value` (`rint.py` `ll_hash_int`). The trait default
-/// writes the integer as bytes.
-pub(crate) fn is_core_hasher_write_i64_path(path: &str) -> bool {
-    matches!(
-        template_leaf_path(path)
-            .split("::")
-            .collect::<Vec<_>>()
-            .as_slice(),
-        ["core" | "std", "hash", "<Impl>", "write_i64"]
-            | ["core" | "std", "hash", "Hasher", "write_i64"]
-    )
-}
-
 /// `impl Default for String` in `alloc::string`. Distinct from
 /// [`is_core_default_path`] and from the lookalike
 /// `core::default::Default::default`.

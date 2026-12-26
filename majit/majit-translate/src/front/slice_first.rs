@@ -628,19 +628,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "first".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "first"]),
                     args: crate::model::call_args(vec![slice.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -725,19 +713,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "last".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "last"]),
                     args: crate::model::call_args(vec![slice]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -793,19 +769,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "last".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "last"]),
                     args: crate::model::call_args(vec![data, len.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -879,19 +843,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "last".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "last"]),
                     args: crate::model::call_args(vec![slice]),
                     result_ty: ValueType::Int,
                 },
@@ -957,19 +909,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "last".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "last"]),
                     args: crate::model::call_args(vec![slice]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1018,19 +958,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "last".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "last"]),
                     args: crate::model::call_args(vec![slice]),
                     result_ty: ValueType::Int,
                 },
@@ -1076,19 +1004,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "last".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "last"]),
                     args: crate::model::call_args(vec![slice]),
                     result_ty: ValueType::Int,
                 },
@@ -1158,19 +1074,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "first".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "first"]),
                     args: crate::model::call_args(vec![slice.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1230,19 +1134,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "first".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "first"]),
                     args: crate::model::call_args(vec![slice]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -1300,19 +1192,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "get".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "get"]),
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Str,
                 },
@@ -1364,19 +1244,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "get".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "get"]),
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Str,
                 },
@@ -1435,19 +1303,10 @@ mod tests {
             result: None,
             kind: OpKind::FieldWrite {
                 base: range.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "start".into(),
-                    owner_root: Some("core::ops::range::RangeFrom".into()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "start",
+                    Some("core::ops::range::RangeFrom".into()),
+                ),
                 value: crate::model::LinkArg::Value(k.clone()),
                 ty: ValueType::Ref(None),
             },
@@ -1456,19 +1315,7 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: vec![
-                            "core".into(),
-                            "slice".into(),
-                            "<Impl>".into(),
-                            "get".into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(["core", "slice", "<Impl>", "get"]),
                     args: crate::model::call_args(vec![slice, range.clone()]),
                     result_ty: ValueType::Ref(None),
                 },

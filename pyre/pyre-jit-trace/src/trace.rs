@@ -7695,7 +7695,7 @@ fn scan_loop_body_abort_permanent_pc(
         .max()
         .unwrap_or(merge_point);
 
-    // `loop_headers` / `label_gotos` are code-order from `LoopScanIndex::build`.
+    // `loop_headers` / `label_gotos` are code-order from `LoopScanIndex::from_decoded_ops`.
     // A qualifying `loop_header` in `(merge_point, pc]` with no goto in
     // `(lh, pc)` is equivalent to the *last* such header having no goto
     // between it and `pc`: a later goto that blocks that last header also

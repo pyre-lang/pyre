@@ -6865,103 +6865,58 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "aarch64")]
-    fn test_plain_call_returns_fresh_gc_ref_without_call_assembler() {
-        let arena = CompileArena::new();
-        install_test_libc_jitframe_tracer();
-        let mut gc = MiniMarkGC::with_config(GcConfig {
-            nursery_size: 96,
-            large_object_threshold: 1024,
-            ..GcConfig::default()
-        });
-        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
-        let payload_tid = gc.register_type(TypeInfo::simple(16));
-
-        install_call_assembler_test_layout(jitframe_tid);
-        TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
-
-        let backend = DynasmBackend::new();
-        backend.attach_default_test_descrs();
-        backend.set_gc_allocator(Box::new(gc));
-
-        let plain_call = mk_op(
-            OpCode::CallR,
-            &[OpRef::const_int(
-                alloc_marked_ref as *const () as usize as i64,
-            )],
-            0,
-            &arena,
-        );
-        plain_call.setdescr(make_plain_call_descr(vec![], Type::Ref));
-        let ops = vec![
-            plain_call,
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::ref_op(0)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
+    fn plain_call_returns_a_live_marked_gc_ref() {
+        let cases: [(&str, extern "C" fn() -> i64, i64); 2] = [
+            ("fresh", alloc_marked_ref, 1612),
+            ("collecting", alloc_marked_ref_collecting, 1613),
         ];
-        let token = JitCellToken::new(1612);
-        rebind_trace_arg_boxes(&[], &ops);
-        backend.compile_loop(&[], &ops, &token).unwrap();
+        for (name, alloc, token_id) in cases {
+            let arena = CompileArena::new();
+            install_test_libc_jitframe_tracer();
+            let mut gc = MiniMarkGC::with_config(GcConfig {
+                nursery_size: 96,
+                large_object_threshold: 1024,
+                ..GcConfig::default()
+            });
+            let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
+            let payload_tid = gc.register_type(TypeInfo::simple(16));
 
-        let frame = backend.execute_token(&token, &[]);
-        assert!(backend.get_latest_descr(&frame).is_finish());
-        let result = backend.get_ref_value(&frame, 0);
-        assert!(!result.is_null());
-        unsafe {
-            assert_eq!(*(result.0 as *const i64), TEST_HELPER_MARKER);
-        }
-    }
+            install_call_assembler_test_layout(jitframe_tid);
+            TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 
-    #[test]
-    #[cfg(target_arch = "aarch64")]
-    fn test_plain_call_preserves_ref_result_across_collecting_helper_call() {
-        let arena = CompileArena::new();
-        install_test_libc_jitframe_tracer();
-        let mut gc = MiniMarkGC::with_config(GcConfig {
-            nursery_size: 96,
-            large_object_threshold: 1024,
-            ..GcConfig::default()
-        });
-        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
-        let payload_tid = gc.register_type(TypeInfo::simple(16));
+            let backend = DynasmBackend::new();
+            backend.attach_default_test_descrs();
+            backend.set_gc_allocator(Box::new(gc));
 
-        install_call_assembler_test_layout(jitframe_tid);
-        TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
-
-        let backend = DynasmBackend::new();
-        backend.attach_default_test_descrs();
-        backend.set_gc_allocator(Box::new(gc));
-
-        let plain_call = mk_op(
-            OpCode::CallR,
-            &[OpRef::const_int(
-                alloc_marked_ref_collecting as *const () as usize as i64,
-            )],
-            0,
-            &arena,
-        );
-        plain_call.setdescr(make_plain_call_descr(vec![], Type::Ref));
-        let ops = vec![
-            plain_call,
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::ref_op(0)],
-                OpRef::NONE.raw(),
+            let plain_call = mk_op(
+                OpCode::CallR,
+                &[OpRef::const_int(alloc as *const () as usize as i64)],
+                0,
                 &arena,
-            ),
-        ];
-        let token = JitCellToken::new(1613);
-        rebind_trace_arg_boxes(&[], &ops);
-        backend.compile_loop(&[], &ops, &token).unwrap();
+            );
+            plain_call.setdescr(make_plain_call_descr(vec![], Type::Ref));
+            let ops = vec![
+                plain_call,
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::ref_op(0)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ];
+            let token = JitCellToken::new(token_id);
+            rebind_trace_arg_boxes(&[], &ops);
+            backend
+                .compile_loop(&[], &ops, &token)
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
 
-        let frame = backend.execute_token(&token, &[]);
-        assert!(backend.get_latest_descr(&frame).is_finish());
-        let result = backend.get_ref_value(&frame, 0);
-        assert!(!result.is_null());
-        unsafe {
-            assert_eq!(*(result.0 as *const i64), TEST_HELPER_MARKER);
+            let frame = backend.execute_token(&token, &[]);
+            assert!(backend.get_latest_descr(&frame).is_finish(), "{name}");
+            let result = backend.get_ref_value(&frame, 0);
+            assert!(!result.is_null(), "{name}");
+            unsafe {
+                assert_eq!(*(result.0 as *const i64), TEST_HELPER_MARKER, "{name}");
+            }
         }
     }
 

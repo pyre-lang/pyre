@@ -577,7 +577,7 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             // residual-call cell (`blackhole.rs route_to_catch`).
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
             catch_target
-        } else if let Some(mut seed) = carrier_raise_seed {
+        } else if let Some(seed) = carrier_raise_seed {
             // Carrier-boundary raise: the inlined callee's sub-walk already
             // RECORDED the exception (a NewWithVtable of a known const class from
             // its inline RAISE), so `seed.exc` is a live trace box carrying its
@@ -2267,7 +2267,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                 }
                 // `execute_ll_raised`: the handler reads the SAVE_EXCEPTION
                 // box, and GUARD_EXCEPTION made its class a constant.
-                let mut exc_box = ConcreteValue::Ref(exc_concrete);
+                let exc_box = ConcreteValue::Ref(exc_concrete);
                 sub_wc.set_last_exc_value(value_op, exc_box);
                 sub_wc.fbw_mode.class_of_last_exc_is_const = true;
                 // Handler consumed the standing exception (`route_to_catch`).

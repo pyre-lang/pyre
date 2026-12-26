@@ -702,6 +702,7 @@ mod tests {
         llbc_with_types_impls as parse_llbc_types_impls, named_adt, type_decl_alias,
         type_decl_struct,
     };
+    use crate::test_support::mir_json;
 
     fn llbc_with_types(
         crate_name: &str,
@@ -824,12 +825,8 @@ mod tests {
         serde_json::json!({
             "def_id": def_id,
             "item_meta": fixture_item_meta(name),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": inputs,
-                "output": output
-            },
-            "body": null
+            "signature": mir_json::signature(&inputs, &output),
+            "body": null,
         })
     }
 
@@ -872,16 +869,13 @@ mod tests {
         serde_json::json!({
             "def_id": def_id,
             "item_meta": fixture_item_meta(name),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": inputs,
-                "output": output
-            },
-            "body": {"Unstructured": {
-                "span": span,
-                "locals": {"arg_count": 1, "locals": locals},
-                "body": [{"statements": [], "terminator": {"kind": "Return"}}]
-            }}
+            "signature": mir_json::signature(&inputs, &output),
+            "body": mir_json::unstructured(
+                &span,
+                1,
+                &locals,
+                serde_json::json!([{"statements": [], "terminator": {"kind": "Return"}}]),
+            ),
         })
     }
 
@@ -891,10 +885,8 @@ mod tests {
         dest_ty: serde_json::Value,
     ) -> CallPayload {
         CallPayload {
-            func: serde_json::from_value(serde_json::json!({
-                "Regular": {"kind": {"Fun": fun_id}, "generics": null}
-            }))
-            .expect("fixture CallFunc parses"),
+            func: serde_json::from_value(mir_json::fun(&fun_id, serde_json::Value::Null))
+                .expect("fixture CallFunc parses"),
             args: serde_json::from_value(serde_json::json!([{
                 "Read": {"kind": {"Local": 1}, "ty": arg_ty}
             }]))
@@ -1277,12 +1269,7 @@ mod tests {
     }
 
     fn closure_type_decl() -> serde_json::Value {
-        let empty = serde_json::json!({
-            "regions": [],
-            "types": [],
-            "const_generics": [],
-            "trait_refs": []
-        });
+        let empty = mir_json::no_generics();
         let mut td = type_decl_struct(1, &["fixture", "Env"], vec![]);
         td["src"] = serde_json::json!({"Closure": {"info": {
             "kind": "FnMut",
@@ -1310,21 +1297,20 @@ mod tests {
         serde_json::json!({
             "def_id": 1,
             "item_meta": fixture_item_meta(ident_path(&["fixture", "call_mut"])),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [recv.clone(), args.clone()],
-                "output": output.clone()
-            },
-            "body": {"Unstructured": {
-                "span": span,
-                "locals": {"arg_count": 2, "locals": [
+            "signature": mir_json::signature(
+                serde_json::json!([recv.clone(), args.clone()]),
+                output.clone(),
+            ),
+            "body": mir_json::unstructured(
+                &span,
+                2,
+                serde_json::json!([
                     {"index": 0, "name": null, "span": span, "ty": output},
                     {"index": 1, "name": null, "span": span, "ty": recv},
                     {"index": 2, "name": null, "span": span, "ty": args}
-                ]},
-                "body": [{"statements": [], "kind": "Regular",
-                    "terminator": {"span": span, "kind": "Return"}}]
-            }}
+                ]),
+                serde_json::json!([mir_json::block(&span, serde_json::json!([]), "Return")]),
+            ),
         })
     }
 
@@ -1368,13 +1354,8 @@ mod tests {
             "def_id": 0,
             "methods": [{
                 "kind": {"TraitMethod": [0, 0]},
-                "skip_binder": {"id": 1, "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }}
-            }]
+                "skip_binder": {"id": 1, "generics": mir_json::no_generics()},
+            }],
         });
         let llbc = llbc_with_types_impls(
             "fixture",

@@ -434,36 +434,24 @@ mod tests {
     use crate::model::FieldDescriptor;
 
     fn from_raw_parts_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "slice", "raw", "from_raw_parts"]
+        CallTarget::function_path(
+            ["core", "slice", "raw", "from_raw_parts"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn ptr_add_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "ptr", "const_ptr", "<Impl>", "add"]
+        CallTarget::function_path(
+            ["core", "ptr", "const_ptr", "<Impl>", "add"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn cast_ptr_to_int_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: [
+        CallTarget::function_path(
+            [
                 "rpython",
                 "rtyper",
                 "lltypesystem",
@@ -471,28 +459,16 @@ mod tests {
                 "cast_ptr_to_int",
             ]
             .iter()
-            .map(|s| s.to_string())
-            .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+            .map(|s| s.to_string()),
+        )
     }
 
     fn string_len_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["pyre_object", "lowlevel_string", "bh_lowlevel_string_len"]
+        CallTarget::function_path(
+            ["pyre_object", "lowlevel_string", "bh_lowlevel_string_len"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn residual_from_raw_parts(g: &FunctionGraph) -> bool {
@@ -505,17 +481,8 @@ mod tests {
     }
 
     fn str_header(g: &mut FunctionGraph, block: crate::model::BlockId) -> Variable {
-        g.push_op_var(
-            block,
-            OpKind::Input {
-                name: "value".into(),
-                ty: ValueType::Str,
-                class_root: None,
-                param: None,
-            },
-            true,
-        )
-        .unwrap()
+        g.push_op_var(block, OpKind::input("value", ValueType::Str), true)
+            .unwrap()
     }
 
     #[test]
@@ -523,16 +490,7 @@ mod tests {
         let mut g = FunctionGraph::new("test_from_raw_parts_chars");
         let a = g.startblock;
         let header = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(a, OpKind::input("block", ValueType::Ref(None)), true)
             .unwrap();
         let chars = g
             .push_op_var(
@@ -563,19 +521,7 @@ mod tests {
                 a,
                 OpKind::FieldRead {
                     base: header.clone(),
-                    field: FieldDescriptor {
-                        name: "length".to_string(),
-                        owner_root: Some("BytesBlock".to_string()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("length", Some("BytesBlock".to_string())),
                     ty: ValueType::Unsigned,
                     pure: false,
                 },
@@ -625,16 +571,7 @@ mod tests {
         let mut g = FunctionGraph::new("test_from_raw_parts_chars_window");
         let a = g.startblock;
         let header = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(a, OpKind::input("block", ValueType::Ref(None)), true)
             .unwrap();
         let chars = g
             .push_op_var(
@@ -665,19 +602,7 @@ mod tests {
                 a,
                 OpKind::FieldRead {
                     base: header.clone(),
-                    field: FieldDescriptor {
-                        name: "length".to_string(),
-                        owner_root: Some("BytesBlock".to_string()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("length", Some("BytesBlock".to_string())),
                     ty: ValueType::Unsigned,
                     pure: false,
                 },
@@ -784,17 +709,11 @@ mod tests {
             .push_op_var(
                 a,
                 OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: ["core", "ptr", "const_ptr", "<Impl>", "sub"]
+                    target: CallTarget::function_path(
+                        ["core", "ptr", "const_ptr", "<Impl>", "sub"]
                             .iter()
-                            .map(|s| s.to_string())
-                            .collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                            .map(|s| s.to_string()),
+                    ),
                     args: crate::model::call_args(vec![header.clone(), offset]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -964,16 +883,7 @@ mod tests {
         let mut g = FunctionGraph::new("test_from_raw_parts_chars_const_len");
         let a = g.startblock;
         let header = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(a, OpKind::input("block", ValueType::Ref(None)), true)
             .unwrap();
         let chars = g
             .push_op_var(
@@ -1186,35 +1096,14 @@ mod tests {
         let mut g = FunctionGraph::new("test_from_raw_parts_exporter");
         let a = g.startblock;
         let buf = g
-            .push_op_var(
-                a,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(a, OpKind::input("self", ValueType::Ref(None)), true)
             .unwrap();
         let ptr = g
             .push_op_var(
                 a,
                 OpKind::FieldRead {
                     base: buf.clone(),
-                    field: FieldDescriptor {
-                        name: "address".to_string(),
-                        owner_root: Some("WritableBuffer".to_string()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("address", Some("WritableBuffer".to_string())),
                     ty: ValueType::Ref(None),
                     pure: false,
                 },
@@ -1226,19 +1115,7 @@ mod tests {
                 a,
                 OpKind::FieldRead {
                     base: buf,
-                    field: FieldDescriptor {
-                        name: "length".to_string(),
-                        owner_root: Some("WritableBuffer".to_string()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: FieldDescriptor::new("length", Some("WritableBuffer".to_string())),
                     ty: ValueType::Unsigned,
                     pure: false,
                 },

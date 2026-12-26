@@ -10876,34 +10876,26 @@ mod ensure_ptr_info_arg0_tests {
         assert!(!bound.is_constant());
     }
 
-    /// optimizer.py:475-484 GETFIELD branch with `parent_descr.is_object() == false`
-    /// → `info.StructPtrInfo(parent_descr)`. The Rust port returns the
-    /// freshly-installed `PtrInfo::Struct` via `Forwarded(&mut PtrInfo)`.
+    /// `optimizer.py` GETFIELD builds StructPtrInfo or InstancePtrInfo.
+    /// The parent Arc is held because `parent_descr` is a `Weak`.
     #[test]
-    fn ensure_ptr_info_arg0_constructs_struct_for_non_object_field() {
-        let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
-        // Keep a strong reference to the parent alive for the duration
-        // of the test: `SimpleFieldDescr::parent_descr` is a
-        // `Weak<DescrRef>` (breaks the cycle between SizeDescr.all_fielddescrs
-        // and FieldDescr.parent_descr), so the test must hold the parent
-        // Arc until `get_parent_descr()` has been called.
-        let _parent = struct_parent_descr();
-        let op = field_op_with_parent(_parent.clone());
-        let mut info = ctx.ensure_ptr_info_arg0(&op);
-        let pi = info.as_mut().expect("Forwarded variant expected");
-        assert!(matches!(&*pi, PtrInfo::Struct(_)));
-    }
-
-    /// optimizer.py:480-484 GETFIELD branch with `parent_descr.is_object() == true`
-    /// → `info.InstancePtrInfo(parent_descr)`.
-    #[test]
-    fn ensure_ptr_info_arg0_constructs_instance_for_object_field() {
-        let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
-        let _parent = instance_parent_descr();
-        let op = field_op_with_parent(_parent.clone());
-        let mut info = ctx.ensure_ptr_info_arg0(&op);
-        let pi = info.as_mut().expect("Forwarded variant expected");
-        assert!(matches!(&*pi, PtrInfo::Instance(_)));
+    fn ensure_ptr_info_arg0_constructs_struct_or_instance_from_the_parent() {
+        for (name, parent, is_struct) in [
+            ("struct", struct_parent_descr(), true),
+            ("instance", instance_parent_descr(), false),
+        ] {
+            let mut ctx = OptContext::with_inputarg_types(4, &[Type::Ref]);
+            let op = field_op_with_parent(parent.clone());
+            let mut info = ctx.ensure_ptr_info_arg0(&op);
+            let pi = info
+                .as_mut()
+                .unwrap_or_else(|| panic!("{name}: Forwarded variant expected"));
+            if is_struct {
+                assert!(matches!(&*pi, PtrInfo::Struct(_)), "{name}");
+            } else {
+                assert!(matches!(&*pi, PtrInfo::Instance(_)), "{name}");
+            }
+        }
     }
 
     /// optimizer.py:485-487 ARRAYLEN_GC branch → `info.ArrayPtrInfo(descr)`.

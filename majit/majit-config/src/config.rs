@@ -1967,56 +1967,35 @@ mod tests {
         assert!(matches!(opt.getdefault(), OptionValue::Int(7)));
     }
 
-    #[test]
-    fn int_option_setoption_value_error_on_non_numeric_string() {
-        // Upstream `config.py:363-367` — `int("abc")` raises
-        // `ValueError`, NOT `TypeError`, so the `except TypeError`
-        // block does not catch it. The Rust port surfaces the same
-        // distinction with `ConfigError::ValueError`.
-        let opt = IntOption::new("count", "row count").with_default(0);
-        let root = Rc::new(OptionDescription::new(
-            "root",
-            "",
-            vec![Child::Option(Rc::new(opt))],
-        ));
-        let c = Config::new(root, HashMap::new()).expect("config");
+    fn check_numeric_option_value_error(name: &str, child: Child, key: &str, bad: &str) {
+        let root = Rc::new(OptionDescription::new("root", "", vec![child]));
+        let c = Config::new(root, HashMap::new()).unwrap_or_else(|err| panic!("{name}: {err:?}"));
         let err = c
-            .set_value("count", OptionValue::Str("abc".to_string()))
+            .set_value(key, OptionValue::Str(bad.to_string()))
             .unwrap_err();
         match err {
-            ConfigError::ValueError(msg) => {
-                assert!(
-                    msg.contains("\"abc\""),
-                    "ValueError message should quote the offending string: {msg}"
-                );
-            }
-            other => panic!("expected ValueError, got {other:?}"),
+            ConfigError::ValueError(msg) => assert!(
+                msg.contains(&format!("\"{bad}\"")),
+                "{name}: ValueError message should quote the offending string: {msg}"
+            ),
+            other => panic!("{name}: expected ValueError, got {other:?}"),
         }
     }
 
+    /// `IntOption` and `FloatOption` `setoption`: a non-numeric string raises
+    /// ValueError, not TypeError, so the TypeError handler does not catch it
+    /// (`config.py`).
     #[test]
-    fn float_option_setoption_value_error_on_non_numeric_string() {
-        // Upstream `config.py:384-388` — same `ValueError` vs
-        // `TypeError` distinction as `IntOption`.
-        let opt = FloatOption::new("rate", "rate").with_default(0.0);
-        let root = Rc::new(OptionDescription::new(
-            "root",
-            "",
-            vec![Child::Option(Rc::new(opt))],
+    fn numeric_option_setoption_value_error_on_non_numeric_string() {
+        // `IntOption.setoption` — `int("abc")`.
+        let int_child = Child::Option(Rc::new(
+            IntOption::new("count", "row count").with_default(0),
         ));
-        let c = Config::new(root, HashMap::new()).expect("config");
-        let err = c
-            .set_value("rate", OptionValue::Str("not-a-number".to_string()))
-            .unwrap_err();
-        match err {
-            ConfigError::ValueError(msg) => {
-                assert!(
-                    msg.contains("\"not-a-number\""),
-                    "ValueError message should quote the offending string: {msg}"
-                );
-            }
-            other => panic!("expected ValueError, got {other:?}"),
-        }
+        check_numeric_option_value_error("int", int_child, "count", "abc");
+        // `FloatOption.setoption` makes the same distinction.
+        let float_child =
+            Child::Option(Rc::new(FloatOption::new("rate", "rate").with_default(0.0)));
+        check_numeric_option_value_error("float", float_child, "rate", "not-a-number");
     }
 
     #[test]

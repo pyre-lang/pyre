@@ -6225,49 +6225,39 @@ mod tests {
             assert_eq!(bh.registers_i[2], 30);
         }
 
+        /// `goto_if_not` skips the arm when the condition is false and runs it when true.
         #[test]
-        fn test_bh_interp_goto_if_not_int_is_true_taken() {
-            let _test_gil = crate::test_gil();
-            // Build jitcode: r0 = 0; if r0==0 goto end; r1 = 42; end: r2 = 99
-            let mut b = JitCodeBuilder::default();
-            b.load_const_i_value(0, 0);
-            let lbl = b.new_label();
-            b.goto_if_not_int_is_true(0, lbl);
-            b.load_const_i_value(1, 42); // should be skipped
-            b.mark_label(lbl);
-            b.load_const_i_value(2, 99);
-            b.void_return();
-            let jitcode = b.finish();
-
-            let mut builder = build_test_bh_builder();
-            let mut bh = builder.acquire_interp();
-            bh.setposition(std::sync::Arc::new(jitcode), 0);
-            let _ = bh.run();
-
-            assert_eq!(bh.registers_i[1], 0); // skipped, still 0
-            assert_eq!(bh.registers_i[2], 99);
-        }
-
-        #[test]
-        fn test_bh_interp_goto_if_not_int_is_true_not_taken() {
-            let _test_gil = crate::test_gil();
-            let mut b = JitCodeBuilder::default();
-            b.load_const_i_value(0, 1); // nonzero
-            let lbl = b.new_label();
-            b.goto_if_not_int_is_true(0, lbl);
-            b.load_const_i_value(1, 42); // NOT skipped
-            b.mark_label(lbl);
-            b.load_const_i_value(2, 99);
-            b.void_return();
-            let jitcode = b.finish();
-
-            let mut builder = build_test_bh_builder();
-            let mut bh = builder.acquire_interp();
-            bh.setposition(std::sync::Arc::new(jitcode), 0);
-            let _ = bh.run();
-
-            assert_eq!(bh.registers_i[1], 42);
-            assert_eq!(bh.registers_i[2], 99);
+        fn goto_if_not_skips_or_runs_the_arm() {
+            for (name, seed, ptr, expected_r1) in [
+                ("int_is_true_taken", 0i64, false, 0i64),
+                ("int_is_true_not_taken", 1, false, 42),
+                // Null ref: ptr_nonzero is false, so the arm is skipped.
+                ("ptr_nonzero_taken", 0, true, 0),
+            ] {
+                let _test_gil = crate::test_gil();
+                let mut b = JitCodeBuilder::default();
+                if ptr {
+                    b.load_const_r_value(0, seed);
+                } else {
+                    b.load_const_i_value(0, seed);
+                }
+                let lbl = b.new_label();
+                if ptr {
+                    b.goto_if_not_ptr_nonzero(0, lbl);
+                } else {
+                    b.goto_if_not_int_is_true(0, lbl);
+                }
+                b.load_const_i_value(1, 42);
+                b.mark_label(lbl);
+                b.load_const_i_value(2, 99);
+                b.void_return();
+                let mut builder = build_test_bh_builder();
+                let mut bh = builder.acquire_interp();
+                bh.setposition(std::sync::Arc::new(b.finish()), 0);
+                bh.run();
+                assert_eq!(bh.registers_i[1], expected_r1, "{name}");
+                assert_eq!(bh.registers_i[2], 99, "{name}");
+            }
         }
 
         #[test]
@@ -6363,28 +6353,6 @@ mod tests {
             let _ = bh.run();
 
             assert_eq!(bh.registers_i[1], 1);
-        }
-
-        #[test]
-        fn test_bh_interp_goto_if_not_ptr_nonzero_taken() {
-            let _test_gil = crate::test_gil();
-            let mut b = JitCodeBuilder::default();
-            b.load_const_r_value(0, 0);
-            let lbl = b.new_label();
-            b.goto_if_not_ptr_nonzero(0, lbl);
-            b.load_const_i_value(1, 42); // should be skipped
-            b.mark_label(lbl);
-            b.load_const_i_value(2, 99);
-            b.void_return();
-            let jitcode = b.finish();
-
-            let mut builder = build_test_bh_builder();
-            let mut bh = builder.acquire_interp();
-            bh.setposition(std::sync::Arc::new(jitcode), 0);
-            let _ = bh.run();
-
-            assert_eq!(bh.registers_i[1], 0);
-            assert_eq!(bh.registers_i[2], 99);
         }
 
         #[test]

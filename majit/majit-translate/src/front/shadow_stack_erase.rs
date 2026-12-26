@@ -148,9 +148,6 @@ enum Leaf {
     /// `slot_from_cached` / `shadow_stack_slot`: the slot handle. Dead once
     /// a reload answers the frame the body already holds.
     ResolveSlot,
-    /// `shadow_stack::push`: dest is the slot index, the value occupies that
-    /// slot. Distinct from `Pin`, whose dest is the value itself.
-    PushIndex,
     /// `gc_current_object_address`: dest is a copy of the argument. A jitcode
     /// already roots the live word on the jitframe gcmap, so the query is
     /// `gc_restore_root` identity (`history.py` `getkind` of the GCREF).
@@ -1334,8 +1331,35 @@ impl RawValueErase {
     }
 }
 
+/// Whether a reachable block of `body` calls the raw `push`, `get` and
+/// `pop_to` leaf.
+fn raw_leaves_called(body: &Unstructured, llbc: &Llbc) -> (bool, bool, bool) {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let (mut push, mut get, mut pop_to) = (false, false, false);
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        match classify_call(call, llbc) {
+            Some((Leaf::RawPush, _)) => push = true,
+            Some((Leaf::RawGet, _)) => get = true,
+            Some((Leaf::RawPopTo, _)) => pop_to = true,
+            _ => {}
+        }
+    }
+    (push, get, pop_to)
+}
+
 fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
-    if let Some((adt, field, dest)) = body_ctor_raw_field(body, llbc)
+    // A ctor half calls `push` and no `pop_to`; a Drop half calls `get` and
+    // `pop_to` and no `push`.
+    let (push, get, pop_to) = raw_leaves_called(body, llbc);
+    if push
+        && !pop_to
+        && let Some((adt, field, dest)) = body_ctor_raw_field(body, llbc)
         && llbc_has_paired_drop(llbc, adt, field)
     {
         let mut locals = HashSet::from([dest]);
@@ -1350,7 +1374,10 @@ fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
             gc_ty: gc_ty.as_ref().map(super::tyref_as_json),
         };
     }
-    if let Some((adt, field)) = body_drop_raw_field(body, llbc)
+    if !push
+        && get
+        && pop_to
+        && let Some((adt, field)) = body_drop_raw_field(body, llbc)
         && llbc_has_paired_ctor(llbc, adt, field)
     {
         let mut aliases = HashSet::from([1usize]);
@@ -2608,7 +2635,7 @@ fn classify_or_look_through_with_root_stack(
     }
     // FrameAnchor ops are identities of the frame, not shadow-stack leaves.
     // Looking through a helper that still pushes the native slot would
-    // paint the call as `PushIndex` / `Get` / `Close`.
+    // paint the call as `Get` / `Close`.
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
@@ -5570,34 +5597,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             stmts.push(assign_json(dest_json.clone(), zero_use(&dest_json["ty"])));
                         }
                     }
-                    Leaf::PushIndex => {
-                        let value = &args_json[arg0];
-                        let ty = value
-                            .as_object()
-                            .and_then(|m| m.values().next())
-                            .and_then(|p| p.get("ty"))
-                            .cloned()
-                            .ok_or("pin-value-untyped")?;
-                        cx.ensure_slot_ty(ty.clone());
-                        cx.record_slot_ty(depth, &ty)?;
-                        if cx.emit() {
-                            let copied = copy_operand_json(value);
-                            stmts.push(assign_json(
-                                local_place_json(cx.slot_local(depth), &ty),
-                                json!({ "Use": [copied, "Yes"] }),
-                            ));
-                        }
-                        cx.bind(
-                            dest.ok_or("index-dest-projected")?,
-                            Special::Index {
-                                k: depth,
-                                relative: false,
-                                floor: 0,
-                            },
-                        )?;
-                        pin_depth(&mut depth, &mut lo, 1);
-                        cx.bump_slot_count(depth);
-                    }
                     Leaf::Identity => {
                         if cx.emit() {
                             let src = copy_operand_json(&args_json[arg0]);
@@ -7444,7 +7443,6 @@ fn independent_leaf_plan(
             | Leaf::SlotTop
             | Leaf::CacheSlot
             | Leaf::ResolveSlot
-            | Leaf::PushIndex
             | Leaf::RawPush
             | Leaf::RawGet
             | Leaf::RawPopTo
@@ -8330,10 +8328,7 @@ pub(super) fn body_packages_leftover_index_in_returned_guard(
         let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
             continue;
         };
-        if !matches!(
-            classify_call(call, llbc),
-            Some((Leaf::PushIndex | Leaf::RawPush, false))
-        ) {
+        if !matches!(classify_call(call, llbc), Some((Leaf::RawPush, false))) {
             continue;
         }
         if let Some(dest) = place_local(&call.dest) {
@@ -8869,6 +8864,17 @@ fn stack_walk(
     llbc: &Llbc,
     effect: &dyn Fn(&str) -> CalleeEffect,
 ) -> StackWalk {
+    stack_walk_with_getters(body, llbc, effect, &mut HashMap::new())
+}
+
+/// [`stack_walk`] for a caller that walks many bodies of `llbc`: `getters`
+/// carries each callee's [`SlotGetter`] classification from walk to walk.
+fn stack_walk_with_getters(
+    body: &Unstructured,
+    llbc: &Llbc,
+    effect: &dyn Fn(&str) -> CalleeEffect,
+    getters: &mut HashMap<u64, Option<SlotGetter>>,
+) -> StackWalk {
     let n_blocks = body.body().len();
     if n_blocks == 0 {
         return StackWalk {
@@ -8902,7 +8908,6 @@ fn stack_walk(
             call_dests.insert(dest);
         }
     }
-    let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     let mut why = String::new();
     let mut saw_open = false;
     let mut depth_in: Vec<Option<Depth>> = vec![None; n_blocks];
@@ -9298,13 +9303,6 @@ fn stack_walk(
                                 }
                             }
                             Leaf::Pin | Leaf::ItemsPush => depth = depth.add(1),
-                            Leaf::PushIndex => {
-                                saw_open = true;
-                                if let Some(dest) = place_local(&call.dest) {
-                                    indices.insert(dest, depth);
-                                }
-                                depth = depth.add(1);
-                            }
                             Leaf::Publish => {
                                 let slice = call.args.get(arg0).and_then(operand_local);
                                 if let Some(n) = resolve_published_array_len(block, slice) {
@@ -9436,7 +9434,7 @@ fn stack_walk(
                             &stmt_assigned,
                             &call_dests,
                             &forward_blocks,
-                            &mut getter_cache,
+                            getters,
                         )
                         .is_some();
                         if !getter_own && !call_is_anchor_identity(call, llbc) {
@@ -9836,6 +9834,7 @@ fn discover_stack_effects(
             }
         }
     }
+    let mut getters: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     let mut queued = vec![false; fds.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
     for i in 0..fds.len() {
@@ -9902,7 +9901,7 @@ fn discover_stack_effects(
                     callee_effect_of(llbc, identity)
                 }
             };
-            let walk = stack_walk(&body, llbc, &effect);
+            let walk = stack_walk_with_getters(&body, llbc, &effect, &mut getters);
             let walk_effect = walk.effect();
             last_walk[i] = Some((queried.into_inner(), walk_effect.clone(), walk.saw_open));
             walk_effect
@@ -10005,10 +10004,15 @@ pub fn ensure_stack_sensitive_fns(llbc: &Llbc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mir_json;
     use majit_charon_reader::Llbc;
     use majit_charon_reader::ullbc::StmtKind;
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
+
+    fn copy(i: u64) -> serde_json::Value {
+        json!({"Read": place(i)})
+    }
 
     #[test]
     fn origportal_alias_is_a_registered_rewritten_portal() {
@@ -10060,28 +10064,17 @@ mod tests {
         let ident = |s: &str| json!({"Ident": [s, 0]});
         let push_roots = json!({
             "def_id": 1,
-            "item_meta": {
-                "name": [
+            "item_meta": mir_json::item_meta(
+                span(),
+                json!([
                     ident("pyre_object"),
                     ident("gc_roots"),
                     ident("push_roots")
-                ],
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [],
-                "output": {"Deduplicated": 0}
-            },
-            "body": "Opaque"
+                ]),
+                true,
+            ),
+            "signature": mir_json::signature(json!([]), json!({"Deduplicated": 0})),
+            "body": "Opaque",
         });
         let file = json!({
             "charon_version": "t",
@@ -10100,20 +10093,8 @@ mod tests {
         let ty = json!({"Deduplicated": 0});
         let place = |i: u64| json!({"kind": {"Local": i}, "ty": ty});
         let local = |i: u64| json!({"index": i, "name": null, "span": span(), "ty": ty});
-        let bb = |kind: Value| {
-            json!({
-                "statements": [],
-                "terminator": {"span": span(), "kind": kind},
-                "kind": "Regular"
-            })
-        };
-        let open = json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": 1}, "generics": {}}},
-                "args": []}, "dest": place(1),
-            "target": 1,
-            "on_unwind": 2
-        }});
+        let bb = |kind: Value| mir_json::block(span(), json!([]), &kind);
+        let open = mir_json::call(mir_json::fun(1, json!({})), json!([]), place(1), 1, 2);
         let raw = json!({
             "span": span(),
             "locals": {"arg_count": 0, "locals": [local(0), local(1)]},
@@ -10151,24 +10132,13 @@ mod tests {
         let ident = |s: &str| json!({"Ident": [s, 0]});
         json!({
             "def_id": def_id,
-            "item_meta": {
-                "name": name.iter().map(|s| ident(s)).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [],
-                "output": {"Deduplicated": 0}
-            },
-            "body": body
+            "item_meta": mir_json::item_meta(
+                span(),
+                name.iter().map(|s| ident(s)).collect::<Vec<_>>(),
+                true,
+            ),
+            "signature": mir_json::signature(json!([]), json!({"Deduplicated": 0})),
+            "body": body,
         })
     }
 
@@ -10182,62 +10152,34 @@ mod tests {
         let ident = |s: &str| json!({"Ident": [s, 0]});
         json!({
             "def_id": def_id,
-            "item_meta": {
-                "name": name.iter().map(|s| ident(s)).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
-            "signature": {
-                "is_unsafe": false,
-                "inputs": inputs,
-                "output": output
-            },
-            "body": body
+            "item_meta": mir_json::item_meta(
+                span(),
+                name.iter().map(|s| ident(s)).collect::<Vec<_>>(),
+                true,
+            ),
+            "signature": mir_json::signature(&inputs, &output),
+            "body": body,
         })
     }
 
     fn frame_anchor_adt() -> Value {
-        json!({
-            "Adt": {
-                "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}})
     }
 
     fn frame_anchor_type_decl() -> Value {
         let ident = |s: &str| json!({"Ident": [s, 0]});
         json!({
             "def_id": 0,
-            "item_meta": {
-                "name": [
+            "item_meta": mir_json::item_meta(
+                span(),
+                json!([
                     ident("pyre_interpreter"),
                     ident("eval"),
                     ident("FrameAnchor")
-                ],
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
-            "kind": {"Struct": []}
+                ]),
+                true,
+            ),
+            "kind": {"Struct": []},
         })
     }
 
@@ -10245,38 +10187,21 @@ mod tests {
         let ident = |s: &str| json!({"Ident": [s, 0]});
         json!({
             "def_id": 1,
-            "item_meta": {
-                "name": [
+            "item_meta": mir_json::item_meta(
+                span(),
+                json!([
                     ident("pyre_object"),
                     ident("gc_roots"),
                     ident("RootScope")
-                ],
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
-            "kind": {"Struct": []}
+                ]),
+                true,
+            ),
+            "kind": {"Struct": []},
         })
     }
 
     fn root_scope_adt() -> Value {
-        json!({
-            "Adt": {
-                "id": 1,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}})
     }
 
     fn copy_scope(i: u64) -> Value {
@@ -10301,13 +10226,13 @@ mod tests {
             })
         };
         let call = |fun: u64, args: Vec<Value>, dest: u64, target: u64, on_unwind: u64| {
-            json!({"Call": {
-                "call": {
-                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                    "args": args}, "dest": place(dest),
-                "target": target,
-                "on_unwind": on_unwind
-            }})
+            mir_json::call(
+                mir_json::fun(&fun, json!({})),
+                &args,
+                place(dest),
+                &target,
+                &on_unwind,
+            )
         };
         let array = json!({"Assign": [
             place(2),
@@ -10381,21 +10306,15 @@ mod tests {
         let ty = json!({"Deduplicated": 0});
         let place = |i: u64| json!({"kind": {"Local": i}, "ty": ty});
         let local = |i: u64| json!({"index": i, "name": null, "span": span(), "ty": ty});
-        let bb = |kind: Value| {
-            json!({
-                "statements": [],
-                "terminator": {"span": span(), "kind": kind},
-                "kind": "Regular"
-            })
-        };
+        let bb = |kind: Value| mir_json::block(span(), json!([]), &kind);
         let call = |fun: u64, args: Vec<Value>, dest: u64, target: u64, on_unwind: u64| {
-            json!({"Call": {
-                "call": {
-                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                    "args": args}, "dest": place(dest),
-                "target": target,
-                "on_unwind": on_unwind
-            }})
+            mir_json::call(
+                mir_json::fun(&fun, json!({})),
+                &args,
+                place(dest),
+                &target,
+                &on_unwind,
+            )
         };
         let unstructured = json!({
             "span": span(),
@@ -10446,21 +10365,15 @@ mod tests {
         let place = |i: u64| json!({"kind": {"Local": i}, "ty": ty});
         let local = |i: u64| json!({"index": i, "name": null, "span": span(), "ty": ty});
         let stmt = |kind: Value| json!({"span": span(), "kind": kind});
-        let bb = |statements: Vec<Value>, kind: Value| {
-            json!({
-                "statements": statements,
-                "terminator": {"span": span(), "kind": kind},
-                "kind": "Regular"
-            })
-        };
+        let bb = |statements: Vec<Value>, kind: Value| mir_json::block(span(), &statements, &kind);
         let call = |fun: u64, args: Vec<Value>, dest: u64, target: u64, on_unwind: u64| {
-            json!({"Call": {
-                "call": {
-                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                    "args": args}, "dest": place(dest),
-                "target": target,
-                "on_unwind": on_unwind
-            }})
+            mir_json::call(
+                mir_json::fun(&fun, json!({})),
+                &args,
+                place(dest),
+                &target,
+                &on_unwind,
+            )
         };
         let copy_arg = json!({"Assign": [
             place(4),
@@ -10513,21 +10426,15 @@ mod tests {
         let ty = json!({"Deduplicated": 0});
         let place = |i: u64| json!({"kind": {"Local": i}, "ty": ty});
         let local = |i: u64| json!({"index": i, "name": null, "span": span(), "ty": ty});
-        let bb = |kind: Value| {
-            json!({
-                "statements": [],
-                "terminator": {"span": span(), "kind": kind},
-                "kind": "Regular"
-            })
-        };
+        let bb = |kind: Value| mir_json::block(span(), json!([]), &kind);
         let call = |fun: u64, args: Vec<Value>, dest: u64, target: u64, on_unwind: u64| {
-            json!({"Call": {
-                "call": {
-                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                    "args": args}, "dest": place(dest),
-                "target": target,
-                "on_unwind": on_unwind
-            }})
+            mir_json::call(
+                mir_json::fun(&fun, json!({})),
+                &args,
+                place(dest),
+                &target,
+                &on_unwind,
+            )
         };
         let unstructured = json!({
             "span": span(),
@@ -10656,13 +10563,13 @@ mod tests {
     }
 
     fn call_fun(fun: u64, args: Vec<Value>, dest: u64, target: u64) -> Value {
-        json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                "args": args}, "dest": place(dest),
-            "target": target,
-            "on_unwind": 99
-        }})
+        mir_json::call(
+            mir_json::fun(&fun, json!({})),
+            &args,
+            place(dest),
+            &target,
+            99,
+        )
     }
 
     fn drop_local(local: u64, target: u64) -> Value {
@@ -10899,11 +10806,7 @@ mod tests {
     }
 
     fn bb_stmts(statements: Vec<Value>, kind: Value) -> Value {
-        json!({
-            "statements": statements,
-            "terminator": {"span": span(), "kind": kind},
-            "kind": "Regular"
-        })
+        mir_json::block(span(), &statements, &kind)
     }
 
     fn assign_local(dest: u64, rvalue: Value) -> Value {
@@ -10974,7 +10877,6 @@ mod tests {
     /// `zip_two_tuple_next` / `tuple_iter_descr_next`: pin, then name the
     /// slot as `shadow_stack_len() - 1`, then get it.
     fn len_minus_one_body(sub_op: Value) -> Unstructured {
-        let copy = |i| json!({"Read": place(i)});
         body_of(
             6,
             vec![
@@ -10997,7 +10899,6 @@ mod tests {
     #[test]
     fn analyze_accepts_frame_anchor_push_live_release() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11079,15 +10980,13 @@ mod tests {
         llbc.mark_stack_sensitive_fns_complete();
         let place_a = |i: u64| json!({"kind": {"Local": i}, "ty": anchor.clone()});
         let call = |fun: u64, args: Vec<Value>, dest: u64, dest_ty: Value, target: u64| {
-            json!({"Call": {
-                "call": {
-                    "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                    "args": args
-                },
-                "dest": {"kind": {"Local": dest}, "ty": dest_ty},
-                "target": target,
-                "on_unwind": 99
-            }})
+            mir_json::call(
+                mir_json::fun(&fun, json!({})),
+                &args,
+                json!({"kind": {"Local": dest}, "ty": dest_ty}),
+                &target,
+                99,
+            )
         };
         let body = body_of(
             5,
@@ -11205,7 +11104,6 @@ mod tests {
     #[test]
     fn anchor_close_inside_root_scope_keeps_scope_open() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of_args(
             1,
             8,
@@ -11247,7 +11145,6 @@ mod tests {
     #[test]
     fn analyze_accepts_return_with_slots_when_unwind_resume_is_not_last() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             3,
             vec![
@@ -11270,7 +11167,6 @@ mod tests {
     #[test]
     fn analyze_refuses_return_with_published_slots_without_open_bracket() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             2,
             vec![
@@ -11294,7 +11190,6 @@ mod tests {
     #[test]
     fn analyze_refuses_returning_the_len_minus_one_slot_index() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11325,7 +11220,6 @@ mod tests {
     #[test]
     fn harvest_treats_return_inside_own_bracket_as_depth_neutral() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let helper = body_of(
             4,
             vec![
@@ -11446,7 +11340,6 @@ mod tests {
     #[test]
     fn harvest_nested_brackets_return_at_outer_entry_depth() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11482,7 +11375,6 @@ mod tests {
     #[test]
     fn harvest_return_after_bracketless_pin_on_other_arm_leaves_above() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             4,
             vec![
@@ -11516,7 +11408,6 @@ mod tests {
     #[test]
     fn harvest_mem_drop_closes_guard_before_return() {
         let llbc = stack_ops_llbc_with_callee();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11540,7 +11431,6 @@ mod tests {
     #[test]
     fn harvest_guard_moved_to_return_place_does_not_rewind() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             3,
             vec![
@@ -11604,7 +11494,6 @@ mod tests {
     #[test]
     fn analyze_refuses_returning_an_open_frame_anchor() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             2,
             vec![
@@ -11634,7 +11523,6 @@ mod tests {
     #[test]
     fn analyze_accepts_len_minus_one_subchecked_after_pin() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let field0 = json!({
             "kind": {"Projection": [place(4), {"Field": [null, 0]}]},
             "ty": ty()
@@ -11828,7 +11716,6 @@ mod tests {
 
     #[test]
     fn sensitive_call_outside_bracket_does_not_refuse_erase() {
-        let copy = |i| json!({"Read": place(i)});
         let llbc = stack_ops_llbc_with_callee_funs(vec![opaque_fun(
             13,
             &["other", "subject"],
@@ -12004,7 +11891,6 @@ mod tests {
     #[test]
     fn pin_style_body_returns_own_index_at_entry_depth() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         // Len into the return place, then Pin: every Return yields Known(0).
         let pin_style = body_of(
             3,
@@ -12042,18 +11928,16 @@ mod tests {
             "locals": {"arg_count": 0, "locals": [local_decl(0)]},
             "body": [bb(json!("Return"))]
         }});
-        let helper = json!({"Unstructured": {
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": [local_decl(0), local_decl(1), local_decl(2)]
-            },
-            "body": [
+        let helper = mir_json::unstructured(
+            span(),
+            1,
+            json!([local_decl(0), local_decl(1), local_decl(2)]),
+            json!([
                 bb(call_fun(3, vec![], 0, 1)),
                 bb(call_fun(4, vec![json!({"Read": place(1)})], 2, 2)),
                 bb(json!("Return"))
-            ]
-        }});
+            ]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -12081,7 +11965,6 @@ mod tests {
     }
 
     fn pin_helper_caller_body() -> Unstructured {
-        let copy = |i| json!({"Read": place(i)});
         body_of(
             4,
             vec![
@@ -12202,16 +12085,12 @@ mod tests {
     }
 
     fn unstructured_fun_body(n_locals: u64, blocks: Vec<Value>) -> Value {
-        json!({
-            "Unstructured": {
-                "span": span(),
-                "locals": {
-                    "arg_count": 0,
-                    "locals": (0..n_locals).map(local_decl).collect::<Vec<_>>()
-                },
-                "body": blocks
-            }
-        })
+        mir_json::unstructured(
+            span(),
+            0,
+            (0..n_locals).map(local_decl).collect::<Vec<_>>(),
+            &blocks,
+        )
     }
 
     #[test]
@@ -12350,7 +12229,6 @@ mod tests {
     #[test]
     fn option_wrap_of_own_index_stays_own() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let some = json!({"Adt": [
             {"builtin": null, "generics": {
                 "const_generics": [], "regions": [], "trait_refs": [], "types": [ty()]
@@ -12390,7 +12268,6 @@ mod tests {
     #[test]
     fn inlined_guard_base_field_is_own_index() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let field0 = json!({
             "kind": {"Projection": [place(1), {"Field": [null, 0]}]},
             "ty": ty()
@@ -12429,7 +12306,6 @@ mod tests {
 
     #[test]
     fn look_through_get_of_later_param_is_not_arg0() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -12564,7 +12440,6 @@ mod tests {
     /// leaf (`inline.py` `BaseInliner.copy_block`). Look-through refuses.
     #[test]
     fn look_through_refuses_wrapper_with_binop() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -12717,14 +12592,9 @@ mod tests {
     #[test]
     fn struct_return_with_index_field_is_returns_index() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
-        let adt = json!({"Adt": [
-            {"builtin": null, "generics": {
-                "const_generics": [], "regions": [], "trait_refs": [], "types": []
-            }, "id": 1},
-            0,
-            null
-        ]});
+        let adt = json!({
+            "Adt": [{"builtin": null, "generics": mir_json::no_generics(), "id": 1}, 0, null],
+        });
         // Len into a field of the return struct: the body returns an
         // own-index carrier.
         let helper = body_of(
@@ -12979,65 +12849,57 @@ mod tests {
     }
 
     fn getter_llbc() -> Llbc {
-        let capture_body = json!({
-            "Unstructured": {
-                "span": span(),
-                "locals": {
-                    "arg_count": 2,
-                    "locals": (0..4).map(local_decl).collect::<Vec<_>>()
-                },
-                "body": [
-                    bb(call_fun(3, vec![json!({"Read": place(1)})], 0, 1)),
-                    bb(json!("Return"))
-                ]
-            }
-        });
+        let capture_body = mir_json::unstructured(
+            span(),
+            2,
+            (0..4).map(local_decl).collect::<Vec<_>>(),
+            json!([
+                bb(call_fun(3, vec![json!({"Read": place(1)})], 0, 1)),
+                bb(json!("Return"))
+            ]),
+        );
         let field0 = json!({
             "kind": {"Projection": [place(3), {"Field": [null, 0]}]},
             "ty": ty()
         });
-        let plus_const_body = json!({
-            "Unstructured": {
-                "span": span(),
-                "locals": {
-                    "arg_count": 2,
-                    "locals": (0..5).map(local_decl).collect::<Vec<_>>()
-                },
-                "body": [
-                    bb_stmts(
-                        vec![assign_local(
-                            3,
-                            json!({"BinaryOp": [
-                                "AddChecked",
+        let plus_const_body = mir_json::unstructured(
+            span(),
+            2,
+            (0..5).map(local_decl).collect::<Vec<_>>(),
+            json!([
+                bb_stmts(
+                    vec![assign_local(
+                        3,
+                        json!({"BinaryOp": [
+                            "AddChecked",
+                            {"Read": place(1)},
+                            usize_lit(1)
+                        ]}),
+                    )],
+                    json!({"Assert": {
+                        "assert": {
+                            "cond": {"Move": {
+                                "kind": {"Projection": [place(3), {"Field": [null, 1]}]},
+                                "ty": ty()
+                            }},
+                            "expected": false,
+                            "check_kind": {"Overflow": [
+                                {"Add": "Wrap"},
                                 {"Read": place(1)},
                                 usize_lit(1)
-                            ]}),
-                        )],
-                        json!({"Assert": {
-                            "assert": {
-                                "cond": {"Move": {
-                                    "kind": {"Projection": [place(3), {"Field": [null, 1]}]},
-                                    "ty": ty()
-                                }},
-                                "expected": false,
-                                "check_kind": {"Overflow": [
-                                    {"Add": "Wrap"},
-                                    {"Read": place(1)},
-                                    usize_lit(1)
-                                ]}
-                            },
-                            "target": 1,
-                            "on_unwind": 99
-                        }}),
-                    ),
-                    bb_stmts(
-                        vec![assign_local(4, json!({"Use": [{"Move": field0}, "Yes"]}))],
-                        call_fun(3, vec![json!({"Move": place(4)})], 0, 2),
-                    ),
-                    bb(json!("Return"))
-                ]
-            }
-        });
+                            ]}
+                        },
+                        "target": 1,
+                        "on_unwind": 99
+                    }}),
+                ),
+                bb_stmts(
+                    vec![assign_local(4, json!({"Use": [{"Move": field0}, "Yes"]}))],
+                    call_fun(3, vec![json!({"Move": place(4)})], 0, 2),
+                ),
+                bb(json!("Return"))
+            ]),
+        );
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -13684,7 +13546,6 @@ mod tests {
         );
 
         let n_locals: u64 = 7;
-        let copy = |i| json!({"Read": place(i)});
         let correlated = body_of(
             n_locals,
             vec![
@@ -14390,12 +14251,12 @@ mod tests {
     /// `push_roots`.
     #[test]
     fn w_module_dict_setitem_str_internal_bracket_is_scalar_replaced() {
-        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        if !crate::test_support::artifacts_present(&[path]) {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::OBJECT_ULLBC,
+        ) else {
             return;
-        }
-        let llbc = Llbc::load(path).expect("load pyre-object llbc");
-        ensure_stack_sensitive_fns(&llbc);
+        };
+        crate::test_support::ensure_link_baseline(llbc);
         let fd = llbc
             .iter_local_fns()
             .find(|fd| {
@@ -14405,16 +14266,18 @@ mod tests {
             })
             .expect("w_module_dict_setitem_str_internal present");
         let body = fd.unstructured().expect("body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+        let erased = match crate::test_support::with_llbc_link_read([llbc], || {
+            erase_shadow_stack(fd, &body, llbc)
+        }) {
             Ok(Some(erased)) => erased,
             Ok(None) => panic!("expected a bracket to erase"),
             Err(reason) => panic!("expected accepted erase, got {reason}"),
         };
         for block in erased.body() {
-            let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) else {
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
                 continue;
             };
-            if callee_path(&call, &llbc)
+            if callee_path(&call, llbc)
                 .as_deref()
                 .is_some_and(|p| p.rsplit("::").next() == Some("push_roots"))
             {
@@ -14426,19 +14289,12 @@ mod tests {
     fn type_struct(def_id: u64, name: &[&str]) -> Value {
         json!({
             "def_id": def_id,
-            "item_meta": {
-                "name": name.iter().map(|s| json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
-            "kind": {"Struct": []}
+            "item_meta": mir_json::item_meta(
+                span(),
+                name.iter().map(|s| json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+                true,
+            ),
+            "kind": {"Struct": []},
         })
     }
 
@@ -14468,17 +14324,7 @@ mod tests {
     }
 
     fn gcref_opaque_adt() -> Value {
-        json!({
-            "Adt": {
-                "id": 1,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}})
     }
 
     fn gcref_ptr_ty() -> Value {
@@ -14486,31 +14332,11 @@ mod tests {
     }
 
     fn gcref_wrapper_adt() -> Value {
-        json!({
-            "Adt": {
-                "id": 2,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": 2, "generics": mir_json::no_generics()}})
     }
 
     fn rooted_items_adt() -> Value {
-        json!({
-            "Adt": {
-                "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}})
     }
 
     fn rooted_items_ref() -> Value {
@@ -14546,13 +14372,13 @@ mod tests {
     }
 
     fn call_term(fun: u64, args: Vec<Value>, dest: Value, target: u64, on_unwind: u64) -> Value {
-        json!({"Call": {
-            "call": {
-                "func": {"Regular": {"kind": {"Fun": fun}, "generics": {}}},
-                "args": args}, "dest": dest,
-            "target": target,
-            "on_unwind": on_unwind
-        }})
+        mir_json::call(
+            mir_json::fun(&fun, json!({})),
+            &args,
+            &dest,
+            &target,
+            &on_unwind,
+        )
     }
 
     fn drop_term(local: u64, ty: &Value, target: u64, on_unwind: u64) -> Value {
@@ -15341,7 +15167,6 @@ mod tests {
     }
 
     fn returned_owned_scope_body() -> Unstructured {
-        let copy = |i| json!({"Read": place(i)});
         body_of(
             5,
             vec![
@@ -15780,17 +15605,7 @@ mod tests {
     }
 
     fn guard_adt() -> Value {
-        json!({
-            "Adt": {
-                "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        })
+        json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}})
     }
 
     fn guard_ref() -> Value {
@@ -15874,13 +15689,7 @@ mod tests {
         let wrap = gcref_wrapper_adt();
         let adt_kind = |id: u64| {
             json!({
-                "Adt": [
-                    {"builtin": null, "generics": {
-                        "const_generics": [], "regions": [], "trait_refs": [], "types": []
-                    }, "id": id},
-                    0,
-                    null
-                ]
+                "Adt": [{"builtin": null, "generics": mir_json::no_generics(), "id": id}, 0, null],
             })
         };
         json!({
@@ -16182,7 +15991,6 @@ mod tests {
     /// `slot_from_cached` plus a merge copy plus `slot_top_ref` of only
     /// the handle: no proven saved root at depth 0.
     fn cached_slot_reload_body() -> Value {
-        let copy = |i| json!({"Read": place(i)});
         two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16261,7 +16069,6 @@ mod tests {
     /// returned root (`inline.py` `BaseInliner.rewire_returnblock`).
     #[test]
     fn look_through_refuses_reload_wrapper_that_does_not_return_the_root() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16304,7 +16111,6 @@ mod tests {
     /// A handle passed to such a call is reported with the call path.
     #[test]
     fn erase_refuses_unclassified_handle_escape_with_call_path() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(2)], 3, 1)),
@@ -16340,7 +16146,6 @@ mod tests {
     /// naming the wrapper.
     #[test]
     fn erase_looks_through_wrapper_that_reloads_the_held_frame() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = two_arg_body(
             vec![bb(call_fun(2, vec![copy(1)], 0, 1)), bb(json!("Return"))],
             3,
@@ -16386,7 +16191,6 @@ mod tests {
     /// callee in the same body does not refuse the erase.
     #[test]
     fn erase_cached_slot_with_stack_sensitive_callee() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(2)], 3, 1)),
@@ -16437,7 +16241,6 @@ mod tests {
     /// callee is not an escape of the handle.
     #[test]
     fn erase_reloaded_frame_may_flow_to_an_unclassified_callee() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(2)], 3, 1)),
@@ -16485,7 +16288,6 @@ mod tests {
     /// the same way: the dest answers the held frame.
     #[test]
     fn erase_looks_through_a_reload_of_the_held_frame() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16531,7 +16333,6 @@ mod tests {
     /// reloaded frame, not the handle. Look through it the same way.
     #[test]
     fn erase_looks_through_a_reload_of_the_reloaded_frame() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16599,7 +16400,6 @@ mod tests {
     /// the wrapper Call stays (`ExtEnterLeaveMarker` methods).
     #[test]
     fn erase_does_not_look_through_reload_beside_unmodeled() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16688,7 +16488,6 @@ mod tests {
     /// rewinds. `push_roots` / `pop_roots` never appear in jitcode.
     #[test]
     fn erase_push_index_get_close_erases_bracket() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16731,7 +16530,6 @@ mod tests {
     /// bracket for this pass.
     #[test]
     fn erase_frame_anchor_push_get_close_erases_bracket() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16774,7 +16572,6 @@ mod tests {
     /// The caller is rewritten without naming the wrapper.
     #[test]
     fn erase_looks_through_wrapper_that_pushes_a_slot() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16834,7 +16631,6 @@ mod tests {
     /// the argument. A wrapper around it is the same leaf.
     #[test]
     fn erase_identity_copies_the_argument() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16906,7 +16702,6 @@ mod tests {
     /// The two families do not share a slot-index model.
     #[test]
     fn erase_identity_when_a_sibling_bracket_is_unmodeled() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16979,7 +16774,6 @@ mod tests {
     /// proven saved slot (`shadowcolor.py` `postprocess_double_check`).
     #[test]
     fn erase_refuses_independent_reload_top() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = json!({
             "span": span(),
             "locals": {
@@ -17019,7 +16813,6 @@ mod tests {
     /// free-fn leaf. A body that only calls it keeps the call.
     #[test]
     fn erase_does_not_classify_slot_handle_method_push() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1), copy(2)], 3, 1)),

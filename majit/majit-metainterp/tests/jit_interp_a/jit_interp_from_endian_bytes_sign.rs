@@ -191,23 +191,31 @@ fn the_compiled_tier_decodes_what_rust_decodes() {
     );
 }
 
-/// Guard the guard: an arm that refused to lower would run natively and agree
-/// with the untraced tier for the wrong reason.
-#[test]
-fn every_decoder_arm_lowers() {
+fn assert_interp_arms_lower(name: &str, interp: &str, warm: &dyn Fn(u32)) {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-    let _ = run(3);
+    warm(3);
     let mut arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
         .into_iter()
-        .filter(|entry| entry.interp == "EndianState")
+        .filter(|entry| entry.interp == interp)
         .map(|entry| entry.arm.to_string())
         .collect();
     arms.sort();
     assert!(
         arms.is_empty(),
-        "a degraded arm executes natively, so the tier comparison above would \
-         pass without lowering anything; recorded={arms:?}",
+        "{name}: a degraded arm executes natively; recorded={arms:?}"
     );
+}
+
+/// Guard the guard: an arm that refused to lower would run natively and agree
+/// with the untraced tier for the wrong reason.
+#[test]
+fn decoder_arms_lower() {
+    assert_interp_arms_lower("endian", "EndianState", &|threshold| {
+        run(threshold);
+    });
+    assert_interp_arms_lower("uint_as_float", "UintAsFloatState", &|threshold| {
+        uint_as_float::run(threshold);
+    });
 }
 
 /// P1: `u64::from_le_bytes(..) as f64` must take the unsigned int-to-float
@@ -316,12 +324,12 @@ mod uint_as_float {
         ]
     }
 
-    struct Run {
+    pub(super) struct Run {
         decoded: i64,
         loops_compiled: usize,
     }
 
-    fn run(threshold: u32) -> Run {
+    pub(super) fn run(threshold: u32) -> Run {
         let _serialized = RUN_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -358,24 +366,6 @@ mod uint_as_float {
             compiled.decoded, untraced.decoded,
             "the compiled tier decoded {} where Rust decodes {}",
             compiled.decoded, untraced.decoded,
-        );
-    }
-
-    #[test]
-    fn the_uint_as_float_decoder_arm_lowers() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let _ = run(3);
-        let mut arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
-            .into_iter()
-            .filter(|entry| entry.interp == "UintAsFloatState")
-            .map(|entry| entry.arm.to_string())
-            .collect();
-        arms.sort();
-        assert!(
-            arms.is_empty(),
-            "a degraded arm executes natively, so the tier comparison above would \
-             pass without lowering anything; recorded={arms:?}",
         );
     }
 }

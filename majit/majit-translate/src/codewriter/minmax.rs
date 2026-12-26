@@ -238,14 +238,7 @@ mod tests {
         SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: segments.iter().map(|s| (*s).to_string()).collect(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(segments.iter().map(|s| (*s).to_string())),
                 args: crate::model::call_args((0..nargs).map(|_| Variable::new())),
                 result_ty: ValueType::Int,
             },
@@ -395,14 +388,7 @@ mod tests {
         let call = SpaceOperation {
             result: Some(Variable::new()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![first.last_segment().unwrap().to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(vec![first.last_segment().unwrap().to_string()]),
                 args: crate::model::call_args(vec![Variable::new(), Variable::new()]),
                 result_ty: ValueType::Int,
             },

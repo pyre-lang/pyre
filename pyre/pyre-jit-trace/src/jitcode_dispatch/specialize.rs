@@ -7262,20 +7262,6 @@ fn descend_named_cell_helper<Sym: WalkSym>(
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
             return Ok(None);
         }
-        Err(error @ DispatchError::SubWalkSuspended { .. }) => {
-            if abort_blackhole_latched() {
-                return Err(error);
-            }
-            super::inline_call::drop_unpublished_pending_subwalk::<Sym>(ctx.session);
-            if fbw_debug_abort_enabled() {
-                eprintln!(
-                    "[decline-why] {}-ERR pc={op_pc} error=SubWalkSuspended",
-                    descent.decline_tag
-                );
-            }
-            ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            return Ok(None);
-        }
         Ok(pair) => pair,
         Err(error) => {
             if fbw_debug_abort_enabled() {
@@ -16432,49 +16418,6 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         apply_pending_helper_consume(ctx, pending)?;
     }
     Ok(())
-}
-
-/// Whether the ops recorded since `start` put a guard after a store.
-///
-/// A sub-walk that gets no callee frame resumes its guards at the caller's CALL
-/// boundary, so a failure re-executes the whole call. That is sound only while
-/// every guard precedes the body's first store: past one, the resumed call
-/// re-applies an effect the body already recorded.
-///
-/// This reads the recorded IR only. A `setfield` here says the walk *recorded*
-/// a store, not that one reached the heap — `setfield_gc_via_heapcache` writes
-/// through only for boxes the walk itself allocated — so a caller that wants to
-/// decline on the answer still owes its own proof that nothing observable has
-/// been applied yet.
-///
-/// A `start` past the end means the trace was cut below the capture point, so
-/// the window this answers about is gone; report the guard rather than read an
-/// empty one as "sound".
-pub(crate) fn subwalk_guard_follows_store(
-    trace_ctx: &TraceCtx,
-    start: majit_metainterp::recorder::TracePosition,
-) -> bool {
-    // Byte-mode `_pos` is the opencoder cursor, not an `ops` index.
-    // `opcode_at` reads `FrontendSlot` without materializing `Rc<Op>`.
-    // The window is that recorded-op sequence (`opcode_at_len`), not
-    // `num_ops()` (`History.length`), which counts dead failarg holes
-    // and is the trace-length limit.
-    let start_i = start.tree_loop_op_index(trace_ctx.num_inputargs());
-    let end = trace_ctx.opcode_at_len();
-    if start_i > end {
-        return true;
-    }
-    let mut stored = false;
-    for i in start_i..end {
-        let Some(opcode) = trace_ctx.opcode_at(i) else {
-            return true;
-        };
-        if opcode.is_guard() && stored {
-            return true;
-        }
-        stored |= opcode.is_setfield() || opcode.is_setarrayitem() || opcode.is_setinteriorfield();
-    }
-    false
 }
 
 /// LIST_APPEND-opcode form of the #171 orthodox list-append fold (comprehension

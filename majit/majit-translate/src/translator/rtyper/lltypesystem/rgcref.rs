@@ -437,6 +437,7 @@ fn build_gcref_wrapper_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::initialized_rtyper;
     use std::collections::hash_map::DefaultHasher;
 
     use crate::annotator::annrpython::RPythonAnnotator;
@@ -477,9 +478,7 @@ mod tests {
 
     #[test]
     fn dummy_value_builder_gcref_casts_base_instance_dummy_and_caches_under_gcref() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
+        let (_ann, rtyper) = initialized_rtyper();
         let builder = DummyValueBuilderGCRef::new(&rtyper);
 
         let v1 = builder.ll_dummy_value(&rtyper).expect("gcref dummy value");
@@ -492,9 +491,7 @@ mod tests {
 
     #[test]
     fn externalvsinternal_gcref_true_wraps_gc_pointer_repr() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
+        let (_ann, rtyper) = initialized_rtyper();
         let item = getinstancerepr(&rtyper, None, Flavor::Gc).unwrap() as Arc<dyn Repr>;
 
         let (external, internal) =
@@ -510,9 +507,7 @@ mod tests {
 
     #[test]
     fn pair_repr_gcref_emits_cast_opaque_ptr() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
+        let (_ann, rtyper) = initialized_rtyper();
         let base = getinstancerepr(&rtyper, None, Flavor::Gc).unwrap() as Arc<dyn Repr>;
         let gcref = GCRefRepr::make(base.clone(), &rtyper.gcrefreprcache) as Arc<dyn Repr>;
         let var = Variable::named("p");

@@ -425,7 +425,7 @@ mod one_array_dead_scalar {
     use super::{AtomicU32, Bytecode, OP_ACC, OP_INC, OP_JUMP_BACK, OP_RETURN, Ordering};
     use majit_metainterp::virt_array::VirtArray;
 
-    static COMPILES: AtomicU32 = AtomicU32::new(0);
+    pub(super) static COMPILES: AtomicU32 = AtomicU32::new(0);
 
     struct OneArrayDeadScalar {
         iregs: VirtArray<i64>,
@@ -442,7 +442,7 @@ mod one_array_dead_scalar {
         },
     )]
     #[allow(unused_assignments, unused_variables)]
-    fn mainloop(program: &Bytecode, limit: i64, threshold: u32) -> i64 {
+    pub(super) fn mainloop(program: &Bytecode, limit: i64, threshold: u32) -> i64 {
         let mut driver: majit_metainterp::JitDriver<OneArrayDeadScalar> =
             majit_metainterp::JitDriver::new(threshold);
         driver.set_on_compile_loop(|_gk, _b, _a, _opcodes| {
@@ -489,27 +489,6 @@ mod one_array_dead_scalar {
         }
         state.ret
     }
-
-    #[test]
-    fn one_virt_array_with_one_loop_dead_scalar_compiles_the_hot_loop() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let program = super::count_program();
-        let limit = 50i64;
-        COMPILES.store(0, Ordering::Relaxed);
-
-        let got = mainloop(&program, limit, 3);
-
-        assert_eq!(
-            got,
-            super::expected(limit),
-            "scalar carried the wrong result out"
-        );
-        assert!(
-            COMPILES.load(Ordering::Relaxed) >= 1,
-            "one virt array beside ONE loop-dead scalar did not compile"
-        );
-    }
 }
 
 /// PREDICTION (b): TWO virt arrays, and the only scalar is reassigned on every
@@ -520,7 +499,7 @@ mod two_arrays_live_scalar {
     use super::{AtomicU32, Bytecode, OP_ACC, OP_INC, OP_JUMP_BACK, OP_RETURN, Ordering};
     use majit_metainterp::virt_array::VirtArray;
 
-    static COMPILES: AtomicU32 = AtomicU32::new(0);
+    pub(super) static COMPILES: AtomicU32 = AtomicU32::new(0);
 
     struct TwoArraysLiveScalar {
         acc: i64,
@@ -539,7 +518,7 @@ mod two_arrays_live_scalar {
         },
     )]
     #[allow(unused_assignments, unused_variables)]
-    fn mainloop(program: &Bytecode, limit: i64, threshold: u32) -> i64 {
+    pub(super) fn mainloop(program: &Bytecode, limit: i64, threshold: u32) -> i64 {
         let mut driver: majit_metainterp::JitDriver<TwoArraysLiveScalar> =
             majit_metainterp::JitDriver::new(threshold);
         driver.set_on_compile_loop(|_gk, _b, _a, _opcodes| {
@@ -584,25 +563,33 @@ mod two_arrays_live_scalar {
         }
         state.iregs[0]
     }
+}
 
-    #[test]
-    fn two_virt_arrays_with_a_loop_live_scalar_compile_the_hot_loop() {
-        let _gil =
-            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
-        let program = super::count_program();
-        let limit = 50i64;
-        COMPILES.store(0, Ordering::Relaxed);
+fn assert_one_scalar_compiles(
+    name: &str,
+    run: fn(&Bytecode, i64, u32) -> i64,
+    compiles: &AtomicU32,
+) {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let program = count_program();
+    let limit = 50i64;
+    compiles.store(0, Ordering::Relaxed);
+    let got = run(&program, limit, 3);
+    assert_eq!(got, expected(limit), "{name}");
+    assert!(compiles.load(Ordering::Relaxed) >= 1, "{name}");
+}
 
-        let got = mainloop(&program, limit, 3);
-
-        assert_eq!(
-            got,
-            super::expected(limit),
-            "two-array machine answered wrong"
-        );
-        assert!(
-            COMPILES.load(Ordering::Relaxed) >= 1,
-            "two virt arrays beside ONE loop-live scalar did not compile"
-        );
-    }
+/// One scalar beside virt arrays compiles the hot loop.
+#[test]
+fn one_scalar_beside_virt_arrays_compiles_the_hot_loop() {
+    assert_one_scalar_compiles(
+        "dead_scalar",
+        one_array_dead_scalar::mainloop,
+        &one_array_dead_scalar::COMPILES,
+    );
+    assert_one_scalar_compiles(
+        "live_scalar",
+        two_arrays_live_scalar::mainloop,
+        &two_arrays_live_scalar::COMPILES,
+    );
 }

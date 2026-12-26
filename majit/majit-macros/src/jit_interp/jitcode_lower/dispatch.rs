@@ -312,15 +312,22 @@ mod collect_arm_caller_locals_tests {
         assert_eq!(collected, vec!["pc".to_string(), "program".to_string()]);
     }
 
+    /// Skips field members and unbound idents; a repeated ident is collected once.
     #[test]
-    fn skips_field_member_idents() {
-        let bindings = parent_bindings(&[("state", BindingKind::Ref, 0)]);
-        let body = arm_body("{ state.selected }");
-        let pat = wildcard_pat();
-        let collected = names(&collect_arm_caller_locals(&body, &pat, &bindings));
-        // `selected` is a field name, not a parent binding — only
-        // `state` should be picked up (and it IS in parent_bindings).
-        assert_eq!(collected, vec!["state".to_string()]);
+    fn collect_arm_caller_locals_keeps_only_parent_bindings() {
+        let r = BindingKind::Ref;
+        let i = BindingKind::Int;
+        for (name, ident, kind, src, expected) in [
+            ("field", "state", r, "{ state.selected }", "state"), // `selected` is a field
+            ("dedupe", "pc", i, "{ pc + pc + pc }", "pc"),
+            ("unbound", "pc", i, "{ x + y + pc }", "pc"), // `x` and `y` are not parent bindings
+        ] {
+            let bindings = parent_bindings(&[(ident, kind, 0)]);
+            let body = arm_body(src);
+            let pat = wildcard_pat();
+            let collected = names(&collect_arm_caller_locals(&body, &pat, &bindings));
+            assert_eq!(collected, vec![expected.to_string()], "{name}");
+        }
     }
 
     #[test]
@@ -364,25 +371,6 @@ mod collect_arm_caller_locals_tests {
         let mut collected = names(&collect_arm_caller_locals(&body, &pat, &bindings));
         collected.sort();
         assert_eq!(collected, vec!["pc".to_string(), "program".to_string()]);
-    }
-
-    #[test]
-    fn dedupes_repeated_idents() {
-        let bindings = parent_bindings(&[("pc", BindingKind::Int, 0)]);
-        let body = arm_body("{ pc + pc + pc }");
-        let pat = wildcard_pat();
-        let collected = names(&collect_arm_caller_locals(&body, &pat, &bindings));
-        assert_eq!(collected, vec!["pc".to_string()]);
-    }
-
-    #[test]
-    fn skips_idents_not_in_parent_bindings() {
-        let bindings = parent_bindings(&[("pc", BindingKind::Int, 0)]);
-        let body = arm_body("{ x + y + pc }");
-        let pat = wildcard_pat();
-        // `x` and `y` are not parent bindings — only `pc` is collected.
-        let collected = names(&collect_arm_caller_locals(&body, &pat, &bindings));
-        assert_eq!(collected, vec!["pc".to_string()]);
     }
 
     #[test]

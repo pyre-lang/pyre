@@ -914,6 +914,7 @@ fn borrowed_segments(segments: &[String]) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::mir_json;
     use std::collections::{HashMap, HashSet};
 
     use super::*;
@@ -923,6 +924,28 @@ mod tests {
     };
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
+
+    fn span() -> serde_json::Value {
+        serde_json::json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}})
+    }
+
+    fn meta(path: &[&str], local: bool) -> serde_json::Value {
+        mir_json::item_meta(
+            &span(),
+            path.iter()
+                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                .collect::<Vec<_>>(),
+            local,
+        )
+    }
+
+    fn local(index: u64, name: Option<&str>, ty: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"index": index, "name": name, "span": span(), "ty": ty})
+    }
+
+    fn place(id: u64, ty: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"kind": {"Local": id}, "ty": ty})
+    }
 
     #[test]
     fn with_crates_ids_keep_registration_index_across_dead_weak() {
@@ -2679,85 +2702,53 @@ mod tests {
     fn id_defining_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_x = json!({
             "kind": {"Projection": [place(1, &shared), "Deref"]},
             "ty": scalar_ty.clone()
         });
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "id"], true),
                     "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": scalar_ty.clone()},
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [local(0, None, &scalar_ty), local(1, Some("x"), &shared)]
-                        },
-                        "body": [{
-                            "statements": [{
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        json!([local(0, None, &scalar_ty), local(1, Some("x"), &shared)]),
+                        json!([mir_json::block(
+                            &span,
+                            json!([{
                                 "span": span,
                                 "kind": {"Assign": [
                                     place(0, &scalar_ty),
                                     {"Use": [{"Read": deref_x}, "No"]}
                                 ]}
-                            }],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                            }]),
+                            "Return",
+                        )]),
+                    ),
                 }],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn id_caller_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
         let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_p = json!({
             "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
             "ty": scalar_ty.clone()
         });
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
@@ -2769,19 +2760,18 @@ mod tests {
                         "def_id": 1,
                         "item_meta": meta(&["caller", "use_id"], true),
                         "signature": {"is_unsafe": true, "inputs": [ptr_ty.clone()], "output": scalar_ty.clone()},
-                        "body": {"Unstructured": {
-                            "span": span,
-                            "locals": {
-                                "arg_count": 1,
-                                "locals": [
+                        "body": mir_json::unstructured(
+                            &span,
+                            1,
+                            json!([
                                     local(0, None, &scalar_ty),
                                     local(1, Some("p"), &ptr_ty),
                                     local(2, Some("q"), &shared)
-                                ]
-                            },
-                            "body": [
-                                {
-                                    "statements": [{
+                                ]),
+                            json!([
+                                mir_json::block(
+                                    &span,
+                                    json!([{
                                         "span": span,
                                         "kind": {"Assign": [
                                             place(2, &shared),
@@ -2791,39 +2781,24 @@ mod tests {
                                                 "ptr_metadata": null
                                             }}
                                         ]}
-                                    }],
-                                    "kind": "Regular",
-                                    "terminator": {"span": span, "kind": {"Call": {
-                                        "call": {
-                                            "func": {"Regular": {
-                                                "kind": {"Fun": 0},
-                                                "generics": {
-                                                    "regions": [],
-                                                    "types": [],
-                                                    "const_generics": [],
-                                                    "trait_refs": []
-                                                }
-                                            }},
-                                            "args": [{"Read": place(2, &shared)}]
-                                        },
-                                        "dest": place(0, &scalar_ty),
-                                        "target": 2,
-                                        "on_unwind": 1
-                                    }}}
-                                },
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                            ]
-                        }}
-                    }
+                                    }]),
+                                    mir_json::call(
+                                        mir_json::fun(0, mir_json::no_generics()),
+                                        json!([{"Read": place(2, &shared)}]),
+                                        place(0, &scalar_ty),
+                                        2,
+                                        1,
+                                    ),
+                                ),
+                                mir_json::block(&span, json!([]), "UnwindResume"),
+                                mir_json::block(&span, json!([]), "Return"),
+                            ]),
+                        ),
+                    },
                 ],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -2838,18 +2813,7 @@ mod tests {
     ) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let global_decls = if look_inside {
             json!([])
         } else {
@@ -2861,41 +2825,34 @@ mod tests {
                 "value": [{"Bool": false}, {"Scalar": "Bool"}]
             }])
         };
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "id"], true),
                     "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": shared.clone()},
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [local(0, None, &shared), local(1, Some("x"), &shared)]
-                        },
-                        "body": [{
-                            "statements": [{
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        json!([local(0, None, &shared), local(1, Some("x"), &shared)]),
+                        json!([mir_json::block(
+                            &span,
+                            json!([{
                                 "span": span,
                                 "kind": {"Assign": [
                                     place(0, &shared),
                                     {"Use": [{"Read": place(1, &shared)}, "No"]}
                                 ]}
-                            }],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                            }]),
+                            "Return",
+                        )]),
+                    ),
                 }],
                 "global_decls": global_decls,
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -2905,28 +2862,15 @@ mod tests {
     fn id_identity_caller_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
         let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_p = json!({
             "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
             "ty": scalar_ty.clone()
         });
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
@@ -2938,19 +2882,18 @@ mod tests {
                         "def_id": 1,
                         "item_meta": meta(&["caller", "use_id"], true),
                         "signature": {"is_unsafe": true, "inputs": [ptr_ty.clone()], "output": shared.clone()},
-                        "body": {"Unstructured": {
-                            "span": span,
-                            "locals": {
-                                "arg_count": 1,
-                                "locals": [
+                        "body": mir_json::unstructured(
+                            &span,
+                            1,
+                            json!([
                                     local(0, None, &shared),
                                     local(1, Some("p"), &ptr_ty),
                                     local(2, Some("q"), &shared)
-                                ]
-                            },
-                            "body": [
-                                {
-                                    "statements": [{
+                                ]),
+                            json!([
+                                mir_json::block(
+                                    &span,
+                                    json!([{
                                         "span": span,
                                         "kind": {"Assign": [
                                             place(2, &shared),
@@ -2960,39 +2903,24 @@ mod tests {
                                                 "ptr_metadata": null
                                             }}
                                         ]}
-                                    }],
-                                    "kind": "Regular",
-                                    "terminator": {"span": span, "kind": {"Call": {
-                                        "call": {
-                                            "func": {"Regular": {
-                                                "kind": {"Fun": 0},
-                                                "generics": {
-                                                    "regions": [],
-                                                    "types": [],
-                                                    "const_generics": [],
-                                                    "trait_refs": []
-                                                }
-                                            }},
-                                            "args": [{"Read": place(2, &shared)}]
-                                        },
-                                        "dest": place(0, &shared),
-                                        "target": 2,
-                                        "on_unwind": 1
-                                    }}}
-                                },
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                            ]
-                        }}
-                    }
+                                    }]),
+                                    mir_json::call(
+                                        mir_json::fun(0, mir_json::no_generics()),
+                                        json!([{"Read": place(2, &shared)}]),
+                                        place(0, &shared),
+                                        2,
+                                        1,
+                                    ),
+                                ),
+                                mir_json::block(&span, json!([]), "UnwindResume"),
+                                mir_json::block(&span, json!([]), "Return"),
+                            ]),
+                        ),
+                    },
                 ],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3000,21 +2928,10 @@ mod tests {
     fn field_mut_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let obj_ty = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let obj_ty = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let mut_obj = json!({"Ref": [null, obj_ty.clone(), "Mut"]});
         let mut_i64 = json!({"Ref": [null, i64_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let field_f = json!({
             "kind": {
                 "Projection": [
@@ -3027,23 +2944,20 @@ mod tests {
             },
             "ty": i64_ty.clone()
         });
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "field_mut"], true),
                     "signature": {"is_unsafe": true, "inputs": [mut_obj.clone()], "output": mut_i64.clone()},
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [local(0, None, &mut_i64), local(1, Some("o"), &mut_obj)]
-                        },
-                        "body": [{
-                            "statements": [{
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        json!([local(0, None, &mut_i64), local(1, Some("o"), &mut_obj)]),
+                        json!([mir_json::block(
+                            &span,
+                            json!([{
                                 "span": span,
                                 "kind": {"Assign": [
                                     place(0, &mut_i64),
@@ -3053,13 +2967,11 @@ mod tests {
                                         "ptr_metadata": null
                                     }}
                                 ]}
-                            }],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                            }]),
+                            "Return",
+                        )]),
+                    ),
                 }],
-                "global_decls": [],
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "Obj"], true),
@@ -3074,11 +2986,9 @@ mod tests {
                         }
                     }]
                 }],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3089,24 +2999,11 @@ mod tests {
     fn field_mut_caller_absent_obj_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let mut_i64 = json!({"Ref": [null, i64_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
@@ -3118,43 +3015,31 @@ mod tests {
                         "def_id": 1,
                         "item_meta": meta(&["caller", "use_field"], true),
                         "signature": {"is_unsafe": true, "inputs": [i64_ty.clone()], "output": mut_i64.clone()},
-                        "body": {"Unstructured": {
-                            "span": span,
-                            "locals": {
-                                "arg_count": 1,
-                                "locals": [local(0, None, &mut_i64), local(1, Some("x"), &i64_ty)]
-                            },
-                            "body": [
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                    "call": {
-                                        "func": {"Regular": {
-                                            "kind": {"Fun": 0},
-                                            "generics": {
-                                                "regions": [],
-                                                "types": [],
-                                                "const_generics": [],
-                                                "trait_refs": []
-                                            }
-                                        }},
-                                        "args": [{"Read": place(1, &i64_ty)}]
-                                    },
-                                    "dest": place(0, &mut_i64),
-                                    "target": 2,
-                                    "on_unwind": 1
-                                }}}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                            ]
-                        }}
-                    }
+                        "body": mir_json::unstructured(
+                            &span,
+                            1,
+                            json!([local(0, None, &mut_i64), local(1, Some("x"), &i64_ty)]),
+                            json!([
+                                mir_json::block(
+                                    &span,
+                                    json!([]),
+                                    mir_json::call(
+                                        mir_json::fun(0, mir_json::no_generics()),
+                                        json!([{"Read": place(1, &i64_ty)}]),
+                                        place(0, &mut_i64),
+                                        2,
+                                        1,
+                                    ),
+                                ),
+                                mir_json::block(&span, json!([]), "UnwindResume"),
+                                mir_json::block(&span, json!([]), "Return"),
+                            ]),
+                        ),
+                    },
                 ],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3165,18 +3050,7 @@ mod tests {
     fn cast_defining_json_for_look_inside(look_inside: bool) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let global_decls = if look_inside {
             json!([])
         } else {
@@ -3188,39 +3062,35 @@ mod tests {
                 "value": [{"Bool": false}, {"Scalar": "Bool"}]
             }])
         };
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "cast"], true),
-                    "signature": {"is_unsafe": false, "inputs": [tvar], "output": tvar},
+                    "signature": mir_json::signature(json!([tvar]), &tvar),
                     "generics": {
                         "regions": [],
                         "types": [{"index": 0, "name": "T"}],
                         "const_generics": [],
                         "trait_clauses": []
                     },
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [local(0, None, &tvar), local(1, Some("v"), &tvar)]
-                        },
-                        "body": [{
-                            "statements": [{
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        json!([local(0, None, &tvar), local(1, Some("v"), &tvar)]),
+                        json!([mir_json::block(
+                            &span,
+                            json!([{
                                 "span": span,
                                 "kind": {"Assign": [
                                     place(0, &tvar),
                                     {"Use": [{"Read": place(1, &tvar)}, "Yes"]}
                                 ]}
-                            }],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                            }]),
+                            "Return",
+                        )]),
+                    ),
                 }],
                 "global_decls": global_decls,
                 "type_decls": [{
@@ -3229,83 +3099,67 @@ mod tests {
                     "kind": "Opaque",
                     "src": "Normal"
                 }],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn cast_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let string_ty = json!({"Adt": {"id": 1, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let string_ty = json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_cast = |id: u64, name: &str, ty: &serde_json::Value| {
             json!({
                 "def_id": id,
                 "item_meta": meta(&["caller", name], true),
-                "signature": {"is_unsafe": false, "inputs": [ty], "output": ty},
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {
-                        "arg_count": 1,
-                        "locals": [local(0, None, ty), local(1, Some("v"), ty)]
-                    },
-                    "body": [
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                            "call": {
-                                "func": {"Regular": {
-                                    "kind": {"Fun": 0},
-                                    "generics": {"regions": [], "types": [ty], "const_generics": [], "trait_refs": []}
-                                }},
-                                "args": [{"Read": place(1, ty)}]
-                            },
-                            "dest": place(0, ty),
-                            "target": 2,
-                            "on_unwind": 1
-                        }}}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                    ]
-                }}
+                "signature": mir_json::signature(json!([ty]), &ty),
+                "body": mir_json::unstructured(
+                    &span,
+                    1,
+                    json!([local(0, None, ty), local(1, Some("v"), ty)]),
+                    json!([
+                        mir_json::block(
+                            &span,
+                            json!([]),
+                            mir_json::call(
+                                mir_json::fun(
+                                    0,
+                                    json!({"regions": [], "types": [ty], "const_generics": [], "trait_refs": []}),
+                                ),
+                                json!([{"Read": place(1, ty)}]),
+                                place(0, ty),
+                                2,
+                                1,
+                            ),
+                        ),
+                        mir_json::block(&span, json!([]), "UnwindResume"),
+                        mir_json::block(&span, json!([]), "Return"),
+                    ]),
+                ),
             })
         };
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "cast"], false),
-                        "signature": {"is_unsafe": false, "inputs": [tvar], "output": tvar},
+                        "signature": mir_json::signature(json!([tvar]), &tvar),
                         "generics": {
                             "regions": [],
                             "types": [{"index": 0, "name": "T"}],
                             "const_generics": [],
                             "trait_clauses": []
                         },
-                        "body": "Opaque"
+                        "body": "Opaque",
                     },
                     call_cast(1, "use_i64", &i64_ty),
-                    call_cast(2, "use_string", &string_ty)
+                    call_cast(2, "use_string", &string_ty),
                 ],
-                "global_decls": [],
                 "type_decls": [
                     null,
                     {
@@ -3315,56 +3169,36 @@ mod tests {
                         "src": "Normal"
                     }
                 ],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn alloc_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "alloc"], true),
-                    "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_t.clone()},
+                    "signature": mir_json::signature(json!([]), star_mut_t.clone()),
                     "generics": {
                         "regions": [],
                         "types": [{"index": 0, "name": "T"}],
                         "const_generics": [],
                         "trait_clauses": []
                     },
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 0,
-                            "locals": [local(0, None, &star_mut_t)]
-                        },
-                        "body": [{
-                            "statements": [],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                    "body": mir_json::unstructured(
+                        &span,
+                        0,
+                        json!([local(0, None, &star_mut_t)]),
+                        json!([mir_json::block(&span, json!([]), "Return")]),
+                    ),
                 }],
                 "global_decls": [{
                     "def_id": 0,
@@ -3379,91 +3213,73 @@ mod tests {
                     "kind": "Opaque",
                     "src": "Normal"
                 }],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn alloc_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
-        let item_ty = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let item_ty = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let star_mut_item = json!({"RawPtr": [item_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "alloc"], false),
-                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_t.clone()},
+                        "signature": mir_json::signature(json!([]), star_mut_t.clone()),
                         "generics": {
                             "regions": [],
                             "types": [{"index": 0, "name": "T"}],
                             "const_generics": [],
                             "trait_clauses": []
                         },
-                        "body": "Opaque"
+                        "body": "Opaque",
                     },
                     {
                         "def_id": 1,
                         "item_meta": meta(&["caller", "use_item"], true),
-                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_item.clone()},
-                        "body": {"Unstructured": {
-                            "span": span,
-                            "locals": {
-                                "arg_count": 0,
-                                "locals": [local(0, None, &star_mut_item)]
-                            },
-                            "body": [
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                    "call": {
-                                        "func": {"Regular": {
-                                            "kind": {"Fun": 0},
-                                            "generics": {"regions": [], "types": [item_ty], "const_generics": [], "trait_refs": []}
-                                        }},
-                                        "args": []
-                                    },
-                                    "dest": place(0, &star_mut_item),
-                                    "target": 2,
-                                    "on_unwind": 1
-                                }}}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                            ]
-                        }}
-                    }
+                        "signature": mir_json::signature(json!([]), star_mut_item.clone()),
+                        "body": mir_json::unstructured(
+                            &span,
+                            0,
+                            json!([local(0, None, &star_mut_item)]),
+                            json!([
+                                mir_json::block(
+                                    &span,
+                                    json!([]),
+                                    mir_json::call(
+                                        mir_json::fun(
+                                            0,
+                                            json!({"regions": [], "types": [item_ty], "const_generics": [], "trait_refs": []}),
+                                        ),
+                                        json!([]),
+                                        place(0, &star_mut_item),
+                                        2,
+                                        1,
+                                    ),
+                                ),
+                                mir_json::block(&span, json!([]), "UnwindResume"),
+                                mir_json::block(&span, json!([]), "Return"),
+                            ]),
+                        ),
+                    },
                 ],
-                "global_decls": [],
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "Item"], false),
                     "kind": "Opaque",
                     "src": "Normal"
                 }],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3474,80 +3290,64 @@ mod tests {
     fn alloc_caller_local_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
-        let local_ty = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let local_ty = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let star_mut_local = json!({"RawPtr": [local_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "alloc"], false),
-                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_t.clone()},
+                        "signature": mir_json::signature(json!([]), star_mut_t.clone()),
                         "generics": {
                             "regions": [],
                             "types": [{"index": 0, "name": "T"}],
                             "const_generics": [],
                             "trait_clauses": []
                         },
-                        "body": "Opaque"
+                        "body": "Opaque",
                     },
                     {
                         "def_id": 1,
                         "item_meta": meta(&["caller", "use_local"], true),
-                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_local.clone()},
-                        "body": {"Unstructured": {
-                            "span": span,
-                            "locals": {
-                                "arg_count": 0,
-                                "locals": [local(0, None, &star_mut_local)]
-                            },
-                            "body": [
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                    "call": {
-                                        "func": {"Regular": {
-                                            "kind": {"Fun": 0},
-                                            "generics": {"regions": [], "types": [local_ty], "const_generics": [], "trait_refs": []}
-                                        }},
-                                        "args": []
-                                    },
-                                    "dest": place(0, &star_mut_local),
-                                    "target": 2,
-                                    "on_unwind": 1
-                                }}}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                            ]
-                        }}
-                    }
+                        "signature": mir_json::signature(json!([]), star_mut_local.clone()),
+                        "body": mir_json::unstructured(
+                            &span,
+                            0,
+                            json!([local(0, None, &star_mut_local)]),
+                            json!([
+                                mir_json::block(
+                                    &span,
+                                    json!([]),
+                                    mir_json::call(
+                                        mir_json::fun(
+                                            0,
+                                            json!({"regions": [], "types": [local_ty], "const_generics": [], "trait_refs": []}),
+                                        ),
+                                        json!([]),
+                                        place(0, &star_mut_local),
+                                        2,
+                                        1,
+                                    ),
+                                ),
+                                mir_json::block(&span, json!([]), "UnwindResume"),
+                                mir_json::block(&span, json!([]), "Return"),
+                            ]),
+                        ),
+                    },
                 ],
-                "global_decls": [],
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["caller", "Local"], true),
                     "kind": "Opaque",
                     "src": "Normal"
                 }],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3563,42 +3363,28 @@ mod tests {
     fn count_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "count"], true),
-                    "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": i64_ty.clone()},
+                    "signature": mir_json::signature(json!([tvar.clone()]), i64_ty.clone()),
                     "generics": {
                         "regions": [],
                         "types": [{"index": 0, "name": "T"}],
                         "const_generics": [],
                         "trait_clauses": []
                     },
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [local(0, None, &i64_ty), local(1, Some("x"), &tvar)]
-                        },
-                        "body": [{
-                            "statements": [{
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        json!([local(0, None, &i64_ty), local(1, Some("x"), &tvar)]),
+                        json!([mir_json::block(
+                            &span,
+                            json!([{
                                 "span": span,
                                 "kind": {"Assign": [
                                     place(0, &i64_ty),
@@ -3607,11 +3393,10 @@ mod tests {
                                         i64_ty.clone()
                                     ]}, "No"]}
                                 ]}
-                            }],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                            }]),
+                            "Return",
+                        )]),
+                    ),
                 }],
                 "global_decls": [{
                     "def_id": 0,
@@ -3620,90 +3405,70 @@ mod tests {
                     "ty": {"Scalar": "Bool"},
                     "value": [{"Bool": false}, {"Scalar": "Bool"}]
                 }],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn count_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let f64_ty = json!({"Scalar": {"Float": "F64"}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_count = |id: u64, name: &str, arg_ty: &serde_json::Value| {
             json!({
                 "def_id": id,
                 "item_meta": meta(&["caller", name], true),
-                "signature": {"is_unsafe": false, "inputs": [arg_ty], "output": i64_ty.clone()},
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {
-                        "arg_count": 1,
-                        "locals": [local(0, None, &i64_ty), local(1, Some("v"), arg_ty)]
-                    },
-                    "body": [
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                            "call": {
-                                "func": {"Regular": {
-                                    "kind": {"Fun": 0},
-                                    "generics": {"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}
-                                }},
-                                "args": [{"Read": place(1, arg_ty)}]
-                            },
-                            "dest": place(0, &i64_ty),
-                            "target": 2,
-                            "on_unwind": 1
-                        }}}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                    ]
-                }}
+                "signature": mir_json::signature(json!([arg_ty]), i64_ty.clone()),
+                "body": mir_json::unstructured(
+                    &span,
+                    1,
+                    json!([local(0, None, &i64_ty), local(1, Some("v"), arg_ty)]),
+                    json!([
+                        mir_json::block(
+                            &span,
+                            json!([]),
+                            mir_json::call(
+                                mir_json::fun(
+                                    0,
+                                    json!({"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}),
+                                ),
+                                json!([{"Read": place(1, arg_ty)}]),
+                                place(0, &i64_ty),
+                                2,
+                                1,
+                            ),
+                        ),
+                        mir_json::block(&span, json!([]), "UnwindResume"),
+                        mir_json::block(&span, json!([]), "Return"),
+                    ]),
+                ),
             })
         };
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "count"], false),
-                        "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": i64_ty.clone()},
+                        "signature": mir_json::signature(json!([tvar.clone()]), i64_ty.clone()),
                         "generics": {
                             "regions": [],
                             "types": [{"index": 0, "name": "T"}],
                             "const_generics": [],
                             "trait_clauses": []
                         },
-                        "body": "Opaque"
+                        "body": "Opaque",
                     },
                     call_count(1, "use_i64", &i64_ty),
-                    call_count(2, "use_f64", &f64_ty)
+                    call_count(2, "use_f64", &f64_ty),
                 ],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3719,45 +3484,27 @@ mod tests {
     fn as_ptr_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "as_ptr"], true),
-                    "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": star_mut_t.clone()},
+                    "signature": mir_json::signature(json!([tvar.clone()]), star_mut_t.clone()),
                     "generics": {
                         "regions": [],
                         "types": [{"index": 0, "name": "T"}],
                         "const_generics": [],
                         "trait_clauses": []
                     },
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 1,
-                            "locals": [local(0, None, &star_mut_t), local(1, Some("x"), &tvar)]
-                        },
-                        "body": [{
-                            "statements": [],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        json!([local(0, None, &star_mut_t), local(1, Some("x"), &tvar)]),
+                        json!([mir_json::block(&span, json!([]), "Return")]),
+                    ),
                 }],
                 "global_decls": [{
                     "def_id": 0,
@@ -3766,92 +3513,72 @@ mod tests {
                     "ty": {"Scalar": "Bool"},
                     "value": [{"Bool": false}, {"Scalar": "Bool"}]
                 }],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn as_ptr_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
         let u8_ty = json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
         let i8_ty = json!({"Scalar": {"Integer": {"Signed": "I8"}}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_as_ptr = |id: u64, name: &str, arg_ty: &serde_json::Value| {
             let dest_ty = json!({"RawPtr": [arg_ty.clone(), "Mut"]});
             json!({
                 "def_id": id,
                 "item_meta": meta(&["caller", name], true),
-                "signature": {"is_unsafe": false, "inputs": [arg_ty], "output": dest_ty.clone()},
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {
-                        "arg_count": 1,
-                        "locals": [local(0, None, &dest_ty), local(1, Some("v"), arg_ty)]
-                    },
-                    "body": [
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                            "call": {
-                                "func": {"Regular": {
-                                    "kind": {"Fun": 0},
-                                    "generics": {"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}
-                                }},
-                                "args": [{"Read": place(1, arg_ty)}]
-                            },
-                            "dest": place(0, &dest_ty),
-                            "target": 2,
-                            "on_unwind": 1
-                        }}}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                    ]
-                }}
+                "signature": mir_json::signature(json!([arg_ty]), dest_ty.clone()),
+                "body": mir_json::unstructured(
+                    &span,
+                    1,
+                    json!([local(0, None, &dest_ty), local(1, Some("v"), arg_ty)]),
+                    json!([
+                        mir_json::block(
+                            &span,
+                            json!([]),
+                            mir_json::call(
+                                mir_json::fun(
+                                    0,
+                                    json!({"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}),
+                                ),
+                                json!([{"Read": place(1, arg_ty)}]),
+                                place(0, &dest_ty),
+                                2,
+                                1,
+                            ),
+                        ),
+                        mir_json::block(&span, json!([]), "UnwindResume"),
+                        mir_json::block(&span, json!([]), "Return"),
+                    ]),
+                ),
             })
         };
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "as_ptr"], false),
-                        "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": star_mut_t.clone()},
+                        "signature": mir_json::signature(json!([tvar.clone()]), star_mut_t.clone()),
                         "generics": {
                             "regions": [],
                             "types": [{"index": 0, "name": "T"}],
                             "const_generics": [],
                             "trait_clauses": []
                         },
-                        "body": "Opaque"
+                        "body": "Opaque",
                     },
                     call_as_ptr(1, "use_u8", &u8_ty),
-                    call_as_ptr(2, "use_i8", &i8_ty)
+                    call_as_ptr(2, "use_i8", &i8_ty),
                 ],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
@@ -3867,49 +3594,29 @@ mod tests {
     fn get_fn_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-        let fn_ptr_t = json!({"FnPtr": {"skip_binder": {
-            "inputs": [],
-            "output": tvar.clone(),
-            "is_unsafe": false
-        }}});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "defn",
+        let fn_ptr_t = json!({
+            "FnPtr": {"skip_binder": mir_json::signature(json!([]), tvar.clone())},
+        });
+        let file = mir_json::krate(
+            "defn",
+            json!({
                 "fun_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "get_fn"], true),
-                    "signature": {"is_unsafe": false, "inputs": [], "output": fn_ptr_t.clone()},
+                    "signature": mir_json::signature(json!([]), fn_ptr_t.clone()),
                     "generics": {
                         "regions": [],
                         "types": [{"index": 0, "name": "T"}],
                         "const_generics": [],
                         "trait_clauses": []
                     },
-                    "body": {"Unstructured": {
-                        "span": span,
-                        "locals": {
-                            "arg_count": 0,
-                            "locals": [local(0, None, &fn_ptr_t)]
-                        },
-                        "body": [{
-                            "statements": [],
-                            "kind": "Regular",
-                            "terminator": {"span": span, "kind": "Return"}
-                        }]
-                    }}
+                    "body": mir_json::unstructured(
+                        &span,
+                        0,
+                        json!([local(0, None, &fn_ptr_t)]),
+                        json!([mir_json::block(&span, json!([]), "Return")]),
+                    ),
                 }],
                 "global_decls": [{
                     "def_id": 0,
@@ -3918,100 +3625,76 @@ mod tests {
                     "ty": {"Scalar": "Bool"},
                     "value": [{"Bool": false}, {"Scalar": "Bool"}]
                 }],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 
     fn get_fn_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            json!({
-                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": local
-            })
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-        let fn_ptr_t = json!({"FnPtr": {"skip_binder": {
-            "inputs": [],
-            "output": tvar.clone(),
-            "is_unsafe": false
-        }}});
+        let fn_ptr_t = json!({
+            "FnPtr": {"skip_binder": mir_json::signature(json!([]), tvar.clone())},
+        });
         let u8_ty = json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
         let i8_ty = json!({"Scalar": {"Integer": {"Signed": "I8"}}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_get_fn = |id: u64, name: &str, arg_ty: &serde_json::Value| {
-            let dest_ty = json!({"FnPtr": {"skip_binder": {
-                "inputs": [],
-                "output": arg_ty.clone(),
-                "is_unsafe": false
-            }}});
+            let dest_ty = json!({
+                "FnPtr": {"skip_binder": mir_json::signature(json!([]), arg_ty.clone())},
+            });
             json!({
                 "def_id": id,
                 "item_meta": meta(&["caller", name], true),
-                "signature": {"is_unsafe": false, "inputs": [], "output": dest_ty.clone()},
-                "body": {"Unstructured": {
-                    "span": span,
-                    "locals": {
-                        "arg_count": 0,
-                        "locals": [local(0, None, &dest_ty)]
-                    },
-                    "body": [
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                            "call": {
-                                "func": {"Regular": {
-                                    "kind": {"Fun": 0},
-                                    "generics": {"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}
-                                }},
-                                "args": []
-                            },
-                            "dest": place(0, &dest_ty),
-                            "target": 2,
-                            "on_unwind": 1
-                        }}}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
-                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
-                    ]
-                }}
+                "signature": mir_json::signature(json!([]), dest_ty.clone()),
+                "body": mir_json::unstructured(
+                    &span,
+                    0,
+                    json!([local(0, None, &dest_ty)]),
+                    json!([
+                        mir_json::block(
+                            &span,
+                            json!([]),
+                            mir_json::call(
+                                mir_json::fun(
+                                    0,
+                                    json!({"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}),
+                                ),
+                                json!([]),
+                                place(0, &dest_ty),
+                                2,
+                                1,
+                            ),
+                        ),
+                        mir_json::block(&span, json!([]), "UnwindResume"),
+                        mir_json::block(&span, json!([]), "Return"),
+                    ]),
+                ),
             })
         };
-        let file = json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "caller",
+        let file = mir_json::krate(
+            "caller",
+            json!({
                 "fun_decls": [
                     {
                         "def_id": 0,
                         "item_meta": meta(&["defn", "get_fn"], false),
-                        "signature": {"is_unsafe": false, "inputs": [], "output": fn_ptr_t.clone()},
+                        "signature": mir_json::signature(json!([]), fn_ptr_t.clone()),
                         "generics": {
                             "regions": [],
                             "types": [{"index": 0, "name": "T"}],
                             "const_generics": [],
                             "trait_clauses": []
                         },
-                        "body": "Opaque"
+                        "body": "Opaque",
                     },
                     call_get_fn(1, "use_u8", &u8_ty),
-                    call_get_fn(2, "use_i8", &i8_ty)
+                    call_get_fn(2, "use_i8", &i8_ty),
                 ],
-                "global_decls": [],
-                "type_decls": [],
-                "trait_decls": [],
-                "trait_impls": [],
-                "files": []
-            }
-        });
+                "files": [],
+            }),
+        );
         file.to_string()
     }
 

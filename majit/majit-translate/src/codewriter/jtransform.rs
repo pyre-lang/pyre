@@ -25538,6 +25538,7 @@ mod tests {
     use super::*;
     use crate::codewriter::type_state::ConcreteType;
     use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, typed_var};
 
     fn register_codeobject_origin() -> crate::test_support::StructRegistryTestGuard {
         crate::test_support::register_struct_origins_serialized(std::collections::HashMap::from([
@@ -25713,36 +25714,21 @@ mod tests {
             .operations
             .push(SpaceOperation {
                 result: Some(base.clone()),
-                kind: OpKind::Input {
-                    name: "entries".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("entries", ValueType::Ref(None)),
             });
         graph
             .block_mut(graph.startblock)
             .operations
             .push(SpaceOperation {
                 result: Some(index.clone()),
-                kind: OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("i", ValueType::Int),
             });
         graph
             .block_mut(graph.startblock)
             .operations
             .push(SpaceOperation {
                 result: Some(value.clone()),
-                kind: OpKind::Input {
-                    name: "v".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("v", ValueType::Int),
             });
         graph
             .block_mut(graph.startblock)
@@ -25905,12 +25891,7 @@ mod tests {
             .operations
             .push(SpaceOperation {
                 result: Some(owner.clone()),
-                kind: OpKind::Input {
-                    name: "owner".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("owner", ValueType::Ref(None)),
             });
         graph
             .block_mut(graph.startblock)
@@ -26045,12 +26026,7 @@ mod tests {
         let frame = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "frame".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("frame", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -26201,12 +26177,7 @@ mod tests {
         let entry = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "entry".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("entry", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -26380,12 +26351,7 @@ mod tests {
         let names = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "names".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("names", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -26523,12 +26489,7 @@ mod tests {
         let map = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "map".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("map", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -26736,16 +26697,7 @@ mod tests {
         fn graph_for(owner: &str) -> FunctionGraph {
             let mut graph = FunctionGraph::new("read_tags");
             let s = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "s".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("s", ValueType::Int), true)
                 .unwrap();
             FunctionGraph::set_concretetype_of_inline(&s, ConcreteType::Signed);
             graph.push_inputarg_var(graph.startblock, s.clone());
@@ -26892,12 +26844,7 @@ mod tests {
         let cell = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "cell".into(),
-                    ty: ValueType::Ref(Some(cell_owner.into())),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("cell", ValueType::Ref(Some(cell_owner.into()))),
                 true,
             )
             .unwrap();
@@ -26906,12 +26853,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "cond".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("cond", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -27145,12 +27087,7 @@ mod tests {
         let result_box = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "result".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("result", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -27291,16 +27228,7 @@ mod tests {
 
         let mut graph = FunctionGraph::new("read_inner_x");
         let p = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "p".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("p", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&p, ConcreteType::Signed);
         graph.push_inputarg_var(graph.startblock, p.clone());
@@ -27567,16 +27495,7 @@ mod tests {
 
         let mut graph = FunctionGraph::new("is_some");
         let p = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "p".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("p", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&p, ConcreteType::Signed);
         graph.push_inputarg_var(graph.startblock, p.clone());
@@ -28071,12 +27990,7 @@ mod tests {
         let storage = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "storage".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("storage", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -28884,12 +28798,7 @@ mod tests {
             let s = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "s".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("s", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -29093,12 +29002,7 @@ mod tests {
             let args = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "self".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("self", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -29236,12 +29140,7 @@ mod tests {
         let s = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "s".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("s", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -29249,12 +29148,7 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -29533,22 +29427,8 @@ mod tests {
     /// row is simply never consulted.
     #[test]
     fn function_path_override_matches_only_its_own_segmentation() {
-        let split = CallTarget::FunctionPath {
-            segments: vec!["core".into(), "ptr".into(), "null".into()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
-        let unsplit = CallTarget::FunctionPath {
-            segments: vec!["core::ptr".into(), "null".into()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
+        let split = CallTarget::function_path(["core", "ptr", "null"]);
+        let unsplit = CallTarget::function_path(["core::ptr", "null"]);
         assert_eq!(split.to_string(), unsplit.to_string());
         assert!(call_target_matches_loose(&split, &split));
         assert!(!call_target_matches_loose(&split, &unsplit));
@@ -29596,22 +29476,8 @@ mod tests {
     /// deliberately unique so no other test can touch these two keys.
     #[test]
     fn override_census_names_an_entry_that_matched_nothing() {
-        let live = CallTarget::FunctionPath {
-            segments: vec!["__probe135".into(), "live".into(), "leaf".into()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
-        let inert = CallTarget::FunctionPath {
-            segments: vec!["__probe135::inert".into(), "leaf".into()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        };
+        let live = CallTarget::function_path(["__probe135", "live", "leaf"]);
+        let inert = CallTarget::function_path(["__probe135::inert", "leaf"]);
         let overrides = vec![
             CallEffectOverride::new(live.clone(), CallEffectKind::Elidable),
             CallEffectOverride::new(inert.clone(), CallEffectKind::Elidable),
@@ -30055,12 +29921,7 @@ mod tests {
         let source = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "flag".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("flag", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -30130,12 +29991,7 @@ mod tests {
         let source = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "flag".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("flag", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -30213,12 +30069,7 @@ mod tests {
         let source = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "flag".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("flag", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -30288,12 +30139,7 @@ mod tests {
         let mut current = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "flag".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("flag", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -30594,16 +30440,7 @@ mod tests {
             let mut graph = FunctionGraph::new(graph_name);
             let start = graph.startblock;
             let a = graph
-                .push_op_var(
-                    start,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(start, OpKind::input("a", ty), true)
                 .unwrap();
             FunctionGraph::set_concretetype_of_inline(&a, concrete);
             let if_true = graph.create_block();
@@ -30649,16 +30486,7 @@ mod tests {
             let mut graph = FunctionGraph::new("is_null_bank");
             let start = graph.startblock;
             let p = graph
-                .push_op_var(
-                    start,
-                    OpKind::Input {
-                        name: "p".into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(start, OpKind::input("p", ty), true)
                 .unwrap();
             FunctionGraph::set_concretetype_of_inline(&p, concrete);
             let t = graph
@@ -30738,16 +30566,7 @@ mod tests {
             let mut graph = FunctionGraph::new(name);
             let start = graph.startblock;
             let p = graph
-                .push_op_var(
-                    start,
-                    OpKind::Input {
-                        name: "p".into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(start, OpKind::input("p", ty), true)
                 .unwrap();
             FunctionGraph::set_concretetype_of_inline(&p, concrete);
             let t = graph
@@ -30804,16 +30623,7 @@ mod tests {
             let mut graph = FunctionGraph::new("is_none_bank");
             let start = graph.startblock;
             let p = graph
-                .push_op_var(
-                    start,
-                    OpKind::Input {
-                        name: "p".into(),
-                        ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(start, OpKind::input("p", ty), true)
                 .unwrap();
             FunctionGraph::set_concretetype_of_inline(&p, concrete);
             let none = graph.push_op_var(start, OpKind::ConstNone, true).unwrap();
@@ -30859,16 +30669,7 @@ mod tests {
         let mut graph = FunctionGraph::new("fuse_same_as_null");
         let start = graph.startblock;
         let x = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("x", ValueType::Ref(None)), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&x, ConcreteType::GcRef);
         let v0 = graph
@@ -30992,16 +30793,7 @@ mod tests {
     fn transform_graph_removes_same_as_and_remaps_return() {
         let mut graph = FunctionGraph::new("same_as_identity");
         let input_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         let alias_var = graph
             .push_op_var(
@@ -31038,16 +30830,7 @@ mod tests {
     ) -> (FunctionGraph, crate::flowspace::model::Variable) {
         let mut graph = FunctionGraph::new(name);
         let input_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "c".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("c", ValueType::Int), true)
             .unwrap();
         let result = graph
             .push_op_var(
@@ -31124,16 +30907,7 @@ mod tests {
     fn transform_graph_drops_skip_arm_unichr_call_as_identity() {
         let mut graph = FunctionGraph::new("skip_unichr_call");
         let input_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         let result = graph
             .push_op_var(
@@ -31215,16 +30989,7 @@ mod tests {
     fn transform_graph_remaps_guard_value_after_same_as_identity() {
         let mut graph = FunctionGraph::new("same_as_then_guard");
         let input_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         let alias_var = graph
             .push_op_var(
@@ -31276,12 +31041,7 @@ mod tests {
         let v0 = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("obj", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -31346,12 +31106,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("obj", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -31408,13 +31163,12 @@ mod tests {
     /// `do_rename`: `_cast_whatever(Signed, True)` is `1`.
     #[test]
     fn do_rename_casts_bool_true_constant_to_signed_one() {
-        use crate::flowspace::model::{ConstValue, Constant, Variable};
+        use crate::flowspace::model::{ConstValue, Constant};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config);
-        let var = Variable::new();
-        var.set_concretetype(Some(LowLevelType::Signed));
+        let var = typed_var(LowLevelType::Signed);
         transformer.do_rename(
             var.clone(),
             RenameTarget::Const(Constant::new(ConstValue::Bool(true))),
@@ -31429,13 +31183,12 @@ mod tests {
     /// `do_rename`: `_cast_whatever(Unsigned, -1)` is `r_uint` wrap.
     #[test]
     fn do_rename_casts_signed_minus_one_constant_to_unsigned_max() {
-        use crate::flowspace::model::{ConstValue, Constant, Variable};
+        use crate::flowspace::model::{ConstValue, Constant};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config);
-        let var = Variable::new();
-        var.set_concretetype(Some(LowLevelType::Unsigned));
+        let var = typed_var(LowLevelType::Unsigned);
         transformer.do_rename(
             var.clone(),
             RenameTarget::Const(Constant::new(ConstValue::Int(-1))),
@@ -31518,16 +31271,7 @@ mod tests {
         let mut graph = FunctionGraph::new("const_feeds_add_and_link");
         let start = graph.startblock;
         let x = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&x, ConcreteType::Signed);
         let folded = graph
@@ -31610,16 +31354,7 @@ mod tests {
         let mut graph = FunctionGraph::new("identity_of_const");
         let start = graph.startblock;
         let x = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&x, ConcreteType::Signed);
         let folded = graph
@@ -31742,16 +31477,7 @@ mod tests {
         let mut graph = FunctionGraph::new("const_feeds_exitswitch");
         let start = graph.startblock;
         let x = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&x, ConcreteType::Signed);
         let folded = graph
@@ -31837,12 +31563,7 @@ mod tests {
         let strategy = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "strategy".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("strategy", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -31904,12 +31625,7 @@ mod tests {
         let buf = slice_graph
             .push_op_var(
                 slice_graph.startblock,
-                OpKind::Input {
-                    name: "buf".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("buf", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -31948,12 +31664,7 @@ mod tests {
         let vtable = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "vtable".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("vtable", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -32010,12 +31721,7 @@ mod tests {
         let receiver_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "receiver".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("receiver", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -32069,26 +31775,12 @@ mod tests {
     fn transform_graph_coerces_mixed_float_add() {
         let mut graph = FunctionGraph::new("mixed_float_add");
         let lhs_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("lhs", ValueType::Int), true)
             .unwrap();
         let rhs_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("rhs", ValueType::Float),
                 true,
             )
             .unwrap();
@@ -32149,26 +31841,12 @@ mod tests {
         let lhs_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("lhs", ValueType::Float),
                 true,
             )
             .unwrap();
         let rhs_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("rhs", ValueType::Int), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -32225,26 +31903,12 @@ mod tests {
     fn transform_graph_lowers_float_mod_to_math_fmod_residual_call() {
         let mut graph = FunctionGraph::new("float_mod");
         let lhs_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("lhs", ValueType::Int), true)
             .unwrap();
         let rhs_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("rhs", ValueType::Float),
                 true,
             )
             .unwrap();
@@ -32322,16 +31986,7 @@ mod tests {
     fn transform_graph_lowers_int_str_to_ll_int2dec_residual_call() {
         let mut graph = FunctionGraph::new("int_str");
         let n_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -32390,12 +32045,7 @@ mod tests {
         let n_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("n", ValueType::Unsigned),
                 true,
             )
             .unwrap();
@@ -32469,12 +32119,7 @@ mod tests {
         let n_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("n", ValueType::Unsigned),
                 true,
             )
             .unwrap();
@@ -32578,12 +32223,7 @@ mod tests {
         let n_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("n", ValueType::Unsigned),
                 true,
             )
             .unwrap();
@@ -32616,16 +32256,7 @@ mod tests {
     fn transform_graph_keeps_signed_pct_x_mod_off_the_unsigned_hex_helper() {
         let mut graph = FunctionGraph::new("int_hex_signed");
         let n_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         let fmt_var = graph
             .push_op_var(
@@ -32678,16 +32309,7 @@ mod tests {
     fn transform_graph_sends_r_uint_of_signed_pct_x_mod_to_the_hex_helper() {
         let mut graph = FunctionGraph::new("int_hex_r_uint");
         let n_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         let m_var = graph
             .push_op_var(
@@ -32848,12 +32470,7 @@ mod tests {
         let count = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "count".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("count", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -32928,16 +32545,7 @@ mod tests {
     fn int_str_graph() -> (FunctionGraph, crate::flowspace::model::Variable) {
         let mut graph = FunctionGraph::new("int_str");
         let n_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -32984,50 +32592,54 @@ mod tests {
 
     /// An unnamed helper emits the host-refusal abort before the original op.
     #[test]
-    fn an_unnamed_int_str_helper_aborts_before_the_original_op() {
-        let (graph, _n_var) = int_str_graph();
-        let config = GraphTransformConfig {
-            int_str_helper: String::new(),
-            ..Default::default()
-        };
-        let transformed = Transformer::new(&config).transform(&graph);
-        let ops = &transformed.graph.block(graph.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "no helper is named, so nothing is called: {ops:?}",
-        );
-        assert!(
-            matches!(
-                &ops[1].kind,
-                OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::HostHelperRefused,
-                    },
-                }
-            ),
-            "the host refusal must be explicit: {ops:?}",
-        );
-        assert!(
-            matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
-            "the original op stays residual after the abort: {ops:?}",
-        );
+    fn unnamed_str_helpers_abort_before_the_original_op() {
+        let cases: [(
+            &str,
+            fn() -> (FunctionGraph, crate::flowspace::model::Variable),
+            fn(&mut GraphTransformConfig),
+        ); 3] = [
+            ("int", int_str_graph, |c| c.int_str_helper = String::new()),
+            ("float", float_str_graph, |c| {
+                c.float_str_helper = String::new()
+            }),
+            ("rust_string", rust_string_str_graph, |c| {
+                c.rust_string_str_helper = String::new()
+            }),
+        ];
+        for (name, build, set) in cases {
+            let (graph, _) = build();
+            let mut config = GraphTransformConfig::default();
+            set(&mut config);
+            let transformed = Transformer::new(&config).transform(&graph);
+            let ops = &transformed.graph.block(graph.startblock).operations;
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
+                "{name}: no helper is named, so nothing is called: {ops:?}",
+            );
+            assert!(
+                matches!(
+                    &ops[1].kind,
+                    OpKind::Abort {
+                        kind: crate::model::UnknownKind::UnsupportedExpr {
+                            variant: crate::model::UnsupportedExprKind::HostHelperRefused,
+                        },
+                    }
+                ),
+                "{name}: the host refusal must be explicit: {ops:?}",
+            );
+            assert!(
+                matches!(&ops[2].kind, OpKind::UnaryOp { op: opname, .. } if opname == "str"),
+                "{name}: the original op stays residual after the abort: {ops:?}",
+            );
+        }
     }
 
     /// `str(float)` over a Float operand, as one graph, for the tests below.
     fn float_str_graph() -> (FunctionGraph, crate::flowspace::model::Variable) {
         let mut graph = FunctionGraph::new("float_str");
         let x_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("x", ValueType::Float), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -33080,38 +32692,6 @@ mod tests {
             }
             other => panic!("expected CallResidual, got {other:?}"),
         }
-    }
-
-    /// An unnamed helper emits the host-refusal abort before the original op.
-    #[test]
-    fn an_unnamed_float_str_helper_aborts_before_the_original_op() {
-        let (graph, _x_var) = float_str_graph();
-        let config = GraphTransformConfig {
-            float_str_helper: String::new(),
-            ..Default::default()
-        };
-        let transformed = Transformer::new(&config).transform(&graph);
-        let ops = &transformed.graph.block(graph.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "no helper is named, so nothing is called: {ops:?}",
-        );
-        assert!(
-            matches!(
-                &ops[1].kind,
-                OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::HostHelperRefused,
-                    },
-                }
-            ),
-            "the host refusal must be explicit: {ops:?}",
-        );
-        assert!(
-            matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
-            "the original op stays residual after the abort: {ops:?}",
-        );
     }
 
     /// `str(s)` over a rust-heap `String` operand (`{cap, ptr, len}`).
@@ -33568,16 +33148,7 @@ mod tests {
     fn transform_graph_str_of_nullable_rstr_emits_ll_str_null_check() {
         let mut graph = FunctionGraph::new("nullable_rstr_ll_str");
         let s_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "s".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("s", ValueType::Str), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -33645,16 +33216,7 @@ mod tests {
         let live_in = graph.alloc_value_var_with_type(ConcreteType::Signed);
         graph.push_inputarg_var(graph.startblock, live_in.clone());
         let s_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "s".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("s", ValueType::Str), true)
             .unwrap();
         let earlier = graph
             .push_op_var(
@@ -34073,37 +33635,6 @@ mod tests {
         assert!(
             matches!(&ops[1].kind, OpKind::ConstFnAddr { value, .. } if *value == expected),
             "the fnptr names the configured helper, not this layer's default",
-        );
-    }
-
-    #[test]
-    fn an_unnamed_rust_string_str_helper_aborts_before_the_original_op() {
-        let (graph, _s_var) = rust_string_str_graph();
-        let config = GraphTransformConfig {
-            rust_string_str_helper: String::new(),
-            ..Default::default()
-        };
-        let transformed = Transformer::new(&config).transform(&graph);
-        let ops = &transformed.graph.block(graph.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "no helper is named, so nothing is called: {ops:?}",
-        );
-        assert!(
-            matches!(
-                &ops[1].kind,
-                OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::HostHelperRefused,
-                    },
-                }
-            ),
-            "the host refusal must be explicit: {ops:?}",
-        );
-        assert!(
-            matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
-            "the original op stays residual after the abort: {ops:?}",
         );
     }
 
@@ -34650,28 +34181,10 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
         let mut graph = FunctionGraph::new("str_concat");
         let lhs = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("lhs", ValueType::Str), true)
             .unwrap();
         let rhs = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("rhs", ValueType::Str), true)
             .unwrap();
         let result = graph
             .push_op_var(
@@ -34771,24 +34284,14 @@ mod tests {
         let lhs = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("lhs", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let rhs = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("rhs", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -34858,12 +34361,7 @@ mod tests {
         let operand = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("x", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -34952,16 +34450,7 @@ mod tests {
         let mut graph = FunctionGraph::new(format!("str_compare_{opname}"));
         let input = |name: &str, graph: &mut FunctionGraph| {
             graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: name.into(),
-                        ty: ValueType::Str,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input(name, ValueType::Str), true)
                 .unwrap()
         };
         let lhs = input("lhs", &mut graph);
@@ -35167,16 +34656,7 @@ mod tests {
         ] {
             let mut graph = FunctionGraph::new(name);
             let s = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "s".into(),
-                        ty: ValueType::Str,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("s", ValueType::Str), true)
                 .unwrap();
             let result = graph
                 .push_op_var(
@@ -35262,12 +34742,7 @@ mod tests {
         let rhs = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "needle".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("needle", ValueType::Str),
                 true,
             )
             .unwrap();
@@ -36837,26 +36312,12 @@ mod tests {
         let base = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "items".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("items", ValueType::Int),
                 true,
             )
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let result = graph
             .push_op_var(
@@ -36924,26 +36385,12 @@ mod tests {
         let base = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "items".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("items", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         graph.push_op_var(
             graph.startblock,
@@ -36988,26 +36435,12 @@ mod tests {
         let base = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "items".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("items", ValueType::Int),
                 true,
             )
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let result = graph
             .push_op_var(
@@ -37064,28 +36497,10 @@ mod tests {
 
         let mut graph = FunctionGraph::new("cc_index");
         let base = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "cc".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("cc", ValueType::Int), true)
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let item_addr = graph
             .push_op_var(
@@ -37327,24 +36742,14 @@ mod tests {
         let lhs_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Unknown,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("lhs", ValueType::Unknown),
                 true,
             )
             .unwrap();
         let rhs_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Unknown,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("rhs", ValueType::Unknown),
                 true,
             )
             .unwrap();
@@ -37417,28 +36822,10 @@ mod tests {
         for &(name, graph_name, binop, forbidden) in cases {
             let mut graph = FunctionGraph::new(graph_name);
             let lhs_var = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "lhs".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("lhs", ValueType::Int), true)
                 .unwrap();
             let rhs_var = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "rhs".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("rhs", ValueType::Int), true)
                 .unwrap();
             let result_var = graph
                 .push_op_var(
@@ -37510,28 +36897,10 @@ mod tests {
 
         let mut graph = FunctionGraph::new("floordiv_body");
         let lhs_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "lhs".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("lhs", ValueType::Int), true)
             .unwrap();
         let rhs_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "rhs".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("rhs", ValueType::Int), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -37602,16 +36971,7 @@ mod tests {
 
         let mut graph = FunctionGraph::new("abs_body");
         let operand = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         let result_var = graph
             .push_op_var(
@@ -37674,12 +37034,7 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "p".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("p", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -37848,12 +37203,7 @@ mod tests {
         let p_object = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "p_object".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("p_object", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -37861,12 +37211,7 @@ mod tests {
         let p_gcref = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "p_gcref".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("p_gcref", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -38034,12 +37379,7 @@ mod tests {
         let operand = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "p".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("p", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -38118,12 +37458,7 @@ mod tests {
         let arg_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "arg".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("arg", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -38161,12 +37496,7 @@ mod tests {
         let arg_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "arg".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("arg", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -38205,16 +37535,7 @@ mod tests {
     ) -> (RewriteResult, crate::flowspace::model::Variable) {
         let mut graph = FunctionGraph::new("cast_spelling_test");
         let arg = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "arg".into(),
-                    ty: arg_ty.clone(),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("arg", arg_ty.clone()), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&arg, arg_ct);
         let result = graph
@@ -38384,12 +37705,7 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -38397,16 +37713,7 @@ mod tests {
             crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone(),
         ));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let result_ty = ValueType::Ref(None);
@@ -38623,16 +37930,7 @@ mod tests {
             crate::front::mir::lltype_for_direct_ptradd_pointer(Some((*CCHARP).clone()), &item);
         let mut graph = FunctionGraph::new("direct_ptradd_same_as_item");
         let original = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("ptr", ValueType::Int), true)
             .unwrap();
         original.set_concretetype(Some((*CCHARP).clone()));
         let typed_ptr = graph
@@ -38648,16 +37946,7 @@ mod tests {
             .unwrap();
         typed_ptr.set_concretetype(Some(typed));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let result = graph
@@ -38738,27 +38027,13 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&ptr, ConcreteType::GcRef);
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let result = graph.alloc_value_var();
@@ -38828,27 +38103,13 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         ptr.set_concretetype(Some(ptr_ty));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let target = CallTarget::function_path([
@@ -38900,27 +38161,13 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         ptr.set_concretetype(Some(ptr_ty));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let result = graph.alloc_value_var();
@@ -38992,27 +38239,13 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         ptr.set_concretetype(Some(ptr_ty));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let target = CallTarget::function_path([
@@ -39089,27 +38322,13 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         ptr.set_concretetype(Some(ptr_ty.clone()));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let target = CallTarget::function_path([
@@ -39185,27 +38404,13 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "ptr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("ptr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         ptr.set_concretetype(Some(ptr_ty));
         let shift = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&shift, ConcreteType::Signed);
         let target = CallTarget::function_path([
@@ -39286,16 +38491,7 @@ mod tests {
         // `x as f64` residualizes as `residual_call_irf_f`.
         let mut graph = FunctionGraph::new("cast_int_to_float_test");
         let arg = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "arg".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("arg", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&arg, ConcreteType::Signed);
         let result = graph
@@ -39365,12 +38561,7 @@ mod tests {
         let arg = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "arg".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("arg", ValueType::Unsigned),
                 true,
             )
             .unwrap();
@@ -39539,12 +38730,7 @@ mod tests {
         let arg = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "node".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("node", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -39896,59 +39082,67 @@ mod tests {
     fn rewrite_op_jit_force_quasi_immutable_emits_live_and_llop() {
         use crate::flowspace::model::{ConstValue, Constant};
 
-        let mut graph = FunctionGraph::new("set_code");
-        let inst = graph.alloc_value_var();
-        inst.set_concretetype(Some(qi_ptr_struct("function::Function")));
-        graph.push_inputarg_var(graph.startblock, inst.clone());
-        let path = crate::parse::CallPath::for_impl_method(
-            "function::Function",
-            "jit_force_quasi_immutable",
-        );
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::Method {
-                    name: "jit_force_quasi_immutable".to_string(),
-                    receiver_root: Some("Function".to_string()),
-                    resolved_path: Some(path.clone()),
-                    fun_decl_id: None,
-                    branch_payloads: None,
-                },
-                args: vec![
-                    LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
-                ],
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_with_qi_llop(&graph, path);
-        let ops: Vec<&OpKind> = result
-            .graph
-            .block(graph.startblock)
-            .operations
-            .iter()
-            .map(|o| &o.kind)
-            .collect();
-        let live_idx = ops
-            .iter()
-            .position(|k| matches!(k, OpKind::Live { .. }))
-            .expect("Live marker present");
-        assert!(
-            matches!(
-                ops[live_idx + 1],
-                OpKind::JitForceQuasiImmutable { mutate_field, .. }
-                    if mutate_field.name == "mutate_code"
-                        && mutate_field.owner_root.as_deref() == Some("Function")
+        for (graph_name, type_path, receiver_root, mutate_field_name) in [
+            ("set_code", "function::Function", "Function", "mutate_code"),
+            (
+                "mutated",
+                "celldict::ModuleDictStrategy",
+                "ModuleDictStrategy",
+                "mutate_version",
             ),
-            "expected [Live, JitForceQuasiImmutable mutate_code/Function], got {ops:?}"
-        );
-        assert!(
-            !ops.iter().any(|o| matches!(o, OpKind::Call { .. })),
-            "call must be rewritten, got {ops:?}"
-        );
+        ] {
+            let mut graph = FunctionGraph::new(graph_name);
+            let inst = graph.alloc_value_var();
+            inst.set_concretetype(Some(qi_ptr_struct(type_path)));
+            graph.push_inputarg_var(graph.startblock, inst.clone());
+            let path =
+                crate::parse::CallPath::for_impl_method(type_path, "jit_force_quasi_immutable");
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::Method {
+                        name: "jit_force_quasi_immutable".to_string(),
+                        receiver_root: Some(receiver_root.to_string()),
+                        resolved_path: Some(path.clone()),
+                        fun_decl_id: None,
+                        branch_payloads: None,
+                    },
+                    args: vec![
+                        LinkArg::from(inst.clone()),
+                        LinkArg::Const(Constant::new(ConstValue::byte_str(mutate_field_name))),
+                    ],
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+            graph.set_return(graph.startblock, None);
+
+            let result = transform_with_qi_llop(&graph, path);
+            let ops: Vec<&OpKind> = result
+                .graph
+                .block(graph.startblock)
+                .operations
+                .iter()
+                .map(|o| &o.kind)
+                .collect();
+            let live_idx = ops
+                .iter()
+                .position(|k| matches!(k, OpKind::Live { .. }))
+                .unwrap_or_else(|| panic!("{mutate_field_name}: Live marker present"));
+            assert!(
+                matches!(
+                    ops[live_idx + 1],
+                    OpKind::JitForceQuasiImmutable { mutate_field, .. }
+                        if mutate_field.name == mutate_field_name
+                            && mutate_field.owner_root.as_deref() == Some(receiver_root)
+                ),
+                "expected [Live, JitForceQuasiImmutable {mutate_field_name}/{receiver_root}], got {ops:?}"
+            );
+            assert!(
+                !ops.iter().any(|o| matches!(o, OpKind::Call { .. })),
+                "{mutate_field_name}: call must be rewritten, got {ops:?}"
+            );
+        }
     }
 
     /// `name = same_as("mutate_x")` reaches rewrite as the alias Variable.
@@ -40019,65 +39213,6 @@ mod tests {
                         && mutate_field.owner_root.as_deref() == Some("Function")
             ),
             "same_as(\"mutate_x\") fieldname must rewrite, got {ops:?}"
-        );
-    }
-
-    #[test]
-    fn rewrite_op_jit_force_quasi_immutable_emits_module_dict_mutate_version() {
-        use crate::flowspace::model::{ConstValue, Constant};
-
-        let mut graph = FunctionGraph::new("mutated");
-        let inst = graph.alloc_value_var();
-        inst.set_concretetype(Some(qi_ptr_struct("celldict::ModuleDictStrategy")));
-        graph.push_inputarg_var(graph.startblock, inst.clone());
-        let path = crate::parse::CallPath::for_impl_method(
-            "celldict::ModuleDictStrategy",
-            "jit_force_quasi_immutable",
-        );
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::Method {
-                    name: "jit_force_quasi_immutable".to_string(),
-                    receiver_root: Some("ModuleDictStrategy".to_string()),
-                    resolved_path: Some(path.clone()),
-                    fun_decl_id: None,
-                    branch_payloads: None,
-                },
-                args: vec![
-                    LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_version"))),
-                ],
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_with_qi_llop(&graph, path);
-        let ops: Vec<&OpKind> = result
-            .graph
-            .block(graph.startblock)
-            .operations
-            .iter()
-            .map(|o| &o.kind)
-            .collect();
-        let live_idx = ops
-            .iter()
-            .position(|k| matches!(k, OpKind::Live { .. }))
-            .expect("Live marker present");
-        assert!(
-            matches!(
-                ops[live_idx + 1],
-                OpKind::JitForceQuasiImmutable { mutate_field, .. }
-                    if mutate_field.name == "mutate_version"
-                        && mutate_field.owner_root.as_deref() == Some("ModuleDictStrategy")
-            ),
-            "expected [Live, JitForceQuasiImmutable mutate_version/ModuleDictStrategy], got {ops:?}"
-        );
-        assert!(
-            !ops.iter().any(|o| matches!(o, OpKind::Call { .. })),
-            "call must be rewritten, got {ops:?}"
         );
     }
 
@@ -40343,12 +39478,7 @@ mod tests {
         let inst = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "func".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("func", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -40356,12 +39486,7 @@ mod tests {
         let code = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "code".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("code", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -40442,12 +39567,7 @@ mod tests {
         let inst = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "w_type".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("w_type", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -40455,12 +39575,7 @@ mod tests {
         let status = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "status".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("status", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -40539,36 +39654,21 @@ mod tests {
         let inst = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "func".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("func", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let name = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "name".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("name", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let w_name = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "w_name".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("w_name", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -40634,12 +39734,7 @@ mod tests {
         let inst = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "owner".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("owner", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -40650,12 +39745,7 @@ mod tests {
         let code = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "code".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("code", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -41133,33 +40223,20 @@ mod tests {
     }
 
     #[test]
-    fn record_exact_value_str_ptr_const_unused_is_defined_by_conststr() {
-        let c = strptr_const();
-        assert_record_exact_value_ref_const_defined(c.clone(), false, |kind| match kind {
-            OpKind::LoweredBlackholeOp { opname, args } => {
-                opname == "ref_copy"
-                    && matches!(
-                        args.as_slice(),
-                        [LinkArg::Const(got)] if got.value == c.value
-                    )
-            }
-            _ => false,
-        });
-    }
-
-    #[test]
-    fn record_exact_value_str_ptr_const_used_is_defined_by_conststr() {
-        let c = strptr_const();
-        assert_record_exact_value_ref_const_defined(c.clone(), true, |kind| match kind {
-            OpKind::LoweredBlackholeOp { opname, args } => {
-                opname == "ref_copy"
-                    && matches!(
-                        args.as_slice(),
-                        [LinkArg::Const(got)] if got.value == c.value
-                    )
-            }
-            _ => false,
-        });
+    fn record_exact_value_str_ptr_const_is_defined_by_conststr() {
+        for used in [false, true] {
+            let c = strptr_const();
+            assert_record_exact_value_ref_const_defined(c.clone(), used, |kind| match kind {
+                OpKind::LoweredBlackholeOp { opname, args } => {
+                    opname == "ref_copy"
+                        && matches!(
+                            args.as_slice(),
+                            [LinkArg::Const(got)] if got.value == c.value
+                        )
+                }
+                _ => false,
+            });
+        }
     }
 
     #[test]
@@ -41377,16 +40454,7 @@ mod tests {
             if secondary_entry {
                 let param = graph.alloc_value_var();
                 graph.push_inputarg_var(other, param.clone());
-                graph.push_op_with_result_var(
-                    other,
-                    OpKind::Input {
-                        name: "p".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
-                    param,
-                );
+                graph.push_op_with_result_var(other, OpKind::input("p", ValueType::Int), param);
             }
             graph.set_goto_mixed(
                 other,
@@ -42494,12 +41562,7 @@ mod tests {
         let base_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "cell".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("cell", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -42565,12 +41628,7 @@ mod tests {
         let base_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "p".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("p", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -42634,26 +41692,12 @@ mod tests {
         let holder = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "holder".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("holder", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let arr = graph
             .push_op_var(
@@ -42731,26 +41775,12 @@ mod tests {
         let list = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "list".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("list", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let arr = graph
             .push_op_var(
@@ -42817,26 +41847,12 @@ mod tests {
         let arr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "arr".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("arr", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let item = graph
             .push_op_var(
@@ -42902,16 +41918,7 @@ mod tests {
             .unwrap();
         s.set_concretetype(Some(STRPTR.clone()));
         let index = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let result = graph
             .push_op_var(
@@ -44156,354 +43163,201 @@ mod tests {
         );
     }
 
-    /// `ssa.py` `SSA_to_SSI` `record_used_var(block.exitswitch)`: the
-    /// discriminant FieldRead lives in the marker block and the switch
-    /// uses a `Variable.copy()` inputarg. `none_switch_zero_like_constant`
-    /// must follow that link; otherwise the FieldRead stays and flatten
-    /// emits `getfield_gc_i` of the Void marker Option.
+    /// `ssa.py` `SSA_to_SSI` `record_used_var(block.exitswitch)` and production
+    /// `if let Some(result) = jit_merge_point(...)`: the Void marker Option
+    /// discriminant is folded so flatten does not emit `getfield_gc_i`.
     #[test]
-    fn autoreds_portal_marker_none_folds_ssi_discriminant_copy_switch() {
+    fn autoreds_portal_marker_none_folds_discriminant_switch() {
         use crate::codewriter::call::CallControl;
         use crate::flowspace::model::ConstValue;
         use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
         use crate::parse::CallPath;
 
-        let mut graph = FunctionGraph::new("autoreds_portal_marker_ssi_disc");
-        let (switch_block, switch_args) = graph.create_block_with_arg_vars(2);
-        let (none_body, none_args) = graph.create_block_with_arg_vars(1);
-        let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
-        for _ in 0..3 {
-            let _ = graph.create_block();
-        }
-        let marker = graph.create_block();
-        graph.startblock = marker;
-        assert!(
-            marker.0 > switch_block.0,
-            "portal startblock must sit after the SSI switch in storage: marker={marker:?} switch={switch_block:?}"
-        );
+        for (name, disc_pure, none_is_int_zero) in [
+            ("autoreds_portal_marker_ssi_disc", false, true), // none_switch_zero_like_constant Int(0)
+            ("autoreds_portal_marker_if_let_some", true, false), // SwitchInt Some Int(1) + None "default"
+        ] {
+            let mut graph = FunctionGraph::new(name);
+            let (switch_block, switch_args) = graph.create_block_with_arg_vars(2);
+            let (none_body, none_args) = graph.create_block_with_arg_vars(1);
+            let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
+            for _ in 0..3 {
+                let _ = graph.create_block();
+            }
+            let marker = graph.create_block();
+            graph.startblock = marker;
+            assert!(
+                marker.0 > switch_block.0,
+                "{name}: portal startblock must sit after the SSI switch in storage: marker={marker:?} switch={switch_block:?}"
+            );
 
-        let green = graph.alloc_value_var();
-        let red = graph.alloc_value_var();
-        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[1], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&none_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&some_args[0], ConcreteType::GcRef);
-        graph.blocks[marker.0].inputargs = vec![green.clone(), red.clone()];
+            let green = graph.alloc_value_var();
+            let red = graph.alloc_value_var();
+            FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+            FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&switch_args[0], ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&switch_args[1], ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&none_args[0], ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&some_args[0], ConcreteType::GcRef);
+            graph.blocks[marker.0].inputargs = vec![green.clone(), red.clone()];
 
-        let receiver = graph
-            .push_op_var(marker, OpKind::ConstRefNull, true)
-            .unwrap();
-        let opt = graph
-            .push_op_var(
+            let receiver = graph
+                .push_op_var(marker, OpKind::ConstRefNull, true)
+                .unwrap();
+            let opt = graph
+                .push_op_var(
+                    marker,
+                    OpKind::Call {
+                        target: CallTarget::method(
+                            "jit_merge_point",
+                            Some("TupleHashJitDriver".into()),
+                        ),
+                        args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .expect("marker call defines the Option result");
+            let disc = graph
+                .push_op_var(
+                    marker,
+                    OpKind::FieldRead {
+                        base: opt,
+                        field: FieldDescriptor::new("__discriminant", Some("Option".into())),
+                        ty: ValueType::Int,
+                        pure: disc_pure,
+                    },
+                    true,
+                )
+                .expect("discriminant FieldRead in the marker block");
+            graph.closeblock(
                 marker,
-                OpKind::Call {
-                    target: CallTarget::method(
-                        "jit_merge_point",
-                        Some("TupleHashJitDriver".into()),
-                    ),
-                    args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .expect("marker call defines the Option result");
-        let disc = graph
-            .push_op_var(
-                marker,
-                OpKind::FieldRead {
-                    base: opt,
-                    field: FieldDescriptor::new("__discriminant", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .expect("discriminant FieldRead in the marker block");
-        graph.closeblock(
-            marker,
-            vec![Link::from_variables(
-                &graph,
-                vec![disc, red.clone()],
-                switch_block,
-                None,
-            )],
-        );
+                vec![Link::from_variables(
+                    &graph,
+                    vec![disc, red.clone()],
+                    switch_block,
+                    None,
+                )],
+            );
 
-        graph.block_mut(switch_block).exitswitch = Some(ExitSwitch::Value(switch_args[0].clone()));
-        let none_link = Link::from_variables(
-            &graph,
-            vec![switch_args[1].clone()],
-            none_body,
-            Some(ExitCase::Const(ConstValue::Int(0))),
-        )
-        .with_llexitcase_from_exitcase();
-        let some_link = Link::from_variables(
-            &graph,
-            vec![switch_args[0].clone()],
-            some_arm,
-            Some(ExitCase::Const(ConstValue::Int(1))),
-        )
-        .with_llexitcase_from_exitcase();
-        graph.closeblock(switch_block, vec![none_link, some_link]);
-        let payload = graph
-            .push_op_var(
-                some_arm,
-                OpKind::FieldRead {
-                    base: some_args[0].clone(),
-                    field: FieldDescriptor::new("__pos_0", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .expect("Some-arm payload FieldRead");
-        graph.set_return(some_arm, Some(payload));
-        graph.set_return(none_body, Some(none_args[0].clone()));
-
-        let mut cc = CallControl::new();
-        cc.setup_jitdriver(
-            CallPath::from_segments(["autoreds_portal_marker_ssi_disc"]),
-            vec!["greenkey".to_string()],
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            true,
-            Vec::new(),
-            Vec::new(),
-            CallPath::from_segments(["autoreds_portal_marker_ssi_disc"]),
-        );
-        let result = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .with_portal_jd(Some(0))
-            .transform(&graph);
-        let rewritten = &result.graph;
-        assert_eq!(rewritten.startblock, marker);
-        let marker_block = rewritten.block(marker);
-        assert!(
-            marker_block
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::JitMergePoint { .. })),
-            "portal marker must lower to JitMergePoint: {:?}",
-            marker_block.operations
-        );
-        let mut cursor = rewritten.startblock;
-        let mut seen = std::collections::HashSet::new();
-        let mut reached_none = false;
-        while seen.insert(cursor.0) {
-            let block = rewritten.block(cursor);
-            if cursor == some_arm {
-                panic!(
-                    "Some arm must be unreachable after the SSI None fold; ops={:?}",
-                    block.operations
+            graph.block_mut(switch_block).exitswitch =
+                Some(ExitSwitch::Value(switch_args[0].clone()));
+            if none_is_int_zero {
+                let none_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[1].clone()],
+                    none_body,
+                    Some(ExitCase::Const(ConstValue::Int(0))),
+                )
+                .with_llexitcase_from_exitcase();
+                let some_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[0].clone()],
+                    some_arm,
+                    Some(ExitCase::Const(ConstValue::Int(1))),
+                )
+                .with_llexitcase_from_exitcase();
+                graph.closeblock(switch_block, vec![none_link, some_link]);
+            } else {
+                let some_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[0].clone()],
+                    some_arm,
+                    Some(ExitCase::Const(ConstValue::Int(1))),
+                )
+                .with_llexitcase_from_exitcase();
+                let none_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[1].clone()],
+                    none_body,
+                    Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
                 );
+                graph.closeblock(switch_block, vec![some_link, none_link]);
             }
-            if cursor == none_body {
-                reached_none = true;
-                break;
-            }
-            assert!(
-                block.exitswitch.is_none(),
-                "block {cursor:?} still switches: {:?}",
-                block.exitswitch
+            let payload = graph
+                .push_op_var(
+                    some_arm,
+                    OpKind::FieldRead {
+                        base: some_args[0].clone(),
+                        field: FieldDescriptor::new("__pos_0", Some("Option".into())),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                    true,
+                )
+                .expect("Some-arm payload FieldRead");
+            graph.set_return(some_arm, Some(payload));
+            graph.set_return(none_body, Some(none_args[0].clone()));
+
+            let mut cc = CallControl::new();
+            cc.setup_jitdriver(
+                CallPath::from_segments([name]),
+                vec!["greenkey".to_string()],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                Vec::new(),
+                Vec::new(),
+                CallPath::from_segments([name]),
             );
-            assert_eq!(
-                block.exits.len(),
-                1,
-                "block {cursor:?} exits={:?} ops={:?}",
-                block.exits,
-                block.operations
-            );
+            let result = Transformer::new(&GraphTransformConfig::default())
+                .with_callcontrol(&mut cc)
+                .with_portal_jd(Some(0))
+                .transform(&graph);
+            let rewritten = &result.graph;
+            assert_eq!(rewritten.startblock, marker, "{name}");
+            let marker_block = rewritten.block(marker);
             assert!(
-                block
+                marker_block
                     .operations
                     .iter()
-                    .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
-                "SSI discriminant copy must drop getfield_gc_i of the Option: {:?}",
-                block.operations
+                    .any(|op| matches!(op.kind, OpKind::JitMergePoint { .. })),
+                "{name}: portal marker must lower to JitMergePoint: {:?}",
+                marker_block.operations
             );
-            cursor = block.exits[0].target;
-        }
-        assert!(
-            reached_none,
-            "portal continuation must reach the None arm; last={cursor:?}"
-        );
-    }
-
-    /// Production `if let Some(result) = jit_merge_point(...)`: SwitchInt
-    /// keeps the Some tag (`Int(1)`) and None as `"default"` — no 0-like
-    /// `llexitcase`. Flatten still emitted `getfield_gc_i_pure` of the
-    /// Void marker Option (`tuple_hash_portal_portal` pc 24).
-    #[test]
-    fn autoreds_portal_marker_none_folds_if_let_some_default() {
-        use crate::codewriter::call::CallControl;
-        use crate::flowspace::model::ConstValue;
-        use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
-        use crate::parse::CallPath;
-
-        let mut graph = FunctionGraph::new("autoreds_portal_marker_if_let_some");
-        let (switch_block, switch_args) = graph.create_block_with_arg_vars(2);
-        let (none_body, none_args) = graph.create_block_with_arg_vars(1);
-        let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
-        for _ in 0..3 {
-            let _ = graph.create_block();
-        }
-        let marker = graph.create_block();
-        graph.startblock = marker;
-        assert!(
-            marker.0 > switch_block.0,
-            "portal startblock must sit after the SSI switch in storage: marker={marker:?} switch={switch_block:?}"
-        );
-
-        let green = graph.alloc_value_var();
-        let red = graph.alloc_value_var();
-        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[1], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&none_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&some_args[0], ConcreteType::GcRef);
-        graph.blocks[marker.0].inputargs = vec![green.clone(), red.clone()];
-
-        let receiver = graph
-            .push_op_var(marker, OpKind::ConstRefNull, true)
-            .unwrap();
-        let opt = graph
-            .push_op_var(
-                marker,
-                OpKind::Call {
-                    target: CallTarget::method(
-                        "jit_merge_point",
-                        Some("TupleHashJitDriver".into()),
-                    ),
-                    args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .expect("marker call defines the Option result");
-        let disc = graph
-            .push_op_var(
-                marker,
-                OpKind::FieldRead {
-                    base: opt,
-                    field: FieldDescriptor::new("__discriminant", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: true,
-                },
-                true,
-            )
-            .expect("discriminant FieldRead in the marker block");
-        graph.closeblock(
-            marker,
-            vec![Link::from_variables(
-                &graph,
-                vec![disc, red.clone()],
-                switch_block,
-                None,
-            )],
-        );
-
-        graph.block_mut(switch_block).exitswitch = Some(ExitSwitch::Value(switch_args[0].clone()));
-        let some_link = Link::from_variables(
-            &graph,
-            vec![switch_args[0].clone()],
-            some_arm,
-            Some(ExitCase::Const(ConstValue::Int(1))),
-        )
-        .with_llexitcase_from_exitcase();
-        let none_link = Link::from_variables(
-            &graph,
-            vec![switch_args[1].clone()],
-            none_body,
-            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
-        );
-        graph.closeblock(switch_block, vec![some_link, none_link]);
-        let payload = graph
-            .push_op_var(
-                some_arm,
-                OpKind::FieldRead {
-                    base: some_args[0].clone(),
-                    field: FieldDescriptor::new("__pos_0", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .expect("Some-arm payload FieldRead");
-        graph.set_return(some_arm, Some(payload));
-        graph.set_return(none_body, Some(none_args[0].clone()));
-
-        let mut cc = CallControl::new();
-        cc.setup_jitdriver(
-            CallPath::from_segments(["autoreds_portal_marker_if_let_some"]),
-            vec!["greenkey".to_string()],
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            true,
-            Vec::new(),
-            Vec::new(),
-            CallPath::from_segments(["autoreds_portal_marker_if_let_some"]),
-        );
-        let result = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .with_portal_jd(Some(0))
-            .transform(&graph);
-        let rewritten = &result.graph;
-        assert_eq!(rewritten.startblock, marker);
-        let marker_block = rewritten.block(marker);
-        assert!(
-            marker_block
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::JitMergePoint { .. })),
-            "portal marker must lower to JitMergePoint: {:?}",
-            marker_block.operations
-        );
-        let mut cursor = rewritten.startblock;
-        let mut seen = std::collections::HashSet::new();
-        let mut reached_none = false;
-        while seen.insert(cursor.0) {
-            let block = rewritten.block(cursor);
-            if cursor == some_arm {
-                panic!(
-                    "Some arm must be unreachable after the if-let None fold; ops={:?}",
+            let mut cursor = rewritten.startblock;
+            let mut seen = std::collections::HashSet::new();
+            let mut reached_none = false;
+            while seen.insert(cursor.0) {
+                let block = rewritten.block(cursor);
+                if cursor == some_arm {
+                    panic!(
+                        "{name}: Some arm must be unreachable after the None fold; ops={:?}",
+                        block.operations
+                    );
+                }
+                if cursor == none_body {
+                    reached_none = true;
+                    break;
+                }
+                assert!(
+                    block.exitswitch.is_none(),
+                    "{name}: block {cursor:?} still switches: {:?}",
+                    block.exitswitch
+                );
+                assert_eq!(
+                    block.exits.len(),
+                    1,
+                    "{name}: block {cursor:?} exits={:?} ops={:?}",
+                    block.exits,
                     block.operations
                 );
-            }
-            if cursor == none_body {
-                reached_none = true;
-                break;
+                assert!(
+                    block
+                        .operations
+                        .iter()
+                        .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+                    "{name}: discriminant copy must drop getfield_gc_i of the Option: {:?}",
+                    block.operations
+                );
+                cursor = block.exits[0].target;
             }
             assert!(
-                block.exitswitch.is_none(),
-                "block {cursor:?} still switches: {:?}",
-                block.exitswitch
+                reached_none,
+                "{name}: portal continuation must reach the None arm; last={cursor:?}"
             );
-            assert_eq!(
-                block.exits.len(),
-                1,
-                "block {cursor:?} exits={:?} ops={:?}",
-                block.exits,
-                block.operations
-            );
-            assert!(
-                block
-                    .operations
-                    .iter()
-                    .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
-                "if-let Some default must drop getfield_gc_i of the Option: {:?}",
-                block.operations
-            );
-            cursor = block.exits[0].target;
         }
-        assert!(
-            reached_none,
-            "portal continuation must take the default None arm; last={cursor:?}"
-        );
     }
 
     /// Production `tuple_hash_portal_portal`: flatten concatenates the
@@ -45671,13 +44525,11 @@ mod tests {
     /// read that result keeps only the false successor.
     #[test]
     fn eval_loop_jit_can_enter_jit_marker_lowers_to_loop_header_false() {
-        use crate::front::mir::lower_function;
         use crate::model::ExitCase;
-        use majit_charon_reader::Llbc;
+        use crate::test_support::{load_ullbc, lower_function};
 
-        let llbc =
-            Llbc::load(crate::runtime_names::artifacts::JIT_ULLBC).expect("load pyre-jit LLBC");
-        let graph = lower_function(&llbc, "eval_loop_jit").expect("lower eval_loop_jit");
+        let llbc = load_ullbc(crate::runtime_names::artifacts::JIT_ULLBC);
+        let graph = lower_function(llbc, "eval_loop_jit").expect("lower eval_loop_jit");
         let roots = default_jitdriver_receiver_roots();
 
         let mut marker_block = None;
@@ -47997,16 +46849,7 @@ mod tests {
             let mut graph = FunctionGraph::new(name);
             let entry = graph.startblock;
             let operand = graph
-                .push_op_var(
-                    entry,
-                    OpKind::Input {
-                        name: "v".into(),
-                        ty: src_ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(entry, OpKind::input("v", src_ty), true)
                 .unwrap();
             let cast = graph
                 .push_op_var(
@@ -49177,67 +48020,41 @@ mod tests {
     /// (`rpython/rlib/jit.py`).
     #[test]
     fn we_are_jitted_specializes_to_symbolic() {
-        let mut graph = FunctionGraph::new("we_are_jitted_specialize");
-        let entry = graph.startblock;
-        let target = CallTarget::function_path(["majit_metainterp", "jit", "we_are_jitted"]);
-        let result_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target,
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Bool,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result_var.clone()));
-        fold_we_are_jitted_calls(&mut graph);
-        let op = graph.blocks[0]
-            .operations
-            .iter()
-            .find(|op| op.result.as_ref() == Some(&result_var))
-            .expect("we_are_jitted op present");
-        match &op.kind {
-            OpKind::ConstSymbolic { tag, .. } => assert_eq!(
-                *tag,
-                crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID
-            ),
-            other => panic!("expected ConstSymbolic, got {other:?}"),
-        }
-    }
-
-    /// `look_inside_iff` emits `majit_rlib::jit::we_are_jitted`; the
-    /// fold must recognise that spelling too (`rlib/jit.py we_are_jitted`).
-    #[test]
-    fn we_are_jitted_rlib_path_specializes_to_symbolic() {
-        let mut graph = FunctionGraph::new("we_are_jitted_rlib_specialize");
-        let entry = graph.startblock;
-        let target = CallTarget::function_path(["majit_rlib", "jit", "we_are_jitted"]);
-        let result_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target,
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Bool,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result_var.clone()));
-        fold_we_are_jitted_calls(&mut graph);
-        let op = graph.blocks[0]
-            .operations
-            .iter()
-            .find(|op| op.result.as_ref() == Some(&result_var))
-            .expect("we_are_jitted op present");
-        match &op.kind {
-            OpKind::ConstSymbolic { tag, .. } => assert_eq!(
-                *tag,
-                crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID
-            ),
-            other => panic!("expected ConstSymbolic, got {other:?}"),
+        for (graph_name, jit_crate) in [
+            ("we_are_jitted_specialize", "majit_metainterp"),
+            // `look_inside_iff` emits `majit_rlib::jit::we_are_jitted`; the
+            // fold must recognise that spelling too (`rlib/jit.py we_are_jitted`).
+            ("we_are_jitted_rlib_specialize", "majit_rlib"),
+        ] {
+            let mut graph = FunctionGraph::new(graph_name);
+            let entry = graph.startblock;
+            let target = CallTarget::function_path([jit_crate, "jit", "we_are_jitted"]);
+            let result_var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target,
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Bool,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(result_var.clone()));
+            fold_we_are_jitted_calls(&mut graph);
+            let op = graph.blocks[0]
+                .operations
+                .iter()
+                .find(|op| op.result.as_ref() == Some(&result_var))
+                .unwrap_or_else(|| panic!("{jit_crate}: we_are_jitted op present"));
+            match &op.kind {
+                OpKind::ConstSymbolic { tag, .. } => assert_eq!(
+                    *tag,
+                    crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID,
+                    "{jit_crate}"
+                ),
+                other => panic!("{jit_crate}: expected ConstSymbolic, got {other:?}"),
+            }
         }
     }
 
@@ -53591,12 +52408,7 @@ mod tests {
         let ptr = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "p".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("p", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -53943,211 +52755,124 @@ mod tests {
         );
     }
 
-    /// Producer `object_space` (`FUNC.RESULT` Ref, dest Void) then
-    /// consumer `w_base_exception` (`FUNC.ARGS` Ref). The producer
-    /// result register is the consumer receiver; no ConstRefAddr.
+    /// Producer `object_space` (`FUNC.RESULT` Ref, dest Void) then consumer
+    /// `w_base_exception` (`FUNC.ARGS` Ref). A declared `return_type` or
+    /// `residual_return_type` restamps the Void dest so the producer result
+    /// is the consumer receiver; no ConstRefAddr.
     #[test]
-    fn declared_ref_void_producer_result_feeds_ref_consumer_receiver() {
+    fn void_producer_ref_result_feeds_ref_consumer_receiver() {
         use crate::call::CallControl;
 
-        let mut producer = FunctionGraph::new("object_space").with_return_type("ObjSpace");
-        producer.set_return(producer.startblock, None);
+        for (name, declared) in [
+            ("declared", true),  // with_return_type("ObjSpace")
+            ("residual", false), // residual_return_type "ref"
+        ] {
+            let mut producer = FunctionGraph::new("object_space");
+            if declared {
+                producer = producer.with_return_type("ObjSpace");
+            } else {
+                producer.residual_return_type = Some("ref".into());
+            }
+            producer.set_return(producer.startblock, None);
 
-        let mut consumer = FunctionGraph::new("w_base_exception");
-        let self_var = consumer.alloc_value_var();
-        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
-        consumer.push_op_with_result_var(
-            consumer.startblock,
-            OpKind::Input {
-                name: "self".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            self_var,
-        );
-        consumer.set_return(consumer.startblock, None);
+            let mut consumer = FunctionGraph::new("w_base_exception");
+            let self_var = consumer.alloc_value_var();
+            consumer.push_inputarg_var(consumer.startblock, self_var.clone());
+            consumer.push_op_with_result_var(
+                consumer.startblock,
+                OpKind::input("self", ValueType::Ref(None)),
+                self_var,
+            );
+            consumer.set_return(consumer.startblock, None);
 
-        let mut cc = CallControl::new();
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["object_space"]),
-            producer,
-        );
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["w_base_exception"]),
-            consumer.with_return_type("W_Root"),
-        );
-        cc.find_all_graphs_for_tests();
+            let mut cc = CallControl::new();
+            cc.register_function_graph(
+                crate::parse::CallPath::from_segments(["object_space"]),
+                producer,
+            );
+            cc.register_function_graph(
+                crate::parse::CallPath::from_segments(["w_base_exception"]),
+                consumer.with_return_type("W_Root"),
+            );
+            cc.find_all_graphs_for_tests();
 
-        let mut caller = FunctionGraph::new("cached_base_exception");
-        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["object_space"]),
-                args: crate::model::call_args(vec![]),
-                result_ty: ValueType::Void,
-            },
-            space.clone(),
-        );
-        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["w_base_exception"]),
-                args: crate::model::call_args(vec![space.clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-            exc.clone(),
-        );
-        caller.set_return(caller.startblock, Some(exc));
+            let mut caller = FunctionGraph::new("cached_base_exception");
+            let space = caller.alloc_value_var_with_type(ConcreteType::Void);
+            caller.push_op_with_result_var(
+                caller.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["object_space"]),
+                    args: crate::model::call_args(vec![]),
+                    result_ty: ValueType::Void,
+                },
+                space.clone(),
+            );
+            let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
+            caller.push_op_with_result_var(
+                caller.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["w_base_exception"]),
+                    args: crate::model::call_args(vec![space.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                exc.clone(),
+            );
+            caller.set_return(caller.startblock, Some(exc));
 
-        let config = GraphTransformConfig::default();
-        let transformed = Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(&caller);
-        let ops = &transformed.graph.block(caller.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
-            "receiver comes from the producer result, not a materialized constant: {ops:?}"
-        );
-        let inlines: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match &op.kind {
-                OpKind::InlineCall {
-                    jitcode,
-                    args_r,
-                    result_kind,
-                    arg_classes,
-                    ..
-                } => Some((
-                    jitcode.0.name.as_str(),
-                    args_r.clone(),
-                    *result_kind,
-                    arg_classes.clone(),
-                    op.result.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
-        assert_eq!(inlines[0].0, "object_space");
-        assert!(inlines[0].1.is_empty(), "object_space takes no args");
-        assert_eq!(
-            inlines[0].2, 'r',
-            "declared Ref RESULT encodes a result register, not NO_RETURN_REG"
-        );
-        assert_eq!(inlines[0].4, Some(space.clone()));
-        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
-        assert_eq!(inlines[1].0, "w_base_exception");
-        assert_eq!(inlines[1].1, vec![space.clone()]);
-        assert_eq!(inlines[1].2, 'r');
-        assert_eq!(inlines[1].3, "r");
-    }
-
-    /// Look-inside producer with unstamped `return_type` still carries
-    /// FUNC.RESULT on `residual_return_type`. That token must restamp a
-    /// Void dest so the consumer's Ref actual is the producer result.
-    #[test]
-    fn residual_ref_void_producer_result_feeds_ref_consumer_receiver() {
-        use crate::call::CallControl;
-
-        let mut producer = FunctionGraph::new("object_space");
-        producer.set_return(producer.startblock, None);
-        producer.residual_return_type = Some("ref".into());
-
-        let mut consumer = FunctionGraph::new("w_base_exception");
-        let self_var = consumer.alloc_value_var();
-        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
-        consumer.push_op_with_result_var(
-            consumer.startblock,
-            OpKind::Input {
-                name: "self".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            self_var,
-        );
-        consumer.set_return(consumer.startblock, None);
-
-        let mut cc = CallControl::new();
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["object_space"]),
-            producer,
-        );
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["w_base_exception"]),
-            consumer.with_return_type("W_Root"),
-        );
-        cc.find_all_graphs_for_tests();
-
-        let mut caller = FunctionGraph::new("cached_base_exception");
-        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["object_space"]),
-                args: crate::model::call_args(vec![]),
-                result_ty: ValueType::Void,
-            },
-            space.clone(),
-        );
-        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["w_base_exception"]),
-                args: crate::model::call_args(vec![space.clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-            exc.clone(),
-        );
-        caller.set_return(caller.startblock, Some(exc));
-
-        let config = GraphTransformConfig::default();
-        let transformed = Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(&caller);
-        let ops = &transformed.graph.block(caller.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
-            "receiver comes from the producer result, not a materialized constant: {ops:?}"
-        );
-        let inlines: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match &op.kind {
-                OpKind::InlineCall {
-                    jitcode,
-                    args_r,
-                    result_kind,
-                    arg_classes,
-                    ..
-                } => Some((
-                    jitcode.0.name.as_str(),
-                    args_r.clone(),
-                    *result_kind,
-                    arg_classes.clone(),
-                    op.result.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
-        assert_eq!(inlines[0].0, "object_space");
-        assert!(inlines[0].1.is_empty(), "object_space takes no args");
-        assert_eq!(
-            inlines[0].2, 'r',
-            "residual Ref FUNC.RESULT encodes a result register, not NO_RETURN_REG"
-        );
-        assert_eq!(inlines[0].4, Some(space.clone()));
-        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
-        assert_eq!(inlines[1].0, "w_base_exception");
-        assert_eq!(inlines[1].1, vec![space.clone()]);
-        assert_eq!(inlines[1].2, 'r');
-        assert_eq!(inlines[1].3, "r");
+            let config = GraphTransformConfig::default();
+            let transformed = Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(&caller);
+            let ops = &transformed.graph.block(caller.startblock).operations;
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+                "{name}: receiver comes from the producer result, not a materialized constant: {ops:?}"
+            );
+            let inlines: Vec<_> = ops
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::InlineCall {
+                        jitcode,
+                        args_r,
+                        result_kind,
+                        arg_classes,
+                        ..
+                    } => Some((
+                        jitcode.0.name.as_str(),
+                        args_r.clone(),
+                        *result_kind,
+                        arg_classes.clone(),
+                        op.result.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                inlines.len(),
+                2,
+                "{name}: expected producer then consumer: {ops:?}"
+            );
+            assert_eq!(inlines[0].0, "object_space", "{name}");
+            assert!(
+                inlines[0].1.is_empty(),
+                "{name}: object_space takes no args"
+            );
+            assert_eq!(
+                inlines[0].2, 'r',
+                "{name}: Ref RESULT encodes a result register, not NO_RETURN_REG"
+            );
+            assert_eq!(inlines[0].4, Some(space.clone()), "{name}");
+            assert_eq!(
+                FunctionGraph::concretetype_of(&space),
+                ConcreteType::GcRef,
+                "{name}"
+            );
+            assert_eq!(inlines[1].0, "w_base_exception", "{name}");
+            assert_eq!(inlines[1].1, vec![space.clone()], "{name}");
+            assert_eq!(inlines[1].2, 'r', "{name}");
+            assert_eq!(inlines[1].3, "r", "{name}");
+        }
     }
 
     /// A front-dropped dest of a callee that declares Ref is minted from
@@ -54656,39 +53381,43 @@ mod tests {
     }
 
     /// A raw pointer is already kind `'int'` (`history.py getkind`).
-    /// `rewrite_op_cast_ptr_to_int` returns None and aliases the operand.
+    /// The rewrite returns None and aliases the operand.
     #[test]
-    fn lltype_cast_ptr_to_int_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_raw_to_int");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "lltypesystem",
-            "lltype",
-            "cast_ptr_to_int",
-        ]);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![raw.clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&raw),
-            &ValueType::Int,
-            "cast_raw_to_int",
-            &mut graph,
-        ) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
-            _ => panic!("expected Identity alias"),
+    fn cast_ptr_to_int_or_adr_of_int_aliases() {
+        for (fn_name, module, func) in [
+            // `rewrite_op_cast_ptr_to_int` returns None and aliases the operand.
+            ("cast_raw_to_int", "lltype", "cast_ptr_to_int"),
+            // Non-GC `cast_ptr_to_adr` returns None (identity). Address is `'int'`.
+            ("cast_ptr_to_adr_raw", "llmemory", "cast_ptr_to_adr"),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new(fn_name);
+            let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let target =
+                CallTarget::function_path(["rpython", "rtyper", "lltypesystem", module, func]);
+            let op = SpaceOperation {
+                result: Some(result),
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(vec![raw.clone()]),
+                    result_ty: ValueType::Int,
+                },
+            };
+            match transformer.rewrite_op_direct_call(
+                &op,
+                &target,
+                std::slice::from_ref(&raw),
+                &ValueType::Int,
+                fn_name,
+                &mut graph,
+            ) {
+                RewriteResult::Identity(alias) => {
+                    assert_eq!(alias, raw, "{fn_name}");
+                }
+                _ => panic!("{fn_name}: expected Identity alias"),
+            }
         }
     }
 
@@ -54741,42 +53470,6 @@ mod tests {
         }
     }
 
-    /// Non-GC `cast_ptr_to_adr` returns None (identity). Address is `'int'`.
-    #[test]
-    fn llmemory_cast_ptr_to_adr_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_ptr_to_adr_raw");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "lltypesystem",
-            "llmemory",
-            "cast_ptr_to_adr",
-        ]);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![raw.clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&raw),
-            &ValueType::Int,
-            "cast_ptr_to_adr_raw",
-            &mut graph,
-        ) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
-            _ => panic!("expected Identity alias"),
-        }
-    }
-
     /// `rbuiltin.py rtype_cast_ptr_to_adr` genop is UnaryOp `cast_ptr_to_adr`.
     /// GC still Aborts RawAddr (`rewrite_op_cast_ptr_to_adr`).
     #[test]
@@ -54812,47 +53505,32 @@ mod tests {
         }
     }
 
-    /// Non-GC UnaryOp `cast_ptr_to_adr` is identity, like the host Call.
+    /// Non-GC unary pointer/address/int casts alias the operand.
+    /// Address is kind `'int'`.
     #[test]
-    fn unary_cast_ptr_to_adr_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_ptr_to_adr_unop_raw");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::UnaryOp {
-                op: "cast_ptr_to_adr".into(),
-                operand: raw.clone(),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_operation(&op, "cast_ptr_to_adr_unop_raw", &mut graph) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
-            _ => panic!("expected Identity alias"),
-        }
-    }
-
-    /// Address is kind `'int'`; UnaryOp `cast_adr_to_int` aliases.
-    #[test]
-    fn unary_cast_adr_to_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_adr_to_int_unop");
-        let adr = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::UnaryOp {
-                op: "cast_adr_to_int".into(),
-                operand: adr.clone(),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_operation(&op, "cast_adr_to_int_unop", &mut graph) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, adr),
-            _ => panic!("expected Identity alias"),
+    fn unary_cast_int_aliases() {
+        for (graph_name, op) in [
+            ("cast_ptr_to_adr_unop_raw", "cast_ptr_to_adr"), // identity, like the host Call
+            ("cast_adr_to_int_unop", "cast_adr_to_int"),
+            ("unary_cast_raw_to_int", "cast_ptr_to_int"), // rewrite_op_cast_ptr_to_int implicit None; Call form is lltype_cast_ptr_to_int_of_int_aliases
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new(graph_name);
+            let operand = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let space_op = SpaceOperation {
+                result: Some(result),
+                kind: OpKind::UnaryOp {
+                    op: op.into(),
+                    operand: operand.clone(),
+                    result_ty: ValueType::Int,
+                },
+            };
+            match transformer.rewrite_operation(&space_op, graph_name, &mut graph) {
+                RewriteResult::Identity(alias) => assert_eq!(alias, operand, "{op}"),
+                _ => panic!("{op}: expected Identity alias"),
+            }
         }
     }
 
@@ -54888,31 +53566,6 @@ mod tests {
             &mut graph,
         ) {
             RewriteResult::Identity(alias) => assert_eq!(alias, adr),
-            _ => panic!("expected Identity alias"),
-        }
-    }
-
-    /// UnaryOp `cast_ptr_to_int` of an already-int operand aliases
-    /// (`rewrite_op_cast_ptr_to_int` implicit None). The Call form is
-    /// `lltype_cast_ptr_to_int_of_int_aliases`; a leftover UnaryOp would
-    /// assemble as the unwired `cast_ptr_to_int/i>i`.
-    #[test]
-    fn unary_cast_ptr_to_int_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("unary_cast_raw_to_int");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::UnaryOp {
-                op: "cast_ptr_to_int".into(),
-                operand: raw.clone(),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_operation(&op, "unary_cast_raw_to_int", &mut graph) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
             _ => panic!("expected Identity alias"),
         }
     }
@@ -55781,7 +54434,6 @@ mod tests {
     /// Annotate `rffi.cast` → rtype `force_cast` → jtransform identity.
     #[test]
     fn rffi_cast_ccharp_to_carrayptr_annotate_rtype_jtransform_is_identity() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::annotator::builtin::rffi_cast;
         use crate::annotator::model::{SomeType, SomeValue};
@@ -55790,8 +54442,7 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::rffi::{CArrayPtr, CCHARP};
         use crate::translator::rtyper::rbuiltin::rtype_force_cast;
         use crate::translator::rtyper::rmodel::{PtrRepr, Repr};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
         use std::collections::HashMap;
         use std::rc::Rc;
         use std::sync::Arc;
@@ -55820,17 +54471,13 @@ mod tests {
             entry_ty
         );
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let spaceop = crate::flowspace::model::SpaceOperation::new(
             "simple_call",
             Vec::new(),
             Hlvalue::Variable(Variable::new()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
         hop.args_s.borrow_mut().push(s_restype);
         hop.args_s.borrow_mut().push(s_p);
@@ -55900,16 +54547,7 @@ mod tests {
             .insert("bytecode::CodeObject".to_string());
         let mut graph = FunctionGraph::new("cast_int_to_codeobject");
         let n = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("n", ValueType::Int), true)
             .unwrap();
         FunctionGraph::set_concretetype_of_inline(&n, ConcreteType::Signed);
         graph.push_inputarg_var(graph.startblock, n.clone());
@@ -56475,16 +55113,7 @@ mod tests {
         let mut transformer = Transformer::new(&config);
         let mut graph = FunctionGraph::new("ll_stringslice_startstop");
         let s1 = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "s1".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("s1", ValueType::Str), true)
             .unwrap();
         s1.set_concretetype(Some(OBJECTPTR.clone()));
         assert!(
@@ -56929,12 +55558,7 @@ mod tests {
         let result_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "result".into(),
-                    ty: result_ty.clone(),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("result", result_ty.clone()),
                 true,
             )
             .unwrap();
@@ -57138,12 +55762,7 @@ mod tests {
         let result_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "result".into(),
-                    ty: result_ty.clone(),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("result", result_ty.clone()),
                 true,
             )
             .unwrap();
@@ -57225,12 +55844,7 @@ mod tests {
         let result_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "result".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("result", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -57449,39 +56063,25 @@ mod tests {
             .expect("OS_ARRAYCOPY must carry single_write_descr_array")
     }
 
-    /// Dest `Ptr(GcArray(Signed))` names an Int ARRAY, the dest of
-    /// `rgc.ll_arraycopy`'s `setarrayitem`.
+    /// Dest `Ptr(GcArray(Signed|Float))` names an Int/Float ARRAY (`rgc.ll_arraycopy`).
     #[test]
-    fn list_ll_arraycopy_int_dest_extradescr_is_int() {
+    fn list_ll_arraycopy_dest_extradescr_matches_item_type() {
         use crate::translator::rtyper::lltypesystem::lltype::{
             Array, LowLevelType, Ptr, PtrTarget,
         };
-
-        let dest_ty = LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Array(Array::gc(LowLevelType::Signed)),
-        }));
-        let descr = list_ll_arraycopy_write_descr_for_dest(dest_ty);
-        let ad = descr
-            .as_array_descr()
-            .expect("write descr must be an array descr");
-        assert_eq!(ad.item_type(), majit_ir::value::Type::Int);
-    }
-
-    /// Dest `Ptr(GcArray(Float))` names a Float ARRAY.
-    #[test]
-    fn list_ll_arraycopy_float_dest_extradescr_is_float() {
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, LowLevelType, Ptr, PtrTarget,
-        };
-
-        let dest_ty = LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Array(Array::gc(LowLevelType::Float)),
-        }));
-        let descr = list_ll_arraycopy_write_descr_for_dest(dest_ty);
-        let ad = descr
-            .as_array_descr()
-            .expect("write descr must be an array descr");
-        assert_eq!(ad.item_type(), majit_ir::value::Type::Float);
+        for (name, elem, expected) in [
+            ("int", LowLevelType::Signed, majit_ir::value::Type::Int),
+            ("float", LowLevelType::Float, majit_ir::value::Type::Float),
+        ] {
+            let dest_ty = LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Array(Array::gc(elem)),
+            }));
+            let descr = list_ll_arraycopy_write_descr_for_dest(dest_ty);
+            let ad = descr
+                .as_array_descr()
+                .unwrap_or_else(|| panic!("{name}: write descr must be an array descr"));
+            assert_eq!(ad.item_type(), expected, "{name}");
+        }
     }
 
     /// Dest pointing at the physical object items block (`newlist_clear_shape`
@@ -57853,12 +56453,7 @@ mod tests {
         graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "self".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("self", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -57878,36 +56473,21 @@ mod tests {
         callee
             .push_op_var(
                 callee.startblock,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("self", ValueType::Void),
                 true,
             )
             .unwrap();
         callee
             .push_op_var(
                 callee.startblock,
-                OpKind::Input {
-                    name: "a".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("a", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         callee
             .push_op_var(
                 callee.startblock,
-                OpKind::Input {
-                    name: "b".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("b", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -58551,16 +57131,7 @@ mod tests {
         let mut graph = FunctionGraph::new("new");
         let bb = graph.startblock;
         let obj = graph
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "strategy".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("strategy", ValueType::Ref(None)), true)
             .unwrap();
         let zero = graph.push_op_var(bb, OpKind::ConstInt(0), true).unwrap();
         graph.push_op_var(
@@ -58604,28 +57175,10 @@ mod tests {
         let mut graph = FunctionGraph::new("publish_version");
         let bb = graph.startblock;
         let obj = graph
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "strategy".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("strategy", ValueType::Ref(None)), true)
             .unwrap();
         let watcher = graph
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "watcher".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("watcher", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_op_var(
             bb,
@@ -59680,12 +58233,7 @@ mod tests {
         let receiver_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "handler".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("handler", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -59790,12 +58338,7 @@ mod tests {
         let receiver_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "handler".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("handler", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -59877,24 +58420,14 @@ mod tests {
             let mut g = FunctionGraph::new(name);
             g.push_op_var(
                 g.startblock,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("self", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
             for (i, ty) in extras.iter().enumerate() {
                 g.push_op_var(
                     g.startblock,
-                    OpKind::Input {
-                        name: format!("a{i}"),
-                        ty: ty.clone(),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input(format!("a{i}"), ty.clone()),
                     true,
                 )
                 .unwrap();
@@ -59938,12 +58471,7 @@ mod tests {
         let receiver_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("self", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -59953,12 +58481,7 @@ mod tests {
                 graph
                     .push_op_var(
                         graph.startblock,
-                        OpKind::Input {
-                            name: format!("a{i}"),
-                            ty: ty.clone(),
-                            class_root: None,
-                            param: None,
-                        },
+                        OpKind::input(format!("a{i}"), ty.clone()),
                         true,
                     )
                     .unwrap(),
@@ -60050,38 +58573,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn indirect_regular_call_kinds() {
-        let none: &[ValueType] = &[];
-        let int_only: &[ValueType] = &[ValueType::Int];
-        let int_float: &[ValueType] = &[ValueType::Int, ValueType::Float];
-        let arg_sets: &[(&str, &[ValueType], (usize, usize, usize))] = &[
-            ("r", none, (0, 1, 0)),
-            ("ir", int_only, (1, 1, 0)),
-            ("irf", int_float, (1, 1, 1)),
-        ];
-        let results = [
-            ("i", ValueType::Int, 'i'),
-            ("r", ValueType::Ref(None), 'r'),
-            ("f", ValueType::Float, 'f'),
-            ("v", ValueType::Void, 'v'),
-        ];
-        for (arg_name, extras, expect) in arg_sets {
-            for (res_name, result_ty, kind) in &results {
-                let name = format!("{arg_name}_{res_name}");
-                let result_ty = result_ty.clone();
-                let kind = *kind;
-                let expect = *expect;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check_indirect_regular_call_kind(extras, result_ty, expect, kind);
-                }));
-                if let Err(payload) = result {
-                    panic!("case {name}: {}", panic_payload_jt(&payload));
-                }
-            }
-        }
-    }
-
     fn panic_payload_jt(payload: &Box<dyn std::any::Any + Send>) -> String {
         if let Some(s) = payload.downcast_ref::<String>() {
             s.clone()
@@ -60127,24 +58618,14 @@ mod tests {
             let mut g = FunctionGraph::new(name);
             g.push_op_var(
                 g.startblock,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("self", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
             for (i, ty) in extras.iter().enumerate() {
                 g.push_op_var(
                     g.startblock,
-                    OpKind::Input {
-                        name: format!("a{i}"),
-                        ty: ty.clone(),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input(format!("a{i}"), ty.clone()),
                     true,
                 )
                 .unwrap();
@@ -60186,12 +58667,7 @@ mod tests {
         let receiver_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("self", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -60201,12 +58677,7 @@ mod tests {
                 graph
                     .push_op_var(
                         graph.startblock,
-                        OpKind::Input {
-                            name: format!("a{i}"),
-                            ty: ty.clone(),
-                            class_root: None,
-                            param: None,
-                        },
+                        OpKind::input(format!("a{i}"), ty.clone()),
                         true,
                     )
                     .unwrap(),
@@ -60290,7 +58761,7 @@ mod tests {
     }
 
     #[test]
-    fn indirect_residual_call_kinds() {
+    fn indirect_call_kind_matrices() {
         let none: &[ValueType] = &[];
         let int_only: &[ValueType] = &[ValueType::Int];
         let int_float: &[ValueType] = &[ValueType::Int, ValueType::Float];
@@ -60305,60 +58776,93 @@ mod tests {
             ("f", ValueType::Float, 'f'),
             ("v", ValueType::Void, 'v'),
         ];
-        for (arg_name, extras, expect) in arg_sets {
-            for (res_name, result_ty, kind) in &results {
-                let name = format!("{arg_name}_{res_name}");
-                let result_ty = result_ty.clone();
-                let kind = *kind;
-                let expect = *expect;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check_indirect_residual_call_kind(extras, result_ty, expect, kind);
-                }));
-                if let Err(payload) = result {
-                    panic!("case {name}: {}", panic_payload_jt(&payload));
+        let checks: [(
+            &str,
+            fn(&[ValueType], ValueType, (usize, usize, usize), char),
+        ); 2] = [
+            ("regular", check_indirect_regular_call_kind),
+            ("residual", check_indirect_residual_call_kind),
+        ];
+        for (kind_name, check) in checks {
+            for (arg_name, extras, expect) in arg_sets {
+                for (res_name, result_ty, kind) in &results {
+                    let name = format!("{kind_name}_{arg_name}_{res_name}");
+                    let result_ty = result_ty.clone();
+                    let kind = *kind;
+                    let expect = *expect;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        check(extras, result_ty, expect, kind);
+                    }));
+                    if let Err(payload) = result {
+                        panic!("case {name}: {}", panic_payload_jt(&payload));
+                    }
                 }
             }
         }
     }
 
-    /// `rpython/jit/codewriter/jtransform.py:599-606` — when a
-    /// `hint(arg, promote=True, promote_string=True)` carries both
-    /// flags, the rewrite drops one based on whether the arg's
-    /// `concretetype` is `Ptr(STR)`.  Pyre's `value_kind` is too
-    /// coarse to make that distinction (every pointer maps to `'r'`),
-    /// so `PromoteOrString` defaults to the plain `<kind>_guard_value`
-    /// path — `ref_guard_value` is safe for every Ref, including
-    /// non-string pointers.  Users who need the value-equality
-    /// `str_guard_value` shape invoke `hint_promote_string(x)`
-    /// explicitly.
+    /// Promote-string hints on a Ref operand emit `r_guard_value`.
     #[test]
-    fn transform_graph_promote_or_string_picks_ref_guard_value_for_ref_arg() {
-        let mut graph = FunctionGraph::new("demo");
-        let v_var = graph.alloc_value_var();
-        graph.push_inputarg_var(graph.startblock, v_var.clone());
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["hint_promote_or_string"]),
-                args: crate::model::call_args(vec![v_var]),
-                result_ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
+    fn transform_graph_promote_hints_emit_ref_guard_value() {
+        for (hint, kind_msg) in [
+            // `jtransform.py` `rewrite_op_hint` — when a
+            // `hint(arg, promote=True, promote_string=True)` carries both
+            // flags, the rewrite drops one based on whether the arg's
+            // `concretetype` is `Ptr(STR)`.  Pyre's `value_kind` is too
+            // coarse to make that distinction (every pointer maps to `'r'`),
+            // so `PromoteOrString` defaults to the plain `<kind>_guard_value`
+            // path — `ref_guard_value` is safe for every Ref, including
+            // non-string pointers.  Users who need the value-equality
+            // `str_guard_value` shape invoke `hint_promote_string(x)`
+            // explicitly.
+            (
+                "hint_promote_or_string",
+                "Ref arg must default to ref_guard_value (no Ptr(STR) info)",
+            ),
+            // `promote_string` lowers a `W_UnicodeObject` ref through the shared
+            // `<kind>_guard_value` family: pyre has no `Ptr(rstr.STR)` to
+            // value-compare, so the ref operand collapses to `r_guard_value`
+            // (`jtransform.py` `rewrite_op_hint`, `promote_string`).
+            (
+                "hint_promote_string",
+                "string promote on a ref must emit r_guard_value",
+            ),
+            // `promote_unicode` shares the `PromoteString` lowering — the
+            // `rstr.UNICODE` value-equality guard has no `W_UnicodeObject`
+            // counterpart, so the ref operand emits `r_guard_value`
+            // (`jtransform.py` `rewrite_op_hint`, `promote_unicode`).
+            (
+                "hint_promote_unicode",
+                "unicode promote on a ref must emit r_guard_value",
+            ),
+        ] {
+            let mut graph = FunctionGraph::new("demo");
+            let v_var = graph.alloc_value_var();
+            graph.push_inputarg_var(graph.startblock, v_var.clone());
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path([hint]),
+                    args: crate::model::call_args(vec![v_var]),
+                    result_ty: ValueType::Ref(None),
+                },
+                false,
+            );
+            graph.set_return(graph.startblock, None);
 
-        let result = transform_graph(&graph, &GraphTransformConfig::default());
-        let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 2);
-        assert!(matches!(ops[0].kind, OpKind::Live { .. }));
-        match &ops[1].kind {
-            OpKind::GuardValue { kind_char, .. } => {
-                assert_eq!(
-                    *kind_char, 'r',
-                    "Ref arg must default to ref_guard_value (no Ptr(STR) info)"
-                );
+            let result = transform_graph(&graph, &GraphTransformConfig::default());
+            let ops = &result.graph.block(graph.startblock).operations;
+            assert_eq!(ops.len(), 2, "{hint}");
+            assert!(
+                matches!(ops[0].kind, OpKind::Live { .. }),
+                "{hint}: expected Live"
+            );
+            match &ops[1].kind {
+                OpKind::GuardValue { kind_char, .. } => {
+                    assert_eq!(*kind_char, 'r', "{kind_msg}");
+                }
+                other => panic!("{hint}: expected GuardValue, got {other:?}"),
             }
-            other => panic!("expected GuardValue, got {other:?}"),
         }
     }
 
@@ -60392,76 +58896,6 @@ mod tests {
                 assert_eq!(
                     *kind_char, 'i',
                     "Int arg must route through the int_guard_value path"
-                );
-            }
-            other => panic!("expected GuardValue, got {other:?}"),
-        }
-    }
-
-    /// `promote_string` lowers a `W_UnicodeObject` ref through the shared
-    /// `<kind>_guard_value` family: pyre has no `Ptr(rstr.STR)` to
-    /// value-compare, so the ref operand collapses to `r_guard_value`
-    /// (`rpython/jit/codewriter/jtransform.py:615-631`).
-    #[test]
-    fn transform_graph_promote_string_emits_ref_guard_value() {
-        let mut graph = FunctionGraph::new("demo");
-        let v_var = graph.alloc_value_var();
-        graph.push_inputarg_var(graph.startblock, v_var.clone());
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["hint_promote_string"]),
-                args: crate::model::call_args(vec![v_var]),
-                result_ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_graph(&graph, &GraphTransformConfig::default());
-        let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 2);
-        assert!(matches!(ops[0].kind, OpKind::Live { .. }));
-        match &ops[1].kind {
-            OpKind::GuardValue { kind_char, .. } => {
-                assert_eq!(
-                    *kind_char, 'r',
-                    "string promote on a ref must emit r_guard_value"
-                );
-            }
-            other => panic!("expected GuardValue, got {other:?}"),
-        }
-    }
-
-    /// `promote_unicode` shares the `PromoteString` lowering — the
-    /// `rstr.UNICODE` value-equality guard has no `W_UnicodeObject`
-    /// counterpart, so the ref operand emits `r_guard_value`
-    /// (`rpython/jit/codewriter/jtransform.py:632-648`).
-    #[test]
-    fn transform_graph_promote_unicode_emits_ref_guard_value() {
-        let mut graph = FunctionGraph::new("demo");
-        let v_var = graph.alloc_value_var();
-        graph.push_inputarg_var(graph.startblock, v_var.clone());
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["hint_promote_unicode"]),
-                args: crate::model::call_args(vec![v_var]),
-                result_ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_graph(&graph, &GraphTransformConfig::default());
-        let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 2);
-        assert!(matches!(ops[0].kind, OpKind::Live { .. }));
-        match &ops[1].kind {
-            OpKind::GuardValue { kind_char, .. } => {
-                assert_eq!(
-                    *kind_char, 'r',
-                    "unicode promote on a ref must emit r_guard_value"
                 );
             }
             other => panic!("expected GuardValue, got {other:?}"),
@@ -61733,18 +60167,7 @@ mod tests {
         let op = SpaceOperation {
             result: Some(result),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![
-                        "pyre_object".into(),
-                        "listobject".into(),
-                        "int_ll_newlist".into(),
-                    ],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["pyre_object", "listobject", "int_ll_newlist"]),
                 args: crate::model::call_args(std::iter::once(count.clone())),
                 result_ty: ValueType::Ref(None),
             },
@@ -61776,18 +60199,7 @@ mod tests {
         let op = SpaceOperation {
             result: Some(result.clone()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![
-                        "pyre_object".into(),
-                        "listobject".into(),
-                        "int_ll_newlist".into(),
-                    ],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(["pyre_object", "listobject", "int_ll_newlist"]),
                 args: crate::model::call_args(std::iter::once(count.clone())),
                 result_ty: ValueType::Ref(Some("lltypesystem::rlist::TypedItemsBlock".into())),
             },
@@ -61830,18 +60242,11 @@ mod tests {
         let op = SpaceOperation {
             result: Some(result.clone()),
             kind: OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec![
-                        "pyre_object".into(),
-                        "listobject".into(),
-                        "float_ll_newlist".into(),
-                    ],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path([
+                    "pyre_object",
+                    "listobject",
+                    "float_ll_newlist",
+                ]),
                 args: crate::model::call_args(std::iter::once(count.clone())),
                 result_ty: ValueType::Ref(Some("lltypesystem::rlist::TypedItemsBlock".into())),
             },
@@ -62898,199 +61303,212 @@ mod tests {
         assert_eq!(ops[1].result, Some(result));
     }
 
-    /// `list.int_setitem(l, i, v)` lowers to `getfield_gc_r(l,
-    /// int_items.block)` feeding `setarrayitem_gc(block, i, v)`.
+    /// `list.{int,float}_setitem(l, i, v)` lowers to `getfield_gc_r(l,
+    /// {int,float}_items.block)` feeding `setarrayitem_gc(block, i, v)`.
     #[test]
-    fn handle_list_call_int_setitem_lowers_to_block_plus_setarrayitem() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_setitem");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let value = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_setitem_lowers_to_block_plus_setarrayitem() {
+        for (oopspec, graph_name, value_kind, field_name, array_id) in [
+            (
                 "list.int_setitem",
-                &op,
-                &[l.clone(), index.clone(), value.clone()],
-                &mut graph,
                 "list_int_setitem",
-            )
-            .expect("list.int_setitem must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead { base, field, .. } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
-                ops[0].result.clone().expect("block result var")
+                ConcreteType::Signed,
+                "int_items.block",
+                LIST_INT_ITEMS_ARRAY,
+            ),
+            (
+                "list.float_setitem",
+                "list_float_setitem",
+                ConcreteType::Float,
+                "float_items.block",
+                LIST_FLOAT_ITEMS_ARRAY, // unboxed f64 store, no write barrier
+            ),
+        ] {
+            let expect_item = match value_kind {
+                ConcreteType::Float => ValueType::Float,
+                _ => ValueType::Int,
+            };
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let value = graph.alloc_value_var_with_type(value_kind);
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    &[l.clone(), index.clone(), value.clone()],
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 2, "{oopspec}");
+            let block = match &ops[0].kind {
+                OpKind::FieldRead { base, field, .. } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    ops[0]
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| panic!("{oopspec}: block result var"))
+                }
+                other => panic!("{oopspec}: expected FieldRead, got {other:?}"),
+            };
+            match &ops[1].kind {
+                OpKind::ArrayWrite {
+                    base,
+                    index: idx,
+                    value: written,
+                    item_ty,
+                    array_type_id,
+                    array: _,
+                    nolength,
+                    gckind,
+                } => {
+                    assert_eq!(base, &block, "{oopspec}");
+                    assert_eq!(idx, &index, "{oopspec}");
+                    assert_eq!(written.as_variable(), Some(&value), "{oopspec}");
+                    assert_eq!(item_ty, &expect_item, "{oopspec}");
+                    assert_eq!(array_type_id, &Some(array_id.to_string()), "{oopspec}");
+                    assert!(!nolength, "{oopspec}");
+                    assert!(gckind.is_gc(), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected ArrayWrite, got {other:?}"),
             }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayWrite {
-                base,
-                index: idx,
-                value: written,
-                item_ty,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(idx, &index);
-                assert_eq!(written.as_variable(), Some(&value));
-                assert!(matches!(item_ty, ValueType::Int));
-                assert_eq!(array_type_id, &Some(LIST_INT_ITEMS_ARRAY.to_string()));
-                assert!(!nolength);
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayWrite, got {other:?}"),
+            assert_eq!(ops[1].result, None, "{oopspec}");
         }
-        assert_eq!(ops[1].result, None);
     }
 
-    /// `list.int_capacity(l)` lowers to `getfield_gc_r(int_items.block) +
-    /// arraylen_gc(block)` — capacity is `len(l.items)` (rlist.py:251), an
+    /// `list.{int,float}_capacity(l)` lowers to `getfield_gc_r({int,float}_items.block)
+    /// + arraylen_gc(block)` — capacity is `len(l.items)` (`rlist.py` `_ll_list_resize_hint`), an
     /// ARRAY length on the backing block, not a struct field read. The
     /// `arraylen_gc` half is what keeps the block classified as an array, so
     /// the item cache can pair an append's store with a pop's read; a struct
     /// field read here made it a `StructPtrInfo` instead.
     #[test]
-    fn handle_list_call_int_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.int_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
-                "list_int_capacity",
-            )
-            .expect("list.int_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
+    fn handle_list_call_int_float_capacity_lowers_to_block_arraylen() {
+        for (oopspec, graph_name, field_name) in [
+            ("list.int_capacity", "list_int_capacity", "int_items.block"),
+            (
+                "list.float_capacity",
+                "list_float_capacity",
+                "float_items.block",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let op = SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    std::slice::from_ref(&l),
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 2, "{oopspec}");
+            let block = match &ops[0].kind {
+                OpKind::FieldRead {
+                    base, field, ty, ..
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert!(matches!(ty, ValueType::Ref(_)), "{oopspec}");
+                    ops[0]
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| panic!("{oopspec}: block read has a result"))
+                }
+                other => panic!("{oopspec}: expected FieldRead, got {other:?}"),
+            };
+            match &ops[1].kind {
+                OpKind::ArrayLen { base, nolength, .. } => {
+                    assert_eq!(base, &block, "{oopspec}");
+                    assert!(!*nolength, "{oopspec}: the block carries its length header");
+                }
+                other => panic!("{oopspec}: expected ArrayLen, got {other:?}"),
             }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen { base, nolength, .. } => {
-                assert_eq!(base, &block);
-                assert!(!*nolength, "the block carries its length header");
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
+            assert_eq!(ops[1].result, Some(result), "{oopspec}");
         }
-        assert_eq!(ops[1].result, Some(result));
     }
 
-    /// `list.int_set_len(l, n)` lowers to a single `setfield_gc_i(l, n,
-    /// int_items.len)`.
+    /// `list.*_set_len(l, n)` lowers to a single `setfield_gc_i` of
+    /// `{int,bytes,ascii,float}_items.len`.
     #[test]
-    fn handle_list_call_int_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.int_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_int_set_len",
-            )
-            .expect("list.int_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.bytes_set_len(l, n)` lowers to `setfield_gc_i(bytes_items.len)`.
-    #[test]
-    fn handle_list_call_bytes_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_set_len_lowers_to_len_field_write() {
+        for (oopspec, graph_name, field_name) in [
+            ("list.int_set_len", "list_int_set_len", "int_items.len"),
+            (
                 "list.bytes_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
                 "list_bytes_set_len",
-            )
-            .expect("list.bytes_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
+                "bytes_items.len",
+            ),
+            (
+                "list.ascii_set_len",
+                "list_ascii_set_len",
+                "ascii_items.len",
+            ),
+            (
+                "list.float_set_len",
+                "list_float_set_len",
+                "float_items.len",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    &[l.clone(), n.clone()],
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 1, "{oopspec}");
+            match &ops[0].kind {
+                OpKind::FieldWrite {
+                    base,
+                    field,
+                    value,
+                    ty,
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert_eq!(value.as_variable(), Some(&n), "{oopspec}");
+                    assert!(matches!(ty, ValueType::Int), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected FieldWrite, got {other:?}"),
             }
-            other => panic!("expected FieldWrite, got {other:?}"),
+            assert_eq!(ops[0].result, None, "{oopspec}");
         }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `list.bytes_setitem(l, i, v)` lowers to `getfield_gc_r(bytes_items.block)`
@@ -63155,134 +61573,75 @@ mod tests {
         assert_eq!(ops[1].result, None);
     }
 
-    /// `list.ascii_set_len(l, n)` lowers to `setfield_gc_i(ascii_items.len)`.
+    /// `list.*_set_items(l, items)` lowers to `setfield_gc_r(l,
+    /// {bytes,ascii,int,float}_items.block)` (`rlist.py` `l.items = newitems`).
     #[test]
-    fn handle_list_call_ascii_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_ascii_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.ascii_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_ascii_set_len",
-            )
-            .expect("list.ascii_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.bytes_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// bytes_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_bytes_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_set_items_lowers_to_block_field_write() {
+        for (oopspec, graph_name, field_name) in [
+            (
                 "list.bytes_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
                 "list_bytes_set_items",
-            )
-            .expect("list.bytes_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.ascii_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// ascii_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_ascii_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_ascii_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+                "bytes_items.block",
+            ),
+            (
                 "list.ascii_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
                 "list_ascii_set_items",
-            )
-            .expect("list.ascii_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
+                "ascii_items.block",
+            ),
+            (
+                "list.int_set_items",
+                "list_int_set_items",
+                "int_items.block",
+            ),
+            (
+                "list.float_set_items",
+                "list_float_set_items",
+                "float_items.block",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    &[l.clone(), items.clone()],
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 1, "{oopspec}");
+            match &ops[0].kind {
+                OpKind::FieldWrite {
+                    base,
+                    field,
+                    value,
+                    ty,
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert_eq!(
+                        field.owner_root.as_deref(),
+                        Some("W_ListObject"),
+                        "{oopspec}"
+                    );
+                    assert_eq!(value.as_variable(), Some(&items), "{oopspec}");
+                    assert!(matches!(ty, ValueType::Ref(_)), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected FieldWrite, got {other:?}"),
             }
-            other => panic!("expected FieldWrite, got {other:?}"),
+            assert_eq!(ops[0].result, None, "{oopspec}");
         }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `list.ascii_setitem(l, i, v)` lowers to `getfield_gc_r(ascii_items.block)`
@@ -63347,164 +61706,80 @@ mod tests {
         assert_eq!(ops[1].result, None);
     }
 
-    /// `list.ascii_capacity(l)` lowers to `getfield_gc_r(ascii_items.block)`
-    /// plus `arraylen_gc` on that erased `STR` block.
+    /// `list.{ascii,bytes}_capacity(l)` lowers to
+    /// `getfield_gc_r({ascii,bytes}_items.block)` plus `arraylen_gc` on
+    /// that erased block.
     #[test]
-    fn handle_list_call_ascii_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_ascii_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_ascii_bytes_capacity_lowers_to_block_arraylen() {
+        for (oopspec, graph_name, field_name) in [
+            (
                 "list.ascii_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
                 "list_ascii_capacity",
-            )
-            .expect("list.ascii_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen {
-                base,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(
-                    array_type_id.as_deref(),
-                    Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
-                );
-                assert!(!*nolength, "the block carries its length header");
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, Some(result));
-    }
-
-    /// `list.bytes_capacity(l)` lowers to `getfield_gc_r(bytes_items.block)`
-    /// plus `arraylen_gc` on that erased bytes block.
-    #[test]
-    fn handle_list_call_bytes_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+                "ascii_items.block",
+            ),
+            (
                 "list.bytes_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
                 "list_bytes_capacity",
-            )
-            .expect("list.bytes_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
+                "bytes_items.block",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let op = SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    std::slice::from_ref(&l),
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 2, "{oopspec}");
+            let block = match &ops[0].kind {
+                OpKind::FieldRead {
+                    base, field, ty, ..
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert!(matches!(ty, ValueType::Ref(_)), "{oopspec}");
+                    ops[0]
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| panic!("{oopspec}: block read has a result"))
+                }
+                other => panic!("{oopspec}: expected FieldRead, got {other:?}"),
+            };
+            match &ops[1].kind {
+                OpKind::ArrayLen {
+                    base,
+                    array_type_id,
+                    array: _,
+                    nolength,
+                    gckind,
+                } => {
+                    assert_eq!(base, &block, "{oopspec}");
+                    assert_eq!(
+                        array_type_id.as_deref(),
+                        Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID),
+                        "{oopspec}"
+                    );
+                    assert!(!*nolength, "{oopspec}: the block carries its length header");
+                    assert!(gckind.is_gc(), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected ArrayLen, got {other:?}"),
             }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen {
-                base,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(
-                    array_type_id.as_deref(),
-                    Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
-                );
-                assert!(!*nolength, "the block carries its length header");
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
+            assert_eq!(ops[1].result, Some(result), "{oopspec}");
         }
-        assert_eq!(ops[1].result, Some(result));
-    }
-
-    /// `list.int_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// int_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_int_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.int_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
-                "list_int_set_items",
-            )
-            .expect("list.int_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `list.{bytes,ascii}_set_items(l, items)` lower to
@@ -63595,115 +61870,6 @@ mod tests {
         assert_eq!(ops[0].result, Some(result));
     }
 
-    /// `list.float_setitem(l, i, v)` lowers to `getfield_gc_r(l,
-    /// float_items.block)` feeding `setarrayitem_gc_f(block, i, v)` — an
-    /// unboxed `f64` store (item type Float, no write barrier).
-    #[test]
-    fn handle_list_call_float_setitem_lowers_to_setarrayitem_gc_f() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_setitem");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let value = graph.alloc_value_var_with_type(ConcreteType::Float);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_setitem",
-                &op,
-                &[l.clone(), index.clone(), value.clone()],
-                &mut graph,
-                "list_float_setitem",
-            )
-            .expect("list.float_setitem must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead { base, field, .. } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.block");
-                ops[0].result.clone().expect("block result var")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayWrite {
-                base,
-                index: idx,
-                value: written,
-                item_ty,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(idx, &index);
-                assert_eq!(written.as_variable(), Some(&value));
-                assert!(matches!(item_ty, ValueType::Float));
-                assert_eq!(array_type_id, &Some(LIST_FLOAT_ITEMS_ARRAY.to_string()));
-                assert!(!nolength);
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayWrite, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, None);
-    }
-
-    /// `list.float_capacity(l)` lowers to `getfield_gc_r(float_items.block) +
-    /// arraylen_gc(block)` — capacity is `len(l.items)` (rlist.py:251), an
-    /// ARRAY length on the backing block, not a struct field read (mirrors
-    /// `int_capacity`).
-    #[test]
-    fn handle_list_call_float_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
-                "list_float_capacity",
-            )
-            .expect("list.float_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen { base, nolength, .. } => {
-                assert_eq!(base, &block);
-                assert!(!*nolength, "the block carries its length header");
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, Some(result));
-    }
-
     /// `list.obj_capacity(l)` names the ItemsBlock ARRAY identity so
     /// `arraylen_gc` carries a resolvable GC tid (`rlist.py len(l.items)`).
     #[test]
@@ -63746,93 +61912,6 @@ mod tests {
             other => panic!("expected ArrayLen, got {other:?}"),
         }
         assert_eq!(ops[1].result, Some(result));
-    }
-
-    /// `list.float_set_len(l, n)` lowers to a single `setfield_gc_i(l, n,
-    /// float_items.len)` (mirrors `int_set_len`).
-    #[test]
-    fn handle_list_call_float_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_float_set_len",
-            )
-            .expect("list.float_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.float_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// float_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_float_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
-                "list_float_set_items",
-            )
-            .expect("list.float_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `do_fixed_list_len` (`jtransform.py`): `list.len` on `Ptr(GcArray)`
@@ -64132,16 +62211,7 @@ mod tests {
         ) -> (Vec<crate::model::SpaceOperation>, Variable) {
             let mut graph = FunctionGraph::new("binop_under_test");
             let input_var = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: input_ty,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("x", input_ty), true)
                 .unwrap();
             let const_var = graph.push_op_var(graph.startblock, constant, true).unwrap();
             let (lhs, rhs) = if constant_first {
@@ -64187,81 +62257,52 @@ mod tests {
             })
         }
 
+        /// `x == 0` and `int_eq(x, 0)` fold to the unary test.
         #[test]
-        fn an_int_equality_against_zero_becomes_int_is_zero() {
-            let (ops, x) = transform_binop(
-                "eq",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_zero".to_string(), x)),
-                "`x == 0` must fold to the unary test: {ops:?}"
-            );
-            assert!(
-                binary_op(&ops).is_none(),
-                "the binary compare must be gone: {ops:?}"
-            );
+        fn int_equality_against_zero_becomes_int_is_zero() {
+            for op in [
+                "eq", "int_eq", // rewrite_op_int_eq is `_rewrite_equality` of the rtyped llop
+            ] {
+                let (ops, x) = transform_binop(
+                    op,
+                    OpKind::ConstInt(0),
+                    ConcreteType::Signed,
+                    ConcreteType::Signed,
+                    ValueType::Int,
+                    false,
+                );
+                assert_eq!(
+                    unary_op(&ops),
+                    Some(("int_is_zero".to_string(), x)),
+                    "{op}: must fold to the unary test: {ops:?}"
+                );
+                assert!(
+                    binary_op(&ops).is_none(),
+                    "{op}: the binary compare must be gone: {ops:?}"
+                );
+            }
         }
 
         #[test]
-        fn an_int_inequality_against_zero_becomes_int_is_true() {
-            let (ops, x) = transform_binop(
-                "ne",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_true".to_string(), x)),
-                "`x != 0` must fold to the unary test: {ops:?}"
-            );
-        }
-
-        #[test]
-        fn a_zero_on_the_left_folds_the_same_way() {
-            let (ops, x) = transform_binop(
-                "eq",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                true,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_zero".to_string(), x)),
-                "`0 == x` is `_rewrite_symmetric` then the same fold: {ops:?}"
-            );
-        }
-
-        /// `rewrite_op_int_eq` is `_rewrite_equality` of the rtyped llop.
-        #[test]
-        fn an_int_eq_llop_against_zero_becomes_int_is_zero() {
-            let (ops, x) = transform_binop(
-                "int_eq",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_zero".to_string(), x)),
-                "`int_eq(x, 0)` must fold the same way as `eq`: {ops:?}"
-            );
-            assert!(
-                binary_op(&ops).is_none(),
-                "the binary compare must be gone: {ops:?}"
-            );
+        fn int_compares_against_zero_fold_to_unary_tests() {
+            for (name, op, constant_first, expected) in [
+                ("ne", "ne", false, "int_is_true"),
+                ("eq_swapped", "eq", true, "int_is_zero"), // `_rewrite_symmetric` then the same fold
+            ] {
+                let (ops, x) = transform_binop(
+                    op,
+                    OpKind::ConstInt(0),
+                    ConcreteType::Signed,
+                    ConcreteType::Signed,
+                    ValueType::Int,
+                    constant_first,
+                );
+                assert_eq!(
+                    unary_op(&ops),
+                    Some((expected.to_string(), x)),
+                    "{name}: must fold to the unary test: {ops:?}"
+                );
+            }
         }
 
         /// Mixed i+r `eq(p, False)` is `_rewrite_equality` on `ptr_eq`,
@@ -64323,26 +62364,12 @@ mod tests {
         fn a_live_int_and_ref_identity_coerces_to_int_eq() {
             let mut graph = FunctionGraph::new("live_is_ir");
             let lhs = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "i".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
                 .unwrap();
             let rhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "r".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("r", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64377,38 +62404,24 @@ mod tests {
             );
         }
 
+        /// Ref compares against NULL fold to the unary pointer test.
         #[test]
-        fn a_ref_equality_against_null_becomes_ptr_iszero() {
-            let (ops, x) = transform_binop(
-                "eq",
-                OpKind::ConstRefNull,
-                ConcreteType::GcRef,
-                ConcreteType::GcRef,
-                ValueType::Ref(None),
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("ptr_iszero".to_string(), x)),
-                "`p == NULL` must fold to the unary pointer test: {ops:?}"
-            );
-        }
-
-        #[test]
-        fn a_ref_inequality_against_null_becomes_ptr_nonzero() {
-            let (ops, x) = transform_binop(
-                "ne",
-                OpKind::ConstRefNull,
-                ConcreteType::GcRef,
-                ConcreteType::GcRef,
-                ValueType::Ref(None),
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("ptr_nonzero".to_string(), x)),
-                "`p != NULL` must fold to the unary pointer test: {ops:?}"
-            );
+        fn a_ref_compare_against_null_becomes_a_unary_pointer_test() {
+            for (op, expected) in [("eq", "ptr_iszero"), ("ne", "ptr_nonzero")] {
+                let (ops, x) = transform_binop(
+                    op,
+                    OpKind::ConstRefNull,
+                    ConcreteType::GcRef,
+                    ConcreteType::GcRef,
+                    ValueType::Ref(None),
+                    false,
+                );
+                assert_eq!(
+                    unary_op(&ops),
+                    Some((expected.to_string(), x)),
+                    "{op}: must fold to the unary pointer test: {ops:?}"
+                );
+            }
         }
 
         /// `v0 = ConstRefNull; v1 = same_as(v0); r = ptr_eq(x, v1)` —
@@ -64421,12 +62434,7 @@ mod tests {
             let x = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("x", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64480,12 +62488,7 @@ mod tests {
             let x = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("x", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64617,50 +62620,31 @@ mod tests {
             );
         }
 
+        /// Subtraction is not symmetric: a constant left operand stays on the left.
         #[test]
-        fn a_constant_left_operand_of_sub_ovf_keeps_its_operand_order() {
-            let (ops, _x) = transform_binop(
-                "sub_ovf",
-                OpKind::ConstInt(5),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                true,
-            );
-            let (op, lhs, _) = binary_op(&ops).expect("the overflow sub must survive");
-            assert_eq!(op, "sub_ovf");
-            assert!(
-                matches!(
-                    ops.iter()
-                        .find(|o| o.result.as_ref() == Some(&lhs))
-                        .map(|o| &o.kind),
-                    Some(OpKind::ConstInt(5))
-                ),
-                "`5 -ovf x` must keep the constant on the left: {ops:?}"
-            );
-        }
-
-        #[test]
-        fn a_subtraction_is_not_symmetric_and_keeps_its_operand_order() {
-            let (ops, _x) = transform_binop(
-                "sub",
-                OpKind::ConstInt(5),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                true,
-            );
-            let (op, lhs, _) = binary_op(&ops).expect("the subtraction must survive");
-            assert_eq!(op, "sub");
-            assert!(
-                matches!(
-                    ops.iter()
-                        .find(|o| o.result.as_ref() == Some(&lhs))
-                        .map(|o| &o.kind),
-                    Some(OpKind::ConstInt(5))
-                ),
-                "`5 - x` must keep the constant on the left: {ops:?}"
-            );
+        fn a_constant_left_operand_of_sub_keeps_its_operand_order() {
+            for opname in ["sub_ovf", "sub"] {
+                let (ops, _x) = transform_binop(
+                    opname,
+                    OpKind::ConstInt(5),
+                    ConcreteType::Signed,
+                    ConcreteType::Signed,
+                    ValueType::Int,
+                    true,
+                );
+                let (op, lhs, _) = binary_op(&ops)
+                    .unwrap_or_else(|| panic!("{opname}: the subtraction must survive"));
+                assert_eq!(op, opname, "{opname}");
+                assert!(
+                    matches!(
+                        ops.iter()
+                            .find(|o| o.result.as_ref() == Some(&lhs))
+                            .map(|o| &o.kind),
+                        Some(OpKind::ConstInt(5))
+                    ),
+                    "{opname}: `5 {opname} x` must keep the constant on the left: {ops:?}"
+                );
+            }
         }
 
         #[test]
@@ -64690,24 +62674,14 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let rhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("b", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64752,26 +62726,12 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let rhs = graph
-                .push_op_var(
-                    graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Int,
-                        class_root: None,
-                        param: None,
-                    },
-                    true,
-                )
+                .push_op_var(graph.startblock, OpKind::input("b", ValueType::Int), true)
                 .unwrap();
             let result = graph
                 .push_op_var(
@@ -64816,24 +62776,14 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let rhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("b", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64905,12 +62855,7 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("x", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64945,24 +62890,14 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let rhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("b", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -64990,12 +62925,7 @@ mod tests {
             let x = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("x", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65057,12 +62987,7 @@ mod tests {
             let x = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("x", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65119,24 +63044,14 @@ mod tests {
             let a = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let b = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("b", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65172,24 +63087,14 @@ mod tests {
             let a = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let b = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("b", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65223,24 +63128,14 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
             let rhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "b".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("b", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65271,12 +63166,7 @@ mod tests {
             let lhs = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "a".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("a", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65308,12 +63198,7 @@ mod tests {
             let x = graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "x".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("x", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -65457,16 +63342,9 @@ mod tests {
 
     #[test]
     fn constant_fold_ll_issubclass_folds_constant_vtables() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{ConstValue, Hlvalue};
-        use crate::translator::rtyper::rtyper::RPythonTyper;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         rtyper
             .exceptiondata()
             .expect("exceptiondata")
@@ -65511,7 +63389,6 @@ mod tests {
 
     #[test]
     fn constant_fold_ll_issubclass_ignores_a_different_funcptr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{
             Block, ConstValue, Constant, FunctionGraph as FlowGraph, Hlvalue, SpaceOperation,
             Variable,
@@ -65519,14 +63396,8 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::{
             FuncType, LowLevelType, functionptr_for_graph_with_type,
         };
-        use crate::translator::rtyper::rtyper::RPythonTyper;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         rtyper
             .exceptiondata()
             .expect("exceptiondata")
@@ -65929,12 +63800,7 @@ mod tests {
             graph.push_inputarg_var(start, var.clone());
             graph.push_op_with_result_var(
                 start,
-                OpKind::Input {
-                    name: (*name).to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input((*name).to_string(), ValueType::Int),
                 var.clone(),
             );
         }

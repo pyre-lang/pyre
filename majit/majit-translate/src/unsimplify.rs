@@ -925,12 +925,7 @@ mod tests {
             .operations
             .push(SpaceOperation {
                 result: Some(missing),
-                kind: OpKind::Input {
-                    name: "missing_red".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("missing_red", ValueType::Int),
             });
         let old = graph.startblock;
 
