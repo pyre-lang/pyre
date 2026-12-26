@@ -151,6 +151,9 @@ pub mod gate {
     /// A structural miss leaves the residual `Range::map` FunctionPath,
     /// which then fails phaseA as an unregistered CallRegistry path.
     pub const ITER_ADAPTER: &str = "front::iter_adapter";
+    /// [`crate::front::iter_next::rewire_next_call_sites`] — a `next()`
+    /// call site that kept its residual call, with the shape it lacks.
+    pub const ITER_NEXT: &str = "front::iter_next";
     /// Drop of a one-word `Vec` whose header this graph did not allocate.
     /// `rewrite_op_free` still wants a free; omitting it is a leak when
     /// the header was allocated here and only a phi hid the producer.

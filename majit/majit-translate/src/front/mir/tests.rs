@@ -110371,3 +110371,33 @@ fn sre_get_code_window_of_a_raw_field_has_no_cast_ptr_to_int() {
         graph.dump()
     );
 }
+
+/// `for raw in c_bases(w_type)` walks a `Vec` by value and returns from
+/// inside the loop. It is a list iterator (`rlist.py` `ListIteratorRepr`),
+/// so no `vec::IntoIter::next` call is left.
+#[test]
+fn by_value_vec_loop_with_an_early_return_is_a_list_iterator() {
+    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        interpreter,
+        "pyre_interpreter::cpyext::typeobject::find_slot",
+    )
+    .expect("lower find_slot");
+    let next_targets: Vec<String> = window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| leaf.ends_with("next")) => {
+                Some(segments.join("::"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(next_targets, ["__iter_next"], "graph={}", graph.dump());
+}

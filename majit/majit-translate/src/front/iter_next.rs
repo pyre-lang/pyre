@@ -875,10 +875,14 @@ pub(crate) fn rewire_next_call_sites(
         let mut mutated = false;
         match rewire_one_next_site(graph, &edges, opt, recorded_item_ty, &mut mutated) {
             Ok(()) => rewritten += 1,
-            Err(_decline) => {
-                // Leave the residual `next` call; the unregistered callee
-                // makes the rtyper census Skip this graph (no regression).
-            }
+            // Leave the residual `next` call; the unregistered callee
+            // makes the rtyper census Skip this graph (no regression).
+            Err(reason) => crate::decline::record_reason(
+                crate::decline::gate::ITER_NEXT,
+                "next-call-declined-to-residual",
+                &reason,
+                &graph.name,
+            ),
         }
         if mutated {
             edges = BackEdges::build(graph);
@@ -896,9 +900,12 @@ fn is_recast_narrow(kind: &OpKind) -> bool {
     crate::model::cast_instance_root(kind).is_some()
 }
 
-/// `core::ptr::null_mut` as a None sentinel: unspelled, or spelled with
-/// the GC pointee's class-root constant (`push_null_gc_ptr_with_spelling`).
-fn is_null_mut_none_sentinel(kind: &OpKind) -> bool {
+/// A null-pointer call as a None sentinel: `core::ptr::null_mut`, unspelled
+/// or spelled with the GC pointee's class-root constant
+/// (`push_null_gc_ptr_with_spelling`), or `lltype.cast_int_to_ptr(PTR, 0)`
+/// (`lltype.py` `cast_int_to_ptr`: `oddint == 0` is `nullptr(PTRTYPE.TO)`),
+/// the None of an `Option` of a raw pointer (`push_niche_null_ptr`).
+fn is_null_ptr_none_sentinel(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
@@ -906,6 +913,26 @@ fn is_null_mut_none_sentinel(kind: &OpKind) -> bool {
             ..
         } if segments == &["core", "ptr", "null_mut"] => {
             args.is_empty() || matches!(args.as_slice(), [LinkArg::Const(_)])
+        }
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments
+            == &[
+                "rpython",
+                "rtyper",
+                "lltypesystem",
+                "lltype",
+                "cast_int_to_ptr",
+            ] =>
+        {
+            matches!(
+                args.as_slice(),
+                [LinkArg::Const(ptr_type), LinkArg::Const(address)]
+                    if matches!(ptr_type.value, ConstValue::LowLevelType(_))
+                        && matches!(address.value, ConstValue::Int(0))
+            )
         }
         _ => false,
     }
@@ -1447,7 +1474,8 @@ fn rewire_one_next_site(
     //   peels the eq and switches on `is_none` (`ptr_iszero`, true = None).
     //   The None sentinel is `ConstNone` (`rnone.py` `rtype_is_None`;
     //   `pairtype(NoneRepr, Repr).convert_from_to` is `inputconst(r_to, None)`)
-    //   or `null_mut` (`rtype_ptr_null` / `convert_const(None)`).  The
+    //   or `null_mut` (`rtype_ptr_null` / `convert_const(None)`), or
+    //   `cast_int_to_ptr(PTR, 0)` for a raw pointer item.  The
     //   direct `opt != null_mut()` spelling is also accepted for artefacts
     //   extracted before the identity-null fold.
     //
@@ -1588,7 +1616,7 @@ fn rewire_one_next_site(
         // `niche_is_none_uses_const_none` emits `ConstNone` instead
         // (`rnone.py` `rtype_is_None`; `pairtype(NoneRepr, Repr).convert_from_to`
         // is `inputconst(r_to, None)`).  Follow only an exact chain of pure
-        // cast-pointer aliases back to `null_mut` or `ConstNone`; any other
+        // cast-pointer aliases back to a null pointer or `ConstNone`; any other
         // producer is not evidence of the None sentinel and declines.
         let mut null_source = null_var;
         let mut null_indices = Vec::new();
@@ -1603,7 +1631,7 @@ fn rewire_one_next_site(
             null_indices.push(idx);
             match &op.kind {
                 OpKind::ConstNone => break,
-                kind if is_null_mut_none_sentinel(kind) => break,
+                kind if is_null_ptr_none_sentinel(kind) => break,
                 OpKind::Call { args, .. } if is_recast_narrow(&op.kind) => {
                     null_source = args[0].clone().into_variable();
                 }
@@ -2569,7 +2597,10 @@ mod tests {
     /// of `iter_next_fold_real_identity_null_niche`: that ignored LLBC test
     /// records the same `for &x in &[PyObjectRef]` shape; this one
     /// constructs the diamond and asserts the rewrite fires.
-    fn slice_iter_next_const_none_niche_graph(recast_none: bool) -> (FunctionGraph, Variable) {
+    /// `push_sentinel` emits the None the switch compares the item with.
+    fn slice_iter_next_null_niche_graph(
+        push_sentinel: impl FnOnce(&mut FunctionGraph, BlockId) -> Variable,
+    ) -> (FunctionGraph, Variable) {
         let mut g = FunctionGraph::new("test_iter_next_const_none_niche");
         let n = g.startblock;
         let container = g
@@ -2611,13 +2642,7 @@ mod tests {
 
         let (c, c_args) = g.create_block_with_arg_vars(1);
         let opt_c = c_args[0].clone();
-        let none = g.push_const_none(c);
-        let sentinel = if recast_none {
-            g.push_op_var(c, crate::model::cast_instance_call("GCREF", none), true)
-                .unwrap()
-        } else {
-            none
-        };
+        let sentinel = push_sentinel(&mut g, c);
         let is_none = g
             .push_op_var(
                 c,
@@ -2655,10 +2680,51 @@ mod tests {
         (g, opt)
     }
 
+    /// A raw pointer item's None is `cast_int_to_ptr(PTR, 0)`. The same
+    /// call with another address is an ordinary pointer, not None.
+    #[test]
+    fn typed_nullptr_niche_rewrites_only_at_address_zero() {
+        for (address, expected) in [(0, 1), (8, 0)] {
+            let (mut g, opt) = slice_iter_next_null_niche_graph(|g, block| {
+                g.push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            "rpython",
+                            "rtyper",
+                            "lltypesystem",
+                            "lltype",
+                            "cast_int_to_ptr",
+                        ]),
+                        args: vec![
+                            LinkArg::from(ConstValue::LowLevelType(Box::new(
+                                crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone(),
+                            ))),
+                            LinkArg::from(ConstValue::Int(address)),
+                        ],
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap()
+            });
+            let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)]);
+            assert_eq!(rewritten, expected, "address={address}");
+        }
+    }
+
     #[test]
     fn const_none_identity_null_niche_rewrites_to_iter_next() {
         for recast_none in [false, true] {
-            let (mut g, opt) = slice_iter_next_const_none_niche_graph(recast_none);
+            let (mut g, opt) = slice_iter_next_null_niche_graph(|g, block| {
+                let none = g.push_const_none(block);
+                if recast_none {
+                    g.push_op_var(block, crate::model::cast_instance_call("GCREF", none), true)
+                        .unwrap()
+                } else {
+                    none
+                }
+            });
             let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
             assert_eq!(
                 rewritten, 1,
