@@ -1407,7 +1407,8 @@ enum TupleAggregateItem {
 /// before its `__pos_i` write, so `newtuple` takes the place of the last
 /// write.  The front skips the write of a zero-sized `()` item, whose value
 /// is `None`, and stores a two-word item as the halves paired in
-/// `window_pairs`; any other missing or repeated position declines.
+/// `window_pairs`; a half without its partner and any other missing or
+/// repeated position decline.
 fn tuple_aggregate_items(
     operations: &[SpaceOperation],
     window_pairs: &[WindowFieldWritePair],
@@ -1438,6 +1439,8 @@ fn tuple_aggregate_items(
             }
             *slot = Some(match window {
                 Some(pair) => TupleAggregateItem::Window(pair),
+                // One word of an item is not the item.
+                None if field.vec_part.is_some() => return None,
                 None => TupleAggregateItem::Value(value.clone()),
             });
             at = at.max(op_index);
@@ -21776,6 +21779,109 @@ mod tests {
             &startblock.operations[3].args[len_idx],
             Hlvalue::Constant(c) if c.value == ConstValue::Int(40)
         ));
+    }
+
+    /// A tuple item written as two words is one `newtuple` inside the
+    /// tuple's own. With one word missing the graph is refused.
+    #[test]
+    fn tuple_aggregate_pair_item_is_a_nested_newtuple() {
+        let shape = "Tuple<&[u32],u32>";
+        let adapt = |with_len: bool| {
+            let mut graph = LegacyGraph::new("closure_args");
+            let vars = mint_vars(&mut graph, 6);
+            let input = |var: &Variable, name: &str| SpaceOperation {
+                result: Some(var.clone()),
+                kind: OpKind::Input {
+                    name: name.to_string(),
+                    ty: ValueType::Unsigned,
+                    class_root: None,
+                    param: None,
+                },
+            };
+            let write = |name: &str, part, value: &Variable, ty| {
+                let mut field = crate::model::FieldDescriptor::new(name, Some(shape.into()));
+                field.vec_part = part;
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[4].clone(),
+                        field,
+                        value: LinkArg::Value(value.clone()),
+                        ty,
+                    },
+                }
+            };
+            let mut operations = vec![
+                input(&vars[1], "data"),
+                input(&vars[2], "len"),
+                input(&vars[3], "ch"),
+                SpaceOperation {
+                    result: Some(vars[4].clone()),
+                    kind: OpKind::Call {
+                        target: crate::model::CallTarget::synthetic_transparent_ctor(shape),
+                        args: Vec::new(),
+                        result_ty: ValueType::Ref(Some(shape.into())),
+                    },
+                },
+                write(
+                    "__pos_0",
+                    Some(crate::model::VecFieldPart::FatData),
+                    &vars[1],
+                    ValueType::Unsigned,
+                ),
+            ];
+            if with_len {
+                operations.push(write(
+                    "__pos_0",
+                    Some(crate::model::VecFieldPart::FatLen),
+                    &vars[2],
+                    ValueType::Int,
+                ));
+            }
+            operations.push(write("__pos_1", None, &vars[3], ValueType::Unsigned));
+            let startblock = Block {
+                id: graph.startblock,
+                inputargs: block_inputargs(&vars, &[1, 2, 3]),
+                operations,
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(vars[4].clone())],
+                    graph.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            };
+            let returnblock = Block {
+                id: graph.returnblock,
+                inputargs: block_inputargs(&vars, &[5]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            };
+            graph.blocks = vec![startblock, returnblock];
+            function_graph_to_flowspace(&graph, &call_registry_with_live_struct_fields()).map(
+                |output| {
+                    let graph = output.graph.borrow();
+                    let operations = graph.startblock.borrow().operations.clone();
+                    operations
+                },
+            )
+        };
+
+        let rebuilt = adapt(true).expect("the tuple must adapt");
+        let opnames: Vec<&str> = rebuilt.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(opnames, vec!["newtuple", "newtuple"]);
+        assert_eq!(rebuilt[0].args.len(), 2);
+        assert_eq!(rebuilt[1].args.len(), 2);
+        assert_eq!(rebuilt[1].args[0], rebuilt[0].result);
+
+        let refused = adapt(false).expect_err("half of a pair item is not a tuple");
+        assert!(
+            format!("{refused:?}").contains("has no partner half"),
+            "got {refused:?}"
+        );
     }
 
     #[test]

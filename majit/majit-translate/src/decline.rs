@@ -95,10 +95,15 @@ pub mod gate {
     /// The `resolve_header_plan` closure inside it, whose `None` the site
     /// loop can only report as `vtable-unresolved`.
     pub const RESOLVE_HEADER_PLAN: &str = "model::resolve_header_plan";
+    /// A function the JIT does not see whose declared result has no
+    /// annotation: its body is lifted after all.
+    pub const INSTALL_SOURCE_GRAPH: &str = "cutover::install_source_graph";
     /// The `Result<T, PyError>` callee rule.
     pub const RESULT_EXC_CALLEE: &str = "result_exc::lower_result_exc_returns";
     /// The `?`-site caller rule.
     pub const RESULT_EXC_CALLER: &str = "result_exc::rewire_result_exc_call_sites";
+    /// An `Iterator::next` call that keeps its residual form.
+    pub const ITER_NEXT: &str = "iter_next::rewire_next_call_sites";
     /// The builtin gateway PBC family that seeds graph discovery.
     pub const WRAPPER_FAMILY: &str = "call::compute_builtin_wrapper_indirect_graphs";
     /// Registry population — a callable skipped here resolves as a host

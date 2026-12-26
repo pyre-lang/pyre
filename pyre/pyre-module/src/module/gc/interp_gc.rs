@@ -98,6 +98,7 @@ pub(super) fn is_done_states(oldstate: u8, newstate: u8) -> bool {
 /// help and would invert against the GIL: its holder yields inside `__del__`,
 /// a second thread takes the GIL and blocks on the lock, and the holder can
 /// never reacquire the GIL.
+/// The flag publishes no other memory, so its accesses are `Relaxed`.
 static STEP_FINALIZING: AtomicBool = AtomicBool::new(false);
 
 fn user_del_action() -> Option<&'static mut pyre_interpreter::executioncontext::UserDelAction> {
@@ -211,16 +212,16 @@ pub(super) fn collect_step() -> Result<PyObjectRef, pyre_interpreter::PyError> {
     // interp_gc.py StepCollector: the app-level finalizer drain
     // is a virtual fifth state after the collector has returned to
     // SCANNING.
-    if STEP_FINALIZING.load(Ordering::Acquire) {
+    if STEP_FINALIZING.load(Ordering::Relaxed) {
         _run_finalizers()?;
-        STEP_FINALIZING.store(false, Ordering::Release);
+        STEP_FINALIZING.store(false, Ordering::Relaxed);
         return new_collect_step_stats(STATE_USERDEL, STATE_SCANNING, true);
     }
 
     let (oldstate, mut newstate) = pyre_object::gc_hook::try_gc_collect_step();
     if is_done_states(oldstate, newstate) {
         newstate = STATE_USERDEL;
-        STEP_FINALIZING.store(true, Ordering::Release);
+        STEP_FINALIZING.store(true, Ordering::Relaxed);
     }
     new_collect_step_stats(oldstate, newstate, false)
 }

@@ -52374,6 +52374,139 @@ fn static_atomic_null_is_not_folded() {
     );
 }
 
+/// `S.store(v, ordering)` of a `static S: AtomicI64`.
+fn atomic_static_store_graph(ordering_variant: u64) -> Result<FunctionGraph, String> {
+    let i64_ty = interior_i64();
+    let unit = interior_unit_ty();
+    let atomic_ty = interior_adt_with(0, vec![i64_ty.clone()]);
+    let atomic_ref = serde_json::json!({"Ref": ["Erased", atomic_ty.clone(), "Shared"]});
+    let ordering_ty = interior_adt(1);
+    let ordering_variants: Vec<_> = ["Relaxed", "Release"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::json!({
+                "name": name,
+                "fields": [],
+                "discriminant": {"Scalar": {"Signed": ["Isize", index.to_string()]}}
+            })
+        })
+        .collect();
+    let types = vec![
+        serde_json::json!({
+            "def_id": 0,
+            "item_meta": interior_meta(&["core", "sync", "atomic", "Atomic"], false),
+            "kind": "Opaque"
+        }),
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": interior_meta(&["core", "sync", "atomic", "Ordering"], false),
+            "kind": {"Enum": ordering_variants}
+        }),
+    ];
+    let store = interior_opaque(
+        1,
+        &["core", "sync", "atomic", "<Impl>", "store"],
+        vec![atomic_ref.clone(), i64_ty.clone(), ordering_ty.clone()],
+        unit.clone(),
+    );
+    let caller = interior_caller(
+        "store_static",
+        1,
+        vec![i64_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("v"), &i64_ty),
+            interior_local(2, None, &atomic_ref),
+            interior_local(3, None, &ordering_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &atomic_ref),
+                        interior_shared_ref_rvalue(interior_global_place(0, &atomic_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(3, &ordering_ty),
+                        serde_json::json!({
+                            "Aggregate": [{"Adt": [1, ordering_variant, null]}, []]
+                        }),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![
+                        serde_json::json!({"Move": interior_place(2, &atomic_ref)}),
+                        interior_copy(interior_place(1, &i64_ty)),
+                        serde_json::json!({"Move": interior_place(3, &ordering_ty)}),
+                    ],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let global = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "S"], true),
+        "global_kind": {"Static": {
+            "is_mut": false,
+            "is_safe": true,
+            "is_thread_local": false
+        }},
+        "ty": atomic_ty
+    });
+    let llbc = llbc_with_types_funs_globals("fixture", types, vec![caller, store], vec![global]);
+    crate::test_support::lower_function(&llbc, "store_static").map_err(|err| format!("{err:?}"))
+}
+
+/// A Relaxed store into an integer `Atomic*` static is one `raw_store` of
+/// the word at the static's address (`jtransform.py rewrite_op_raw_store`).
+/// A Release store of it is not that plain store.
+#[test]
+fn relaxed_store_of_an_integer_atomic_static_is_a_raw_store() {
+    let raw_stores = |graph: &FunctionGraph| -> Vec<_> {
+        graph_ops(graph)
+            .into_iter()
+            .filter(|op| matches!(op.kind, OpKind::RawStore { .. }))
+            .cloned()
+            .collect()
+    };
+    let graph = atomic_static_store_graph(0).expect("a Relaxed store lowers");
+    let ops = graph_ops(&graph);
+    let stores = raw_stores(&graph);
+    assert_eq!(stores.len(), 1, "graph={}", graph.dump());
+    let OpKind::RawStore {
+        base,
+        value,
+        itemsize,
+        is_item_signed,
+        ..
+    } = &stores[0].kind
+    else {
+        unreachable!()
+    };
+    assert!(matches!(
+        defining_op(&ops, base).kind,
+        OpKind::ConstRefAddr(addr)
+            if addr == crate::front::mir::consteval::immutable_static_sentinel_addr(0)
+    ));
+    assert!(matches!(
+        &defining_op(&ops, value).kind,
+        OpKind::Input { name, .. } if name == "v"
+    ));
+    assert_eq!((*itemsize, *is_item_signed), (8, true));
+
+    if let Ok(graph) = atomic_static_store_graph(1) {
+        assert!(raw_stores(&graph).is_empty(), "graph={}", graph.dump());
+    }
+}
+
 /// Initializer `wrap(null_mut())` with a non-atomic `const fn wrap` stays
 /// the residual call.
 #[test]

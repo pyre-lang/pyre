@@ -24185,6 +24185,7 @@ pub(in crate::front::mir) fn render_adt_type_args(
         .get()
         .map(|inputs| (&inputs.gc_struct_ids, &inputs.raw_alloc_flavor_structs))
         .unwrap_or((&empty_gc_struct_ids, &empty_raw_alloc_flavor));
+    let is_tuple = adt.get("builtin").and_then(serde_json::Value::as_str) == Some("Tuple");
     type_decl_ref_generics(adt, llbc)
         .and_then(|g| g.as_object())
         .and_then(|g| g.get("types"))
@@ -24220,6 +24221,18 @@ pub(in crate::front::mir) fn render_adt_type_args(
                         && tyref_is_shared_u8_slice(&TyRef::Other(t.clone().into()), llbc)
                     {
                         "&[u8]".to_string()
+                    } else if is_tuple && json_ty_is_shared_slice_ref(node, llbc) {
+                        // The peeled `[T]` does not say whether the item is
+                        // a shared slice or a list header, so an address
+                        // pair keeps its borrow.
+                        let borrowed = format!("&{rendered}");
+                        if crate::fat_ptr_layout::spelling_slice_repr(&borrowed)
+                            == Some(crate::fat_ptr_layout::SliceRepr::AddressPair)
+                        {
+                            borrowed
+                        } else {
+                            rendered
+                        }
                     } else {
                         rendered
                     }
@@ -24228,6 +24241,19 @@ pub(in crate::front::mir) fn render_adt_type_args(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// One shared `Ref` whose referent is a `Slice`. `&&[T]` is one pointer
+/// word and is not this shape.
+fn json_ty_is_shared_slice_ref(node: &serde_json::Value, llbc: &Llbc) -> bool {
+    node.get("Ref")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|r| {
+            r.get(1)
+                .and_then(|pointee| strip_ty_indirections(pointee, llbc))
+                .is_some_and(|pointee| pointee.get("Slice").is_some())
+                && r.get(2).and_then(serde_json::Value::as_str) != Some("Mut")
+        })
 }
 
 /// Discriminant integer spelling of a fieldless (C-like) enum TypeDecl.

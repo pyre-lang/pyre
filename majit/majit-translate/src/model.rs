@@ -7885,6 +7885,7 @@ pub fn fuse_boxing_alloc_with(
             let mut payloads = Vec::new();
             let mut complete = true;
             let mut layout_known = true;
+            let mut payload_at = None;
             'levels: for (depth, (level, level_owner, level_locations)) in
                 chain.iter().enumerate().rev()
             {
@@ -7896,6 +7897,7 @@ pub fn fuse_boxing_alloc_with(
                 // zero; `payload_fields` already dropped the header there.
                 let skip = usize::from(depth + 1 != chain.len());
                 for (field_name, payload_ty) in fields.iter().skip(skip) {
+                    payload_at = Some(format!("{level_owner}.{field_name}"));
                     // Inlined nested structs (`W_ListObject.int_items: IntArray`)
                     // flatten to the same leaves `expand_inline_struct` returns
                     // (`zero_contents` recurses into an inlined STRUCT;
@@ -7946,9 +7948,23 @@ pub fn fuse_boxing_alloc_with(
                                 break 'levels;
                             }
                         };
-                        let Some(nested) = store.value.as_variable() else {
+                        let Some(copied) = store.value.as_variable() else {
                             complete = false;
                             break 'levels;
+                        };
+                        // `compute_lifetimes` unions a link arg with the
+                        // inputarg it renames to, so the stores into the
+                        // nested value are looked up at its creation, which
+                        // another block may hold.
+                        let mut roots = Vec::new();
+                        let nested = match store_roots(graph, copied, &mut roots)
+                            .then(|| roots.split_first())
+                            .flatten()
+                        {
+                            Some((root, others)) if others.iter().all(|other| other == root) => {
+                                root
+                            }
+                            _ => copied,
                         };
                         let mut seen_write_keys: Vec<(Option<String>, String)> = Vec::new();
                         for leaf in &expansion.leaves {
@@ -8064,9 +8080,9 @@ pub fn fuse_boxing_alloc_with(
                             for (write_field, leaf, leaf_ty) in missing_leaves {
                                 payloads.push(Payload {
                                     field: write_field,
-                                    value: LinkArg::Value(nested.clone()),
+                                    value: LinkArg::Value(copied.clone()),
                                     ty: leaf_ty,
-                                    read_leaf: Some((nested.clone(), leaf)),
+                                    read_leaf: Some((copied.clone(), leaf)),
                                     read_at,
                                 });
                             }
@@ -8115,7 +8131,11 @@ pub fn fuse_boxing_alloc_with(
                 crate::decline::record(
                     FUSE_GATE,
                     "payload-store-missing-or-conflicting",
-                    format_args!("{owner} in {}", graph.name),
+                    format_args!(
+                        "{} of {owner} in {}",
+                        payload_at.as_deref().unwrap_or("?"),
+                        graph.name
+                    ),
                 );
                 continue;
             }
@@ -21252,6 +21272,129 @@ mod tests {
             )),
             "no malloc_typed_managed call may survive the fusion"
         );
+    }
+
+    #[test]
+    fn inlined_parent_built_in_another_block_fuses() {
+        // `BaseMallocRemover.compute_lifetimes` unions a link arg with the
+        // inputarg it renames to: the parent copied into field zero is the
+        // one its creation block filled. Two creations stay residual: the
+        // copied fields are read from the stores of one creation.
+        type Var = crate::flowspace::model::Variable;
+        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
+            base: base.clone(),
+            field: FieldDescriptor::new(name, Some(owner.to_string())),
+            value: LinkArg::Value(value.clone()),
+            ty: ValueType::Unsigned,
+        };
+        let ctor = |name: &str| OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor(name),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some(name.into())),
+        };
+        let mut attrs = numeric_boxing_attrs();
+        attrs.insert(
+            "Base".to_string(),
+            vec![
+                ("class".to_string(), ValueType::Unsigned),
+                ("len".to_string(), ValueType::Unsigned),
+            ],
+        );
+        attrs.insert(
+            "Derived".to_string(),
+            vec![
+                ("base".to_string(), ValueType::Ref(Some("Base".into()))),
+                ("extra".to_string(), ValueType::Unsigned),
+            ],
+        );
+        let expand = |owner: &str, field: &str| {
+            test_field_shape((owner == "Derived" && field == "base").then(|| {
+                test_inline_expansion(
+                    true,
+                    ["class", "len"]
+                        .map(|name| {
+                            (
+                                FieldDescriptor::new(name, Some("Base".into())),
+                                ValueType::Unsigned,
+                            )
+                        })
+                        .to_vec(),
+                )
+            }))
+        };
+        for creations in [1, 2] {
+            let mut graph = FunctionGraph::new("test");
+            let entry = graph.startblock;
+            let value = graph.alloc_value_var();
+            graph.block_mut(entry).inputargs = vec![value.clone()];
+            let (tail, args) = graph.create_block_with_arg_vars(2);
+            let build = |graph: &mut FunctionGraph, block: BlockId, value: &Var| {
+                let parent = graph.push_op_var(block, ctor("Base"), true).unwrap();
+                graph.push_op_var(block, field(&parent, "class", "Base", value), false);
+                graph.push_op_var(block, field(&parent, "len", "Base", value), false);
+                graph.set_goto(block, tail, vec![parent, value.clone()]);
+            };
+            if creations == 1 {
+                build(&mut graph, entry, &value);
+            } else {
+                let arms = [false, true]
+                    .map(|case| {
+                        let (arm, arm_args) = graph.create_block_with_arg_vars(1);
+                        build(&mut graph, arm, &arm_args[0]);
+                        Link::new_mixed(
+                            vec![LinkArg::Value(value.clone())],
+                            arm,
+                            Some(ExitCase::Bool(case)),
+                        )
+                    })
+                    .to_vec();
+                graph.block_mut(entry).exitswitch = Some(ExitSwitch::Value(value.clone()));
+                graph.closeblock(entry, arms);
+            }
+            let agg = graph.push_op_var(tail, ctor("Derived"), true).unwrap();
+            graph.push_op_var(tail, field(&agg, "base", "Derived", &args[0]), false);
+            graph.push_op_var(tail, field(&agg, "extra", "Derived", &args[1]), false);
+            let raw = graph
+                .push_op_var(
+                    tail,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "lltype",
+                            "malloc_typed_managed",
+                        ]),
+                        args: crate::model::call_args(vec![agg]),
+                        result_ty: ValueType::Ref(Some("Derived".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(tail, Some(raw.clone()));
+            let fused = fuse_boxing_alloc_with(
+                &mut graph,
+                &attrs,
+                &expand,
+                &std::collections::HashMap::new(),
+            );
+            assert_eq!(fused, usize::from(creations == 1), "{creations} creations");
+            let stored: Vec<&str> = graph
+                .block(tail)
+                .operations
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::FieldWrite { base, field, .. } if *base == raw => {
+                        Some(field.name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected: &[&str] = if creations == 1 {
+                &["class", "len", "extra"]
+            } else {
+                &[]
+            };
+            assert_eq!(stored, expected, "{creations} creations");
+        }
     }
 
     #[test]

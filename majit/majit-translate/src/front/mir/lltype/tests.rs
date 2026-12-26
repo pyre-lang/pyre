@@ -11499,6 +11499,42 @@ fn payload_tuple_suffix_of_ref_to_raw_storage_keeps_ampersand() {
     );
 }
 
+/// A tuple item that is a data word and a length word names its borrow. A
+/// list header, and a reference to such an item, do not.
+#[test]
+fn tuple_suffix_keeps_the_borrow_of_an_address_pair_slice() {
+    let llbc = llbc_with_types("fixture", vec![], vec![]);
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let slice = |item: &serde_json::Value| serde_json::json!({"Slice": [item, null]});
+    let borrow =
+        |ty: serde_json::Value, kind: &str| serde_json::json!({"Ref": ["Erased", ty, kind]});
+    let suffix = |item: serde_json::Value| {
+        let tuple = serde_json::json!({
+            "Adt": {
+                "id": 0, "builtin": "Tuple",
+                "generics": { "types": [item, u32_ty.clone()] }
+            }
+        });
+        super::tyref_tuple_suffix(&TyRef::Other(tuple.into()), &llbc)
+    };
+    let pair = borrow(slice(&u32_ty), "Shared");
+    assert_eq!(suffix(pair.clone()), "<&[u32],u32>");
+    let shared_node = serde_json::json!({"HashConsedValue": [7, slice(&u32_ty)]});
+    assert_eq!(suffix(borrow(shared_node, "Shared")), "<&[u32],u32>");
+    assert_eq!(suffix(borrow(slice(&u32_ty), "Mut")), "<[u32],u32>");
+    assert_eq!(suffix(borrow(pair, "Shared")), "<[u32],u32>");
+    assert_eq!(suffix(borrow(slice(&i64_ty), "Shared")), "<[i64],u32>");
+
+    let (rows, attrs) = crate::front::mir::positional_shape_metadata("Tuple<&[u32],u32>")
+        .expect("a shaped tuple has rows");
+    assert_eq!(rows.len(), 2);
+    assert!(
+        matches!(attrs[0].1, ValueType::Int),
+        "the data word is an address, not a GC reference: {attrs:?}"
+    );
+}
+
 /// Charon `monomorphize:false`: a field typed `Option<RawCell>` is the
 /// Option template plus type args. `rclass.py` `getinstancerepr`: a
 /// payload-carrying Rust-repr enum (the template and the `Option<CStruct>`

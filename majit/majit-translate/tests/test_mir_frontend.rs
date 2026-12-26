@@ -4910,9 +4910,9 @@ fn assert_distinct_graph_keys(llbc: &'static Llbc, members: &[&FunDecl], label: 
     );
 }
 
-/// Distinct FunDecls in the OWNER#k, destructor#k, and `_ast::convert`
-/// closure groups occupy distinct graphs; a Call from OWNER#2::call_mut
-/// names OWNER#2::call.
+/// Distinct FunDecls in the OWNER#k, destructor#k, `_#k` bit-flag, and
+/// `_ast::convert` closure groups occupy distinct graphs; a Call from one
+/// `_#k` member to another names that member's own `_#k`.
 ///
 /// rustc used to number the ObjectConverter vs Converter pair
 /// `stmt::closure#8::call_mut`. Current interpreter LLBC renders that
@@ -4927,27 +4927,16 @@ fn colliding_fundecl_groups_occupy_distinct_graphs() {
         return;
     };
 
-    let owner_calls: Vec<&FunDecl> = interpreter
+    // Each `method_owner` arm holds its own `static OWNER`.
+    let owners: Vec<&FunDecl> = interpreter
         .iter_local_fns()
         .filter(|fd| {
             name_path_contains(fd, "method_owner")
-                && ident_disambiguator(fd, "OWNER").is_some()
-                && last_ident(fd).is_some_and(|(name, _)| name == "call")
+                && last_ident(fd).is_some_and(|(name, _)| name == "OWNER")
         })
         .collect();
-    assert_unique_call_paths(interpreter, &owner_calls, "OWNER#k call");
-    assert_distinct_graph_keys(interpreter, &owner_calls, "OWNER#k call");
-
-    let owner_call_muts: Vec<&FunDecl> = interpreter
-        .iter_local_fns()
-        .filter(|fd| {
-            name_path_contains(fd, "method_owner")
-                && ident_disambiguator(fd, "OWNER").is_some()
-                && last_ident(fd).is_some_and(|(name, _)| name == "call_mut")
-        })
-        .collect();
-    assert_unique_call_paths(interpreter, &owner_call_muts, "OWNER#k call_mut");
-    assert_distinct_graph_keys(interpreter, &owner_call_muts, "OWNER#k call_mut");
+    assert_unique_call_paths(interpreter, &owners, "OWNER#k");
+    assert_distinct_graph_keys(interpreter, &owners, "OWNER#k");
 
     let destructors: Vec<&FunDecl> = module
         .iter_local_fns()
@@ -4988,103 +4977,113 @@ fn colliding_fundecl_groups_occupy_distinct_graphs() {
         "_ast::convert colliding closures",
     );
 
-    let owner2_call = owner_calls
-        .iter()
-        .copied()
-        .find(|fd| ident_disambiguator(fd, "OWNER") == Some(2))
-        .expect("OWNER#2::call");
-    let owner2_call_mut = owner_call_muts
-        .iter()
-        .copied()
-        .find(|fd| ident_disambiguator(fd, "OWNER") == Some(2))
-        .expect("OWNER#2::call_mut");
-    let owner2_call_path = registered_path_for_fun_decl(interpreter, owner2_call);
-    let owner2_call_harvest = harvest_path_for_fun_decl(interpreter, owner2_call);
-    assert!(
-        owner2_call_path.segments.iter().any(|seg| seg == "OWNER#2"),
-        "OWNER#2::call path must carry Ident #2: {:?}",
-        owner2_call_path.segments
-    );
-
-    let call_mut_graph = with_shared_lowering(interpreter, |ctx| {
-        lower_fun_decl(ctx, owner2_call_mut).expect("lower OWNER#2::call_mut")
-    });
-    let resolved: Vec<(bool, Vec<String>)> = call_mut_graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target:
-                    CallTarget::FunctionPath {
-                        segments,
-                        resolved_path,
-                        fun_decl_id: Some(decl),
-                        ..
-                    },
-                ..
-            } if decl.id == owner2_call.def_id => Some((
-                true,
-                resolved_path
-                    .as_ref()
-                    .map(|path| path.segments.clone())
-                    .unwrap_or_else(|| segments.clone()),
-            )),
-            OpKind::Call {
-                target:
-                    CallTarget::Method {
-                        resolved_path: Some(path),
-                        fun_decl_id: Some(decl),
-                        ..
-                    },
-                ..
-            } if decl.id == owner2_call.def_id => Some((false, path.segments.clone())),
-            _ => None,
+    // Every `bitflags!` invocation declares its private flag type under an
+    // anonymous const, so two invocations in one file differ by `_#k` alone.
+    let flag_empties: Vec<&FunDecl> = interpreter
+        .iter_local_fns()
+        .filter(|fd| {
+            name_path_contains(fd, "cpyext::typeobject")
+                && ident_disambiguator(fd, "_").is_some()
+                && last_ident(fd).is_some_and(|(name, _)| name == "empty")
         })
         .collect();
-    if resolved.is_empty() {
-        let body = owner2_call_mut
-            .unstructured()
-            .expect("OWNER#2::call_mut has a body");
-        let callee_ids: Vec<u64> = body
-            .body()
+    assert_unique_call_paths(interpreter, &flag_empties, "_#k empty");
+    assert_distinct_graph_keys(interpreter, &flag_empties, "_#k empty");
+
+    // The public type's `empty` calls the private type's `empty`.
+    let mut called_groups = std::collections::BTreeSet::new();
+    for caller in &flag_empties {
+        let callee_ids = regular_callee_ids(interpreter, caller);
+        for callee in flag_empties
             .iter()
-            .filter_map(|bb| {
-                let Ok(TermKind::Call { call, .. }) = bb.term_ref(interpreter) else {
-                    return None;
-                };
-                match &call.func {
-                    CallFunc::Regular(reg) => match &reg.kind {
-                        CallKind::Fun(FunId::Regular { id }) => Some(*id),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            })
-            .collect();
-        assert!(
-            callee_ids.contains(&owner2_call.def_id),
-            "OWNER#2::call_mut MIR must name OWNER#2::call FunDecl {}; callees={callee_ids:?}",
-            owner2_call.def_id
-        );
-        panic!(
-            "OWNER#2::call_mut lowered without a Call to OWNER#2::call {}",
-            owner2_call.def_id
-        );
-    }
-    for (is_function_path, segments) in &resolved {
-        if *is_function_path {
-            assert_eq!(
-                segments, &owner2_call_path.segments,
-                "OWNER#2::call_mut FunctionPath identity must be OWNER#2::call"
-            );
-        } else {
-            assert_eq!(
-                segments, &owner2_call_harvest.segments,
-                "OWNER#2::call_mut Method harvest must be OWNER#2::call"
-            );
+            .filter(|fd| callee_ids.contains(&fd.def_id))
+        {
+            let number = ident_disambiguator(callee, "_").expect("filtered on `_`");
+            assert_call_names_fun_decl(interpreter, caller, callee, &format!("_#{number}"));
+            called_groups.insert(number);
         }
     }
+    assert!(
+        called_groups.len() >= 2,
+        "expected calls into at least two `_#k` groups, got {called_groups:?}"
+    );
+}
+
+fn regular_callee_ids(llbc: &Llbc, caller: &FunDecl) -> Vec<u64> {
+    let body = caller.unstructured().expect("caller has a body");
+    body.body()
+        .iter()
+        .filter_map(|bb| {
+            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+                return None;
+            };
+            match &call.func {
+                CallFunc::Regular(reg) => match &reg.kind {
+                    CallKind::Fun(FunId::Regular { id }) => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The lowered Call from `caller` to `callee` carries `callee`'s own path,
+/// `numbered` segment included.
+fn assert_call_names_fun_decl(
+    llbc: &'static Llbc,
+    caller: &FunDecl,
+    callee: &FunDecl,
+    numbered: &str,
+) {
+    let callee_path = registered_path_for_fun_decl(llbc, callee);
+    let callee_harvest = harvest_path_for_fun_decl(llbc, callee);
+    assert!(
+        callee_path
+            .segments
+            .iter()
+            .any(|seg| seg.contains(numbered)),
+        "callee path must carry {numbered}: {:?}",
+        callee_path.segments
+    );
+    let graph = with_shared_lowering(llbc, |ctx| {
+        lower_fun_decl(ctx, caller).expect("lower the caller")
+    });
+    let mut calls = 0;
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        let OpKind::Call { target, .. } = &op.kind else {
+            continue;
+        };
+        match target {
+            CallTarget::FunctionPath {
+                segments,
+                resolved_path,
+                fun_decl_id: Some(decl),
+                ..
+            } if decl.id == callee.def_id => {
+                let named = resolved_path
+                    .as_ref()
+                    .map_or(segments, |path| &path.segments);
+                assert_eq!(named, &callee_path.segments, "FunctionPath identity");
+                calls += 1;
+            }
+            CallTarget::Method {
+                resolved_path: Some(path),
+                fun_decl_id: Some(decl),
+                ..
+            } if decl.id == callee.def_id => {
+                assert_eq!(path.segments, callee_harvest.segments, "Method harvest");
+                calls += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        calls > 0,
+        "{:?} lowered without a Call to {:?}",
+        registered_path_for_fun_decl(llbc, caller).segments,
+        callee_path.segments
+    );
 }
 
 /// Distinct `scope_owner_identity` values never share a

@@ -70,10 +70,11 @@ use crate::annotator::classdesc::{AttrSource, ClassDef, InstanceSource};
 use crate::annotator::description::{AnnSignature, FunctionDesc, copy_or_mint_unique_graph};
 use crate::annotator::model::{SomeInstance, SomeValue};
 use crate::annotator::signature::{ParamType, TypeMarker};
+use crate::codewriter::call::LookInsideFunction;
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCall, HostObject};
 use crate::flowspace::pygraph::PyGraph;
-use crate::model::{PrebuiltConst, PrebuiltGlobalKey};
+use crate::model::{FunctionGraph, PrebuiltConst, PrebuiltGlobalKey};
 use crate::parse::{CallPath, GraphSpecialization};
 use crate::translator::rtyper::error::TyperError;
 
@@ -672,6 +673,11 @@ pub struct CallRegistry {
     /// (`find_global` → `const(value)`). Keyed by artefact identity so
     /// the bookkeeper and reprs share that object.
     prebuilt_globals: RefCell<IndexMap<PrebuiltGlobalKey, ConstValue>>,
+    /// `JitPolicy.look_inside_function`. A function `look_inside_graph` does
+    /// not see gets no jitcode, so its body is not annotated either
+    /// (`cutover::install_source_graph`). `None` until `find_all_graphs` has
+    /// run.
+    look_inside_function: RefCell<Option<LookInsideFunction>>,
 }
 
 /// [`CallRegistry::set_getdesc`]'s callback: the entry for a path the
@@ -817,7 +823,26 @@ impl CallRegistry {
             memo_host_call: RefCell::new(None),
             graphs: RefCell::new(None),
             prebuilt_globals: RefCell::new(IndexMap::new()),
+            look_inside_function: RefCell::new(None),
         }
+    }
+
+    /// Take the policy `find_all_graphs` ran with. Set before the registry is
+    /// populated.
+    pub(crate) fn set_look_inside_function(
+        &self,
+        look_inside_function: Option<LookInsideFunction>,
+    ) {
+        *self.look_inside_function.borrow_mut() = look_inside_function;
+    }
+
+    /// Why the JIT policy does not see the function of `graph`, if it does
+    /// not (`policy.py look_inside_graph`).
+    pub(crate) fn see_function_refusal(&self, graph: &FunctionGraph) -> Option<&'static str> {
+        crate::codewriter::call::see_function_refusal(
+            self.look_inside_function.borrow().as_ref(),
+            graph,
+        )
     }
 
     /// One host object per `NamedConst` global (`find_global` → `const(value)`).

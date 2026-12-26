@@ -1049,7 +1049,8 @@ pub struct MethodOwner {
     /// for a type with no layout test written yet: the receiver still has to
     /// be *present*, and the owner still names the descriptor in every error
     /// it raises, but a foreign object of the right shape is not rejected.
-    pub is_instance: Option<fn(PyObjectRef) -> bool>,
+    /// The function is unsafe to call because it reads the object: the argument must be a live object.
+    pub is_instance: Option<unsafe fn(PyObjectRef) -> bool>,
 }
 
 /// The C function a slot wrapper routes to, and the body that calls it.
@@ -1742,7 +1743,7 @@ pub(crate) unsafe fn builtin_code_check_receiver(
     let receiver = positional.first().copied().filter(|r| !r.is_null());
     let owner = unsafe { &*owner };
     let accepted = matches!(receiver, Some(receiver)
-        if owner.is_instance.is_none_or(|is_instance| is_instance(receiver)));
+        if owner.is_instance.is_none_or(|is_instance| unsafe { is_instance(receiver) }));
     if accepted {
         return Ok(());
     }

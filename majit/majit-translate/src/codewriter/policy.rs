@@ -317,7 +317,9 @@ pub trait JitPolicy {
     }
 }
 
-fn see_function_decline_reason(
+/// The clause of `look_inside_graph`'s `see_function` that refuses `graph`,
+/// if any. `_jit_look_inside_` overrides the policy in both directions.
+pub(crate) fn see_function_decline_reason(
     policy: &(impl JitPolicy + ?Sized),
     graph: &FunctionGraph,
 ) -> Option<&'static str> {

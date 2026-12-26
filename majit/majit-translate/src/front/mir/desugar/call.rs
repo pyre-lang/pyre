@@ -6264,6 +6264,40 @@ impl<'a> Lowering<'a> {
                     // address: do not fold or raw-store it.
                     if want_fold && let Some((template, parent)) = foldable {
                         let value = args[1].clone();
+                        // The store twin of the pinned static load above: an
+                        // integer Atomic* static is the word at the static's
+                        // address, and a Relaxed store writes that word
+                        // (`jtransform.py rewrite_op_raw_store`). An
+                        // `AtomicPtr` static has no projection and stays
+                        // Unsupported.
+                        if parent.is_none()
+                            && matches!(template.kind, PlaceKind::Global { .. })
+                            && let Some((item_ty, itemsize, is_item_signed)) = second_arg_ty
+                                .as_ref()
+                                .or(second_const_arg_ty.as_ref())
+                                .and_then(|ty| self.raw_word_descr(ty))
+                            && matches!(
+                                item_ty,
+                                ValueType::Int | ValueType::Unsigned | ValueType::Bool
+                            )
+                        {
+                            let base = self.resolve_place(mir_bb, template)?;
+                            crate::front::mir::address::emit_raw_cell_store(
+                                &mut self.graph,
+                                bb_id,
+                                base,
+                                value,
+                                item_ty,
+                                itemsize,
+                                is_item_signed,
+                            );
+                            self.local_var[dest_local] =
+                                Some(LocalValue::One(self.emit_unit(bb_id)));
+                            let target_bb = self.block_id[target];
+                            let link_args = self.edge_args(mir_bb, target)?;
+                            self.graph.set_goto(bb_id, target_bb, link_args);
+                            return Ok(());
+                        }
                         let ordering_label = ordering.as_deref().unwrap_or("unknown").to_string();
                         self.fold_atomic_field_on_captured_parent(
                             template,

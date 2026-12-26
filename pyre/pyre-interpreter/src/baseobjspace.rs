@@ -12263,14 +12263,13 @@ impl SimpleBufferBytes {
     /// bracket, so a caller that only needs the bytes takes them inside the
     /// bracket rooting its own locals, and nothing outlives that bracket.
     pub fn into_bytes(mut self) -> Vec<u8> {
-        let data = std::mem::take(&mut self.data);
-        self.release();
-        data
+        self.release_export();
+        self.data
     }
 
     /// `PyBuffer_Release`: release errors are unraisable and must not replace
     /// the operation's success or parsing exception.
-    pub fn release(mut self) {
+    fn release_export(&mut self) {
         if self.native_export_active {
             self.native_export_active = false;
             let owner = pyre_object::gc_roots::shadow_stack_get(
@@ -12294,6 +12293,11 @@ impl SimpleBufferBytes {
                 Wtf8::new(""),
             );
         }
+    }
+
+    /// Release the export and drop the copied bytes.
+    pub fn release(mut self) {
+        self.release_export();
     }
 
     /// `BytearrayBuffer.releasebuffer` / `StringBuffer`: close a transient

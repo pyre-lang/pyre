@@ -875,9 +875,15 @@ pub(crate) fn rewire_next_call_sites(
         let mut mutated = false;
         match rewire_one_next_site(graph, &edges, opt, recorded_item_ty, &mut mutated) {
             Ok(()) => rewritten += 1,
-            Err(_decline) => {
+            Err(reason) => {
                 // Leave the residual `next` call; the unregistered callee
                 // makes the rtyper census Skip this graph (no regression).
+                crate::decline::record_reason(
+                    crate::decline::gate::ITER_NEXT,
+                    "next-site-declined-to-residual",
+                    &reason,
+                    &graph.name,
+                );
             }
         }
         if mutated {
@@ -896,16 +902,32 @@ fn is_recast_narrow(kind: &OpKind) -> bool {
     crate::model::cast_instance_root(kind).is_some()
 }
 
-/// `core::ptr::null_mut` as a None sentinel: unspelled, or spelled with
-/// the GC pointee's class-root constant (`push_null_gc_ptr_with_spelling`).
-fn is_null_mut_none_sentinel(kind: &OpKind) -> bool {
-    match kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } if segments == &["core", "ptr", "null_mut"] => {
-            args.is_empty() || matches!(args.as_slice(), [LinkArg::Const(_)])
+/// A null pointer as a None sentinel. `null_mut` (GC), `null_raw` (raw
+/// address) and `null_fn` (function pointer) are unspelled, or spelled with
+/// one constant that names the pointee. A raw struct pointer is
+/// `cast_int_to_ptr(PTRTYPE, 0)`, which is `nullptr(PTRTYPE.TO)`.
+fn is_null_none_sentinel(kind: &OpKind) -> bool {
+    let OpKind::Call { target, args, .. } = kind else {
+        return false;
+    };
+    match target.path_segments().as_deref() {
+        Some(["core", "ptr", "null_mut" | "null_raw" | "null_fn"]) => {
+            matches!(args.as_slice(), [] | [LinkArg::Const(_)])
+        }
+        Some(
+            [
+                "rpython",
+                "rtyper",
+                "lltypesystem",
+                "lltype",
+                "cast_int_to_ptr",
+            ],
+        ) => {
+            matches!(
+                args.as_slice(),
+                [LinkArg::Const(_), LinkArg::Const(address)]
+                    if address.value == crate::flowspace::model::ConstValue::Int(0)
+            )
         }
         _ => false,
     }
@@ -1603,7 +1625,7 @@ fn rewire_one_next_site(
             null_indices.push(idx);
             match &op.kind {
                 OpKind::ConstNone => break,
-                kind if is_null_mut_none_sentinel(kind) => break,
+                kind if is_null_none_sentinel(kind) => break,
                 OpKind::Call { args, .. } if is_recast_narrow(&op.kind) => {
                     null_source = args[0].clone().into_variable();
                 }
@@ -2569,7 +2591,9 @@ mod tests {
     /// of `iter_next_fold_real_identity_null_niche`: that ignored LLBC test
     /// records the same `for &x in &[PyObjectRef]` shape; this one
     /// constructs the diamond and asserts the rewrite fires.
-    fn slice_iter_next_const_none_niche_graph(recast_none: bool) -> (FunctionGraph, Variable) {
+    fn slice_iter_next_niche_graph(
+        push_none: impl FnOnce(&mut FunctionGraph, crate::model::BlockId) -> Variable,
+    ) -> (FunctionGraph, Variable) {
         let mut g = FunctionGraph::new("test_iter_next_const_none_niche");
         let n = g.startblock;
         let container = g
@@ -2611,13 +2635,7 @@ mod tests {
 
         let (c, c_args) = g.create_block_with_arg_vars(1);
         let opt_c = c_args[0].clone();
-        let none = g.push_const_none(c);
-        let sentinel = if recast_none {
-            g.push_op_var(c, crate::model::cast_instance_call("GCREF", none), true)
-                .unwrap()
-        } else {
-            none
-        };
+        let sentinel = push_none(&mut g, c);
         let is_none = g
             .push_op_var(
                 c,
@@ -2655,10 +2673,63 @@ mod tests {
         (g, opt)
     }
 
+    /// The None of a raw struct, raw address or function pointer item is a
+    /// null of that pointer type; a cast of a nonzero address is not.
+    #[test]
+    fn typed_null_niche_rewrites_to_iter_next() {
+        use crate::flowspace::model::ConstValue;
+        use crate::model::NicheIntNull;
+        let voidp = (*crate::translator::rtyper::lltypesystem::rffi::VOIDP).clone();
+        let cast = |address: i64| {
+            let voidp = voidp.clone();
+            move |g: &mut FunctionGraph, c| {
+                let kind = OpKind::Call {
+                    target: CallTarget::function_path([
+                        "rpython",
+                        "rtyper",
+                        "lltypesystem",
+                        "lltype",
+                        "cast_int_to_ptr",
+                    ]),
+                    args: vec![
+                        LinkArg::from(ConstValue::LowLevelType(Box::new(voidp))),
+                        LinkArg::from(ConstValue::Int(address)),
+                    ],
+                    result_ty: ValueType::Int,
+                };
+                g.push_op_var(c, kind, true).unwrap()
+            }
+        };
+        let rewritten = |(mut g, opt): (FunctionGraph, Variable)| {
+            rewire_next_call_sites(&mut g, &[(opt, ValueType::Int)])
+        };
+        assert_eq!(rewritten(slice_iter_next_niche_graph(cast(0))), 1);
+        assert_eq!(rewritten(slice_iter_next_niche_graph(cast(8))), 0);
+        for null in [
+            NicheIntNull::RawAddress(None),
+            NicheIntNull::RawAddress(Some("Block".into())),
+            NicheIntNull::FnPtr(None),
+        ] {
+            assert_eq!(
+                rewritten(slice_iter_next_niche_graph(|g, c| null.push(g, c))),
+                1,
+                "{null:?}"
+            );
+        }
+    }
+
     #[test]
     fn const_none_identity_null_niche_rewrites_to_iter_next() {
         for recast_none in [false, true] {
-            let (mut g, opt) = slice_iter_next_const_none_niche_graph(recast_none);
+            let (mut g, opt) = slice_iter_next_niche_graph(|g, c| {
+                let none = g.push_const_none(c);
+                if recast_none {
+                    g.push_op_var(c, crate::model::cast_instance_call("GCREF", none), true)
+                        .unwrap()
+                } else {
+                    none
+                }
+            });
             let rewritten = rewire_next_call_sites(&mut g, &[(opt, ValueType::Ref(None))]);
             assert_eq!(
                 rewritten, 1,

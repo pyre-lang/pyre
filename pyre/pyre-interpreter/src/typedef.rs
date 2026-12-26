@@ -2336,7 +2336,7 @@ pub(crate) fn method_owner(type_name: &str) -> Option<&'static crate::gateway::M
                 $($name => {
                     static OWNER: crate::gateway::MethodOwner = crate::gateway::MethodOwner {
                         type_name: $name,
-                        is_instance: Some(|obj| unsafe { $pred(obj) }),
+                        is_instance: Some($pred),
                     };
                     return Some(&OWNER);
                 })+
@@ -2443,7 +2443,7 @@ pub(crate) fn method_owner(type_name: &str) -> Option<&'static crate::gateway::M
                 $($key => {
                     static OWNER: crate::gateway::MethodOwner = crate::gateway::MethodOwner {
                         type_name: $tp,
-                        is_instance: Some(|obj| unsafe { $pred(obj) }),
+                        is_instance: Some($pred),
                     };
                     return Some(&OWNER);
                 })+
@@ -2495,7 +2495,7 @@ fn untested_method_owner(type_name: &str) -> &'static crate::gateway::MethodOwne
 
 fn leaked_method_owner(
     type_name: &str,
-    is_instance: Option<fn(PyObjectRef) -> bool>,
+    is_instance: Option<unsafe fn(PyObjectRef) -> bool>,
 ) -> &'static crate::gateway::MethodOwner {
     // Keyed by the layout test as well as the name: a type reached first
     // through the shared constructors takes an owner with no test, and a
@@ -2525,10 +2525,7 @@ fn leaked_method_owner(
 /// `ImportError.__reduce__(None)` reaches an accessor that reads a `NoneType`
 /// at the exception layout.
 pub(crate) fn stamp_exception_method_owners(cls: PyObjectRef, name: &str) {
-    let owner = leaked_method_owner(
-        name,
-        Some(|obj| unsafe { pyre_object::interp_exceptions::is_exception(obj) }),
-    );
+    let owner = leaked_method_owner(name, Some(pyre_object::interp_exceptions::is_exception));
     let ns = unsafe { pyre_object::w_type_get_dict_ptr(cls) } as PyObjectRef;
     if !ns.is_null() {
         unsafe { stamp_method_owners(ns, owner) };

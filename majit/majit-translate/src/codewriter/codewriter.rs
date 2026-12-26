@@ -847,6 +847,7 @@ impl CodeWriter {
         let registry = std::rc::Rc::new(
             crate::translator::rtyper::call_registry::CallRegistry::new(bk),
         );
+        registry.set_look_inside_function(callcontrol.look_inside_function().cloned());
         // Driver `specialize:memo` evaluator (`specialize.py memo`
         // `func(*args)`). Attach before populate so
         // `get_or_register_with_func` copies it onto memo GraphFuncs.
@@ -4264,6 +4265,47 @@ mod release_written_subject_tests {
             }
         }
         assert_eq!(kept, ["marked", "marked_try"]);
+    }
+}
+
+#[cfg(test)]
+mod call_registry_policy_tests {
+    use super::CodeWriter;
+    use crate::call::CallControl;
+    use crate::parse::CallPath;
+    use crate::policy::DefaultJitPolicy;
+
+    fn callcontrol() -> CallControl {
+        let mut graph = crate::model::FunctionGraph::new("root");
+        let entry = graph.startblock;
+        graph.set_return(entry, None);
+        let mut callcontrol = CallControl::new();
+        callcontrol.register_function_graph_with_hints(root(), graph, Vec::new());
+        callcontrol
+    }
+
+    fn root() -> CallPath {
+        CallPath::from_segments(["root"])
+    }
+
+    /// Discover from `root`, as `call.py find_all_graphs` does from a portal.
+    fn find_graphs(callcontrol: &mut CallControl) {
+        callcontrol.find_helper_graphs(&mut DefaultJitPolicy::new(), &[root()]);
+        assert!(callcontrol.look_inside_function().is_some());
+    }
+
+    /// The registry of the first discovery serves a repeated one.
+    #[test]
+    fn call_registry_outlives_a_repeated_discovery() {
+        let mut callcontrol = callcontrol();
+        let writer = CodeWriter::new();
+        find_graphs(&mut callcontrol);
+        let registry = writer.dual_gate_registry(&callcontrol);
+        find_graphs(&mut callcontrol);
+        assert!(std::rc::Rc::ptr_eq(
+            &registry,
+            &writer.dual_gate_registry(&callcontrol)
+        ));
     }
 }
 

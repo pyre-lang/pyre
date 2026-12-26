@@ -146,6 +146,10 @@ fn get_nb_ops(_: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyErro
     ))
 }
 
+/// `#[dont_look_inside]` (`@jit.dont_look_inside`, `rlib/jit.py`): the loop has
+/// no `unroll_safe`, so `policy.py look_inside_graph` refuses the body anyway,
+/// and its iterator is foreign code the annotator has no graph for.
+#[majit_macros::dont_look_inside]
 fn special_method_names_impl() -> PyObjectRef {
     let mut items = pyre_object::gc_roots::RootedItems::new();
     for value in oparg::SpecialMethod::iter() {

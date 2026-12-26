@@ -8128,6 +8128,8 @@ pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
         _ => {
             if majit_ir::descr::is_shared_u8_slice_spelling(type_name)
                 || majit_ir::descr::is_option_of_u8_window_spelling(type_name)
+                || crate::fat_ptr_layout::spelling_slice_repr(type_name)
+                    == Some(crate::fat_ptr_layout::SliceRepr::AddressPair)
             {
                 // Two-word fat window `{data: Address, len: Signed}`.
                 // `getkind` of that raw struct is int; the descr size is
