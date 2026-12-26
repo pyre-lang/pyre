@@ -4048,6 +4048,165 @@ fn literal_result_question_of_another_error_is_left_alone() {
     assert_eq!(graph.block(join).operations.len(), 1);
 }
 
+/// `producer()?` under a root scope. The `from_residual` block passes every
+/// local to the block that closes the scope, which reads only the residual and
+/// the scope word. The unread ones (`simplify.py` `transform_dead_op_vars`) do
+/// not decline the site, and the error path still closes the scope.
+#[test]
+fn result_question_ignores_unread_locals_on_the_error_path() {
+    use crate::flowspace::model::ConstValue;
+    use crate::model::{FieldDescriptor, Link};
+
+    const CONTROL_FLOW: &str = "core::ops::control_flow::ControlFlow";
+    const RESULT: &str = "core::result::Result<i64,KeyError>";
+    let read = |base: &Variable, name: &str, owner: String| OpKind::FieldRead {
+        base: base.clone(),
+        field: FieldDescriptor::new(name, Some(owner)),
+        ty: ValueType::Int,
+        pure: true,
+    };
+    let call = |target: CallTarget, args: &[&Variable], result_ty: ValueType| OpKind::Call {
+        target,
+        args: args.iter().map(|v| LinkArg::Value((*v).clone())).collect(),
+        result_ty,
+    };
+    let values = |vars: &[&Variable]| -> Vec<LinkArg> {
+        vars.iter().map(|v| LinkArg::Value((*v).clone())).collect()
+    };
+
+    let mut graph = FunctionGraph::new("result_question_error_path");
+    let start = graph.startblock;
+    let scope = graph
+        .push_op_var(
+            start,
+            call(
+                CallTarget::function_path(["push_scope"]),
+                &[],
+                ValueType::Int,
+            ),
+            true,
+        )
+        .expect("scope");
+    let result = graph
+        .push_op_var(
+            start,
+            call(
+                CallTarget::function_path(["producer"]),
+                &[],
+                ValueType::Ref(Some(RESULT.into())),
+            ),
+            true,
+        )
+        .expect("result");
+    let (branch, b_in) = graph.create_block_with_arg_vars(2);
+    graph.set_goto(start, branch, vec![scope, result]);
+    let cf = graph
+        .push_op_var(
+            branch,
+            call(
+                CallTarget::method("branch", Some("core::result::Result".into())),
+                &[&b_in[1]],
+                ValueType::Ref(None),
+            ),
+            true,
+        )
+        .expect("branch");
+    let (switch, c_in) = graph.create_block_with_arg_vars(3);
+    graph.set_goto(
+        branch,
+        switch,
+        vec![b_in[0].clone(), b_in[1].clone(), cf.clone()],
+    );
+    let disc = graph
+        .push_op_var(
+            switch,
+            read(&c_in[2], "__discriminant", CONTROL_FLOW.into()),
+            true,
+        )
+        .expect("disc");
+    let (cont, cont_in) = graph.create_block_with_arg_vars(4);
+    let (brk, brk_in) = graph.create_block_with_arg_vars(4);
+    let locals = values(&[&c_in[0], &c_in[1], &c_in[2], &disc]);
+    graph.block_mut(switch).exitswitch = Some(ExitSwitch::Value(disc));
+    graph.block_mut(switch).exits = vec![
+        Link::new_mixed(
+            locals.clone(),
+            cont,
+            Some(ExitCase::Const(ConstValue::Int(0))),
+        ),
+        Link::new_mixed(locals, brk, Some(ExitCase::Const(ConstValue::Int(1)))),
+    ];
+    graph.set_return(cont, Some(cont_in[0].clone()));
+
+    let error = graph
+        .push_op_var(
+            brk,
+            read(&brk_in[2], "__pos_0", format!("{CONTROL_FLOW}::Break")),
+            true,
+        )
+        .expect("error");
+    let residual = graph
+        .push_op_var(
+            brk,
+            call(
+                CallTarget::method("from_residual", Some("core::ops::FromResidual".into())),
+                &[&error],
+                ValueType::Ref(None),
+            ),
+            true,
+        )
+        .expect("from_residual");
+    let (close, close_in) = graph.create_block_with_arg_vars(6);
+    let mut forwarded = vec![residual];
+    forwarded.extend(brk_in);
+    forwarded.push(error);
+    graph.set_goto(brk, close, forwarded);
+    graph.push_op_var(
+        close,
+        call(
+            CallTarget::function_path(["close_scope"]),
+            &[&close_in[1]],
+            ValueType::Void,
+        ),
+        false,
+    );
+    graph.set_return(close, Some(close_in[0].clone()));
+
+    let site = super::ResultTrySite {
+        branch_result_var: cf,
+        result_owner: RESULT.into(),
+        ok_owner: format!("{RESULT}::Ok"),
+        err_owner: format!("{RESULT}::Err"),
+        ok_ty: ValueType::Int,
+        err_ty: ValueType::Int,
+        ok_is_raw_u8: false,
+        err_is_raw_u8: false,
+        err_class: None,
+        recv_err_ast: "KeyError".into(),
+        ok_vsid: None,
+        err_vsid: None,
+    };
+    let owners = super::ResultTryReturnOwners {
+        result_owner: RESULT.into(),
+        err_owner: format!("{RESULT}::Err"),
+        err_ty: ValueType::Int,
+        err_ast: "KeyError".into(),
+        err_vsid: None,
+    };
+    let stats = super::rewire_result_try_call_sites(&mut graph, &[site], Some(owners));
+    assert_eq!(stats.rewritten, 1, "{}", graph.dump());
+
+    let [ok_link, err_link] = graph.block(start).exits.as_slice() else {
+        panic!("producer exits: {}", graph.dump());
+    };
+    assert_eq!(graph.block(ok_link.target).exits[0].target, cont);
+    let [to_close] = graph.block(err_link.target).exits.as_slice() else {
+        panic!("Err arm exits: {}", graph.dump());
+    };
+    assert_eq!(to_close.target, close);
+    assert_eq!(to_close.args.len(), 2, "residual and scope word");
+}
+
 /// `Result<Wtf8Buf, E>::Ok.__pos_0` has no tuple intern. The write's
 /// type is the declared field kind (`InstanceRepr.rtype_setattr` /
 /// `Struct._flds`), not `Ref(None)`.

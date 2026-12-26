@@ -48636,6 +48636,7 @@ mod tests {
                 real_value_to_var,
                 real_constants,
                 const_results,
+                ..
             } => {
                 crate::codewriter::type_state::apply_from_flowspace_variables(&real_value_to_var);
                 crate::codewriter::type_state::apply_from_flowspace_constants(&real_constants);
@@ -56712,9 +56713,9 @@ mod tests {
         assert_eq!(args_r_len, 2);
     }
 
-    /// Lower `base.callback(arg)` whose family is `one_callback` alone, with
-    /// the loaded function pointer typed `funcptr_kind`.
-    fn lower_single_function_field_call(funcptr_kind: ConcreteType) -> FunctionGraph {
+    /// Lower `base.callback(arg)` whose family is `one_callback` alone.
+    /// `direct` says the rtyper emitted a `direct_call` for it.
+    fn lower_single_function_field_call(direct: bool) -> FunctionGraph {
         use crate::call::CallControl;
 
         let mut callee = FunctionGraph::new("one_callback");
@@ -56740,7 +56741,16 @@ mod tests {
         let bb = graph.startblock;
         let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         let arg = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let funcptr = graph.alloc_value_var_with_type(funcptr_kind);
+        let funcptr = graph.alloc_value_var_with_type(if direct {
+            ConcreteType::Void
+        } else {
+            ConcreteType::Signed
+        });
+        let result = graph.alloc_value_var_with_type(ConcreteType::Void);
+        let mut direct_calls = crate::translator::rtyper::cutover::RtypedDirectCalls::new();
+        if direct {
+            direct_calls.insert(result.clone(), path.clone());
+        }
         graph.block_mut(bb).operations.extend([
             SpaceOperation {
                 result: Some(funcptr.clone()),
@@ -56752,7 +56762,7 @@ mod tests {
                 },
             },
             SpaceOperation {
-                result: None,
+                result: Some(result),
                 kind: OpKind::IndirectCall {
                     funcptr,
                     args: vec![arg],
@@ -56764,6 +56774,7 @@ mod tests {
         ]);
         graph.set_return(bb, None);
         crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph, &cc);
+        crate::translator::rtyper::cutover::apply_rtyped_direct_calls(&mut graph, &direct_calls);
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
         transformer.transform(&graph).graph
@@ -56772,8 +56783,8 @@ mod tests {
     /// `rpbc.py` `FunctionRepr`: the function is a constant, so the field
     /// load is gone and the call names its target.
     #[test]
-    fn void_funcptr_of_a_single_function_is_a_direct_call() {
-        let graph = lower_single_function_field_call(ConcreteType::Void);
+    fn rtyped_direct_call_of_a_loaded_function_drops_the_load() {
+        let graph = lower_single_function_field_call(true);
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(ops.iter().all(|op| !matches!(
             op.kind,
@@ -56791,8 +56802,8 @@ mod tests {
 
     /// A function pointer that has a register stays an indirect call.
     #[test]
-    fn signed_funcptr_of_a_single_function_stays_indirect() {
-        let graph = lower_single_function_field_call(ConcreteType::Signed);
+    fn loaded_function_pointer_stays_an_indirect_call() {
+        let graph = lower_single_function_field_call(false);
         assert!(
             graph
                 .blocks

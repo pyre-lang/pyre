@@ -1103,6 +1103,7 @@ impl CodeWriter {
                 crate::flowspace::model::Variable,
                 crate::flowspace::model::Constant,
             >,
+            crate::translator::rtyper::cutover::RtypedDirectCalls,
         )>,
         Option<crate::translator::rtyper::legacy_annotator::LinksFollowed>,
     ) {
@@ -1147,6 +1148,7 @@ impl CodeWriter {
                 real_value_to_var,
                 real_constants,
                 const_results,
+                direct_calls,
             }) => {
                 // The accept arm, recorded so this gate's rows sum to a
                 // denominator.  "N graphs Skipped" is not a finding on its
@@ -1184,7 +1186,7 @@ impl CodeWriter {
                 // `rewrite_store_through_ptr` can read the field name.
                 crate::codewriter::type_state::apply_from_flowspace_variables(&real_value_to_var);
                 crate::codewriter::type_state::apply_from_flowspace_constants(&real_constants);
-                (Some((real_value_to_var, const_results)), None)
+                (Some((real_value_to_var, const_results, direct_calls)), None)
             }
             Ok(crate::translator::rtyper::cutover::DualGateOutcome::Skip(reason)) => {
                 // A Skip is a decline: the real rtyper refused this graph
@@ -1795,7 +1797,7 @@ impl CodeWriter {
         // PyGraph (`translate_hl_to_ll` `same_as(Constant, op.result)`).
         // Copy that rewrite onto this clone so jtransform sees a `Const*`
         // the way `jtransform.py` reads the rtyper's one graph.
-        if let Some((_, const_results)) = published.as_ref() {
+        if let Some((_, const_results, _)) = published.as_ref() {
             crate::translator::rtyper::cutover::apply_rtyper_const_results(
                 &mut graph_owned,
                 const_results,
@@ -1803,7 +1805,10 @@ impl CodeWriter {
                 Some(self.dual_gate_registry(callcontrol).as_ref()),
             );
         }
-        let real_value_to_var = published.map(|(value_to_var, _)| value_to_var);
+        let (real_value_to_var, direct_calls) = match published {
+            Some((value_to_var, _, direct_calls)) => (Some(value_to_var), direct_calls),
+            None => Default::default(),
+        };
         // The error carrier's `raise e` / `except OperationError as e`
         // edges, annotated as such, move to the runtime exception value
         // before jtransform reads them. Hierarchies are minted when the
@@ -1817,6 +1822,10 @@ impl CodeWriter {
             &|name| belongs_bk.exception_class_name_belongs(name),
         );
         crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph_owned, callcontrol);
+        crate::translator::rtyper::cutover::apply_rtyped_direct_calls(
+            &mut graph_owned,
+            &direct_calls,
+        );
         // Pre-jtransform rtyper fold of unit-variant ctors to singleton
         // instance constants (`rtyper/rpbc.py::SingleFrozenPBCRepr`).
         // Catches both the Match-arm and Skip-arm graphs; the

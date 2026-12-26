@@ -15607,19 +15607,18 @@ pub(crate) fn collect_iterator(it: PyObjectRef) -> Result<Vec<PyObjectRef>, crat
 /// dedup, and the hash itself is not used for storage.
 pub fn builtin_set_from_items(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     // `w_set_new` can collect before `builtin_set_add_items` pins `items`.
-    builtin_set_add_items_impl(None, items, true)
+    builtin_set_add_items_impl(None, items)
 }
 
 /// Add each of `items` to `set`, hashing it as it enters.
 ///
-/// `setobject.py descr_union` adds a non-set operand's elements one by
-/// one, each hashed on the way in — unlike a set operand, whose elements
-/// already carry the digest they were stored under.
+/// The items are already in hand; an operand still to be iterated goes
+/// through `typedef::set_update_from_operand`.
 pub fn builtin_set_add_items(
     set: PyObjectRef,
     items: &[PyObjectRef],
 ) -> Result<(), crate::PyError> {
-    builtin_set_add_items_impl(Some(set), items, true).map(|_| ())
+    builtin_set_add_items_impl(Some(set), items).map(|_| ())
 }
 
 /// The per-item `add` loop of `pyopcode.py BUILD_SET`, which is
@@ -15628,13 +15627,12 @@ pub fn builtin_set_add_items(
 fn builtin_set_add_items_impl(
     set: Option<PyObjectRef>,
     items: &[PyObjectRef],
-    wrap_hash_error: bool,
 ) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         // `try_hash_value` may run a user `__hash__` that allocates and
         // triggers a moving minor collection; `set` and every not-yet-added
-        // item are rooted for the whole loop and reloaded after each hash,
-        // matching `set_update_value`. Mint the empty set only after the
+        // item are rooted for the whole loop and reloaded after each hash.
+        // Mint the empty set only after the
         // items are published, so `w_set_new` cannot move them first.
         let _roots = pyre_object::gc_roots::push_roots();
         let item_base = pyre_object::gc_roots::pin_roots(items);
@@ -15646,14 +15644,10 @@ fn builtin_set_add_items_impl(
         for i in 0..items.len() {
             let item = pyre_object::gc_roots::shadow_stack_get(item_base + i);
             let hash = try_hash_value(item).map_err(|err| {
-                if wrap_hash_error {
-                    crate::baseobjspace::wrap_set_element_hash_error(
-                        pyre_object::gc_roots::shadow_stack_get(item_base + i),
-                        err,
-                    )
-                } else {
-                    err
-                }
+                crate::baseobjspace::wrap_set_element_hash_error(
+                    pyre_object::gc_roots::shadow_stack_get(item_base + i),
+                    err,
+                )
             })?;
             let set = pyre_object::gc_roots::shadow_stack_get(set_slot);
             let item = pyre_object::gc_roots::shadow_stack_get(item_base + i);

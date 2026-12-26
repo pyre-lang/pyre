@@ -1003,52 +1003,11 @@ pub fn set_add_value(set: PyObjectRef, value: PyObjectRef) -> Result<(), PyError
     }
 }
 
-/// SET_UPDATE — `set.update(iterable)` (or `list.extend` for the
-/// list-shaped accumulator).  Shared by the interpreter's `set_update`
-/// and the JIT residual `bh_set_update_fn`.  `set` is peeked, mutated in
-/// place; a user iterator or element `__hash__` may run Python.
+/// SET_UPDATE — `set.update(iterable)`. Shared by the interpreter's
+/// `set_update` and the JIT residual `bh_set_update_fn`. `set` is peeked,
+/// mutated in place; a user iterator or element `__hash__` may run Python.
 pub fn set_update_value(set: PyObjectRef, iterable: PyObjectRef) -> Result<(), PyError> {
-    unsafe {
-        if pyre_object::is_set_or_frozenset(set) {
-            // `pyopcode.py SET_UPDATE` -> `setobject.py _descr_update`: a set
-            // operand merges storage directly; any other iterable alternates
-            // `space.next` and `w_set.add` via `_update_from_iterable`.
-            if pyre_object::is_set_or_frozenset(iterable) {
-                pyre_object::w_set_update_from_set(set, iterable)
-                    .map_err(crate::baseobjspace::map_set_update_error)?;
-            } else {
-                crate::objspace::std::setobject::_update_from_iterable(set, iterable, true)?;
-            }
-        } else if pyre_object::is_list(set) {
-            let items = if pyre_object::is_list(iterable) {
-                let items = pyre_object::w_list_items_copy_as_vec_mode(
-                    iterable,
-                    majit_metainterp::jit::we_are_jitted(),
-                );
-                if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                    return Err(crate::runtime_ops::fetch_memory_error());
-                }
-                items
-            } else if pyre_object::is_tuple(iterable) {
-                pyre_object::w_tuple_items_copy_as_vec(iterable)
-            } else {
-                return Ok(());
-            };
-            // `w_list_append` can grow the items block through a nursery
-            // malloc that collects, so the list and the copied items are
-            // read back from the shadow stack on every append.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let sp = _roots.pin_roots(&[set]);
-            let item_base = pyre_object::gc_roots::pin_roots(&items);
-            for i in 0..items.len() {
-                pyre_object::w_list_append(
-                    pyre_object::gc_roots::shadow_stack_get(sp),
-                    pyre_object::gc_roots::shadow_stack_get(item_base + i),
-                );
-            }
-        }
-    }
-    Ok(())
+    crate::typedef::set_update_from_operand(set, iterable)
 }
 
 /// MAP_ADD — `dict[key] = value`.  Shared by the interpreter's `map_add`
@@ -2336,13 +2295,10 @@ mod tests {
         assert_eq!(unsafe { w_set_len(ok) }, 1);
     }
 
-    /// SET_UPDATE (`set.update(iterable)`) rejects an unhashable element
-    /// mid-iterable without inserting the elements that precede it, and
-    /// the rooting added around the per-item `try_hash_value` call does
-    /// not disturb the accept path. Exercises `set_update_value`'s SET
-    /// branch loop added by `416dc05`.
+    /// SET_UPDATE (`set.update(iterable)`) stops at an unhashable element and
+    /// keeps the elements that precede it.
     #[test]
-    fn test_set_update_value_rejects_unhashable_element_without_inserting() {
+    fn test_set_update_value_keeps_elements_before_an_unhashable_one() {
         crate::typedef::init_typeobjects();
         install_hash_hook();
         // `wrap_set_element_hash_error_raw` needs `space.w_TypeError`.
@@ -2354,9 +2310,6 @@ mod tests {
         let err = set_update_value(set, iterable)
             .expect_err("SET_UPDATE should reject an unhashable element");
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
-        // Reject-before-mutate is per-element (matches CPython's left-to-right
-        // partial-update behavior for `set.update`), so the hashable elements
-        // preceding the unhashable one are still inserted.
         assert_eq!(unsafe { w_set_len(set) }, 2);
 
         let set = pyre_object::w_set_new();

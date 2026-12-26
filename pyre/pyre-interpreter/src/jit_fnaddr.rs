@@ -8120,8 +8120,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
 
     // `w_type` / `w_object` — the `type` / `object` typeobject accessors
     // read the space's `w_type` / `w_object` attributes set once at
-    // startup.  Both carry `#[dont_look_inside]` (the attribute read has
-    // no registry-resolvable accessor graph), so
+    // startup.  Both carry `#[elidable_cannot_raise]`, so
     // the codewriter classifies the calls `Residual` and needs these
     // bindings to bake real funcptrs instead of `symbolic_fnaddr_for_path`
     // hashes.  Callers spell them `crate::typedef::w_type()`, the sole
@@ -8137,8 +8136,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::typedef::w_object,
     );
     // `_ast` keeps CPython 3.14's process-wide `Load_singleton` in a rooted
-    // `OnceLock` slot.  Its accessor is opaque for the same reason as the
-    // builtin type accessors above and remains a residual runtime read.
+    // `OnceLock` slot.  Its accessor is opaque and remains a residual
+    // runtime read.
     p0!(
         &mut entries,
         "pyre_interpreter::module::_ast::moduledef::load_singleton",

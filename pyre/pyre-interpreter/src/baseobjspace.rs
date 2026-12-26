@@ -28197,7 +28197,7 @@ pub fn eq_w(mut a: PyObjectRef, mut b: PyObjectRef) -> Result<bool, PyError> {
 
 /// baseobjspace.py `_next_or_none`: `next(w_it)`, or `PY_NULL` once the
 /// iterator raises StopIteration. Any other error propagates.
-fn next_or_none(w_it: PyObjectRef) -> PyResult {
+pub(crate) fn next_or_none(w_it: PyObjectRef) -> PyResult {
     match next(w_it) {
         Ok(w_obj) => Ok(w_obj),
         Err(error) => {

@@ -1220,6 +1220,7 @@ two-phase-annotate-skipped	pyre_interpreter::opcode_ops::map_add_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::map_add_value::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::match_class_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::match_keys_value
+two-phase-annotate-skipped	pyre_interpreter::opcode_ops::set_update_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::truth_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::unary_negative_value
 two-phase-annotate-skipped	pyre_interpreter::opcode_ops::unary_not_value
@@ -1367,9 +1368,11 @@ two-phase-annotate-skipped	pyre_interpreter::typedef::getset_property_get
 two-phase-annotate-skipped	pyre_interpreter::typedef::getset_property_set
 two-phase-annotate-skipped	pyre_interpreter::typedef::int_descr_new
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_init_from_iterable
+two-phase-annotate-skipped	pyre_interpreter::typedef::set_init_from_iterable_impl
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_method_symmetric_difference
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_newobj
 two-phase-annotate-skipped	pyre_interpreter::typedef::set_operand_as_set
+two-phase-annotate-skipped	pyre_interpreter::typedef::set_update_from_operand
 two-phase-annotate-skipped	pyre_interpreter::typedef::unicode_error_position_w
 two-phase-annotate-skipped	pyre_jit::eval::eval_loop_jit
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cdataobj::__majit_wrap_cdata_call

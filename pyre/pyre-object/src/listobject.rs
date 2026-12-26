@@ -8235,7 +8235,18 @@ pub unsafe fn w_list_getitems_int(obj: PyObjectRef) -> Option<Vec<i64>> {
     let _guard = w_list_lock(obj);
     let list = &*(crate::gc_roots::shadow_stack_get(obj_slot) as *const W_ListObject);
     match list.strategy {
-        ListStrategy::Integer => Some(list.int_items.to_vec()),
+        // Read by index: the typed array is inline in the list, and
+        // `rewrite_op_getsubstruct` refuses its address in a GC container.
+        ListStrategy::Integer => {
+            let length = ll_list_int_length(list);
+            let mut items = Vec::with_capacity(length);
+            let mut index = 0;
+            while index < length {
+                items.push(ll_list_int_getitem_fast(list, index));
+                index += 1;
+            }
+            Some(items)
+        }
         ListStrategy::SimpleRange | ListStrategy::Range => Some(range_list_values(list)),
         _ => None,
     }
@@ -8259,7 +8270,15 @@ pub unsafe fn w_list_getitems_bytes(
     let _guard = w_list_lock(obj);
     let list = &*(crate::gc_roots::shadow_stack_get(obj_slot) as *const W_ListObject);
     if list.strategy == ListStrategy::Bytes {
-        Some(list.bytes_items.to_vec())
+        // Read by index, as in [`w_list_getitems_int`].
+        let length = ll_list_bytes_length(list);
+        let mut items = Vec::with_capacity(length);
+        let mut index = 0;
+        while index < length {
+            items.push(ll_list_bytes_getitem_fast(list, index));
+            index += 1;
+        }
+        Some(items)
     } else {
         None
     }
@@ -8282,7 +8301,15 @@ pub unsafe fn w_list_getitems_ascii(
     let _guard = w_list_lock(obj);
     let list = &*(crate::gc_roots::shadow_stack_get(obj_slot) as *const W_ListObject);
     if list.strategy == ListStrategy::Ascii {
-        Some(list.ascii_items.to_vec())
+        // Read by index, as in [`w_list_getitems_int`].
+        let length = ll_list_ascii_length(list);
+        let mut items = Vec::with_capacity(length);
+        let mut index = 0;
+        while index < length {
+            items.push(ll_list_ascii_getitem_fast(list, index));
+            index += 1;
+        }
+        Some(items)
     } else {
         None
     }

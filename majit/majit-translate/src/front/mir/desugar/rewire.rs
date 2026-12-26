@@ -4616,6 +4616,14 @@ pub(in crate::front::mir) fn rewire_result_try_call_sites(
     return_owners: Option<ResultTryReturnOwners>,
 ) -> ResultTryStats {
     let mut stats = ResultTryStats::default();
+    // `simplify.py` `all_passes` starts with `transform_dead_op_vars`, so a
+    // link carries only what its target reads. The MIR front passes every live
+    // local on every link: the `from_residual` block forwards the ControlFlow,
+    // its tag and the residual payload to a successor that reads none of them.
+    // Those have no counterpart at the Result producer, and one of them would
+    // decline the site.
+    crate::model::thread_undefined_op_operands(graph);
+    crate::model::prune_dead_phis(graph);
     for site in sites {
         if rewire_one_result_try_site(graph, site, return_owners.as_ref()).is_ok() {
             stats.rewritten += 1;

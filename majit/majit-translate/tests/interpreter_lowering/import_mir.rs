@@ -1454,7 +1454,7 @@ fn w_code_qualname_obj_get_ptr_call_result_is_raw_int() {
         .expect("w_code_qualname_obj calls w_code_get_ptr");
     let (twin_ll, twin_ann, twin_kind) = published
         .as_ref()
-        .and_then(|(twins, _)| twins.get(&dest))
+        .and_then(|(twins, ..)| twins.get(&dest))
         .map(|twin| {
             let twin_ll = twin.concretetype();
             let twin_kind = twin_ll.as_ref().map(getkind);

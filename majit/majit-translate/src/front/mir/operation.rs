@@ -10099,12 +10099,19 @@ impl<'a> Lowering<'a> {
         option_ty: &TyRef,
     ) -> Option<Variable> {
         let proj = tyref_option_of_rust_vec_projection(option_ty, self.llbc)?;
-        let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
         let bb_id = self.emit_bb(mir_bb);
-        let ptr = emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, word, ptr_ty.clone());
+        let ptr = emit_dest_typed_cast_int_to_ptr(
+            &mut self.graph,
+            bb_id,
+            word,
+            rust_vec_repr_lltype(proj.kind, Some(&proj.annotation_item)),
+        );
         let root = format!("Vec<{}>", proj.annotation_item);
         let cast = self.cast_ref_word(mir_bb, ptr, &root);
-        cast.set_concretetype(Some(ptr_ty));
+        cast.set_concretetype(Some(rust_vec_header_lltype(
+            proj.kind,
+            Some(&proj.annotation_item),
+        )));
         Some(cast)
     }
 

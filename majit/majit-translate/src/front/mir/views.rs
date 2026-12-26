@@ -9480,6 +9480,27 @@ pub(crate) fn rust_vec_header_lltype(
     rust_vec_lltype(&item)
 }
 
+/// `RustVecRepr.lowleveltype` of the `SomeRustVec` that
+/// `Bookkeeper::project_rust_vec` answers for the same item.
+///
+/// A reference item annotates as a classdef-less instance, whose repr is
+/// `OBJECTPTR` (`rclass.py` `InstanceRepr`), where [`rust_vec_header_lltype`]
+/// stamps `GCREF`. This is the PTRTYPE of an `lltype.cast_int_to_ptr` whose
+/// result is then cast to that `SomeRustVec`: with one lowleveltype on both
+/// sides, `rtype_cast_instance_intrinsic` returns the pointer unchanged
+/// instead of retyping it through `llmemory.Address`.
+pub(crate) fn rust_vec_repr_lltype(
+    kind: majit_ir::rvec::VecItemKind,
+    item_spelling: Option<&str>,
+) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+    match kind {
+        majit_ir::rvec::VecItemKind::Ref => crate::translator::rtyper::rrustvec::rust_vec_lltype(
+            &crate::translator::rtyper::rclass::OBJECTPTR,
+        ),
+        _ => rust_vec_header_lltype(kind, item_spelling),
+    }
+}
+
 /// Stamp `rust_vec_lltype` on `var` when `ty` is a one-word `Vec`.
 ///
 /// `rtyper.py` `setconcretetype` writes `v.concretetype =

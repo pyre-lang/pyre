@@ -47954,10 +47954,12 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
 /// `Vec<GCREF>` spelling `project_rust_vec` accepts.
 #[test]
 fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
+    use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::bookkeeper::Bookkeeper;
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::{GCREF, GcKind, LowLevelType, PtrTarget};
     use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
+    use crate::translator::rtyper::rtyper::RPythonTyper;
 
     let str_ty = serde_json::json!({"Adt": {"builtin": "Str"}});
     let payload_ty = interior_vec_of(&interior_shared(str_ty));
@@ -48050,8 +48052,6 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     };
     assert_eq!(st._name, "RustVec");
     assert_eq!(st._gckind, GcKind::Raw);
-    let item = rust_vec_item_lltype(header_ty).expect("RustVec item");
-    assert_eq!(item, &*GCREF, "string-view header items are GCREF");
     let vec_cast = ops
         .iter()
         .copied()
@@ -48078,6 +48078,29 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     let s_root = bk
         .project_rust_vec(root)
         .expect("canonical Vec<GCREF> projects");
+    // `rtype_cast_instance_intrinsic` returns the operand unchanged only when
+    // both reprs share one lowleveltype.
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
+    rtyper
+        .initialize_exceptiondata()
+        .expect("initialize_exceptiondata");
+    let r_root = rtyper.getrepr(&s_root).expect("RustVecRepr");
+    assert_eq!(
+        header_ty,
+        r_root.lowleveltype(),
+        "PTRTYPE is the RustVecRepr of the Vec-root cast"
+    );
+    let stamped = vec_cast
+        .result
+        .as_ref()
+        .and_then(|var| var.concretetype())
+        .expect("the Vec-root cast is stamped");
+    assert_eq!(
+        rust_vec_item_lltype(&stamped),
+        Some(&*GCREF),
+        "string-view header items are GCREF"
+    );
     assert!(
         matches!(s_root, SomeValue::RustVec(_)),
         "cast result annotates SomeRustVec, got {s_root:?}"
