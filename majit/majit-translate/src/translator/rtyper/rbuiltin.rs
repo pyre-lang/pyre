@@ -565,9 +565,7 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
         ("std.slice", "from_raw_parts", rtype_from_raw_parts),
         ("std.slice", "from_raw_parts_mut", rtype_from_raw_parts),
         // `pyre_object::lltype::malloc_raw` — raw (non-GC) typed alloc.
-        // The GC sibling `malloc_typed` is fused into `NewWithVtable` by
-        // the front-end and never reaches `findbltintyper`; the raw path
-        // lowers to a residual external `direct_call` here.
+        // Lowers to a residual external `direct_call`.
         (
             crate::runtime_names::modules::OBJECT_LLTYPE,
             "malloc_raw",
@@ -577,6 +575,32 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             crate::runtime_names::modules::OBJECT_LLTYPE,
             "malloc_varsize_clear",
             rtype_malloc_varsize_clear,
+        ),
+        // The GC siblings `fuse_boxing_alloc` left as calls.
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc",
+            rtype_malloc_of_value,
+        ),
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc_typed",
+            rtype_malloc_of_value,
+        ),
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc_typed_managed",
+            rtype_malloc_of_value,
+        ),
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc_typed_stable",
+            rtype_malloc_of_value_nonmovable,
+        ),
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc_typed_young_nonmoving",
+            rtype_malloc_of_value_nonmovable,
         ),
         // `majit_gc::header` varsize helpers (`malloc_varsize` +
         // `init_gc_object_immortal`). Residual `direct_call`, like
@@ -2565,11 +2589,9 @@ pub fn rtype_box_into_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -
 /// `malloc_raw::<T>(value: T) -> *mut T` (`malloc_raw_alloc` annotator
 /// in `annotator/builtin.rs`).
 ///
-/// The GC allocation intrinsic `malloc_typed` is fused into
-/// `NewWithVtable` by the front-end (it carries a GC vtable to
-/// materialise); the raw path has no vtable, so it lowers to a residual
-/// `direct_call` carrying THIS callsite's monomorphic `(T-repr) -> Ptr`
-/// signature — same shape as [`rtype_bigint_from`] /
+/// The raw path has no vtable, so it lowers to a residual `direct_call`
+/// carrying THIS callsite's monomorphic `(T-repr) -> Ptr` signature — same
+/// shape as [`rtype_bigint_from`] /
 /// `extfunc.py ExternalFunctionRepr.rtype_simple_call`. The
 /// allocation is treated as non-failing (`exception_cannot_occur`),
 /// matching the cold long-box arm whose `BigInt.from` is likewise
@@ -2615,6 +2637,48 @@ pub fn rtype_malloc_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> 
     vlist.extend(hop.inputargs(vec![ConvertedTo::Repr(r_arg.as_ref())])?);
 
     Ok(hop.genop("direct_call", vlist, GenopResult::Repr(r_result)))
+}
+
+/// `lltype::malloc[_typed[_managed]](value: T) -> *mut T`.
+fn rtype_malloc_of_value(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    malloc_and_store_value(hop, false)
+}
+
+/// `lltype::malloc_typed_{stable,young_nonmoving}(value: T) -> *mut T`.
+fn rtype_malloc_of_value_nonmovable(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    malloc_and_store_value(hop, true)
+}
+
+/// `rbuiltin.py` `rtype_malloc` with flavor `'gc'`: the `malloc` of STRUCT is
+/// the llop that raises `MemoryError`; the stores of the fields follow it.
+fn malloc_and_store_value(hop: &HighLevelOp, nonmovable: bool) -> RTypeResult {
+    let SomeValue::Instance(instance) = hop.args_s.borrow()[0].clone() else {
+        return Err(TyperError::message(
+            "rtype_malloc: the value to allocate is not an instance",
+        ));
+    };
+    let classdef = instance
+        .classdef
+        .ok_or_else(|| TyperError::message("rtype_malloc: unmallocable type"))?;
+    let r_value = hop.args_r.borrow()[0]
+        .clone()
+        .ok_or_else(|| TyperError::message("rtype_malloc: argument repr missing"))?;
+    let v_value = hop
+        .inputargs(vec![ConvertedTo::Repr(r_value.as_ref())])?
+        .remove(0);
+    hop.has_implicit_exception("MemoryError");
+    hop.exception_is_here()?;
+    crate::translator::rtyper::rclass::rtype_new_instance_of_value(
+        &hop.rtyper,
+        &classdef,
+        v_value,
+        &mut hop.llops.borrow_mut(),
+        nonmovable,
+    )
+    .map(Some)
 }
 
 /// `@typer_for(pyre_object.lltype.malloc_varsize_clear)` — `rbuiltin.py`
@@ -9359,6 +9423,109 @@ pub(crate) mod tests {
         assert_eq!(called.concretetype(), Some(OBJECTPTR.clone()));
         assert_eq!(ops.ops[2].opname, "cast_pointer");
         assert_eq!(ops.ops[2].result, out);
+    }
+
+    /// `rtype_malloc`: STRUCT and its flags travel on the `malloc`, which is
+    /// the llop that raises; each field of the value is then stored.
+    #[test]
+    fn rtype_malloc_of_a_value_is_malloc_then_field_stores() {
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::{SomeInstance, SomeInteger};
+        use crate::flowspace::model::{ConstValue, Hlvalue, Variable};
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rtyper::LlopRaisingExceptions;
+        use std::cell::RefCell;
+
+        for (name, nonmovable) in [
+            ("malloc", false),
+            ("malloc_typed", false),
+            ("malloc_typed_managed", false),
+            ("malloc_typed_stable", true),
+            ("malloc_typed_young_nonmoving", true),
+        ] {
+            let mut hop = dummy_hop();
+            hop.exceptionlinks
+                .push(Rc::new(RefCell::new(crate::flowspace::model::Link::new(
+                    vec![],
+                    None,
+                    None,
+                ))));
+            hop.rtyper
+                .initialize_exceptiondata()
+                .expect("initialize_exceptiondata");
+            let classdef = ClassDef::new_standalone("mapdict.Node", None);
+            {
+                let mut cd = classdef.borrow_mut();
+                cd.minid = Some(3);
+                cd.maxid = Some(4);
+                let mut attr = crate::annotator::classdesc::Attribute::new("order");
+                attr.s_value = SomeValue::Integer(SomeInteger::new(false, false));
+                attr.readonly = false;
+                cd.attrs.insert("order".into(), attr);
+            }
+            let r_node =
+                getinstancerepr(&hop.rtyper, Some(&classdef), Flavor::Gc).expect("instance repr");
+            Repr::setup(r_node.as_ref()).expect("setup");
+            let v_value = Variable::new();
+            v_value.set_concretetype(Some(r_node.lowleveltype().clone()));
+            hop.args_v
+                .borrow_mut()
+                .push(Hlvalue::Variable(v_value.clone()));
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Instance(SomeInstance::new(
+                    Some(classdef.clone()),
+                    false,
+                    Default::default(),
+                )));
+            hop.args_r
+                .borrow_mut()
+                .push(Some(r_node.clone() as Arc<dyn Repr>));
+            *hop.r_result.borrow_mut() = Some(r_node.clone() as Arc<dyn Repr>);
+
+            let callable = crate::flowspace::model::HOST_ENV
+                .import_module(crate::runtime_names::modules::OBJECT_LLTYPE)
+                .and_then(|module| module.module_get(name))
+                .unwrap_or_else(|| panic!("{name} is a host builtin"));
+            let typer = BuiltinFunctionRepr::new(callable)
+                .findbltintyper()
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+            let out = typer(&hop, &HashMap::new())
+                .unwrap_or_else(|err| panic!("{name}: {err:?}"))
+                .expect("the allocation has a result");
+
+            let llops = hop.llops.borrow();
+            let names: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(names[0], "malloc", "{name}");
+            assert_eq!(names[names.len() - 2..], ["getfield", "setfield"], "{name}");
+            assert_eq!(
+                llops.llop_raising_exceptions,
+                Some(LlopRaisingExceptions::Index(0)),
+                "{name}"
+            );
+            assert_eq!(llops.ops[0].result, out, "{name}");
+            let Hlvalue::Constant(flags) = &llops.ops[0].args[1] else {
+                panic!("{name}: flags");
+            };
+            let flags = flags.value.dict_items().expect("flags dict");
+            assert_eq!(
+                flags.get(&ConstValue::byte_str("flavor")),
+                Some(&ConstValue::byte_str("gc"))
+            );
+            assert_eq!(
+                flags.contains_key(&ConstValue::byte_str("nonmovable")),
+                nonmovable,
+                "{name}"
+            );
+            let [.., load, store] = llops.ops.as_slice() else {
+                panic!("{name}: field copy");
+            };
+            assert_eq!(load.args[0], Hlvalue::Variable(v_value), "{name}");
+            assert_eq!(store.args[0], out, "{name}");
+            assert_eq!(store.args[1], load.args[1], "{name}");
+            assert_eq!(store.args[2], load.result, "{name}");
+        }
     }
 
     #[test]

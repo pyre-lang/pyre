@@ -2243,6 +2243,18 @@ fn spelling_reaches_option(spelling: &str) -> bool {
     true
 }
 
+/// The spelling is a raw pointer, or a pointer to one.
+fn spelling_reaches_raw_pointer(spelling: &str) -> bool {
+    let mut t = spelling.trim().to_string();
+    while !(t.starts_with("*mut ") || t.starts_with("*const ")) {
+        let Some(pointee) = peel_one_pointer(&t) else {
+            return false;
+        };
+        t = pointee;
+    }
+    true
+}
+
 /// `Box<[T]>`, `Box<str>`, and `Box<dyn Trait>`: data word then length word
 /// (`fat_ptr_layout`). A thin `Box<T>` stays on `peel_one_pointer`.
 fn fat_box_field_lltype(
@@ -8465,12 +8477,14 @@ impl Bookkeeper {
             {
                 return s_inner;
             }
-            // A one-field newtype of a raw string pointer annotates as the
-            // string it wraps, but a raw pointer has no niche: `Option` of
-            // it is the tagged ADT the front end lowers
+            // A raw pointer to a string or a list, or a one-field newtype
+            // of one, annotates as what it points to, but a raw pointer has
+            // no niche: `Some(null)` is not `None`, and `Option` of it is
+            // the tagged ADT the front end lowers
             // (`tyref_is_transparent_string_pointer_wrapper`).
-            if matches!(s_inner, SomeValue::String(_))
-                && self.is_one_field_raw_pointer_payload(inner)
+            if matches!(s_inner, SomeValue::String(_) | SomeValue::List(_))
+                && (spelling_reaches_raw_pointer(inner)
+                    || self.is_one_field_raw_pointer_payload(inner))
             {
                 return self.project_tagged_enum_instantiation(stripped);
             }
@@ -23191,6 +23205,30 @@ mod tests {
                     bk.project_struct_field_type(&outer)
                 );
             }
+        }
+    }
+
+    /// A raw pointer can be null under `Some`, so its Option keeps the tag;
+    /// a reference or a `Box` cannot, and its Option is the nullable list.
+    #[test]
+    fn option_of_a_raw_pointer_to_a_list_keeps_its_tag() {
+        let bk = bk();
+        let mut reg = crate::front::StructFieldRegistry::default();
+        reg.fields.insert(
+            "option::Option".to_string(),
+            vec![("__discriminant".into(), "i64".into())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        for (ty, tagged) in [
+            ("Option<*mut Vec<u8>>", true),
+            ("Option<*const Vec<u8>>", true),
+            ("Option<&*mut Vec<u8>>", true),
+            ("Option<&Vec<u8>>", false),
+            ("Option<Box<Vec<u8>>>", false),
+        ] {
+            let s = bk.project_struct_field_type(ty);
+            assert_eq!(matches!(s, SomeValue::Instance(_)), tagged, "{ty}: {s:?}");
+            assert_eq!(matches!(s, SomeValue::List(_)), !tagged, "{ty}: {s:?}");
         }
     }
 

@@ -6855,6 +6855,56 @@ pub fn rtype_new_instance(
     )))
 }
 
+/// `malloc` of the class of `vvalue`, then a copy of each of its fields.
+/// `vvalue` is a constructed struct value; upstream allocates first and
+/// `__init__` stores the fields.
+pub fn rtype_new_instance_of_value(
+    rtyper: &Rc<RPythonTyper>,
+    classdef: &Rc<RefCell<ClassDef>>,
+    vvalue: Hlvalue,
+    llops: &mut LowLevelOpList,
+    nonmovable: bool,
+) -> Result<Hlvalue, TyperError> {
+    let vptr = rtype_new_instance(rtyper, Some(classdef), llops, None, nonmovable)?;
+    if let Some(record) = getrecordrepr(rtyper, classdef)? {
+        let names: Vec<String> = record
+            .fields
+            .borrow()
+            .iter()
+            .filter(|field| field.storage_type != LowLevelType::Void)
+            .map(|field| field.name.clone())
+            .collect();
+        for name in names {
+            let v = record.getfield(vvalue.clone(), &name, llops)?;
+            record.setfield(vptr.clone(), &name, Hlvalue::Variable(v), llops)?;
+        }
+        return Ok(vptr);
+    }
+    let r_instance = getinstancerepr(rtyper, Some(classdef), Flavor::Gc)?;
+    let mut names: Vec<String> = r_instance
+        .allinstancefields()
+        .iter()
+        .filter(|(name, (_, r))| {
+            name.as_str() != "__class__" && *r.lowleveltype() != LowLevelType::Void
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    let flags = Flags::default();
+    for name in names {
+        let v = r_instance.getfield(vvalue.clone(), &name, llops, false, &flags)?;
+        r_instance.setfield(
+            vptr.clone(),
+            &name,
+            Hlvalue::Variable(v),
+            llops,
+            false,
+            &flags,
+        )?;
+    }
+    Ok(vptr)
+}
+
 /// RPython `InstanceRepr.has_special_memory_pressure(self, tp)`
 /// (rclass.py):
 ///

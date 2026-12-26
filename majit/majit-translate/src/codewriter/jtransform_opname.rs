@@ -1086,6 +1086,11 @@ fn transduce_op(
         // plain GcStruct with no boxed `ob_type`, so `New` (not
         // `NewWithVtable`).  Any other flavor is refused.
         "malloc" => {
+            assert!(
+                !is_nonmovable_malloc(&op.args[1]),
+                "jtransform_opname::lower_graph: UnsupportedMallocFlags: {:?}",
+                op.args[1]
+            );
             if crate::codewriter::call::effect_malloc_flavor_is_raw(&op.args[1]) {
                 let (zero, track_allocation, add_memory_pressure, extra_flags) =
                     crate::codewriter::call::effect_malloc_raw_flags(&op.args[1]);
@@ -3712,6 +3717,17 @@ fn is_gc_flavor_const(hlv: &Hlvalue) -> bool {
         return false;
     };
     items.get(&ConstValue::byte_str("flavor")) == Some(&ConstValue::byte_str("gc"))
+}
+
+/// `d.get('nonmovable', False)` of a `malloc` flags operand
+/// (`Transformer.rewrite_op_malloc`).
+fn is_nonmovable_malloc(hlv: &Hlvalue) -> bool {
+    let Hlvalue::Constant(c) = hlv else {
+        return false;
+    };
+    c.value.dict_items().is_some_and(|items| {
+        items.get(&ConstValue::byte_str("nonmovable")) == Some(&ConstValue::Bool(true))
+    })
 }
 
 /// A helper graph operates on a single string width, so the family is a

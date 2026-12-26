@@ -3084,15 +3084,6 @@ const UNPORTED_CATEGORIES: &[(&[&str], &str)] = &[
     // without that fix only hard-breaks on the parity-correct raise.
     // Until then the legacy walker keeps handling the graphs.
     (&["noneify() not supported"], "noneify-on-ptr"),
-    // `flowspace_adapter::translate_op` rejected an UNFUSED GC malloc
-    // `FunctionPath`. `fuse_boxing_alloc` is the general source-aggregate to
-    // `NewWithVtable` lowering; a cluster whose owner/header/payload cannot be
-    // proven stays fail-closed here instead of becoming a residual allocator
-    // call with the wrong JIT semantics.
-    (
-        &["survived fuse_boxing_alloc unfused"],
-        "malloc-typed-unfused",
-    ),
     // `OrderedDictRepr::require_direct_compare_key` fail-closed gate
     // (rordereddict.rs) — `build_ll_dict_lookup_helper_graph`'s
     // `direct_compare_op` hardcodes `ptr_eq` for every `Ptr(_)` key
@@ -3288,13 +3279,9 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // `fuse_boxing_alloc` now derives every payload from the registered
     // struct layout and rewrites a proven `malloc[_typed](T { ... })`
     // cluster to `NewWithVtable` plus setfields, matching
-    // `jtransform.rewrite_op_malloc` (`jtransform.py`).  A surviving call
-    // is still not a residual boundary: it means the frontend could not
-    // prove the allocation header/type identity.  The fail-closed guard in
-    // `flowspace_adapter::translate_op` therefore rejects every surviving
-    // `malloc`, `malloc_typed`, `malloc_typed_managed`,
-    // `malloc_typed_stable`, or `malloc_typed_young_nonmoving` call instead of
-    // emitting an executable symbolic fnaddr.
+    // `jtransform.rewrite_op_malloc` (`jtransform.py`).  A surviving call is
+    // typed as `malloc` of STRUCT and the stores of its fields
+    // (`rbuiltin::malloc_and_store_value`).
     if matches!(
         canonical_strip,
         [module, leaf]
@@ -10026,10 +10013,6 @@ fn classify_unported_reason(reason: &str) -> &'static str {
         || reason.contains("noneify() not supported")
     {
         "FRONTEND-TYPED-PTR (address-of-local / host-static / null)"
-    } else if reason.contains("survived fuse_boxing_alloc unfused") {
-        // A GC allocation reached the adapter without the frontend proving
-        // its header/type identity and lowering it to `NewWithVtable`.
-        "UNFUSED-MALLOC (unproven GC allocation header)"
     } else if reason.contains("dict key eq function not wired") {
         // `OrderedDictRepr::require_direct_compare_key` fail-closed gate —
         // a dict key repr with a custom `get_ll_eq_function` (str, instance)

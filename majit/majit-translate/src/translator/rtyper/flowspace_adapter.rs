@@ -5630,42 +5630,6 @@ pub fn translate_op(
                             result,
                         );
                     }
-                    // Fail-closed on an UNFUSED
-                    // `lltype::malloc[_typed/_managed/_stable]`. A GC
-                    // struct gets its `NewWithVtable` lowering before the rtyper
-                    // runs only where `fuse_boxing_alloc` (`model.rs`) could
-                    // resolve the cluster's header: a constant `ob_type`
-                    // type-pointer whose `w_class` is `get_instantiate` of that
-                    // same type.  A cluster it declined — no `ob_header` field at
-                    // all, a type-pointer that is not a constant, or a `w_class`
-                    // naming a different type, which is a subclass construction
-                    // (`w_long_from_raw` pairs `&LONG_TYPE` with `&INT_TYPE`) —
-                    // survives to here as a call, with no ported
-                    // `jtransform.rewrite_op_malloc` general path
-                    // (`jtransform.py`).  Layer-1 misses it (cutover skips
-                    // registering `malloc_typed`), so it would resolve to the
-                    // HOST_ENV builtin at Layer-3b and match a residual `simple_call`
-                    // carrying a symbolic fnaddr the executor cannot run.  Reject it
-                    // with a `TyperError` classified in `is_known_unported` so the
-                    // graph census-Skips to the legacy walker instead of silently
-                    // matching a wrong residual call.  See the companion note at
-                    // `cutover::populate_call_registry_from_call_graphs` (the
-                    // `malloc_typed` registration skip).
-                    if segments.len() >= 2
-                        && segments[segments.len() - 2] == "lltype"
-                        && crate::model::lltype_fixed_malloc_flavor(&CallTarget::function_path(
-                            segments.iter().map(String::as_str),
-                        ))
-                        .is_some()
-                    {
-                        return Err(TyperError::message(
-                            "`lltype::malloc[_typed/_managed/_stable]` survived fuse_boxing_alloc unfused; \
-                             the cluster's header did not resolve to a constant type \
-                             pointer standing for its own `w_class`, so no safe \
-                             malloc->new lowering could be proven"
-                                .to_string(),
-                        ));
-                    }
                     // A one-word `<[T]>::to_vec` is `ll_copy` (`rlist.py`).
                     // The rtyper emits `ll_vec_copy_from_slice`. A
                     // `FixedSizeListRepr` self `gendirectcall`s

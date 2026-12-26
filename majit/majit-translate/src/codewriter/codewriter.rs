@@ -2959,6 +2959,17 @@ fn legacy_adapter_layout_defer_reason(
                 } if segments.as_slice() == [crate::model::UNKNOWN_INDIRECT_CALL] => {
                     return Some("adapter_erased_indirect_call");
                 }
+                // The native call copies the whole value, destructor
+                // included. `rewrite_op_malloc` takes `alloc_with_del` for
+                // such a STRUCT and refuses `nonmovable`; `malloc` plus
+                // field stores keeps neither fact, so Spine A's residual
+                // call stands.
+                OpKind::Call { target, args, .. }
+                    if !args.is_empty()
+                        && crate::model::lltype_fixed_malloc_flavor(target).is_some() =>
+                {
+                    return Some("adapter_erased_malloc_initializer");
+                }
                 OpKind::Call {
                     target:
                         crate::model::CallTarget::SyntheticTransparentCtor {
@@ -7123,5 +7134,47 @@ mod opname_spine_prejit_tests {
             ),
             Some("access_directly_callee_not_specialized"),
         );
+    }
+
+    /// A `lltype::malloc*` that takes the value to store stays on Spine A;
+    /// one with no initializer does not defer.
+    #[test]
+    fn spine_b_defers_a_malloc_with_an_initializer() {
+        use crate::codewriter::call::CallControl;
+        use crate::model::{CallTarget, FunctionGraph, OpKind, ValueType};
+
+        let defer = |leaf: &str, with_value: bool| {
+            let mut graph = FunctionGraph::new("new_node");
+            let entry = graph.startblock;
+            let args = with_value
+                .then(|| graph.push_op_var(entry, OpKind::ConstInt(0), true).unwrap())
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            graph.push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["pyre_object", "lltype", leaf]),
+                    args,
+                    result_ty: ValueType::Ref(Some("mapdict::Node".to_string())),
+                },
+                true,
+            );
+            super::legacy_adapter_layout_defer_reason(&graph, &CallControl::new())
+        };
+        for leaf in [
+            "malloc",
+            "malloc_typed",
+            "malloc_typed_managed",
+            "malloc_typed_stable",
+            "malloc_typed_young_nonmoving",
+        ] {
+            assert_eq!(
+                defer(leaf, true),
+                Some("adapter_erased_malloc_initializer"),
+                "{leaf}"
+            );
+            assert_eq!(defer(leaf, false), None, "{leaf}");
+        }
     }
 }
