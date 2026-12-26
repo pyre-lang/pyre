@@ -1189,7 +1189,8 @@ impl ObjSpace {
         self.w_default_lazy_import.walk(forward);
         self.builtin.walk(forward);
         self.fromcache.visit_values_mut(|cache| match cache {
-            SpaceCacheInstance::ClassDictStrategy(cache) => cache.walk_roots(forward),
+            // The cache owns a registered root.
+            SpaceCacheInstance::ClassDictStrategy(_) => {}
             SpaceCacheInstance::SysState(cache) => cache.walk_roots(forward),
             SpaceCacheInstance::AppReCache(cache) => cache.walk_roots(forward),
         });

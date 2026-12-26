@@ -434,10 +434,70 @@ pub fn is_registered_dyn_impl_vtable(vtable: *const (), trait_leaf: &str) -> boo
 #[doc(hidden)]
 pub use paste as __paste;
 
+/// Whether a type travels in the one register that
+/// `CallControl.get_jitcode_calldescr` gives an argument or a result.
+///
+/// The low-level type of an RPython argument or result always does. A native
+/// aggregate and a fat reference do not.
+pub trait FnPtrFieldWord {
+    const IS_WORD: bool;
+}
+
+macro_rules! fnptr_field_words {
+    ($is_word:literal: $([$($generics:ident),*] $ty:ty),* $(,)?) => {
+        $(impl<$($generics),*> FnPtrFieldWord for $ty {
+            const IS_WORD: bool = $is_word;
+        })*
+    };
+}
+
+fnptr_field_words!(true:
+    [] (), [] bool, [] i64, [] isize, [] usize,
+    [] crate::dictmultiobject::StrategyKind,
+    [T] *mut T, [T] &T,
+);
+fnptr_field_words!(false:
+    [T] Vec<T>, [T] Option<T>, [T, E] Result<T, E>, [A, B] (A, B),
+    [A] &mut dyn FnMut(A),
+);
+
+/// The address of one typed method field, with what its signature says about
+/// calling it one word per argument and one word of result.
+#[derive(Clone, Copy)]
+pub struct FnPtrFieldFunction {
+    pub addr: usize,
+    pub word_arguments: bool,
+    pub word_result: bool,
+}
+
+macro_rules! fnptr_field_function_of {
+    ($($name:ident($($arg:ident),*);)*) => {
+        impl FnPtrFieldFunction {
+            $(pub fn $name<$($arg: FnPtrFieldWord,)* R: FnPtrFieldWord>(
+                function: unsafe fn($($arg),*) -> R,
+            ) -> Self {
+                Self {
+                    addr: function as usize,
+                    word_arguments: true $(&& $arg::IS_WORD)*,
+                    word_result: R::IS_WORD,
+                }
+            })*
+        }
+    };
+}
+
+fnptr_field_function_of! {
+    of1(A);
+    of2(A, B);
+    of3(A, B, C);
+    of4(A, B, C, D);
+    of5(A, B, C, D, E);
+}
+
 /// `FunctionReprBase.call` publishes each typed field's source funcptr.
 /// The callback enumerates translation symbols, never runtime object identities.
 pub struct FnPtrFieldFunctions {
-    pub functions: fn(&mut dyn FnMut(&'static str, usize)),
+    pub functions: fn(&mut dyn FnMut(&'static str, FnPtrFieldFunction)),
     pub constants: fn(&mut dyn FnMut(&'static str, usize)),
     pub instance_repr: fn() -> InstanceReprClass,
 }
@@ -482,7 +542,7 @@ fn for_each_fnptr_field_carrier(mut visit: impl FnMut(&FnPtrFieldFunctions)) {
     }
 }
 
-pub fn for_each_fnptr_field_function(mut visit: impl FnMut(&'static str, usize)) {
+pub fn for_each_fnptr_field_function(mut visit: impl FnMut(&'static str, FnPtrFieldFunction)) {
     for_each_fnptr_field_carrier(|carrier| (carrier.functions)(&mut visit));
 }
 

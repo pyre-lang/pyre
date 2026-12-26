@@ -5530,7 +5530,7 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::rordereddict_entries::STR_KEY_PYOBJECT_ENTRIES_GC_TYPE_ID_CELL,
         pyre_object::rordereddict::set_str_key_pyobject_entries_gc_type_id,
     );
-    // `DictStrategy` is an `rclass.OBJECT` root, independent of `W_Root`.
+    // `DictStrategy` derives from `rclass.OBJECT` directly, not from `W_Root`.
     let strategy_root = gc.get_type_id(
         GcTypeKey::of(&pyre_object::dictstrategy::DICT_STRATEGY_GC_TYPE_ID_CELL),
         || {
@@ -5541,6 +5541,11 @@ fn build_gc() -> Box<MiniMarkGC> {
         },
     );
     pyre_object::dictstrategy::DICT_STRATEGY_GC_TYPE_ID_CELL.set(strategy_root);
+    majit_gc::GcAllocator::register_vtable_for_type(
+        &mut gc,
+        &pyre_object::dictstrategy::DICT_STRATEGY_CLASS as *const _ as usize,
+        strategy_root,
+    );
     register_dict_strategy_class::<pyre_object::dictmultiobject::EmptyDictStrategy>(
         &mut gc,
         strategy_root,
@@ -6337,7 +6342,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     gc.assign_inheritance_ids_now();
     // `rclass.ClassRepr.fill_vtable_root` publishes each class's bounds.
     // These interpreter-internal classes have no PyType alias publisher.
-    for vtable in [
+    let strategy_classes = [
         &pyre_object::dictmultiobject::empty_dict_class::VTABLE,
         &pyre_object::dictmultiobject::empty_kwargs_dict_class::VTABLE,
         &pyre_object::dictmultiobject::object_dict_class::VTABLE,
@@ -6349,14 +6354,17 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_interpreter::objspace::std::mapdict::map_dict_class::VTABLE,
         &pyre_interpreter::objspace::std::classdict::class_dict_class::VTABLE,
         &pyre_object::celldict::module_dict_class::VTABLE,
-    ] {
-        let info = gc.types.get((vtable.gc_type_id)());
-        vtable
-            .super_
+    ]
+    .map(|vtable| (&vtable.super_, (vtable.gc_type_id)()));
+    for (class, tid) in strategy_classes.into_iter().chain([(
+        &pyre_object::dictstrategy::DICT_STRATEGY_CLASS,
+        strategy_root,
+    )]) {
+        let info = gc.types.get(tid);
+        class
             .subclassrange_min
             .store(info.subclassrange_min, std::sync::atomic::Ordering::Relaxed);
-        vtable
-            .super_
+        class
             .subclassrange_max
             .store(info.subclassrange_max, std::sync::atomic::Ordering::Relaxed);
     }
@@ -26398,6 +26406,22 @@ mod tests {
                 assert_eq!(std::sync::Arc::weak_count(&space), handles + 1);
             }
         }
+        try_gc_collect(2);
+        assert_eq!(std::sync::Arc::weak_count(&space), handles);
+
+        // A cache handle keeps it past `finish`, which only unpublishes it.
+        let SpaceCacheInstance::ClassDictStrategy(cache) =
+            space.fromcache(SpaceCacheClass::ClassDictStrategy)
+        else {
+            unreachable!()
+        };
+        assert_eq!(space.finish(), 0);
+        for generation in [0, 2] {
+            try_gc_collect(generation);
+            assert_eq!(cache.strategy_ref().strategy_kind(), StrategyKind::Class);
+            assert_eq!(std::sync::Arc::weak_count(&space), handles + 1);
+        }
+        drop(cache);
         try_gc_collect(2);
         assert_eq!(std::sync::Arc::weak_count(&space), handles);
 
