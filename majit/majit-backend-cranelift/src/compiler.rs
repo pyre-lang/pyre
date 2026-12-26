@@ -2293,6 +2293,7 @@ fn register_call_assembler_target(
     // wrapper's key-0 arm enter `call_header_stub`. Redirect overlays
     // that stub and never rewrites this slot.
     token.set_ll_function_addr(compiled.call_header_stub_ptr);
+    token.set_ll_raw_start(compiled.code_ptr as usize);
     clt.set_ca_unregister(token.identity_key(), unregister_call_assembler_target);
     // `regalloc.py` `_set_initial_bindings`: contiguous layout
     // → `locs[i] = i * SIZEOFSIGNED`.
@@ -22848,12 +22849,17 @@ impl majit_backend::Backend for CraneliftBackend {
         if let Some(new_target) = new_target {
             publish_redirect_call_assembler_target(old, new_target);
         }
-        // Non-x86 assemblers log `newlooptoken.number`
-        // (`aarch64/assembler.py redirect_call_assembler`).
+        // `x86/assembler.py redirect_call_assembler` logs
+        // `newlooptoken._ll_raw_start`, `aarch64/assembler.py` logs
+        // `newlooptoken.number`.
+        #[cfg(target_arch = "x86_64")]
+        let asm_adr = new.ll_raw_start() as u64;
+        #[cfg(not(target_arch = "x86_64"))]
+        let asm_adr = new.number() as u64;
         majit_rlib::rjitlog::redirect_assembler(
             old as *const majit_backend::JitCellToken as u64,
             new as *const majit_backend::JitCellToken as u64,
-            new.number() as u64,
+            asm_adr,
         );
         Ok(())
     }

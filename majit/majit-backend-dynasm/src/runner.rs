@@ -4077,14 +4077,7 @@ impl Backend for DynasmBackend {
                 guard_fd as *const dyn FailDescr as *const () as usize, ajo, bridge_addr
             );
         }
-        if ajo != 0 {
-            Asm::patch_jump_for_descr(guard_fd, bridge_addr);
-        } else {
-            majit_ir::debug::log_one(
-                "jit-backend",
-                "dynasm-bridge WARNING: adr_jump_offset=0, bridge NOT patched!",
-            );
-        }
+        Asm::patch_jump_for_descr(guard_fd, bridge_addr);
 
         Ok(AsmInfo {
             code_addr: bridge_addr,
@@ -4467,6 +4460,12 @@ impl Backend for DynasmBackend {
         new: &JitCellToken,
     ) -> Result<(), BackendError> {
         let _writing = majit_backend::AssemblerWriting::enter();
+        // `assert old_nbargs == new_nbargs`, before anything is changed.
+        assert_eq!(
+            old.inputarg_types().len(),
+            new.inputarg_types().len(),
+            "redirect_call_assembler between loops that take different arguments"
+        );
         // `assembler.py redirect_call_assembler`: both addresses are
         // `_ll_function_addr`, and `newlooptoken.compiled_loop_token
         // .update_frame_info(oldlooptoken.compiled_loop_token, baseofs)`
