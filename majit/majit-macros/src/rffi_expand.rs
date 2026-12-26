@@ -708,8 +708,9 @@ impl LlexternalInput {
         let real = match self.expand_real(invoke, save_err_value, save_err_nonzero) {
             Ok(tokens) => {
                 // The funcptr-valued marker names the graphless leaf the
-                // real wrapper calls. The stub has no `__rffi_fp_*` extern
-                // (`expand_stub`), so this rides with `expand_real`.
+                // real wrapper calls. The stub build has no C function behind
+                // `__rffi_fp_*` (`expand_stub`), so this rides with
+                // `expand_real`.
                 let marker = self.random_effects_funcptr_marker(random_effects);
                 let elidable_marker = self.elidable_funcptr_marker();
                 let canraise_marker = self.canraise_funcptr_marker();
@@ -735,7 +736,9 @@ impl LlexternalInput {
                 #real
             };
         }
-        let stub = self.expand_stub(register_funcptr, invoke);
+        let direct_funcptr =
+            !invoke && !self.need_wrapper(save_err_nonzero) && self.natural_arity == -1;
+        let stub = self.expand_stub(register_funcptr, direct_funcptr, invoke);
         let (stub_cfg, real_cfg) = self.variant_cfgs();
         let real = cfg_gate(&real_cfg, real);
         let stub = cfg_gate(&stub_cfg, stub);
@@ -839,9 +842,7 @@ impl LlexternalInput {
         // except on windows when a wrapper exists, where `llexternal` uses
         // `"unknown"` and forces `need_wrapper`.
         let direct_on_c = !invoke && !self.macro_name.is_some() && !save_err_nonzero;
-        let specified_not_c = self.calling_conv.as_deref().is_some_and(|c| c != "c");
-        let need_wrapper =
-            !invoke && (self.macro_name.is_some() || save_err_nonzero || specified_not_c);
+        let need_wrapper = !invoke && self.need_wrapper(save_err_nonzero);
 
         if invoke || need_wrapper {
             let header = if invoke {
@@ -941,15 +942,33 @@ impl LlexternalInput {
         }
     }
 
+    /// `rffi.py` `llexternal` `need_wrapper` for a declaration without around
+    /// handlers. When it is false the wrapper calls `__rffi_fp_<name>` itself.
+    fn need_wrapper(&self, save_err_nonzero: bool) -> bool {
+        let specified_not_c = self.calling_conv.as_deref().is_some_and(|c| c != "c");
+        self.macro_name.is_some() || save_err_nonzero || specified_not_c
+    }
+
     /// `rsandbox.py` `get_sandbox_stub`: rustc path panics; residual `ccall_`
     /// publishes and returns the zero of `R`. `fnname` is `fnobj._name`.
     /// `_nowrapper=True` real expansion is `extern <abi> { fn name }`; the stub
     /// uses that ABI so `CallControl.getcalldescr` sees one `FUNC.ARGS`.
-    fn expand_stub(&self, register_funcptr: bool, invoke: bool) -> TokenStream {
+    ///
+    /// `direct_funcptr`: the real wrapper calls `__rffi_fp_<name>` with nothing
+    /// in between, so a host-extracted graph has that funcptr as its residual
+    /// callee, and no HELPER_FNADDRS row binds it. The generated fnaddr adapter
+    /// then calls it by name, also in a stub build. `get_sandbox_stub` replaces
+    /// the funcptr itself, so the name stays and reaches the publishing `ccall_`.
+    fn expand_stub(
+        &self,
+        register_funcptr: bool,
+        direct_funcptr: bool,
+        invoke: bool,
+    ) -> TokenStream {
         let vis = &self.vis;
         let name = &self.name;
         let call_name = format_ident!("ccall_{}", name);
-        let (params, _arg_names) = self.params();
+        let (params, arg_names) = self.params();
         let (wrapper_generics, wrapper_params, _wrapper_conversions) =
             self.callback_wrapper_sig(invoke);
         let result = &self.result;
@@ -960,6 +979,17 @@ impl LlexternalInput {
         let ccall_fnaddr = self.ccall_fnaddr_registration();
         let funcptr_fnaddr = if register_funcptr {
             self.funcptr_fnaddr_registration_targeting(&call_name)
+        } else {
+            quote! {}
+        };
+        let funcptr_stub = if direct_funcptr {
+            let fp = self.funcptr_path();
+            quote! {
+                #[allow(dead_code)]
+                unsafe fn #fp(#(#params),*) -> #result {
+                    unsafe { #call_name(#(#arg_names),*) }
+                }
+            }
         } else {
             quote! {}
         };
@@ -986,6 +1016,7 @@ impl LlexternalInput {
                 ::majit_rlib::rffi::sandbox_stub_publish(#fnname);
                 unsafe { ::core::mem::zeroed() }
             }
+            #funcptr_stub
             #ccall_fnaddr
             #funcptr_fnaddr
         }
@@ -1597,6 +1628,27 @@ mod tests {
         );
         assert!(out.contains("dont_look_inside"), "{out}");
         assert!(out.contains("__RFFI_CCALL_FNADDR_c_getpid"), "{out}");
+    }
+
+    #[test]
+    fn stub_keeps_the_funcptr_a_direct_wrapper_calls() {
+        // `rposix.py` `c_strerror`: `releasegil=False`, no `save_err`.
+        let stub_fp = "unsafe fn __rffi_fp_c_strerror";
+        let out = expand(r#"c_strerror = "strerror", [INT], CCHARP, releasegil = false"#);
+        let stub = out
+            .find("any (not (feature = \"host_env\") , feature = \"sandbox\")")
+            .expect(&out);
+        assert!(out.find(stub_fp).expect(&out) > stub, "{out}");
+        for bound_elsewhere in [
+            // `ccall_` is the residual callee.
+            r#"c_strerror = "strerror", [INT], CCHARP"#,
+            r#"c_strerror = "strerror", [INT], CCHARP, releasegil = false, save_err = RFFI_SAVE_ERRNO"#,
+            // No stub build.
+            r#"c_strerror = "strerror", [INT], CCHARP, releasegil = false, sandboxsafe = true"#,
+        ] {
+            let out = expand(bound_elsewhere);
+            assert!(!out.contains(stub_fp), "{out}");
+        }
     }
 
     #[test]
