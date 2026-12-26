@@ -941,7 +941,7 @@ pub fn compile_tmp_callback(
     green_key: u64,
     greenboxes: &[Value],
     red_arg_types: &[Type],
-    memory_manager: Option<&mut crate::memmgr::MemoryManager>,
+    memory_manager: Option<&crate::memmgr::MemoryManager>,
 ) -> Result<Arc<JitCellToken>, BackendError> {
     // Invariant: every `JitDriverStaticData` reaching
     // `compile_tmp_callback` must have `portal_runner_adr` AND `portal_calldescr`
@@ -989,17 +989,15 @@ pub fn compile_tmp_callback(
         std::sync::Arc::as_ptr(&jitcell_token) as *const () as u64,
         jitcell_token.number() as u64,
     );
-    // `green_key` / `virtualizable_arg_index` are interior-mutable (`Cell`),
-    // so they are written through the shared `Arc` directly.
-    jitcell_token.green_key.set(green_key);
+    // `green_key` / `virtualizable_arg_index` are interior-mutable, so they are
+    // written through the shared `Arc` directly.
+    jitcell_token.set_green_key(green_key);
     // Red-arg space, not entry space: this token's signature is `nb_red_args`
     // wide (asserted below), and `direct_assembler_call` selects the vable out
     // of a list of exactly that width. A driver whose compiled entry is a flat
     // state-field prefix numbers its virtualizable in the entry instead, and
     // that number would name the wrong red — or a red that is not there.
-    jitcell_token
-        .virtualizable_arg_index
-        .set(jitdriver_sd.red_arg_virtualizable_index());
+    jitcell_token.set_virtualizable_arg_index(jitdriver_sd.red_arg_virtualizable_index());
     //
     // `compile.py` `nb_red_args = jitdriver_sd.num_red_args`.
     let nb_red_args = jitdriver_sd.num_red_args();
@@ -1862,7 +1860,7 @@ pub(crate) fn must_compile(
         .with_jitdriver_sd(jitdriver_sd, |jd| {
             jd.warmstate
                 .as_ref()
-                .map(|ws| ws.borrow().increment_trace_eagerness())
+                .map(|ws| ws.increment_trace_eagerness())
         })
         .flatten()
         .expect("make_enter_function has not run for this jitdriver_sd");

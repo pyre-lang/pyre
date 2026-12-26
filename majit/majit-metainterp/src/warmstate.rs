@@ -5,7 +5,7 @@
 /// complete, we compile it and cache the result.
 ///
 /// Reference: rpython/jit/metainterp/warmstate.py WarmEnterState, BaseBaseJitCell
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use majit_backend::JitCellToken;
 use majit_ir::{
@@ -14,9 +14,8 @@ use majit_ir::{
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-use crate::counter::{DEFAULT_SIZE, JitCounter};
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use crate::counter::{DEFAULT_SIZE, JitCounter, Retired};
+use majit_gc::hook_cell::FnPtrCell;
 
 use crate::recorder::Trace;
 
@@ -43,6 +42,105 @@ bitflags::bitflags! {
     }
 }
 
+/// The `flags` word of a [`BaseJitCell`]. Threads set and clear single flags
+/// of one cell at the same time, so each change is one atomic operation.
+#[derive(Default)]
+pub struct AtomicJcFlags(AtomicU8);
+
+impl AtomicJcFlags {
+    #[inline(always)]
+    pub fn get(&self) -> JcFlags {
+        JcFlags::from_bits_retain(self.0.load(Ordering::Acquire))
+    }
+
+    /// `cell.flags |= flags`. Returns the flags before.
+    pub fn insert(&self, flags: JcFlags) -> JcFlags {
+        JcFlags::from_bits_retain(self.0.fetch_or(flags.bits(), Ordering::AcqRel))
+    }
+
+    /// `cell.flags &= ~flags`. Returns the flags before.
+    pub fn remove(&self, flags: JcFlags) -> JcFlags {
+        JcFlags::from_bits_retain(self.0.fetch_and(!flags.bits(), Ordering::AcqRel))
+    }
+}
+
+/// A `celltable` slot or a `BaseJitCell.next`: the cell that follows, or none.
+///
+/// The link owns a reference to that cell. Only the holder of the counter's
+/// lock changes a link.
+#[derive(Default)]
+pub struct CellLink(AtomicPtr<BaseJitCell>);
+
+impl CellLink {
+    /// The cell, good until the caller reaches a safepoint. A cell that was
+    /// removed keeps its link, so a thread that stands on it can go on; but the
+    /// link of a cell held across a safepoint must not be followed.
+    #[inline(always)]
+    pub fn get(&self) -> Option<&BaseJitCell> {
+        // SAFETY: a removed cell is dropped only after a minor collection,
+        // which stops every thread that could have loaded this pointer.
+        unsafe { self.0.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// Put `cell` at the end of the chain, which this link is.
+    pub(crate) fn append(&self, cell: Arc<BaseJitCell>) {
+        debug_assert!(self.get().is_none(), "not the end of the chain");
+        self.0
+            .store(Arc::into_raw(cell).cast_mut(), Ordering::Release);
+    }
+
+    /// Take the cell out of the chain and link to the one after it.
+    pub(crate) fn unlink(&self) -> Option<Arc<BaseJitCell>> {
+        let cell = self.0.load(Ordering::Relaxed);
+        if cell.is_null() {
+            return None;
+        }
+        // SAFETY: the link owns the reference `append` gave it.
+        let cell = unsafe { Arc::from_raw(cell) };
+        self.0
+            .store(cell.next.0.load(Ordering::Relaxed), Ordering::Release);
+        Some(cell)
+    }
+
+    /// Empty the link of a chain that nobody reads any more.
+    pub(crate) fn take(&self) -> Option<Arc<BaseJitCell>> {
+        let cell = self.0.swap(std::ptr::null_mut(), Ordering::Relaxed);
+        // SAFETY: the link owns the reference `append` gave it.
+        (!cell.is_null()).then(|| unsafe { Arc::from_raw(cell) })
+    }
+}
+
+/// `BaseJitCell.wref_procedure_token` once a token was set.
+struct ProcedureTokenRef {
+    token: std::sync::Weak<JitCellToken>,
+    /// `JitCellToken.invalidated`.
+    ///
+    /// `is_compiled` reads this flag and `Weak::strong_count` instead of
+    /// `upgrade`: the upgrade bumps and drops the token's strong count on
+    /// every entry, and `get_procedure_token` (`warmstate.py`) already does
+    /// that once for the token the entry actually runs.
+    invalidated: Arc<AtomicBool>,
+}
+
+/// An `f64` parameter. A new value takes effect in another thread at its next
+/// read.
+struct AtomicF64(AtomicU64);
+
+impl AtomicF64 {
+    fn new(value: f64) -> Self {
+        Self(AtomicU64::new(value.to_bits()))
+    }
+
+    #[inline(always)]
+    fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, value: f64) {
+        self.0.store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// Derived reading of `flags` and the procedure token for tests and the
 /// entry diagnostic. Not a field: `BaseJitCell` stores only `flags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,22 +158,22 @@ pub enum BaseJitCellState {
 /// `TraceCtx` carries it, so every way an attempt's History ends (abort,
 /// FINISH or loop compilation, decline) runs the `finally`. A caller with a
 /// lexical `finally` of its own takes the cell out with [`Self::into_cell`].
-pub struct TracingCellMark(Option<Rc<BaseJitCell>>);
+pub struct TracingCellMark(Option<Arc<BaseJitCell>>);
 
 impl TracingCellMark {
-    pub(crate) fn new(cell: Rc<BaseJitCell>) -> Self {
+    pub(crate) fn new(cell: Arc<BaseJitCell>) -> Self {
         Self(Some(cell))
     }
 
     /// The marked cell.
-    pub fn cell(&self) -> &Rc<BaseJitCell> {
+    pub fn cell(&self) -> &Arc<BaseJitCell> {
         self.0
             .as_ref()
             .expect("a TracingCellMark holds its cell until dropped")
     }
 
     /// Hand the cell to an enclosing `finally` without clearing the flag.
-    pub fn into_cell(mut self) -> Rc<BaseJitCell> {
+    pub fn into_cell(mut self) -> Arc<BaseJitCell> {
         self.0
             .take()
             .expect("a TracingCellMark holds its cell until dropped")
@@ -85,7 +183,7 @@ impl TracingCellMark {
 impl Drop for TracingCellMark {
     fn drop(&mut self) {
         if let Some(cell) = self.0.take() {
-            cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+            cell.flags.remove(JcFlags::JC_TRACING);
         }
     }
 }
@@ -96,12 +194,10 @@ impl Drop for TracingCellMark {
 pub struct BaseJitCell {
     /// The `JC_*` flags this cell carries. `warmstate.py` `BaseJitCell.flags`
     /// is the only per-cell state.
-    pub flags: Cell<JcFlags>,
-    /// Hot counter value for this cell (local to this green key).
-    pub counter: Cell<u32>,
+    pub flags: AtomicJcFlags,
     /// Generation at which tracing was last started.
     /// Used to detect stale tracing sessions.
-    pub tracing_generation: Cell<u64>,
+    pub tracing_generation: AtomicU64,
     /// `warmstate.py` `wref_procedure_token = None` — a WEAK handle on the
     /// compiled loop token, written through
     /// [`BaseJitCell::_makeref`] (`warmstate.py`).
@@ -119,17 +215,18 @@ pub struct BaseJitCell {
     /// "never compiled" — see `compile.rs`'s `compile_tmp_callback`
     /// (`compile.py:1148-1149`) for the one place that had to be repaired
     /// before the downgrade was safe.
-    pub loop_token: RefCell<Option<std::sync::Weak<JitCellToken>>>,
-    /// `JitCellToken.invalidated`, cloned at `set_procedure_token`.
     ///
-    /// `is_compiled` reads this flag and `Weak::strong_count` instead of
-    /// `upgrade`: the upgrade bumps and drops the token's strong count on
-    /// every entry, and `get_procedure_token` (`warmstate.py`) already does
-    /// that once for the token the entry actually runs.
-    pub invalidated_flag: RefCell<Option<Arc<AtomicBool>>>,
+    /// Read without a lock, like the chain the cell is in.
+    procedure_token: AtomicPtr<ProcedureTokenRef>,
+    /// The values of [`Self::procedure_token`] that were replaced.
+    #[expect(
+        clippy::vec_box,
+        reason = "a reader may hold the address of the old value"
+    )]
+    old_procedure_tokens: parking_lot::Mutex<Retired<Box<ProcedureTokenRef>>>,
     /// counter.py / warmstate.py BaseJitCell.next
     /// Linked list for per-bucket chain in the celltable.
-    pub next: RefCell<Option<Rc<BaseJitCell>>>,
+    pub next: CellLink,
     /// Which driver's `WarmEnterState` filed this cell.
     ///
     /// `warmstate.py` `make_jitcell_getter_default` defines one `JitCell`
@@ -164,7 +261,9 @@ pub struct BaseJitCell {
     /// `None` only between [`BaseJitCell::new_for_driver_with_greens`] and the
     /// [`WarmEnterState::install_new_cell`] that files the cell — an
     /// unassigned cell is in no chain and is reachable by nothing.
-    pub cell_key: Cell<Option<u64>>,
+    cell_key: AtomicU64,
+    /// Whether [`Self::cell_key`] is assigned.
+    is_named: AtomicBool,
     /// The bucket [`Self::cell_key`] maps to, memoized at filing time.
     ///
     /// [`WarmEnterState::bucket_of`] answers the same question, but a minted
@@ -178,7 +277,7 @@ pub struct BaseJitCell {
     /// slot — so the memo cannot go stale.
     ///
     /// Meaningless while `cell_key` is `None`, and read only beside it.
-    pub cell_bucket: Cell<u64>,
+    pub cell_bucket: AtomicU64,
     /// The green values, `JitCell.__init__` `setattr(self, attrname, greenargs[i])`
     /// (`make_jitcell_subclass`). Immutable after construction.
     pub greens: Box<[i64]>,
@@ -390,14 +489,14 @@ impl BaseJitCell {
         let retained_greens = pin.retain(live);
         BaseJitCell {
             jitdriver_sd,
-            flags: Cell::new(JcFlags::empty()),
-            counter: Cell::new(0),
-            tracing_generation: Cell::new(0),
-            loop_token: RefCell::new(None),
-            invalidated_flag: RefCell::new(None),
-            next: RefCell::new(None),
-            cell_key: Cell::new(None),
-            cell_bucket: Cell::new(0),
+            flags: AtomicJcFlags::default(),
+            tracing_generation: AtomicU64::new(0),
+            procedure_token: AtomicPtr::default(),
+            old_procedure_tokens: parking_lot::Mutex::default(),
+            next: CellLink::default(),
+            cell_key: AtomicU64::new(0),
+            is_named: AtomicBool::new(false),
+            cell_bucket: AtomicU64::new(0),
             greens,
             retained_greens,
         }
@@ -468,10 +567,7 @@ impl BaseJitCell {
 
     pub(crate) fn derived_state(&self) -> BaseJitCellState {
         let invalidated = self
-            .loop_token
-            .borrow()
-            .as_ref()
-            .and_then(|wref| wref.upgrade())
+            .seen_procedure_token()
             .is_some_and(|token| token.is_invalidated());
         if invalidated {
             BaseJitCellState::Invalidated
@@ -490,17 +586,61 @@ impl BaseJitCell {
         if self.flags.get().contains(JcFlags::JC_TEMPORARY) {
             return false;
         }
-        let invalidated_flag = self.invalidated_flag.borrow();
-        let Some(flag) = invalidated_flag.as_ref() else {
-            return self.get_procedure_token().is_some();
-        };
-        let loop_token = self.loop_token.borrow();
-        let Some(wref) = loop_token.as_ref() else {
-            return false;
-        };
+        self.has_valid_procedure_token()
+    }
+
+    /// `get_procedure_token() is not None`, without taking a reference to the
+    /// token.
+    fn has_valid_procedure_token(&self) -> bool {
         // `strong_count` is the weakref resolving; the flag is
         // `token.invalidated`. A dead weak answers false without `upgrade`.
-        wref.strong_count() > 0 && !flag.load(Ordering::Acquire)
+        self.procedure_token_ref().is_some_and(|seen| {
+            seen.token.strong_count() > 0 && !seen.invalidated.load(Ordering::Acquire)
+        })
+    }
+
+    /// `self.wref_procedure_token`, good until the caller reaches a safepoint.
+    #[inline(always)]
+    fn procedure_token_ref(&self) -> Option<&ProcedureTokenRef> {
+        // SAFETY: a replaced value is dropped only after a minor collection,
+        // which stops every thread that could have loaded this pointer.
+        unsafe { self.procedure_token.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// `self.wref_procedure_token()`: the token if something still owns it,
+    /// invalidated or not.
+    #[inline(always)]
+    pub(crate) fn seen_procedure_token(&self) -> Option<Arc<JitCellToken>> {
+        self.procedure_token_ref()?.token.upgrade()
+    }
+
+    /// The cell's own identity, [`Self::cell_key`] once it is filed.
+    #[inline(always)]
+    pub fn cell_key(&self) -> Option<u64> {
+        self.is_named
+            .load(Ordering::Acquire)
+            .then(|| self.cell_key.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_cell_key(&self, cell_key: u64) {
+        self.cell_key.store(cell_key, Ordering::Relaxed);
+        self.is_named.store(true, Ordering::Release);
+    }
+
+    /// A handle that keeps the cell past the next safepoint.
+    ///
+    /// # Safety
+    ///
+    /// The cell was loaded from a [`CellLink`] and the caller reached no
+    /// safepoint since.
+    #[inline]
+    pub unsafe fn to_arc(&self) -> Arc<BaseJitCell> {
+        // SAFETY: `CellLink::append` made every linked cell with
+        // `Arc::into_raw`, and that reference is still there.
+        unsafe {
+            Arc::increment_strong_count(self);
+            Arc::from_raw(self)
+        }
     }
 
     /// warmstate.py `get_procedure_token`.
@@ -527,13 +667,8 @@ impl BaseJitCell {
     pub fn get_procedure_token(&self) -> Option<Arc<JitCellToken>> {
         // The three conditions above, in order: the slot is set, the weakref
         // still resolves, and the token it resolves to is not invalidated.
-        if let Some(wref) = self.loop_token.borrow().as_ref()
-            && let Some(token) = wref.upgrade()
-            && !token.is_invalidated()
-        {
-            return Some(token);
-        }
-        None
+        self.seen_procedure_token()
+            .filter(|token| !token.is_invalidated())
     }
 
     /// warmstate.py `_makeref`.
@@ -577,15 +712,25 @@ impl BaseJitCell {
         // `redirect_call_assembler` (warmstate.py) needs the object,
         // and a predecessor `alive_loops` has already dropped has no code left
         // to redirect.
-        *self.invalidated_flag.borrow_mut() = Some(Arc::clone(&loop_token.invalidated));
-        let old = self
-            .loop_token
-            .replace(Some(Self::_makeref(&loop_token)))
-            .and_then(|wref| wref.upgrade());
+        let new = Box::into_raw(Box::new(ProcedureTokenRef {
+            token: Self::_makeref(&loop_token),
+            invalidated: Arc::clone(&loop_token.invalidated),
+        }));
+        let old = self.procedure_token.swap(new, Ordering::AcqRel);
+        let old = (!old.is_null()).then(|| {
+            // SAFETY: the cell owned the box, and the swap took it out.
+            let old = unsafe { Box::from_raw(old) };
+            let token = old.token.upgrade();
+            let mut replaced = self.old_procedure_tokens.lock();
+            drop(replaced.take_unread());
+            replaced.push(old);
+            token
+        });
+        let old = old.flatten();
         if tmp {
-            self.flags.set(self.flags.get() | (JcFlags::JC_TEMPORARY));
+            self.flags.insert(JcFlags::JC_TEMPORARY);
         } else {
-            self.flags.set(self.flags.get() & (!JcFlags::JC_TEMPORARY));
+            self.flags.remove(JcFlags::JC_TEMPORARY);
         }
         old
     }
@@ -611,13 +756,13 @@ impl BaseJitCell {
     /// above could never fire and every `JC_DONT_TRACE_HERE` cell was
     /// immortal.
     pub fn has_seen_a_procedure_token(&self) -> bool {
-        self.loop_token.borrow().is_some()
+        !self.procedure_token.load(Ordering::Acquire).is_null()
     }
 
     /// Whether this cell should be removed (for GC of dead cells).
     /// Mirrors BaseBaseJitCell.should_remove_jitcell.
     pub fn should_remove_jitcell(&self) -> bool {
-        if self.get_procedure_token().is_some() {
+        if self.has_valid_procedure_token() {
             return false; // has a valid procedure token
         }
         if self.flags.get().contains(JcFlags::JC_TRACING) {
@@ -632,6 +777,16 @@ impl BaseJitCell {
             return false;
         }
         true
+    }
+}
+
+impl Drop for BaseJitCell {
+    fn drop(&mut self) {
+        let token = *self.procedure_token.get_mut();
+        if !token.is_null() {
+            // SAFETY: the cell owns the box, and nobody reads the cell.
+            drop(unsafe { Box::from_raw(token) });
+        }
     }
 }
 
@@ -679,8 +834,8 @@ const DEFAULT_RETRACE_LIMIT: u32 = 0;
 const DEFAULT_MAX_UNROLL_LOOPS: u32 = 0;
 
 /// rlib/jit.py:600 enable_opts = "all"
-fn default_enable_opts() -> Rc<[String]> {
-    Rc::from(vec![
+fn default_enable_opts() -> Arc<[String]> {
+    Arc::from(vec![
         "intbounds".to_string(),
         "rewrite".to_string(),
         "virtualize".to_string(),
@@ -709,7 +864,7 @@ pub fn new_runner_jitcounter() -> JitCounter {
 /// `warmstate.py set_param_retrace_limit` / `set_param_max_unroll_loops`
 /// write into it.
 pub fn new_runner_memory_manager() -> crate::memmgr::MemoryManager {
-    let mut memory_manager = crate::memmgr::MemoryManager::new(0);
+    let memory_manager = crate::memmgr::MemoryManager::new(0);
     memory_manager.set_retrace_limit(DEFAULT_RETRACE_LIMIT);
     memory_manager.set_max_unroll_loops(DEFAULT_MAX_UNROLL_LOOPS);
     memory_manager
@@ -800,32 +955,26 @@ pub struct WarmEnterState {
     /// (`warmstate.py` `_compute_threshold`).
     pub counter: JitCounter,
     /// Compilation threshold (copied from counter for easy access).
-    threshold: u32,
+    threshold: AtomicU32,
     /// warmstate.py:254: increment_threshold = compute_threshold(threshold).
-    increment_threshold: f64,
+    increment_threshold: AtomicF64,
     /// warmstate.py: trace_eagerness parameter (integer, default 200).
-    trace_eagerness: u32,
+    trace_eagerness: AtomicU32,
     /// warmstate.py: increment_trace_eagerness = compute_threshold(trace_eagerness).
     /// Pre-computed f64 increment for guard failure counter ticking.
-    increment_trace_eagerness: f64,
+    increment_trace_eagerness: AtomicF64,
     /// Function call threshold for inlining during tracing.
-    function_threshold: u32,
+    function_threshold: AtomicU32,
     /// warmstate.py:257: increment_function_threshold = compute_threshold(function_threshold).
-    increment_function_threshold: f64,
+    increment_function_threshold: AtomicF64,
     /// Maximum depth of inlined function calls during tracing.
-    max_inline_depth: u32,
+    max_inline_depth: AtomicU32,
     /// Maximum number of operations per trace before aborting.
-    trace_limit: u32,
+    trace_limit: AtomicU32,
     /// Global tracing generation counter.
     /// Incremented each time tracing starts; stored in BaseJitCell to
     /// detect stale tracing sessions.
-    tracing_generation: u64,
-    /// Quasi-immutable field invalidation registry.
-    ///
-    /// Maps a quasi-immutable field key (hash of object_id + field_index)
-    /// to the set of cell keys whose compiled loops depend on that field.
-    /// When a quasi-immutable field is mutated, all dependent loops are invalidated.
-    quasiimmut_deps: crate::FxIndexMap<u64, Vec<u64>>,
+    tracing_generation: AtomicU64,
     // Function-entry hotness rides on the shared `counter: JitCounter`
     // below (warmstate.py — maybe_compile_and_run's tick + reset
     // goes through the common timetable, not a separate HashMap).
@@ -835,22 +984,22 @@ pub struct WarmEnterState {
     // warmrunnerdesc.memory_manager, not on WarmEnterState itself. See
     // `MemoryManager` in memmgr.rs.
     /// jit.py:581,602: vec — enable vectorization optimization.
-    vectorize: bool,
+    vectorize: AtomicBool,
     /// jit.py:585,603: vec_all — vectorize loops outside numpypy library.
-    vec_all: bool,
+    vec_all: AtomicBool,
     /// jit.py:583,604: vec_cost — cost threshold for vectorization decisions.
-    vec_cost: u32,
+    vec_cost: AtomicU32,
     /// warmstate.py: enable_opts — list of enabled optimization pass names.
-    enable_opts: Rc<[String]>,
+    enable_opts: parking_lot::RwLock<Arc<[String]>>,
     /// warmstate.py: set_param_inlining — whether inlining is enabled.
-    inlining: bool,
+    inlining: AtomicBool,
     /// warmstate.py: set_param_disable_unrolling — "after how many
     /// operations we should not unroll": a recording longer than this
     /// compiles as a simple loop.
-    disable_unrolling_threshold: u32,
+    disable_unrolling_threshold: AtomicU32,
     /// warmstate.py: set_param_pureop_historylength — size of the
     /// pure operation history cache.
-    pureop_historylength: u32,
+    pureop_historylength: AtomicU32,
     /// warmspot.py `WarmRunnerDesc.__init__` `self.memory_manager =
     /// memmgr.MemoryManager()`: one manager on the runner, which every
     /// `WarmEnterState` reads as `self.warmrunnerdesc.memory_manager`. The
@@ -870,7 +1019,7 @@ pub struct WarmEnterState {
     /// here; [`Self::confirm_enter_jit`] is that substitution.
     ///
     /// `warmstate.py make_entry_point` captures `confirm_enter_jit` as a
-    /// closure constant. The `Rc<Cell>` is that capture: `JitDriver` holds
+    /// closure constant. The shared cell is that capture: `JitDriver` holds
     /// another handle to the same cell so the compiled portal can read it
     /// without borrowing this state.
     ///
@@ -878,7 +1027,7 @@ pub struct WarmEnterState {
     /// `onlygreens=False`, so the pointer is `confirm_enter_jit(*args)` —
     /// greens then reds as one portal tuple (`_portal_args_s`). Callers
     /// thread the live portal reds into [`Self::confirm_enter_jit`].
-    confirm_enter_jit_ptr: Rc<Cell<Option<fn(&[Value]) -> bool>>>,
+    confirm_enter_jit_ptr: Arc<FnPtrCell<ConfirmEnterJitFn>>,
     /// warmspot.py `jd._should_unroll_one_iteration_ptr`.
     ///
     /// `warmstate.py WarmEnterState.__init__` wraps this as
@@ -886,7 +1035,7 @@ pub struct WarmEnterState {
     /// None). Copied from `JitDriverStaticData` when the state is built
     /// (`make_enter_function`) and when a real descriptor lands on an
     /// existing shell state.
-    should_unroll_one_iteration_ptr: Option<fn(&[i64]) -> bool>,
+    should_unroll_one_iteration_ptr: FnPtrCell<fn(&[i64]) -> bool>,
 }
 
 /// Result of checking whether a green key is hot.
@@ -931,7 +1080,7 @@ pub enum FunctionEntryStep {
 ///
 /// `warmstate.py maybe_compile_and_run` keeps the matched `cell` (or `None`)
 /// plus the bucket `hash` from `JitCell.get_uhash(*greenargs)`, and holds that
-/// object across `confirm_enter_jit`. The `Rc` is the analog of holding the
+/// object across `confirm_enter_jit`. The `Arc` is the analog of holding the
 /// cell; callers that still need a `u64` after the door read
 /// [`Self::cell_key`] off it.
 #[derive(Clone)]
@@ -939,7 +1088,7 @@ pub struct ResolvedJitCell {
     /// The cell `comparekey` matched. `None` is the `cell is None` arm
     /// (`jitcounter.tick(hash, increment_threshold)` /
     /// `increment_function_threshold`).
-    pub cell: Option<Rc<BaseJitCell>>,
+    pub cell: Option<Arc<BaseJitCell>>,
     /// `JitCell.get_uhash(*greenargs)`.
     pub hash: u64,
 }
@@ -956,7 +1105,7 @@ impl std::fmt::Debug for ResolvedJitCell {
 impl ResolvedJitCell {
     /// The walk found this cell.
     #[inline]
-    pub fn matched(cell: Rc<BaseJitCell>, hash: u64) -> Self {
+    pub fn matched(cell: Arc<BaseJitCell>, hash: u64) -> Self {
         Self {
             cell: Some(cell),
             hash,
@@ -972,7 +1121,7 @@ impl ResolvedJitCell {
     /// `BaseJitCell.cell_key` on the matched cell. `None` on a miss.
     #[inline]
     pub fn cell_key(&self) -> Option<u64> {
-        self.cell.as_ref().and_then(|c| c.cell_key.get())
+        self.cell.as_ref().and_then(|c| c.cell_key())
     }
 }
 
@@ -1057,19 +1206,19 @@ impl std::fmt::Debug for WarmEnterState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WarmEnterState")
             .field("jitdriver_sd", &self.jitdriver_sd)
-            .field("threshold", &self.threshold)
+            .field("threshold", &self.threshold.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
 
 impl crate::jit::JitParameterTarget for WarmEnterState {
     fn set_param(&mut self, name: &str, value: i64) -> Result<(), crate::jit::JitHintError> {
-        self.set_param(name, value);
+        WarmEnterState::set_param(self, name, value);
         Ok(())
     }
 
     fn set_param_enable_opts(&mut self, value: &str) {
-        self.set_param_enable_opts(value);
+        WarmEnterState::set_param_enable_opts(self, value);
     }
 }
 
@@ -1175,7 +1324,7 @@ impl WarmEnterState {
     /// retry is immediate when `JC_TRACING_OCCURRED` is unset, otherwise
     /// through `jitcounter.tick`.
     fn should_start_dont_trace_here_trace(
-        &mut self,
+        &self,
         cell_key: u64,
         flags: JcFlags,
         has_seen_a_procedure_token: bool,
@@ -1204,7 +1353,7 @@ impl WarmEnterState {
         reason = "greenargs/types/reds are the portal *args split make_entry_point passes as confirm_enter_jit(*args)"
     )]
     fn maybe_compile_and_run_decision(
-        &mut self,
+        &self,
         cell: Option<&BaseJitCell>,
         hash: u64,
         increment: f64,
@@ -1222,7 +1371,7 @@ impl WarmEnterState {
             return (HotResult::NotHot, None);
         }
 
-        fn tick_result(state: &mut WarmEnterState, hash: u64, increment: f64) -> HotResult {
+        fn tick_result(state: &WarmEnterState, hash: u64, increment: f64) -> HotResult {
             if state.counter.tick(hash, increment) {
                 HotResult::StartTracing
             } else {
@@ -1250,7 +1399,9 @@ impl WarmEnterState {
                     // 66 splits those leaks by age: a generation older than the
                     // warm state's means a later start superseded the session
                     // that set the flag. See MC_DIAG's legend.
-                    if cell.tracing_generation.get() < self.tracing_generation {
+                    if cell.tracing_generation.load(Ordering::Relaxed)
+                        < self.tracing_generation.load(Ordering::Relaxed)
+                    {
                         crate::mc_diag_bump(66);
                     }
                 }
@@ -1314,7 +1465,7 @@ impl WarmEnterState {
     /// [`Self::force_start_tracing`] / [`Self::force_start_tracing_for_key`]
     /// for steps 4-5. Tests that call force-start to set up state may skip it.
     pub fn bound_reached_prelude(
-        &mut self,
+        &self,
         greens: &[i64],
         green_types: &[GreenType],
         reds: &[Value],
@@ -1327,7 +1478,7 @@ impl WarmEnterState {
 
     /// `warmstate.py bound_reached` steps 2-3, for a caller that ran
     /// `confirm_enter_jit(*args)` itself outside its borrow of this state.
-    pub fn bound_reached_after_confirm(&mut self) -> bool {
+    pub fn bound_reached_after_confirm(&self) -> bool {
         self.decay_counters();
         if crate::stack_almost_full() {
             return false;
@@ -1337,12 +1488,26 @@ impl WarmEnterState {
 
     /// `warmstate.py bound_reached` `cell.flags |= JC_TRACING | JC_TRACING_OCCURRED`.
     /// The counter is reset by `JitCounter.tick` when it fires, not here.
-    pub(crate) fn mark_cell_tracing(&mut self, cell: &BaseJitCell) {
-        self.tracing_generation += 1;
-        let current_generation = self.tracing_generation;
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_TRACING | JcFlags::JC_TRACING_OCCURRED));
-        cell.tracing_generation.set(current_generation);
+    ///
+    /// False when a thread is already tracing from this cell, or when another
+    /// thread removed the cell from its chain.
+    pub(crate) fn mark_cell_tracing(&self, cell: &BaseJitCell) -> bool {
+        self.counter
+            .update_filed_cell(cell, || self.claim_cell_for_tracing(cell))
+            .unwrap_or(false)
+    }
+
+    /// Set `JC_TRACING`, for the one thread that finds it clear.
+    fn claim_cell_for_tracing(&self, cell: &BaseJitCell) -> bool {
+        let before = cell
+            .flags
+            .insert(JcFlags::JC_TRACING | JcFlags::JC_TRACING_OCCURRED);
+        if before.contains(JcFlags::JC_TRACING) {
+            return false;
+        }
+        let generation = self.tracing_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        cell.tracing_generation.store(generation, Ordering::Relaxed);
+        true
     }
 
     /// `warmstate.py bound_reached` steps 4-5.
@@ -1353,35 +1518,71 @@ impl WarmEnterState {
     /// `jitcounter.install_new_cell(hash, cell)` under the decision's `hash`
     /// (`warmstate.py bound_reached`); no second comparekey search. The
     /// counter is not reset here (`JitCounter.tick` resets when it fires).
+    ///
+    /// `None` when a thread is already tracing from that cell. Another thread
+    /// can have removed the matched cell, or installed one after the miss, so
+    /// the marking happens under the lock of the table.
     pub(crate) fn start_tracing_cell(
-        &mut self,
+        &self,
         matched: &ResolvedJitCell,
         pin: &GreenRefPin,
         live: &mut GreenKey,
-    ) -> Rc<BaseJitCell> {
-        let cell = match &matched.cell {
-            Some(cell) => Rc::clone(cell),
-            None => {
-                pin.reload(live);
-                let newcell = Rc::new(BaseJitCell::new_for_driver_with_greens(
-                    self.jitdriver_sd,
-                    pin,
-                    live,
-                ));
-                pin.reload(live);
-                self.counter
-                    .install_new_cell(matched.hash, Some(Rc::clone(&newcell)));
-                newcell
-            }
-        };
-        self.mark_cell_tracing(&cell);
-        cell
+    ) -> Option<Arc<BaseJitCell>> {
+        if let Some(cell) = &matched.cell
+            && let Some(claimed) = self
+                .counter
+                .update_filed_cell(cell, || self.claim_cell_for_tracing(cell))
+        {
+            return claimed.then(|| Arc::clone(cell));
+        }
+        self.with_ensured_cell(matched.hash, pin, live, |cell| {
+            self.claim_cell_for_tracing(cell).then(|| Arc::clone(cell))
+        })
+    }
+
+    /// `JitCell._ensure_jit_cell_at_key(*greenargs)`, with `f` run on the cell
+    /// before any other thread can remove it.
+    fn with_ensured_cell<R>(
+        &self,
+        hash: u64,
+        pin: &GreenRefPin,
+        live: &mut GreenKey,
+        f: impl FnOnce(&Arc<BaseJitCell>) -> R,
+    ) -> R {
+        let mut f = Some(f);
+        let mut run = |cell: &Arc<BaseJitCell>| (f.take().expect("one cell is updated"))(cell);
+        pin.reload(live);
+        if let Some(result) =
+            self.counter
+                .update_cell(hash, self.jitdriver_sd, live, None, &mut run)
+        {
+            return result;
+        }
+        // `retain` can collect.
+        let newcell = Arc::new(BaseJitCell::new_for_driver_with_greens(
+            self.jitdriver_sd,
+            pin,
+            live,
+        ));
+        pin.reload(live);
+        self.counter
+            .update_cell(hash, self.jitdriver_sd, live, Some(newcell), &mut run)
+            .expect("update_cell files the new cell")
+    }
+
+    /// `live.get_uhash()` with the Ref greens reloaded after it: hashing can
+    /// collect.
+    fn hash_live(pin: &GreenRefPin, live: &mut GreenKey) -> u64 {
+        pin.reload(live);
+        let hash = live.get_uhash();
+        pin.reload(live);
+        hash
     }
 
     /// Standalone state for tests: owns a fresh `JitCounter` and
     /// `MemoryManager` and sets the given threshold.
     pub fn new(threshold: u32) -> Self {
-        let mut ws = Self::new_for_driver(new_runner_jitcounter(), new_runner_memory_manager(), 0);
+        let ws = Self::new_for_driver(new_runner_jitcounter(), new_runner_memory_manager(), 0);
         ws.set_threshold(threshold);
         ws
     }
@@ -1401,43 +1602,42 @@ impl WarmEnterState {
         let increment_function_threshold = counter.compute_threshold(DEFAULT_FUNCTION_THRESHOLD);
         WarmEnterState {
             counter,
-            threshold,
-            increment_threshold,
-            trace_eagerness: DEFAULT_TRACE_EAGERNESS,
-            increment_trace_eagerness,
-            function_threshold: DEFAULT_FUNCTION_THRESHOLD,
-            increment_function_threshold,
-            max_inline_depth: DEFAULT_MAX_INLINE_DEPTH,
-            trace_limit: DEFAULT_TRACE_LIMIT,
-            tracing_generation: 0,
-            quasiimmut_deps: crate::FxIndexMap::default(),
-            vectorize: false,
-            vec_all: false,
-            vec_cost: 0,
-            enable_opts: default_enable_opts(),
-            inlining: true,
-            disable_unrolling_threshold: DEFAULT_DISABLE_UNROLLING,
-            pureop_historylength: 16,
+            threshold: AtomicU32::new(threshold),
+            increment_threshold: AtomicF64::new(increment_threshold),
+            trace_eagerness: AtomicU32::new(DEFAULT_TRACE_EAGERNESS),
+            increment_trace_eagerness: AtomicF64::new(increment_trace_eagerness),
+            function_threshold: AtomicU32::new(DEFAULT_FUNCTION_THRESHOLD),
+            increment_function_threshold: AtomicF64::new(increment_function_threshold),
+            max_inline_depth: AtomicU32::new(DEFAULT_MAX_INLINE_DEPTH),
+            trace_limit: AtomicU32::new(DEFAULT_TRACE_LIMIT),
+            tracing_generation: AtomicU64::new(0),
+            vectorize: AtomicBool::new(false),
+            vec_all: AtomicBool::new(false),
+            vec_cost: AtomicU32::new(0),
+            enable_opts: parking_lot::RwLock::new(default_enable_opts()),
+            inlining: AtomicBool::new(true),
+            disable_unrolling_threshold: AtomicU32::new(DEFAULT_DISABLE_UNROLLING),
+            pureop_historylength: AtomicU32::new(16),
             memory_manager,
             jitdriver_sd,
-            confirm_enter_jit_ptr: Rc::new(Cell::new(None)),
-            should_unroll_one_iteration_ptr: None,
+            confirm_enter_jit_ptr: Arc::new(FnPtrCell::new()),
+            should_unroll_one_iteration_ptr: FnPtrCell::new(),
         }
     }
 
-    pub fn mark_dont_trace(&mut self, cell_key: u64) {
+    pub fn mark_dont_trace(&self, cell_key: u64) {
         self.disable_noninlinable_function(cell_key);
     }
 
     /// warmstate.py:467: jitcounter.tick(hash, increment_threshold).
-    pub fn counter_tick(&mut self, cell_key: u64) {
+    pub fn counter_tick(&self, cell_key: u64) {
         if let Some(cell) = self.cell_by_key(cell_key)
             && cell.flags.get().contains(JcFlags::JC_DONT_TRACE_HERE)
         {
             return;
         }
         let bucket = self.bucket_of(cell_key);
-        let _ = self.counter.tick(bucket, self.increment_threshold);
+        let _ = self.counter.tick(bucket, self.increment_threshold.get());
     }
 
     /// `warmstate.py maybe_compile_and_run` `:465-469`: the chain walk found
@@ -1446,7 +1646,7 @@ impl WarmEnterState {
     /// map back — matching `tick(hash, …)` on the `else` of that walk.
     #[inline]
     pub fn tick_empty_chain(&self, hash: u64) -> bool {
-        self.counter.tick(hash, self.increment_threshold)
+        self.counter.tick(hash, self.increment_threshold.get())
     }
 
     /// `warmstate.py maybe_compile_and_run` with
@@ -1454,9 +1654,10 @@ impl WarmEnterState {
     /// (or unchained not-compiled cell) tick. Slot 25 is the same bump
     /// [`Self::function_entry_step`] makes before that tick.
     #[inline]
-    pub fn tick_function_entry_empty_chain(&mut self, hash: u64) -> bool {
+    pub fn tick_function_entry_empty_chain(&self, hash: u64) -> bool {
         crate::mc_diag_bump(25);
-        self.counter.tick(hash, self.increment_function_threshold)
+        self.counter
+            .tick(hash, self.increment_function_threshold.get())
     }
 
     /// `warmstate.py maybe_compile_and_run`'s decision followed by the mark
@@ -1467,14 +1668,14 @@ impl WarmEnterState {
     /// Test-only hash commit: the decision's cell is the object marked.
     /// A miss needs greens (`JitCell(*greenargs)`).
     #[cfg(test)]
-    pub fn maybe_compile(&mut self, cell_key: u64) -> HotResult {
+    pub fn maybe_compile(&self, cell_key: u64) -> HotResult {
         let cell = self.cell_by_key(cell_key);
         let hash = self.bucket_of(cell_key);
         match self
             .maybe_compile_and_run_decision(
                 cell.as_deref(),
                 hash,
-                self.increment_threshold,
+                self.increment_threshold.get(),
                 None,
                 &[],
                 &[],
@@ -1488,7 +1689,7 @@ impl WarmEnterState {
                     "the hash form names an installed cell; a tracing start without one needs greens, \
                      warmstate.py bound_reached JitCell(*greenargs)",
                 );
-                self.mark_cell_tracing(&cell);
+                assert!(self.mark_cell_tracing(&cell));
                 HotResult::StartTracing
             }
             other => other,
@@ -1512,7 +1713,7 @@ impl WarmEnterState {
     ///
     /// The typed path's full lifecycle stays self-consistent on its own
     /// buckets: `start_tracing_cell` marks the comparekey-matched cell.
-    pub fn maybe_compile_with_key(&mut self, pin: &GreenRefPin, key: &mut GreenKey) -> HotResult {
+    pub fn maybe_compile_with_key(&self, pin: &GreenRefPin, key: &mut GreenKey) -> HotResult {
         let (hash, mut live) = pin.live_after_hash(key);
         let (result, cell) = self.maybe_compile_decision_with_live(pin, hash, &mut live, &[]);
         match result {
@@ -1523,8 +1724,10 @@ impl WarmEnterState {
                 }
                 pin.reload(&mut live);
                 let matched = ResolvedJitCell { cell, hash };
-                let _marked = self.start_tracing_cell(&matched, pin, &mut live);
-                HotResult::StartTracing
+                match self.start_tracing_cell(&matched, pin, &mut live) {
+                    Some(_) => HotResult::StartTracing,
+                    None => HotResult::AlreadyTracing,
+                }
             }
             other => other,
         }
@@ -1533,7 +1736,7 @@ impl WarmEnterState {
     /// The typed cell-policy decision without marking a tracing start.
     /// `warmstate.py maybe_compile_and_run` after `comparekey` matched.
     pub fn maybe_compile_decision_with_key(
-        &mut self,
+        &self,
         pin: &GreenRefPin,
         key: &GreenKey,
         reds: &[Value],
@@ -1544,12 +1747,12 @@ impl WarmEnterState {
     }
 
     fn maybe_compile_decision_with_live(
-        &mut self,
+        &self,
         pin: &GreenRefPin,
         hash: u64,
         live: &mut GreenKey,
         reds: &[Value],
-    ) -> (HotResult, Option<Rc<BaseJitCell>>) {
+    ) -> (HotResult, Option<Arc<BaseJitCell>>) {
         pin.reload(live);
         let cell = self.lookup_chain_with_greenargs(hash, &live.values, &live.types);
         pin.reload(live);
@@ -1557,7 +1760,7 @@ impl WarmEnterState {
             .maybe_compile_and_run_decision(
                 cell.as_deref(),
                 hash,
-                self.increment_threshold,
+                self.increment_threshold.get(),
                 Some(&live.values),
                 &live.types,
                 reds,
@@ -1566,17 +1769,6 @@ impl WarmEnterState {
             )
             .0;
         (result, cell)
-    }
-
-    /// Mutable chain-walk variant of [`Self::lookup_chain_with_key`].
-    /// Returns `Some` only when a chained cell carries a comparekey
-    /// equal (`equal_whatever`) to `key`. The bucket head is not privileged.
-    fn lookup_chain_with_key_mut(
-        &mut self,
-        pin: &GreenRefPin,
-        live: &GreenKey,
-    ) -> Option<Rc<BaseJitCell>> {
-        self.lookup_chain_with_key(pin, live)
     }
 
     /// Greens stored on the installed cell named by `cell_key`.
@@ -1601,18 +1793,11 @@ impl WarmEnterState {
     /// Typed-key variant of [`Self::disable_noninlinable_function`]:
     /// installs a cell for `key` if absent (`ensure_jit_cell_at_key`), then
     /// sets `DONT_TRACE_HERE` on the cell whose comparekey matches `key`.
-    pub fn disable_noninlinable_function_for_key(
-        &mut self,
-        pin: &GreenRefPin,
-        live: &mut GreenKey,
-    ) {
-        self.ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        let cell = self
-            .lookup_chain_with_key_mut(pin, live)
-            .expect("ensure_cell_for_key just installed a cell matching this key");
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_DONT_TRACE_HERE));
+    pub fn disable_noninlinable_function_for_key(&self, pin: &GreenRefPin, live: &mut GreenKey) {
+        let hash = Self::hash_live(pin, live);
+        self.with_ensured_cell(hash, pin, live, |cell| {
+            cell.flags.insert(JcFlags::JC_DONT_TRACE_HERE);
+        });
     }
 
     /// `warmstate.py bound_reached` steps 4-5: mark `JC_TRACING |
@@ -1622,13 +1807,16 @@ impl WarmEnterState {
     /// The hash form names an installed cell (`matched` is `Some`). A miss
     /// needs greens (`JitCell(*greenargs)`); use
     /// [`Self::force_start_tracing_for_key`].
-    pub fn force_start_tracing(&mut self, matched: Option<&Rc<BaseJitCell>>) -> HotResult {
+    pub fn force_start_tracing(&self, matched: Option<&Arc<BaseJitCell>>) -> HotResult {
         let cell = matched.expect(
             "the hash form names an installed cell; a tracing start without one needs greens, \
              warmstate.py bound_reached JitCell(*greenargs)",
         );
-        self.mark_cell_tracing(cell);
-        HotResult::StartTracing
+        if self.mark_cell_tracing(cell) {
+            HotResult::StartTracing
+        } else {
+            HotResult::AlreadyTracing
+        }
     }
 
     /// Typed-key variant of [`Self::force_start_tracing`].
@@ -1637,18 +1825,21 @@ impl WarmEnterState {
     /// walk's `hash`. `Some(cell)` marks that object. `None` is
     /// `JitCell(*greenargs)` then `jitcounter.install_new_cell(hash, cell)`
     /// under the decision's `hash` (`warmstate.py bound_reached`); no second
-    /// comparekey search. Always `StartTracing`: compiled / tracing /
-    /// `JC_DONT_TRACE_HERE` were the decision's job.
+    /// comparekey search. Compiled and `JC_DONT_TRACE_HERE` cells were the
+    /// decision's job; `AlreadyTracing` means another thread marked the cell
+    /// after that decision.
     pub fn force_start_tracing_for_key(
-        &mut self,
+        &self,
         matched: &ResolvedJitCell,
         pin: &GreenRefPin,
         live: &mut GreenKey,
         reds: &[Value],
     ) -> HotResult {
         let _ = reds;
-        let _cell = self.start_tracing_cell(matched, pin, live);
-        HotResult::StartTracing
+        match self.start_tracing_cell(matched, pin, live) {
+            Some(_) => HotResult::StartTracing,
+            None => HotResult::AlreadyTracing,
+        }
     }
 
     /// Install a compiled loop token for a green key.
@@ -1662,16 +1853,19 @@ impl WarmEnterState {
     /// greenkey (`warmstate.py` `attach_procedure_to_interp`
     /// `ensure_jit_cell_at_key(greenkey)`), which the `_for_key` twin takes.
     pub fn attach_procedure_to_interp(
-        &mut self,
+        &self,
         cell_key: u64,
         token: impl Into<Arc<JitCellToken>>,
     ) -> Option<Arc<JitCellToken>> {
         let token = token.into();
-        let cell = self.cell_by_key(cell_key).expect(
+        self.counter
+            .update_cell_by_key(self.jitdriver_sd, cell_key, |cell| {
+                cell.set_procedure_token(token, false)
+            })
+            .expect(
             "attach_procedure_to_interp names an installed cell; installing one needs greens, \
              warmstate.py attach_procedure_to_interp ensure_jit_cell_at_key(greenkey) — use the `_for_key` twin",
-        );
-        cell.set_procedure_token(token, false)
+        )
     }
 
     /// Typed form of [`Self::attach_procedure_to_interp`].
@@ -1680,18 +1874,16 @@ impl WarmEnterState {
     /// on the cell (`ensure_jit_cell_at_key(greenkey)`).
     /// `warmstate.py attach_procedure_to_interp` does not touch `cell.flags`.
     pub fn attach_procedure_to_interp_for_key(
-        &mut self,
+        &self,
         pin: &GreenRefPin,
         live: &mut GreenKey,
         token: impl Into<Arc<JitCellToken>>,
     ) -> Option<Arc<JitCellToken>> {
         let token = token.into();
-        self.ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        let cell = self
-            .lookup_chain_with_key_mut(pin, live)
-            .expect("ensure_cell_for_key just installed a cell matching this key");
-        cell.set_procedure_token(token, false)
+        let hash = Self::hash_live(pin, live);
+        self.with_ensured_cell(hash, pin, live, |cell| {
+            cell.set_procedure_token(token, false)
+        })
     }
 
     /// Get a reference to the compiled loop token for a green key.
@@ -1756,13 +1948,8 @@ impl WarmEnterState {
     /// decision -- nothing may route on it.
     #[cfg(feature = "__yield-stage-probe")]
     pub fn probe_cell_token_upgrades(&self, cell_key: u64) -> bool {
-        self.cell_by_key(cell_key).is_some_and(|cell| {
-            cell.loop_token
-                .borrow()
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .is_some()
-        })
+        self.cell_by_key(cell_key)
+            .is_some_and(|cell| cell.seen_procedure_token().is_some())
     }
 
     /// `warmstate.py` — resolve the cell by `comparekey`, then read its
@@ -1820,13 +2007,14 @@ impl WarmEnterState {
 
     /// Get the current threshold.
     pub fn threshold(&self) -> u32 {
-        self.threshold
+        self.threshold.load(Ordering::Relaxed)
     }
 
     /// warmstate.py set_param_threshold.
-    pub fn set_threshold(&mut self, threshold: u32) {
-        self.threshold = threshold;
-        self.increment_threshold = self.counter.compute_threshold(threshold);
+    pub fn set_threshold(&self, threshold: u32) {
+        self.threshold.store(threshold, Ordering::Relaxed);
+        self.increment_threshold
+            .set(self.counter.compute_threshold(threshold));
     }
 
     /// Decay all counters (e.g., periodically to avoid stale counts).
@@ -1835,7 +2023,7 @@ impl WarmEnterState {
     }
 
     /// Get a reference to the BaseJitCell for a green key, if it exists.
-    pub fn get_cell(&self, cell_key: u64) -> Option<Rc<BaseJitCell>> {
+    pub fn get_cell(&self, cell_key: u64) -> Option<Arc<BaseJitCell>> {
         self.cell_by_key(cell_key)
     }
 
@@ -1857,7 +2045,7 @@ impl WarmEnterState {
     /// **the counter, not the cell**.
     /// That is the line: a hash is enough to find a bucket, never enough to
     /// pick a cell out of one.
-    pub fn get_cell_for_key(&self, pin: &GreenRefPin, live: &GreenKey) -> Option<Rc<BaseJitCell>> {
+    pub fn get_cell_for_key(&self, pin: &GreenRefPin, live: &GreenKey) -> Option<Arc<BaseJitCell>> {
         self.lookup_chain_with_key(pin, live)
     }
 
@@ -1870,38 +2058,41 @@ impl WarmEnterState {
     /// the caller can provide the `&mut Backend` / `&JitDriverStaticData`
     /// / `greenboxes` bundle without threading them through WarmEnterState.
     ///
-    /// The closure is handed `&mut MemoryManager` because upstream reads it
+    /// The closure is handed the `MemoryManager` because upstream reads it
     /// off `self.warmrunnerdesc.memory_manager` at the same point
     /// (`warmstate.py`) and passes it into `compile_tmp_callback`,
     /// which registers the fresh token in `alive_loops` (`compile.py:1148`).
-    /// Pyre keeps the manager on `WarmEnterState` itself, so the caller cannot
-    /// reach it while this method holds `&mut self`; passing it in is what
-    /// keeps the registration at the call `compile.py` makes it from.  Without
-    /// it the token installed below has no strong owner at all
-    /// (`BaseJitCell::loop_token` is weak) and dies before first entry.
+    /// Passing it in keeps the registration at the call `compile.py` makes it
+    /// from.  Without it the token installed below has no strong owner at all
+    /// (`BaseJitCell::procedure_token` is weak) and dies before first entry.
     pub fn get_assembler_token<E, F>(
-        &mut self,
+        &self,
         cell_key: u64,
         make_token: F,
     ) -> Result<Arc<JitCellToken>, E>
     where
-        F: FnOnce(&mut crate::memmgr::MemoryManager) -> Result<Arc<JitCellToken>, E>,
+        F: FnOnce(&crate::memmgr::MemoryManager) -> Result<Arc<JitCellToken>, E>,
     {
-        if let Some(token) = self
-            .cell_by_key(cell_key)
-            .and_then(|c| c.get_procedure_token())
-        {
-            return Ok(token.clone());
-        }
-        // `celltable` and `memory_manager` are disjoint fields; the cell borrow
-        // above has ended, so the closure gets the manager on its own.
-        let token = make_token(&mut self.memory_manager)?;
         let cell = self.cell_by_key(cell_key).expect(
             "get_assembler_token names an installed cell; installing one needs greens, \
              warmstate.py get_assembler_token ensure_jit_cell_at_key(greenkey) — use the `_for_key` twin",
         );
-        cell.set_procedure_token(token.clone(), true);
-        Ok(token)
+        if let Some(token) = cell.get_procedure_token() {
+            return Ok(token);
+        }
+        let token = make_token(&self.memory_manager)?;
+        // Another thread can have given the cell a token meanwhile; that one
+        // stays. If it removed the cell, only this caller uses the temporary
+        // token.
+        let installed = self
+            .counter
+            .update_cell_by_key(self.jitdriver_sd, cell_key, |cell| {
+                cell.get_procedure_token().unwrap_or_else(|| {
+                    cell.set_procedure_token(Arc::clone(&token), true);
+                    Arc::clone(&token)
+                })
+            });
+        Ok(installed.unwrap_or(token))
     }
 
     /// `warmstate.py` `get_assembler_token` typed variant —
@@ -1913,13 +2104,13 @@ impl WarmEnterState {
     /// own comparekey is forwarded by the GC walker; a raw `GreenKey` of
     /// reference words is not.
     pub fn get_assembler_token_with_key<E, F>(
-        &mut self,
+        &self,
         pin: &GreenRefPin,
         live: &mut GreenKey,
         make_token: F,
     ) -> Result<Arc<JitCellToken>, E>
     where
-        F: FnOnce(&mut crate::memmgr::MemoryManager) -> Result<Arc<JitCellToken>, E>,
+        F: FnOnce(&crate::memmgr::MemoryManager) -> Result<Arc<JitCellToken>, E>,
     {
         self.ensure_cell_for_key(pin, live);
         pin.reload(live);
@@ -1931,18 +2122,19 @@ impl WarmEnterState {
 
     /// warmstate.py: trace_eagerness parameter (integer).
     pub fn trace_eagerness(&self) -> u32 {
-        self.trace_eagerness
+        self.trace_eagerness.load(Ordering::Relaxed)
     }
 
     /// warmstate.py: set_param_trace_eagerness.
-    pub fn set_param_trace_eagerness(&mut self, value: u32) {
-        self.trace_eagerness = value;
-        self.increment_trace_eagerness = self.counter.compute_threshold(value);
+    pub fn set_param_trace_eagerness(&self, value: u32) {
+        self.trace_eagerness.store(value, Ordering::Relaxed);
+        self.increment_trace_eagerness
+            .set(self.counter.compute_threshold(value));
     }
 
     /// warmstate.py: increment_trace_eagerness (pre-computed f64).
     pub fn increment_trace_eagerness(&self) -> f64 {
-        self.increment_trace_eagerness
+        self.increment_trace_eagerness.get()
     }
 
     /// `compile.py AbstractResumeGuardDescr.must_compile`:
@@ -1952,7 +2144,7 @@ impl WarmEnterState {
     #[inline]
     pub fn tick_guard_failure(&self, guard_hash: u64) -> bool {
         self.counter
-            .tick(guard_hash, self.increment_trace_eagerness)
+            .tick(guard_hash, self.increment_trace_eagerness.get())
     }
 
     /// compile.py: store_hash — allocate a jitcounter hash for
@@ -1963,108 +2155,110 @@ impl WarmEnterState {
 
     /// Get the function inlining threshold.
     pub fn function_threshold(&self) -> u32 {
-        self.function_threshold
+        self.function_threshold.load(Ordering::Relaxed)
     }
 
     /// `maybe_compile_and_run(increment_function_threshold, *args)`:
     /// `if increment_threshold == 0: return # jit is off`.
     #[inline]
     pub fn function_entry_jit_is_off(&self) -> bool {
-        self.increment_function_threshold == 0.0
+        self.increment_function_threshold.get() == 0.0
     }
 
     /// `maybe_compile_and_run(increment_threshold, *args)`:
     /// `if increment_threshold == 0: return # jit is off`.
     #[inline]
     pub fn back_edge_jit_is_off(&self) -> bool {
-        self.increment_threshold == 0.0
+        self.increment_threshold.get() == 0.0
     }
 
     /// warmstate.py set_param_function_threshold.
-    pub fn set_function_threshold(&mut self, threshold: u32) {
-        self.function_threshold = threshold;
-        self.increment_function_threshold = self.counter.compute_threshold(threshold);
+    pub fn set_function_threshold(&self, threshold: u32) {
+        self.function_threshold.store(threshold, Ordering::Relaxed);
+        self.increment_function_threshold
+            .set(self.counter.compute_threshold(threshold));
     }
 
     /// RPython-compatible wrapper: set_param_threshold.
-    pub fn set_param_threshold(&mut self, threshold: u32) {
+    pub fn set_param_threshold(&self, threshold: u32) {
         self.set_threshold(threshold);
     }
 
     /// RPython-compatible wrapper: set_param_trace_limit.
-    pub fn set_param_trace_limit(&mut self, value: u32) {
+    pub fn set_param_trace_limit(&self, value: u32) {
         self.set_trace_limit(value);
     }
 
     /// RPython-compatible wrapper: set_param_function_threshold.
-    pub fn set_param_function_threshold(&mut self, value: u32) {
+    pub fn set_param_function_threshold(&self, value: u32) {
         self.set_function_threshold(value);
     }
 
     /// RPython-compatible wrapper: set_param_inlining.
-    pub fn set_param_inlining(&mut self, value: bool) {
-        self.inlining = value;
+    pub fn set_param_inlining(&self, value: bool) {
+        self.inlining.store(value, Ordering::Relaxed);
     }
 
     /// RPython-compatible wrapper: set_param_disable_unrolling.
-    pub fn set_param_disable_unrolling(&mut self, value: u32) {
-        self.disable_unrolling_threshold = value;
+    pub fn set_param_disable_unrolling(&self, value: u32) {
+        self.disable_unrolling_threshold
+            .store(value, Ordering::Relaxed);
     }
 
     /// RPython-compatible wrapper: set_param_vec.
-    pub fn set_param_vec(&mut self, enabled: bool) {
-        self.vectorize = enabled;
+    pub fn set_param_vec(&self, enabled: bool) {
+        self.vectorize.store(enabled, Ordering::Relaxed);
     }
 
     /// jit.py:585: set_param_vec_all.
-    pub fn set_param_vec_all(&mut self, enabled: bool) {
-        self.vec_all = enabled;
+    pub fn set_param_vec_all(&self, enabled: bool) {
+        self.vec_all.store(enabled, Ordering::Relaxed);
     }
 
     /// RPython-compatible wrapper: set_param_vec_cost.
-    pub fn set_param_vec_cost(&mut self, value: u32) {
-        self.vec_cost = value;
+    pub fn set_param_vec_cost(&self, value: u32) {
+        self.vec_cost.store(value, Ordering::Relaxed);
     }
 
     /// warmstate.py set_param_max_unroll_recursion — delegates
     /// to memory_manager.max_unroll_recursion.
-    pub fn set_param_max_unroll_recursion(&mut self, value: u32) {
+    pub fn set_param_max_unroll_recursion(&self, value: u32) {
         self.memory_manager.set_max_unroll_recursion(value);
     }
 
     /// RPython-compatible wrapper: set_param_max_inline_depth.
-    pub fn set_param_max_inline_depth(&mut self, value: u32) {
+    pub fn set_param_max_inline_depth(&self, value: u32) {
         self.set_max_inline_depth(value);
     }
 
     /// warmstate.py set_param_retrace_limit — delegates to
     /// memory_manager.retrace_limit.
-    pub fn set_param_retrace_limit(&mut self, value: u32) {
+    pub fn set_param_retrace_limit(&self, value: u32) {
         self.memory_manager.set_retrace_limit(value);
     }
 
     /// warmstate.py set_param_max_retrace_guards — delegates to
     /// memory_manager.max_retrace_guards.
-    pub fn set_param_max_retrace_guards(&mut self, value: u32) {
+    pub fn set_param_max_retrace_guards(&self, value: u32) {
         self.memory_manager.set_max_retrace_guards(value);
     }
 
     /// warmstate.py set_param_max_unroll_loops — delegates to
     /// memory_manager.max_unroll_loops.
-    pub fn set_param_max_unroll_loops(&mut self, value: u32) {
+    pub fn set_param_max_unroll_loops(&self, value: u32) {
         self.memory_manager.set_max_unroll_loops(value);
     }
 
     /// warmstate.py set_param_loop_longevity — delegates to the
     /// memory manager's max_age.
-    pub fn set_param_loop_longevity(&mut self, value: u32) {
+    pub fn set_param_loop_longevity(&self, value: u32) {
         // memmgr.py set_max_age default check_frequency=0 → derives sqrt(max_age).
         self.memory_manager.set_max_age(value as i64, 0);
     }
 
     /// RPython-compatible wrapper: set_param_pureop_historylength.
-    pub fn set_param_pureop_historylength(&mut self, value: u32) {
-        self.pureop_historylength = value;
+    pub fn set_param_pureop_historylength(&self, value: u32) {
+        self.pureop_historylength.store(value, Ordering::Relaxed);
     }
 
     /// warmstate.py set_param_decay — delegates to the jit counter.
@@ -2073,13 +2267,13 @@ impl WarmEnterState {
     }
 
     /// Set the maximum inline depth.
-    pub fn set_max_inline_depth(&mut self, depth: u32) {
-        self.max_inline_depth = depth;
+    pub fn set_max_inline_depth(&self, depth: u32) {
+        self.max_inline_depth.store(depth, Ordering::Relaxed);
     }
 
     /// Get the maximum inline depth.
     pub fn max_inline_depth(&self) -> u32 {
-        self.max_inline_depth
+        self.max_inline_depth.load(Ordering::Relaxed)
     }
 
     /// Whether this callee is eligible for inlining at all.
@@ -2111,13 +2305,12 @@ impl WarmEnterState {
     /// The hash form names an installed cell; installing one needs the
     /// greenkey (`ensure_jit_cell_at_key(greenkey)`), which the `_for_key`
     /// twin takes.
-    pub fn disable_noninlinable_function(&mut self, callee_key: u64) {
+    pub fn disable_noninlinable_function(&self, callee_key: u64) {
         let cell = self.cell_by_key(callee_key).expect(
             "disable_noninlinable_function names an installed cell; installing one needs greens, \
              warmstate.py dont_trace_here ensure_jit_cell_at_key(greenkey) — use the `_for_key` twin",
         );
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_DONT_TRACE_HERE));
+        cell.flags.insert(JcFlags::JC_DONT_TRACE_HERE);
     }
 
     /// `warmstate.py mark_as_being_traced(*greenargs)`, which reaches
@@ -2127,32 +2320,30 @@ impl WarmEnterState {
     /// Installs through [`Self::ensure_cell_for_key`], so the cell it marks
     /// carries the greens (`JitCell(*greenargs)`) — the same shape
     /// [`Self::disable_noninlinable_function_for_key`] uses.
-    ///
-    /// `tracing_generation` is read before the borrow because the cell
-    /// borrows `self.celltable` mutably.
-    pub fn mark_as_being_traced_for_key(&mut self, pin: &GreenRefPin, live: &mut GreenKey) {
-        self.ensure_cell_for_key(pin, live);
-        let tracing_generation = self.tracing_generation;
-        pin.reload(live);
-        let cell = self
-            .lookup_chain_with_key_mut(pin, live)
-            .expect("ensure_cell_for_key just installed a cell matching this key");
-        cell.flags.set(cell.flags.get() | (JcFlags::JC_TRACING));
-        if !cell.flags.get().contains(JcFlags::JC_TRACING_OCCURRED) {
-            cell.tracing_generation.set(tracing_generation);
-        }
+    pub fn mark_as_being_traced_for_key(&self, pin: &GreenRefPin, live: &mut GreenKey) {
+        let hash = Self::hash_live(pin, live);
+        self.with_ensured_cell(hash, pin, live, |cell| {
+            let before = cell.flags.insert(JcFlags::JC_TRACING);
+            if !before.contains(JcFlags::JC_TRACING_OCCURRED) {
+                cell.tracing_generation.store(
+                    self.tracing_generation.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            }
+        });
     }
 
     /// Restore warm-state parameters to rlib/jit.py PARAMETERS defaults.
-    pub fn set_default_params(&mut self) {
+    pub fn set_default_params(&self) {
         self.set_threshold(DEFAULT_THRESHOLD); // 1039
         self.set_param_trace_eagerness(DEFAULT_TRACE_EAGERNESS); // 200
         self.set_trace_limit(DEFAULT_TRACE_LIMIT); // 6000
         self.set_function_threshold(DEFAULT_FUNCTION_THRESHOLD); // 1619
         self.set_max_inline_depth(DEFAULT_MAX_INLINE_DEPTH); // 7
-        self.inlining = true; // inlining = 1
-        self.disable_unrolling_threshold = DEFAULT_DISABLE_UNROLLING;
-        self.pureop_historylength = 16;
+        self.inlining.store(true, Ordering::Relaxed); // inlining = 1
+        self.disable_unrolling_threshold
+            .store(DEFAULT_DISABLE_UNROLLING, Ordering::Relaxed);
+        self.pureop_historylength.store(16, Ordering::Relaxed);
         self.counter.set_decay(40);
         self.memory_manager.set_max_retrace_guards(15);
         self.memory_manager.set_max_unroll_loops(0);
@@ -2160,8 +2351,8 @@ impl WarmEnterState {
         self.memory_manager
             .set_max_unroll_recursion(DEFAULT_MAX_UNROLL_RECURSION);
         self.memory_manager.set_max_age(1000, 0);
-        self.vec_cost = 0;
-        self.vectorize = false;
+        self.vec_cost.store(0, Ordering::Relaxed);
+        self.vectorize.store(false, Ordering::Relaxed);
         self.set_param_enable_opts("all");
     }
 
@@ -2173,13 +2364,12 @@ impl WarmEnterState {
     /// The hash form names an installed cell; installing one needs the
     /// greenkey (`ensure_jit_cell_at_key(greenkey)`), which the `_for_key`
     /// twin takes.
-    pub fn mark_force_finish_tracing(&mut self, cell_key: u64) {
+    pub fn mark_force_finish_tracing(&self, cell_key: u64) {
         let cell = self.cell_by_key(cell_key).expect(
             "mark_force_finish_tracing names an installed cell; installing one needs greens, \
              warmstate.py mark_force_finish_tracing ensure_jit_cell_at_key(greenkey) — use the `_for_key` twin",
         );
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_FORCE_FINISH));
+        cell.flags.insert(JcFlags::JC_FORCE_FINISH);
     }
 
     /// Typed form of [`Self::mark_force_finish_tracing`].
@@ -2187,14 +2377,11 @@ impl WarmEnterState {
     /// `FORCE_FINISH` is sticky and never cleared explicitly, so setting it
     /// on the wrong cell of a bucket is permanent: the key that needs
     /// segmenting keeps aborting while an unrelated key segments forever.
-    pub fn mark_force_finish_tracing_for_key(&mut self, pin: &GreenRefPin, live: &mut GreenKey) {
-        self.ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        let cell = self
-            .lookup_chain_with_key_mut(pin, live)
-            .expect("ensure_cell_for_key just installed a cell matching this key");
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_FORCE_FINISH));
+    pub fn mark_force_finish_tracing_for_key(&self, pin: &GreenRefPin, live: &mut GreenKey) {
+        let hash = Self::hash_live(pin, live);
+        self.with_ensured_cell(hash, pin, live, |cell| {
+            cell.flags.insert(JcFlags::JC_FORCE_FINISH);
+        });
     }
 
     /// warmstate.py `bool(cell.flags.get() & JC_FORCE_FINISH)` — read the sticky
@@ -2221,7 +2408,7 @@ impl WarmEnterState {
     /// exactly this as `trace_next_iteration_hash` (warmstate.py).
     /// The moment a cell read is added here, this needs a `&GreenKey` like
     /// [`Self::get_cell_for_key`]'s cohort.
-    pub fn trace_next_iteration(&mut self, green_key_hash: u64) {
+    pub fn trace_next_iteration(&self, green_key_hash: u64) {
         self.counter
             .change_current_fraction(self.bucket_of(green_key_hash), 0.98);
     }
@@ -2231,7 +2418,7 @@ impl WarmEnterState {
     /// `warmstate.py bound_reached` constructs a fresh MetaInterp for a nested
     /// overflow. pyre keeps that overflow here, where the construction would
     /// start, because a single MetaInterp cannot nest without NestedTraceGuard.
-    pub(crate) fn preserve_nested_overflow(&mut self, hash: u64) {
+    pub(crate) fn preserve_nested_overflow(&self, hash: u64) {
         self.trace_next_iteration(hash);
     }
 
@@ -2241,7 +2428,7 @@ impl WarmEnterState {
     ///
     /// The bool half of [`Self::function_entry_step`], kept as its own name
     /// because the mc_diag legend and the tests below are written about it.
-    pub fn should_trace_function_entry(&mut self, cell_key: u64) -> bool {
+    pub fn should_trace_function_entry(&self, cell_key: u64) -> bool {
         let hash = self.bucket_of(cell_key);
         let resolved = match self.cell_by_key(cell_key) {
             Some(cell) => ResolvedJitCell::matched(cell, hash),
@@ -2271,7 +2458,7 @@ impl WarmEnterState {
     /// `JC_TRACING` is set returns early. A live session on another key
     /// ticks and may `bound_reached` a nested `MetaInterp`.
     pub fn function_entry_step(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
@@ -2284,7 +2471,7 @@ impl WarmEnterState {
     /// [`call_confirm_enter_jit_with`] after its borrow of this shared
     /// state ends, and treats a refusal as `NotHot`.
     pub fn function_entry_step_unconfirmed(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         reds: &[Value],
     ) -> FunctionEntryStep {
@@ -2292,7 +2479,7 @@ impl WarmEnterState {
     }
 
     fn function_entry_step_confirming_at(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
@@ -2322,7 +2509,7 @@ impl WarmEnterState {
     /// cell's key and that token, which `EnterJitAssembler(procedure_token)`
     /// carries to execution.
     pub fn back_edge_step(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
@@ -2334,7 +2521,7 @@ impl WarmEnterState {
     /// confirmed; see [`Self::function_entry_step_unconfirmed`]. A refusal
     /// is `(NotHot, key, None)` with the same `key`.
     pub fn back_edge_step_unconfirmed(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         reds: &[Value],
     ) -> (HotResult, u64, Option<Arc<JitCellToken>>) {
@@ -2342,7 +2529,7 @@ impl WarmEnterState {
     }
 
     fn back_edge_step_confirming_at(
-        &mut self,
+        &self,
         resolved: ResolvedJitCell,
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
@@ -2368,7 +2555,7 @@ impl WarmEnterState {
     /// The two doors differ only by which increment they pass
     /// (`increment_function_threshold` vs `increment_threshold`).
     fn maybe_compile_and_run_step(
-        &mut self,
+        &self,
         resolved: &ResolvedJitCell,
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
@@ -2376,11 +2563,11 @@ impl WarmEnterState {
         confirm_at: ConfirmAt,
     ) -> (HotResult, Option<Arc<JitCellToken>>) {
         let increment = match door {
-            WarmEntryDoor::BackEdge => self.increment_threshold,
-            WarmEntryDoor::FunctionEntry => self.increment_function_threshold,
+            WarmEntryDoor::BackEdge => self.increment_threshold.get(),
+            WarmEntryDoor::FunctionEntry => self.increment_function_threshold.get(),
         };
         // `warmstate.py maybe_compile_and_run` keeps the matched `cell` from
-        // the one `lookup_chain` walk. Holding the `Rc` is the analog of
+        // the one `lookup_chain` walk. Holding the `Arc` is the analog of
         // holding that object across `confirm_enter_jit`. The decision reads
         // `cell.get_procedure_token()` once after `JC_TRACING | JC_TEMPORARY`
         // and raises `EnterJitAssembler` with that same token.
@@ -2412,7 +2599,7 @@ impl WarmEnterState {
     /// takes that matched cell rather than walking again. Keep the whole
     /// function-entry decision on the matching typed cell instead.
     pub fn should_trace_function_entry_for_key(
-        &mut self,
+        &self,
         pin: &GreenRefPin,
         live: &mut GreenKey,
     ) -> bool {
@@ -2430,7 +2617,7 @@ impl WarmEnterState {
             self.maybe_compile_and_run_decision(
                 cell.as_deref(),
                 hash,
-                self.increment_function_threshold,
+                self.increment_function_threshold.get(),
                 Some(&live.values),
                 &live.types,
                 &[],
@@ -2442,81 +2629,18 @@ impl WarmEnterState {
         )
     }
 
-    // ── Quasi-immutable field invalidation ──
-
-    /// Register that the compiled loop at `cell_key` depends on the
-    /// quasi-immutable field identified by `qmut_key`.
-    ///
-    /// When `invalidate_quasiimmut(qmut_key)` is called later, the compiled
-    /// loop's JitCellToken will be invalidated, causing GUARD_NOT_INVALIDATED
-    /// to fail and forcing a retrace.
-    ///
-    /// `qmut_key` should be a hash of (object_id, field_index) or similar.
-    /// `cell_key` is a resolved cell identity, not a raw green-key hash: it is
-    /// what names one cell among a bucket's occupants, so it is what the
-    /// invalidation below can resolve back to the dependent it was recorded for.
-    pub fn register_quasiimmut_dependency(&mut self, qmut_key: u64, cell_key: u64) {
-        let deps = self.quasiimmut_deps.entry(qmut_key).or_default();
-        if !deps.contains(&cell_key) {
-            deps.push(cell_key);
-        }
-    }
-
-    /// Invalidate all compiled loops that depend on the quasi-immutable field
-    /// identified by `qmut_key`.
-    ///
-    /// Called by the interpreter when a quasi-immutable field is mutated.
-    /// Each dependent loop's JitCellToken has its invalidated flag set, causing
-    /// GUARD_NOT_INVALIDATED to fail on the next execution.
-    ///
-    /// Returns the number of loops invalidated.
-    ///
-    /// No typed twin, and this one needs none. Its dependents arrive as the
-    /// *values* of `quasiimmut_deps`, which records a `cell_key` each — the
-    /// identity [`Self::cell_by_key_mut`] resolves, and that resolve walks the
-    /// whole chain rather than answering with the bucket head. So a colliding
-    /// neighbour cannot be invalidated in a dependent's place, and a dependent
-    /// sitting behind a chained head cannot be skipped: the property
-    /// [`Self::invalidate_all`] below is written for — *skipping a cell is a
-    /// WRONG ANSWER rather than a leak* — holds here for the same reason,
-    /// without a `GreenKey` having to reach this far.
-    ///
-    /// Dead in production today: its only registrar,
-    /// `register_quasiimmut_dependency`, has no production caller either, so
-    /// `quasiimmut_deps` is empty and this returns 0 at the first line.
-    pub fn invalidate_quasiimmut(&mut self, qmut_key: u64) -> usize {
-        let deps = match self.quasiimmut_deps.swap_remove(&qmut_key) {
-            Some(deps) => deps,
-            None => return 0,
-        };
-
-        let mut invalidated = 0;
-        for cell_key in &deps {
-            if let Some(cell) = self.cell_by_key_mut(*cell_key)
-                && let Some(token) = cell.loop_token.borrow().as_ref().and_then(|w| w.upgrade())
-            {
-                token.invalidate();
-                invalidated += 1;
-            }
-        }
-        invalidated
-    }
-
     /// Invalidate all compiled loops that contain a GUARD_NOT_INVALIDATED.
     ///
-    /// This is a brute-force invalidation used when the specific qmut_key
-    /// is not known (e.g., bulk invalidation after a class hierarchy change).
     /// Walks each chain, not just its head.
     /// This is the sweep where skipping a cell is a WRONG ANSWER rather than a
     /// leak: a cell whose token is not invalidated keeps running compiled code
     /// built under an assumption that has just been retracted.
-    pub fn invalidate_all(&mut self) {
+    pub fn invalidate_all(&self) {
         self.counter.for_each_cell(|cell| {
-            if let Some(token) = cell.loop_token.borrow().as_ref().and_then(|w| w.upgrade()) {
+            if let Some(token) = cell.seen_procedure_token() {
                 token.invalidate();
             }
         });
-        self.quasiimmut_deps.clear();
     }
 
     // ── BaseJitCell state machine API ──
@@ -2541,7 +2665,7 @@ impl WarmEnterState {
     /// makes it a way for a test to build the split-cell state deliberately.
     /// A twin becomes necessary if production ever calls this.
     #[cfg(test)]
-    pub fn transition_cell(&mut self, cell_key: u64, new_state: BaseJitCellState) {
+    pub fn transition_cell(&self, cell_key: u64, new_state: BaseJitCellState) {
         let cell = self.cell_by_key(cell_key).expect(
             "transition_cell names an installed cell; installing one needs greens, \
              warmstate.py ensure_jit_cell_at_key(greenkey) — use a `_for_key` twin",
@@ -2550,17 +2674,17 @@ impl WarmEnterState {
         match new_state {
             BaseJitCellState::NotHot => {
                 cell.flags
-                    .set(cell.flags.get() & (!(JcFlags::JC_TRACING | JcFlags::JC_DONT_TRACE_HERE)));
+                    .remove(JcFlags::JC_TRACING | JcFlags::JC_DONT_TRACE_HERE);
             }
             BaseJitCellState::Tracing => {
                 cell.flags
-                    .set(cell.flags.get() | (JcFlags::JC_TRACING | JcFlags::JC_TRACING_OCCURRED));
+                    .insert(JcFlags::JC_TRACING | JcFlags::JC_TRACING_OCCURRED);
             }
             BaseJitCellState::Compiled => {
-                cell.flags.set(cell.flags.get() & (!JcFlags::JC_TRACING));
+                cell.flags.remove(JcFlags::JC_TRACING);
             }
             BaseJitCellState::Invalidated => {
-                if let Some(token) = cell.loop_token.borrow().as_ref().and_then(|w| w.upgrade()) {
+                if let Some(token) = cell.seen_procedure_token() {
                     token.invalidate();
                 }
             }
@@ -2580,28 +2704,30 @@ impl WarmEnterState {
     ///
     /// `JitDriver.set_param` defines negative thresholds as disabled, and
     /// `JitCounter.compute_threshold` maps a disabled threshold to `0.0`.
-    pub fn set_param(&mut self, name: &str, value: i64) {
+    pub fn set_param(&self, name: &str, value: i64) {
         // Clamp disabled thresholds to zero instead of wrapping a negative
         // value to `u32::MAX`.
         let as_u32 = if value < 0 { 0u32 } else { value as u32 };
         match name {
             "threshold" => self.set_threshold(as_u32),
-            "trace_limit" => self.trace_limit = as_u32,
+            "trace_limit" => self.trace_limit.store(as_u32, Ordering::Relaxed),
             "trace_eagerness" => self.set_param_trace_eagerness(as_u32),
             "function_threshold" => self.set_function_threshold(as_u32),
-            "max_inline_depth" => self.max_inline_depth = as_u32,
+            "max_inline_depth" => self.max_inline_depth.store(as_u32, Ordering::Relaxed),
             "retrace_limit" => self.memory_manager.set_retrace_limit(as_u32),
             "max_retrace_guards" => self.memory_manager.set_max_retrace_guards(as_u32),
             "max_unroll_loops" => self.memory_manager.set_max_unroll_loops(as_u32),
             "max_unroll_recursion" => self.memory_manager.set_max_unroll_recursion(as_u32),
             "loop_longevity" => self.memory_manager.set_max_age(as_u32 as i64, 0),
             // warmstate.py set_param_vec — vec, vec_all, vec_cost are separate fields
-            "vec" | "vectorize" => self.vectorize = value != 0,
-            "vec_all" => self.vec_all = value != 0,
-            "vec_cost" => self.vec_cost = as_u32,
-            "inlining" => self.inlining = value != 0,
-            "disable_unrolling" => self.disable_unrolling_threshold = as_u32,
-            "pureop_historylength" => self.pureop_historylength = as_u32,
+            "vec" | "vectorize" => self.vectorize.store(value != 0, Ordering::Relaxed),
+            "vec_all" => self.vec_all.store(value != 0, Ordering::Relaxed),
+            "vec_cost" => self.vec_cost.store(as_u32, Ordering::Relaxed),
+            "inlining" => self.inlining.store(value != 0, Ordering::Relaxed),
+            "disable_unrolling" => self
+                .disable_unrolling_threshold
+                .store(as_u32, Ordering::Relaxed),
+            "pureop_historylength" => self.pureop_historylength.store(as_u32, Ordering::Relaxed),
             "decay" => self.counter.set_decay(value as i32),
             "enable_opts" => {} // string param, handled by set_param_enable_opts
             _ => {}
@@ -2612,16 +2738,16 @@ impl WarmEnterState {
     /// Set which optimization passes are enabled.
     /// Value is a colon-separated string like "intbounds:rewrite:virtualize:string:pure:earlyforce:heap:unroll".
     /// "all" enables all passes.
-    pub fn set_param_enable_opts(&mut self, value: &str) {
+    pub fn set_param_enable_opts(&self, value: &str) {
         // warmstate.py:284 substitutes the full list for `'all'` (and for
         // `None`, which this `&str` surface cannot express) and for nothing
         // else.  `''` therefore splits into no names and disables every pass;
         // treating it as `'all'` would silently keep unrolling on for a caller
         // that asked for the empty set.
-        self.enable_opts = if value == "all" {
+        *self.enable_opts.write() = if value == "all" {
             default_enable_opts()
         } else {
-            Rc::from(
+            Arc::from(
                 value
                     .split(':')
                     .filter(|s| !s.is_empty())
@@ -2632,15 +2758,15 @@ impl WarmEnterState {
     }
 
     /// Get enabled optimization pass names.
-    pub fn get_enable_opts(&self) -> &[String] {
-        &self.enable_opts
+    pub fn get_enable_opts(&self) -> Arc<[String]> {
+        Arc::clone(&self.enable_opts.read())
     }
 
-    /// Clone the `enable_opts` handle. Compile snapshots keep this `Rc`
+    /// Clone the `enable_opts` handle. Compile snapshots keep this `Arc`
     /// across later mutable uses of `WarmEnterState` (`compile.py`
     /// `CompileData.optimize_trace` reads `warmstate.enable_opts`).
-    pub fn clone_enable_opts(&self) -> Rc<[String]> {
-        Rc::clone(&self.enable_opts)
+    pub fn clone_enable_opts(&self) -> Arc<[String]> {
+        Arc::clone(&self.enable_opts.read())
     }
 
     /// `warmstate.py` `make_jitdriver_callbacks` —
@@ -2693,7 +2819,7 @@ impl WarmEnterState {
     /// The doors reached through the shared `jitdriver_sd.warmstate` copy the
     /// hook out and call it after their borrow of this state ends, so the
     /// hook may release the GIL or re-enter the JIT.
-    pub fn set_confirm_enter_jit(&mut self, hook: Option<ConfirmEnterJitFn>) {
+    pub fn set_confirm_enter_jit(&self, hook: Option<ConfirmEnterJitFn>) {
         self.confirm_enter_jit_ptr.set(hook);
     }
 
@@ -2713,15 +2839,15 @@ impl WarmEnterState {
 
     /// The `make_entry_point` capture of `confirm_enter_jit`. `JitDriver`
     /// holds another handle to this same cell.
-    pub(crate) fn confirm_enter_jit_handle(&self) -> Rc<Cell<Option<fn(&[Value]) -> bool>>> {
-        Rc::clone(&self.confirm_enter_jit_ptr)
+    pub(crate) fn confirm_enter_jit_handle(&self) -> Arc<FnPtrCell<ConfirmEnterJitFn>> {
+        Arc::clone(&self.confirm_enter_jit_ptr)
     }
 
     /// warmstate.py `WarmEnterState.should_unroll_one_iteration(greenkey)`.
     ///
     /// False when `_should_unroll_one_iteration_ptr` is None.
     pub fn should_unroll_one_iteration(&self, greens: &[i64]) -> bool {
-        match self.should_unroll_one_iteration_ptr {
+        match self.should_unroll_one_iteration_ptr.get() {
             Some(hook) => hook(greens),
             None => false,
         }
@@ -2729,8 +2855,8 @@ impl WarmEnterState {
 
     /// Bind `jd._should_unroll_one_iteration_ptr` (`warmspot.py
     /// make_driverhook_graphs`) onto this state.
-    pub(crate) fn set_should_unroll_one_iteration_ptr(&mut self, ptr: Option<fn(&[i64]) -> bool>) {
-        self.should_unroll_one_iteration_ptr = ptr;
+    pub(crate) fn set_should_unroll_one_iteration_ptr(&self, ptr: Option<fn(&[i64]) -> bool>) {
+        self.should_unroll_one_iteration_ptr.set(ptr);
     }
 
     /// warmstate.py: get_location(greenkey)
@@ -2746,21 +2872,33 @@ impl WarmEnterState {
     /// warmstate.py: get_param(name) — read a JIT parameter value.
     pub fn get_param(&self, name: &str) -> Option<i64> {
         match name {
-            "threshold" => Some(self.threshold as i64),
-            "trace_limit" => Some(self.trace_limit as i64),
-            "trace_eagerness" => Some(self.trace_eagerness as i64),
-            "function_threshold" => Some(self.function_threshold as i64),
-            "max_inline_depth" => Some(self.max_inline_depth as i64),
+            "threshold" => Some(self.threshold.load(Ordering::Relaxed) as i64),
+            "trace_limit" => Some(self.trace_limit.load(Ordering::Relaxed) as i64),
+            "trace_eagerness" => Some(self.trace_eagerness.load(Ordering::Relaxed) as i64),
+            "function_threshold" => Some(self.function_threshold.load(Ordering::Relaxed) as i64),
+            "max_inline_depth" => Some(self.max_inline_depth.load(Ordering::Relaxed) as i64),
             "retrace_limit" => Some(self.memory_manager.retrace_limit() as i64),
             "max_retrace_guards" => Some(self.memory_manager.max_retrace_guards() as i64),
             "max_unroll_loops" => Some(self.memory_manager.max_unroll_loops() as i64),
             "max_unroll_recursion" => Some(self.memory_manager.max_unroll_recursion() as i64),
             "loop_longevity" => Some(self.memory_manager.loop_longevity_param()),
-            "vectorize" => Some(if self.vectorize { 1 } else { 0 }),
-            "vec_cost" => Some(self.vec_cost as i64),
-            "inlining" => Some(if self.inlining { 1 } else { 0 }),
-            "disable_unrolling" => Some(self.disable_unrolling_threshold as i64),
-            "pureop_historylength" => Some(self.pureop_historylength as i64),
+            "vectorize" => Some(if self.vectorize.load(Ordering::Relaxed) {
+                1
+            } else {
+                0
+            }),
+            "vec_cost" => Some(self.vec_cost.load(Ordering::Relaxed) as i64),
+            "inlining" => Some(if self.inlining.load(Ordering::Relaxed) {
+                1
+            } else {
+                0
+            }),
+            "disable_unrolling" => {
+                Some(self.disable_unrolling_threshold.load(Ordering::Relaxed) as i64)
+            }
+            "pureop_historylength" => {
+                Some(self.pureop_historylength.load(Ordering::Relaxed) as i64)
+            }
             // warmstate.py has no getter for "decay": set_param_decay delegates
             // into jitcounter.set_decay which stores decay_by_mult (the derived
             // multiplier), not the raw int. Read-back is not supported.
@@ -2807,26 +2945,26 @@ impl WarmEnterState {
         self.memory_manager.max_unroll_recursion()
     }
     pub fn vectorize(&self) -> bool {
-        self.vectorize
+        self.vectorize.load(Ordering::Relaxed)
     }
     /// warmstate.py: vec_all — try to vectorize all trace loops.
     pub fn vec_all(&self) -> bool {
-        self.vec_all
+        self.vec_all.load(Ordering::Relaxed)
     }
     pub fn vec_cost(&self) -> u32 {
-        self.vec_cost
+        self.vec_cost.load(Ordering::Relaxed)
     }
     /// warmstate.py: inlining
     pub fn inlining(&self) -> bool {
-        self.inlining
+        self.inlining.load(Ordering::Relaxed)
     }
     /// warmstate.py: disable_unrolling
     pub fn disable_unrolling_threshold(&self) -> u32 {
-        self.disable_unrolling_threshold
+        self.disable_unrolling_threshold.load(Ordering::Relaxed)
     }
     /// warmstate.py: pureop_historylength
     pub fn pureop_historylength(&self) -> u32 {
-        self.pureop_historylength
+        self.pureop_historylength.load(Ordering::Relaxed)
     }
 
     /// Get a snapshot of current JIT statistics.
@@ -2854,10 +2992,7 @@ impl WarmEnterState {
             stats.num_cells += 1;
             stats.num_pinned_refs += cell.retained_greens.len();
             let invalidated = cell
-                .loop_token
-                .borrow()
-                .as_ref()
-                .and_then(|w| w.upgrade())
+                .seen_procedure_token()
                 .is_some_and(|token| token.is_invalidated());
             if invalidated {
                 stats.num_invalidated += 1;
@@ -2878,22 +3013,22 @@ impl WarmEnterState {
 
     /// Get the current trace limit.
     pub fn trace_limit(&self) -> u32 {
-        self.trace_limit
+        self.trace_limit.load(Ordering::Relaxed)
     }
 
     /// Set the trace limit.
-    pub fn set_trace_limit(&mut self, limit: u32) {
-        self.trace_limit = limit;
+    pub fn set_trace_limit(&self, limit: u32) {
+        self.trace_limit.store(limit, Ordering::Relaxed);
     }
 
     /// Get the current tracing generation.
     pub fn tracing_generation(&self) -> u64 {
-        self.tracing_generation
+        self.tracing_generation.load(Ordering::Relaxed)
     }
 
     /// Remove dead BaseJitCells from all chains.
     /// Returns the number of cells removed.
-    pub fn gc_cells(&mut self) -> usize {
+    pub fn gc_cells(&self) -> usize {
         self.counter.gc_cells()
     }
 
@@ -2917,13 +3052,7 @@ impl WarmEnterState {
     /// cell here — and it resolves to exactly one, which is the property that
     /// bucket-head reading did not have.
     #[inline]
-    pub fn cell_by_key(&self, cell_key: u64) -> Option<Rc<BaseJitCell>> {
-        self.counter.cell_by_key(self.jitdriver_sd, cell_key)
-    }
-
-    /// Mutable [`Self::cell_by_key`].
-    #[inline]
-    pub(crate) fn cell_by_key_mut(&mut self, cell_key: u64) -> Option<Rc<BaseJitCell>> {
+    pub fn cell_by_key(&self, cell_key: u64) -> Option<Arc<BaseJitCell>> {
         self.counter.cell_by_key(self.jitdriver_sd, cell_key)
     }
 
@@ -2950,12 +3079,10 @@ impl WarmEnterState {
     /// `comparekey`) if the key owns none — `warmstate.py
     /// _ensure_jit_cell_at_key`, reporting the identity of the cell it
     /// ensured.
-    pub fn ensure_cell_key(&mut self, pin: &GreenRefPin, live: &mut GreenKey) -> u64 {
-        self.ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        self.lookup_chain_with_key(pin, live)
-            .and_then(|cell| cell.cell_key.get())
-            .expect("ensure_cell_for_key just installed a keyed cell for this key")
+    pub fn ensure_cell_key(&self, pin: &GreenRefPin, live: &mut GreenKey) -> u64 {
+        let hash = Self::hash_live(pin, live);
+        self.with_ensured_cell(hash, pin, live, |cell| cell.cell_key())
+            .expect("a filed cell has a key")
     }
 
     /// **Resolve once**: the cell key the greens behind `hash` name.
@@ -2978,7 +3105,7 @@ impl WarmEnterState {
         GreenRefPin::with(&make_key(), |pin, live| {
             self.lookup_chain_with_key(pin, live)
         })
-        .and_then(|cell| cell.cell_key.get())
+        .and_then(|cell| cell.cell_key())
         .unwrap_or(hash)
     }
 
@@ -2995,7 +3122,7 @@ impl WarmEnterState {
     ) -> u64 {
         debug_assert_eq!(hash, GreenKey::from_greenargs(greenargs, types).get_uhash());
         self.lookup_chain_with_greenargs(hash, greenargs, types)
-            .and_then(|cell| cell.cell_key.get())
+            .and_then(|cell| cell.cell_key())
             .unwrap_or(hash)
     }
 
@@ -3028,7 +3155,7 @@ impl WarmEnterState {
         types: &[GreenType],
     ) -> Option<u64> {
         if let Some(cell) = self.lookup_chain_with_greenargs(hash, greenargs, types) {
-            return cell.cell_key.get();
+            return cell.cell_key();
         }
         self.cell_by_key(hash).is_none().then_some(hash)
     }
@@ -3082,12 +3209,12 @@ impl WarmEnterState {
         // `counter.py JitCounter.lookup_chain` is a table-slot load
         // (`return self.celltable[self._get_index(hash)]`).
         // `warmstate.py maybe_compile_and_run` keeps that pointer
-        // (`cell = jitcounter.lookup_chain(hash)`). The owned `Rc`
+        // (`cell = jitcounter.lookup_chain(hash)`). The owned `Arc`
         // that [`Self::lookup_chain`] clones is for callers that store
         // the cell; this arm only reads flags and upgrades the token.
         if let Some(cell) = self.counter.lookup_chain(hash)
-            && cell.next.borrow().is_none()
-            && cell.cell_bucket.get() == hash
+            && cell.next.get().is_none()
+            && cell.cell_bucket.load(Ordering::Relaxed) == hash
             && cell.jitdriver_sd == self.jitdriver_sd
         {
             // `JitCell.get_jitcell`: unique occupant still needs comparekey.
@@ -3099,8 +3226,8 @@ impl WarmEnterState {
             {
                 return (hash, None);
             }
-            let cell_key = cell.cell_key.get().unwrap_or(hash);
-            return (cell_key, Self::cell_entry_procedure_token(&cell));
+            let cell_key = cell.cell_key().unwrap_or(hash);
+            return (cell_key, Self::cell_entry_procedure_token(cell));
         }
         let (cell_key, cell) = self.resolved_cell(hash, greenargs);
         let token = cell.and_then(|cell| Self::cell_entry_procedure_token(&cell));
@@ -3132,7 +3259,7 @@ impl WarmEnterState {
     }
 
     /// The table-slot load `maybe_compile_and_run` keeps
-    /// (`cell = jitcounter.lookup_chain(hash)`), without an `Rc` clone.
+    /// (`cell = jitcounter.lookup_chain(hash)`), without an `Arc` clone.
     #[inline(always)]
     pub(crate) fn door_cell(
         &self,
@@ -3144,7 +3271,7 @@ impl WarmEnterState {
         };
         // A chained bucket needs comparekey and stays on `back_edge_internal`.
         // A lone cell is the tick arm only when this hash owns it.
-        if cell.next.borrow().is_some() {
+        if cell.next.get().is_some() {
             return DoorCell::Occupied;
         }
         // `lookup_chain` returns the table-slot head. `_get_index` keeps
@@ -3152,7 +3279,7 @@ impl WarmEnterState {
         // different green key. `maybe_compile_and_run` walks with
         // `isinstance(cell, JitCell) and cell.comparekey(*greenargs)`
         // and only on a match reads `cell.flags`.
-        if cell.cell_bucket.get() != hash {
+        if cell.cell_bucket.load(Ordering::Relaxed) != hash {
             return DoorCell::Empty;
         }
         if let Some((values, types)) = greenargs
@@ -3163,8 +3290,8 @@ impl WarmEnterState {
         if cell.jitdriver_sd != self.jitdriver_sd {
             return DoorCell::Occupied;
         }
-        if let Some(token) = Self::cell_entry_procedure_token(&cell) {
-            let cell_key = cell.cell_key.get().unwrap_or(hash);
+        if let Some(token) = Self::cell_entry_procedure_token(cell) {
+            let cell_key = cell.cell_key().unwrap_or(hash);
             return DoorCell::Enter { cell_key, token };
         }
         if cell.is_tracing() {
@@ -3194,59 +3321,55 @@ impl WarmEnterState {
         &self,
         hash: u64,
         greenargs: Option<(&[i64], &[GreenType])>,
-    ) -> (u64, Option<Rc<BaseJitCell>>) {
+    ) -> (u64, Option<Arc<BaseJitCell>>) {
         // `JitCell.get_jitcell`: walk this hash's chain and accept only
         // after `comparekey`. A typed miss must not recover a minted
         // cell from another bucket via `cell_named_by_hash`.
         if let Some((values, types)) = greenargs {
             return match self.lookup_chain_with_greenargs(hash, values, types) {
-                Some(cell) => (cell.cell_key.get().unwrap_or(hash), Some(cell)),
+                Some(cell) => (cell.cell_key().unwrap_or(hash), Some(cell)),
                 None => (hash, None),
             };
         }
         let mut count = 0usize;
-        let mut found: Option<(Rc<BaseJitCell>, u64)> = None;
+        let mut found: Option<(&BaseJitCell, u64)> = None;
         // The cell this slot holds under `hash` ITSELF, whatever bucket filed
         // it. A key naming no cell of this bucket still names one when `hash`
         // was minted for a cell of another bucket, and the miss arm below
         // would otherwise walk back for it; noting it here costs one compare
         // per chain node instead of a second traversal.
-        let mut by_key: Option<Rc<BaseJitCell>> = None;
-        let mut cell = self.lookup_chain(hash);
+        let mut by_key: Option<&BaseJitCell> = None;
+        let mut cell = self.counter.lookup_chain(hash);
         while let Some(c) = cell {
             if c.jitdriver_sd != self.jitdriver_sd {
-                cell = c.next.borrow().clone();
+                cell = c.next.get();
                 continue;
             }
-            if let Some(cell_key) = c.cell_key.get() {
-                if c.cell_bucket.get() == hash {
+            if let Some(cell_key) = c.cell_key() {
+                if c.cell_bucket.load(Ordering::Relaxed) == hash {
                     count += 1;
                     if found.is_none() {
-                        found = Some((c.clone(), cell_key));
+                        found = Some((c, cell_key));
                     }
                 }
                 if cell_key == hash {
-                    by_key = Some(c.clone());
+                    by_key = Some(c);
                 }
             }
-            cell = c.next.borrow().clone();
+            cell = c.next.get();
         }
         // `bucket_of(hash) == hash` says [`Self::cell_by_key`] would search
         // THIS slot for `hash`, so the walk above has already decided it: a key
         // is routed to another slot only when [`Self::mint_cell_key`] recorded
         // it for another bucket, and a cell key names at most one live cell
         // wherever that cell sits.
-        let cell_named_by_hash = || {
-            if self.bucket_of(hash) == hash {
-                by_key
-            } else {
-                self.cell_by_key(hash)
-            }
-        };
-        match (count, found) {
+        let (cell_key, cell) = match (count, found) {
             (1, Some((cell, cell_key))) => (cell_key, Some(cell)),
-            _ => (hash, cell_named_by_hash()),
-        }
+            _ if self.bucket_of(hash) == hash => (hash, by_key),
+            _ => return (hash, self.cell_by_key(hash)),
+        };
+        // SAFETY: the walk above reached no safepoint.
+        (cell_key, cell.map(|cell| unsafe { cell.to_arc() }))
     }
 
     /// The key of the one cell `hash` owns, if it owns exactly one.
@@ -3298,18 +3421,18 @@ impl WarmEnterState {
     fn cell_keys_at(&self, hash: u64) -> (usize, Option<u64>) {
         let mut count = 0;
         let mut first = None;
-        let mut cell = self.lookup_chain(hash);
+        let mut cell = self.counter.lookup_chain(hash);
         while let Some(c) = cell {
             if c.jitdriver_sd == self.jitdriver_sd
-                && let Some(cell_key) = c.cell_key.get()
-                && c.cell_bucket.get() == hash
+                && let Some(cell_key) = c.cell_key()
+                && c.cell_bucket.load(Ordering::Relaxed) == hash
             {
                 count += 1;
                 if first.is_none() {
                     first = Some(cell_key);
                 }
             }
-            cell = c.next.borrow().clone();
+            cell = c.next.get();
         }
         (count, first)
     }
@@ -3328,14 +3451,17 @@ impl WarmEnterState {
     /// tell those apart go through [`Self::cell_keys_at`] or compare
     /// `comparekey`; this one hands back the slot as upstream does.
     #[inline]
-    pub fn lookup_chain(&self, hash: u64) -> Option<Rc<BaseJitCell>> {
-        self.counter.lookup_chain(hash).map(|cell| Rc::clone(&cell))
+    pub fn lookup_chain(&self, hash: u64) -> Option<Arc<BaseJitCell>> {
+        // SAFETY: the cell was just loaded from the table.
+        self.counter
+            .lookup_chain(hash)
+            .map(|cell| unsafe { cell.to_arc() })
     }
 
     /// `jitcounter.install_new_cell(hash, newcell)` (counter.py), reached
     /// from this driver's `get_jitcell` / `_ensure_jit_cell_at_key`.
-    pub fn install_new_cell(&mut self, hash: u64, newcell: Option<BaseJitCell>) {
-        self.counter.install_new_cell(hash, newcell.map(Rc::new));
+    pub fn install_new_cell(&self, hash: u64, newcell: Option<BaseJitCell>) {
+        self.counter.install_new_cell(hash, newcell.map(Arc::new));
     }
 
     /// How many table slots hold a chain at all; see
@@ -3346,7 +3472,7 @@ impl WarmEnterState {
     }
 
     /// `jitcounter.cleanup_chain(hash)` (counter.py).
-    pub fn cleanup_chain(&mut self, hash: u64) {
+    pub fn cleanup_chain(&self, hash: u64) {
         self.counter.cleanup_chain(hash);
     }
 
@@ -3383,7 +3509,7 @@ impl WarmEnterState {
         &self,
         pin: &GreenRefPin,
         live: &GreenKey,
-    ) -> Option<Rc<BaseJitCell>> {
+    ) -> Option<Arc<BaseJitCell>> {
         let (hash, hashed) = pin.live_after_hash(live);
         self.lookup_chain_with_greenargs(hash, &hashed.values, &hashed.types)
     }
@@ -3395,13 +3521,14 @@ impl WarmEnterState {
         hash: u64,
         greenargs: &[i64],
         types: &[GreenType],
-    ) -> Option<Rc<BaseJitCell>> {
-        let mut cell = self.lookup_chain(hash);
+    ) -> Option<Arc<BaseJitCell>> {
+        let mut cell = self.counter.lookup_chain(hash);
         while let Some(c) = cell {
             if c.jitdriver_sd == self.jitdriver_sd && c.comparekey(greenargs, types) {
-                return Some(c);
+                // SAFETY: the walk and `comparekey` reach no safepoint.
+                return Some(unsafe { c.to_arc() });
             }
-            cell = c.next.borrow().clone();
+            cell = c.next.get();
         }
         None
     }
@@ -3428,20 +3555,8 @@ impl WarmEnterState {
     ///
     /// On a miss a new cell carrying the greens is installed and, when the
     /// raw hash is already taken, [`Self::mint_cell_key`] names it.
-    pub fn ensure_cell_for_key(&mut self, pin: &GreenRefPin, live: &mut GreenKey) {
-        pin.reload(live);
-        let hash = live.get_uhash();
-        pin.reload(live);
-        if self
-            .lookup_chain_with_greenargs(hash, &live.values, &live.types)
-            .is_some_and(|cell| cell.comparekey_matches(live))
-        {
-            return;
-        }
-        pin.reload(live);
-        let newcell = BaseJitCell::new_for_driver_with_greens(self.jitdriver_sd, pin, live);
-        pin.reload(live);
-        self.install_new_cell(hash, Some(newcell));
+    pub fn ensure_cell_for_key(&self, pin: &GreenRefPin, live: &mut GreenKey) {
+        self.ensure_cell_key(pin, live);
     }
 }
 
@@ -3454,7 +3569,7 @@ mod tests {
     /// Tests that call force-start without their own decision resolve once,
     /// then pass that cell (`warmstate.py bound_reached(hash, cell, *args)`).
     fn force_start_for_key(
-        ws: &mut WarmEnterState,
+        ws: &WarmEnterState,
         pin: &GreenRefPin,
         live: &mut GreenKey,
     ) -> HotResult {
@@ -3464,6 +3579,86 @@ mod tests {
         pin.reload(&mut hashed);
         *live = hashed;
         ws.force_start_tracing_for_key(&ResolvedJitCell { cell, hash }, pin, live, &[])
+    }
+
+    /// Two threads can decide to trace the same greens at once. One starts,
+    /// and both see the one cell that is filed for them.
+    #[test]
+    fn one_of_the_threads_that_want_to_trace_a_cell_starts() {
+        const THREADS: usize = 4;
+        let ws = WarmEnterState::new(1);
+        let barrier = std::sync::Barrier::new(THREADS);
+        for round in 0..200 {
+            let key = GreenKey::new(vec![round, 1]);
+            let started = std::thread::scope(|scope| {
+                let start = || {
+                    let mut live = key.clone();
+                    let pin = GreenRefPin::pin(&live);
+                    barrier.wait();
+                    matches!(
+                        force_start_for_key(&ws, &pin, &mut live),
+                        HotResult::StartTracing
+                    )
+                };
+                let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(start)).collect();
+                threads
+                    .into_iter()
+                    .filter_map(|thread| thread.join().unwrap().then_some(()))
+                    .count()
+            });
+            assert_eq!(started, 1, "round {round}");
+            let mut filed = 0;
+            ws.counter
+                .for_each_cell(|cell| filed += cell.comparekey_matches(&key) as usize);
+            assert_eq!(filed, 1, "round {round}: one green key is one cell");
+        }
+    }
+
+    /// A thread that walks a chain finds every cell that stays filed, whatever
+    /// other threads install or remove in it meanwhile.
+    #[test]
+    fn a_chain_walk_finds_the_kept_cells_while_others_change_the_chain() {
+        let ws = WarmEnterState::new(100);
+        let keys = keys_sharing_index(|hash| ws.counter._get_index(hash), 6);
+        let (kept, churned) = keys.split_at(3);
+        for key in kept {
+            GreenRefPin::with(key, |pin, live| {
+                ws.disable_noninlinable_function_for_key(pin, live)
+            });
+        }
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = churned
+                .iter()
+                .map(|key| {
+                    let ws = &ws;
+                    scope.spawn(move || {
+                        for _ in 0..2000 {
+                            // Each install drops the cells other writers filed.
+                            GreenRefPin::with(key, |pin, live| ws.ensure_cell_for_key(pin, live));
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        for key in kept {
+                            assert!(
+                                GreenRefPin::with(key, |pin, live| ws
+                                    .lookup_chain_with_key(pin, live))
+                                .is_some(),
+                                "a kept cell was missed"
+                            );
+                        }
+                    }
+                });
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
     }
 
     fn keys_sharing_index(index_of: impl Fn(u64) -> usize, n: usize) -> Vec<majit_ir::GreenKey> {
@@ -3482,7 +3677,7 @@ mod tests {
         found
     }
 
-    fn maybe_compile(ws: &mut WarmEnterState, raw: u64) -> HotResult {
+    fn maybe_compile(ws: &WarmEnterState, raw: u64) -> HotResult {
         GreenRefPin::with(&gk(raw as i64), |__p, __l| {
             ws.maybe_compile_with_key(__p, __l)
         })
@@ -3490,7 +3685,7 @@ mod tests {
 
     /// `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`.
     fn bound_reached_finally(cell: &BaseJitCell) {
-        cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+        cell.flags.remove(JcFlags::JC_TRACING);
     }
 
     fn end_tracing_key(ws: &WarmEnterState, cell_key: u64) {
@@ -3499,7 +3694,7 @@ mod tests {
         }
     }
 
-    fn abort_too_long_raw(ws: &mut WarmEnterState, raw: i64) {
+    fn abort_too_long_raw(ws: &WarmEnterState, raw: i64) {
         let cell_key =
             GreenRefPin::with(&gk(raw), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
         ws.disable_noninlinable_function(cell_key);
@@ -3520,7 +3715,7 @@ mod tests {
     /// Returns the strong handle so a caller that wants to keep asserting on
     /// the token object can.
     fn attach_alive(
-        ws: &mut WarmEnterState,
+        ws: &WarmEnterState,
         raw: u64,
         token: impl Into<Arc<JitCellToken>>,
     ) -> Arc<JitCellToken> {
@@ -3532,22 +3727,25 @@ mod tests {
         token
     }
 
+    /// What a write to a quasi-immutable field does to a loop that depends on
+    /// it (`quasiimmut.py invalidate`).
+    fn invalidate_token_of(ws: &WarmEnterState, cell_key: u64) {
+        resolved_token(&ws.get_cell(cell_key).expect("cell")).invalidate();
+    }
+
     /// The token a cell's weak handle still resolves to, invalidated or not —
     /// `warmstate.py` `token = self.wref_procedure_token()` without the
     /// `:194 not token.invalidated` filter `get_procedure_token` puts on top,
     /// which is what an invalidation assertion has to look past.
     fn resolved_token(cell: &BaseJitCell) -> Arc<JitCellToken> {
-        cell.loop_token
-            .borrow()
-            .as_ref()
-            .expect("the cell has a procedure-token slot")
-            .upgrade()
-            .expect("and something still owns the token it names")
+        assert!(cell.has_seen_a_procedure_token());
+        cell.seen_procedure_token()
+            .expect("something still owns the token the cell names")
     }
 
     /// Typed-key twin of [`attach_alive`].
     fn attach_alive_for_key(
-        ws: &mut WarmEnterState,
+        ws: &WarmEnterState,
         key: &GreenKey,
         token: impl Into<Arc<JitCellToken>>,
     ) -> Arc<JitCellToken> {
@@ -3561,7 +3759,7 @@ mod tests {
 
     /// `warmstate.py maybe_compile_and_run(increment_threshold, *args)` with
     /// `key` as `*greenargs`: one comparekey walk, then the back-edge step.
-    fn back_edge_step_for_key(ws: &mut WarmEnterState, key: &GreenKey) -> HotResult {
+    fn back_edge_step_for_key(ws: &WarmEnterState, key: &GreenKey) -> HotResult {
         GreenRefPin::with(key, |pin, live| {
             let resolved = ResolvedJitCell {
                 cell: ws.lookup_chain_with_key(pin, live),
@@ -3593,11 +3791,11 @@ mod tests {
     #[test]
     fn a_token_the_memory_manager_evicted_reads_back_as_never_compiled() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         let key = GreenKey::new(vec![0x11, 0x22]);
         let token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
         // `compile.py:566-567` order: register the strong owner, then attach.
-        let token = attach_alive_for_key(&mut ws, &key, token);
+        let token = attach_alive_for_key(&ws, &key, token);
         GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("the key now owns a cell");
 
@@ -3670,7 +3868,7 @@ mod tests {
     #[test]
     fn a_tmp_callback_token_survives_its_install_only_if_the_maker_registered_it() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
 
         let unregistered_key = GreenKey::new(vec![0x55, 0x66]);
         let handed_back = GreenRefPin::with(&unregistered_key, |__p, __l| {
@@ -3728,10 +3926,10 @@ mod tests {
     #[test]
     fn a_token_the_memory_manager_still_owns_is_entered_every_time() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         let key = GreenKey::new(vec![0x33, 0x44]);
         let token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
-        let token = attach_alive_for_key(&mut ws, &key, token);
+        let token = attach_alive_for_key(&ws, &key, token);
         GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("the key now owns a cell");
         // The fixture's own handle is gone; `alive_loops` is the only owner,
@@ -3763,9 +3961,9 @@ mod tests {
     #[test]
     fn an_empty_enable_opts_selects_no_passes() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         let all = default_enable_opts();
-        assert_eq!(ws.get_enable_opts(), &*all, "default is the full set");
+        assert_eq!(*ws.get_enable_opts(), *all, "default is the full set");
 
         ws.set_param_enable_opts("");
         assert!(
@@ -3775,17 +3973,17 @@ mod tests {
         );
 
         ws.set_param_enable_opts("all");
-        assert_eq!(ws.get_enable_opts(), &*all, "`all` restores them");
+        assert_eq!(*ws.get_enable_opts(), *all, "`all` restores them");
 
         ws.set_param_enable_opts("intbounds:heap");
-        assert_eq!(ws.get_enable_opts(), ["intbounds", "heap"]);
+        assert_eq!(*ws.get_enable_opts(), ["intbounds", "heap"]);
     }
 
     #[test]
     fn test_not_hot_initially() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
-        match maybe_compile(&mut ws, 42) {
+        let ws = WarmEnterState::new(3);
+        match maybe_compile(&ws, 42) {
             HotResult::NotHot => {}
             _ => panic!("expected NotHot"),
         }
@@ -3794,12 +3992,12 @@ mod tests {
     #[test]
     fn test_start_tracing_at_threshold() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         // Tick 1, 2: not hot
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
         // Tick 3: threshold reached, start tracing
-        match maybe_compile(&mut ws, 42) {
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -3808,15 +4006,15 @@ mod tests {
     #[test]
     fn test_already_tracing() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         // First tick: eviction (always false). Second tick: threshold reached.
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
         // Next call sees TRACING flag
-        match maybe_compile(&mut ws, 42) {
+        match maybe_compile(&ws, 42) {
             HotResult::AlreadyTracing => {}
             _ => panic!("expected AlreadyTracing"),
         }
@@ -3825,11 +4023,11 @@ mod tests {
     #[test]
     fn test_run_compiled() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, 42, token);
+        attach_alive(&ws, 42, token);
 
-        match maybe_compile(&mut ws, 42) {
+        match maybe_compile(&ws, 42) {
             HotResult::RunCompiled => {}
             _ => panic!("expected RunCompiled"),
         }
@@ -3838,9 +4036,9 @@ mod tests {
     #[test]
     fn test_finish_tracing() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        let ws = WarmEnterState::new(2);
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -3861,13 +4059,13 @@ mod tests {
     #[test]
     fn test_abort_tracing() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        let ws = WarmEnterState::new(2);
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
-        abort_too_long_raw(&mut ws, 42);
+        abort_too_long_raw(&ws, 42);
 
         let cell = ws
             .get_cell(
@@ -3879,8 +4077,8 @@ mod tests {
 
         // RPython warmstate.py: a DONT_TRACE_HERE cell with no procedure token
         // still retriggers separate tracing after warming up again.
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing due to DONT_TRACE_HERE retrace"),
         }
@@ -3889,9 +4087,9 @@ mod tests {
     #[test]
     fn test_abort_tracing_allows_retry() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        let ws = WarmEnterState::new(2);
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -3904,10 +4102,10 @@ mod tests {
         // `maybe_compile_and_run`: a tokenless aborted cell is `cleanup_chain`
         // (was: the cell stayed, so one NotHot then StartTracing). The bucket
         // then recounts from cold (threshold=2).
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
         assert!(GreenRefPin::with(&gk(42), |__p, __l| ws.get_cell_for_key(__p, __l)).is_none());
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing on retry"),
         }
@@ -3916,25 +4114,25 @@ mod tests {
     #[test]
     fn test_different_green_keys() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         // Key 1: tick 1 (eviction), tick 2 (count=2 < 3)
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::NotHot));
         // Key 2: tick 1 (eviction)
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::NotHot));
         // Key 1: tick 3 -> threshold, starts tracing
-        match maybe_compile(&mut ws, 1) {
+        match maybe_compile(&ws, 1) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing for key 1"),
         }
         // Key 2 still not hot (only 2 total ticks: eviction + one more needed)
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::NotHot));
     }
 
     #[test]
     fn test_set_threshold() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         assert_eq!(ws.threshold(), 100);
         ws.set_threshold(50);
         assert_eq!(ws.threshold(), 50);
@@ -3943,7 +4141,7 @@ mod tests {
     #[test]
     fn test_get_compiled() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         assert!(
             ws.get_compiled(
                 GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell")
@@ -3952,7 +4150,7 @@ mod tests {
         );
 
         let token = JitCellToken::new(0);
-        attach_alive(&mut ws, 42, token);
+        attach_alive(&ws, 42, token);
 
         let compiled = ws.get_compiled(
             GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
@@ -3964,24 +4162,18 @@ mod tests {
     #[test]
     fn test_full_lifecycle() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = 0xDEAD;
 
         // Phase 1: Not hot (need 3 ticks to reach threshold=3)
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
 
         // Phase 2: Start tracing (third tick reaches threshold)
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::StartTracing));
 
         // Phase 3: Already tracing
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::AlreadyTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::AlreadyTracing));
 
         // Phase 4: Finish tracing, install compiled code
         end_tracing_key(
@@ -3989,13 +4181,10 @@ mod tests {
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
+        attach_alive(&ws, key, token);
 
         // Phase 5: Run compiled
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
     }
 
     #[test]
@@ -4008,7 +4197,7 @@ mod tests {
     #[test]
     fn test_trace_eagerness_custom() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         ws.set_param_trace_eagerness(10);
         assert_eq!(ws.trace_eagerness(), 10);
     }
@@ -4016,80 +4205,12 @@ mod tests {
     // ── Quasi-immutable invalidation tests ──
 
     #[test]
-    fn test_quasiimmut_register_and_invalidate() {
-        let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
-        let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        let green_key = 42;
-        let qmut_key = 0xABCD;
-
-        assert!(!token.is_invalidated());
-        attach_alive(&mut ws, green_key, token);
-        ws.register_quasiimmut_dependency(
-            qmut_key,
-            GreenRefPin::with(&gk(green_key as i64), |__p, __l| ws.cell_key_for(__p, __l))
-                .expect("cell"),
-        );
-
-        let count = ws.invalidate_quasiimmut(qmut_key);
-        assert_eq!(count, 1);
-
-        let cell = ws
-            .get_cell(
-                GreenRefPin::with(&gk(green_key as i64), |__p, __l| ws.cell_key_for(__p, __l))
-                    .expect("cell"),
-            )
-            .unwrap();
-        assert!(resolved_token(&cell).is_invalidated());
-    }
-
-    #[test]
-    fn test_quasiimmut_no_deps() {
-        let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
-        // No dependencies registered → invalidation returns 0.
-        let count = ws.invalidate_quasiimmut(0xDEAD);
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn test_quasiimmut_multiple_deps() {
-        let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
-        let qmut_key = 0xABCD;
-
-        // Install two loops depending on the same quasi-immutable field.
-        for green_key in [10, 20] {
-            let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-            attach_alive(&mut ws, green_key, token);
-            ws.register_quasiimmut_dependency(
-                qmut_key,
-                GreenRefPin::with(&gk(green_key as i64), |__p, __l| ws.cell_key_for(__p, __l))
-                    .expect("cell"),
-            );
-        }
-
-        let count = ws.invalidate_quasiimmut(qmut_key);
-        assert_eq!(count, 2);
-
-        for green_key in [10, 20] {
-            let cell = ws
-                .get_cell(
-                    GreenRefPin::with(&gk(green_key as i64), |__p, __l| ws.cell_key_for(__p, __l))
-                        .expect("cell"),
-                )
-                .unwrap();
-            assert!(resolved_token(&cell).is_invalidated());
-        }
-    }
-
-    #[test]
     fn test_quasiimmut_invalidate_all() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         for green_key in [1, 2, 3] {
             let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-            attach_alive(&mut ws, green_key, token);
+            attach_alive(&ws, green_key, token);
         }
 
         ws.invalidate_all();
@@ -4117,7 +4238,7 @@ mod tests {
     #[test]
     fn test_function_threshold_custom() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         ws.set_function_threshold(10);
         assert_eq!(ws.function_threshold(), 10);
     }
@@ -4130,15 +4251,15 @@ mod tests {
         // When a trace is too long, the meta-interpreter calls
         // abort_tracing(key, true) to prevent future tracing at that location.
         // This mirrors RPython's ABORT_TOO_LONG behavior.
-        let mut ws = WarmEnterState::new(2);
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        let ws = WarmEnterState::new(2);
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
 
         // Simulate: recorder.is_too_long() was true, so abort with dont_trace.
-        abort_too_long_raw(&mut ws, 42);
+        abort_too_long_raw(&ws, 42);
 
         // The key is now blacklisted.
         let cell = ws
@@ -4151,17 +4272,14 @@ mod tests {
 
         // RPython warmstate.py: DONT_TRACE_HERE still allows separate
         // tracing later for keys without a procedure token.
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        assert!(matches!(
-            maybe_compile(&mut ws, 42),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::StartTracing));
     }
 
     #[test]
     fn test_disable_noninlinable_function_blocks_inlining() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
 
         // Fresh cell: can_inline_callable returns true by default.
         assert!(ws.can_inline_callable(
@@ -4181,7 +4299,7 @@ mod tests {
     #[test]
     fn typed_disable_blocks_the_same_typed_inline_lookup() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![7, 11]);
 
         assert!(GreenRefPin::with(&key, |__p, __l| ws.can_inline_callable_for_key(__p, __l)));
@@ -4195,19 +4313,19 @@ mod tests {
     fn test_abort_too_long_then_retry_different_key() {
         let _test_gil = crate::test_gil();
         // Aborting one key's trace as too long should not affect other keys.
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
 
         // Key 42: start and abort as too long.
-        assert!(matches!(maybe_compile(&mut ws, 42), HotResult::NotHot));
-        match maybe_compile(&mut ws, 42) {
+        assert!(matches!(maybe_compile(&ws, 42), HotResult::NotHot));
+        match maybe_compile(&ws, 42) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing for key 42"),
         }
-        abort_too_long_raw(&mut ws, 42);
+        abort_too_long_raw(&ws, 42);
 
         // Key 99: should still work normally.
-        assert!(matches!(maybe_compile(&mut ws, 99), HotResult::NotHot));
-        match maybe_compile(&mut ws, 99) {
+        assert!(matches!(maybe_compile(&ws, 99), HotResult::NotHot));
+        match maybe_compile(&ws, 99) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing for key 99"),
         }
@@ -4218,12 +4336,12 @@ mod tests {
         let _test_gil = crate::test_gil();
         // Full lifecycle: trace starts, is too long (abort without blacklist),
         // then on retry a shorter trace succeeds and gets compiled.
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xCAFE;
 
         // Phase 1: reach threshold, start tracing.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -4237,12 +4355,12 @@ mod tests {
         // Phase 3: `maybe_compile_and_run` drops the tokenless aborted cell
         // (`cleanup_chain`; was: the cell stayed and one NotHot re-armed it),
         // then the bucket recounts from cold.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
         assert!(
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.get_cell_for_key(__p, __l)).is_none()
         );
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {
                 // Phase 4: this time the trace succeeds.
                 end_tracing_key(
@@ -4251,16 +4369,13 @@ mod tests {
                         .expect("cell"),
                 );
                 let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-                attach_alive(&mut ws, key, token);
+                attach_alive(&ws, key, token);
             }
             _ => panic!("expected StartTracing on retry"),
         }
 
         // Phase 5: compiled code should be available.
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
     }
 
     #[test]
@@ -4269,12 +4384,12 @@ mod tests {
         // Mirrors RPython's segmented trace behavior: a location can fail
         // multiple times before eventually compiling.
         // threshold=2 because the first tick always evicts (returns NotHot).
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xBEEF;
 
         // First attempt: tick once (eviction), tick twice (threshold) -> StartTracing.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing (attempt 1)"),
         }
@@ -4286,12 +4401,12 @@ mod tests {
         // Second attempt: `maybe_compile_and_run` `cleanup_chain`s the aborted
         // cell (was: the cell stayed, one NotHot then StartTracing), then the
         // bucket recounts from cold.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
         assert!(
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.get_cell_for_key(__p, __l)).is_none()
         );
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing (attempt 2)"),
         }
@@ -4301,12 +4416,12 @@ mod tests {
         );
 
         // Third attempt: succeeds and gets compiled.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
         assert!(
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.get_cell_for_key(__p, __l)).is_none()
         );
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {
                 end_tracing_key(
                     &ws,
@@ -4314,14 +4429,11 @@ mod tests {
                         .expect("cell"),
                 );
                 let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-                attach_alive(&mut ws, key, token);
+                attach_alive(&ws, key, token);
             }
             _ => panic!("expected StartTracing (attempt 3)"),
         }
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
     }
 
     #[test]
@@ -4329,11 +4441,11 @@ mod tests {
         let _test_gil = crate::test_gil();
         // The TRACING_OCCURRED flag should remain set even after abort.
         // This mirrors RPython's tracking of whether tracing was ever attempted.
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 42;
 
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -4364,22 +4476,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_quasiimmut_deps_cleared_after_invalidation() {
-        let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
-        let qmut_key = 0xABCD;
-        let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, 42, token);
-        ws.register_quasiimmut_dependency(
-            qmut_key,
-            GreenRefPin::with(&gk(42), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
-
-        assert_eq!(ws.invalidate_quasiimmut(qmut_key), 1);
-        assert_eq!(ws.invalidate_quasiimmut(qmut_key), 0);
-    }
-
     // ── MemoryManager (memmgr.py parity) tests ──
     //
     // Ported from rpython/jit/metainterp/test/test_memmgr.py.  Each
@@ -4400,7 +4496,7 @@ mod tests {
         // With max_age=3 and a token kept alive at current_generation=1:
         //   after 2 next_generation: cg=3, max_gen=3-2=1, 1<1=false → keep
         //   after 3 next_generation: cg=4, max_gen=4-2=2, 1<2=true  → evict
-        let mut mgr = MemoryManager::new(3);
+        let mgr = MemoryManager::new(3);
         let t1 = make_token(1);
         let t2 = make_token(2);
 
@@ -4420,7 +4516,7 @@ mod tests {
     fn test_loop_aging_disabled() {
         let _test_gil = crate::test_gil();
         // memmgr.py:43-44: max_age <= 0 disables eviction.
-        let mut mgr = MemoryManager::new(0);
+        let mgr = MemoryManager::new(0);
         let t1 = make_token(1);
         let t2 = make_token(2);
 
@@ -4490,7 +4586,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         // keep_loop_alive resets `looptoken.generation` to
         // `current_generation`, postponing eviction.
-        let mut mgr = MemoryManager::new(3);
+        let mgr = MemoryManager::new(3);
         let t1 = make_token(1);
         let t2 = make_token(2);
 
@@ -4521,7 +4617,7 @@ mod tests {
     fn test_loop_aging_mixed() {
         let _test_gil = crate::test_gil();
         // Tokens kept alive at different generations age independently.
-        let mut mgr = MemoryManager::new(2);
+        let mgr = MemoryManager::new(2);
         let t1 = make_token(1);
         let t2 = make_token(2);
 
@@ -4543,7 +4639,7 @@ mod tests {
         // After eviction the same JitCellToken can be re-inserted by a
         // fresh keep_loop_alive (or a freshly compiled token can take
         // its place — RPython gets a brand-new LoopToken object).
-        let mut mgr = MemoryManager::new(2);
+        let mgr = MemoryManager::new(2);
         let t1 = make_token(1);
 
         mgr.keep_loop_alive(&t1); // t1.gen=1
@@ -4567,7 +4663,7 @@ mod tests {
         // Verify that generation arithmetic survives many advances.
         // RPython uses r_int64; Rust uses i64 with the same wraparound
         // semantics.
-        let mut mgr = MemoryManager::new(3);
+        let mgr = MemoryManager::new(3);
 
         for _ in 0..1000 {
             mgr.next_generation();
@@ -4591,12 +4687,12 @@ mod tests {
         // memmgr cooperates with WarmEnterState: attach a token via
         // `attach_procedure_to_interp` (warmstate.py parity)
         // then mirror it into MemoryManager via keep_loop_alive.
-        let mut ws = WarmEnterState::new(2);
-        let mut mgr = MemoryManager::new(2);
+        let ws = WarmEnterState::new(2);
+        let mgr = MemoryManager::new(2);
         let key = 0xF00D;
 
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -4610,10 +4706,7 @@ mod tests {
         });
         mgr.keep_loop_alive(&token);
 
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
         assert_eq!(mgr.alive_count(), 1);
 
         mgr.next_generation();
@@ -4629,10 +4722,7 @@ mod tests {
         });
         mgr.keep_loop_alive(&token2);
 
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
         assert_eq!(mgr.alive_count(), 1);
     }
 
@@ -4641,7 +4731,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         // A loop continually kept alive is never evicted, even while
         // peers are aged out.
-        let mut mgr = MemoryManager::new(2);
+        let mgr = MemoryManager::new(2);
         let t_active = make_token(1);
         let t_idle_a = make_token(2);
         let t_idle_b = make_token(3);
@@ -4666,7 +4756,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         // memmgr.py set_max_age — shrinking max_age accelerates
         // eviction of older loops.
-        let mut mgr = MemoryManager::new(10);
+        let mgr = MemoryManager::new(10);
         let t = make_token(1);
 
         mgr.keep_loop_alive(&t); // t.gen=1
@@ -4686,7 +4776,7 @@ mod tests {
         // loop, even-indexed tokens are alive; old odd-indexed ones
         // (registered ≥ max_age generations ago and never refreshed)
         // are evicted.
-        let mut mgr = MemoryManager::new(4);
+        let mgr = MemoryManager::new(4);
         let mut tokens: Vec<Arc<JitCellToken>> = Vec::new();
 
         for i in 0..10u64 {
@@ -4720,14 +4810,14 @@ mod tests {
         // Simulates the scenario where a trace is too long, the location
         // is aborted (without blacklisting), and on retry the WarmEnterState
         // has a lower threshold so it starts tracing sooner.
-        let mut ws = WarmEnterState::new(5);
+        let ws = WarmEnterState::new(5);
         let key = 0xABCD;
 
         // Reach threshold=5, start tracing
         for _ in 0..4 {
-            assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+            assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
         }
-        match maybe_compile(&mut ws, key) {
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing at threshold 5"),
         }
@@ -4744,12 +4834,12 @@ mod tests {
         // `maybe_compile_and_run` drops the tokenless aborted cell
         // (`cleanup_chain`; was: the cell stayed, so the first is NotHot).
         // Threshold 2 then needs two fresh ticks.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
         assert!(
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.get_cell_for_key(__p, __l)).is_none()
         );
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {
                 end_tracing_key(
                     &ws,
@@ -4757,14 +4847,11 @@ mod tests {
                         .expect("cell"),
                 );
                 let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-                attach_alive(&mut ws, key, token);
+                attach_alive(&ws, key, token);
             }
             _ => panic!("expected StartTracing with lower threshold"),
         }
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
     }
 
     #[test]
@@ -4773,11 +4860,11 @@ mod tests {
         // force_start_tracing is used for function-entry tracing where
         // the caller already decided to trace. It should work regardless
         // of the counter state.
-        let mut ws = WarmEnterState::new(100); // very high threshold
+        let ws = WarmEnterState::new(100); // very high threshold
         let key = gk(42);
 
         // Without any ticks, force_start_tracing should start tracing
-        match GreenRefPin::with(&key, |__p, __l| force_start_for_key(&mut ws, __p, __l)) {
+        match GreenRefPin::with(&key, |__p, __l| force_start_for_key(&ws, __p, __l)) {
             HotResult::StartTracing => {}
             _ => panic!("force_start_tracing should start tracing immediately"),
         }
@@ -4788,34 +4875,35 @@ mod tests {
             .unwrap();
         assert!(cell.is_tracing());
 
-        // Commit does not re-admit; a second start marks the same cell again
-        // (`warmstate.py bound_reached` steps 4-5).
-        match GreenRefPin::with(&key, |__p, __l| force_start_for_key(&mut ws, __p, __l)) {
-            HotResult::StartTracing => {}
-            _ => panic!("commit is steps 4-5; second start is StartTracing"),
+        // One thread traces from a cell at a time.
+        match GreenRefPin::with(&key, |__p, __l| force_start_for_key(&ws, __p, __l)) {
+            HotResult::AlreadyTracing => {}
+            _ => panic!("a second start finds the cell marked"),
         }
     }
 
-    /// The commit marks the cell the decision matched, even when the bucket
-    /// head is replaced between the walk and the mark
-    /// (`warmstate.py bound_reached(hash, cell, *args)`).
+    /// Another thread can remove the cell the decision matched before the
+    /// commit (`warmstate.py bound_reached(hash, cell, *args)`). The commit
+    /// then marks the cell that is filed for the same greens, never the
+    /// removed one or a neighbour in the bucket.
     #[test]
-    fn commit_marks_the_cell_the_decision_matched() {
+    fn commit_marks_the_filed_cell_when_the_matched_one_was_removed() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![0xA11, 0xB22]);
         let hash = key.get_uhash();
         GreenRefPin::with(&key, |__p, __l| ws.ensure_cell_for_key(__p, __l));
         let matched = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
             .expect("decision cell");
 
-        let usurper = {
+        let usurper = Arc::new({
             let other = GreenKey::new(vec![0xC33, 0xD44]);
             let pin = GreenRefPin::pin_slices(&other.values, &other.types);
             let mut live = GreenKey::from_greenargs(&other.values, &other.types);
             BaseJitCell::new_for_driver_with_greens(0, &pin, &mut live)
-        };
-        ws.install_new_cell(hash, Some(usurper));
+        });
+        ws.counter
+            .install_new_cell(hash, Some(Arc::clone(&usurper)));
         let head = ws.lookup_chain(hash).expect("new head");
         assert!(
             !head.comparekey(&key.values, &key.types),
@@ -4824,31 +4912,34 @@ mod tests {
 
         assert!(matches!(
             GreenRefPin::with(&key, |__p, __l| ws.force_start_tracing_for_key(
-                &ResolvedJitCell::matched(Rc::clone(&matched), hash),
+                &ResolvedJitCell::matched(Arc::clone(&matched), hash),
                 __p,
                 __l,
                 &[]
             )),
             HotResult::StartTracing
         ));
+        assert!(!matched.is_tracing(), "no lookup reaches the removed cell");
         assert!(
-            matched.is_tracing(),
-            "commit marks the cell the decision held"
+            GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
+                .is_some_and(|cell| cell.is_tracing()),
+            "commit marks the cell filed for these greens"
         );
         assert!(
-            !head.is_tracing(),
-            "a later bucket head is not the bound_reached cell"
+            !usurper.is_tracing(),
+            "a neighbour in the bucket is not the bound_reached cell"
         );
     }
 
-    /// `warmstate.py bound_reached` steps 4-5 do not re-admit: compiled,
-    /// already-tracing, and `JC_DONT_TRACE_HERE` cells still start.
+    /// `warmstate.py bound_reached` steps 4-5 do not re-admit: compiled and
+    /// `JC_DONT_TRACE_HERE` cells still start. A cell another thread marked
+    /// after the decision does not.
     #[test]
-    fn commit_does_not_return_run_compiled_already_tracing_or_not_hot() {
+    fn commit_starts_compiled_and_dont_trace_cells_but_not_a_traced_one() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![0xE01, 0xE02]);
-        let token = attach_alive_for_key(&mut ws, &key, token_with_compiled_code());
+        let token = attach_alive_for_key(&ws, &key, token_with_compiled_code());
         let _ = token;
         let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
             .expect("compiled cell");
@@ -4856,7 +4947,7 @@ mod tests {
         assert!(
             matches!(
                 GreenRefPin::with(&key, |__p, __l| ws.force_start_tracing_for_key(
-                    &ResolvedJitCell::matched(Rc::clone(&cell), hash),
+                    &ResolvedJitCell::matched(Arc::clone(&cell), hash),
                     __p,
                     __l,
                     &[]
@@ -4868,19 +4959,19 @@ mod tests {
         assert!(
             matches!(
                 GreenRefPin::with(&key, |__p, __l| ws.force_start_tracing_for_key(
-                    &ResolvedJitCell::matched(Rc::clone(&cell), hash),
+                    &ResolvedJitCell::matched(Arc::clone(&cell), hash),
                     __p,
                     __l,
                     &[]
                 )),
-                HotResult::StartTracing
+                HotResult::AlreadyTracing
             ),
-            "an already-tracing cell is still marked"
+            "one thread traces from a cell at a time"
         );
 
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![0xE03, 0xE04]);
-        attach_alive_for_key(&mut ws, &key, token_with_compiled_code());
+        attach_alive_for_key(&ws, &key, token_with_compiled_code());
         GreenRefPin::with(&key, |__p, __l| {
             ws.disable_noninlinable_function_for_key(__p, __l)
         });
@@ -4890,7 +4981,7 @@ mod tests {
         assert!(
             matches!(
                 GreenRefPin::with(&key, |__p, __l| ws.force_start_tracing_for_key(
-                    &ResolvedJitCell::matched(Rc::clone(&cell), key.get_uhash()),
+                    &ResolvedJitCell::matched(Arc::clone(&cell), key.get_uhash()),
                     __p,
                     __l,
                     &[]
@@ -4906,7 +4997,7 @@ mod tests {
     #[test]
     fn dont_trace_start_leaves_the_counter_and_a_firing_tick_resets() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![0xD17, 0xD18]);
         let hash = key.get_uhash();
         assert!(!ws.counter.tick(hash, 0.4));
@@ -4927,7 +5018,7 @@ mod tests {
         ));
         assert!(matches!(
             GreenRefPin::with(&key, |__p, __l| ws.force_start_tracing_for_key(
-                &ResolvedJitCell::matched(Rc::clone(&cell), hash),
+                &ResolvedJitCell::matched(Arc::clone(&cell), hash),
                 __p,
                 __l,
                 &[]
@@ -4952,7 +5043,7 @@ mod tests {
     fn test_jitcell_state_transitions() {
         let _test_gil = crate::test_gil();
         // Full lifecycle: NotHot → Tracing → Compiled → Invalidated
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xA1;
 
         // Initially no cell → NotHot
@@ -4965,8 +5056,8 @@ mod tests {
         );
 
         // Tick to threshold → Tracing
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -4984,7 +5075,7 @@ mod tests {
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
+        attach_alive(&ws, key, token);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5021,12 +5112,12 @@ mod tests {
     fn test_procedure_token_ownership() {
         let _test_gil = crate::test_gil();
         // Compiled cell owns a token; invalidation revokes ownership.
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xB2;
 
         // Compile a loop
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
@@ -5035,7 +5126,7 @@ mod tests {
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
+        attach_alive(&ws, key, token);
 
         // Cell owns the token
         let cell = ws
@@ -5048,12 +5139,9 @@ mod tests {
         assert!(cell.has_seen_a_procedure_token());
 
         // Invalidate via quasiimmut
-        let qmut_key = 0xFF;
-        ws.register_quasiimmut_dependency(
-            qmut_key,
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
-        ws.invalidate_quasiimmut(qmut_key);
+        let cell_key =
+            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
+        invalidate_token_of(&ws, cell_key);
 
         // Token ownership revoked (state is Invalidated); the weak slot
         // still records that a procedure token existed.
@@ -5073,7 +5161,7 @@ mod tests {
     #[test]
     fn test_set_param_threshold() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         assert_eq!(ws.threshold(), 100);
 
         ws.set_param("threshold", 42);
@@ -5098,7 +5186,7 @@ mod tests {
     #[test]
     fn test_get_stats() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
 
         // Initially empty
         let stats = ws.get_stats();
@@ -5106,10 +5194,10 @@ mod tests {
         assert_eq!(stats.num_compiled, 0);
 
         // Start tracing two keys
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::StartTracing));
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::StartTracing));
 
         let stats = ws.get_stats();
         assert_eq!(stats.num_cells, 2);
@@ -5121,14 +5209,14 @@ mod tests {
             GreenRefPin::with(&gk(1), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, 1, token);
+        attach_alive(&ws, 1, token);
 
         let stats = ws.get_stats();
         assert_eq!(stats.num_compiled, 1);
         assert_eq!(stats.num_tracing, 1);
 
         // Abort key 2 with dont_trace
-        abort_too_long_raw(&mut ws, 2);
+        abort_too_long_raw(&ws, 2);
 
         let stats = ws.get_stats();
         assert_eq!(stats.num_compiled, 1);
@@ -5151,17 +5239,17 @@ mod tests {
     #[test]
     fn test_jitcell_state_disable_noninlinable_function() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xC3;
 
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        match maybe_compile(&mut ws, key) {
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        match maybe_compile(&ws, key) {
             HotResult::StartTracing => {}
             _ => panic!("expected StartTracing"),
         }
 
         // Abort with DONT_TRACE_HERE → the cell carries the flag
-        abort_too_long_raw(&mut ws, key as i64);
+        abort_too_long_raw(&ws, key as i64);
         assert!(
             ws.get_cell(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5174,7 +5262,7 @@ mod tests {
         );
 
         // Future calls return NotHot
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
 
         // Can manually reset to NotHot
         ws.transition_cell(
@@ -5204,15 +5292,12 @@ mod tests {
     #[test]
     fn a_disabled_never_traced_cell_retries_immediately() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = 0xD017u64;
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
             ws.disable_noninlinable_function_for_key(__p, __l)
         });
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::StartTracing));
     }
 
     /// A frontend coverage decline happens before upstream enters
@@ -5221,7 +5306,7 @@ mod tests {
     #[test]
     fn a_pretrace_decline_leaves_no_dont_trace_here() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![0xDEC11E]);
         let hash = key.get_uhash();
 
@@ -5241,13 +5326,13 @@ mod tests {
     #[test]
     fn test_tracing_generation_increments() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let gen0 = ws.tracing_generation();
         assert_eq!(gen0, 0);
 
         // Start tracing key 1 → generation 1
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::StartTracing));
         assert_eq!(ws.tracing_generation(), 1);
 
         let cell = ws
@@ -5255,11 +5340,11 @@ mod tests {
                 GreenRefPin::with(&gk(1), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
             )
             .unwrap();
-        assert_eq!(cell.tracing_generation.get(), 1);
+        assert_eq!(cell.tracing_generation.load(Ordering::Relaxed), 1);
 
         // Start tracing key 2 → generation 2
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::StartTracing));
         assert_eq!(ws.tracing_generation(), 2);
 
         let cell = ws
@@ -5267,7 +5352,7 @@ mod tests {
                 GreenRefPin::with(&gk(2), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
             )
             .unwrap();
-        assert_eq!(cell.tracing_generation.get(), 2);
+        assert_eq!(cell.tracing_generation.load(Ordering::Relaxed), 2);
     }
 
     /// Slot 66 fires only for a cell whose `JC_TRACING` outlived the session
@@ -5285,7 +5370,7 @@ mod tests {
     #[test]
     fn stale_tracing_generation_is_counted_apart_from_a_live_trace() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key_a = GreenKey::new(vec![0xA]);
 
         // Cell A is marked as being traced under the current generation.
@@ -5294,7 +5379,7 @@ mod tests {
             .expect("mark_as_being_traced_for_key installs it");
         assert!(cell.is_tracing(), "fixture: A carries JC_TRACING");
         assert_eq!(
-            cell.tracing_generation.get(),
+            cell.tracing_generation.load(Ordering::Relaxed),
             ws.tracing_generation(),
             "fixture: A's generation is the live one, so it is NOT stale yet"
         );
@@ -5317,16 +5402,13 @@ mod tests {
 
         // Starting a trace on another key supersedes A's session without
         // clearing A's flag: only start_tracing_cell increments the generation.
-        assert!(matches!(maybe_compile(&mut ws, 0xB), HotResult::NotHot));
-        assert!(matches!(
-            maybe_compile(&mut ws, 0xB),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, 0xB), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 0xB), HotResult::StartTracing));
         let cell = GreenRefPin::with(&key_a, |__p, __l| ws.get_cell_for_key(__p, __l))
             .expect("A is still installed");
         assert!(cell.is_tracing(), "fixture: A's flag was never cleared");
         assert!(
-            cell.tracing_generation.get() < ws.tracing_generation(),
+            cell.tracing_generation.load(Ordering::Relaxed) < ws.tracing_generation(),
             "fixture: A's session has been superseded"
         );
 
@@ -5345,7 +5427,7 @@ mod tests {
     #[test]
     fn a_typed_clear_reaches_the_cell_a_typed_mark_wrote() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![100, 200]);
         let hash = key.get_uhash();
 
@@ -5391,7 +5473,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&[], &[]);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell.flags.set(cell.flags.get() | (JcFlags::JC_TRACING));
+        cell.flags.insert(JcFlags::JC_TRACING);
         assert!(!cell.should_remove_jitcell());
 
         // A cell with DONT_TRACE_HERE but no token history is removable
@@ -5400,8 +5482,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&[], &[]);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_DONT_TRACE_HERE));
+        cell.flags.insert(JcFlags::JC_DONT_TRACE_HERE);
         assert!(!cell.should_remove_jitcell()); // has_seen_a_procedure_token is false
 
         // warmstate.py — a `JC_DONT_TRACE_HERE` cell that HAD a
@@ -5415,8 +5496,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&[], &[]);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_DONT_TRACE_HERE));
+        cell.flags.insert(JcFlags::JC_DONT_TRACE_HERE);
         {
             let token = Arc::new(JitCellToken::new(42));
             cell.set_procedure_token(Arc::clone(&token), false);
@@ -5444,34 +5524,33 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&[], &[]);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell.flags
-            .set(cell.flags.get() | (JcFlags::JC_FORCE_FINISH));
+        cell.flags.insert(JcFlags::JC_FORCE_FINISH);
         assert!(!cell.should_remove_jitcell());
     }
 
     #[test]
     fn test_gc_cells() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
 
         // Create some cells in various states
         // Key 1: compiled (should NOT be removed)
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 1), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 1), HotResult::StartTracing));
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(1), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, 1, token);
+        attach_alive(&ws, 1, token);
 
         // Key 2: tracing (should NOT be removed)
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 2), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 2), HotResult::StartTracing));
 
         // Key 3: aborted without dont_trace → NotHot, removable
-        assert!(matches!(maybe_compile(&mut ws, 3), HotResult::NotHot));
-        assert!(matches!(maybe_compile(&mut ws, 3), HotResult::StartTracing));
+        assert!(matches!(maybe_compile(&ws, 3), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, 3), HotResult::StartTracing));
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(3), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
@@ -5505,21 +5584,18 @@ mod tests {
     fn test_invalidated_cell_allows_recompilation() {
         let _test_gil = crate::test_gil();
         // After invalidation, transitioning back to NotHot allows recompilation.
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xD4;
 
         // Compile
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::StartTracing));
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
+        attach_alive(&ws, key, token);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5547,7 +5623,7 @@ mod tests {
             BaseJitCellState::NotHot,
         );
         let token2 = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token2);
+        attach_alive(&ws, key, token2);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5555,10 +5631,7 @@ mod tests {
             ),
             BaseJitCellState::Compiled
         );
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::RunCompiled
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::RunCompiled));
     }
 
     #[test]
@@ -5583,32 +5656,25 @@ mod tests {
     #[test]
     fn test_quasiimmut_dependency_lifecycle() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xF00D;
-        let qmut = 0xBEEF;
 
         // Compile a loop
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::StartTracing));
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
+        attach_alive(&ws, key, token);
 
         // Register quasi-immutable dependency
-        ws.register_quasiimmut_dependency(
-            qmut,
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
+        let cell_key =
+            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
 
         // Invalidate
-        let invalidated = ws.invalidate_quasiimmut(qmut);
-        assert_eq!(invalidated, 1);
+        invalidate_token_of(&ws, cell_key);
 
         // Loop should now be invalidated state
         assert_eq!(
@@ -5623,27 +5689,21 @@ mod tests {
     #[test]
     fn test_quasiimmut_invalidated_cell_rearms_hot_counter() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xD00D;
-        let qmut = 0xFA11;
 
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::StartTracing));
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
-        ws.register_quasiimmut_dependency(
-            qmut,
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
+        attach_alive(&ws, key, token);
+        let cell_key =
+            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
 
-        assert_eq!(ws.invalidate_quasiimmut(qmut), 1);
+        invalidate_token_of(&ws, cell_key);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5654,7 +5714,7 @@ mod tests {
 
         // warmstate.py:483-500: the next entry removes the invalidated
         // token cell and resets the counter; following entries count fresh.
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
         assert!(
             ws.get_cell(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5662,11 +5722,8 @@ mod tests {
             )
             .is_none()
         );
-        assert!(matches!(maybe_compile(&mut ws, key), HotResult::NotHot));
-        assert!(matches!(
-            maybe_compile(&mut ws, key),
-            HotResult::StartTracing
-        ));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::NotHot));
+        assert!(matches!(maybe_compile(&ws, key), HotResult::StartTracing));
     }
 
     #[test]
@@ -5686,33 +5743,30 @@ mod tests {
     #[test]
     fn back_edge_step_rearms_after_quasiimmut_invalidation() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = 0xD00E;
-        let qmut = 0xFA12;
 
         assert!(!matches!(
-            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            back_edge_step_for_key(&ws, &gk(key as i64)),
             HotResult::StartTracing
         ));
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            back_edge_step_for_key(&ws, &gk(key as i64)),
             HotResult::StartTracing
         ));
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
-            force_start_for_key(&mut ws, __p, __l)
+            force_start_for_key(&ws, __p, __l)
         });
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
-        ws.register_quasiimmut_dependency(
-            qmut,
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
+        attach_alive(&ws, key, token);
+        let cell_key =
+            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
 
-        assert_eq!(ws.invalidate_quasiimmut(qmut), 1);
+        invalidate_token_of(&ws, cell_key);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5722,7 +5776,7 @@ mod tests {
         );
 
         assert!(!matches!(
-            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            back_edge_step_for_key(&ws, &gk(key as i64)),
             HotResult::StartTracing
         ));
         assert!(
@@ -5733,11 +5787,11 @@ mod tests {
             .is_none()
         );
         assert!(!matches!(
-            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            back_edge_step_for_key(&ws, &gk(key as i64)),
             HotResult::StartTracing
         ));
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &gk(key as i64)),
+            back_edge_step_for_key(&ws, &gk(key as i64)),
             HotResult::StartTracing
         ));
     }
@@ -5745,10 +5799,9 @@ mod tests {
     #[test]
     fn test_function_entry_rearms_after_quasiimmut_invalidation() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(2);
         let key = 0xD00F;
-        let qmut = 0xFA13;
 
         assert!(!ws.should_trace_function_entry(
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell")
@@ -5757,20 +5810,18 @@ mod tests {
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell")
         ));
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
-            force_start_for_key(&mut ws, __p, __l)
+            force_start_for_key(&ws, __p, __l)
         });
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
-        ws.register_quasiimmut_dependency(
-            qmut,
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
+        attach_alive(&ws, key, token);
+        let cell_key =
+            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
 
-        assert_eq!(ws.invalidate_quasiimmut(qmut), 1);
+        invalidate_token_of(&ws, cell_key);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5803,10 +5854,9 @@ mod tests {
     #[test]
     fn function_entry_cleans_up_a_dead_token() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(2);
         let key = 0xD010;
-        let qmut = 0xFA14;
 
         assert!(!ws.should_trace_function_entry(
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell")
@@ -5815,20 +5865,18 @@ mod tests {
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell")
         ));
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
-            force_start_for_key(&mut ws, __p, __l)
+            force_start_for_key(&ws, __p, __l)
         });
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED);
-        attach_alive(&mut ws, key, token);
-        ws.register_quasiimmut_dependency(
-            qmut,
-            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
-        );
+        attach_alive(&ws, key, token);
+        let cell_key =
+            GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
 
-        assert_eq!(ws.invalidate_quasiimmut(qmut), 1);
+        invalidate_token_of(&ws, cell_key);
         assert_eq!(
             ws.get_cell_state(
                 GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l))
@@ -5863,7 +5911,7 @@ mod tests {
     #[test]
     fn function_entry_step_answers_the_whole_door_from_one_walk() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(2);
         let key = 0xD011;
         let miss = ResolvedJitCell::miss(gk(key as i64).get_uhash());
@@ -5879,14 +5927,14 @@ mod tests {
         ));
 
         GreenRefPin::with(&gk(key as i64), |__p, __l| {
-            force_start_for_key(&mut ws, __p, __l)
+            force_start_for_key(&ws, __p, __l)
         });
         end_tracing_key(
             &ws,
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell"),
         );
         let token = token_with_compiled_code();
-        attach_alive(&mut ws, key, token);
+        attach_alive(&ws, key, token);
         let cell_key =
             GreenRefPin::with(&gk(key as i64), |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
 
@@ -5905,12 +5953,12 @@ mod tests {
     #[test]
     fn function_entry_step_ticks_a_sibling_while_another_cell_is_tracing() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_function_threshold(1);
         let tracing_key = 0xD011;
         let sibling = 0xD012;
         assert!(matches!(
-            maybe_compile(&mut ws, tracing_key),
+            maybe_compile(&ws, tracing_key),
             HotResult::StartTracing
         ));
         assert!(
@@ -5943,7 +5991,7 @@ mod tests {
     #[test]
     fn function_entry_miss_does_not_run_a_foreign_cells_token() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         ws.set_function_threshold(2);
         let head = GreenKey::new(vec![2100, 2200]);
         let miss = GreenKey::new(vec![2300, colliding_last_green(&head, 2300)]);
@@ -5957,7 +6005,7 @@ mod tests {
 
         GreenRefPin::with(&head, |__p, __l| ws.ensure_cell_for_key(__p, __l));
         let token = token_with_compiled_code();
-        attach_alive_for_key(&mut ws, &head, token);
+        attach_alive_for_key(&ws, &head, token);
 
         let old_key = ws.resolve_cell_key_with_greenargs(hash, &miss.values, &miss.types);
         assert_eq!(
@@ -6002,7 +6050,7 @@ mod tests {
     #[test]
     fn back_edge_miss_does_not_inherit_a_tracing_occupants_flag() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         let occupant = GreenKey::new(vec![2100, 2200]);
         let miss = GreenKey::new(vec![2300, colliding_last_green(&occupant, 2300)]);
         let hash = occupant.get_uhash();
@@ -6054,7 +6102,7 @@ mod tests {
             (head, miss, hash)
         }
 
-        fn tick_miss_twice(ws: &mut WarmEnterState, hash: u64, miss: &GreenKey) {
+        fn tick_miss_twice(ws: &WarmEnterState, hash: u64, miss: &GreenKey) {
             let resolved = ws.resolve_jit_cell(hash, &miss.values, &miss.types);
             assert!(
                 resolved.cell.is_none(),
@@ -6073,11 +6121,11 @@ mod tests {
         }
 
         {
-            let mut ws = WarmEnterState::new(2);
+            let ws = WarmEnterState::new(2);
             let (head, miss, hash) = colliding();
             GreenRefPin::with(&head, |__p, __l| ws.ensure_cell_for_key(__p, __l));
-            attach_alive_for_key(&mut ws, &head, token_with_compiled_code());
-            tick_miss_twice(&mut ws, hash, &miss);
+            attach_alive_for_key(&ws, &head, token_with_compiled_code());
+            tick_miss_twice(&ws, hash, &miss);
             assert!(
                 GreenRefPin::with(&head, |__p, __l| ws.get_procedure_token_for_key(__p, __l))
                     .is_some(),
@@ -6086,19 +6134,19 @@ mod tests {
         }
 
         {
-            let mut ws = WarmEnterState::new(2);
+            let ws = WarmEnterState::new(2);
             let (head, miss, hash) = colliding();
-            GreenRefPin::with(&head, |__p, __l| force_start_for_key(&mut ws, __p, __l));
+            GreenRefPin::with(&head, |__p, __l| force_start_for_key(&ws, __p, __l));
             assert!(
                 GreenRefPin::with(&head, |__p, __l| ws.get_cell_for_key(__p, __l))
                     .is_some_and(|c| c.is_tracing()),
                 "fixture: the occupant carries JC_TRACING"
             );
-            tick_miss_twice(&mut ws, hash, &miss);
+            tick_miss_twice(&ws, hash, &miss);
         }
 
         {
-            let mut ws = WarmEnterState::new(2);
+            let ws = WarmEnterState::new(2);
             let (head, miss, hash) = colliding();
             let token = Arc::new(JitCellToken::new(0xbe11));
             GreenRefPin::with(&head, |__p, __l| {
@@ -6110,7 +6158,7 @@ mod tests {
                     .is_some_and(|c| c.flags.get().contains(JcFlags::JC_TEMPORARY)),
                 "fixture: the occupant carries JC_TEMPORARY"
             );
-            tick_miss_twice(&mut ws, hash, &miss);
+            tick_miss_twice(&ws, hash, &miss);
         }
     }
 
@@ -6119,11 +6167,11 @@ mod tests {
     #[test]
     fn function_entry_does_not_tick_a_compiled_not_runnable_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(2);
         let key = GreenKey::new(vec![0xC0, 0xDE]);
         let token = token_with_compiled_code();
-        attach_alive_for_key(&mut ws, &key, Arc::clone(&token));
+        attach_alive_for_key(&ws, &key, Arc::clone(&token));
 
         for _ in 0..50 {
             assert!(!GreenRefPin::with(&key, |__p, __l| ws
@@ -6137,11 +6185,11 @@ mod tests {
             "the compiled cell still holds its token",
         );
 
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(2);
         let key = gk(0xC0DE);
         let token = token_with_compiled_code();
-        attach_alive_for_key(&mut ws, &key, token);
+        attach_alive_for_key(&ws, &key, token);
         let cell_key = GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l)).expect("cell");
         for _ in 0..50 {
             assert!(matches!(
@@ -6156,7 +6204,7 @@ mod tests {
     #[test]
     fn zero_increment_returns_not_hot_without_ticking() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = gk(0xA11);
         assert!(matches!(
             GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_decision_with_key(
@@ -6187,9 +6235,9 @@ mod tests {
             HotResult::StartTracing
         ));
 
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let compiled = gk(0xA12);
-        attach_alive_for_key(&mut ws, &compiled, JitCellToken::new(1));
+        attach_alive_for_key(&ws, &compiled, JitCellToken::new(1));
         ws.set_threshold(0);
         assert!(matches!(
             GreenRefPin::with(&compiled, |__p, __l| ws.maybe_compile_decision_with_key(
@@ -6200,14 +6248,14 @@ mod tests {
             HotResult::NotHot
         ));
 
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(0);
         assert!(matches!(
             ws.function_entry_step(ResolvedJitCell::miss(gk(0xA12).get_uhash()), None, &[],),
             FunctionEntryStep::NotHot
         ));
 
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let aborted = GreenKey::new(vec![0xA13]);
         assert!(matches!(
             GreenRefPin::with(&aborted, |__p, __l| ws.maybe_compile_with_key(__p, __l)),
@@ -6241,13 +6289,13 @@ mod tests {
     #[test]
     fn tracing_and_compiled_is_already_tracing() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![0xA21, 0xA22]);
         let token = token_with_compiled_code();
-        attach_alive_for_key(&mut ws, &key, token);
+        attach_alive_for_key(&ws, &key, token);
         let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
             .expect("compiled cell");
-        cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
+        cell.flags.insert(JcFlags::JC_TRACING);
         let cell_key = GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("compiled cell key");
 
@@ -6260,7 +6308,7 @@ mod tests {
             HotResult::AlreadyTracing
         ));
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &key),
+            back_edge_step_for_key(&ws, &key),
             HotResult::AlreadyTracing
         ));
         assert!(matches!(
@@ -6278,7 +6326,7 @@ mod tests {
     #[test]
     fn temporary_dont_trace_here_counts_toward_start() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![0x7E, 0x11]);
         let token = Arc::new(JitCellToken::new(0x7e11));
         GreenRefPin::with(&key, |__p, __l| {
@@ -6310,7 +6358,7 @@ mod tests {
             HotResult::StartTracing
         ));
 
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         ws.set_function_threshold(2);
         let key = GreenKey::new(vec![0x7E, 0x12]);
         let token = Arc::new(JitCellToken::new(0x7e12));
@@ -6332,7 +6380,7 @@ mod tests {
     #[test]
     fn tokenless_aborted_cell_function_entry_runs_cleanup_chain() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![0xC1, 0xEA]);
         assert!(matches!(
             GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l)),
@@ -6358,7 +6406,7 @@ mod tests {
     #[test]
     fn function_entry_step_tracing_temporary_cell_does_not_tick() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_function_threshold(1);
         let key = GreenKey::new(vec![0xD0C3]);
         let tmp_token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
@@ -6370,9 +6418,9 @@ mod tests {
         let cell_key = GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("tmp callback installed a cell");
         {
-            let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key_mut(__p, __l))
+            let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
                 .expect("tmp callback installed a cell");
-            cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
+            cell.flags.insert(JcFlags::JC_TRACING);
         }
         assert!(ws.get_cell(cell_key).is_some_and(|cell| {
             cell.flags.get().contains(JcFlags::JC_TEMPORARY) && cell.is_tracing()
@@ -6400,15 +6448,15 @@ mod tests {
     #[test]
     fn should_trace_function_entry_for_key_does_not_read_token_while_cell_is_tracing() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_function_threshold(1);
         let key = GreenKey::new(vec![0xD0, 0xC8]);
         let token = token_with_compiled_code();
-        attach_alive_for_key(&mut ws, &key, token);
+        attach_alive_for_key(&ws, &key, token);
         {
-            let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key_mut(__p, __l))
+            let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
                 .expect("attach_alive_for_key installed a cell");
-            cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
+            cell.flags.insert(JcFlags::JC_TRACING);
         }
         assert!(
             GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l)).is_some_and(
@@ -6435,7 +6483,7 @@ mod tests {
     #[test]
     fn should_trace_function_entry_for_key_tracing_temporary_cell_does_not_tick() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_function_threshold(1);
         let key = GreenKey::new(vec![0xD0, 0xC9]);
         let tmp_token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
@@ -6445,9 +6493,9 @@ mod tests {
         })
         .expect("tmp callback token");
         {
-            let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key_mut(__p, __l))
+            let cell = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
                 .expect("tmp callback installed a cell");
-            cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
+            cell.flags.insert(JcFlags::JC_TRACING);
         }
         assert!(
             GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l)).is_some_and(
@@ -6472,7 +6520,7 @@ mod tests {
     #[test]
     fn a_temporary_cell_with_a_dead_token_ticks_without_reading_it() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_function_threshold(1);
         let key = GreenKey::new(vec![0x70, 0xCE]);
         GreenRefPin::with(&key, |__p, __l| ws.ensure_cell_for_key(__p, __l));
@@ -6483,8 +6531,7 @@ mod tests {
             token.set_compiled(Box::new(()));
             let cell = ws.cell_by_key(cell_key).expect("installed cell");
             cell.set_procedure_token(token, true);
-            cell.flags
-                .set(cell.flags.get() | JcFlags::JC_DONT_TRACE_HERE);
+            cell.flags.insert(JcFlags::JC_DONT_TRACE_HERE);
         }
         assert!(ws.cell_by_key(cell_key).is_some_and(|cell| {
             cell.has_seen_a_procedure_token()
@@ -6510,7 +6557,7 @@ mod tests {
     #[test]
     fn a_tracing_cell_with_a_dead_token_returns_without_reading_it() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_function_threshold(1);
         let key = GreenKey::new(vec![0x71, 0xCE]);
         GreenRefPin::with(&key, |__p, __l| ws.ensure_cell_for_key(__p, __l));
@@ -6522,7 +6569,7 @@ mod tests {
             let cell = ws.cell_by_key(cell_key).expect("installed cell");
             cell.set_procedure_token(token, false);
             cell.flags
-                .set(cell.flags.get() | JcFlags::JC_TRACING | JcFlags::JC_DONT_TRACE_HERE);
+                .insert(JcFlags::JC_TRACING | JcFlags::JC_DONT_TRACE_HERE);
         }
         assert!(ws.cell_by_key(cell_key).is_some_and(|cell| {
             cell.has_seen_a_procedure_token()
@@ -6557,7 +6604,7 @@ mod tests {
     #[test]
     fn test_set_param_roundtrip() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         for name in WarmEnterState::param_names() {
             for value in [0, 1] {
                 ws.set_param(name, value);
@@ -6683,7 +6730,7 @@ mod tests {
         );
 
         {
-            let mut ws = WarmEnterState::new(3);
+            let ws = WarmEnterState::new(3);
             GreenRefPin::with(&key, |__p, __l| ws.ensure_cell_for_key(__p, __l));
 
             let retained = RETAIN_LOG.lock().clone();
@@ -6731,7 +6778,7 @@ mod tests {
                 MOVED_REF_GREEN,
                 "current_greens reads the same forwarded gN as comparekey"
             );
-            let cell_key = cell.cell_key.get().expect("installed cell has a key");
+            let cell_key = cell.cell_key().expect("installed cell has a key");
             let types = [
                 GreenType::Int,
                 GreenType::Int,
@@ -6764,7 +6811,7 @@ mod tests {
     #[test]
     fn ensure_and_lookup_chain_with_key_round_trips() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![42, 100]);
 
         assert!(
@@ -6789,7 +6836,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let key = GreenKey::new(vec![7, 11]);
 
-        let mut typed = WarmEnterState::new(100);
+        let typed = WarmEnterState::new(100);
         GreenRefPin::with(&key, |__p, __l| {
             typed.disable_noninlinable_function_for_key(__p, __l)
         });
@@ -6806,7 +6853,7 @@ mod tests {
             "typed form must store the greens it was called with"
         );
 
-        let mut hashed = WarmEnterState::new(100);
+        let hashed = WarmEnterState::new(100);
         GreenRefPin::with(&key, |__p, __l| hashed.ensure_cell_for_key(__p, __l));
         hashed.disable_noninlinable_function(key.get_uhash());
         let hashed_cell = hashed
@@ -6826,7 +6873,7 @@ mod tests {
     #[should_panic(expected = "disable_noninlinable_function names an installed cell")]
     fn hash_form_disable_on_a_missing_key_panics() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![7, 11]);
         ws.disable_noninlinable_function(key.get_uhash());
     }
@@ -6835,7 +6882,7 @@ mod tests {
     #[should_panic(expected = "mark_force_finish_tracing names an installed cell")]
     fn hash_form_mark_force_finish_on_a_missing_key_panics() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![7, 11]);
         ws.mark_force_finish_tracing(key.get_uhash());
     }
@@ -6853,7 +6900,7 @@ mod tests {
     #[test]
     fn lookup_chain_with_key_resolves_hash_collisions_via_comparekey() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key_head_after_chain = GreenKey::new(vec![1, 2]);
         let key_chained = GreenKey::new(vec![3, 4]);
         let bucket = key_head_after_chain.get_uhash();
@@ -6870,13 +6917,11 @@ mod tests {
                 GreenKey::from_greenargs(&key_head_after_chain.values, &key_head_after_chain.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell_first
-            .flags
-            .set(cell_first.flags.get() | (JcFlags::JC_TRACING));
+        cell_first.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(cell_first));
         // Second install — keep predicate doesn't matter for this one,
         // it lands as `keep` and the prior head folds in front, so the
-        // resulting chain shape is head=cell_first, *head.next.borrow_mut() = cell_for_key_chained.
+        // resulting chain shape is head=cell_first, head.next = cell_for_key_chained.
         // Wait — install_new_cell folds the EXISTING chain in front of
         // `keep`. So after the second install: head=cell_first (the
         // existing one, since !should_remove), head.next=cell_chained.
@@ -6891,7 +6936,7 @@ mod tests {
             .lookup_chain(bucket)
             .expect("bucket head exists after install");
         assert_eq!(&head.greens[..], &key_head_after_chain.values[..]);
-        let next = head.next.borrow().clone().expect("chain has a second cell");
+        let next = head.next.get().expect("chain has a second cell");
         assert_eq!(&next.greens[..], &key_chained.values[..]);
 
         // Fast path: lookup_chain_with_key(key_head_after_chain) finds
@@ -6910,7 +6955,7 @@ mod tests {
     #[test]
     fn unique_hash_candidate_still_compares_greens() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         // Closed-form `get_uhash` collision: Int greens `[1, 0]` and
         // `[2, 13080698639]` fold to the same u64.
         let key_hit = GreenKey::new(vec![1, 0]);
@@ -6923,7 +6968,7 @@ mod tests {
         );
         GreenRefPin::with(&key_hit, |__p, __l| ws.ensure_cell_for_key(__p, __l));
         attach_alive_for_key(
-            &mut ws,
+            &ws,
             &key_hit,
             JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED),
         );
@@ -6931,7 +6976,7 @@ mod tests {
             ws.lookup_chain(hash)
                 .expect("installed")
                 .next
-                .borrow()
+                .get()
                 .is_none(),
             "test needs a unique occupant"
         );
@@ -6979,7 +7024,7 @@ mod tests {
         // count==0 typed lookup: `hash` is a minted cell key sitting in
         // another bucket. `cell_named_by_hash` would return that cell;
         // `get_jitcell` walks this hash's chain and misses.
-        let mut minted_ws = WarmEnterState::new(100);
+        let minted_ws = WarmEnterState::new(100);
         let parked = GreenKey::new(vec![7100, 7200]);
         let parked_bucket = parked.get_uhash();
         let squatter = GreenKey::new(vec![7300, colliding_last_green(&parked, 7300)]);
@@ -7023,7 +7068,7 @@ mod tests {
     #[test]
     fn door_cell_carries_the_resolved_token() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key_hit = GreenKey::new(vec![1, 0]);
         let key_miss = GreenKey::new(vec![2, 13080698639]);
         let hash = key_hit.get_uhash();
@@ -7034,7 +7079,7 @@ mod tests {
         );
         GreenRefPin::with(&key_hit, |__p, __l| ws.ensure_cell_for_key(__p, __l));
         attach_alive_for_key(
-            &mut ws,
+            &ws,
             &key_hit,
             JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED),
         );
@@ -7042,7 +7087,7 @@ mod tests {
             ws.lookup_chain(hash)
                 .expect("installed")
                 .next
-                .borrow()
+                .get()
                 .is_none(),
             "test needs a unique occupant"
         );
@@ -7063,7 +7108,7 @@ mod tests {
             "comparekey miss with the same hash is Occupied"
         );
 
-        let mut ws_tmp = WarmEnterState::new(100);
+        let ws_tmp = WarmEnterState::new(100);
         let key_tmp = GreenKey::new(vec![0x7E, 0x11]);
         let token_tmp = Arc::new(JitCellToken::new(0x7e11));
         GreenRefPin::with(&key_tmp, |__p, __l| {
@@ -7086,10 +7131,10 @@ mod tests {
             "a temporary cell ticks; it is not entered"
         );
 
-        let mut ws_inv = WarmEnterState::new(100);
+        let ws_inv = WarmEnterState::new(100);
         let key_inv = GreenKey::new(vec![0x3, 0x4]);
         let token_inv = attach_alive_for_key(
-            &mut ws_inv,
+            &ws_inv,
             &key_inv,
             JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED),
         );
@@ -7104,7 +7149,7 @@ mod tests {
             "an invalidated token is Occupied"
         );
 
-        let mut ws_dead = WarmEnterState::new(100);
+        let ws_dead = WarmEnterState::new(100);
         let key_dead = GreenKey::new(vec![0x70, 0xCE]);
         GreenRefPin::with(&key_dead, |__p, __l| ws_dead.ensure_cell_for_key(__p, __l));
         {
@@ -7137,7 +7182,7 @@ mod tests {
     #[test]
     fn door_cell_tracing_comparekey_miss_is_occupied() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key_hit = GreenKey::new(vec![1, 0]);
         let key_miss = GreenKey::new(vec![2, 13080698639]);
         let hash = key_hit.get_uhash();
@@ -7148,8 +7193,8 @@ mod tests {
         );
         GreenRefPin::with(&key_hit, |__p, __l| ws.ensure_cell_for_key(__p, __l));
         let cell = ws.lookup_chain(hash).expect("installed");
-        assert!(cell.next.borrow().is_none(), "test needs a unique occupant");
-        cell.flags.set(cell.flags.get() | JcFlags::JC_TRACING);
+        assert!(cell.next.get().is_none(), "test needs a unique occupant");
+        cell.flags.insert(JcFlags::JC_TRACING);
         let hit = (key_hit.values.as_slice(), key_hit.types.as_slice());
         let miss = (key_miss.values.as_slice(), key_miss.types.as_slice());
         assert!(
@@ -7167,25 +7212,21 @@ mod tests {
     /// TRACING.  The typed-key lifecycle mutators must walk past the decoy
     /// head and touch only `target`'s cell.
     fn chain_decoy_then_target(target: &GreenKey, decoy: &GreenKey) -> WarmEnterState {
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let bucket = target.get_uhash();
         let decoy_cell = {
             let _zbh_pin = GreenRefPin::pin_slices(&decoy.values, &decoy.types);
             let mut _zbh_live = GreenKey::from_greenargs(&decoy.values, &decoy.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        decoy_cell
-            .flags
-            .set(decoy_cell.flags.get() | (JcFlags::JC_TRACING));
+        decoy_cell.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(decoy_cell));
         let target_cell = {
             let _zbh_pin = GreenRefPin::pin_slices(&target.values, &target.types);
             let mut _zbh_live = GreenKey::from_greenargs(&target.values, &target.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        target_cell
-            .flags
-            .set(target_cell.flags.get() | (JcFlags::JC_TRACING));
+        target_cell.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(target_cell));
         ws
     }
@@ -7219,7 +7260,7 @@ mod tests {
     #[test]
     fn get_assembler_token_with_key_caches_token_per_typed_key() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![10, 20]);
         let token = std::sync::Arc::new(JitCellToken::new(0xa55e_b1ed_u64 as i64));
 
@@ -7268,7 +7309,7 @@ mod tests {
     #[should_panic(expected = "attach_procedure_to_interp names an installed cell")]
     fn attach_procedure_to_interp_expects_an_installed_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let _ = ws.attach_procedure_to_interp(0xDEAD, JitCellToken::new(1));
     }
 
@@ -7276,7 +7317,7 @@ mod tests {
     #[should_panic(expected = "get_assembler_token names an installed cell")]
     fn get_assembler_token_expects_an_installed_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let _ = ws.get_assembler_token::<(), _>(0xDEAD, |_memmgr| {
             Ok(std::sync::Arc::new(JitCellToken::new(1)))
         });
@@ -7292,7 +7333,7 @@ mod tests {
     #[test]
     fn temporary_noninlinable_function_entry_traces_its_typed_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         ws.set_function_threshold(1);
         let key = GreenKey::new(vec![30, 40]);
         let bucket = key.get_uhash();
@@ -7318,7 +7359,7 @@ mod tests {
         let typed = GreenRefPin::with(&key, |__p, __l| ws.lookup_chain_with_key(__p, __l))
             .expect("typed callee cell");
         assert_eq!(
-            typed.cell_key.get(),
+            typed.cell_key(),
             Some(bucket),
             "one green key, one cell key"
         );
@@ -7332,7 +7373,7 @@ mod tests {
             "JC_TEMPORARY counts normally despite DONT_TRACE_HERE"
         );
         assert!(matches!(
-            GreenRefPin::with(&key, |__p, __l| force_start_for_key(&mut ws, __p, __l)),
+            GreenRefPin::with(&key, |__p, __l| force_start_for_key(&ws, __p, __l)),
             HotResult::StartTracing
         ));
 
@@ -7355,7 +7396,7 @@ mod tests {
     #[test]
     fn get_assembler_token_with_key_disambiguates_hash_collisions() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
 
         // Build a GreenKey pair guaranteed to collide on hash via the
         // existing collision fixture (install_new_cell uses bucket-by-hash).
@@ -7414,7 +7455,7 @@ mod tests {
     #[test]
     fn a_hash_write_and_a_typed_read_of_one_key_use_one_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![7, 9]);
         assert_eq!(ws.get_stats().num_cells, 0);
         assert!(ws.get_cell(key.get_uhash()).is_none());
@@ -7435,7 +7476,7 @@ mod tests {
             "hash form on an installed cell sets DONT_TRACE_HERE",
         );
 
-        let mut typed = WarmEnterState::new(3);
+        let typed = WarmEnterState::new(3);
         let key2 = GreenKey::new(vec![7, 9]);
         GreenRefPin::with(&key2, |__p, __l| {
             typed.disable_noninlinable_function_for_key(__p, __l)
@@ -7454,7 +7495,7 @@ mod tests {
     ///
     /// `WarmEnterState::new(3)` needs three ticks; the first two answer
     /// `NotHot` from the counter alone and reach no veto position.
-    fn tick_to_threshold(ws: &mut WarmEnterState, key: &GreenKey) -> HotResult {
+    fn tick_to_threshold(ws: &WarmEnterState, key: &GreenKey) -> HotResult {
         GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l));
         GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l));
         GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l))
@@ -7472,12 +7513,12 @@ mod tests {
         fn refuse(_args: &[Value]) -> bool {
             false
         }
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         ws.set_confirm_enter_jit(Some(refuse));
         let key = GreenKey::new(vec![11, 13]);
 
         assert!(
-            matches!(tick_to_threshold(&mut ws, &key), HotResult::NotHot),
+            matches!(tick_to_threshold(&ws, &key), HotResult::NotHot),
             "the threshold tick reaches the veto, and a refusal is `return` \
              upstream — the caller keeps interpreting",
         );
@@ -7502,7 +7543,7 @@ mod tests {
             false
         }
 
-        let mut ws = WarmEnterState::new(1);
+        let ws = WarmEnterState::new(1);
         ws.set_confirm_enter_jit(Some(refuse));
         let key = GreenKey::new(vec![41, 43]);
 
@@ -7522,9 +7563,9 @@ mod tests {
         fn refuse(_args: &[Value]) -> bool {
             false
         }
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![21, 23]);
-        let _token = attach_alive_for_key(&mut ws, &key, JitCellToken::new(1));
+        let _token = attach_alive_for_key(&ws, &key, JitCellToken::new(1));
         assert!(
             matches!(
                 GreenRefPin::with(&key, |__p, __l| ws.maybe_compile_with_key(__p, __l)),
@@ -7544,7 +7585,7 @@ mod tests {
         );
         assert!(
             matches!(
-                GreenRefPin::with(&key, |__p, __l| force_start_for_key(&mut ws, __p, __l)),
+                GreenRefPin::with(&key, |__p, __l| force_start_for_key(&ws, __p, __l)),
                 HotResult::StartTracing
             ),
             "force_start_tracing is bound_reached steps 4-5; a compiled cell \
@@ -7565,14 +7606,14 @@ mod tests {
         }
 
         CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![22, 24]);
         let hash = key.get_uhash();
-        let _token = attach_alive_for_key(&mut ws, &key, JitCellToken::new(1));
+        let _token = attach_alive_for_key(&ws, &key, JitCellToken::new(1));
         ws.set_confirm_enter_jit(Some(allow));
 
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &key),
+            back_edge_step_for_key(&ws, &key),
             HotResult::RunCompiled
         ));
         let cell = ws.cell_by_key(hash);
@@ -7603,11 +7644,11 @@ mod tests {
         }
 
         CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![0xF1, 0xA1]);
         let mut token = JitCellToken::new(1);
         token.outermost_jitdriver_index = Some(99);
-        let token = attach_alive_for_key(&mut ws, &key, token);
+        let token = attach_alive_for_key(&ws, &key, token);
         assert!(
             !token.has_compiled_code(),
             "fixture: the cell holds a token with no compiled blob"
@@ -7637,9 +7678,9 @@ mod tests {
     #[test]
     fn back_edge_step_returns_the_token_the_decision_read() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![0xF2, 0xA2]);
-        let token = attach_alive_for_key(&mut ws, &key, JitCellToken::new(2));
+        let token = attach_alive_for_key(&ws, &key, JitCellToken::new(2));
         let resolved = ws.resolve_jit_cell(key.get_uhash(), &key.values, &key.types);
         let (result, _, procedure_token) = ws.back_edge_step(resolved, None, &[]);
         assert!(matches!(result, HotResult::RunCompiled));
@@ -7662,9 +7703,9 @@ mod tests {
         }
 
         CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![0xC0, 0xDE]);
-        attach_alive_for_key(&mut ws, &key, JitCellToken::new(1));
+        attach_alive_for_key(&ws, &key, JitCellToken::new(1));
         ws.set_confirm_enter_jit(Some(allow));
         assert!(!GreenRefPin::with(&key, |__p, __l| ws
             .should_trace_function_entry_for_key(__p, __l)));
@@ -7683,10 +7724,10 @@ mod tests {
         fn refuse(_args: &[Value]) -> bool {
             false
         }
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![25, 27]);
         let token = token_with_compiled_code();
-        let _token = attach_alive_for_key(&mut ws, &key, token);
+        let _token = attach_alive_for_key(&ws, &key, token);
         let cell_key = GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("fixture installed the cell");
 
@@ -7723,23 +7764,20 @@ mod tests {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             true
         }
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         ws.set_confirm_enter_jit(Some(allow));
         let key = GreenKey::new(vec![31, 33]);
 
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &key),
+            back_edge_step_for_key(&ws, &key),
             HotResult::NotHot
         ));
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &key),
+            back_edge_step_for_key(&ws, &key),
             HotResult::NotHot
         ));
         assert!(
-            matches!(
-                back_edge_step_for_key(&mut ws, &key),
-                HotResult::StartTracing
-            ),
+            matches!(back_edge_step_for_key(&ws, &key), HotResult::StartTracing),
             "the decision alone answers, and it is not a veto position",
         );
         assert_eq!(
@@ -7753,7 +7791,7 @@ mod tests {
             "permissive confirm_enter_jit lets the prelude through"
         );
         assert!(matches!(
-            GreenRefPin::with(&key, |__p, __l| force_start_for_key(&mut ws, __p, __l)),
+            GreenRefPin::with(&key, |__p, __l| force_start_for_key(&ws, __p, __l)),
             HotResult::StartTracing
         ));
         assert_eq!(
@@ -7802,7 +7840,7 @@ mod tests {
             true
         }
 
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         ws.set_confirm_enter_jit(Some(record));
         let greens = [7i64, 0x1000, 1.5f64.to_bits() as i64];
         let types = [GreenType::Int, GreenType::Ref, GreenType::Float];
@@ -7839,7 +7877,7 @@ mod tests {
     #[test]
     fn maybe_compile_with_key_lazily_installs_on_threshold_tick() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![7, 9]);
 
         // Tick 1, 2: not hot. Cell is NOT yet installed — upstream
@@ -7898,7 +7936,7 @@ mod tests {
     #[test]
     fn whole_table_sweeps_reach_chained_cells_not_only_heads() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
 
         let key_head = GreenKey::new(vec![100, 200]);
         let key_tail = GreenKey::new(vec![300, 400]);
@@ -7911,7 +7949,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&key_head.values, &key_head.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        head.flags.set(head.flags.get() | (JcFlags::JC_TRACING));
+        head.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(head));
 
         const CHAINED_TOKEN: i64 = 0x5EED_0003;
@@ -7924,22 +7962,21 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&key_tail.values, &key_tail.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        tail.flags.set(tail.flags.get() | (JcFlags::JC_TRACING));
-        *tail.loop_token.borrow_mut() = Some(std::sync::Arc::downgrade(&chained_token));
+        tail.flags.insert(JcFlags::JC_TRACING);
+        tail.set_procedure_token(Arc::clone(&chained_token), false);
         ws.install_new_cell(bucket, Some(tail));
 
         // The token is on the chained cell, never on the head.
         let chain_head = ws.lookup_chain(bucket).expect("bucket has a head");
         assert!(
-            chain_head.loop_token.borrow().is_none(),
+            !chain_head.has_seen_a_procedure_token(),
             "fixture requires a tokenless head, or a head-only sweep would pass"
         );
         assert!(
             chain_head
                 .next
-                .borrow()
-                .clone()
-                .is_some_and(|c| c.loop_token.borrow().is_some()),
+                .get()
+                .is_some_and(|c| c.has_seen_a_procedure_token()),
             "fixture requires the token on the CHAINED cell"
         );
 
@@ -7947,25 +7984,19 @@ mod tests {
         assert!(
             chain_head
                 .next
-                .borrow()
-                .as_ref()
-                .and_then(|c| c.loop_token.borrow().as_ref().and_then(|w| w.upgrade()))
+                .get()
+                .and_then(|c| c.seen_procedure_token())
                 .is_some_and(|tok| Arc::ptr_eq(&tok, &chained_token)),
             "a token on a chained cell must be findable"
         );
 
         // 2. invalidate_all — the correctness one.
         ws.invalidate_all();
-        let chained = ws
-            .lookup_chain(bucket)
-            .and_then(|h| h.next.borrow().clone())
-            .expect("chain survives invalidate_all");
+        let head = ws.lookup_chain(bucket).expect("chain survives");
+        let chained = head.next.get().expect("chain survives invalidate_all");
         assert!(
             chained
-                .loop_token
-                .borrow()
-                .as_ref()
-                .and_then(|t| t.upgrade())
+                .seen_procedure_token()
                 .is_some_and(|t| t.is_invalidated()),
             "invalidate_all must invalidate a CHAINED cell's token — skipping \
              it leaves compiled code live under a retracted assumption"
@@ -7990,7 +8021,7 @@ mod tests {
     #[test]
     fn maybe_compile_with_key_walks_chain_for_state_under_hash_collision() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         // Same hash bucket for both keys — install_new_cell takes the
         // bucket explicitly so we don't need a real `get_uhash`
         // collision in the GreenKey values.
@@ -8006,7 +8037,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&key_a.values, &key_a.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell_a.flags.set(cell_a.flags.get() | (JcFlags::JC_TRACING));
+        cell_a.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(cell_a));
 
         // Install B at the same bucket. install_new_cell folds A in
@@ -8028,8 +8059,7 @@ mod tests {
         assert!(head.is_tracing(), "head A carries the TRACING flag");
         let chained = head
             .next
-            .borrow()
-            .clone()
+            .get()
             .expect("chained tail exists after second install");
         assert_eq!(&chained.greens[..], &key_b.values[..]);
         assert!(!chained.is_tracing(), "B is fresh");
@@ -8055,11 +8085,7 @@ mod tests {
             "head A's TRACING flag must persist across maybe_compile_with_key(&key_b)",
         );
         assert_eq!(&head_after.greens[..], &key_a.values[..]);
-        let chained_after = head_after
-            .next
-            .borrow()
-            .clone()
-            .expect("chained tail still present");
+        let chained_after = head_after.next.get().expect("chained tail still present");
         assert_eq!(&chained_after.greens[..], &key_b.values[..]);
         assert!(
             !chained_after.is_tracing(),
@@ -8072,7 +8098,7 @@ mod tests {
     #[test]
     fn one_key_through_a_hash_and_a_typed_entry_point_uses_one_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![100, 200]);
 
         assert_eq!(ws.get_stats().num_cells, 0);
@@ -8119,7 +8145,7 @@ mod tests {
     #[test]
     fn mark_as_being_traced_for_key_marks_the_keys_own_cell_not_the_bucket_head() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![300, 400]);
 
         // A hash-form writer squats the bucket with a comparator-less cell.
@@ -8147,7 +8173,7 @@ mod tests {
     #[test]
     fn get_cell_for_key_returns_the_keys_cell_not_whichever_heads_the_bucket() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![500, 600]);
 
         GreenRefPin::with(&key, |__p, __l| {
@@ -8183,7 +8209,7 @@ mod tests {
     #[test]
     fn attach_procedure_to_interp_for_key_installs_on_the_keys_own_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![700, 800]);
 
         GreenRefPin::with(&key, |__p, __l| {
@@ -8220,7 +8246,7 @@ mod tests {
     #[test]
     fn get_procedure_token_for_key_reads_the_keys_own_cell_not_the_bucket_head() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![1100, 1200]);
 
         GreenRefPin::with(&key, |__p, __l| {
@@ -8352,7 +8378,7 @@ mod tests {
     #[test]
     fn the_entry_decision_and_the_entry_execution_resolve_through_one_cell_key() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let head_key = GreenKey::new(vec![2100, 2200]);
         let chained_key = GreenKey::new(vec![2300, colliding_last_green(&head_key, 2300)]);
         let bucket = head_key.get_uhash();
@@ -8455,7 +8481,7 @@ mod tests {
     #[test]
     fn maybe_compile_decision_with_key_runs_the_colliding_cell_under_its_minted_key() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let head = GreenKey::new(vec![2100, 2200]);
         let second = GreenKey::new(vec![2300, colliding_last_green(&head, 2300)]);
         let hash = head.get_uhash();
@@ -8477,7 +8503,7 @@ mod tests {
         );
 
         let token = token_with_compiled_code();
-        attach_alive_for_key(&mut ws, &second, token);
+        attach_alive_for_key(&ws, &second, token);
         assert!(
             GreenRefPin::with(&second, |__p, __l| ws.lookup_chain_with_key(__p, __l))
                 .is_some_and(|cell| cell.is_compiled()),
@@ -8519,7 +8545,7 @@ mod tests {
     #[test]
     fn a_chained_bucket_reached_without_greens_answers_the_first_occupant() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let first = GreenKey::new(vec![3500, 3600]);
         let second = GreenKey::new(vec![3700, colliding_last_green(&first, 3700)]);
         let bucket = first.get_uhash();
@@ -8528,7 +8554,7 @@ mod tests {
         // install chains it rather than pruning it (counter.py install_new_cell's
         // `should_remove_jitcell` gate — a cold, tokenless cell is dropped).
         let token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
-        attach_alive_for_key(&mut ws, &first, token);
+        attach_alive_for_key(&ws, &first, token);
         let first_key = GreenRefPin::with(&first, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("the first key owns the cell it just installed");
         let second_key = GreenRefPin::with(&second, |__p, __l| ws.ensure_cell_key(__p, __l));
@@ -8553,7 +8579,7 @@ mod tests {
         // Which leaves the raw hash, and the raw hash names the first
         // occupant — never the minted sibling.
         assert_eq!(
-            ws.cell_by_key(bucket).and_then(|cell| cell.cell_key.get()),
+            ws.cell_by_key(bucket).and_then(|cell| cell.cell_key()),
             Some(first_key),
         );
     }
@@ -8573,7 +8599,7 @@ mod tests {
     #[test]
     fn an_ambiguous_bucket_resolved_without_greens_names_the_cell_its_key_names() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let first = GreenKey::new(vec![4100, 4200]);
         let second = GreenKey::new(vec![4300, colliding_last_green(&first, 4300)]);
         let bucket = first.get_uhash();
@@ -8584,7 +8610,7 @@ mod tests {
         // builds, because a single-candidate bucket takes the `(1, _)` arm and
         // never reaches the branch under test.
         let token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
-        attach_alive_for_key(&mut ws, &first, token);
+        attach_alive_for_key(&ws, &first, token);
         let first_key = GreenRefPin::with(&first, |__p, __l| ws.cell_key_for(__p, __l))
             .expect("the first key owns the cell it just installed");
         let _second_key = GreenRefPin::with(&second, |__p, __l| ws.ensure_cell_key(__p, __l));
@@ -8611,10 +8637,10 @@ mod tests {
             .expect("the raw hash names the bucket's original occupant");
         let cell = cell.expect("and the resolve hands that same cell back");
         assert!(
-            Rc::ptr_eq(&cell, &by_key),
+            Arc::ptr_eq(&cell, &by_key),
             "the cell noted during the walk must BE the one a walk back from              the key finds, not merely one with equal fields",
         );
-        assert_eq!(cell.cell_key.get(), Some(first_key));
+        assert_eq!(cell.cell_key(), Some(first_key));
     }
 
     /// The number of cells linked at `hash`'s table slot, counting the
@@ -8624,7 +8650,8 @@ mod tests {
         let mut cell = ws.lookup_chain(hash);
         while let Some(c) = cell {
             len += 1;
-            cell = c.next.borrow().clone();
+            // SAFETY: the walk reaches no safepoint.
+            cell = c.next.get().map(|next| unsafe { next.to_arc() });
         }
         len
     }
@@ -8654,7 +8681,7 @@ mod tests {
     #[test]
     fn three_distinct_hashes_sharing_a_truncated_index_share_one_chain() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
 
         // `_get_index` truncates, so distinct hashes can share a slot.
         let owned = keys_sharing_index(|h| ws.counter._get_index(h), 3);
@@ -8739,12 +8766,12 @@ mod tests {
     /// would instead resolve this hash to the resident's cell and read its
     /// procedure token — a compiled loop belonging to different greens.
     ///
-    /// Against a `head.next.borrow().is_none()` rule this reads `Some(resident_hash)`
+    /// Against a `head.next.get().is_none()` rule this reads `Some(resident_hash)`
     /// and `resolve_cell_key` returns the resident's key.
     #[test]
     fn a_hash_owning_no_cell_is_not_answered_with_a_slot_neighbours() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
 
         // Two hashes that share `_get_index` and therefore one table slot.
         let pair = keys_sharing_index(|h| ws.counter._get_index(h), 2);
@@ -8820,7 +8847,7 @@ mod tests {
     #[test]
     fn a_bucket_that_mints_twice_gets_two_different_keys() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let first = GreenKey::new(vec![9100, 9200]);
         let second = GreenKey::new(vec![9300, colliding_last_green(&first, 9300)]);
         let third = GreenKey::new(vec![9400, colliding_last_green(&first, 9400)]);
@@ -8833,7 +8860,7 @@ mod tests {
         let mut keys = Vec::new();
         for key in [&first, &second, &third] {
             let token = token_with_compiled_code();
-            attach_alive_for_key(&mut ws, key, token);
+            attach_alive_for_key(&ws, key, token);
             keys.push(
                 GreenRefPin::with(&key, |__p, __l| ws.cell_key_for(__p, __l))
                     .expect("each key owns the cell just installed for it"),
@@ -8850,8 +8877,7 @@ mod tests {
         assert_ne!(keys[2], keys[0]);
         for (key, cell_key) in [&first, &second, &third].iter().zip(&keys) {
             assert_eq!(
-                ws.cell_by_key(*cell_key)
-                    .and_then(|cell| cell.cell_key.get()),
+                ws.cell_by_key(*cell_key).and_then(|cell| cell.cell_key()),
                 Some(*cell_key),
                 "each minted key must name its own cell",
             );
@@ -8896,7 +8922,7 @@ mod tests {
     #[test]
     fn a_raw_hash_equal_to_a_minted_key_resolves_through_one_bucket() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
 
         let parked = GreenKey::new(vec![7100, 7200]);
         let parked_bucket = parked.get_uhash();
@@ -8943,7 +8969,7 @@ mod tests {
         );
         assert!(
             ws.lookup_chain(minted)
-                .is_some_and(|head| head.next.borrow().is_some()),
+                .is_some_and(|head| head.next.get().is_some()),
             "fixture: the bucket this hash names holds both keys' cells",
         );
 
@@ -8997,7 +9023,7 @@ mod tests {
     #[test]
     fn two_colliding_keys_get_distinct_cell_keys() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key_a = GreenKey::new(vec![3100, 3200]);
         let key_b = GreenKey::new(vec![3300, colliding_last_green(&key_a, 3300)]);
         assert_eq!(
@@ -9021,7 +9047,7 @@ mod tests {
     #[test]
     fn an_unchained_bucket_answers_the_same_through_both_forms() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![1300, 1400]);
 
         let token = Arc::new(JitCellToken::new(JitCellToken::NUMBER_UNASSIGNED));
@@ -9051,7 +9077,7 @@ mod tests {
     #[test]
     fn mark_force_finish_tracing_for_key_sets_the_flag_on_the_keys_own_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key = GreenKey::new(vec![900, 1000]);
 
         GreenRefPin::with(&key, |__p, __l| {
@@ -9096,7 +9122,7 @@ mod tests {
     #[test]
     fn get_stats_counts_chained_cells_not_just_bucket_heads() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(100);
+        let ws = WarmEnterState::new(100);
         let key_head = GreenKey::new(vec![100, 200]);
         let key_tail = GreenKey::new(vec![300, 400]);
         let bucket = key_head.get_uhash();
@@ -9108,7 +9134,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&key_tail.values, &key_tail.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        tail.flags.set(tail.flags.get() | (JcFlags::JC_TRACING));
+        tail.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(tail));
 
         let head = {
@@ -9116,7 +9142,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&key_head.values, &key_head.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        head.flags.set(head.flags.get() | (JcFlags::JC_TRACING));
+        head.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(head));
 
         // Precondition: one occupied slot holding a two-cell chain. Without
@@ -9124,8 +9150,7 @@ mod tests {
         assert_eq!(ws.occupied_buckets(), 1, "fixture must build ONE bucket");
         assert!(
             ws.lookup_chain(bucket)
-                .and_then(|h| h.next.borrow().clone())
-                .is_some(),
+                .is_some_and(|head| head.next.get().is_some()),
             "fixture must build a TWO-cell chain, or it cannot tell the \
              implementations apart",
         );
@@ -9143,7 +9168,7 @@ mod tests {
     #[test]
     fn maybe_compile_with_key_start_tracing_writes_to_chained_cell() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2); // threshold=2 → 2 ticks fire
+        let ws = WarmEnterState::new(2); // threshold=2 → 2 ticks fire
         let key_b = GreenKey::new(vec![700, 800]);
         let key_a = GreenKey::new(vec![500, 600]);
         let bucket = key_b.get_uhash();
@@ -9154,7 +9179,7 @@ mod tests {
             let mut _zbh_live = GreenKey::from_greenargs(&key_a.values, &key_a.types);
             BaseJitCell::new_for_driver_with_greens(0, &_zbh_pin, &mut _zbh_live)
         };
-        cell_a.flags.set(cell_a.flags.get() | (JcFlags::JC_TRACING));
+        cell_a.flags.insert(JcFlags::JC_TRACING);
         ws.install_new_cell(bucket, Some(cell_a));
 
         // Tick #1 — counter not at threshold yet, NotHot.
@@ -9188,7 +9213,7 @@ mod tests {
     #[test]
     fn a_cell_whose_token_died_is_removed_from_the_chain() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         // Seen once, held no longer. `set_procedure_token` stores only a
         // weak handle (`_makeref`) and takes no ownership, and this fixture
         // registers the token with no owner, so the weakref is already dead
@@ -9214,7 +9239,7 @@ mod tests {
         );
 
         assert!(matches!(
-            back_edge_step_for_key(&mut ws, &gk(42)),
+            back_edge_step_for_key(&ws, &gk(42)),
             HotResult::NotHot
         ));
         assert!(
@@ -9232,7 +9257,7 @@ mod tests {
     #[test]
     fn a_typed_cell_whose_token_died_is_removed_from_the_chain() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let key = GreenKey::new(vec![7, 11]);
         GreenRefPin::with(&key, |__p, __l| {
             ws.attach_procedure_to_interp_for_key(
@@ -9263,7 +9288,7 @@ mod tests {
     #[test]
     fn tokenless_aborted_cell_reaches_cleanup_chain() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         let key = GreenKey::new(vec![0xAB, 0xCD]);
         let hash = key.get_uhash();
 
@@ -9401,7 +9426,7 @@ mod tests {
     #[test]
     fn disable_unrolling_defaults_to_parameters_and_is_settable() {
         let _test_gil = crate::test_gil();
-        let mut ws = WarmEnterState::new(3);
+        let ws = WarmEnterState::new(3);
         assert_eq!(ws.disable_unrolling_threshold(), 200);
         ws.set_param("disable_unrolling", 6000);
         assert_eq!(ws.disable_unrolling_threshold(), 6000);

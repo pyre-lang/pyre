@@ -5231,7 +5231,7 @@ where
                     .with_jitdriver_sd(jdindex, |jd| jd.warmstate.clone())
                     .flatten();
                 if unroll_warmstate
-                    .is_some_and(|ws| ws.borrow().should_unroll_one_iteration(&green_values))
+                    .is_some_and(|ws| ws.should_unroll_one_iteration(&green_values))
                 {
                     let current = self.frames.current_mut();
                     if current.unroll_iterations > 0 {
@@ -9384,7 +9384,7 @@ where
                                 .flatten()
                         });
                     match ws {
-                        Some(ws) => ws.borrow().get_location(green_key),
+                        Some(ws) => ws.get_location(green_key),
                         None => format!("<jit key 0x{green_key:x}>"),
                     }
                 }

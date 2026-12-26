@@ -3056,7 +3056,7 @@ fn try_surface_inline_subloop_for_greenboxes<Sym: WalkSym>(
         .metainterp_sd()
         .with_jitdriver_sd(jdindex, |jd| jd.warmstate.clone())
         .flatten()
-        .map(|ws| ws.borrow().should_unroll_one_iteration(greens))
+        .map(|ws| ws.should_unroll_one_iteration(greens))
         .unwrap_or(false);
     surface_inline_subloop_after_back_edge(
         ctx.trace_ctx,
@@ -15880,7 +15880,7 @@ fn trace_record_exact_value<Sym: WalkSym>(
                             .flatten()
                     });
                 match ws {
-                    Some(ws) => ws.borrow().get_location(green_key),
+                    Some(ws) => ws.get_location(green_key),
                     None => format!("<jit key 0x{green_key:x}>"),
                 }
             }

@@ -6001,8 +6001,8 @@ mod history_record_tests {
     fn call_assembler_typed_preserves_mixed_arg_types_and_target_token() {
         let _test_gil = crate::test_gil();
         let (mut ctx, args) = make_ctx_with_mixed_inputs();
-        let mut token = JitCellToken::new(777);
-        token.virtualizable_arg_index = std::cell::Cell::new(Some(1));
+        let token = JitCellToken::new(777);
+        token.set_virtualizable_arg_index(Some(1));
         let _ = ctx.call_assembler_ref_typed(&token, &args, &[Type::Ref, Type::Float, Type::Int]);
         let (op, _trace) = take_single_call_op(ctx, &args);
         assert_eq!(op.opcode, OpCode::CallAssemblerR);

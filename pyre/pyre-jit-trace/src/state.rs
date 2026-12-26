@@ -5397,7 +5397,7 @@ pub(crate) fn note_root_trace_too_long(
                 let compiling_jd = meta.active_jitdriver_sd.unwrap_or(0);
                 let pin = majit_metainterp::GreenRefPin::pin(&mk_typed);
                 let mut live = pin.live_clone(&mk_typed);
-                let mut warm_state = meta.warm_state_for_driver(compiling_jd);
+                let warm_state = meta.warm_state_for_driver(compiling_jd);
                 // pyjitpl.py `warmrunnerstate.JitCell.trace_next_iteration(
                 // greenkey)`, again counter-only.
                 warm_state.trace_next_iteration(mk);
@@ -5416,10 +5416,7 @@ pub(crate) fn note_root_trace_too_long(
         && let Some(source_jct) = source_token.as_ref()
     {
         // pyjitpl.py:2857 `loop_token.retraced_count |= FORCE_BRIDGE_SEGMENTING`.
-        let cur = source_jct.retraced_count.get();
-        source_jct
-            .retraced_count
-            .set(cur | majit_backend::JitCellToken::FORCE_BRIDGE_SEGMENTING);
+        source_jct.force_bridge_segmenting();
     }
     if majit_metainterp::majit_log_enabled() {
         eprintln!(

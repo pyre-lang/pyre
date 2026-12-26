@@ -1607,7 +1607,7 @@ pub struct JitDriverStaticData {
     ///
     /// Absent until `MetaInterp::make_enter_function` runs for this slot.
     /// Clones of the descriptor share the one state.
-    pub warmstate: Option<std::rc::Rc<std::cell::RefCell<crate::warmstate::WarmEnterState>>>,
+    pub warmstate: Option<std::sync::Arc<crate::warmstate::WarmEnterState>>,
 }
 
 impl JitDriverStaticData {
@@ -2040,7 +2040,8 @@ pub struct EntryPoint {
 struct PortalEntryCaptures {
     /// `confirm_enter_jit`; a hook installed after `register_descriptor`
     /// stays visible because this is another handle to the WarmEnterState cell.
-    confirm_enter_jit_ptr: std::rc::Rc<std::cell::Cell<Option<fn(&[Value]) -> bool>>>,
+    confirm_enter_jit_ptr:
+        std::sync::Arc<majit_gc::hook_cell::FnPtrCell<crate::warmstate::ConfirmEnterJitFn>>,
     /// `jitdriver_sd.virtualizable_info` captured by `make_entry_point`.
     /// Owned by the driver slot or descriptor `Arc`; null when none.
     vinfo: *const VirtualizableInfo,
@@ -2848,7 +2849,7 @@ impl<S: JitState> JitDriver<S> {
     /// on the cell the attempt marked, then drop the attempt's History.
     /// Nested `park_nested_trace` state is not touched.
     pub fn close_bound_reached_attempt(&self, cell: &BaseJitCell) {
-        cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
+        cell.flags.remove(JcFlags::JC_TRACING);
         let mut session = self.tracing_session();
         let attempt = session.attempt_mut();
         attempt.meta.discard_unfinished_compile_and_run_once();
@@ -3993,10 +3994,10 @@ impl<S: JitState> JitDriver<S> {
     fn capture_confirm_enter_jit_ptr(
         meta: &MetaInterp<S::Meta>,
         jd_no: usize,
-    ) -> std::rc::Rc<std::cell::Cell<Option<fn(&[Value]) -> bool>>> {
+    ) -> std::sync::Arc<majit_gc::hook_cell::FnPtrCell<crate::warmstate::ConfirmEnterJitFn>> {
         meta.warm_state_ref_for_driver(jd_no)
             .map(|warm| warm.confirm_enter_jit_handle())
-            .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(None)))
+            .unwrap_or_else(|| std::sync::Arc::new(majit_gc::hook_cell::FnPtrCell::new()))
     }
 
     /// `warmstate.py make_entry_point` captures `vinfo = jitdriver_sd.virtualizable_info`.
@@ -8747,7 +8748,7 @@ impl<S: JitState> JitDriver<S> {
             .with_jitdriver_sd(jd_no, |jd| {
                 jd.warmstate
                     .as_ref()
-                    .map(|w| w.borrow().door_cell(green_key_hash, greenargs))
+                    .map(|w| w.door_cell(green_key_hash, greenargs))
             })
             .flatten()
             .unwrap_or(DoorCell::Empty)
@@ -11354,10 +11355,10 @@ impl<S: JitState> JitDriver<S> {
             .warm_state_ref_for_driver(jd_no)
             .and_then(|warm| warm.lookup_chain(green_key_hash))
         {
-            if cell.next.borrow().is_some() {
+            if cell.next.get().is_some() {
                 return BackEdgeWarmth::Full;
             }
-            if cell.cell_bucket.get() == green_key_hash {
+            if cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed) == green_key_hash {
                 if cell.is_compiled() {
                     return BackEdgeWarmth::Full;
                 }
@@ -12917,8 +12918,8 @@ impl<S: JitState> JitDriver<S> {
     /// ([`crate::warmstate::call_confirm_enter_jit_with`]).
     ///
     /// `make_entry_point` captures the hook; the capture is another handle to
-    /// this driver's `WarmEnterState` cell, so the hook runs with no borrow of
-    /// the shared warm state: it may release the GIL or re-enter the JIT.
+    /// this driver's `WarmEnterState` cell, and the hook may release the GIL
+    /// or re-enter the JIT.
     fn confirm_enter_jit(
         &self,
         greens: Option<&[i64]>,
@@ -12928,7 +12929,7 @@ impl<S: JitState> JitDriver<S> {
         debug_assert!(
             self.meta_shared
                 .warm_state_ref_for_driver(self.index().unwrap_or(0))
-                .is_some_and(|warm| std::rc::Rc::ptr_eq(
+                .is_some_and(|warm| std::sync::Arc::ptr_eq(
                     &warm.confirm_enter_jit_handle(),
                     &self.portal_entry.confirm_enter_jit_ptr,
                 )),
@@ -13371,17 +13372,17 @@ impl<S: JitState> JitDriver<S> {
         hash: u64,
         green_values: &[i64],
         green_types: &[GreenType],
-    ) -> Option<std::rc::Rc<BaseJitCell>> {
+    ) -> Option<std::sync::Arc<BaseJitCell>> {
         let jd_index = self.portal_entry.jd_index;
         // `maybe_compile_and_run` reads `warmrunnerdesc.jitcounter`
         // (`MetaInterpStaticData.jitcounter`), not
         // `jitdrivers_sd[jd_no].warmstate`.
         let head = self.meta_shared.staticdata.jitcounter.lookup_chain(hash)?;
         if head.jitdriver_sd == jd_index && head.comparekey(green_values, green_types) {
-            return Some(std::rc::Rc::clone(&*head));
+            // SAFETY: the lookup and `comparekey` reach no safepoint.
+            return Some(unsafe { head.to_arc() });
         }
-        let next = head.next.borrow().clone()?;
-        drop(head);
+        let next = head.next.get()?;
         self.compiled_function_token_chain(next, green_values, green_types)
     }
 
@@ -13390,7 +13391,7 @@ impl<S: JitState> JitDriver<S> {
         cell: &BaseJitCell,
     ) -> Option<(u64, std::sync::Arc<majit_backend::JitCellToken>)> {
         let token = WarmEnterState::cell_entry_procedure_token(cell)?;
-        Some((cell.cell_key.get()?, token))
+        Some((cell.cell_key()?, token))
     }
 
     /// `maybe_compile_and_run`'s `cell = cell.next` walk after the head missed
@@ -13399,17 +13400,18 @@ impl<S: JitState> JitDriver<S> {
     #[inline(never)]
     fn compiled_function_token_chain(
         &self,
-        next: std::rc::Rc<BaseJitCell>,
+        next: &BaseJitCell,
         green_values: &[i64],
         green_types: &[GreenType],
-    ) -> Option<std::rc::Rc<BaseJitCell>> {
+    ) -> Option<std::sync::Arc<BaseJitCell>> {
         let jd_index = self.portal_entry.jd_index;
         let mut cell = Some(next);
         while let Some(c) = cell {
             if c.jitdriver_sd == jd_index && c.comparekey(green_values, green_types) {
-                return Some(c);
+                // SAFETY: the walk and `comparekey` reach no safepoint.
+                return Some(unsafe { c.to_arc() });
             }
-            cell = c.next.borrow().clone();
+            cell = c.next.get();
         }
         None
     }
@@ -14029,13 +14031,13 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// `warmstate.py bound_reached` `cell` of the active attempt.
-    pub fn starting_jitcell(&self) -> Option<std::rc::Rc<BaseJitCell>> {
+    pub fn starting_jitcell(&self) -> Option<std::sync::Arc<BaseJitCell>> {
         self.attempt().meta.starting_jitcell()
     }
 
     /// Move the marked cell out of the live `TraceCtx`.
     /// `warmstate.py bound_reached` `finally` then owns `cell.flags &= ~JC_TRACING`.
-    pub fn take_starting_jitcell(&self) -> Option<std::rc::Rc<BaseJitCell>> {
+    pub fn take_starting_jitcell(&self) -> Option<std::sync::Arc<BaseJitCell>> {
         self.tracing_session()
             .attempt_mut()
             .meta
@@ -18197,11 +18199,17 @@ mod tests {
             .lookup_chain(colliding)
             .expect("the colliding hash must see the occupied slot");
         assert!(
-            cell.next.borrow().is_none(),
+            cell.next.get().is_none(),
             "the bucket must be a single cell"
         );
-        assert_eq!(cell.cell_bucket.get(), occupant);
-        assert_ne!(cell.cell_bucket.get(), colliding);
+        assert_eq!(
+            cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
+            occupant
+        );
+        assert_ne!(
+            cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
+            colliding
+        );
         assert!(
             cell.flags
                 .get()
@@ -18276,8 +18284,11 @@ mod tests {
             .warm_state_for_driver(0)
             .lookup_chain(key.get_uhash())
             .expect("disable_noninlinable_function_for_key installs a cell");
-        assert!(cell.next.borrow().is_none());
-        assert_eq!(cell.cell_bucket.get(), key.get_uhash());
+        assert!(cell.next.get().is_none());
+        assert_eq!(
+            cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
+            key.get_uhash()
+        );
         assert!(
             cell.flags
                 .get()
@@ -18524,7 +18535,7 @@ mod tests {
                 cell.comparekey(&values, &types),
                 "JitCell(*greenargs) stores comparekey"
             );
-            assert!(cell.next.borrow().is_none(), "these greens own one cell");
+            assert!(cell.next.get().is_none(), "these greens own one cell");
         }
 
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(101));
@@ -18554,8 +18565,7 @@ mod tests {
                 "attach_procedure_to_interp does not touch cell.flags"
             );
             // `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
-            cell.flags
-                .set(cell.flags.get() & !crate::warmstate::JcFlags::JC_TRACING);
+            cell.flags.remove(crate::warmstate::JcFlags::JC_TRACING);
         }
         let (_cell_key, found) = driver
             .attempt_mut()
@@ -18735,7 +18745,7 @@ mod tests {
                 .expect("jd0 filed the slot head");
             assert_eq!(cell.jitdriver_sd, idx0);
             assert!(
-                cell.next.borrow().is_none(),
+                cell.next.get().is_none(),
                 "the isinstance miss is a lone head, not a chain"
             );
             assert!(
@@ -18903,7 +18913,7 @@ mod tests {
                 .lookup_chain(hash)
                 .expect("slot occupied");
             assert!(
-                cell.next.borrow().is_some(),
+                cell.next.get().is_some(),
                 "the two keys share one lookup_chain slot"
             );
         }
@@ -18990,8 +19000,11 @@ mod tests {
                     .jitcounter
                     .lookup_chain(occupant.get_uhash())
                     .expect("occupant filed the slot");
-                assert!(cell.next.borrow().is_none(), "fixture: a single occupant");
-                assert_eq!(cell.cell_bucket.get(), occupant.get_uhash());
+                assert!(cell.next.get().is_none(), "fixture: a single occupant");
+                assert_eq!(
+                    cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
+                    occupant.get_uhash()
+                );
                 assert!(
                     !cell.comparekey(&miss.values, &miss.types),
                     "fixture: occupant is a different green key"
@@ -19058,7 +19071,7 @@ mod tests {
                 .memory_manager
                 .keep_loop_alive(&token);
             crate::warmstate::GreenRefPin::with(occupant, |__p, __l| {
-                let mut ws = driver.attempt_mut().meta.warm_state_for_driver(0);
+                let ws = driver.attempt_mut().meta.warm_state_for_driver(0);
                 ws.ensure_cell_for_key(__p, __l);
                 let cell = ws.get_cell_for_key(__p, __l).expect("occupant");
                 cell.set_procedure_token(std::sync::Arc::clone(&token), true);
@@ -20210,7 +20223,7 @@ mod tests {
                 .warm_state_ref_for_driver(idx1)
                 .expect("jd1 warmstate")
                 .get_enable_opts(),
-            &["intbounds".to_string()][..],
+            ["intbounds".to_string()].into(),
             "set_param_enable_opts on jd1 writes that driver's enable_opts"
         );
         assert!(
@@ -25191,10 +25204,13 @@ mod tests {
                 .lookup_chain(green_key)
                 .expect("the temporary callback installed one cell");
             assert!(
-                cell.next.borrow().is_none(),
+                cell.next.get().is_none(),
                 "the fast path only owns a lone cell"
             );
-            assert_eq!(cell.cell_bucket.get(), green_key);
+            assert_eq!(
+                cell.cell_bucket.load(std::sync::atomic::Ordering::Relaxed),
+                green_key
+            );
             assert!(cell.comparekey_matches(&key));
             assert!(
                 cell.flags
@@ -25249,7 +25265,7 @@ mod tests {
             .warm_state_for_driver(0)
             .lookup_chain(green_key)
             .expect("the original cell is still the bucket");
-        assert!(cell.next.borrow().is_none());
+        assert!(cell.next.get().is_none());
         assert!(cell.is_tracing());
         assert!(
             cell.flags
@@ -25257,7 +25273,7 @@ mod tests {
                 .contains(crate::warmstate::JcFlags::JC_TEMPORARY)
         );
         assert!(cell.comparekey_matches(&key));
-        assert_eq!(cell.cell_key.get(), Some(green_key));
+        assert_eq!(cell.cell_key(), Some(green_key));
         assert_eq!(
             cell.get_procedure_token()
                 .expect("the callback token stays on the found cell")
@@ -25368,10 +25384,9 @@ mod tests {
                 .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
-                .cell_by_key_mut(hash)
+                .cell_by_key(hash)
                 .expect("fixture installed a compiled cell");
-            cell.flags
-                .set(cell.flags.get() | crate::warmstate::JcFlags::JC_TRACING);
+            cell.flags.insert(crate::warmstate::JcFlags::JC_TRACING);
         }
         assert!(driver.cell_is_tracing(hash));
         assert!(driver.has_compiled_loop(hash));
@@ -25423,10 +25438,9 @@ mod tests {
                 .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
-                .cell_by_key_mut(hash)
+                .cell_by_key(hash)
                 .expect("fixture installed a compiled cell");
-            cell.flags
-                .set(cell.flags.get() | crate::warmstate::JcFlags::JC_TRACING);
+            cell.flags.insert(crate::warmstate::JcFlags::JC_TRACING);
         }
         assert!(driver.cell_is_tracing(hash));
 

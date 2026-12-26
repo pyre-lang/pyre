@@ -13,7 +13,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, OnceLock};
 
-use majit_ir::{Descr, FailDescr, GcRef, InputArg, InputArgRc, Op, OpRc, Type, Value};
+use majit_ir::{Descr, FailDescr, GcRef, InputArgRc, OpRc, Type, Value};
 
 thread_local! {
     static NULL_MEM_ACCESS: Cell<bool> = const { Cell::new(false) };
@@ -282,43 +282,6 @@ pub struct AsmInfo {
     /// Per-op byte offsets relative to the trace entry point (`asminfo.ops_offset`).
     /// Parallel to the compiled `ops` slice; empty when a backend does not emit them.
     pub ops_offset: Vec<i64>,
-}
-
-/// Tracks alternative loop versions to compile after the main loop.
-///
-/// Each version is an alternative trace that handles cases where the
-/// main loop's version guard fails — e.g., unaligned arrays, short
-/// arrays that cannot be vectorized, or different type specializations.
-pub struct LoopVersionInfo {
-    /// (version_guard_index, alternative_inputargs, alternative_ops)
-    pub versions: Vec<(u32, Vec<InputArg>, Vec<Op>)>,
-}
-
-impl LoopVersionInfo {
-    pub fn new() -> Self {
-        Self {
-            versions: Vec::new(),
-        }
-    }
-
-    /// Register an alternative version to compile after the main loop.
-    pub fn add_version(&mut self, guard_index: u32, inputargs: Vec<InputArg>, ops: Vec<Op>) {
-        self.versions.push((guard_index, inputargs, ops));
-    }
-}
-
-impl Default for LoopVersionInfo {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for LoopVersionInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoopVersionInfo")
-            .field("num_versions", &self.versions.len())
-            .finish()
-    }
 }
 
 // JITFRAMEINFO is the single `JitFrameInfo` defined in `jitframe.rs`
@@ -831,11 +794,11 @@ pub struct JitCellToken {
     /// object identity (`Arc::ptr_eq`, `wref_procedure_token`), never
     /// by this field.
     ///
-    /// `Cell<i64>` because `send_loop_to_backend` writes it through
+    /// Atomic because `send_loop_to_backend` writes it through
     /// `&JitCellToken` after self-recursive CALL_ASSEMBLER ops already
     /// hold `Arc` clones of the pending token (`green_key` /
     /// `generation` use the same shape).
-    number: Cell<i64>,
+    number: AtomicI64,
     /// Heap cell whose address is this token object's identity.
     ///
     /// `history.py JitCellToken` and `llsupport/rewrite.py handle_call_assembler`
@@ -849,10 +812,10 @@ pub struct JitCellToken {
     /// Set by MetaInterp before compile_loop. Used by the backend's
     /// bridge threshold callback to find the compiled loop metadata.
     ///
-    /// `Cell<u64>` because `configure_loop_token_for_driver` writes it
+    /// Atomic because `configure_loop_token_for_driver` writes it
     /// through `&JitCellToken` while self-recursive trace ops already hold
     /// `Arc` clones of the same pending token (`Arc::get_mut` would fail).
-    pub green_key: Cell<u64>,
+    green_key: AtomicU64,
     /// Types of the input arguments, recorded at compile_loop time from
     /// the finalised inputargs. RPython does not carry this list on
     /// `JitCellToken` itself — there, backend code recovers types by
@@ -874,9 +837,9 @@ pub struct JitCellToken {
     /// Index inside the original CALL_ASSEMBLER arglist before rewrite
     /// collapses it to `[frame]` or `[frame, virtualizable]`.
     ///
-    /// `Cell<Option<usize>>` — written by `configure_loop_token_for_driver`
-    /// through `&JitCellToken`.
-    pub virtualizable_arg_index: Cell<Option<usize>>,
+    /// Written by `configure_loop_token_for_driver` through `&JitCellToken`;
+    /// `usize::MAX` stands for `None`.
+    virtualizable_arg_index: AtomicUsize,
     /// compile.py `jitcell_token.outermost_jitdriver_sd = jitdriver_sd`.
     ///
     /// The backend crate stores the registered jitdriver slot index
@@ -889,7 +852,7 @@ pub struct JitCellToken {
     /// cheap `get()`. Recompilation mints a fresh token, so a token's
     /// compiled slot is never overwritten (`reset_compiled` takes it via
     /// `&mut self`).
-    pub compiled: OnceLock<Box<dyn std::any::Any + Send>>,
+    pub compiled: OnceLock<Box<dyn std::any::Any + Send + Sync>>,
     /// Flag indicating whether the compiled code has been invalidated.
     /// When set to `true`, any `GUARD_NOT_INVALIDATED` in the compiled
     /// code will fail, causing execution to bail out to the interpreter.
@@ -918,17 +881,12 @@ pub struct JitCellToken {
     /// names that value, and may not name the token.
     invalidate_sites: Arc<parking_lot::Mutex<InvalidateSites>>,
     /// The projection of this token that `quasiimmut.py register_loop_token`
-    /// records.  Upstream registers the loop token itself, and can, because
-    /// its `QuasiImmut.invalidate` runs under the GIL on the one thread that
-    /// owns every token.  pyre's runs on whichever mutator wrote the watched
-    /// field, so registering the token would let that thread perform the final
-    /// `Arc<JitCellToken>` drop -- and the token owns `Cell` and
-    /// `Rc<RdVirtualInfo>` state that is `Send`/`Sync` only by the
-    /// single-JIT-thread promise below.  Invalidation reads nothing but
-    /// atomics, so it is split into a value that carries no such promise.
+    /// records. Upstream registers the loop token itself: its
+    /// `QuasiImmut.invalidate` runs under the GIL. Here it runs on whichever
+    /// mutator wrote the watched field, and registering the token would let
+    /// that thread perform the final `Arc<JitCellToken>` drop, which frees the
+    /// loop's code. Invalidation reads only what this value holds.
     quasi_immut_handle: Arc<LoopInvalidation>,
-    /// Alternative loop versions to compile immediately after the main loop.
-    pub version_info: Option<LoopVersionInfo>,
     /// history.py:455: _keepalive_jitcell_tokens — set of other tokens
     /// that this loop can jump to (via CALL_ASSEMBLER or JUMP).
     /// Upstream prevents the target from being evicted while this loop
@@ -992,11 +950,9 @@ pub struct JitCellToken {
     /// `_kill_old_loops_now` could see the token. RPython's
     /// `r_int64` is signed 64-bit; pyre uses `i64` to preserve the
     /// wraparound math at `memmgr.py` (5e9 years given 1000
-    /// loops/sec). Interior mutability via `Cell<i64>` mirrors the
-    /// RPython attribute write through `&JitCellToken`. Sync is
-    /// covered by the existing `unsafe impl Sync for JitCellToken`
-    /// at line 1130 — single-threaded JIT scheduler invariant.
-    pub generation: Cell<i64>,
+    /// loops/sec). The atomic mirrors the RPython attribute
+    /// write through `&JitCellToken`.
+    pub generation: AtomicI64,
     /// `history.py JitCellToken.retraced_count` parity slot.
     ///
     /// `history.py JitCellToken.FORCE_BRIDGE_SEGMENTING = 1 # stored in
@@ -1044,10 +1000,8 @@ pub struct JitCellToken {
     /// `set_retraced_count` once the pass finishes, matching
     /// `unroll.py:216-217` (read at start, mutate, write back).
     ///
-    /// Interior mutability via `Cell<u32>` mirrors RPython's
-    /// attribute writes through `&JitCellToken`; the same
-    /// `unsafe impl Sync` covers it as `generation`.
-    pub retraced_count: Cell<u32>,
+    /// The atomic mirrors RPython's attribute writes through `&JitCellToken`.
+    retraced_count: AtomicU32,
     /// `history.py` `JitCellToken.target_tokens = None`, the class
     /// default, assigned a `list[TargetToken]` at exactly two sites:
     /// `compile.py` in `compile_simple_loop` and `:290` in
@@ -1102,7 +1056,7 @@ impl JitCellToken {
     /// shares bit 0 with `FORCE_BRIDGE_SEGMENTING`.
     #[inline]
     pub fn get_retraced_count(&self) -> u32 {
-        self.retraced_count.get()
+        self.retraced_count.load(Ordering::Relaxed)
     }
 
     /// The raw field, matching the two upstream writes:
@@ -1114,19 +1068,27 @@ impl JitCellToken {
     /// `FORCE_BRIDGE_SEGMENTING`, and incrementing clears it.
     #[inline]
     pub fn set_retraced_count(&self, value: u32) {
-        self.retraced_count.set(value);
+        self.retraced_count.store(value, Ordering::Relaxed);
     }
+
+    /// `loop_token.retraced_count |= loop_token.FORCE_BRIDGE_SEGMENTING`
+    /// (`pyjitpl.py prepare_trace_segmenting`).
+    pub fn force_bridge_segmenting(&self) {
+        self.retraced_count
+            .fetch_or(Self::FORCE_BRIDGE_SEGMENTING, Ordering::Relaxed);
+    }
+
     pub fn new(number: i64) -> Self {
         let invalidated = Arc::new(AtomicBool::new(false));
         let bridge_invalidation_flags = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let invalidate_sites = Arc::new(parking_lot::Mutex::new(InvalidateSites::default()));
         let clt = Arc::new(CompiledLoopToken::new(number));
         JitCellToken {
-            number: Cell::new(number),
+            number: AtomicI64::new(number),
             identity: Box::new(0),
-            green_key: Cell::new(0),
+            green_key: AtomicU64::new(0),
             inputarg_types: OnceLock::new(),
-            virtualizable_arg_index: Cell::new(None),
+            virtualizable_arg_index: AtomicUsize::new(usize::MAX),
             outermost_jitdriver_index: None,
             compiled: OnceLock::new(),
             quasi_immut_handle: Arc::new(LoopInvalidation {
@@ -1137,7 +1099,6 @@ impl JitCellToken {
             invalidated,
             bridge_invalidation_flags,
             invalidate_sites,
-            version_info: None,
             keepalive_tokens: parking_lot::Mutex::new(Vec::new()),
             // `rpython/jit/backend/x86/assembler.py:514` creates the
             // `compiled_loop_token` at the start of `assemble_loop` —
@@ -1148,9 +1109,9 @@ impl JitCellToken {
             _ll_function_addr: AtomicUsize::new(0),
             _ll_raw_start: AtomicUsize::new(0),
             // memmgr.py default; first keep_loop_alive overwrites this.
-            generation: Cell::new(0),
+            generation: AtomicI64::new(0),
             // history.py `retraced_count = 0` (class attribute default).
-            retraced_count: Cell::new(0),
+            retraced_count: AtomicU32::new(0),
             // history.py `target_tokens = None` — pyre uses the
             // empty-Vec equivalent so `has_target_tokens` is one
             // `is_empty()` check away.
@@ -1372,7 +1333,7 @@ impl JitCellToken {
     /// mint fresh tokens), so a second call is a no-op on the already-set
     /// slot.
     #[inline]
-    pub fn set_compiled(&self, compiled: Box<dyn std::any::Any + Send>) {
+    pub fn set_compiled(&self, compiled: Box<dyn std::any::Any + Send + Sync>) {
         let _ = self.compiled.set(compiled);
     }
 
@@ -1380,14 +1341,14 @@ impl JitCellToken {
     /// `compile.py send_loop_to_backend`. Log-only: not an identity key.
     #[inline]
     pub fn number(&self) -> i64 {
-        self.number.get()
+        self.number.load(Ordering::Relaxed)
     }
 
     /// `compile.py send_loop_to_backend`
     /// `original_jitcell_token.number = n = metainterp_sd.jitlog.trace_id`.
     #[inline]
     pub fn set_number(&self, n: i64) {
-        self.number.set(n);
+        self.number.store(n, Ordering::Relaxed);
         if let Some(clt) = self.compiled_loop_token() {
             clt.set_number(n);
         }
@@ -1426,13 +1387,27 @@ impl JitCellToken {
     /// The loop's green key, set by `configure_loop_token_for_driver`.
     #[inline]
     pub fn green_key(&self) -> u64 {
-        self.green_key.get()
+        self.green_key.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_green_key(&self, green_key: u64) {
+        self.green_key.store(green_key, Ordering::Relaxed);
     }
 
     /// The virtualizable arg index, set by `configure_loop_token_for_driver`.
     #[inline]
     pub fn virtualizable_arg_index(&self) -> Option<usize> {
-        self.virtualizable_arg_index.get()
+        match self.virtualizable_arg_index.load(Ordering::Relaxed) {
+            usize::MAX => None,
+            index => Some(index),
+        }
+    }
+
+    #[inline]
+    pub fn set_virtualizable_arg_index(&self, index: Option<usize>) {
+        self.virtualizable_arg_index
+            .store(index.unwrap_or(usize::MAX), Ordering::Relaxed);
     }
 
     /// model.py: reset_compiled()
@@ -1697,18 +1672,6 @@ impl Drop for JitCellToken {
         }
     }
 }
-
-// pyre is single-threaded (no-GIL → still one JIT thread in practice,
-// matching RPython's single-interpreter assumption).  `JitCellToken`
-// embeds `Rc<RdVirtualInfo>` and `Box<dyn Any + Send>` which are not
-// automatically `Sync`; marking the parent struct `Send + Sync` here
-// is sound under the same invariant `CraneliftFailDescr` relies on —
-// a promise held by the JIT scheduler that tokens are only touched
-// from the JIT thread.  Backends store
-// `Weak<JitCellToken>` handles for cross-token `find_descr_by_ptr`
-// fallback and need these impls to satisfy their `Send` trait bound.
-unsafe impl Send for JitCellToken {}
-unsafe impl Sync for JitCellToken {}
 
 /// A "dead frame" — the state after JIT execution finishes or hits a guard.
 ///
@@ -4822,7 +4785,7 @@ mod tests {
     fn disabling_retracing_also_arms_bridge_segmenting() {
         let token = JitCellToken::new(1);
         assert_eq!(
-            token.retraced_count.get() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
+            token.get_retraced_count() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
             0,
             "a fresh token starts with the segmenting bit clear",
         );
@@ -4830,7 +4793,7 @@ mod tests {
         token.set_retraced_count(u32::MAX);
 
         assert_ne!(
-            token.retraced_count.get() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
+            token.get_retraced_count() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
             0,
             "the disable sentinel arms bridge segmenting, as sys.maxint does",
         );
@@ -4846,51 +4809,15 @@ mod tests {
     #[test]
     fn incrementing_the_retrace_count_consumes_the_segmenting_bit() {
         let token = JitCellToken::new(2);
-        token
-            .retraced_count
-            .set(JitCellToken::FORCE_BRIDGE_SEGMENTING);
+        token.set_retraced_count(JitCellToken::FORCE_BRIDGE_SEGMENTING);
 
         token.set_retraced_count(token.get_retraced_count() + 1);
 
         assert_eq!(token.get_retraced_count(), 2);
         assert_eq!(
-            token.retraced_count.get() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
+            token.get_retraced_count() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
             0,
         );
-    }
-
-    #[test]
-    fn loop_version_info_add_and_track() {
-        let mut info = LoopVersionInfo::new();
-        assert!(info.versions.is_empty());
-
-        let ops = vec![Op::new(majit_ir::OpCode::Finish, &[])];
-        info.add_version(
-            10,
-            vec![InputArg::new_int(0), InputArg::new_int(1)],
-            ops.clone(),
-        );
-        assert_eq!(info.versions.len(), 1);
-        assert_eq!(info.versions[0].0, 10);
-
-        info.add_version(20, vec![InputArg::new_int(0), InputArg::new_int(1)], ops);
-        assert_eq!(info.versions.len(), 2);
-        assert_eq!(info.versions[1].0, 20);
-    }
-
-    #[test]
-    fn loop_token_with_version_info() {
-        let mut token = JitCellToken::new(1);
-        let mut info = LoopVersionInfo::new();
-        info.add_version(
-            5,
-            vec![InputArg::new_int(0)],
-            vec![Op::new(majit_ir::OpCode::Finish, &[])],
-        );
-        token.version_info = Some(info);
-
-        assert!(token.version_info.is_some());
-        assert_eq!(token.version_info.as_ref().unwrap().versions.len(), 1);
     }
 
     #[test]

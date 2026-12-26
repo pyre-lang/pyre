@@ -2401,67 +2401,6 @@ pub struct ActiveTraceSession<M: Clone> {
     portal_finish_too_long: bool,
 }
 
-/// A borrow of a driver's `jitdriver_sd.warmstate` that keeps its `Rc`.
-///
-/// The state is reached through the process-global `jitdrivers_sd` table,
-/// whose borrow ends before the caller uses the state. Holding the
-/// owner keeps the state alive even if the table drops its slot meanwhile,
-/// as the reference a translated caller keeps does. `borrow` is declared
-/// first so it is released before `owner`.
-pub struct WarmStateRef<'a> {
-    borrow: std::cell::Ref<'a, WarmEnterState>,
-    _owner: std::rc::Rc<std::cell::RefCell<WarmEnterState>>,
-}
-
-impl WarmStateRef<'_> {
-    fn new(owner: std::rc::Rc<std::cell::RefCell<WarmEnterState>>) -> Self {
-        // SAFETY: the `RefCell` lives in the `Rc` allocation `owner` keeps
-        // alive for as long as this guard, and `borrow` is dropped first.
-        let borrow = unsafe { &*std::rc::Rc::as_ptr(&owner) }.borrow();
-        WarmStateRef {
-            borrow,
-            _owner: owner,
-        }
-    }
-}
-
-impl std::ops::Deref for WarmStateRef<'_> {
-    type Target = WarmEnterState;
-    fn deref(&self) -> &WarmEnterState {
-        &self.borrow
-    }
-}
-
-/// Mutable counterpart of [`WarmStateRef`].
-pub struct WarmStateMut<'a> {
-    borrow: std::cell::RefMut<'a, WarmEnterState>,
-    _owner: std::rc::Rc<std::cell::RefCell<WarmEnterState>>,
-}
-
-impl WarmStateMut<'_> {
-    fn new(owner: std::rc::Rc<std::cell::RefCell<WarmEnterState>>) -> Self {
-        // SAFETY: as in `WarmStateRef::new`.
-        let borrow = unsafe { &*std::rc::Rc::as_ptr(&owner) }.borrow_mut();
-        WarmStateMut {
-            borrow,
-            _owner: owner,
-        }
-    }
-}
-
-impl std::ops::Deref for WarmStateMut<'_> {
-    type Target = WarmEnterState;
-    fn deref(&self) -> &WarmEnterState {
-        &self.borrow
-    }
-}
-
-impl std::ops::DerefMut for WarmStateMut<'_> {
-    fn deref_mut(&mut self) -> &mut WarmEnterState {
-        &mut self.borrow
-    }
-}
-
 pub struct MetaInterp<M: Clone> {
     /// The extra-root walkers enter this struct by address.
     _gc_aliased: majit_ir::GcAliased,
@@ -5419,7 +5358,7 @@ impl<M: Clone> MetaInterp<M> {
             .staticdata
             .with_jitdriver_sd(jd_no, |jd| jd.should_unroll_one_iteration_ptr)
             .flatten();
-        let mut state = WarmEnterState::new_for_driver(
+        let state = WarmEnterState::new_for_driver(
             self.staticdata.jitcounter.clone(),
             self.staticdata.memory_manager.clone(),
             jd_no,
@@ -5431,7 +5370,7 @@ impl<M: Clone> MetaInterp<M> {
                 jds.push(crate::jitdriver::JitDriverStaticData::new(vec![], vec![]));
                 pushed_shell = true;
             }
-            jds[jd_no].warmstate = Some(std::rc::Rc::new(std::cell::RefCell::new(state)));
+            jds[jd_no].warmstate = Some(std::sync::Arc::new(state));
         });
         if pushed_shell {
             // `pyjitpl.py` `finish_setup_descrs_for_jitdrivers` runs on
@@ -5445,32 +5384,44 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// pyjitpl.py `jitdriver_sd.warmstate` for the driver at `jd_no`.
-    pub fn warm_state_for_driver(&self, jd_no: usize) -> WarmStateMut<'_> {
+    pub fn warm_state_for_driver(&self, jd_no: usize) -> &WarmEnterState {
         self.make_enter_function(jd_no);
         Self::jd_warmstate(&self.staticdata, jd_no)
     }
 
     /// `jd.warmstate` off the static data alone, for callers that hold other
     /// `MetaInterp` fields mutably at the same time.
-    fn jd_warmstate<'a>(staticdata: &'a MetaInterpStaticData, jd_no: usize) -> WarmStateMut<'a> {
-        let owner = staticdata
-            .with_jitdriver_sd(jd_no, |jd| jd.warmstate.clone())
-            .flatten()
-            .expect("make_enter_function has not run for this jitdriver_sd");
-        WarmStateMut::new(owner)
+    fn jd_warmstate(staticdata: &MetaInterpStaticData, jd_no: usize) -> &WarmEnterState {
+        Self::installed_warmstate(staticdata, jd_no)
+            .expect("make_enter_function has not run for this jitdriver_sd")
+    }
+
+    fn installed_warmstate(
+        staticdata: &MetaInterpStaticData,
+        jd_no: usize,
+    ) -> Option<&WarmEnterState> {
+        let state = staticdata
+            .with_jitdriver_sd(jd_no, |jd| {
+                jd.warmstate.as_ref().map(std::sync::Arc::as_ptr)
+            })
+            .flatten()?;
+        // SAFETY: a slot keeps the state `make_enter_function` gave it for as
+        // long as `staticdata` lives: `register_jitdriver_sd_at` moves a
+        // shell's state to the descriptor that replaces it.
+        Some(unsafe { &*state })
     }
 
     /// rlib/jit.py `set_param(None, ...)`: every `jitdriver_sd.warmstate`.
-    fn for_each_warmstate(&self, mut f: impl FnMut(&mut WarmEnterState)) {
+    fn for_each_warmstate(&self, mut f: impl FnMut(&WarmEnterState)) {
         for jd_no in 0..self.staticdata.jitdrivers_sd_len() {
-            f(&mut self.warm_state_for_driver(jd_no));
+            f(self.warm_state_for_driver(jd_no));
         }
     }
 
     /// unroll.py Optimizer and compile.py CompileData read enable_opts and
     /// pureop_historylength off `jitdriver_sd.warmstate`. Snapshot so later
     /// unroll_opt assignment does not reborrow that slot.
-    fn snapshot_compiling_opt_params(&mut self) -> (std::rc::Rc<[String]>, usize) {
+    fn snapshot_compiling_opt_params(&mut self) -> (std::sync::Arc<[String]>, usize) {
         let jd = self.active_jitdriver_sd.unwrap_or(0);
         let ws = self.warm_state_for_driver(jd);
         (ws.clone_enable_opts(), ws.pureop_historylength() as usize)
@@ -5530,11 +5481,8 @@ impl<M: Clone> MetaInterp<M> {
         pin: &crate::warmstate::GreenRefPin,
         live: &mut majit_ir::GreenKey,
     ) -> u64 {
-        let mut warm = self.warm_state_for_driver(jd_no);
-        warm.ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        warm.cell_key_for(pin, live)
-            .unwrap_or_else(|| live.get_uhash())
+        let warm = self.warm_state_for_driver(jd_no);
+        warm.ensure_cell_key(pin, live)
     }
 
     /// [`Self::cell_key_for_typed`] when the door already installed the
@@ -5563,13 +5511,9 @@ impl<M: Clone> MetaInterp<M> {
         self.cell_key_for_typed(jd_no, pin, live)
     }
 
-    /// Immutable twin of [`Self::warm_state_for_driver`]. A slot without
-    /// its state stays `None` rather than allocating one.
-    pub fn warm_state_ref_for_driver<'a>(&'a self, jd_no: usize) -> Option<WarmStateRef<'a>> {
-        let owner = self
-            .staticdata
-            .with_jitdriver_sd(jd_no, |jd| jd.warmstate.clone())??;
-        Some(WarmStateRef::new(owner))
+    /// [`Self::warm_state_for_driver`] for a slot that can lack its state.
+    pub fn warm_state_ref_for_driver(&self, jd_no: usize) -> Option<&WarmEnterState> {
+        Self::installed_warmstate(&self.staticdata, jd_no)
     }
 
     /// `warmstate.py maybe_compile_and_run` is closed over that driver's
@@ -6629,7 +6573,7 @@ impl<M: Clone> MetaInterp<M> {
             let ws = self
                 .warm_state_ref_for_driver(jd)
                 .expect("make_enter_function has not run for the active jitdriver_sd");
-            Optimizer::build_opt_chain(ws.get_enable_opts(), vable)
+            Optimizer::build_opt_chain(&ws.get_enable_opts(), vable)
         };
         self.pin_optimizer_host_state(&mut opt);
         opt
@@ -7331,14 +7275,18 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         let finish_pin = owned_fallback.as_ref().unwrap_or(&pin);
-        let marked = self.mark_matched_tracing_cell(
+        let Some(marked) = self.mark_matched_tracing_cell(
             jd_no,
             matched,
             finish_pin,
             &mut typed_values,
             has_greenargs,
-        );
-        let green_key = marked.cell_key.get().unwrap_or(green_key);
+        ) else {
+            // Another thread started tracing from this cell since the door
+            // looked at it.
+            return BackEdgeAction::AlreadyTracing;
+        };
+        let green_key = marked.cell_key().unwrap_or(green_key);
         // warmstate.py `bound_reached`: `force_finish_trace=bool(cell.flags
         // & JC_FORCE_FINISH)` on the marked cell.
         let force_finish = marked
@@ -7368,7 +7316,7 @@ impl<M: Clone> MetaInterp<M> {
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
-        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
+        jitcell: std::sync::Arc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         // The commit marked this cell. Carry that cell's identity into
         // the TraceCtx, JitCellToken and the unconditional
@@ -7457,7 +7405,7 @@ impl<M: Clone> MetaInterp<M> {
         pc: usize,
     ) -> bool {
         let jd_no = self.entry_warm_jd(None);
-        let mut warm_state = self.warm_state_for_driver(jd_no);
+        let warm_state = self.warm_state_for_driver(jd_no);
         match Self::with_typed_decision_key(green_key, code_slot, pc, |key, pin| {
             let mut live = pin.live_clone(key);
             warm_state.should_trace_function_entry_for_key(pin, &mut live)
@@ -7533,14 +7481,18 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         let finish_pin = owned_fallback.as_ref().unwrap_or(&pin);
-        let marked = self.mark_matched_tracing_cell(
+        let Some(marked) = self.mark_matched_tracing_cell(
             jd_no,
             matched,
             finish_pin,
             &mut typed_values,
             has_greenargs,
-        );
-        let green_key = marked.cell_key.get().unwrap_or(green_key);
+        ) else {
+            // Another thread started tracing from this cell since the door
+            // looked at it.
+            return BackEdgeAction::AlreadyTracing;
+        };
+        let green_key = marked.cell_key().unwrap_or(green_key);
         // warmstate.py `bound_reached`: `force_finish_trace=bool(cell.flags
         // & JC_FORCE_FINISH)` on the marked cell.
         let force_finish = marked
@@ -7568,7 +7520,7 @@ impl<M: Clone> MetaInterp<M> {
         typed_values: &mut majit_ir::GreenKey,
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
-        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
+        jitcell: std::sync::Arc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         pin.reload(typed_values);
         self.prepare_trace_start_runtime();
@@ -7778,6 +7730,7 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `warmstate.py bound_reached` steps 4-5: mark the matched cell, or
     /// `JitCell(*greenargs)` + `install_new_cell` on a miss with greens.
+    /// `None` when another thread is tracing from that cell.
     fn mark_matched_tracing_cell(
         &mut self,
         jd_no: usize,
@@ -7785,8 +7738,8 @@ impl<M: Clone> MetaInterp<M> {
         pin: &crate::warmstate::GreenRefPin,
         live: &mut majit_ir::GreenKey,
         has_greenargs: bool,
-    ) -> std::rc::Rc<crate::warmstate::BaseJitCell> {
-        let mut warm = self.warm_state_for_driver(jd_no);
+    ) -> Option<std::sync::Arc<crate::warmstate::BaseJitCell>> {
+        let warm = self.warm_state_for_driver(jd_no);
         if has_greenargs {
             pin.reload(live);
             warm.start_tracing_cell(&matched, pin, live)
@@ -7795,8 +7748,7 @@ impl<M: Clone> MetaInterp<M> {
                 "the hash form names an installed cell; a tracing start without one needs greens, \
                  warmstate.py bound_reached JitCell(*greenargs)",
             );
-            warm.mark_cell_tracing(&cell);
-            cell
+            warm.mark_cell_tracing(&cell).then_some(cell)
         }
     }
 
@@ -8125,7 +8077,7 @@ impl<M: Clone> MetaInterp<M> {
         live_values: &[Value],
         pin: &crate::warmstate::GreenRefPin,
         force_finish: bool,
-        jitcell: std::rc::Rc<crate::warmstate::BaseJitCell>,
+        jitcell: std::sync::Arc<crate::warmstate::BaseJitCell>,
     ) -> BackEdgeAction {
         // warmstate.py bound_reached: MetaInterp(...) then
         // compile_and_run_once. The long-lived object stays; attempt
@@ -8388,7 +8340,7 @@ impl<M: Clone> MetaInterp<M> {
             let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
             pin.reload(&mut live);
             let red_arg_types = jd.red_arg_types_as_ir_types();
-            let mut warm_state = Self::jd_warmstate(staticdata, jd_index);
+            let warm_state = Self::jd_warmstate(staticdata, jd_index);
             pin.reload(&mut live);
             let hash = live.get_uhash();
             pin.reload(&mut live);
@@ -9635,10 +9587,7 @@ impl<M: Clone> MetaInterp<M> {
         {
             // pyjitpl.py:2832-2833 `loop_token.retraced_count |=
             // loop_token.FORCE_BRIDGE_SEGMENTING`.
-            let cur = source_jct.retraced_count.get();
-            source_jct
-                .retraced_count
-                .set(cur | majit_backend::JitCellToken::FORCE_BRIDGE_SEGMENTING);
+            source_jct.force_bridge_segmenting();
         }
     }
 
@@ -9939,10 +9888,10 @@ impl<M: Clone> MetaInterp<M> {
         // `virtualizable_arg_index`) used by warmstate cell lookup and the
         // backend's `handle_call_assembler` rewrite.  These are
         // interior-mutable so they can be written.
-        token.green_key.set(green_key);
-        token
-            .virtualizable_arg_index
-            .set(driver_descriptor.and_then(JitDriverStaticData::virtualizable_arg_index));
+        token.set_green_key(green_key);
+        token.set_virtualizable_arg_index(
+            driver_descriptor.and_then(JitDriverStaticData::virtualizable_arg_index),
+        );
     }
 
     /// `compile.py make_jitcell_token(jitdriver_sd)` always names the compiling
@@ -14867,12 +14816,11 @@ impl<M: Clone> MetaInterp<M> {
                 .unwrap_or(false),
             "entry door used before register_jitdriver_sd/make_enter_function"
         );
-        // `confirm_enter_jit(*args)` runs after the shared warm-state borrow
-        // ends: the hook may release the GIL or re-enter the JIT. Nothing in
+        // `confirm_enter_jit(*args)` runs after the decision: the hook may release the GIL or re-enter the JIT. Nothing in
         // `maybe_compile_and_run` follows the hook, so the decision is
         // complete before it.
         let (hook, step) = {
-            let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
+            let warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
             let Some(hook) = warm_state.confirm_enter_jit_hook() else {
                 return warm_state.back_edge_step(resolved, None, reds);
             };
@@ -14927,10 +14875,9 @@ impl<M: Clone> MetaInterp<M> {
                 .unwrap_or(false),
             "entry door used before register_jitdriver_sd/make_enter_function"
         );
-        // `confirm_enter_jit(*args)` runs after the shared warm-state borrow
-        // ends; see `maybe_compile_and_run_step_on_driver`.
+        // `confirm_enter_jit(*args)` runs after the decision; see `maybe_compile_and_run_step_on_driver`.
         let (hook, step) = {
-            let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
+            let warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
             let Some(hook) = warm_state.confirm_enter_jit_hook() else {
                 return warm_state.function_entry_step(resolved, None, reds);
             };
@@ -15041,7 +14988,7 @@ impl<M: Clone> MetaInterp<M> {
         let cell_key = self
             .warm_state_ref_for_driver(jd_no)
             .and_then(|warm| warm.get_cell_for_key(&pin, &live))
-            .and_then(|cell| cell.cell_key.get())?;
+            .and_then(|cell| cell.cell_key())?;
         self.has_compiled_targets(cell_key).then_some(cell_key)
     }
 
@@ -15106,16 +15053,18 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     /// `warmstate.py bound_reached` `cell` of the active attempt.
-    pub fn starting_jitcell(&self) -> Option<std::rc::Rc<crate::warmstate::BaseJitCell>> {
+    pub fn starting_jitcell(&self) -> Option<std::sync::Arc<crate::warmstate::BaseJitCell>> {
         self.tracing
             .as_ref()
             .and_then(|ctx| ctx.jitcell.as_ref())
-            .map(|mark| std::rc::Rc::clone(mark.cell()))
+            .map(|mark| std::sync::Arc::clone(mark.cell()))
     }
 
     /// Move the marked cell out of the live `TraceCtx`.
     /// `warmstate.py bound_reached` `finally` then owns `cell.flags &= ~JC_TRACING`.
-    pub fn take_starting_jitcell(&mut self) -> Option<std::rc::Rc<crate::warmstate::BaseJitCell>> {
+    pub fn take_starting_jitcell(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::warmstate::BaseJitCell>> {
         self.tracing
             .as_mut()
             .and_then(|ctx| ctx.jitcell.take())
@@ -15836,7 +15785,7 @@ impl<M: Clone> MetaInterp<M> {
         // memmgr.py `release_all_loops`: `self.alive_loops.clear()` only.
         // No compiled/Python execution is reachable while this short shared
         // MemoryManager handle mutates its RefCell.
-        let mut memory_manager = self.staticdata.memory_manager.clone();
+        let memory_manager = &self.staticdata.memory_manager;
         memory_manager.release_all_loops();
     }
 
@@ -15846,7 +15795,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `CompiledLoopToken::drop` does.
     pub fn try_to_free_some_loops(&mut self) {
         // Same bounded metadata-only borrow as `release_all_driver_loops`.
-        let mut memory_manager = self.staticdata.memory_manager.clone();
+        let memory_manager = &self.staticdata.memory_manager;
         let _ = memory_manager.next_generation();
     }
 
@@ -16031,7 +15980,10 @@ impl<M: Clone> MetaInterp<M> {
     fn record_loop_or_bridge(&self, original: &Arc<JitCellToken>, ops: &[majit_ir::OpRc]) {
         // `compile.py` `assert original_jitcell_token.generation > 0`.
         debug_assert!(
-            original.generation.get() > 0,
+            original
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
             "compile.py:179 — token must be registered with memmgr before record_loop_or_bridge"
         );
         //
@@ -16308,7 +16260,7 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter()
                 .filter_map(|jd| jd.warmstate.as_ref())
-                .any(|ws| ws.borrow().probe_cell_token_upgrades(green_key))
+                .any(|ws| ws.probe_cell_token_upgrades(green_key))
         })
     }
 
@@ -16355,7 +16307,7 @@ impl<M: Clone> MetaInterp<M> {
         self.staticdata.with_jitdrivers_sd(|jds| {
             jds.iter()
                 .filter_map(|jd| jd.warmstate.as_ref())
-                .any(|ws| ws.borrow().bucket_is_chained(green_key))
+                .any(|ws| ws.bucket_is_chained(green_key))
         })
     }
 
@@ -16406,7 +16358,7 @@ impl<M: Clone> MetaInterp<M> {
                 let pin = crate::warmstate::GreenRefPin::pin(&key);
                 let live = pin.live_clone(&key);
                 warm.lookup_chain_with_key(&pin, &live)
-                    .and_then(|cell| cell.cell_key.get())
+                    .and_then(|cell| cell.cell_key())
                     .unwrap_or(green_key_hash)
             }
             None => warm.sole_cell_key(green_key_hash).unwrap_or(green_key_hash),
@@ -16918,7 +16870,7 @@ impl<M: Clone> MetaInterp<M> {
                     &pin,
                     &mut live,
                 );
-                cell.cell_key.set(Some(original_green_key));
+                cell.set_cell_key(original_green_key);
                 self.warm_state_for_driver(compiling_jd)
                     .install_new_cell(original_green_key, Some(cell));
             }
@@ -17209,7 +17161,7 @@ impl<M: Clone> MetaInterp<M> {
             make_jitcell_token(self.jitdriver_index_for_new_token(driver_descriptor.as_deref()));
         // `green_key` is interior-mutable, so it is written through the
         // shared `Arc`.
-        token.green_key.set(original_green_key);
+        token.set_green_key(original_green_key);
         self.configure_loop_token_for_driver(
             token.as_ref(),
             original_green_key,
@@ -18231,7 +18183,7 @@ impl<M: Clone> MetaInterp<M> {
         // jitdriver_sd is the source loop's outermost driver, including when
         // this guard was recorded while inlining another recursive portal.
         let source_jitdriver_index = source_jct.outermost_jitdriver_index;
-        self.force_finish_trace = source_jct.retraced_count.get()
+        self.force_finish_trace = source_jct.get_retraced_count()
             & majit_backend::JitCellToken::FORCE_BRIDGE_SEGMENTING
             != 0;
         let mut ctx = crate::trace_ctx::TraceCtx::new_with_cpu(
@@ -22049,7 +22001,7 @@ impl<M: Clone> MetaInterp<M> {
                 staticdata,
                 ..
             } = self;
-            let mut warm = Self::jd_warmstate(staticdata, jd_index);
+            let warm = Self::jd_warmstate(staticdata, jd_index);
             return match warm.get_assembler_token_with_key(pin, live, |memmgr| {
                 compile::compile_tmp_callback(
                     &**backend,
@@ -22087,7 +22039,7 @@ impl<M: Clone> MetaInterp<M> {
             staticdata,
             ..
         } = self;
-        let mut warm = Self::jd_warmstate(staticdata, jd_index);
+        let warm = Self::jd_warmstate(staticdata, jd_index);
         match warm.get_assembler_token(green_key, |memmgr| {
             compile::compile_tmp_callback(
                 &**backend,
@@ -25426,8 +25378,7 @@ impl MetaInterpStaticData {
                 // jd._should_unroll_one_iteration_ptr. A shell's WarmEnterState
                 // may already exist from make_enter_function, so copy the ptr
                 // whenever a descriptor lands on a live state.
-                ws.borrow_mut()
-                    .set_should_unroll_one_iteration_ptr(jd.should_unroll_one_iteration_ptr);
+                ws.set_should_unroll_one_iteration_ptr(jd.should_unroll_one_iteration_ptr);
             }
             jd.index = Some(idx); // call.py `CallControl.__init__` `jd.index = index`
             if replace_slot {
@@ -26819,12 +26770,12 @@ mod metainterp_static_data_tests {
     }
 
     #[test]
-    fn force_start_tracing_cell_with_a_resolved_miss_installs_a_new_cell() {
+    fn force_start_tracing_cell_with_a_stale_miss_marks_the_filed_cell() {
         let _test_gil = crate::test_gil();
         use crate::BackEdgeAction;
         // `warmstate.py bound_reached`: a door miss (`cell is None`) builds
-        // `JitCell(*greenargs)` and installs it; it does not walk the chain
-        // again. A known miss must not mark a cell already in that bucket.
+        // `JitCell(*greenargs)` and installs it. Another thread can have
+        // installed one since the miss, and one green key is one cell.
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let key = gk(0xA155);
@@ -26850,30 +26801,23 @@ mod metainterp_static_data_tests {
             )
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
-        assert!(
-            !installed
-                .flags
-                .get()
-                .contains(crate::warmstate::JcFlags::JC_TRACING),
-            "a known miss must not mark the previously installed cell"
-        );
         let marked = meta
             .starting_green_key()
             .expect("force_start_tracing_cell marked a cell");
-        let new_cell = meta
+        let filed = meta
             .warm_state_for_driver(0)
             .cell_by_key(marked)
             .expect("the marked key names a cell");
         assert!(
-            new_cell
+            filed
                 .flags
                 .get()
                 .contains(crate::warmstate::JcFlags::JC_TRACING),
-            "the tracing cell is the one bound_reached just installed"
+            "the marked key names the tracing cell"
         );
         assert!(
-            !std::rc::Rc::ptr_eq(&new_cell, &installed),
-            "the tracing cell is a new cell"
+            std::sync::Arc::ptr_eq(&filed, &installed),
+            "the tracing cell is the one filed since the miss"
         );
     }
 
@@ -27048,7 +26992,7 @@ mod metainterp_static_data_tests {
 
         let cell = start(&mut meta, 1);
         let taken = meta.take_starting_jitcell().expect("the attempt's cell");
-        assert!(std::rc::Rc::ptr_eq(&cell, &taken));
+        assert!(std::sync::Arc::ptr_eq(&cell, &taken));
         drop(meta.tracing.take());
         assert!(taken.is_tracing(), "the taker owns the finally");
     }
@@ -27393,14 +27337,13 @@ mod metainterp_static_data_tests {
     }
 
     /// `warmstate.py maybe_compile_and_run` / `bound_reached` call
-    /// `confirm_enter_jit(*args)` as an ordinary callback. The shared
-    /// `jitdriver_sd.warmstate` must not be borrowed while it runs: the hook
-    /// may release the GIL, and another thread's entry then borrows the same
-    /// state.
+    /// `confirm_enter_jit(*args)` as an ordinary callback. No lock of
+    /// the shared `jitdriver_sd.warmstate` may be held while it runs: the hook
+    /// may release the GIL, and another thread's entry then takes it.
     #[test]
-    fn confirm_enter_jit_runs_with_the_shared_warm_state_unborrowed() {
+    fn confirm_enter_jit_runs_with_the_shared_warm_state_unlocked() {
         let _test_gil = crate::test_gil();
-        type SharedWarm = std::rc::Rc<std::cell::RefCell<crate::warmstate::WarmEnterState>>;
+        type SharedWarm = std::sync::Arc<crate::warmstate::WarmEnterState>;
         thread_local! {
             static WARM: std::cell::RefCell<Option<SharedWarm>> =
                 const { std::cell::RefCell::new(None) };
@@ -27410,7 +27353,7 @@ mod metainterp_static_data_tests {
             let free = WARM.with(|warm| {
                 warm.borrow()
                     .as_ref()
-                    .is_some_and(|rc| rc.try_borrow_mut().is_ok())
+                    .is_some_and(|warm| warm.counter.chains_are_unlocked())
             });
             FREE.with(|seen| seen.borrow_mut().push(free));
             true
@@ -27472,7 +27415,7 @@ mod metainterp_static_data_tests {
         assert_eq!(
             seen,
             [true, true],
-            "the back-edge door and bound_reached each ran the hook once, unborrowed"
+            "the back-edge door and bound_reached each ran the hook once, unlocked"
         );
     }
 
@@ -31255,8 +31198,8 @@ mod metainterp_static_data_tests {
         meta.finish_setup_descrs_for_jitdrivers();
 
         let green_key = gk(0x1e12);
-        let mut primary_token = majit_backend::JitCellToken::new(41);
-        primary_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let primary_token = majit_backend::JitCellToken::new(41);
+        primary_token.set_virtualizable_arg_index(None);
         let primary_token = std::sync::Arc::new(primary_token);
         meta.warm_state_for_driver(0)
             .memory_manager
@@ -31269,8 +31212,8 @@ mod metainterp_static_data_tests {
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&primary_token))
         });
 
-        let mut compiling_token = majit_backend::JitCellToken::new(42);
-        compiling_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let compiling_token = majit_backend::JitCellToken::new(42);
+        compiling_token.set_virtualizable_arg_index(None);
         let compiling_token = std::sync::Arc::new(compiling_token);
         meta.warm_state_for_driver(idx1)
             .memory_manager
@@ -31329,8 +31272,8 @@ mod metainterp_static_data_tests {
         meta.finish_setup_descrs_for_jitdrivers();
 
         let green_key = gk(0x2d22);
-        let mut portal_token = majit_backend::JitCellToken::new(51);
-        portal_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let portal_token = majit_backend::JitCellToken::new(51);
+        portal_token.set_virtualizable_arg_index(None);
         let portal_token = std::sync::Arc::new(portal_token);
         meta.warm_state_for_driver(0)
             .memory_manager
@@ -31343,8 +31286,8 @@ mod metainterp_static_data_tests {
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&portal_token))
         });
 
-        let mut genentry_token = majit_backend::JitCellToken::new(52);
-        genentry_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let genentry_token = majit_backend::JitCellToken::new(52);
+        genentry_token.set_virtualizable_arg_index(None);
         let genentry_token = std::sync::Arc::new(genentry_token);
         meta.warm_state_for_driver(idx2)
             .memory_manager
@@ -31397,8 +31340,8 @@ mod metainterp_static_data_tests {
         meta.finish_setup_descrs_for_jitdrivers();
 
         let green_key = gk(0x1e13);
-        let mut primary_token = majit_backend::JitCellToken::new(51);
-        primary_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let primary_token = majit_backend::JitCellToken::new(51);
+        primary_token.set_virtualizable_arg_index(None);
         let primary_token = std::sync::Arc::new(primary_token);
         meta.warm_state_for_driver(0)
             .memory_manager
@@ -31415,7 +31358,9 @@ mod metainterp_static_data_tests {
             .memory_manager
             .next_generation();
         assert_ne!(
-            primary_token.generation.get(),
+            primary_token
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed),
             meta.warm_state_for_driver(0)
                 .memory_manager
                 .current_generation()
@@ -31424,7 +31369,9 @@ mod metainterp_static_data_tests {
         meta.active_jitdriver_sd = Some(idx1);
         meta.keep_loop_alive(green_key.get_uhash());
         assert_eq!(
-            primary_token.generation.get(),
+            primary_token
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed),
             meta.warm_state_for_driver(0)
                 .memory_manager
                 .current_generation(),
@@ -31584,7 +31531,7 @@ mod metainterp_static_data_tests {
             crate::warmstate::GreenRefPin::with(&key, |__p, __l| meta
                 .warm_state_for_driver(idx1)
                 .lookup_chain_with_key(__p, __l))
-            .and_then(|c| c.cell_key.get()),
+            .and_then(|c| c.cell_key()),
             Some(cell),
             "closing greens land on jitdriver_sd.warmstate"
         );
@@ -35410,7 +35357,7 @@ mod tests {
         // handing memo.consts to the guard; the optimizer owns it meanwhile.
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        drop(meta.warm_state_for_driver(0));
+        meta.warm_state_for_driver(0);
         let optimizer = meta.make_optimizer();
         let dead = GcRef(0x96E6_5100);
         let live = GcRef(0x96E6_6100);
@@ -37146,8 +37093,8 @@ mod tests {
 
         let _fresh_token_keepalive = {
             let compiling_jd = meta.active_jitdriver_sd.unwrap_or(0);
-            let mut fresh_token = JitCellToken::new(9003);
-            fresh_token.green_key = std::cell::Cell::new(green_key.get_uhash());
+            let fresh_token = JitCellToken::new(9003);
+            fresh_token.set_green_key(green_key.get_uhash());
             let fresh_arc = std::sync::Arc::new(fresh_token);
             crate::warmstate::GreenRefPin::with(&green_key, |__p, __l| {
                 meta.warm_state_for_driver(compiling_jd)
@@ -38356,8 +38303,8 @@ mod tests {
             vec![("frame", Type::Int)],
         ));
         let green_key = gk(55);
-        let mut token = majit_backend::JitCellToken::new(4242);
-        token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let token = majit_backend::JitCellToken::new(4242);
+        token.set_virtualizable_arg_index(None);
         let token = std::sync::Arc::new(token);
         // `compile.py` — `send_loop_to_backend` registers the token
         // with `MemoryManager` BEFORE any cell sees it. The cell keeps only a
@@ -38538,8 +38485,8 @@ mod tests {
         meta.finish_setup_descrs_for_jitdrivers();
 
         let green_key = gk(55);
-        let mut primary_token = majit_backend::JitCellToken::new(11);
-        primary_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let primary_token = majit_backend::JitCellToken::new(11);
+        primary_token.set_virtualizable_arg_index(None);
         let primary_token = std::sync::Arc::new(primary_token);
         meta.warm_state_for_driver(0)
             .memory_manager
@@ -38552,8 +38499,8 @@ mod tests {
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&primary_token))
         });
 
-        let mut target_token = majit_backend::JitCellToken::new(22);
-        target_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let target_token = majit_backend::JitCellToken::new(22);
+        target_token.set_virtualizable_arg_index(None);
         let target_token = std::sync::Arc::new(target_token);
         meta.warm_state_for_driver(idx1)
             .memory_manager
@@ -38646,8 +38593,8 @@ mod tests {
         meta.finish_setup_descrs_for_jitdrivers();
 
         let green_key = gk(55);
-        let mut primary_token = majit_backend::JitCellToken::new(11);
-        primary_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let primary_token = majit_backend::JitCellToken::new(11);
+        primary_token.set_virtualizable_arg_index(None);
         let primary_token = std::sync::Arc::new(primary_token);
         meta.warm_state_for_driver(0)
             .memory_manager
@@ -38660,8 +38607,8 @@ mod tests {
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&primary_token))
         });
 
-        let mut target_token = majit_backend::JitCellToken::new(22);
-        target_token.virtualizable_arg_index = std::cell::Cell::new(None);
+        let target_token = majit_backend::JitCellToken::new(22);
+        target_token.set_virtualizable_arg_index(None);
         let target_token = std::sync::Arc::new(target_token);
         meta.warm_state_for_driver(idx1)
             .memory_manager
@@ -39252,7 +39199,7 @@ mod tests {
         let stale = std::sync::Arc::new(JitCellToken::new(4));
         stale.set_retraced_count(u32::MAX);
         assert_ne!(
-            stale.retraced_count.get() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
+            stale.get_retraced_count() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
             0,
             "the sentinel arms bridge segmenting, which is what must not travel"
         );
@@ -39317,7 +39264,7 @@ mod tests {
         let original_green_key = green_key.clone();
         stale.set_retraced_count(u32::MAX);
         assert_ne!(
-            stale.retraced_count.get() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
+            stale.get_retraced_count() & JitCellToken::FORCE_BRIDGE_SEGMENTING,
             0,
             "the sentinel arms bridge segmenting, which is what must not travel"
         );
@@ -39546,7 +39493,7 @@ mod tests {
         );
         let hash = crate::green_key_from_code_ptr(code, pc);
         let cell = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
-            let mut ws = meta.warm_state_for_driver(0);
+            let ws = meta.warm_state_for_driver(0);
             ws.ensure_cell_for_key(__p, __l);
             ws.lookup_chain_with_key(__p, __l)
         })
@@ -39904,7 +39851,7 @@ mod tests {
                 cell.comparekey(&values, &types),
                 "JitCell(*greenargs) stores comparekey"
             );
-            assert!(cell.next.borrow().is_none(), "these greens own one cell");
+            assert!(cell.next.get().is_none(), "these greens own one cell");
         }
 
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
