@@ -6175,7 +6175,7 @@ struct RegisterLayout {
     /// Compile-time depth bound from `code.max_stackdepth` (= CPython
     /// `co_stacksize`). Used directly without clamping so it matches the
     /// runtime PyFrame allocation `nlocals + ncells + max_stackdepth`
-    /// (`pyframe.rs`'s `createframe_obj`).
+    /// (`pyframe.rs`'s `PyFrame::__init__`).
     ///
     /// NOTE: this is the FRAME-LENGTH bound. Stack slots are NOT pinned to
     /// identity colors — like body locals they are freely chordal-colored,
