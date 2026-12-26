@@ -693,11 +693,6 @@ pub(crate) fn const_unicode_cache_llunicode(key: &ConstUnicodeCacheKey) -> Resul
     )
 }
 
-/// RPython `_new_copy_contents_fun(...)`.
-fn _new_copy_contents_fun() -> Result<(), TyperError> {
-    Err(rstr_deferred("_new_copy_contents_fun"))
-}
-
 /// RPython `TEMP = GcArray(Ptr(STR))`.
 pub static TEMP: LazyLock<LowLevelType> =
     LazyLock::new(|| LowLevelType::Array(Box::new(Array::gc(STRPTR.clone()))));
@@ -4179,6 +4174,180 @@ pub(crate) fn copy_contents_helper(
         ],
         LowLevelType::Void,
         move |_r, _a, _res| build_copy_contents_helper_graph(name, &str_ptr_clone),
+    )
+}
+
+/// Synthesise `copy_raw_to_string(ptrsrc, dst, dststart, length)` or
+/// `copy_raw_to_unicode` (`rstr.py _new_copy_contents_fun`), the path where
+/// `must_split_gc_address_space()` is False:
+///
+/// ```python
+/// assert length >= 0
+/// adst = _get_raw_buf(SRC_TP, dst, dststart)
+/// asrc = llmemory.cast_ptr_to_adr(ptrsrc)
+/// asrc = asrc + llmemory.itemoffsetof(typeOf(ptrsrc).TO, 0)
+/// llmemory.raw_memcopy(asrc, adst, llmemory.sizeof(CHAR_TP) * length)
+/// keepalive_until_here(dst)
+/// ```
+fn build_copy_raw_to_string_helper_graph(
+    name: &str,
+    str_ptr: &LowLevelType,
+    raw_ptr: &LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    let (str_struct, chars_array_ty, char_tp) = copy_contents_types(str_ptr)?;
+    let LowLevelType::Ptr(raw) = raw_ptr else {
+        return Err(TyperError::message(format!(
+            "{name}: {raw_ptr:?} is not a Ptr"
+        )));
+    };
+    let raw_array_ty = LowLevelType::from(raw.TO.clone());
+    let offsetof_chars = llmemory::offsetof(&str_struct, "chars").map_err(TyperError::message)?;
+    let itemoffset_chars =
+        llmemory::itemoffsetof(&chars_array_ty, 0).map_err(TyperError::message)?;
+    let itemoffset_raw = llmemory::itemoffsetof(&raw_array_ty, 0).map_err(TyperError::message)?;
+    let sizeof_char = llmemory::sizeof(&char_tp, None).map_err(TyperError::message)?;
+
+    let ptrsrc = variable_with_lltype("ptrsrc", raw_ptr.clone());
+    let dst = variable_with_lltype("dst", str_ptr.clone());
+    let dststart = variable_with_lltype("dststart", LowLevelType::Signed);
+    let length = variable_with_lltype("length", LowLevelType::Signed);
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(ptrsrc.clone()),
+        Hlvalue::Variable(dst.clone()),
+        Hlvalue::Variable(dststart.clone()),
+        Hlvalue::Variable(length.clone()),
+    ]);
+    let return_var = variable_with_lltype("result", LowLevelType::Void);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(return_var),
+    );
+
+    let signed_offset = |off: llmemory::AddressOffset| {
+        constant_with_lltype(ConstValue::AddressOffset(off), LowLevelType::Signed)
+    };
+    let genop = |op: &str, args: Vec<Hlvalue>, result: LowLevelType| {
+        let v_result = variable_with_lltype("v", result);
+        startblock.borrow_mut().operations.push(SpaceOperation::new(
+            op,
+            args,
+            Hlvalue::Variable(v_result.clone()),
+        ));
+        Hlvalue::Variable(v_result)
+    };
+    let zero = || constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed);
+    let check = |v_ok: Hlvalue, message: String| {
+        let c_message = constant_with_lltype(ConstValue::byte_str(message), LowLevelType::Void);
+        genop("debug_assert", vec![v_ok, c_message], LowLevelType::Void);
+    };
+
+    let v_length = Hlvalue::Variable(length);
+    let v_dststart = Hlvalue::Variable(dststart);
+    let v_nonneg = genop("int_ge", vec![v_length.clone(), zero()], LowLevelType::Bool);
+    check(v_nonneg, format!("{name}: negative length"));
+    // `_get_raw_buf`: `assert ofs >= 0`.
+    let v_nonneg = genop(
+        "int_ge",
+        vec![v_dststart.clone(), zero()],
+        LowLevelType::Bool,
+    );
+    check(v_nonneg, format!("{name}: negative dststart"));
+
+    let c_sizeof_char = constant_with_lltype(sizeof_char, LowLevelType::Signed);
+    let mut adst = genop(
+        "cast_ptr_to_adr",
+        vec![Hlvalue::Variable(dst.clone())],
+        LowLevelType::Address,
+    );
+    let v_dst_ofs = genop(
+        "int_mul",
+        vec![c_sizeof_char.clone(), v_dststart],
+        LowLevelType::Signed,
+    );
+    for offset in [
+        signed_offset(offsetof_chars),
+        signed_offset(itemoffset_chars),
+        v_dst_ofs,
+    ] {
+        adst = genop("adr_add", vec![adst, offset], LowLevelType::Address);
+    }
+    let asrc = genop(
+        "cast_ptr_to_adr",
+        vec![Hlvalue::Variable(ptrsrc)],
+        LowLevelType::Address,
+    );
+    let asrc = genop(
+        "adr_add",
+        vec![asrc, signed_offset(itemoffset_raw)],
+        LowLevelType::Address,
+    );
+    let v_nbytes = genop(
+        "int_mul",
+        vec![c_sizeof_char, v_length],
+        LowLevelType::Signed,
+    );
+    genop(
+        "raw_memcopy",
+        vec![asrc, adst, v_nbytes],
+        LowLevelType::Void,
+    );
+    genop(
+        "keepalive",
+        vec![Hlvalue::Variable(dst)],
+        LowLevelType::Void,
+    );
+    startblock.closeblock(vec![
+        Link::new(
+            vec![Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::None,
+                LowLevelType::Void,
+            ))],
+            Some(graph.returnblock.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let mut func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    func._jit_look_inside_ = Some(false);
+    func._always_inline_ = AlwaysInline::True;
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        ["ptrsrc", "dst", "dststart", "length"]
+            .map(String::from)
+            .to_vec(),
+        func,
+    ))
+}
+
+/// `rstr.copy_raw_to_string` or `rstr.copy_raw_to_unicode`, by the item type
+/// of `str_ptr`. `raw_ptr` is `rffi.CCHARP` or `rffi.CWCHARP`.
+pub(crate) fn copy_raw_to_string_helper(
+    rtyper: &RPythonTyper,
+    str_ptr: &LowLevelType,
+    raw_ptr: &LowLevelType,
+) -> Result<LowLevelFunction, TyperError> {
+    let (_, _, char_tp) = copy_contents_types(str_ptr)?;
+    let name = if char_tp == LowLevelType::UniChar {
+        "copy_raw_to_unicode"
+    } else {
+        "copy_raw_to_string"
+    };
+    rtyper.lowlevel_helper_function_with_builder(
+        name,
+        vec![
+            raw_ptr.clone(),
+            str_ptr.clone(),
+            LowLevelType::Signed,
+            LowLevelType::Signed,
+        ],
+        LowLevelType::Void,
+        |_, _, _| build_copy_raw_to_string_helper_graph(name, str_ptr, raw_ptr),
     )
 }
 

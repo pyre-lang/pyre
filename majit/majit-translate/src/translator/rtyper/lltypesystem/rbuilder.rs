@@ -3,28 +3,35 @@
 //! This module carries the low-level builder container shapes, reprs, and
 //! append/grow/build helper graphs. The public lltype names match upstream:
 //! `STRINGPIECE`, `STRINGBUILDER`, `UNICODEPIECE`, `UNICODEBUILDER`,
-//! `BaseStringBuilderRepr`, `StringBuilderRepr`, and
-//! `UnicodeBuilderRepr`.
+//! `StringBuilderRepr`, and `UnicodeBuilderRepr`.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::flowspace::model::{
-    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
-    SpaceOperation, Variable, c_last_exception,
+    AlwaysInline, Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc,
+    Hlvalue, Link, SpaceOperation, Variable, c_last_exception,
 };
 use crate::flowspace::pygraph::PyGraph;
 use crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID;
 use crate::translator::rtyper::error::TyperError;
-use crate::translator::rtyper::lltypesystem::llmemory::{itemoffsetof, sizeof};
+use crate::translator::rtyper::lltypesystem::llmemory::{itemoffsetof, offsetof, sizeof};
 use crate::translator::rtyper::lltypesystem::lltype::{
     Array, ForwardReference, LowLevelType, Ptr, PtrTarget, Struct,
 };
-use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, UNICODEPTR};
-use crate::translator::rtyper::rmodel::{RTypeResult, Repr, ReprState};
+use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CWCHARP};
+use crate::translator::rtyper::lltypesystem::rstr::{
+    STRPTR, UNICODEPTR, build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
+    copy_contents_helper, copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr,
+    struct_lltype_from_strptr,
+};
+use crate::translator::rtyper::rbuilder::AbstractStringBuilderRepr;
+use crate::translator::rtyper::rmodel::{
+    PtrRepr, RTypeResult, Repr, ReprState, gc_flavor_const, lowlevel_type_const,
+};
 use crate::translator::rtyper::rtyper::{
-    ConvertedTo, HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype, exception_args,
+    HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype, exception_args,
     functionptr_const, helper_pygraph_from_graph, variable_with_lltype, void_field_const,
 };
 
@@ -133,52 +140,6 @@ pub static UNICODEBUILDER: LazyLock<LowLevelType> = LazyLock::new(|| {
 pub static UNICODEBUILDERPTR: LazyLock<LowLevelType> =
     LazyLock::new(|| ptr_to_lowlevel(UNICODEBUILDER.clone()));
 
-fn builder_runtime_deferred(name: &str) -> TyperError {
-    TyperError::missing_rtype_operation(format!(
-        "lltypesystem.rbuilder.{name} - low-level StringBuilder runtime helper deferred"
-    ))
-}
-
-pub fn _ll_append() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("_ll_append"))
-}
-
-pub fn ll_grow_by() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_grow_by"))
-}
-
-pub fn ll_grow_and_append() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_grow_and_append"))
-}
-
-pub fn ll_append() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append"))
-}
-
-pub fn ll_jit_append() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_jit_append"))
-}
-
-pub fn ll_append_res0() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append_res0"))
-}
-
-pub fn ll_append_char() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append_char"))
-}
-
-pub fn ll_append_slice() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append_slice"))
-}
-
-pub fn ll_jit_append_slice() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_jit_append_slice"))
-}
-
-pub fn ll_append_res_slice() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append_res_slice"))
-}
-
 pub const MAX_N: usize = 10;
 
 pub fn make_func_for_size(N: usize) -> (String, String, usize) {
@@ -191,30 +152,6 @@ pub fn make_func_for_size(N: usize) -> (String, String, usize) {
 
 pub static unroll_func_for_size: LazyLock<Vec<(String, String, usize)>> =
     LazyLock::new(|| (2..=MAX_N).map(make_func_for_size).collect());
-
-pub fn ll_jit_try_append_slice() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_jit_try_append_slice"))
-}
-
-pub fn ll_append_multiple_char() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append_multiple_char"))
-}
-
-pub fn _ll_append_multiple_char() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("_ll_append_multiple_char"))
-}
-
-pub fn ll_jit_try_append_multiple_char() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_jit_try_append_multiple_char"))
-}
-
-pub fn ll_append_charpsize() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_append_charpsize"))
-}
-
-pub fn ll_getlength() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_getlength"))
-}
 
 /// Synthesise `ll_getlength(ll_builder)` (`rbuilder.py`):
 /// `ll_builder.total_size - (ll_builder.current_end - ll_builder.current_pos)`.
@@ -296,71 +233,6 @@ pub fn build_ll_getlength_helper_graph(
         vec!["ll_builder".to_string()],
         func,
     ))
-}
-
-/// SPIKE (L4-first, task #49): a minimal `ll_build(ll_builder)` helper
-/// that returns `ll_builder.current_buf` unchanged. Used only to prove
-/// the rtyper method-dispatch pipeline; **not runtime-correct** (it does
-/// not fold `extra_pieces` or shrink to `current_pos`). The full
-/// `build_ll_build_helper_graph` (fold_pieces + shrink_final closure)
-/// replaces it in L2-full.
-pub fn build_ll_build_spike_helper_graph(
-    name: &str,
-    builder_ptr_lltype: LowLevelType,
-    buf_lltype: LowLevelType,
-) -> Result<PyGraph, TyperError> {
-    let ll_builder = variable_with_lltype("ll_builder", builder_ptr_lltype);
-    let startblock = Block::shared(vec![Hlvalue::Variable(ll_builder.clone())]);
-    let return_var = variable_with_lltype("result", buf_lltype.clone());
-    let mut graph = FunctionGraph::with_return_var(
-        name.to_string(),
-        startblock.clone(),
-        Hlvalue::Variable(return_var),
-    );
-    let current_buf = variable_with_lltype("current_buf", buf_lltype);
-    startblock.borrow_mut().operations.push(SpaceOperation::new(
-        "getfield",
-        vec![
-            Hlvalue::Variable(ll_builder),
-            void_field_const("current_buf"),
-        ],
-        Hlvalue::Variable(current_buf.clone()),
-    ));
-    startblock.closeblock(vec![
-        Link::new(
-            vec![Hlvalue::Variable(current_buf)],
-            Some(graph.returnblock.clone()),
-            None,
-        )
-        .into_ref(),
-    ]);
-
-    let func = GraphFunc::new(
-        name.to_string(),
-        Constant::new(ConstValue::Dict(Default::default())),
-    );
-    graph.func = Some(func.clone());
-    Ok(helper_pygraph_from_graph(
-        graph,
-        vec!["ll_builder".to_string()],
-        func,
-    ))
-}
-
-pub fn ll_build() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_build"))
-}
-
-pub fn ll_shrink_final() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_shrink_final"))
-}
-
-pub fn ll_fold_pieces() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_fold_pieces"))
-}
-
-pub fn ll_bool() -> Result<(), TyperError> {
-    Err(builder_runtime_deferred("ll_bool"))
 }
 
 /// Synthesise `ll_bool(ll_builder)` (`rbuilder.py`):
@@ -546,51 +418,215 @@ pub fn build_ll_new_helper_graph(
     ))
 }
 
-/// Stub `ll_shrink_array(buf, smallerlength) -> buf` — an identity the
-/// codewriter never executes.  `rgc.ll_shrink_array` is an `@jit.oopspec`
-/// (`rgc.py`), so the `direct_call` naming this helper lowers to a
-/// `ShrinkArray` residual (`jtransform._handle_rgc_call`), which does the real
-/// shrink at runtime (`eval.rs ll_shrink_array` / `opt_call_shrink_array`).
-/// The body exists only so [`functionptr_const`] has a graph to name; it
-/// carries NO `shrink_array` op (which has no rtyper lowering arm), so it
-/// stays drain-safe even if the codewriter enumerates it as a helper.  The
-/// binding is `mark_oopspec(["ll_shrink_array"], "rgc.ll_shrink_array")` in
-/// `lib.rs`.
-pub fn build_ll_shrink_array_stub_helper_graph(
+/// Synthesise `rgc.ll_shrink_array(p, smallerlength)` for `STR` / `UNICODE`,
+/// the path where `must_split_gc_address_space()` is False:
+///
+/// ```python
+/// if llop.shrink_array(lltype.Bool, p, smallerlength):
+///     return p    # done by the GC
+/// TP = lltype.typeOf(p).TO
+/// newp = lltype.malloc(TP, smallerlength)
+/// field = getattr(p, TP._names[0])
+/// setattr(newp, TP._names[0], field)
+/// offset = offsetof(TP, TP._arrayfld) + itemoffsetof(ARRAY, 0)
+/// raw_memcopy(cast_ptr_to_adr(p) + offset, cast_ptr_to_adr(newp) + offset,
+///             sizeof(ARRAY.OF) * smallerlength)
+/// keepalive_until_here(p)
+/// keepalive_until_here(newp)
+/// return newp
+/// ```
+///
+/// The codewriter handles the call by its oopspec, so the JIT never looks
+/// inside. `lib.rs` marks the graph's name.
+fn build_ll_shrink_array_helper_graph(
     name: &str,
-    buf_lltype: LowLevelType,
+    buf_lltype: &LowLevelType,
 ) -> Result<PyGraph, TyperError> {
-    let buf = variable_with_lltype("buf", buf_lltype.clone());
+    let struct_lltype = struct_lltype_from_strptr(buf_lltype)?;
+    let LowLevelType::Struct(body) = &struct_lltype else {
+        return Err(TyperError::message(format!(
+            "{name}: {struct_lltype:?} is not a Struct"
+        )));
+    };
+    let [first_field, _] = body._names.as_slice() else {
+        return Err(TyperError::message(format!(
+            "{name}: assert len(TP._names) == 2"
+        )));
+    };
+    let arrayfld = body
+        ._arrayfld
+        .as_deref()
+        .ok_or_else(|| TyperError::message(format!("{name}: {} has no array", body._name)))?;
+    let field_type = |field: &str| {
+        body.getattr_field_type(field)
+            .ok_or_else(|| TyperError::message(format!("{name}: no field {field}")))
+    };
+    let first_type = field_type(first_field)?;
+    let array_type = field_type(arrayfld)?;
+    let LowLevelType::Array(array) = &array_type else {
+        return Err(TyperError::message(format!(
+            "{name}: {array_type:?} is not an Array"
+        )));
+    };
+
+    let p = variable_with_lltype("p", buf_lltype.clone());
     let smallerlength = variable_with_lltype("smallerlength", LowLevelType::Signed);
     let startblock = Block::shared(vec![
-        Hlvalue::Variable(buf.clone()),
-        Hlvalue::Variable(smallerlength),
+        Hlvalue::Variable(p.clone()),
+        Hlvalue::Variable(smallerlength.clone()),
     ]);
-    let return_var = variable_with_lltype("result", buf_lltype);
+    let return_var = variable_with_lltype("result", buf_lltype.clone());
     let mut graph = FunctionGraph::with_return_var(
         name.to_string(),
         startblock.clone(),
         Hlvalue::Variable(return_var),
     );
+    let genop = |block: &BlockRef, op: &str, args: Vec<Hlvalue>, result: LowLevelType| {
+        let v_result = variable_with_lltype("v", result);
+        block.borrow_mut().operations.push(SpaceOperation::new(
+            op,
+            args,
+            Hlvalue::Variable(v_result.clone()),
+        ));
+        Hlvalue::Variable(v_result)
+    };
+    let bool_case = |b| {
+        Some(constant_with_lltype(
+            ConstValue::Bool(b),
+            LowLevelType::Bool,
+        ))
+    };
+
+    let v_done = genop(
+        &startblock,
+        "shrink_array",
+        vec![
+            Hlvalue::Variable(p.clone()),
+            Hlvalue::Variable(smallerlength.clone()),
+        ],
+        LowLevelType::Bool,
+    );
+    let v_old = Hlvalue::Variable(variable_with_lltype("p", buf_lltype.clone()));
+    let v_length = Hlvalue::Variable(variable_with_lltype("smallerlength", LowLevelType::Signed));
+    let copyblock = Block::shared(vec![v_old.clone(), v_length.clone()]);
+    startblock.borrow_mut().exitswitch = Some(v_done);
     startblock.closeblock(vec![
         Link::new(
-            vec![Hlvalue::Variable(buf)],
+            vec![
+                Hlvalue::Variable(p.clone()),
+                Hlvalue::Variable(smallerlength),
+            ],
+            Some(copyblock.clone()),
+            bool_case(false),
+        )
+        .into_ref(),
+        Link::new(
+            vec![Hlvalue::Variable(p)],
             Some(graph.returnblock.clone()),
-            None,
+            bool_case(true),
         )
         .into_ref(),
     ]);
 
-    let func = GraphFunc::new(
+    let v_new = genop(
+        &copyblock,
+        "malloc_varsize",
+        vec![
+            lowlevel_type_const(struct_lltype.clone()),
+            gc_flavor_const()?,
+            v_length.clone(),
+        ],
+        buf_lltype.clone(),
+    );
+    let v_field = genop(
+        &copyblock,
+        "getfield",
+        vec![v_old.clone(), void_field_const(first_field)],
+        first_type,
+    );
+    genop(
+        &copyblock,
+        "setfield",
+        vec![v_new.clone(), void_field_const(first_field), v_field],
+        LowLevelType::Void,
+    );
+    let offsets = [
+        offsetof(&struct_lltype, arrayfld).map_err(TyperError::message)?,
+        itemoffsetof(&array_type, 0).map_err(TyperError::message)?,
+    ];
+    let items_adr = |v_ptr: &Hlvalue| {
+        let mut adr = genop(
+            &copyblock,
+            "cast_ptr_to_adr",
+            vec![v_ptr.clone()],
+            LowLevelType::Address,
+        );
+        for offset in &offsets {
+            let c_offset = constant_with_lltype(
+                ConstValue::AddressOffset(offset.clone()),
+                LowLevelType::Signed,
+            );
+            adr = genop(
+                &copyblock,
+                "adr_add",
+                vec![adr, c_offset],
+                LowLevelType::Address,
+            );
+        }
+        adr
+    };
+    let source_addr = items_adr(&v_old);
+    let dest_addr = items_adr(&v_new);
+    let c_itemsize = constant_with_lltype(
+        sizeof(&array.OF, None).map_err(TyperError::message)?,
+        LowLevelType::Signed,
+    );
+    let v_size = genop(
+        &copyblock,
+        "int_mul",
+        vec![c_itemsize, v_length],
+        LowLevelType::Signed,
+    );
+    genop(
+        &copyblock,
+        "raw_memcopy",
+        vec![source_addr, dest_addr, v_size],
+        LowLevelType::Void,
+    );
+    genop(&copyblock, "keepalive", vec![v_old], LowLevelType::Void);
+    genop(
+        &copyblock,
+        "keepalive",
+        vec![v_new.clone()],
+        LowLevelType::Void,
+    );
+    copyblock.closeblock(vec![
+        Link::new(vec![v_new], Some(graph.returnblock.clone()), None).into_ref(),
+    ]);
+
+    let mut func = GraphFunc::new(
         name.to_string(),
         Constant::new(ConstValue::Dict(Default::default())),
     );
+    func.oopspec = Some("rgc.ll_shrink_array(p, smallerlength)".to_string());
     graph.func = Some(func.clone());
     Ok(helper_pygraph_from_graph(
         graph,
-        vec!["buf".to_string(), "smallerlength".to_string()],
+        vec!["p".to_string(), "smallerlength".to_string()],
         func,
     ))
+}
+
+fn ll_shrink_array_helper(
+    rtyper: &RPythonTyper,
+    buf_lltype: &LowLevelType,
+) -> Result<LowLevelFunction, TyperError> {
+    rtyper.lowlevel_helper_function_with_builder(
+        "ll_shrink_array",
+        vec![buf_lltype.clone(), LowLevelType::Signed],
+        buf_lltype.clone(),
+        |_, _, _| build_ll_shrink_array_helper_graph("ll_shrink_array", buf_lltype),
+    )
 }
 
 /// Synthesise `ll_shrink_final(ll_builder)` (`rbuilder.py`):
@@ -5897,1009 +5933,633 @@ fn build_ll_arrayfill_helper_graph_with_array(
     ))
 }
 
-/// RPython `class BaseStringBuilderRepr(AbstractStringBuilderRepr)`.
-#[derive(Debug, Default)]
-pub struct BaseStringBuilderRepr;
-
-/// RPython `class StringBuilderRepr(BaseStringBuilderRepr)`.
-#[derive(Debug)]
-pub struct StringBuilderRepr {
-    state: ReprState,
+/// `dont_look_inside`, `unroll_safe`, `dont_inline` and `always_inline` set
+/// an attribute on the function.
+fn with_func_attrs(pygraph: PyGraph, set: impl Fn(&mut GraphFunc)) -> PyGraph {
+    let mut pygraph = pygraph;
+    set(&mut pygraph.func);
+    if let Some(func) = pygraph.graph.borrow_mut().func.as_mut() {
+        set(func);
+    }
+    pygraph
 }
 
-impl StringBuilderRepr {
-    pub fn new() -> Self {
-        StringBuilderRepr {
-            state: ReprState::new(),
-        }
-    }
-
-    /// RPython `StringBuilderRepr.basetp = STR`.
-    pub fn basetp(&self) -> &'static LowLevelType {
-        &crate::translator::rtyper::lltypesystem::rstr::STR
-    }
-
-    /// RPython `AbstractStringBuilderRepr.rtyper_new(self, hop)`
-    /// (`rtyper/rbuilder.py`), inherited by `StringBuilderRepr`.
-    pub fn rtyper_new(&self, hop: &HighLevelOp) -> RTypeResult {
-        rtype_builder_new(hop, Self::ll_new)
-    }
-
-    /// `StringBuilderRepr.ll_new` (`lltypesystem/rbuilder.py`).
-    pub(crate) fn ll_new(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
-        ll_new_function(
-            rtyper,
-            STRINGBUILDERPTR.clone(),
-            STRINGBUILDER.clone(),
-            STRPTR.clone(),
-            "mallocstr",
-        )
-    }
-
-    /// `StringBuilderRepr.ll_append_char` (`lltypesystem/rbuilder.py`).
-    pub(crate) fn ll_append_char(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
-        ll_append_char_function(
-            rtyper,
-            STRINGBUILDERPTR.clone(),
-            STRINGPIECEPTR.clone(),
-            STRINGPIECE.clone(),
-            STRPTR.clone(),
-            LowLevelType::Char,
-            "mallocstr",
-        )
-    }
-
-    /// `StringBuilderRepr.ll_build` (`lltypesystem/rbuilder.py`).
-    pub(crate) fn ll_build(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
-        ll_build_function(
-            rtyper,
-            STRINGBUILDERPTR.clone(),
-            STRINGPIECEPTR.clone(),
-            STRPTR.clone(),
-            "mallocstr",
-        )
-    }
+fn dont_look_inside(func: &mut GraphFunc) {
+    func._jit_look_inside_ = Some(false);
 }
 
-/// RPython `BaseStringBuilderRepr.rtype_method_getlength(self, hop)`
-/// (`rbuilder.py:42-45`):
-///
-/// ```python
-/// def rtype_method_getlength(self, hop):
-///     vlist = hop.inputargs(self)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_getlength, *vlist)
-/// ```
-///
-/// Shared body for the StringBuilderRepr / UnicodeBuilderRepr impls —
-/// both bind the same `ll_getlength` container-length lowering, only the
-/// builder pointer lltype (`Ptr(STRINGBUILDER)` vs `Ptr(UNICODEBUILDER)`)
-/// differs, which the helper-graph cache key keeps distinct.
-fn rtype_builder_getlength(
-    self_repr: &dyn Repr,
-    hop: &HighLevelOp,
-    builder_ptr_lltype: LowLevelType,
-) -> RTypeResult {
-    let vlist = hop.inputargs(vec![ConvertedTo::Repr(self_repr)])?;
-    hop.exception_cannot_occur()?;
-    let ptr_for_builder = builder_ptr_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-        "ll_getlength".to_string(),
-        vec![builder_ptr_lltype],
-        LowLevelType::Signed,
-        move |_rtyper, _args, _result| {
-            build_ll_getlength_helper_graph("ll_getlength", ptr_for_builder)
-        },
-    )?;
-    hop.gendirectcall(&helper, vlist)
+fn unroll_safe(func: &mut GraphFunc) {
+    func._jit_unroll_safe_ = true;
 }
 
-/// RPython `AbstractStringBuilderRepr.rtype_method_append(self, hop)`
-/// (`rbuilder.py`):
-///
-/// ```python
-/// def rtype_method_append(self, hop):
-///     vlist = hop.inputargs(self, rstr.string_repr)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_append, *vlist)
-/// ```
-///
-/// `self.ll_append` resolves to the O(n) `build_ll_append_helper_graph`
-/// tree: a `we_are_jitted()` branch whose jit arm delegates to
-/// `ll_append_res0` and whose no-jit arm inlines the same
-/// `_ll_append(builder, str, 0, len)`. Both funnel into `_ll_append`,
-/// which either copies into the current buffer or, when it would
-/// overflow, calls `ll_grow_and_append` (which chains the filled buffer
-/// into a fresh `STRINGPIECE` via `ll_grow_by` + `mallocfn`). The whole
-/// callee closure — `copy_string_contents`, `mallocfn`, `ll_grow_by`,
-/// `ll_grow_and_append`, `_ll_append`, `ll_append_res0` — is materialised
-/// here and baked in as `direct_call` callee consts by [`functionptr_const`],
-/// mirroring the `ll_min` / `mallocstr` consts of [`rtype_builder_new`].
-/// `piece_ptr_lltype` / `piece_struct` are `STRINGPIECEPTR` / `STRINGPIECE`
-/// (or the UNICODE pair); `malloc_name` selects the STR (`mallocstr`) vs
-/// UNICODE variants.
-#[allow(clippy::too_many_arguments)]
-fn rtype_builder_append(
-    self_repr: &dyn Repr,
-    string_repr: &dyn Repr,
-    hop: &HighLevelOp,
-    builder_ptr_lltype: LowLevelType,
-    piece_ptr_lltype: LowLevelType,
+fn dont_inline(func: &mut GraphFunc) {
+    func._dont_inline_ = true;
+}
+
+fn always_inline(func: &mut GraphFunc) {
+    func._always_inline_ = AlwaysInline::True;
+}
+
+/// `STRINGBUILDER` or `UNICODEBUILDER` with the types its helpers read off
+/// it and its `adtmeths`. Each method is the module-level `ll_*` function of
+/// `lltypesystem/rbuilder.py` of that name, specialized for this builder.
+struct BuilderType {
+    builder_struct: LowLevelType,
+    builder_ptr: LowLevelType,
     piece_struct: LowLevelType,
-    buf_lltype: LowLevelType,
-    malloc_name: &'static str,
-) -> RTypeResult {
-    use crate::translator::rtyper::lltypesystem::rstr::{
-        build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
-    };
-    // The appended piece is a string; coerce it through `string_repr`
-    // (lowleveltype == STRPTR == buf_lltype) so `ll_append`'s second
-    // param receives an STRPTR, mirroring `rtype_method_append`'s
-    // `hop.inputargs(self, rstr.string_repr)`.
-    let vlist = hop.inputargs(vec![
-        ConvertedTo::Repr(self_repr),
-        ConvertedTo::Repr(string_repr),
-    ])?;
-    hop.exception_cannot_occur()?;
+    piece_ptr: LowLevelType,
+    buf_ptr: LowLevelType,
+    char_type: LowLevelType,
+    raw_ptr: LowLevelType,
+    mallocfn_name: &'static str,
+}
 
-    let outer_builder = builder_ptr_lltype.clone();
-    let outer_buf = buf_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-        "ll_append".to_string(),
-        vec![builder_ptr_lltype, buf_lltype],
-        LowLevelType::Void,
-        move |rtyper, _args, _result| {
-            let chars_ptr = chars_array_ptr_lltype_from_strptr(&outer_buf)?;
+static STRINGBUILDER_TYPE: LazyLock<BuilderType> = LazyLock::new(|| BuilderType {
+    builder_struct: STRINGBUILDER.clone(),
+    builder_ptr: STRINGBUILDERPTR.clone(),
+    piece_struct: STRINGPIECE.clone(),
+    piece_ptr: STRINGPIECEPTR.clone(),
+    buf_ptr: STRPTR.clone(),
+    char_type: LowLevelType::Char,
+    raw_ptr: CCHARP.clone(),
+    mallocfn_name: "mallocstr",
+});
 
-            // copy_fn = copy_string_contents(src, dst, srcstart, dststart, length)
-            let copy = crate::translator::rtyper::lltypesystem::rstr::copy_contents_helper(
-                rtyper, &outer_buf,
+static UNICODEBUILDER_TYPE: LazyLock<BuilderType> = LazyLock::new(|| BuilderType {
+    builder_struct: UNICODEBUILDER.clone(),
+    builder_ptr: UNICODEBUILDERPTR.clone(),
+    piece_struct: UNICODEPIECE.clone(),
+    piece_ptr: UNICODEPIECEPTR.clone(),
+    buf_ptr: UNICODEPTR.clone(),
+    char_type: LowLevelType::UniChar,
+    raw_ptr: CWCHARP.clone(),
+    mallocfn_name: "mallocunicode",
+});
+
+type LLFunctionResult = Result<LowLevelFunction, TyperError>;
+
+impl BuilderType {
+    /// A helper whose first argument is `ll_builder`.
+    fn helper(
+        &self,
+        rtyper: &RPythonTyper,
+        name: &str,
+        args: &[&LowLevelType],
+        result: LowLevelType,
+        build: impl FnOnce(&RPythonTyper) -> Result<PyGraph, TyperError>,
+    ) -> LLFunctionResult {
+        let args = std::iter::once(&self.builder_ptr)
+            .chain(args.iter().copied())
+            .cloned()
+            .collect();
+        rtyper
+            .lowlevel_helper_function_with_builder(name, args, result, |rtyper, _, _| build(rtyper))
+    }
+
+    fn chars_ptr(&self) -> Result<LowLevelType, TyperError> {
+        chars_array_ptr_lltype_from_strptr(&self.buf_ptr)
+    }
+
+    fn mallocfn(&self, rtyper: &RPythonTyper) -> Result<Constant, TyperError> {
+        let name = self.mallocfn_name;
+        let malloc = rtyper.lowlevel_helper_function_with_builder(
+            name,
+            vec![LowLevelType::Signed],
+            self.buf_ptr.clone(),
+            |_, _, _| build_ll_mallocstr_helper_graph(name, self.buf_ptr.clone()),
+        )?;
+        functionptr_const(rtyper, &malloc)
+    }
+
+    fn copy_string_contents(&self, rtyper: &RPythonTyper) -> Result<Constant, TyperError> {
+        functionptr_const(rtyper, &copy_contents_helper(rtyper, &self.buf_ptr)?)
+    }
+
+    fn copy_raw_to_string(&self, rtyper: &RPythonTyper) -> Result<Constant, TyperError> {
+        let copy = copy_raw_to_string_helper(rtyper, &self.buf_ptr, &self.raw_ptr)?;
+        functionptr_const(rtyper, &copy)
+    }
+
+    /// `jit.isconstant` of a `Signed`.
+    fn isconstant(&self, rtyper: &RPythonTyper) -> Result<Constant, TyperError> {
+        jit_isconstant_intrinsic_funcptr(rtyper, LowLevelType::Signed)
+    }
+
+    fn ll_append_inner(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        let signed = LowLevelType::Signed;
+        let args = [&self.buf_ptr, &signed, &signed];
+        self.helper(rtyper, "_ll_append", &args, LowLevelType::Void, |rtyper| {
+            let grow_and_append = self.ll_grow_and_append(rtyper)?;
+            let graph = build_ll__ll_append_helper_graph(
+                "_ll_append",
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &grow_and_append)?,
+                self.copy_string_contents(rtyper)?,
             )?;
-            let copy_fn = functionptr_const(rtyper, &copy)?;
+            Ok(with_func_attrs(graph, always_inline))
+        })
+    }
 
-            // mallocfn = mallocstr / mallocunicode
-            let malloc_buf = outer_buf.clone();
-            let malloc = rtyper.lowlevel_helper_function_with_builder(
-                malloc_name.to_string(),
-                vec![LowLevelType::Signed],
-                outer_buf.clone(),
-                move |_r, _a, _res| build_ll_mallocstr_helper_graph(malloc_name, malloc_buf),
+    fn ll_grow_by(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        let args = [&LowLevelType::Signed];
+        self.helper(rtyper, "ll_grow_by", &args, LowLevelType::Void, |rtyper| {
+            let graph = build_ll_grow_by_helper_graph(
+                "ll_grow_by",
+                self.builder_ptr.clone(),
+                self.piece_ptr.clone(),
+                self.piece_struct.clone(),
+                self.buf_ptr.clone(),
+                self.mallocfn(rtyper)?,
             )?;
-            let mallocfn = functionptr_const(rtyper, &malloc)?;
+            Ok(with_func_attrs(graph, dont_inline))
+        })
+    }
 
-            // grow_by_fn = ll_grow_by(ll_builder, needed)
-            let gb_builder = outer_builder.clone();
-            let gb_piece_ptr = piece_ptr_lltype.clone();
-            let gb_piece = piece_struct.clone();
-            let gb_buf = outer_buf.clone();
-            let grow_by = rtyper.lowlevel_helper_function_with_builder(
-                "ll_grow_by".to_string(),
-                vec![outer_builder.clone(), LowLevelType::Signed],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_grow_by_helper_graph(
-                        "ll_grow_by",
-                        gb_builder,
-                        gb_piece_ptr,
-                        gb_piece,
-                        gb_buf,
-                        mallocfn,
-                    )
-                },
+    fn ll_grow_and_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_grow_and_append";
+        let signed = LowLevelType::Signed;
+        let args = [&self.buf_ptr, &signed, &signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let grow_by = self.ll_grow_by(rtyper)?;
+            let graph = build_ll_grow_and_append_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.piece_ptr.clone(),
+                self.piece_struct.clone(),
+                self.buf_ptr.clone(),
+                self.chars_ptr()?,
+                self.copy_string_contents(rtyper)?,
+                functionptr_const(rtyper, &grow_by)?,
             )?;
-            let grow_by_fn = functionptr_const(rtyper, &grow_by)?;
+            Ok(with_func_attrs(graph, dont_inline))
+        })
+    }
 
-            // grow_and_append_fn = ll_grow_and_append(ll_builder, ll_str, start, size)
-            let ga_builder = outer_builder.clone();
-            let ga_piece_ptr = piece_ptr_lltype.clone();
-            let ga_piece = piece_struct.clone();
-            let ga_buf = outer_buf.clone();
-            let ga_chars = chars_ptr.clone();
-            let ga_copy_fn = copy_fn.clone();
-            let grow_and_append = rtyper.lowlevel_helper_function_with_builder(
-                "ll_grow_and_append".to_string(),
-                vec![
-                    outer_builder.clone(),
-                    outer_buf.clone(),
-                    LowLevelType::Signed,
-                    LowLevelType::Signed,
-                ],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_grow_and_append_helper_graph(
-                        "ll_grow_and_append",
-                        ga_builder,
-                        ga_piece_ptr,
-                        ga_piece,
-                        ga_buf,
-                        ga_chars,
-                        ga_copy_fn,
-                        grow_by_fn,
-                    )
-                },
-            )?;
-            let grow_and_append_fn = functionptr_const(rtyper, &grow_and_append)?;
-
-            // _ll_append(ll_builder, ll_str, start, size): inline-copy or grow.
-            let lla_builder = outer_builder.clone();
-            let lla_buf = outer_buf.clone();
-            let lla_copy_fn = copy_fn.clone();
-            let ll_append_inner = rtyper.lowlevel_helper_function_with_builder(
-                "_ll_append".to_string(),
-                vec![
-                    outer_builder.clone(),
-                    outer_buf.clone(),
-                    LowLevelType::Signed,
-                    LowLevelType::Signed,
-                ],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll__ll_append_helper_graph(
-                        "_ll_append",
-                        lla_builder,
-                        lla_buf,
-                        grow_and_append_fn,
-                        lla_copy_fn,
-                    )
-                },
-            )?;
-            let ll_append_fn = functionptr_const(rtyper, &ll_append_inner)?;
-
-            // jit arm: ll_append_res0(ll_builder, ll_str) = _ll_append(builder,
-            // str, 0, len). Correctness-first — identical to the no-jit arm;
-            // the per-size JIT specialisation (try_append_slice) is a later task.
-            let res0_builder = outer_builder.clone();
-            let res0_buf = outer_buf.clone();
-            let res0_chars = chars_ptr.clone();
-            let res0_ll_append_fn = ll_append_fn.clone();
-            let res0 = rtyper.lowlevel_helper_function_with_builder(
-                "ll_append_res0".to_string(),
-                vec![outer_builder.clone(), outer_buf.clone()],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_append_res0_helper_graph(
-                        "ll_append_res0",
-                        res0_builder,
-                        res0_buf,
-                        res0_chars,
-                        res0_ll_append_fn,
-                    )
-                },
-            )?;
-            let jit_append_fn = functionptr_const(rtyper, &res0)?;
-
-            build_ll_append_helper_graph(
+    fn ll_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        let args = [&self.buf_ptr];
+        self.helper(rtyper, "ll_append", &args, LowLevelType::Void, |rtyper| {
+            let jit_append = self.ll_jit_append(rtyper)?;
+            let ll_append = self.ll_append_inner(rtyper)?;
+            let graph = build_ll_append_helper_graph(
                 "ll_append",
-                outer_builder.clone(),
-                outer_buf.clone(),
-                chars_ptr,
-                jit_append_fn,
-                ll_append_fn,
-            )
-        },
-    )?;
-    hop.gendirectcall(&helper, vlist)
-}
-
-/// The `self.ll_*` static method of a builder repr that an `rtype_*` body
-/// passes to `gendirectcall`.
-type LowLevelFunctionGetter = fn(&RPythonTyper) -> Result<LowLevelFunction, TyperError>;
-
-/// `BaseStringBuilderRepr.ll_append_char` (`lltypesystem/rbuilder.py`) with
-/// its callee closure.
-fn ll_append_char_function(
-    rtyper: &RPythonTyper,
-    builder_ptr_lltype: LowLevelType,
-    piece_ptr_lltype: LowLevelType,
-    piece_struct: LowLevelType,
-    buf_lltype: LowLevelType,
-    char_lltype: LowLevelType,
-    malloc_name: &'static str,
-) -> Result<LowLevelFunction, TyperError> {
-    use crate::translator::rtyper::lltypesystem::rstr::{
-        build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
-    };
-    let outer_builder = builder_ptr_lltype.clone();
-    let outer_buf = buf_lltype.clone();
-    rtyper.lowlevel_helper_function_with_builder(
-        "ll_append_char".to_string(),
-        vec![builder_ptr_lltype, char_lltype.clone()],
-        LowLevelType::Void,
-        move |rtyper, _args, _result| {
-            let chars_ptr = chars_array_ptr_lltype_from_strptr(&outer_buf)?;
-            let malloc_buf = outer_buf.clone();
-            let malloc = rtyper.lowlevel_helper_function_with_builder(
-                malloc_name.to_string(),
-                vec![LowLevelType::Signed],
-                outer_buf.clone(),
-                move |_r, _a, _res| build_ll_mallocstr_helper_graph(malloc_name, malloc_buf),
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                self.chars_ptr()?,
+                functionptr_const(rtyper, &jit_append)?,
+                functionptr_const(rtyper, &ll_append)?,
             )?;
-            let mallocfn = functionptr_const(rtyper, &malloc)?;
-            let gb_builder = outer_builder.clone();
-            let gb_piece_ptr = piece_ptr_lltype.clone();
-            let gb_piece = piece_struct.clone();
-            let gb_buf = outer_buf.clone();
-            let grow_by = rtyper.lowlevel_helper_function_with_builder(
-                "ll_grow_by".to_string(),
-                vec![outer_builder.clone(), LowLevelType::Signed],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_grow_by_helper_graph(
-                        "ll_grow_by",
-                        gb_builder,
-                        gb_piece_ptr,
-                        gb_piece,
-                        gb_buf,
-                        mallocfn,
-                    )
-                },
+            Ok(with_func_attrs(graph, always_inline))
+        })
+    }
+
+    fn ll_jit_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_jit_append";
+        self.helper(
+            rtyper,
+            NAME,
+            &[&self.buf_ptr],
+            LowLevelType::Void,
+            |rtyper| {
+                let try_append_slice = self.ll_jit_try_append_slice(rtyper)?;
+                let res0 = self.ll_append_res0(rtyper)?;
+                let graph = build_ll_jit_append_helper_graph(
+                    NAME,
+                    self.builder_ptr.clone(),
+                    self.buf_ptr.clone(),
+                    self.chars_ptr()?,
+                    functionptr_const(rtyper, &try_append_slice)?,
+                    functionptr_const(rtyper, &res0)?,
+                )?;
+                Ok(with_func_attrs(graph, dont_inline))
+            },
+        )
+    }
+
+    fn ll_append_res0(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_append_res0";
+        self.helper(
+            rtyper,
+            NAME,
+            &[&self.buf_ptr],
+            LowLevelType::Void,
+            |rtyper| {
+                let ll_append = self.ll_append_inner(rtyper)?;
+                let graph = build_ll_append_res0_helper_graph(
+                    NAME,
+                    self.builder_ptr.clone(),
+                    self.buf_ptr.clone(),
+                    self.chars_ptr()?,
+                    functionptr_const(rtyper, &ll_append)?,
+                )?;
+                Ok(with_func_attrs(graph, dont_look_inside))
+            },
+        )
+    }
+
+    fn ll_append_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_append_char";
+        self.helper(
+            rtyper,
+            NAME,
+            &[&self.char_type],
+            LowLevelType::Void,
+            |rtyper| {
+                let grow_by = self.ll_grow_by(rtyper)?;
+                let graph = build_ll_append_char_helper_graph(
+                    NAME,
+                    self.builder_ptr.clone(),
+                    self.char_type.clone(),
+                    self.chars_ptr()?,
+                    self.buf_ptr.clone(),
+                    functionptr_const(rtyper, &grow_by)?,
+                )?;
+                Ok(with_func_attrs(graph, always_inline))
+            },
+        )
+    }
+
+    fn ll_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_append_slice";
+        let signed = LowLevelType::Signed;
+        let args = [&self.buf_ptr, &signed, &signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let jit_append_slice = self.ll_jit_append_slice(rtyper)?;
+            let ll_append = self.ll_append_inner(rtyper)?;
+            let graph = build_ll_append_slice_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &jit_append_slice)?,
+                functionptr_const(rtyper, &ll_append)?,
             )?;
-            let grow_by_fn = functionptr_const(rtyper, &grow_by)?;
-            build_ll_append_char_helper_graph(
-                "ll_append_char",
-                outer_builder.clone(),
-                char_lltype,
-                chars_ptr,
-                outer_buf.clone(),
-                grow_by_fn,
-            )
-        },
-    )
-}
+            Ok(with_func_attrs(graph, always_inline))
+        })
+    }
 
-/// RPython `AbstractStringBuilderRepr.rtype_method_append`'s character arm:
-/// select `self.char_repr` and call `ll_append_char` rather than coercing the
-/// character through the string repr.
-fn rtype_builder_append_char(
-    self_repr: &dyn Repr,
-    char_repr: &dyn Repr,
-    hop: &HighLevelOp,
-    ll_append_char: LowLevelFunctionGetter,
-) -> RTypeResult {
-    let vlist = hop.inputargs(vec![
-        ConvertedTo::Repr(self_repr),
-        ConvertedTo::Repr(char_repr),
-    ])?;
-    hop.exception_cannot_occur()?;
-    let helper = ll_append_char(&hop.rtyper)?;
-    hop.gendirectcall(&helper, vlist)
-}
-
-/// RPython `AbstractStringBuilderRepr.rtype_method_append_slice(self, hop)`
-/// (`rbuilder.py`):
-///
-/// ```python
-/// def rtype_method_append_slice(self, hop):
-///     vlist = hop.inputargs(self, self.string_repr, lltype.Signed, lltype.Signed)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_append_slice, *vlist)
-/// ```
-///
-/// `ll_append_slice` branches on `we_are_jitted`; both arms funnel into
-/// `_ll_append(builder, str, start, size)`.  The jit arm is wired to the general
-/// `ll_append_res_slice` residual rather than the per-size-specialised
-/// `ll_jit_append_slice`; that size specialisation is a later task, matching
-/// `rtype_builder_append`'s own correctness-first jit arm.  The nested funcptr
-/// consts are built bottom-up exactly as `rtype_builder_append`; the identical
-/// `(name, args, result)` keys share its cached sub-graphs.
-#[allow(clippy::too_many_arguments)]
-fn rtype_builder_append_slice(
-    self_repr: &dyn Repr,
-    string_repr: &dyn Repr,
-    hop: &HighLevelOp,
-    builder_ptr_lltype: LowLevelType,
-    piece_ptr_lltype: LowLevelType,
-    piece_struct: LowLevelType,
-    buf_lltype: LowLevelType,
-    malloc_name: &'static str,
-) -> RTypeResult {
-    use crate::translator::rtyper::lltypesystem::rstr::{
-        build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
-    };
-    let vlist = hop.inputargs(vec![
-        ConvertedTo::Repr(self_repr),
-        ConvertedTo::Repr(string_repr),
-        ConvertedTo::LowLevelType(&LowLevelType::Signed),
-        ConvertedTo::LowLevelType(&LowLevelType::Signed),
-    ])?;
-    hop.exception_cannot_occur()?;
-
-    let outer_builder = builder_ptr_lltype.clone();
-    let outer_buf = buf_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-        "ll_append_slice".to_string(),
-        vec![
-            builder_ptr_lltype,
-            buf_lltype,
-            LowLevelType::Signed,
-            LowLevelType::Signed,
-        ],
-        LowLevelType::Void,
-        move |rtyper, _args, _result| {
-            let chars_ptr = chars_array_ptr_lltype_from_strptr(&outer_buf)?;
-
-            // copy_fn = copy_string_contents(src, dst, srcstart, dststart, length)
-            let copy = crate::translator::rtyper::lltypesystem::rstr::copy_contents_helper(
-                rtyper, &outer_buf,
+    fn ll_jit_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_jit_append_slice";
+        let signed = LowLevelType::Signed;
+        let args = [&self.buf_ptr, &signed, &signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let try_append_slice = self.ll_jit_try_append_slice(rtyper)?;
+            let res_slice = self.ll_append_res_slice(rtyper)?;
+            let graph = build_ll_jit_append_slice_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &try_append_slice)?,
+                functionptr_const(rtyper, &res_slice)?,
             )?;
-            let copy_fn = functionptr_const(rtyper, &copy)?;
+            Ok(with_func_attrs(graph, dont_inline))
+        })
+    }
 
-            // mallocfn = mallocstr / mallocunicode
-            let malloc_buf = outer_buf.clone();
-            let malloc = rtyper.lowlevel_helper_function_with_builder(
-                malloc_name.to_string(),
-                vec![LowLevelType::Signed],
-                outer_buf.clone(),
-                move |_r, _a, _res| build_ll_mallocstr_helper_graph(malloc_name, malloc_buf),
+    fn ll_append_res_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_append_res_slice";
+        let signed = LowLevelType::Signed;
+        let args = [&self.buf_ptr, &signed, &signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let ll_append = self.ll_append_inner(rtyper)?;
+            let graph = build_ll_append_res_slice_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &ll_append)?,
             )?;
-            let mallocfn = functionptr_const(rtyper, &malloc)?;
+            Ok(with_func_attrs(graph, dont_look_inside))
+        })
+    }
 
-            // grow_by_fn = ll_grow_by(ll_builder, needed)
-            let gb_builder = outer_builder.clone();
-            let gb_piece_ptr = piece_ptr_lltype.clone();
-            let gb_piece = piece_struct.clone();
-            let gb_buf = outer_buf.clone();
-            let grow_by = rtyper.lowlevel_helper_function_with_builder(
-                "ll_grow_by".to_string(),
-                vec![outer_builder.clone(), LowLevelType::Signed],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_grow_by_helper_graph(
-                        "ll_grow_by",
-                        gb_builder,
-                        gb_piece_ptr,
-                        gb_piece,
-                        gb_buf,
-                        mallocfn,
-                    )
-                },
+    /// `make_func_for_size(N)`: `ll_append_0_N` or `ll_append_start_N`.
+    fn ll_append_sized(
+        &self,
+        rtyper: &RPythonTyper,
+        name: &str,
+        start_is_zero: bool,
+        n: usize,
+    ) -> LLFunctionResult {
+        let signed = LowLevelType::Signed;
+        let mut args = vec![&self.buf_ptr];
+        if !start_is_zero {
+            args.push(&signed);
+        }
+        self.helper(rtyper, name, &args, LowLevelType::Void, |rtyper| {
+            let ll_append = self.ll_append_inner(rtyper)?;
+            let graph = build_ll_append_sized_helper_graph(
+                name,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                start_is_zero,
+                n as i64,
+                functionptr_const(rtyper, &ll_append)?,
             )?;
-            let grow_by_fn = functionptr_const(rtyper, &grow_by)?;
+            Ok(with_func_attrs(graph, dont_look_inside))
+        })
+    }
 
-            // grow_and_append_fn = ll_grow_and_append(ll_builder, ll_str, start, size)
-            let ga_builder = outer_builder.clone();
-            let ga_piece_ptr = piece_ptr_lltype.clone();
-            let ga_piece = piece_struct.clone();
-            let ga_buf = outer_buf.clone();
-            let ga_chars = chars_ptr.clone();
-            let ga_copy_fn = copy_fn.clone();
-            let grow_and_append = rtyper.lowlevel_helper_function_with_builder(
-                "ll_grow_and_append".to_string(),
-                vec![
-                    outer_builder.clone(),
-                    outer_buf.clone(),
-                    LowLevelType::Signed,
-                    LowLevelType::Signed,
-                ],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_grow_and_append_helper_graph(
-                        "ll_grow_and_append",
-                        ga_builder,
-                        ga_piece_ptr,
-                        ga_piece,
-                        ga_buf,
-                        ga_chars,
-                        ga_copy_fn,
-                        grow_by_fn,
-                    )
-                },
+    fn ll_jit_try_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_jit_try_append_slice";
+        let signed = LowLevelType::Signed;
+        let args = [&self.buf_ptr, &signed, &signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Bool, |rtyper| {
+            let append_char = self.ll_append_char(rtyper)?;
+            let mut funcs_for_size = Vec::new();
+            for (name0, name_start, n) in unroll_func_for_size.iter() {
+                let func0 = self.ll_append_sized(rtyper, name0, true, *n)?;
+                let func_start = self.ll_append_sized(rtyper, name_start, false, *n)?;
+                funcs_for_size.push((
+                    *n as i64,
+                    functionptr_const(rtyper, &func0)?,
+                    functionptr_const(rtyper, &func_start)?,
+                ));
+            }
+            let graph = build_ll_jit_try_append_slice_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                self.chars_ptr()?,
+                self.char_type.clone(),
+                self.isconstant(rtyper)?,
+                functionptr_const(rtyper, &append_char)?,
+                &funcs_for_size,
             )?;
-            let grow_and_append_fn = functionptr_const(rtyper, &grow_and_append)?;
+            Ok(with_func_attrs(graph, unroll_safe))
+        })
+    }
 
-            // _ll_append(ll_builder, ll_str, start, size): inline-copy or grow.
-            let lla_builder = outer_builder.clone();
-            let lla_buf = outer_buf.clone();
-            let lla_copy_fn = copy_fn.clone();
-            let ll_append_inner = rtyper.lowlevel_helper_function_with_builder(
-                "_ll_append".to_string(),
-                vec![
-                    outer_builder.clone(),
-                    outer_buf.clone(),
-                    LowLevelType::Signed,
-                    LowLevelType::Signed,
-                ],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll__ll_append_helper_graph(
-                        "_ll_append",
-                        lla_builder,
-                        lla_buf,
-                        grow_and_append_fn,
-                        lla_copy_fn,
-                    )
-                },
+    fn ll_append_multiple_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_append_multiple_char";
+        let args = [&self.char_type, &LowLevelType::Signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let jit_try = self.ll_jit_try_append_multiple_char(rtyper)?;
+            let append_multiple_char = self.ll_append_multiple_char_inner(rtyper)?;
+            let graph = build_ll_append_multiple_char_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.char_type.clone(),
+                functionptr_const(rtyper, &jit_try)?,
+                functionptr_const(rtyper, &append_multiple_char)?,
             )?;
-            let ll_append_fn = functionptr_const(rtyper, &ll_append_inner)?;
+            Ok(with_func_attrs(graph, always_inline))
+        })
+    }
 
-            // jit arm = ll_append_res_slice(ll_builder, ll_str, start, end):
-            // `_ll_append(builder, str, start, end - start)`. Correctness-first —
-            // both arms reach the same `_ll_append`; the per-size specialisation
-            // (`ll_jit_append_slice`) is a later task.
-            let rs_builder = outer_builder.clone();
-            let rs_buf = outer_buf.clone();
-            let rs_ll_append_fn = ll_append_fn.clone();
-            let res_slice = rtyper.lowlevel_helper_function_with_builder(
-                "ll_append_res_slice".to_string(),
-                vec![
-                    outer_builder.clone(),
-                    outer_buf.clone(),
-                    LowLevelType::Signed,
-                    LowLevelType::Signed,
-                ],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_append_res_slice_helper_graph(
-                        "ll_append_res_slice",
-                        rs_builder,
-                        rs_buf,
-                        rs_ll_append_fn,
-                    )
-                },
+    fn ll_append_multiple_char_inner(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "_ll_append_multiple_char";
+        let args = [&self.char_type, &LowLevelType::Signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let grow_by = self.ll_grow_by(rtyper)?;
+            let graph = build_ll__ll_append_multiple_char_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.char_type.clone(),
+                self.chars_ptr()?,
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &grow_by)?,
             )?;
-            let res_slice_fn = functionptr_const(rtyper, &res_slice)?;
+            Ok(with_func_attrs(graph, dont_look_inside))
+        })
+    }
 
-            build_ll_append_slice_helper_graph(
-                "ll_append_slice",
-                outer_builder.clone(),
-                outer_buf.clone(),
-                res_slice_fn,
-                ll_append_fn,
-            )
-        },
-    )?;
-    hop.gendirectcall(&helper, vlist)
-}
-
-/// `BaseStringBuilderRepr.ll_build` (`lltypesystem/rbuilder.py`):
-/// [`build_ll_build_helper_graph`] (fold_pieces +
-/// shrink_final).  `ll_fold_pieces` folds the `extra_pieces` chain into one
-/// buffer (`ll_getlength` / `mallocfn` / `copy`); `ll_shrink_final` trims the
-/// single-buffer case with `rgc.ll_shrink_array` (an oopspec residual).  The
-/// nested funcptr consts are built bottom-up exactly as [`rtype_builder_append`].
-fn ll_build_function(
-    rtyper: &RPythonTyper,
-    builder_ptr_lltype: LowLevelType,
-    piece_ptr_lltype: LowLevelType,
-    buf_lltype: LowLevelType,
-    malloc_name: &'static str,
-) -> Result<LowLevelFunction, TyperError> {
-    use crate::translator::rtyper::lltypesystem::rstr::{
-        build_ll_mallocstr_helper_graph, chars_array_ptr_lltype_from_strptr,
-    };
-    let outer_builder = builder_ptr_lltype.clone();
-    let outer_piece_ptr = piece_ptr_lltype.clone();
-    let outer_buf = buf_lltype.clone();
-    rtyper.lowlevel_helper_function_with_builder(
-        "ll_build".to_string(),
-        vec![builder_ptr_lltype],
-        buf_lltype,
-        move |rtyper, _args, _result| {
-            let chars_ptr = chars_array_ptr_lltype_from_strptr(&outer_buf)?;
-
-            // getlength_fn = ll_getlength(ll_builder)
-            let gl_builder = outer_builder.clone();
-            let getlength = rtyper.lowlevel_helper_function_with_builder(
-                "ll_getlength".to_string(),
-                vec![outer_builder.clone()],
-                LowLevelType::Signed,
-                move |_r, _a, _res| build_ll_getlength_helper_graph("ll_getlength", gl_builder),
+    fn ll_jit_try_append_multiple_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_jit_try_append_multiple_char";
+        let args = [&self.char_type, &LowLevelType::Signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Bool, |rtyper| {
+            let append_char = self.ll_append_char(rtyper)?;
+            let graph = build_ll_jit_try_append_multiple_char_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.char_type.clone(),
+                self.chars_ptr()?,
+                self.buf_ptr.clone(),
+                self.isconstant(rtyper)?,
+                functionptr_const(rtyper, &append_char)?,
             )?;
-            let getlength_fn = functionptr_const(rtyper, &getlength)?;
+            Ok(with_func_attrs(graph, unroll_safe))
+        })
+    }
 
-            // copy_fn = copy_string_contents(src, dst, srcstart, dststart, length)
-            let copy = crate::translator::rtyper::lltypesystem::rstr::copy_contents_helper(
-                rtyper, &outer_buf,
+    fn ll_append_charpsize(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_append_charpsize";
+        let args = [&self.raw_ptr, &LowLevelType::Signed];
+        self.helper(rtyper, NAME, &args, LowLevelType::Void, |rtyper| {
+            let grow_by = self.ll_grow_by(rtyper)?;
+            let graph = build_ll_append_charpsize_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.raw_ptr.clone(),
+                self.buf_ptr.clone(),
+                self.copy_raw_to_string(rtyper)?,
+                functionptr_const(rtyper, &grow_by)?,
             )?;
-            let copy_fn = functionptr_const(rtyper, &copy)?;
+            Ok(with_func_attrs(graph, dont_look_inside))
+        })
+    }
 
-            // mallocfn = mallocstr / mallocunicode
-            let malloc_buf = outer_buf.clone();
-            let malloc = rtyper.lowlevel_helper_function_with_builder(
-                malloc_name.to_string(),
-                vec![LowLevelType::Signed],
-                outer_buf.clone(),
-                move |_r, _a, _res| build_ll_mallocstr_helper_graph(malloc_name, malloc_buf),
-            )?;
-            let mallocfn = functionptr_const(rtyper, &malloc)?;
+    fn ll_getlength(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.helper(rtyper, "ll_getlength", &[], LowLevelType::Signed, |_| {
+            let graph = build_ll_getlength_helper_graph("ll_getlength", self.builder_ptr.clone())?;
+            Ok(with_func_attrs(graph, always_inline))
+        })
+    }
 
-            // fold_pieces_fn = ll_fold_pieces(ll_builder)
-            let fp_builder = outer_builder.clone();
-            let fp_piece_ptr = outer_piece_ptr.clone();
-            let fp_buf = outer_buf.clone();
-            let fp_chars = chars_ptr.clone();
-            let fold_pieces = rtyper.lowlevel_helper_function_with_builder(
-                "ll_fold_pieces".to_string(),
-                vec![outer_builder.clone()],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_fold_pieces_helper_graph(
-                        "ll_fold_pieces",
-                        fp_builder,
-                        fp_piece_ptr,
-                        fp_buf,
-                        fp_chars,
-                        getlength_fn,
-                        mallocfn,
-                        copy_fn,
-                    )
-                },
-            )?;
-            let fold_pieces_fn = functionptr_const(rtyper, &fold_pieces)?;
-
-            // shrink_array_fn = rgc.ll_shrink_array (oopspec residual; stub body).
-            let sa_buf = outer_buf.clone();
-            let shrink_array = rtyper.lowlevel_helper_function_with_builder(
-                "ll_shrink_array".to_string(),
-                vec![outer_buf.clone(), LowLevelType::Signed],
-                outer_buf.clone(),
-                move |_r, _a, _res| {
-                    build_ll_shrink_array_stub_helper_graph("ll_shrink_array", sa_buf)
-                },
-            )?;
-            let shrink_array_fn = functionptr_const(rtyper, &shrink_array)?;
-
-            // shrink_final_fn = ll_shrink_final(ll_builder)
-            let sf_builder = outer_builder.clone();
-            let sf_buf = outer_buf.clone();
-            let shrink_final = rtyper.lowlevel_helper_function_with_builder(
-                "ll_shrink_final".to_string(),
-                vec![outer_builder.clone()],
-                LowLevelType::Void,
-                move |_r, _a, _res| {
-                    build_ll_shrink_final_helper_graph(
-                        "ll_shrink_final",
-                        sf_builder,
-                        sf_buf,
-                        shrink_array_fn,
-                    )
-                },
-            )?;
-            let shrink_final_fn = functionptr_const(rtyper, &shrink_final)?;
-
+    fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.helper(rtyper, "ll_build", &[], self.buf_ptr.clone(), |rtyper| {
+            let fold_pieces = self.ll_fold_pieces(rtyper)?;
+            let shrink_final = self.ll_shrink_final(rtyper)?;
             build_ll_build_helper_graph(
                 "ll_build",
-                outer_builder.clone(),
-                outer_buf.clone(),
-                fold_pieces_fn,
-                shrink_final_fn,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &fold_pieces)?,
+                functionptr_const(rtyper, &shrink_final)?,
             )
-        },
-    )
-}
+        })
+    }
 
-/// RPython `AbstractStringBuilderRepr.rtype_method_build(self, hop)`
-/// (`rbuilder.py`):
-///
-/// ```python
-/// def rtype_method_build(self, hop):
-///     vlist = hop.inputargs(self)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_build, *vlist)
-/// ```
-fn rtype_builder_build(
-    self_repr: &dyn Repr,
-    hop: &HighLevelOp,
-    ll_build: LowLevelFunctionGetter,
-) -> RTypeResult {
-    let vlist = hop.inputargs(vec![ConvertedTo::Repr(self_repr)])?;
-    hop.exception_cannot_occur()?;
-    let helper = ll_build(&hop.rtyper)?;
-    hop.gendirectcall(&helper, vlist)
-}
-
-/// RPython `BaseStringBuilderRepr.rtype_bool(self, hop)`
-/// (`rbuilder.py:52-55`):
-///
-/// ```python
-/// def rtype_bool(self, hop):
-///     vlist = hop.inputargs(self)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_bool, *vlist)
-/// ```
-fn rtype_builder_bool(
-    self_repr: &dyn Repr,
-    hop: &HighLevelOp,
-    builder_ptr_lltype: LowLevelType,
-) -> RTypeResult {
-    let vlist = hop.inputargs(vec![ConvertedTo::Repr(self_repr)])?;
-    hop.exception_cannot_occur()?;
-    let ptr_for_builder = builder_ptr_lltype.clone();
-    let helper = hop.rtyper.lowlevel_helper_function_with_builder(
-        "ll_bool".to_string(),
-        vec![builder_ptr_lltype],
-        LowLevelType::Bool,
-        move |_rtyper, _args, _result| build_ll_bool_helper_graph("ll_bool", ptr_for_builder),
-    )?;
-    hop.gendirectcall(&helper, vlist)
-}
-
-/// RPython `AbstractStringBuilderRepr.rtyper_new(self, hop)`
-/// (`rtyper/rbuilder.py`):
-///
-/// ```python
-/// def rtyper_new(self, hop):
-///     if len(hop.args_v) == 0:
-///         v_arg = hop.inputconst(lltype.Signed, INIT_SIZE)
-///     else:
-///         v_arg = hop.inputarg(lltype.Signed, 0)
-///     hop.exception_cannot_occur()
-///     return hop.gendirectcall(self.ll_new, v_arg)
-/// ```
-///
-/// `BaseStringBuilderRepr.ll_new` (`lltypesystem/rbuilder.py`): the
-/// concrete `ll_new` helper graph
-/// whose whole callee closure is materialised here: `ll_min` (via the
-/// hardcoded `lowlevel_helper_function` builder) and `mallocstr` /
-/// `mallocunicode` (via `build_ll_mallocstr_helper_graph`), both baked in
-/// as `direct_call` callee constants by [`functionptr_const`]. The
-/// helper-graph cache keys stay distinct across STR / UNICODE because the
-/// `ll_new` result lltype and the malloc helper name differ.
-fn ll_new_function(
-    rtyper: &RPythonTyper,
-    builder_ptr_lltype: LowLevelType,
-    builder_struct: LowLevelType,
-    buf_lltype: LowLevelType,
-    malloc_name: &'static str,
-) -> Result<LowLevelFunction, TyperError> {
-    use crate::translator::rtyper::lltypesystem::rstr::build_ll_mallocstr_helper_graph;
-    let ptr_for_builder = builder_ptr_lltype.clone();
-    rtyper.lowlevel_helper_function_with_builder(
-        "ll_new".to_string(),
-        vec![LowLevelType::Signed],
-        builder_ptr_lltype,
-        move |rtyper, _args, _result| {
-            let min = rtyper.lowlevel_helper_function(
-                "ll_min",
-                vec![LowLevelType::Unsigned, LowLevelType::Unsigned],
-                LowLevelType::Unsigned,
-            )?;
-            let min_fn = functionptr_const(rtyper, &min)?;
-
-            let malloc_buf = buf_lltype.clone();
-            let malloc = rtyper.lowlevel_helper_function_with_builder(
-                malloc_name.to_string(),
-                vec![LowLevelType::Signed],
-                buf_lltype.clone(),
-                move |_r, _a, _res| build_ll_mallocstr_helper_graph(malloc_name, malloc_buf),
-            )?;
-            let mallocfn = functionptr_const(rtyper, &malloc)?;
-
-            build_ll_new_helper_graph(
-                "ll_new",
-                ptr_for_builder.clone(),
-                builder_struct.clone(),
-                buf_lltype.clone(),
-                min_fn,
-                mallocfn,
+    fn ll_shrink_final(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_shrink_final";
+        self.helper(rtyper, NAME, &[], LowLevelType::Void, |rtyper| {
+            let shrink_array = ll_shrink_array_helper(rtyper, &self.buf_ptr)?;
+            build_ll_shrink_final_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.buf_ptr.clone(),
+                functionptr_const(rtyper, &shrink_array)?,
             )
-        },
-    )
+        })
+    }
+
+    fn ll_fold_pieces(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        const NAME: &str = "ll_fold_pieces";
+        self.helper(rtyper, NAME, &[], LowLevelType::Void, |rtyper| {
+            let getlength = self.ll_getlength(rtyper)?;
+            build_ll_fold_pieces_helper_graph(
+                NAME,
+                self.builder_ptr.clone(),
+                self.piece_ptr.clone(),
+                self.buf_ptr.clone(),
+                self.chars_ptr()?,
+                functionptr_const(rtyper, &getlength)?,
+                self.mallocfn(rtyper)?,
+                self.copy_string_contents(rtyper)?,
+            )
+        })
+    }
+
+    fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.helper(rtyper, "ll_bool", &[], LowLevelType::Bool, |_| {
+            build_ll_bool_helper_graph("ll_bool", self.builder_ptr.clone())
+        })
+    }
+
+    fn ll_new(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        rtyper.lowlevel_helper_function_with_builder(
+            "ll_new",
+            vec![LowLevelType::Signed],
+            self.builder_ptr.clone(),
+            |rtyper, _, _| {
+                let min = rtyper.lowlevel_helper_function(
+                    "ll_min",
+                    vec![LowLevelType::Unsigned, LowLevelType::Unsigned],
+                    LowLevelType::Unsigned,
+                )?;
+                build_ll_new_helper_graph(
+                    "ll_new",
+                    self.builder_ptr.clone(),
+                    self.builder_struct.clone(),
+                    self.buf_ptr.clone(),
+                    functionptr_const(rtyper, &min)?,
+                    self.mallocfn(rtyper)?,
+                )
+            },
+        )
+    }
 }
 
-/// Shared body for the StringBuilderRepr / UnicodeBuilderRepr constructor
-/// lowering.
-fn rtype_builder_new(hop: &HighLevelOp, ll_new: LowLevelFunctionGetter) -> RTypeResult {
-    use crate::translator::rtyper::rbuilder::INIT_SIZE;
-    let v_arg = if hop.nb_args() == 0 {
-        Hlvalue::Constant(HighLevelOp::inputconst(
-            ConvertedTo::LowLevelType(&LowLevelType::Signed),
-            &ConstValue::Int(INIT_SIZE),
-        )?)
-    } else {
-        hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 0)?
+/// RPython `class BaseStringBuilderRepr(AbstractStringBuilderRepr)`: the
+/// `ll_*` static methods and the reprs come from [`BuilderType`].
+macro_rules! builder_repr {
+    (
+        $(#[$doc:meta])*
+        $name:ident, $builder:ident, $builder_ptr:ident, $basetp:ident,
+        $string_repr:ident, $char_repr:ident
+    ) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        pub struct $name {
+            state: ReprState,
+        }
+
+        impl $name {
+            pub fn new() -> Self {
+                $name {
+                    state: ReprState::new(),
+                }
+            }
+
+            /// `basetp`.
+            pub fn basetp(&self) -> &'static LowLevelType {
+                &crate::translator::rtyper::lltypesystem::rstr::$basetp
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl AbstractStringBuilderRepr for $name {
+            fn string_repr(&self) -> Arc<dyn Repr> {
+                crate::translator::rtyper::rstr::$string_repr()
+            }
+
+            fn char_repr(&self) -> Arc<dyn Repr> {
+                crate::translator::rtyper::rstr::$char_repr()
+            }
+
+            fn raw_ptr_repr(&self) -> Arc<dyn Repr> {
+                let LowLevelType::Ptr(raw_ptr) = &$builder.raw_ptr else {
+                    unreachable!("raw_ptr is a Ptr");
+                };
+                Arc::new(PtrRepr::new((**raw_ptr).clone()))
+            }
+
+            fn ll_new(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_new(rtyper)
+            }
+
+            fn ll_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_append(rtyper)
+            }
+
+            fn ll_append_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_append_char(rtyper)
+            }
+
+            fn ll_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_append_slice(rtyper)
+            }
+
+            fn ll_append_multiple_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_append_multiple_char(rtyper)
+            }
+
+            fn ll_append_charpsize(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_append_charpsize(rtyper)
+            }
+
+            fn ll_getlength(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_getlength(rtyper)
+            }
+
+            fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_build(rtyper)
+            }
+
+            fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+                $builder.ll_bool(rtyper)
+            }
+        }
+
+        impl Repr for $name {
+            fn lowleveltype(&self) -> &LowLevelType {
+                &$builder_ptr
+            }
+
+            fn state(&self) -> &ReprState {
+                &self.state
+            }
+
+            fn class_name(&self) -> &'static str {
+                stringify!($name)
+            }
+
+            fn convert_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
+                self.convert_builder_const(value)
+            }
+
+            fn rtype_bool(&self, hop: &HighLevelOp) -> RTypeResult {
+                self.rtype_builder_bool(hop)
+            }
+
+            fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+                self.rtype_builder_method(method_name, hop)
+            }
+        }
     };
-    hop.exception_cannot_occur()?;
-    let helper = ll_new(&hop.rtyper)?;
-    hop.gendirectcall(&helper, vec![v_arg])
 }
 
-impl Default for StringBuilderRepr {
-    fn default() -> Self {
-        Self::new()
-    }
+builder_repr! {
+    /// RPython `class StringBuilderRepr(BaseStringBuilderRepr)`.
+    StringBuilderRepr, STRINGBUILDER_TYPE, STRINGBUILDERPTR, STR, string_repr, char_repr
 }
 
-impl Repr for StringBuilderRepr {
-    /// RPython `StringBuilderRepr.lowleveltype = lltype.Ptr(STRINGBUILDER)`.
-    fn lowleveltype(&self) -> &LowLevelType {
-        &STRINGBUILDERPTR
-    }
-
-    fn state(&self) -> &ReprState {
-        &self.state
-    }
-
-    fn class_name(&self) -> &'static str {
-        "StringBuilderRepr"
-    }
-
-    fn rtype_bool(&self, hop: &HighLevelOp) -> RTypeResult {
-        rtype_builder_bool(self, hop, STRINGBUILDERPTR.clone())
-    }
-
-    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
-        match method_name {
-            "getlength" => rtype_builder_getlength(self, hop, STRINGBUILDERPTR.clone()),
-            "append" => {
-                // `SomeStringBuilder.method_append` accepts only `SomeString`
-                // or `SomeChar` (rstring.py) — a byte char, never a unicode
-                // code point.
-                let is_char = matches!(
-                    hop.args_s.borrow().get(1),
-                    Some(crate::annotator::model::SomeValue::Char(_))
-                );
-                if is_char {
-                    let char_repr = crate::translator::rtyper::rstr::char_repr();
-                    rtype_builder_append_char(self, char_repr.as_ref(), hop, Self::ll_append_char)
-                } else {
-                    let string_repr = crate::translator::rtyper::rstr::string_repr();
-                    rtype_builder_append(
-                        self,
-                        string_repr.as_ref(),
-                        hop,
-                        STRINGBUILDERPTR.clone(),
-                        STRINGPIECEPTR.clone(),
-                        STRINGPIECE.clone(),
-                        STRPTR.clone(),
-                        "mallocstr",
-                    )
-                }
-            }
-            "append_slice" => {
-                let string_repr = crate::translator::rtyper::rstr::string_repr();
-                rtype_builder_append_slice(
-                    self,
-                    string_repr.as_ref(),
-                    hop,
-                    STRINGBUILDERPTR.clone(),
-                    STRINGPIECEPTR.clone(),
-                    STRINGPIECE.clone(),
-                    STRPTR.clone(),
-                    "mallocstr",
-                )
-            }
-            "build" => rtype_builder_build(self, hop, Self::ll_build),
-            _ => Err(TyperError::message(format!(
-                "missing {}.rtype_method_{method_name}",
-                self.class_name()
-            ))),
-        }
-    }
-}
-
-/// RPython `class UnicodeBuilderRepr(BaseStringBuilderRepr)`.
-#[derive(Debug)]
-pub struct UnicodeBuilderRepr {
-    state: ReprState,
-}
-
-impl UnicodeBuilderRepr {
-    pub fn new() -> Self {
-        UnicodeBuilderRepr {
-            state: ReprState::new(),
-        }
-    }
-
-    /// RPython `UnicodeBuilderRepr.basetp = UNICODE`.
-    pub fn basetp(&self) -> &'static LowLevelType {
-        &crate::translator::rtyper::lltypesystem::rstr::UNICODE
-    }
-
-    /// RPython `AbstractStringBuilderRepr.rtyper_new(self, hop)`
-    /// (`rtyper/rbuilder.py`), inherited by `UnicodeBuilderRepr`.
-    pub fn rtyper_new(&self, hop: &HighLevelOp) -> RTypeResult {
-        rtype_builder_new(hop, Self::ll_new)
-    }
-
-    /// `UnicodeBuilderRepr.ll_new` (`lltypesystem/rbuilder.py`).
-    pub(crate) fn ll_new(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
-        ll_new_function(
-            rtyper,
-            UNICODEBUILDERPTR.clone(),
-            UNICODEBUILDER.clone(),
-            UNICODEPTR.clone(),
-            "mallocunicode",
-        )
-    }
-
-    /// `UnicodeBuilderRepr.ll_append_char` (`lltypesystem/rbuilder.py`).
-    pub(crate) fn ll_append_char(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
-        ll_append_char_function(
-            rtyper,
-            UNICODEBUILDERPTR.clone(),
-            UNICODEPIECEPTR.clone(),
-            UNICODEPIECE.clone(),
-            UNICODEPTR.clone(),
-            LowLevelType::UniChar,
-            "mallocunicode",
-        )
-    }
-
-    /// `UnicodeBuilderRepr.ll_build` (`lltypesystem/rbuilder.py`).
-    pub(crate) fn ll_build(rtyper: &RPythonTyper) -> Result<LowLevelFunction, TyperError> {
-        ll_build_function(
-            rtyper,
-            UNICODEBUILDERPTR.clone(),
-            UNICODEPIECEPTR.clone(),
-            UNICODEPTR.clone(),
-            "mallocunicode",
-        )
-    }
-}
-
-impl Default for UnicodeBuilderRepr {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Repr for UnicodeBuilderRepr {
-    /// RPython `UnicodeBuilderRepr.lowleveltype = lltype.Ptr(UNICODEBUILDER)`.
-    fn lowleveltype(&self) -> &LowLevelType {
-        &UNICODEBUILDERPTR
-    }
-
-    fn state(&self) -> &ReprState {
-        &self.state
-    }
-
-    fn class_name(&self) -> &'static str {
-        "UnicodeBuilderRepr"
-    }
-
-    fn rtype_bool(&self, hop: &HighLevelOp) -> RTypeResult {
-        rtype_builder_bool(self, hop, UNICODEBUILDERPTR.clone())
-    }
-
-    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
-        match method_name {
-            "getlength" => rtype_builder_getlength(self, hop, UNICODEBUILDERPTR.clone()),
-            "append" => {
-                // `SomeUnicodeBuilder.method_append` accepts only
-                // `SomeUnicodeString` or `SomeUnicodeCodePoint` (rstring.py) —
-                // a unicode code point, never a byte char.
-                let is_char = matches!(
-                    hop.args_s.borrow().get(1),
-                    Some(crate::annotator::model::SomeValue::UnicodeCodePoint(_))
-                );
-                if is_char {
-                    let char_repr = crate::translator::rtyper::rstr::unichar_repr();
-                    rtype_builder_append_char(self, char_repr.as_ref(), hop, Self::ll_append_char)
-                } else {
-                    let string_repr = crate::translator::rtyper::rstr::unicode_repr();
-                    rtype_builder_append(
-                        self,
-                        string_repr.as_ref(),
-                        hop,
-                        UNICODEBUILDERPTR.clone(),
-                        UNICODEPIECEPTR.clone(),
-                        UNICODEPIECE.clone(),
-                        UNICODEPTR.clone(),
-                        "mallocunicode",
-                    )
-                }
-            }
-            "append_slice" => {
-                let string_repr = crate::translator::rtyper::rstr::unicode_repr();
-                rtype_builder_append_slice(
-                    self,
-                    string_repr.as_ref(),
-                    hop,
-                    UNICODEBUILDERPTR.clone(),
-                    UNICODEPIECEPTR.clone(),
-                    UNICODEPIECE.clone(),
-                    UNICODEPTR.clone(),
-                    "mallocunicode",
-                )
-            }
-            "build" => rtype_builder_build(self, hop, Self::ll_build),
-            _ => Err(TyperError::message(format!(
-                "missing {}.rtype_method_{method_name}",
-                self.class_name()
-            ))),
-        }
-    }
+builder_repr! {
+    /// RPython `class UnicodeBuilderRepr(BaseStringBuilderRepr)`.
+    UnicodeBuilderRepr, UNICODEBUILDER_TYPE, UNICODEBUILDERPTR, UNICODE, unicode_repr, unichar_repr
 }
 
 /// RPython `stringbuilder_repr = StringBuilderRepr()`.
@@ -6943,7 +6603,10 @@ pub fn rtype_newstringbuilder(hop: &HighLevelOp) -> RTypeResult {
 #[cfg(test)]
 mod tests {
     use crate::test_support::rtyping::{called_function, typed_var};
-    use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, PtrTarget};
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        Array, LowLevelType, LowLevelValue, PtrTarget,
+    };
+    use crate::translator::rtyper::rbuilder::AbstractStringBuilderRepr;
     use crate::translator::rtyper::rmodel::Repr;
 
     #[test]
@@ -7015,21 +6678,6 @@ mod tests {
         // `inputarg` / `gendirectcall` machinery can consume them.
         let _dyn_sb: std::sync::Arc<dyn Repr> = super::stringbuilder_repr();
         let _dyn_ub: std::sync::Arc<dyn Repr> = super::unicodebuilder_repr();
-    }
-
-    #[test]
-    fn runtime_helper_surface_is_explicitly_deferred() {
-        let err = super::ll_append().expect_err("append helper is deferred");
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("ll_append"));
-
-        let err = super::ll_build().expect_err("build helper is deferred");
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("ll_build"));
-
-        let err = super::ll_append_multiple_char().expect_err("multiple-char helper is deferred");
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("ll_append_multiple_char"));
     }
 
     #[test]
@@ -8589,10 +8237,8 @@ mod tests {
         assert_single_direct_call_to(&llops, "ll_getlength");
     }
 
-    /// SPIKE (L4-first) — `rtype_method("build")` lowers to a single
-    /// `direct_call` against the `ll_build` helper graph. Proves the
-    /// method-dispatch pipeline reaches `rtype_builder_build`; the spike
-    /// helper is swapped for the full fold_pieces+shrink tree in L2-full.
+    /// `rtype_method("build")` lowers to a single
+    /// `direct_call` against the `ll_build` helper graph.
     #[test]
     fn stringbuilder_rtype_method_build_emits_direct_call() {
         use crate::flowspace::model::Hlvalue;
@@ -8615,11 +8261,8 @@ mod tests {
         assert_single_direct_call_to(&llops, "ll_build");
     }
 
-    /// SPIKE (L4-first) — `rtype_method("append")` (builder, str) lowers
-    /// to a single `direct_call` against the `ll_append` helper graph.
-    /// Proves the binary method-dispatch pipeline reaches
-    /// `rtype_builder_append`; the spike helper is swapped for the full
-    /// jit_append/_ll_append/grow tree in L2-full.
+    /// `rtype_method("append")` (builder, str) lowers to a single
+    /// `direct_call` against the `ll_append` helper graph.
     #[test]
     fn stringbuilder_rtype_method_append_emits_direct_call() {
         use crate::flowspace::model::{Hlvalue, SpaceOperation};
@@ -8684,6 +8327,11 @@ mod tests {
             .collect();
         for expected in [
             "ll_append",
+            "ll_jit_append",
+            "ll_jit_try_append_slice",
+            "ll_append_0_2",
+            "ll_append_start_10",
+            "ll_append_char",
             "ll_append_res0",
             "_ll_append",
             "ll_grow_and_append",
@@ -8696,6 +8344,333 @@ mod tests {
                 "append helper tree missing `{expected}`; minted graphs = {graph_names:?}"
             );
         }
+    }
+
+    /// A builder type whose helpers the LLInterpreter runs, as
+    /// `TestStringBuilderDirect` runs the static methods.
+    struct Direct {
+        _ann: std::rc::Rc<crate::annotator::annrpython::RPythonAnnotator>,
+        rtyper: std::rc::Rc<crate::translator::rtyper::rtyper::RPythonTyper>,
+        builder: &'static super::BuilderType,
+    }
+
+    impl Direct {
+        fn new(builder: &'static super::BuilderType) -> Self {
+            let (_ann, rtyper) = setup_rtyper();
+            Direct {
+                _ann,
+                rtyper,
+                builder,
+            }
+        }
+
+        fn call(
+            &self,
+            func: fn(&super::BuilderType, &super::RPythonTyper) -> super::LLFunctionResult,
+            args: &[LowLevelValue],
+        ) -> LowLevelValue {
+            let func = func(self.builder, &self.rtyper).expect("helper graph");
+            let c_func = super::functionptr_const(&self.rtyper, &func).expect("function pointer");
+            let super::ConstValue::LLPtr(funcptr) = &c_func.value else {
+                panic!("expected a function pointer, got {c_func:?}");
+            };
+            crate::translator::rtyper::llinterp::eval_funcptr(funcptr, args)
+                .unwrap_or_else(|err| panic!("{}: {err:?}", func.name))
+        }
+
+        fn ll_new(&self, init_size: i64) -> LowLevelValue {
+            self.call(
+                super::BuilderType::ll_new,
+                &[LowLevelValue::Signed(init_size)],
+            )
+        }
+
+        /// `llstr(s)` or `llunicode(s)`.
+        fn ll_str(&self, s: &str) -> LowLevelValue {
+            use crate::translator::rtyper::lltypesystem::rstr::{
+                ConstUnicodeCacheKey, const_unicode_cache_llunicode, llstr,
+            };
+            let ptr = if self.builder.char_type == LowLevelType::Char {
+                llstr(s.as_bytes())
+            } else {
+                const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode(s))
+            };
+            LowLevelValue::Ptr(Box::new(ptr.expect("low-level string")))
+        }
+
+        fn ll_char(&self, ch: char) -> LowLevelValue {
+            if self.builder.char_type == LowLevelType::Char {
+                LowLevelValue::Char(ch)
+            } else {
+                LowLevelValue::UniChar(ch.into())
+            }
+        }
+
+        fn append(&self, sb: &LowLevelValue, s: &str) {
+            self.call(super::BuilderType::ll_append, &[sb.clone(), self.ll_str(s)]);
+        }
+
+        fn append_char(&self, sb: &LowLevelValue, ch: char) {
+            let args = [sb.clone(), self.ll_char(ch)];
+            self.call(super::BuilderType::ll_append_char, &args);
+        }
+
+        fn append_slice(&self, sb: &LowLevelValue, s: &str, start: usize, end: usize) {
+            let args = [
+                sb.clone(),
+                self.ll_str(s),
+                LowLevelValue::Signed(start as i64),
+                LowLevelValue::Signed(end as i64),
+            ];
+            self.call(super::BuilderType::ll_append_slice, &args);
+        }
+
+        fn append_multiple_char(&self, sb: &LowLevelValue, ch: char, times: i64) {
+            let args = [sb.clone(), self.ll_char(ch), LowLevelValue::Signed(times)];
+            self.call(super::BuilderType::ll_append_multiple_char, &args);
+        }
+
+        /// `ll_append_charpsize(sb, p, len(s))` with a raw array holding `s`.
+        fn append_charpsize(&self, sb: &LowLevelValue, s: &str) {
+            use crate::translator::rtyper::lltypesystem::lltype::{MallocFlavor, malloc};
+            let LowLevelType::Ptr(raw_ptr) = &self.builder.raw_ptr else {
+                panic!("raw_ptr is a Ptr");
+            };
+            let size = s.chars().count();
+            let array = LowLevelType::from(raw_ptr.TO.clone());
+            let mut charp = malloc(array, Some(size), MallocFlavor::Raw, true).expect("malloc");
+            for (i, ch) in s.chars().enumerate() {
+                charp.setitem(i, self.ll_char(ch)).expect("in bounds");
+            }
+            let args = [
+                sb.clone(),
+                LowLevelValue::Ptr(Box::new(charp)),
+                LowLevelValue::Signed(size as i64),
+            ];
+            self.call(super::BuilderType::ll_append_charpsize, &args);
+        }
+
+        fn getlength(&self, sb: &LowLevelValue) -> i64 {
+            match self.call(super::BuilderType::ll_getlength, &[sb.clone()]) {
+                LowLevelValue::Signed(n) => n,
+                other => panic!("ll_getlength returned {other:?}"),
+            }
+        }
+
+        fn build(&self, sb: &LowLevelValue) -> LowLevelValue {
+            self.call(super::BuilderType::ll_build, &[sb.clone()])
+        }
+
+        /// `hlstr(ll_build(sb))` or `hlunicode(ll_build(sb))`.
+        fn built(&self, sb: &LowLevelValue) -> String {
+            use crate::translator::rtyper::lltypesystem::rstr::{
+                prebuilt_str_bytes_and_hash, prebuilt_unicode_chars_and_hash,
+            };
+            let LowLevelValue::Ptr(p) = self.build(sb) else {
+                panic!("ll_build returns a string");
+            };
+            let codes: Vec<u32> = if self.builder.char_type == LowLevelType::Char {
+                let (bytes, _) = prebuilt_str_bytes_and_hash(&p).expect("STR");
+                bytes.into_iter().map(u32::from).collect()
+            } else {
+                prebuilt_unicode_chars_and_hash(&p).expect("UNICODE").0
+            };
+            codes
+                .into_iter()
+                .map(|code| char::from_u32(code).expect("no surrogates"))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn direct_nooveralloc_and_shrinking() {
+        let direct = Direct::new(&super::STRINGBUILDER_TYPE);
+        for init_size in [33, 100] {
+            let sb = direct.ll_new(init_size);
+            direct.append(&sb, &"abc".repeat(11));
+            assert_eq!(direct.getlength(&sb), 33);
+            assert_eq!(direct.built(&sb), "abc".repeat(11));
+            assert_eq!(direct.getlength(&sb), 33);
+        }
+    }
+
+    #[test]
+    fn direct_simple() {
+        let direct = Direct::new(&super::STRINGBUILDER_TYPE);
+        let sb = direct.ll_new(3);
+        assert_eq!(direct.getlength(&sb), 0);
+        direct.append_char(&sb, 'x');
+        assert_eq!(direct.getlength(&sb), 1);
+        direct.append(&sb, "abc");
+        assert_eq!(direct.getlength(&sb), 4);
+        direct.append_slice(&sb, "foobar", 2, 5);
+        assert_eq!(direct.getlength(&sb), 7);
+        direct.append_multiple_char(&sb, 'y', 3);
+        assert_eq!(direct.getlength(&sb), 10);
+        assert_eq!(direct.built(&sb), "xabcobayyy");
+        assert_eq!(direct.getlength(&sb), 10);
+    }
+
+    #[test]
+    fn direct_grow() {
+        let direct = Direct::new(&super::STRINGBUILDER_TYPE);
+        let s = "abc".repeat(11);
+        // when append_char
+        let sb = direct.ll_new(33);
+        direct.append(&sb, &s);
+        direct.append_char(&sb, 'd');
+        assert_eq!(direct.built(&sb), format!("{s}d"));
+        // two halves
+        let sb = direct.ll_new(32);
+        direct.append(&sb, &s);
+        assert_eq!(direct.built(&sb), s);
+        // when exactly full
+        let sb = direct.ll_new(33);
+        direct.append(&sb, &s);
+        direct.append(&sb, "def");
+        assert_eq!(direct.built(&sb), format!("{s}def"));
+    }
+
+    /// Both pieces fit: the growing path shifts the raw pointer with
+    /// `rffi.ptradd`, which needs memory outside the LLInterpreter.
+    #[test]
+    fn direct_charp() {
+        for builder in [&super::STRINGBUILDER_TYPE, &super::UNICODEBUILDER_TYPE] {
+            let direct = Direct::new(builder);
+            let sb = direct.ll_new(64);
+            direct.append_charpsize(&sb, "hello world\0");
+            direct.append_charpsize(&sb, "0123456789abcdefghijklmn");
+            assert_eq!(direct.getlength(&sb), 36);
+            assert_eq!(direct.built(&sb), "hello world\x000123456789abcdefghijklmn");
+        }
+    }
+
+    #[test]
+    fn direct_unicode() {
+        let direct = Direct::new(&super::UNICODEBUILDER_TYPE);
+        let sb = direct.ll_new(32);
+        direct.append_char(&sb, 'x');
+        direct.append(&sb, "abc");
+        direct.append_slice(&sb, "foobar", 2, 5);
+        direct.append_multiple_char(&sb, 'y', 30);
+        assert_eq!(direct.built(&sb), format!("xabcoba{}", "y".repeat(30)));
+    }
+
+    #[test]
+    fn direct_several_builds() {
+        let direct = Direct::new(&super::STRINGBUILDER_TYPE);
+        let check = |sb: &LowLevelValue, expected: &str| {
+            assert_eq!(direct.built(sb), expected);
+            let s = direct.build(sb);
+            assert_eq!(s, direct.build(sb));
+            assert_eq!(s, direct.build(sb));
+        };
+        check(&direct.ll_new(32), "");
+        let sb = direct.ll_new(32);
+        direct.append(&sb, &"abcdefgh".repeat(3)); // not full
+        check(&sb, &"abcdefgh".repeat(3));
+        direct.append(&sb, "extra"); // overflow
+        check(&sb, &format!("{}extra", "abcdefgh".repeat(3)));
+    }
+
+    #[test]
+    fn direct_large_build() {
+        let direct = Direct::new(&super::STRINGBUILDER_TYPE);
+        let s1 = "xyz".repeat(500);
+        let s2 = "XYZ".repeat(500);
+
+        let sb = direct.ll_new(32);
+        direct.append(&sb, &s1);
+        assert_eq!(direct.built(&sb), s1);
+        direct.append(&sb, &s2);
+        assert_eq!(direct.built(&sb), format!("{s1}{s2}"));
+
+        let sb = direct.ll_new(32);
+        direct.append(&sb, &s1);
+        direct.append(&sb, &s2);
+        assert_eq!(direct.built(&sb), format!("{s1}{s2}"));
+
+        let sb = direct.ll_new(32);
+        direct.append(&sb, &s1);
+        direct.append_char(&sb, '.');
+        assert_eq!(direct.built(&sb), format!("{s1}."));
+
+        for start in [0, 1] {
+            for stop in [s1.len(), s1.len() - 1] {
+                let sb = direct.ll_new(32);
+                direct.append_slice(&sb, &s1, start, stop);
+                assert_eq!(direct.built(&sb), s1[start..stop]);
+            }
+        }
+    }
+
+    /// `rtype_method_append_multiple_char` and
+    /// `rtype_method_append_charpsize` of both builders.
+    #[test]
+    fn builder_rtype_method_append_multiple_char_and_charpsize() {
+        use crate::annotator::model::{SomeChar, SomeInteger, SomeUnicodeCodePoint, SomeValue};
+        use crate::flowspace::model::Hlvalue;
+        use crate::translator::rtyper::lltypesystem::lltype::SomePtr;
+        use crate::translator::rtyper::rbuilder::AbstractStringBuilderRepr;
+
+        fn check<R: AbstractStringBuilderRepr + 'static>(
+            repr: std::sync::Arc<R>,
+            builder: &super::BuilderType,
+            s_char: SomeValue,
+        ) {
+            let LowLevelType::Ptr(raw_ptr) = &builder.raw_ptr else {
+                panic!("raw_ptr is a Ptr");
+            };
+            let s_raw_ptr = SomeValue::Ptr(SomePtr::new((**raw_ptr).clone()));
+            for (method, r_piece, s_piece) in [
+                ("append_multiple_char", repr.char_repr(), s_char),
+                ("append_charpsize", repr.raw_ptr_repr(), s_raw_ptr),
+            ] {
+                let (_ann, rtyper) = setup_rtyper();
+                let llops = std::rc::Rc::new(std::cell::RefCell::new(
+                    crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
+                ));
+                let hop = build_builder_unary_hop(
+                    rtyper,
+                    llops.clone(),
+                    method,
+                    builder.builder_ptr.clone(),
+                    LowLevelType::Void,
+                    repr.clone(),
+                );
+                hop.args_v.borrow_mut().extend([
+                    Hlvalue::Variable(typed_var(r_piece.lowleveltype().clone())),
+                    super::constant_with_lltype(super::ConstValue::Int(3), LowLevelType::Signed),
+                ]);
+                let s_size = SomeValue::Integer(SomeInteger::new(true, false));
+                hop.args_s.borrow_mut().extend([s_piece, s_size]);
+                hop.args_r.borrow_mut().extend([Some(r_piece), None]);
+                repr.rtype_method(method, &hop)
+                    .unwrap_or_else(|err| panic!("{method}: {err:?}"));
+                assert_single_direct_call_to(&llops, &format!("ll_{method}"));
+            }
+        }
+
+        check(
+            super::stringbuilder_repr(),
+            &super::STRINGBUILDER_TYPE,
+            SomeValue::Char(SomeChar::new(false)),
+        );
+        check(
+            super::unicodebuilder_repr(),
+            &super::UNICODEBUILDER_TYPE,
+            SomeValue::UnicodeCodePoint(SomeUnicodeCodePoint::new(false)),
+        );
+    }
+
+    /// `convert_const(None)` is `empty()`.
+    #[test]
+    fn builder_convert_const_none_is_a_null_pointer() {
+        let repr = super::stringbuilder_repr();
+        let c = repr.convert_const(&super::ConstValue::None).expect("None");
+        assert_eq!(c.concretetype.as_ref(), Some(&*super::STRINGBUILDERPTR));
+        assert!(matches!(&c.value, super::ConstValue::LLPtr(p) if !p.nonzero()));
+        assert!(repr.convert_const(&super::ConstValue::Int(1)).is_err());
     }
 
     fn check_builder_append_slice(
@@ -8783,6 +8758,8 @@ mod tests {
             .collect();
         for expected in [
             "ll_append_slice",
+            "ll_jit_append_slice",
+            "ll_jit_try_append_slice",
             "ll_append_res_slice",
             "_ll_append",
             "ll_grow_and_append",

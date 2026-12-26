@@ -7884,7 +7884,7 @@ fn _malloc(
     } else {
         Initialization::Malloc
     };
-    let o = match &T {
+    let o = match &T.become_container() {
         LowLevelType::Struct(struct_t) => {
             if struct_t._arrayfld.is_some() && n.is_none() {
                 return Err(format!(
@@ -9020,6 +9020,20 @@ mod tests {
     fn malloc_rejects_non_container_type() {
         let err = malloc(LowLevelType::Signed, None, MallocFlavor::Gc, true).unwrap_err();
         assert!(err.contains("unmallocable type"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn malloc_of_a_forward_reference_needs_the_real_type() {
+        let forward = ForwardReference::gc();
+        let T = LowLevelType::ForwardReference(Box::new(forward.clone()));
+        let malloc_t = || malloc(T.clone(), None, MallocFlavor::Gc, false);
+        let err = malloc_t().unwrap_err();
+        assert!(err.contains("unmallocable type"), "unexpected error: {err}");
+        let S = Struct::gc("S", vec![("x".into(), LowLevelType::Signed)]);
+        let S = LowLevelType::Struct(Box::new(S));
+        forward.r#become(S.clone()).expect("become");
+        let p = malloc_t().expect("malloc of the resolved type");
+        assert_eq!(p._TYPE, Ptr::from_container_type(S).unwrap());
     }
 
     #[test]
