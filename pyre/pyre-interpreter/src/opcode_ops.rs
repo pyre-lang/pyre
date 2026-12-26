@@ -1010,23 +1010,14 @@ pub fn set_add_value(set: PyObjectRef, value: PyObjectRef) -> Result<(), PyError
 pub fn set_update_value(set: PyObjectRef, iterable: PyObjectRef) -> Result<(), PyError> {
     unsafe {
         if pyre_object::is_set_or_frozenset(set) {
-            // `collect_iterable` runs Python (`__iter__` / `__next__`) and
-            // pops its own roots before returning, so both `set` and the
-            // source have to sit on this frame's stack *before* that call.
-            // Pinning `set` only after the drain published the pre-move
-            // address (`gc_mapping_unpack_roots_its_source`).
-            let _roots = pyre_object::gc_roots::push_roots();
-            let sp = _roots.pin_roots(&[set, iterable]);
-            let items =
-                crate::builtins::collect_iterable(pyre_object::gc_roots::shadow_stack_get(sp + 1))?;
-            let item_base = pyre_object::gc_roots::pin_roots(&items);
-            let item_len = items.len();
-            // `_update_from_iterable`: `w_set.add(w_item)` per item.
-            for i in 0..item_len {
-                set_add_value(
-                    pyre_object::gc_roots::shadow_stack_get(sp),
-                    pyre_object::gc_roots::shadow_stack_get(item_base + i),
-                )?;
+            // `pyopcode.py SET_UPDATE` -> `setobject.py _descr_update`: a set
+            // operand merges storage directly; any other iterable alternates
+            // `space.next` and `w_set.add` via `_update_from_iterable`.
+            if pyre_object::is_set_or_frozenset(iterable) {
+                pyre_object::w_set_update_from_set(set, iterable)
+                    .map_err(crate::baseobjspace::map_set_update_error)?;
+            } else {
+                crate::objspace::std::setobject::_update_from_iterable(set, iterable, true)?;
             }
         } else if pyre_object::is_list(set) {
             let items = if pyre_object::is_list(iterable) {
@@ -2352,7 +2343,10 @@ mod tests {
     /// branch loop added by `416dc05`.
     #[test]
     fn test_set_update_value_rejects_unhashable_element_without_inserting() {
+        crate::typedef::init_typeobjects();
         install_hash_hook();
+        // `wrap_set_element_hash_error_raw` needs `space.w_TypeError`.
+        let _ = crate::builtins::new_builtin_module_dict();
 
         let set = pyre_object::w_set_new();
         let unhashable = pyre_object::w_list_new(vec![]);

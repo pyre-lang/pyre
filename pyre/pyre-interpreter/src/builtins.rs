@@ -15622,16 +15622,6 @@ pub fn builtin_set_add_items(
     builtin_set_add_items_impl(Some(set), items, true).map(|_| ())
 }
 
-/// Intersection materializes an operand through PyPy's internal `_newobj`
-/// path.  Unlike the public set constructor/mutators, CPython 3.14 and PyPy
-/// let the original `unhashable type` escape from this path unchanged.
-pub(crate) fn builtin_set_add_items_intersection(
-    set: PyObjectRef,
-    items: &[PyObjectRef],
-) -> Result<(), crate::PyError> {
-    builtin_set_add_items_impl(Some(set), items, false).map(|_| ())
-}
-
 /// The per-item `add` loop of `pyopcode.py BUILD_SET`, which is
 /// `@jit.unroll_safe`: the item count is the opcode's constant argument.
 #[majit_macros::unroll_safe]

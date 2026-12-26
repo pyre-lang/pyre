@@ -7493,7 +7493,7 @@ pub fn set_init_from_iterable_impl(
     // then `listview_int`. An empty view installs that strategy.
     // `_pick_correct_strategy_unroll` stays off this path: `jit.isconstant`
     // is false outside a trace, so a miss falls through to
-    // `_update_from_iterable` (the `collect_iterable` walk below).
+    // `_update_from_iterable` (`crate::objspace::std::setobject::_update_from_iterable`).
     if unsafe {
         pyre_object::w_set_init_from_listview(
             pyre_object::gc_roots::shadow_stack_get(set_slot),
@@ -7598,14 +7598,11 @@ pub fn set_init_from_iterable_impl(
             return Ok(());
         }
     }
-    let items =
-        crate::builtins::collect_iterable(pyre_object::gc_roots::shadow_stack_get(iterable_slot))?;
-    let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
-    if wrap_hash_error {
-        crate::builtins::builtin_set_add_items(w_set, &items)
-    } else {
-        crate::builtins::builtin_set_add_items_intersection(w_set, &items)
-    }
+    crate::objspace::std::setobject::_update_from_iterable(
+        pyre_object::gc_roots::shadow_stack_get(set_slot),
+        pyre_object::gc_roots::shadow_stack_get(iterable_slot),
+        wrap_hash_error,
+    )
 }
 
 /// `set.__init__(self, [iterable])` — PyPy: setobject.py W_SetObject.descr_init.
@@ -34026,12 +34023,10 @@ fn set_method_update(
             }
             .map_err(crate::baseobjspace::map_set_update_error)?;
         } else {
-            let other_items = crate::builtins::collect_iterable(
-                pyre_object::gc_roots::shadow_stack_get(operand_slot),
-            )?;
-            crate::builtins::builtin_set_add_items(
+            crate::objspace::std::setobject::_update_from_iterable(
                 pyre_object::gc_roots::shadow_stack_get(set_slot),
-                &other_items,
+                pyre_object::gc_roots::shadow_stack_get(operand_slot),
+                true,
             )?;
         }
     }
