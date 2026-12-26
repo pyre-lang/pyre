@@ -58,6 +58,10 @@ fn sandbox_stubs_non_safe_and_calls_safe() {
     register_sandbox_stub_publisher(publisher);
     let zero = unsafe { ccall_probe_unsafe() };
     assert_eq!(zero, 0);
+    assert!(PUBLISHED.swap(false, Ordering::SeqCst));
+    // The funcptr name a host-extracted residual carries reaches the same stub.
+    let zero = unsafe { __rffi_fp_probe_unsafe() };
+    assert_eq!(zero, 0);
     assert!(PUBLISHED.load(Ordering::SeqCst));
 }
 
