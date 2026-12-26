@@ -37,10 +37,6 @@ use pyre_object::{PY_NULL, w_float_get_value, w_int_get_value, w_int_new};
 /// codewriter.py:68) on the SD side; `code_for_jitcode_index` recovers
 /// the wrapping `PyObjectRef` from `payload.w_code`, so the wrapper no
 /// longer stores a `code` field.
-// SAFETY: JitCode is only written once (during creation) and then
-// read-only. The code pointer is stable for the program lifetime.
-unsafe impl Sync for JitCode {}
-
 pub(crate) struct JitCode {
     /// codewriter.py:68: jitcode.index = len(all_jitcodes).
     pub index: i32,
@@ -93,11 +89,9 @@ struct MetaInterpStaticData {
     /// minor walk consumes the entries after forwarding their nursery
     /// referents, while a major walk still visits every jitcode.
     ///
-    /// `RefCell` supplies the same interior mutability as the collector-owned
-    /// AddressStack upstream: a stop-the-world root walk reaches this
-    /// thread-local state through a shared opaque area pointer. Publication
-    /// and collection cannot overlap on the owning mutator.
-    jitcodes_with_young_constants: RefCell<Vec<usize>>,
+    /// Its own lock: the root walk empties the list through a shared
+    /// reference, while the mutators are stopped.
+    jitcodes_with_young_constants: parking_lot::Mutex<Vec<usize>>,
     /// pyjitpl.py `self.liveness_info = "".join(asm.all_liveness)`.
     /// The assembler keeps appending, so each publish is [`SharedLiveness::set`]
     /// on this lock. The tracing `MetaInterp` adopts the same lock
@@ -105,8 +99,6 @@ struct MetaInterpStaticData {
     /// indexes the bytes the jitcode's `-live-` offset names.
     liveness_info: majit_metainterp::SharedLiveness,
     /// pyjitpl.py `finish_setup` is per MetaInterpStaticData instance.
-    /// `METAINTERP_SD` is thread-local in pyre, so this guard must live on
-    /// the thread-local object rather than in a process-global `Once`.
     ///
     /// Unlike RPython, pyre assembles lazily and the writer-side
     /// `Assembler.insns` table grows over time. The guard therefore marks
@@ -150,31 +142,47 @@ struct MetaInterpStaticData {
     /// pyre's module-level wrappers (`state::setup_indirectcalltargets`,
     /// `state::bytecode_for_address`) and from future callers that
     /// hold a `&mut MetaInterpStaticData` directly.
-    canonical: majit_metainterp::MetaInterpStaticData,
-    /// Translated-mode `pyjitpl.py bytecode_for_address indirectcall_dict` values for
-    /// frozen source-translation targets. The artifact-level dictionary maps
-    /// fnaddr to dense index without decoding bodies; this owner memoizes only
-    /// bodies actually requested, preserving upstream's stable JitCode object
-    /// identity within this interpreter/JIT state.
-    ///
-    /// This memo is load-bearing rather than a convenience cache:
-    /// `jitcode_runtime::indirectcalltarget_by_index` rebuilds a fresh
-    /// `Arc<JitCode>` from the canonical body on every call, so without a memo
-    /// two lookups of one fnaddr would hand out two distinct objects and
-    /// `indirectcall_dict`'s identity contract would be lost.
-    ///
-    /// It stays on the one process-global `MetaInterpStaticData`, beside the
-    /// process-global canonical jitcode cells, matching the module-level dict
-    /// semantics and preserving one identity per function address.
-    frozen_indirectcall_dict:
-        indexmap::IndexMap<usize, std::sync::Arc<majit_metainterp::jitcode::JitCode>>,
+    canonical: CanonicalStaticData,
+}
+
+/// The canonical staticdata behind [`METAINTERP_SD`], narrowed to the methods
+/// that touch state any thread may share.
+struct CanonicalStaticData(majit_metainterp::MetaInterpStaticData);
+
+// SAFETY: the counter, the memory manager and the jitdrivers of this instance
+// hold `Rc`s, and no method below reads them or hands them out: the driver
+// traces with the staticdata of its own `MetaInterp`. What the methods do reach
+// is the indirect-call targets, `globaldata` behind its mutex, and the
+// process-wide descr registry.
+// TODO: remove both once `WarmEnterState` and the counter are shareable.
+unsafe impl Send for CanonicalStaticData {}
+unsafe impl Sync for CanonicalStaticData {}
+
+impl CanonicalStaticData {
+    fn setup_indirectcalltargets(
+        &mut self,
+        targets: Vec<std::sync::Arc<majit_metainterp::jitcode::JitCode>>,
+    ) {
+        self.0.setup_indirectcalltargets(targets);
+    }
+
+    fn bytecode_for_address(
+        &self,
+        fnaddress: usize,
+    ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
+        self.0.bytecode_for_address(fnaddress)
+    }
+
+    fn finish_setup_descrs_frozen(&mut self) {
+        self.0.finish_setup_descrs_frozen();
+    }
 }
 
 impl MetaInterpStaticData {
     fn new() -> Self {
         Self {
             jitcodes: Vec::new(),
-            jitcodes_with_young_constants: RefCell::new(Vec::new()),
+            jitcodes_with_young_constants: parking_lot::Mutex::new(Vec::new()),
             liveness_info: majit_metainterp::SharedLiveness::default(),
             finish_setup_done: false,
             insns_len: 0,
@@ -186,8 +194,7 @@ impl MetaInterpStaticData {
             op_ref_return: u8::MAX,
             op_float_return: u8::MAX,
             op_void_return: u8::MAX,
-            canonical: majit_metainterp::MetaInterpStaticData::new(),
-            frozen_indirectcall_dict: indexmap::IndexMap::new(),
+            canonical: CanonicalStaticData(majit_metainterp::MetaInterpStaticData::new()),
         }
     }
 
@@ -203,29 +210,10 @@ impl MetaInterpStaticData {
         self.canonical.setup_indirectcalltargets(targets);
     }
 
-    fn frozen_bytecode_for_address(
-        &mut self,
-        fnaddress: usize,
-    ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
-        if let Some(jitcode) = self.frozen_indirectcall_dict.get(&fnaddress) {
-            return Some(std::sync::Arc::clone(jitcode));
-        }
-        // `pyjitpl.py bytecode_for_address` is `indirectcall_dict.get`
-        // (`Assembler.indirectcalltargets`). A translator symbolic hash
-        // is `getfunctionptr(graph)` only for a graph in that set; a
-        // direct residual (`getitem_slot`, `RDict::ll_keyhash_custom`) stays a
-        // residual (`do_residual_call`).
-        let index = crate::jitcode_runtime::indirectcalltarget_index_for_address(fnaddress)?;
-        let jitcode = crate::jitcode_runtime::indirectcalltarget_by_index(index)?;
-        self.frozen_indirectcall_dict
-            .insert(fnaddress, std::sync::Arc::clone(&jitcode));
-        Some(jitcode)
-    }
-
     /// pyjitpl.py `bytecode_for_address(fnaddress)`.
     /// Thin delegate to the canonical port.
     fn bytecode_for_address(
-        &mut self,
+        &self,
         fnaddress: usize,
     ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
         self.canonical.bytecode_for_address(fnaddress)
@@ -265,11 +253,11 @@ impl MetaInterpStaticData {
     fn finish_setup_if_needed(
         &mut self,
         insns: &indexmap::IndexMap<String, u8>,
-        all_liveness: Vec<u8>,
+        all_liveness: &[u8],
     ) {
         let was_done = self.finish_setup_done;
         self.setup_insns(insns);
-        self.liveness_info.set(all_liveness);
+        self.liveness_info.set(all_liveness.to_vec());
         self.finish_setup_done = true;
         // pyjitpl.py `finish_setup_descrs`: PyPy invokes this
         // immediately after `finish_setup(codewriter)` from
@@ -291,19 +279,14 @@ impl MetaInterpStaticData {
             self.canonical.finish_setup_descrs_frozen();
         }
     }
-
-    /// pyjitpl.py `self.liveness_info = "".join(asm.all_liveness)` —
-    /// refreshes the staticdata mirror after each writer-side append.
-    pub(crate) fn set_liveness_info(&mut self, bytes: Vec<u8>) {
-        self.liveness_info.set(bytes);
-    }
 }
 
-/// Crate-local helper so sibling modules can refresh
-/// `MetaInterpStaticData.liveness_info` without leaking the private
-/// type through public API signatures.
+/// `self.liveness_info = "".join(asm.all_liveness)` after an append.
+///
+/// The caller holds the write lock of `ASSEMBLER_STATE`, so two appends
+/// publish in the order they were made.
 pub(crate) fn publish_liveness_info(bytes: Vec<u8>) {
-    METAINTERP_SD.with(|r| r.borrow_mut().set_liveness_info(bytes));
+    METAINTERP_SD.with(|sd| sd.liveness_info.set(bytes));
 }
 
 impl MetaInterpStaticData {
@@ -365,7 +348,7 @@ impl MetaInterpStaticData {
         if body.constants_r.is_empty() && !has_const_ref_slots {
             return;
         }
-        let mut pending = self.jitcodes_with_young_constants.borrow_mut();
+        let mut pending = self.jitcodes_with_young_constants.lock();
         if !pending.contains(&index) {
             pending.push(index);
         }
@@ -428,11 +411,13 @@ impl MetaInterpStaticData {
     /// a graph (when a later primary compile re-queues an inlined
     /// callee's graph at the drain
     /// boundary); such a rebuild must take a FRESH index, leaving the
-    /// old entry intact for old resume data. Only not-yet-populated skeletons
-    /// (with no liveness any rd_numb could reference) are filled in place, matching RPython's
-    /// "same JitCode object is filled later" setup-time flow.
+    /// old entry intact for old resume data. Only skeletons (with no code any
+    /// rd_numb could reference) are filled in place, matching RPython's
+    /// "same JitCode object is filled later" setup-time flow. A slot whose
+    /// payload has code therefore keeps that `Arc` for good, which
+    /// [`built_payload`] relies on.
     fn slot_accepts_payload(slot: &JitCode, payload: &std::sync::Arc<crate::PyJitCode>) -> bool {
-        !slot.payload.is_populated() || std::sync::Arc::ptr_eq(&slot.payload, payload)
+        slot.payload.is_skeleton() || std::sync::Arc::ptr_eq(&slot.payload, payload)
     }
 
     fn installed_jitcode_pos_for_raw_key(&self, raw_key: usize) -> Option<usize> {
@@ -572,87 +557,80 @@ pub fn intern_liveness(live_i: &[u8], live_r: &[u8], live_f: &[u8]) -> Option<u1
 
     ensure_finish_setup();
 
-    let snapshot = ASSEMBLER_STATE.with(|r| -> Option<(u16, Vec<u8>)> {
-        let mut asm = r.borrow_mut();
-        // assembler.py `self.num_liveness_ops += 1` — counted once per
-        // `-live-` instruction in `write_insn`, before the dedup lookup
-        // inside `_encode_liveness`. The counter measures write-insn call
-        // frequency, not unique-entry count.
-        asm.num_liveness_ops += 1;
-        // `assembler.py:238` keys on the three frozensets. `encode_liveness`
-        // sorts and dedups before writing, so two argument orderings of one
-        // set encode to identical bytes; keying on the raw slice order would
-        // miss the dedup and append a second copy of a record already in the
-        // buffer. Canonicalise to the same sorted/deduped form the writer side
-        // (`VecSet`) and `decode_liveness_records` produce.
-        let canonical = |live: &[u8]| {
-            let mut v = live.to_vec();
-            v.sort_unstable();
-            v.dedup();
-            v
-        };
-        let key = (canonical(live_i), canonical(live_r), canonical(live_f));
-        // The dict is derived from the buffer on first use after each
-        // `publish_state`, which installs bytes without one. See
-        // `assembler::liveness_positions_of`.
-        if asm.all_liveness_positions.is_none() {
-            let positions = crate::assembler::liveness_positions_of(&asm.all_liveness);
-            asm.all_liveness_positions = Some(positions);
-        }
-        let positions = asm
-            .all_liveness_positions
-            .as_ref()
-            .expect("derived just above");
-        if let Some(&pos) = positions.get(&key) {
-            return Some((pos, asm.all_liveness.clone()));
-        }
-        let pos = asm.all_liveness_length;
-        // `assembler.py` counts `len(live_i)` on the set
-        // `get_liveness_info` returns (`assembler.py`), so the count byte
-        // is the same cardinality `encode_liveness` packs into the bitset.
-        // Take both the counts and the bytes off the canonical form for that
-        // reason: `LivenessIterator` is driven by the count, so a raw slice
-        // length inflated by a repeated index would read more bits than this
-        // record holds, run into the next record's bytes, and desync every
-        // record after it. The sibling producers get the invariant from their
-        // argument type (`_register_liveness_offset` in
-        // `codewriter/assembler.rs` counts a `VecSet`); this one
-        // takes plain slices, so it establishes the set here.
-        let (len_i, len_r, len_f) = (key.0.len(), key.1.len(), key.2.len());
-        let encoded_i = encode_liveness(&key.0);
-        let encoded_r = encode_liveness(&key.1);
-        let encoded_f = encode_liveness(&key.2);
-        if len_i > u8::MAX as usize
-            || len_r > u8::MAX as usize
-            || len_f > u8::MAX as usize
-            || pos > u16::MAX as usize
-        {
-            return None;
-        }
-        let pos_u16 = pos as u16;
-        asm.all_liveness_positions
-            .as_mut()
-            .expect("derived above")
-            .insert(key, pos_u16);
-        asm.all_liveness.push(len_i as u8);
-        asm.all_liveness.push(len_r as u8);
-        asm.all_liveness.push(len_f as u8);
-        asm.all_liveness.extend(encoded_i);
-        asm.all_liveness.extend(encoded_r);
-        asm.all_liveness.extend(encoded_f);
-        asm.all_liveness_length = asm.all_liveness.len();
-        // The mirror now holds a record no writer published, so the next
-        // `publish_state_from` must replace it wholesale.
-        asm.synced_with = None;
-        Some((pos_u16, asm.all_liveness.clone()))
-    })?;
-
-    let (pos, all_liveness) = snapshot;
-    METAINTERP_SD.with(|r| {
-        r.borrow_mut().liveness_info.set(all_liveness);
-    });
-    invalidate_finish_setup();
-    Some(pos)
+    let mut asm = ASSEMBLER_STATE.write();
+    // assembler.py `self.num_liveness_ops += 1` — counted once per
+    // `-live-` instruction in `write_insn`, before the dedup lookup
+    // inside `_encode_liveness`. The counter measures write-insn call
+    // frequency, not unique-entry count.
+    asm.num_liveness_ops += 1;
+    // `assembler.py:238` keys on the three frozensets. `encode_liveness`
+    // sorts and dedups before writing, so two argument orderings of one
+    // set encode to identical bytes; keying on the raw slice order would
+    // miss the dedup and append a second copy of a record already in the
+    // buffer. Canonicalise to the same sorted/deduped form the writer side
+    // (`VecSet`) and `decode_liveness_records` produce.
+    let canonical = |live: &[u8]| {
+        let mut v = live.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let key = (canonical(live_i), canonical(live_r), canonical(live_f));
+    // The dict is derived from the buffer on first use after each
+    // `publish_state`, which installs bytes without one. See
+    // `assembler::liveness_positions_of`.
+    if asm.all_liveness_positions.is_none() {
+        let positions = crate::assembler::liveness_positions_of(&asm.all_liveness);
+        asm.all_liveness_positions = Some(positions);
+    }
+    let positions = asm
+        .all_liveness_positions
+        .as_ref()
+        .expect("derived just above");
+    if let Some(&pos) = positions.get(&key) {
+        return Some(pos);
+    }
+    let pos = asm.all_liveness_length;
+    // `assembler.py` counts `len(live_i)` on the set
+    // `get_liveness_info` returns (`assembler.py`), so the count byte
+    // is the same cardinality `encode_liveness` packs into the bitset.
+    // Take both the counts and the bytes off the canonical form for that
+    // reason: `LivenessIterator` is driven by the count, so a raw slice
+    // length inflated by a repeated index would read more bits than this
+    // record holds, run into the next record's bytes, and desync every
+    // record after it. The sibling producers get the invariant from their
+    // argument type (`_register_liveness_offset` in
+    // `codewriter/assembler.rs` counts a `VecSet`); this one
+    // takes plain slices, so it establishes the set here.
+    let (len_i, len_r, len_f) = (key.0.len(), key.1.len(), key.2.len());
+    let encoded_i = encode_liveness(&key.0);
+    let encoded_r = encode_liveness(&key.1);
+    let encoded_f = encode_liveness(&key.2);
+    if len_i > u8::MAX as usize
+        || len_r > u8::MAX as usize
+        || len_f > u8::MAX as usize
+        || pos > u16::MAX as usize
+    {
+        return None;
+    }
+    let pos_u16 = pos as u16;
+    asm.all_liveness_positions
+        .as_mut()
+        .expect("derived above")
+        .insert(key, pos_u16);
+    asm.all_liveness.push(len_i as u8);
+    asm.all_liveness.push(len_r as u8);
+    asm.all_liveness.push(len_f as u8);
+    asm.all_liveness.extend(encoded_i);
+    asm.all_liveness.extend(encoded_r);
+    asm.all_liveness.extend(encoded_f);
+    asm.all_liveness_length = asm.all_liveness.len();
+    // The mirror now holds a record no writer published, so the next
+    // `publish_state_from` must replace it wholesale.
+    asm.synced_with = None;
+    publish_liveness_info(asm.all_liveness.clone());
+    crate::assembler::bump_assembler_version(&mut asm);
+    Some(pos_u16)
 }
 
 /// `resume.py` `ResumeDataDirectReader` reads `metainterp_sd.liveness_info`;
@@ -663,16 +641,8 @@ pub fn intern_liveness(live_i: &[u8], live_r: &[u8], live_f: &[u8]) -> Option<u1
 /// The `Arc<[u8]>` is a copy. Holders of [`liveness_handle`] see later
 /// `intern_liveness` publishes without taking another snapshot.
 pub fn liveness_info_snapshot() -> std::sync::Arc<[u8]> {
-    let fast = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
-        sd.finish_setup_done
-            .then(|| sd.liveness_info.snapshot_arc())
-    });
-    if let Some(arc) = fast {
-        return arc;
-    }
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| r.borrow().liveness_info.snapshot_arc())
+    METAINTERP_SD.with(|sd| sd.liveness_info.snapshot_arc())
 }
 
 /// The lock [`intern_liveness`] publishes into. The tracing `MetaInterp`
@@ -681,52 +651,22 @@ pub fn liveness_info_snapshot() -> std::sync::Arc<[u8]> {
 /// `metainterp.staticdata`).
 pub fn liveness_handle() -> majit_metainterp::SharedLiveness {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| r.borrow().liveness_info.clone())
+    METAINTERP_SD.with(|sd| sd.liveness_info.clone())
 }
 
 /// pyjitpl.py:2236 parity: expose the staticdata `live/` opcode for callers
 /// that need to decode inline liveness offsets from a JitCode.
 pub fn op_live() -> u8 {
-    let fast = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
-        (sd.finish_setup_done && sd.op_live != u8::MAX).then_some(sd.op_live)
-    });
-    if let Some(v) = fast {
-        return v;
-    }
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| r.borrow().op_live)
+    METAINTERP_SD.with(|sd| sd.op_live)
 }
 
 /// blackhole.py:72-74 cached control opcodes consumed by pyre's
 /// blackhole-resume adapters. Returns the same `insns.get(..., -1)`
 /// values RPython would have stored on `BlackholeInterpBuilder`.
 pub fn blackhole_control_opcodes() -> (i32, i32, i32) {
-    use crate::assembler::ASSEMBLER_STATE;
-
-    let needs_refresh = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
-        let missing_live = sd.op_live == u8::MAX;
-        let missing_catch_exception = sd.op_catch_exception == u8::MAX;
-        let missing_rvmprof_code = sd.op_rvmprof_code == u8::MAX;
-        if !sd.finish_setup_done {
-            return true;
-        }
-        if !(missing_live || missing_catch_exception || missing_rvmprof_code) {
-            return false;
-        }
-        ASSEMBLER_STATE.with(|a| {
-            let asm = a.borrow();
-            (missing_live && asm.insns.contains_key("live/"))
-                || (missing_catch_exception && asm.insns.contains_key("catch_exception/L"))
-                || (missing_rvmprof_code && asm.insns.contains_key("rvmprof_code/ii"))
-        })
-    });
-    if needs_refresh {
-        ensure_finish_setup();
-    }
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    ensure_finish_setup();
+    METAINTERP_SD.with(|sd| {
         let decode = |opcode: u8| -> i32 { if opcode == u8::MAX { -1 } else { opcode as i32 } };
         (
             decode(sd.op_live),
@@ -751,7 +691,7 @@ pub fn setup_indirectcalltargets(targets: Vec<std::sync::Arc<majit_metainterp::j
     // Frozen source-translation targets stay in the artifact-backed lazy
     // dictionary used by `bytecode_for_address`; only runtime-writer targets
     // need concrete objects in the canonical staticdata list.
-    METAINTERP_SD.with(|r| r.borrow_mut().setup_indirectcalltargets(targets));
+    METAINTERP_SD.with_mut(|sd| sd.setup_indirectcalltargets(targets));
 }
 
 /// pyjitpl.py bytecode_for_address module-level entry point for
@@ -765,22 +705,47 @@ pub fn bytecode_for_address(
     fnaddress: usize,
 ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let mut sd = r.borrow_mut();
-        sd.frozen_bytecode_for_address(fnaddress)
-            .or_else(|| sd.bytecode_for_address(fnaddress))
-    })
+    // The frozen source-translation targets first. A translator symbolic hash
+    // is `getfunctionptr(graph)` only for a graph in
+    // `Assembler.indirectcalltargets`; a direct residual (`getitem_slot`,
+    // `RDict::ll_keyhash_custom`) stays a residual (`do_residual_call`).
+    // `get_runtime_jitcode_by_index` keeps one object per index, so two
+    // lookups of an address answer the same `JitCode`.
+    crate::jitcode_runtime::indirectcalltarget_index_for_address(fnaddress)
+        .and_then(crate::jitcode_runtime::indirectcalltarget_by_index)
+        .or_else(|| METAINTERP_SD.with(|sd| sd.bytecode_for_address(fnaddress)))
 }
 
-use std::cell::RefCell;
+/// `WarmRunnerDesc.metainterp_sd`: one process-global staticdata object.
+///
+/// RPython fills it before the first trace. Here the codewriter keeps
+/// appending jitcodes, so readers and writers take a lock.
+pub(crate) static METAINTERP_SD: SharedStaticData =
+    SharedStaticData(std::sync::LazyLock::new(|| {
+        parking_lot::RwLock::new(MetaInterpStaticData::new())
+    }));
 
-/// `WarmRunnerDesc.metainterp_sd`: one process-global staticdata object,
-/// serialized by the GIL.
-pub(crate) static METAINTERP_SD: majit_gc::rgil::GilCell<
-    std::cell::LazyCell<RefCell<MetaInterpStaticData>>,
-> = majit_gc::rgil::GilCell::new(std::cell::LazyCell::new(|| {
-    RefCell::new(MetaInterpStaticData::new())
-}));
+/// The owner of [`METAINTERP_SD`].
+///
+/// A closure passed to [`Self::with`] or [`Self::with_mut`] must not allocate
+/// in the GC, run Python or release the GIL: a collection waits for every
+/// running thread, and a thread waiting for this lock counts as running. It
+/// also must not take the lock of `ASSEMBLER_STATE`, which is taken first
+/// where both are needed.
+pub(crate) struct SharedStaticData(std::sync::LazyLock<parking_lot::RwLock<MetaInterpStaticData>>);
+
+impl SharedStaticData {
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&MetaInterpStaticData) -> R) -> R {
+        // Recursive: a reader may call another reader.
+        f(&self.0.read_recursive())
+    }
+
+    #[inline]
+    fn with_mut<R>(&self, f: impl FnOnce(&mut MetaInterpStaticData) -> R) -> R {
+        f(&mut self.0.write())
+    }
+}
 
 thread_local! {
     /// Set when a guard's frame reports a resume coordinate the jitcode
@@ -792,18 +757,17 @@ thread_local! {
     /// abort is side-effect free and the location interprets rather than the
     /// process crashing.
     static TRACE_ABORT_REQUESTED: std::cell::Cell<bool> = std::cell::Cell::new(false);
-
-    /// Fast-path flag for [`ensure_finish_setup`]: `true` once the current
-    /// thread's `METAINTERP_SD` matches `ASSEMBLER_STATE`, cleared whenever
-    /// either side mutates.
-    static FINISH_SETUP_CURRENT: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
-/// Mark this thread's `METAINTERP_SD` as needing a re-check in
-/// [`ensure_finish_setup`] after `ASSEMBLER_STATE` or `METAINTERP_SD` changes.
-#[inline]
-pub(crate) fn invalidate_finish_setup() {
-    FINISH_SETUP_CURRENT.with(|c| c.set(false));
+/// The `ASSEMBLER_VERSION` that `METAINTERP_SD` was last brought up to date
+/// with. Written under the write lock of `METAINTERP_SD`.
+static FINISH_SETUP_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Make the next [`ensure_finish_setup`] compare `METAINTERP_SD` with
+/// `ASSEMBLER_STATE` again, after a test replaced one of them.
+#[cfg(test)]
+fn invalidate_finish_setup() {
+    FINISH_SETUP_VERSION.store(0, std::sync::atomic::Ordering::Release);
 }
 
 /// Request that the in-progress trait-tracer trace abort at the next step
@@ -827,46 +791,47 @@ pub fn take_trace_abort_requested() -> bool {
 /// build-time descr pool is the frozen `Assembler.descrs` artifact
 /// (`setup_descrs` / blackhole.py `BlackholeInterpBuilder.setup_descrs`) and
 /// is process-global.
+#[inline]
 pub fn ensure_finish_setup() {
-    if FINISH_SETUP_CURRENT.with(std::cell::Cell::get) {
-        return;
+    use std::sync::atomic::Ordering;
+    let version = crate::assembler::ASSEMBLER_VERSION.load(Ordering::Acquire);
+    if FINISH_SETUP_VERSION.load(Ordering::Acquire) != version {
+        finish_setup_from_assembler();
     }
+}
+
+#[cold]
+fn finish_setup_from_assembler() {
+    use crate::assembler::{ASSEMBLER_STATE, ASSEMBLER_VERSION};
+    use std::sync::atomic::Ordering;
     // pyjitpl.py `self.setup_descrs(asm.descrs)` and blackhole.py
     // `BlackholeInterpBuilder.setup_descrs(asm.descrs)` share one list.
     // This is the single owner; every other path runs this function
     // rather than installing the pool itself.
-    let already = METAINTERP_SD.with(|r| r.borrow().finish_setup_done);
-    if !already {
+    if !METAINTERP_SD.with(|sd| sd.finish_setup_done) {
         crate::jitcode_runtime::install_global_build_descr_pool();
-        use std::sync::Once;
-        static FRAME_VALUE_COUNT_INIT: Once = Once::new();
+        static FRAME_VALUE_COUNT_INIT: std::sync::Once = std::sync::Once::new();
         FRAME_VALUE_COUNT_INIT.call_once(|| {
             majit_ir::resumedata::set_frame_value_count_fn(frame_value_count_at);
         });
     }
-    use crate::assembler::ASSEMBLER_STATE;
-    let snapshot = ASSEMBLER_STATE.with(|a| {
-        let asm = a.borrow();
-        let republishes = METAINTERP_SD.with(|r| {
-            r.borrow()
-                .finish_setup_would_republish(asm.insns.len(), asm.all_liveness.len())
-        });
-        republishes.then(|| (asm.insns.clone(), asm.all_liveness.clone()))
-    });
-    let Some((insns, all_liveness)) = snapshot else {
-        FINISH_SETUP_CURRENT.with(|c| c.set(true));
-        return;
-    };
+    // Stamps collector tids, so it runs before the locks are taken.
     crate::jitcode_runtime::rehydrate_build_descr_raw_sets();
-    METAINTERP_SD.with(|r| {
-        r.borrow_mut().finish_setup_if_needed(&insns, all_liveness);
+    let asm = ASSEMBLER_STATE.read();
+    // The version is bumped under the write lock, so it names what `asm` holds.
+    let version = ASSEMBLER_VERSION.load(Ordering::Relaxed);
+    METAINTERP_SD.with_mut(|sd| {
+        if sd.finish_setup_would_republish(asm.insns.len(), asm.all_liveness.len()) {
+            sd.finish_setup_if_needed(&asm.insns, &asm.all_liveness);
+        }
+        FINISH_SETUP_VERSION.store(version, Ordering::Release);
     });
-    FINISH_SETUP_CURRENT.with(|c| c.set(true));
 }
 
 #[cfg(test)]
 pub(crate) fn test_refresh_finish_setup() {
-    METAINTERP_SD.with(|slot| slot.borrow_mut().finish_setup_done = false);
+    METAINTERP_SD.with_mut(|sd| sd.finish_setup_done = false);
+    invalidate_finish_setup();
     ensure_finish_setup();
 }
 
@@ -876,10 +841,10 @@ pub(crate) fn test_refresh_finish_setup() {
 pub(crate) fn jitcode_for(code: *const ()) -> *const JitCode {
     ensure_finish_setup();
     if code.is_null() {
-        if let Some(existing) = METAINTERP_SD.with(|r| r.borrow().compiled_jitcode_lookup(code)) {
+        if let Some(existing) = METAINTERP_SD.with(|sd| sd.compiled_jitcode_lookup(code)) {
             return existing;
         }
-        return METAINTERP_SD.with(|r| r.borrow_mut().jitcode_for(code, None));
+        return with_jitcode_table_mut(|sd| sd.jitcode_for(code, None));
     }
     // Nursery `PyCode` (`pycode.py` `class PyCode(W_Root)` /
     // `malloc_fixedsize`): `ensure_majit_jitcode` compiles and can collect.
@@ -888,7 +853,7 @@ pub(crate) fn jitcode_for(code: *const ()) -> *const JitCode {
     // `w_code_get_ptr`; a from-space copy is a use-after-free.
     let pin = GreenRefPin::pin_one(code as usize);
     let code = pin.get() as *const ();
-    if let Some(existing) = METAINTERP_SD.with(|r| r.borrow().compiled_jitcode_lookup(code)) {
+    if let Some(existing) = METAINTERP_SD.with(|sd| sd.compiled_jitcode_lookup(code)) {
         return existing;
     }
     let raw_code = unsafe { pyre_interpreter::w_code_get_ptr(code as pyre_object::PyObjectRef) };
@@ -903,13 +868,23 @@ pub(crate) fn jitcode_for(code: *const ()) -> *const JitCode {
             return std::ptr::null();
         }
         if let Some(existing) =
-            METAINTERP_SD.with(|r| r.borrow().compiled_jitcode_lookup(pin.get() as *const ()))
+            METAINTERP_SD.with(|sd| sd.compiled_jitcode_lookup(pin.get() as *const ()))
         {
             return existing;
         }
         return std::ptr::null();
     }
-    METAINTERP_SD.with(|r| r.borrow_mut().jitcode_for(pin.get() as *const (), None))
+    with_jitcode_table_mut(|sd| sd.jitcode_for(pin.get() as *const (), None))
+}
+
+/// Write the jitcode table. The address correspondences the reserved slots
+/// need are computed before the lock is taken.
+fn with_jitcode_table_mut<R>(f: impl FnOnce(&mut MetaInterpStaticData) -> R) -> R {
+    crate::runtime_fnaddr_patch::prime_address_correspondences();
+    METAINTERP_SD.with_mut(|sd| {
+        sd.reserve_build_time_index_space();
+        f(sd)
+    })
 }
 
 /// Install one CodeWriter-owned PyJitCode payload into trace-side
@@ -935,13 +910,13 @@ pub fn install_jitcode_for(
     if !payload.is_skeleton() {
         debug_assert_python_jitcode_carries_wrapper(&payload);
     }
-    METAINTERP_SD.with(|r| r.borrow_mut().jitcode_for(code, Some(payload)) as *const ())
+    with_jitcode_table_mut(|sd| sd.jitcode_for(code, Some(payload)) as *const ())
 }
 
 /// Install a build-time (code_ptr-less) portal jitcode into the process-global
 /// `MetaInterpStaticData.jitcodes` at a FIXED absolute `index`, growing the
-/// store with skeleton placeholders as needed and overwriting any occupant of
-/// `index`.
+/// store with skeleton placeholders as needed. An earlier install of the same
+/// jitcode stays: another thread may be reading it.
 ///
 /// Unlike [`install_jitcode_for`] (which appends at `len()` and stamps a fresh
 /// slot), this honours the jitcode's baked absolute `JitCode::index` — a
@@ -955,7 +930,7 @@ pub fn install_jitcode_for(
 /// `jitcode_count()` slots are reserved for build-time indices
 /// (`MetaInterpStaticData::reserve_build_time_index_space`) and runtime
 /// PyCode entries append above them, so the write below can only replace a
-/// reserved skeleton or an earlier install of the same portal.
+/// reserved skeleton.
 ///
 /// Dropping the install is NOT an available shortcut, measured: without it the
 /// jd1 live-enter blackhole resume resolves slot 0 to the user jitcode that
@@ -967,9 +942,16 @@ pub fn install_jitcode_for(
 /// removes the collision.
 pub fn install_build_time_jitcode_at(index: usize, payload: std::sync::Arc<crate::PyJitCode>) {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let mut sd = r.borrow_mut();
-        sd.reserve_build_time_index_space();
+    with_jitcode_table_mut(|sd| {
+        if let Some(entry) = sd.jitcodes.get(index)
+            && !entry.payload.is_skeleton()
+        {
+            debug_assert!(
+                unsafe { entry.raw_code() }.is_null(),
+                "build-time slot {index} is occupied by a runtime PyCode entry",
+            );
+            return;
+        }
         // Idempotent same-value stamp: the portal core already carries `index`.
         payload.jitcode.set_index(index);
         let slot = Box::new(JitCode {
@@ -977,11 +959,6 @@ pub fn install_build_time_jitcode_at(index: usize, payload: std::sync::Arc<crate
             payload,
         });
         if index < sd.jitcodes.len() {
-            debug_assert!(
-                sd.jitcodes[index].payload.is_skeleton()
-                    || unsafe { sd.jitcodes[index].raw_code() }.is_null(),
-                "build-time slot {index} is occupied by a runtime PyCode entry",
-            );
             sd.jitcodes[index] = slot;
         } else {
             sd.jitcodes.push(slot);
@@ -998,8 +975,7 @@ pub fn install_build_time_jitcode_at(index: usize, payload: std::sync::Arc<crate
 /// changing that ownership or numbering shape.
 pub fn ensure_build_time_jitcode_at(index: usize) -> Option<std::sync::Arc<crate::PyJitCode>> {
     ensure_finish_setup();
-    if let Some(payload) = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    if let Some(payload) = METAINTERP_SD.with(|sd| {
         sd.jitcodes
             .get(index)
             .filter(|entry| !entry.payload.is_skeleton())
@@ -1022,8 +998,8 @@ pub fn ensure_build_time_jitcode_at(index: usize) -> Option<std::sync::Arc<crate
         std::ptr::null(),
         has_abort,
     ));
-    install_build_time_jitcode_at(index, std::sync::Arc::clone(&payload));
-    Some(payload)
+    install_build_time_jitcode_at(index, payload);
+    METAINTERP_SD.with(|sd| Some(std::sync::Arc::clone(&sd.jitcodes[index].payload)))
 }
 
 /// Append a jitcode that has no Python `CodeObject` and hand back its index.
@@ -1047,9 +1023,7 @@ pub fn install_codeless_jitcode(payload: std::sync::Arc<crate::PyJitCode>) -> i3
         "install_codeless_jitcode is for a jitcode with no Python CodeObject",
     );
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let mut sd = r.borrow_mut();
-        sd.reserve_build_time_index_space();
+    with_jitcode_table_mut(|sd| {
         let index = sd.jitcodes.len() as i32;
         MetaInterpStaticData::stamp_payload_index(index, &payload);
         sd.jitcodes.push(Box::new(JitCode { index, payload }));
@@ -1075,9 +1049,7 @@ pub fn install_codeless_jitcode(payload: std::sync::Arc<crate::PyJitCode>) -> i3
 /// process-global walker shares the `MetaInterpStaticData.jitcodes` owner
 /// with the jitcode constants.
 pub fn walk_jitcode_code_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    METAINTERP_SD.with(|state| {
-        walk_jitcode_code_roots_in(&state.borrow(), visitor);
-    });
+    METAINTERP_SD.with(|sd| walk_jitcode_code_roots_in(sd, visitor));
 }
 
 /// Forward `payload.w_code` in place. Shared by the SD walk and by
@@ -1117,12 +1089,9 @@ pub unsafe fn walk_jitcode_code_roots_area(
     data: *const (),
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
-    let state = unsafe { &*(data as *const RefCell<MetaInterpStaticData>) };
-    // A collection may be re-entrant while the owner has a shared borrow. The
-    // GIL or collector quiescence suspends that owner for the walk;
-    // reading through RefCell::as_ptr avoids dropping all jitcode roots merely
-    // because that suspended read borrow is live.
-    let sd = unsafe { &*state.as_ptr() };
+    let lock = unsafe { &*(data as *const parking_lot::RwLock<MetaInterpStaticData>) };
+    // Not through the lock: no thread writes the table while the walk runs.
+    let sd = unsafe { &*lock.data_ptr() };
     walk_jitcode_code_roots_in(sd, visitor);
 }
 
@@ -1138,8 +1107,8 @@ pub unsafe fn walk_jitcode_code_roots_area(
 /// merges payloads without moving existing SD entries.
 pub fn install_jitcodes(jitcodes: Vec<std::sync::Arc<crate::PyJitCode>>) {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        r.borrow_mut().set_jitcodes_from_make_result(jitcodes);
+    with_jitcode_table_mut(|sd| {
+        sd.set_jitcodes_from_make_result(jitcodes);
     });
 }
 
@@ -1208,27 +1177,28 @@ pub fn frame_locals_cells_stack_array_ref(ctx: &mut TraceCtx, frame: OpRef) -> O
 ///
 /// Returns the payload only when the slot is occupied by a real body. A shared
 /// null skeleton is a vacant marker and is never stamped.
-/// Borrow a materialized `PyJitCode` without cloning its `Arc` on the fast path.
-/// Callers must not re-enter `METAINTERP_SD` inside `f`.
+/// The payload with code at `index`, borrowed past the table's lock.
+fn built_payload(index: usize) -> Option<&'static crate::PyJitCode> {
+    METAINTERP_SD.with(|sd| {
+        let payload = &sd.jitcodes.get(index)?.payload;
+        // SAFETY: the table only grows and a slot whose payload has code keeps
+        // that `Arc` (`slot_accepts_payload`), so the payload lives as long as
+        // the process.
+        (!payload.is_skeleton()).then(|| unsafe { &*std::sync::Arc::as_ptr(payload) })
+    })
+}
+
+/// Borrow a materialized `PyJitCode` without cloning its `Arc`. `f` runs
+/// without the lock of `METAINTERP_SD`.
 pub(crate) fn with_jitcode_payload_at<R>(
     jitcode_index: i32,
     f: impl FnOnce(&crate::PyJitCode) -> R,
 ) -> Option<R> {
-    if jitcode_index < 0 {
-        return None;
+    let index = usize::try_from(jitcode_index).ok()?;
+    if let Some(payload) = built_payload(index) {
+        return Some(f(payload));
     }
-    let index = jitcode_index as usize;
-    let mut f = Some(f);
-    if let Some(res) = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
-        sd.jitcodes
-            .get(index)
-            .filter(|entry| !entry.payload.is_skeleton())
-            .map(|entry| f.take().unwrap()(entry.payload.as_ref()))
-    }) {
-        return Some(res);
-    }
-    jitcode_payload_at(jitcode_index).map(|pjc| f.take().unwrap()(pjc.as_ref()))
+    jitcode_payload_at(jitcode_index).map(|payload| f(&payload))
 }
 
 pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::PyJitCode>> {
@@ -1236,8 +1206,7 @@ pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::Py
         return None;
     }
     let index = jitcode_index as usize;
-    let hit = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    let hit = METAINTERP_SD.with(|sd| {
         if !sd.finish_setup_done {
             return None;
         }
@@ -1254,13 +1223,12 @@ pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::Py
     }
     ensure_finish_setup();
     let build_time_len = crate::jitcode_runtime::jitcode_count();
-    let needs_reserve = METAINTERP_SD.with(|r| r.borrow().jitcodes.len() < build_time_len);
+    let needs_reserve = METAINTERP_SD.with(|sd| sd.jitcodes.len() < build_time_len);
     if needs_reserve {
-        METAINTERP_SD.with(|r| r.borrow_mut().reserve_build_time_index_space());
+        with_jitcode_table_mut(|_| ());
     }
     if index < build_time_len {
-        let vacant = METAINTERP_SD.with(|r| {
-            let sd = r.borrow();
+        let vacant = METAINTERP_SD.with(|sd| {
             sd.jitcodes
                 .get(index)
                 .map(|entry| entry.payload.is_skeleton())
@@ -1270,8 +1238,7 @@ pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::Py
             ensure_build_time_jitcode_at(index);
         }
     }
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         sd.jitcodes.get(index).and_then(|entry| {
             if entry.payload.is_skeleton() {
                 None
@@ -1325,8 +1292,7 @@ pub fn jitcode_is_transparent_helper(jitcode_index: i32) -> bool {
         return false;
     }
     let is_null_code = METAINTERP_SD
-        .with(|r| {
-            let sd = r.borrow();
+        .with(|sd| {
             sd.jitcodes.get(jitcode_index as usize).and_then(|entry| {
                 (!entry.payload.is_skeleton()).then(|| entry.payload.code_ptr.is_null())
             })
@@ -2053,13 +2019,12 @@ pub fn jitcode_pc_raise_keeps_existing_traceback(jitcode_index: i32, offset: i32
 /// only [`MetaInterpStaticData::jitcodes_with_young_constants`], the off-GC
 /// counterpart of incminimark's `old_objects_pointing_to_young`.
 pub fn walk_jitcode_constants_refs(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-    METAINTERP_SD.with(|state| {
-        walk_jitcode_constants_refs_in(&state.borrow(), visitor);
-    });
+    METAINTERP_SD.with(|sd| walk_jitcode_constants_refs_in(sd, visitor));
 }
 
 pub fn capture_jitcode_constants_root_area() -> *const () {
-    METAINTERP_SD.with(|state| &**state as *const RefCell<MetaInterpStaticData> as *const ())
+    let lock: &parking_lot::RwLock<MetaInterpStaticData> = &METAINTERP_SD.0;
+    std::ptr::from_ref(lock).cast()
 }
 
 /// # Safety
@@ -2069,10 +2034,9 @@ pub unsafe fn walk_jitcode_constants_refs_area(
     data: *const (),
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
-    let state = unsafe { &*(data as *const RefCell<MetaInterpStaticData>) };
-    // See `walk_jitcode_code_roots_area`: the owner is suspended even when the
-    // interrupted operation retains a RefCell borrow.
-    let sd = unsafe { &*state.as_ptr() };
+    let lock = unsafe { &*(data as *const parking_lot::RwLock<MetaInterpStaticData>) };
+    // See `walk_jitcode_code_roots_area`.
+    let sd = unsafe { &*lock.data_ptr() };
     walk_jitcode_constants_refs_in(sd, visitor);
 }
 
@@ -2100,10 +2064,8 @@ fn walk_jitcode_constant_pool(
     // prevent. Interior mutability makes the store well-defined instead of
     // relying on it happening to survive optimisation.
     //
-    // `METAINTERP_SD` is thread-local while `Arc<RuntimeJitCode>` is not, so
-    // two threads' areas can present the same slot; the second visit reads an
-    // address that is no longer a nursery start and is a no-op. That is also
-    // why the slot is an `AtomicI64` and not a `Cell`.
+    // Two table slots can share one `Arc<RuntimeJitCode>`; the second visit
+    // reads an address that is no longer a nursery start and is a no-op.
     //
     // The pool also carries words that are not gcrefs at all — patched
     // host-static addresses and pre-patch STR sentinels. `drag_out_root` and
@@ -2171,7 +2133,7 @@ fn walk_jitcode_constants_refs_in(
         // store can create another young edge because a published JitCode body
         // is immutable. A later body publication re-adds its slot through
         // `remember_jitcode_constants_write`.
-        let pending = std::mem::take(&mut *sd.jitcodes_with_young_constants.borrow_mut());
+        let pending = std::mem::take(&mut *sd.jitcodes_with_young_constants.lock());
         for jitcode_index in pending {
             walk_jitcode_constant_pool(sd, jitcode_index, visitor);
         }
@@ -2190,8 +2152,7 @@ fn walk_jitcode_constants_refs_in(
 /// CodeWriter-drained entries. A raw `CodeObject*` is not a key;
 /// resume reconstruct uses `pyjitcode_for_jitcode_index`.
 pub fn pyjitcode_for_code(code: *const ()) -> Option<std::sync::Arc<crate::PyJitCode>> {
-    let hit = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    let hit = METAINTERP_SD.with(|sd| {
         if !sd.finish_setup_done {
             return None;
         }
@@ -2202,8 +2163,7 @@ pub fn pyjitcode_for_code(code: *const ()) -> Option<std::sync::Arc<crate::PyJit
         return hit;
     }
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         let ptr = sd.compiled_jitcode_lookup(code)?;
         Some(std::sync::Arc::clone(unsafe { &(*ptr).payload }))
     })
@@ -2384,10 +2344,8 @@ pub(crate) fn sub_descr_pool_for_payload(pjc: &crate::PyJitCode) -> SubDescrPool
 /// the rebuild callback.
 pub fn try_frame_value_count_at(jitcode_index: i32, pc: i32) -> Option<usize> {
     let payload = jitcode_payload_at(jitcode_index)?;
-    let (op_live, liveness) = METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
-        (sd.op_live, sd.liveness_info.snapshot_arc())
-    });
+    let (op_live, liveness) =
+        METAINTERP_SD.with(|sd| (sd.op_live, sd.liveness_info.snapshot_arc()));
     decode_live_var_count(&payload.jitcode, pc, op_live, &liveness)
 }
 
@@ -2404,7 +2362,7 @@ pub fn frame_value_count_at(jitcode_index: i32, pc: i32) -> usize {
              has no body for a published resume coordinate"
         )
     };
-    let liveness_len = METAINTERP_SD.with(|r| r.borrow().liveness_info.snapshot_arc().len());
+    let liveness_len = METAINTERP_SD.with(|sd| sd.liveness_info.snapshot_arc().len());
     panic!(
         "frame_value_count_at: no decodable `-live-` for jitcode_index={jitcode_index} pc={pc} \
          (n_py_instrs={}, all_liveness.len={}). A published resume coordinate must decode \
@@ -2453,7 +2411,7 @@ pub fn build_time_frame_value_count_at(jitcode_index: i32, pc: i32) -> usize {
 /// the bridge at the caller.
 pub fn resolve_bridge_walk_entry_at(jitcode_index: i32, carried_jitcode_pc: i32) -> Option<usize> {
     let payload = jitcode_payload_at(jitcode_index)?;
-    let op_live = METAINTERP_SD.with(|r| r.borrow().op_live);
+    let op_live = METAINTERP_SD.with(|sd| sd.op_live);
     payload.resolve_bridge_walk_entry_pc(carried_jitcode_pc, op_live)
 }
 
@@ -2705,19 +2663,10 @@ pub(crate) fn try_frame_liveness_reg_indices_cached(
     carried_jitcode_pc: i32,
 ) -> Option<std::sync::Arc<FrameLivenessRegIndices>> {
     if jitcode_index >= 0 && carried_jitcode_pc >= 0 {
-        let fast = METAINTERP_SD.with(|r| {
-            let sd = r.borrow();
-            sd.jitcodes
-                .get(jitcode_index as usize)
-                .filter(|entry| !entry.payload.is_skeleton())
-                .and_then(|entry| {
-                    entry
-                        .payload
-                        .op_marker_facts_at(carried_jitcode_pc as usize)
-                })
-                .and_then(|slot| slot.liveness_reg_indices.get())
-                .map(std::sync::Arc::clone)
-        });
+        let fast = built_payload(jitcode_index as usize)
+            .and_then(|payload| payload.op_marker_facts_at(carried_jitcode_pc as usize))
+            .and_then(|slot| slot.liveness_reg_indices.get())
+            .map(std::sync::Arc::clone);
         if let Some(cached) = fast {
             return Some(cached);
         }
@@ -2740,38 +2689,24 @@ pub(crate) fn try_frame_liveness_reg_indices_cached(
 }
 
 /// Zero-`Arc`-clone reader for [`try_frame_liveness_reg_indices_cached`]:
-/// borrows the cached [`FrameLivenessRegIndices`] directly under `METAINTERP_SD`
-/// on hits, falling back to the uncached decode path on cold misses.
+/// borrows the cached [`FrameLivenessRegIndices`] on hits, falling back to the uncached decode path on cold misses.
 #[inline]
 pub(crate) fn with_frame_liveness_reg_indices_cached<R>(
     jitcode_index: i32,
     carried_jitcode_pc: i32,
     f: impl FnOnce(Option<&FrameLivenessRegIndices>) -> R,
 ) -> R {
-    let mut f = Some(f);
-    if jitcode_index >= 0 && carried_jitcode_pc >= 0 {
-        let fast = METAINTERP_SD.with(|r| {
-            let sd = r.borrow();
-            let cached = sd
-                .jitcodes
-                .get(jitcode_index as usize)
-                .filter(|entry| !entry.payload.is_skeleton())
-                .and_then(|entry| {
-                    entry
-                        .payload
-                        .op_marker_facts_at(carried_jitcode_pc as usize)
-                })
-                .and_then(|slot| slot.liveness_reg_indices.get())?;
-            Some((f.take().expect("closure taken once"))(Some(
-                cached.as_ref(),
-            )))
-        });
-        if let Some(res) = fast {
-            return res;
-        }
+    if let (Ok(index), Ok(pc)) = (
+        usize::try_from(jitcode_index),
+        usize::try_from(carried_jitcode_pc),
+    ) && let Some(cached) = built_payload(index)
+        .and_then(|payload| payload.op_marker_facts_at(pc))
+        .and_then(|slot| slot.liveness_reg_indices.get())
+    {
+        return f(Some(cached.as_ref()));
     }
     let owned = try_frame_liveness_reg_indices_cached(jitcode_index, carried_jitcode_pc);
-    (f.take().expect("closure not yet taken"))(owned.as_deref())
+    f(owned.as_deref())
 }
 
 /// True when `jitcode_index` resolves to a published `PyJitCode` whose
@@ -2781,8 +2716,7 @@ pub(crate) fn jitcode_has_nonnull_code_ptr(jitcode_index: i32) -> bool {
     if jitcode_index < 0 {
         return false;
     }
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         sd.jitcodes
             .get(jitcode_index as usize)
             .is_some_and(|entry| !entry.payload.code_ptr.is_null())
@@ -2816,8 +2750,7 @@ fn try_frame_liveness_reg_indices_uncached(
     payload: &crate::pyjitcode::PyJitCodePayload,
     carried_jitcode_pc: i32,
 ) -> Option<FrameLivenessRegIndices> {
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         // No Python-pc reconstruction is available here: an absent carried
         // coordinate declines.
         let jit_pc: usize =
@@ -2913,7 +2846,7 @@ pub(crate) fn frame_pc_is_resolved_offset_at(jitcode_index: i32, pc: i32) -> boo
     let Some(payload) = jitcode_payload_at(jitcode_index) else {
         return false;
     };
-    let op_live = METAINTERP_SD.with(|r| r.borrow().op_live);
+    let op_live = METAINTERP_SD.with(|sd| sd.op_live);
     pc >= 0 && payload.jitcode.can_decode_live_vars(pc as usize, op_live)
 }
 
@@ -3040,8 +2973,7 @@ pub fn seed_live_register_colors(
 /// `unwrap_or_default()`.
 pub fn pcdep_trivia_at(jitcode_index: i32, jit_pc: i32) -> Option<Vec<(u8, u16, u16)>> {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         sd.jitcodes
             .get(jitcode_index as usize)?
             .payload
@@ -3054,8 +2986,7 @@ pub fn pcdep_trivia_at(jitcode_index: i32, jit_pc: i32) -> Option<Vec<(u8, u16, 
 /// bytes have none (`PyJitCode::pcdep_trivia_exact_for_jitcode_pc`).
 pub fn pcdep_trivia_exact_at(jitcode_index: i32, jit_pc: i32) -> Option<Vec<(u8, u16, u16)>> {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         sd.jitcodes
             .get(jitcode_index as usize)?
             .payload
@@ -3202,8 +3133,7 @@ pub(crate) fn bridge_semantic_maps_at_with_jitcode_pc(
     jitcode_pc: i32,
 ) -> BridgeSemanticMaps {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         let Some(jc) = sd.jitcodes.get(jitcode_index as usize) else {
             return BridgeSemanticMaps {
                 has_color_map: false,
@@ -3324,8 +3254,7 @@ pub(crate) fn bridge_semantic_maps_from_jitcode_pc(
 /// coordinate as `pcdep_entries` and the liveness decode.
 pub(crate) fn const_ref_slots_at_pc_at(jitcode_index: i32, jitcode_pc: i32) -> Vec<(u16, i64)> {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         let Some(jc) = sd.jitcodes.get(jitcode_index as usize) else {
             return Vec::new();
         };
@@ -3357,8 +3286,7 @@ pub(crate) fn const_ref_slots_from_pc(jitcode_index: i32, pc: i32) -> Vec<(u16, 
 /// predecessor table directly (`const_ref_slots_for_jitcode_pc`).
 pub(crate) fn const_ref_slots_from_pc_pred(jitcode_index: i32, pc: i32) -> Vec<(u16, i64)> {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         let Some(jc) = sd.jitcodes.get(jitcode_index as usize) else {
             return Vec::new();
         };
@@ -3376,8 +3304,7 @@ pub(crate) fn const_ref_slots_from_pc_pred(jitcode_index: i32, pc: i32) -> Vec<(
 /// `LOAD_CONST` None.
 pub(crate) fn const_ref_slots_from_pc_exact(jitcode_index: i32, pc: i32) -> Vec<(u16, i64)> {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         let Some(jc) = sd.jitcodes.get(jitcode_index as usize) else {
             return Vec::new();
         };
@@ -3450,8 +3377,7 @@ fn recover_bridge_execution_context(
 /// MIFrame's semantic register bank.
 pub fn portal_red_regs_at(jitcode_index: i32) -> (u16, u16) {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         sd.jitcodes
             .get(jitcode_index as usize)
             .map(|jc| {
@@ -3548,8 +3474,7 @@ pub fn per_frame_vables_from_abort_banks(
 
 pub fn built_as_portal_at(jitcode_index: i32) -> bool {
     ensure_finish_setup();
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
+    METAINTERP_SD.with(|sd| {
         sd.jitcodes
             .get(jitcode_index as usize)
             .map(|jc| jc.payload.metadata.built_as_portal)
@@ -3741,7 +3666,7 @@ fn resume_pc_is_after_pops_from(pjc: &crate::PyJitCode, jitcode_index: i32, jit_
     }
     let pc = jit_pc as usize;
     if let Some(slot) = pjc.op_marker_facts_at(pc) {
-        return *slot
+        return slot
             .resume_pc_is_after_pops
             .get_or_init(|| resume_pc_is_after_pops_uncached(jitcode_index, jit_pc));
     }
@@ -3804,7 +3729,7 @@ pub(crate) fn resume_pc_hides_pop_dests_from(
     }
     let pc = jit_pc as usize;
     if let Some(slot) = pjc.op_marker_facts_at(pc) {
-        return *slot
+        return slot
             .resume_pc_hides_pop_dests
             .get_or_init(|| resume_pc_hides_pop_dests_uncached(jitcode_index, jit_pc));
     }
@@ -14125,8 +14050,7 @@ impl JitState for PyreJitState {
                 // committed to and `PyFrame::__init__` allocates.
                 let bridge_array_len = concrete_frame_array_len(resume_decoded_vable_addr(boxes))
                     .or_else(|| {
-                        METAINTERP_SD.with(|r| {
-                            let sd = r.borrow();
+                        METAINTERP_SD.with(|sd| {
                             sd.jitcodes.get(frame0.jitcode_index as usize).map(|jc| {
                                 jc.payload.metadata.stack_base + jc.payload.metadata.max_stackdepth
                             })
@@ -16161,9 +16085,8 @@ mod tests {
         pyjit.jitcode = std::sync::Arc::new(builder.finish());
         pyjit.metadata.is_drained = true;
         pyjit.stamp_w_code(code_ref);
-        METAINTERP_SD.with(|r| {
-            r.borrow_mut()
-                .set_jitcodes_from_make_result(vec![std::sync::Arc::new(pyjit)]);
+        METAINTERP_SD.with_mut(|sd| {
+            sd.set_jitcodes_from_make_result(vec![std::sync::Arc::new(pyjit)]);
         });
     }
 
@@ -17692,8 +17615,8 @@ mod tests {
             false,
             std::ptr::null(),
         ));
-        let jitcode_index = METAINTERP_SD.with(|r| unsafe {
-            let ptr = r.borrow_mut().jitcode_for(code_ref, Some(pyjit));
+        let jitcode_index = METAINTERP_SD.with_mut(|sd| unsafe {
+            let ptr = sd.jitcode_for(code_ref, Some(pyjit));
             (*ptr).index
         });
 
@@ -18019,8 +17942,8 @@ mod tests {
             false,
             code_ref,
         ));
-        let portal_index = METAINTERP_SD.with(|r| unsafe {
-            let ptr = r.borrow_mut().jitcode_for(code_ref, Some(pyjit));
+        let portal_index = METAINTERP_SD.with_mut(|sd| unsafe {
+            let ptr = sd.jitcode_for(code_ref, Some(pyjit));
             (*ptr).index
         });
 
@@ -18291,8 +18214,8 @@ mod tests {
             std::ptr::null(),
         ));
         // from_parts takes ownership of metadata inside Arc; stamp code after.
-        let portal_index = METAINTERP_SD.with(|r| unsafe {
-            let ptr = r.borrow_mut().jitcode_for(code_ref, Some(pyjit));
+        let portal_index = METAINTERP_SD.with_mut(|sd| unsafe {
+            let ptr = sd.jitcode_for(code_ref, Some(pyjit));
             (*ptr).index
         });
 
@@ -19032,8 +18955,8 @@ mod tests {
             false,
             std::ptr::null(),
         ));
-        let jitcode_index = METAINTERP_SD.with(|r| unsafe {
-            let ptr = r.borrow_mut().jitcode_for(code_ref, Some(pyjit));
+        let jitcode_index = METAINTERP_SD.with_mut(|sd| unsafe {
+            let ptr = sd.jitcode_for(code_ref, Some(pyjit));
             (*ptr).index
         });
 
@@ -19194,10 +19117,8 @@ mod tests {
             false,
             std::ptr::null(),
         ));
-        let jitcode_index = METAINTERP_SD.with(|r| unsafe {
-            let ptr = r
-                .borrow_mut()
-                .jitcode_for(frame.pycode as *const (), Some(pyjit));
+        let jitcode_index = METAINTERP_SD.with_mut(|sd| unsafe {
+            let ptr = sd.jitcode_for(frame.pycode as *const (), Some(pyjit));
             (*ptr).index
         });
         assert!(
@@ -21530,7 +21451,7 @@ pub(crate) struct MetainterpSdGuard {
 impl MetainterpSdGuard {
     pub(crate) fn swap(sd: MetaInterpStaticData) -> Self {
         let gil = crate::TestGilGuard::acquire();
-        let prev = METAINTERP_SD.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), sd));
+        let prev = METAINTERP_SD.with_mut(|slot| std::mem::replace(slot, sd));
         invalidate_finish_setup();
         Self {
             _gil: gil,
@@ -21543,7 +21464,7 @@ impl MetainterpSdGuard {
 impl Drop for MetainterpSdGuard {
     fn drop(&mut self) {
         if let Some(prev) = self.prev.take() {
-            METAINTERP_SD.with(|slot| *slot.borrow_mut() = prev);
+            METAINTERP_SD.with_mut(|slot| *slot = prev);
             invalidate_finish_setup();
         }
     }
@@ -21848,7 +21769,7 @@ mod finish_setup_tests {
         let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let empty: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
-        sd.finish_setup_if_needed(&empty, Vec::new());
+        sd.finish_setup_if_needed(&empty, &[]);
         assert_eq!(sd.op_live, u8::MAX);
         assert_eq!(sd.op_goto, u8::MAX);
 
@@ -21862,7 +21783,7 @@ mod finish_setup_tests {
         insns.insert("float_return/f".to_string(), 149u8);
         insns.insert("void_return/".to_string(), 150u8);
 
-        sd.finish_setup_if_needed(&insns, vec![1, 2, 3]);
+        sd.finish_setup_if_needed(&insns, &[1, 2, 3]);
         assert_eq!(sd.op_live, 88);
         assert_eq!(sd.op_goto, 16);
         assert_eq!(sd.op_catch_exception, 89);
@@ -21883,7 +21804,7 @@ mod finish_setup_tests {
         insns.insert("live/".to_string(), 88u8);
         insns.insert("catch_exception/L".to_string(), 89u8);
         insns.insert("rvmprof_code/ii".to_string(), 91u8);
-        sd.finish_setup_if_needed(&insns, Vec::new());
+        sd.finish_setup_if_needed(&insns, &[]);
         let _sd_guard = MetainterpSdGuard::swap(sd);
 
         assert_eq!(blackhole_control_opcodes(), (88, 89, 91));
@@ -21894,7 +21815,7 @@ mod finish_setup_tests {
         let _test_gil = crate::TestGilGuard::acquire();
         let mut sd = MetaInterpStaticData::new();
         let empty: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
-        sd.finish_setup_if_needed(&empty, Vec::new());
+        sd.finish_setup_if_needed(&empty, &[]);
         let _sd_guard = MetainterpSdGuard::swap(sd);
 
         let mut insns = indexmap::IndexMap::new();

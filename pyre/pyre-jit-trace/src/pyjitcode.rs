@@ -47,6 +47,7 @@
 //! to consult — `assembler.assemble` populates `code` in place and
 //! per-PC mapping is implicit in the bytecode stream.
 
+use crate::memo::{ByteMemo, Memo, MemoByte, WordMemo};
 use majit_jitcode::codewriter::jitcode::ConstSlotR;
 use majit_metainterp::jitcode::JitCode as RuntimeJitCode;
 use std::cell::UnsafeCell;
@@ -407,6 +408,22 @@ pub(crate) struct BlackholeResumeFacts {
     pub(crate) may_stop: bool,
 }
 
+impl MemoByte for BlackholeResumeFacts {
+    fn encode(self) -> u8 {
+        1 | u8::from(self.switch_or_undecodable) << 1
+            | u8::from(self.may_raise) << 2
+            | u8::from(self.may_stop) << 3
+    }
+
+    fn decode(byte: u8) -> Self {
+        Self {
+            switch_or_undecodable: byte & 1 << 1 != 0,
+            may_raise: byte & 1 << 2 != 0,
+            may_stop: byte & 1 << 3 != 0,
+        }
+    }
+}
+
 /// Whole-body facts for blackhole execution. Mutually recursive bodies
 /// share their component's union (`graphanalyze.py DependencyTracker`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -416,19 +433,13 @@ pub(crate) struct HelperResumeBodySummary {
 }
 
 /// One of the existing descent-entry shapes: no length fact, or a known
-/// r0 argument-array length. Recursive analysis state stays on its owner.
-#[derive(Default)]
-pub(crate) struct DescentSummaryMemo {
-    pub(crate) summary:
-        std::cell::OnceCell<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>,
-    pub(crate) component_index: std::cell::Cell<Option<usize>>,
-    pub(crate) partial: std::cell::Cell<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>,
-}
+/// r0 argument-array length.
+type DescentSummaryMemo = Memo<majit_jitcode::codewriter::jitcode::DescentBlockerSummary>;
 
 /// Per-pc slots for [`BlackholeResumeFacts`]. Index 0 is
 /// `in_flight_callee_may_raise = false`; index 1 is true.
 struct BlackholeResumePcScan {
-    slots: [std::cell::OnceCell<BlackholeResumeFacts>; 2],
+    slots: [ByteMemo<BlackholeResumeFacts>; 2],
 }
 
 /// Cached `Some(entry_array_len)` slots on an asked op. `tag0` is no
@@ -455,13 +466,13 @@ const HELPER_RESUME_ENTRY_LEN_SLOTS: usize = 4;
 /// raising predecessor); 1 is must-execute; 2 is success-remaining.
 #[derive(Default)]
 struct HelperResumeModeCells {
-    cfg: std::cell::OnceCell<bool>,
-    must_execute: std::cell::OnceCell<bool>,
-    success_remaining: std::cell::OnceCell<bool>,
+    cfg: ByteMemo<bool>,
+    must_execute: ByteMemo<bool>,
+    success_remaining: ByteMemo<bool>,
 }
 
 impl HelperResumeModeCells {
-    fn cell(&self, mode: usize) -> &std::cell::OnceCell<bool> {
+    fn cell(&self, mode: usize) -> &ByteMemo<bool> {
         match mode {
             0 => &self.cfg,
             1 => &self.must_execute,
@@ -478,7 +489,7 @@ impl HelperResumeModeCells {
 /// (`helper_resume_can_reach_abort`), independent of entry length.
 pub(crate) struct HelperResumePcScan {
     tag0: HelperResumeModeCells,
-    pub(crate) abort: std::cell::OnceCell<bool>,
+    pub(crate) abort: ByteMemo<bool>,
     by_entry_len: [HelperResumeModeCells; HELPER_RESUME_ENTRY_LEN_SLOTS],
 }
 
@@ -486,7 +497,7 @@ impl HelperResumePcScan {
     fn new() -> Self {
         Self {
             tag0: HelperResumeModeCells::default(),
-            abort: std::cell::OnceCell::new(),
+            abort: ByteMemo::new(),
             by_entry_len: Default::default(),
         }
     }
@@ -497,7 +508,7 @@ impl HelperResumePcScan {
         &self,
         entry_array_len: Option<usize>,
         mode: usize,
-    ) -> Option<&std::cell::OnceCell<bool>> {
+    ) -> Option<&ByteMemo<bool>> {
         match entry_array_len {
             None => Some(self.tag0.cell(mode)),
             Some(len) if len < HELPER_RESUME_ENTRY_LEN_SLOTS => {
@@ -511,7 +522,7 @@ impl HelperResumePcScan {
 impl BlackholeResumePcScan {
     fn new() -> Self {
         Self {
-            slots: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            slots: [ByteMemo::new(), ByteMemo::new()],
         }
     }
 }
@@ -687,59 +698,53 @@ pub struct PyJitCodePayload {
     /// `replace_with` body refill drops the pool together with the
     /// `exec.descrs` it borrows from. RPython has no equivalent table:
     /// the active MIFrame's JitCode carries its descriptors directly.
-    pub(crate) sub_descr_pool: std::cell::OnceCell<crate::state::SubDescrPool>,
+    pub(crate) sub_descr_pool: Memo<crate::state::SubDescrPool>,
     /// Lazily-decided [`InlineBodyFacts`], built on the first call site that
     /// asks and dropped with the body by `replace_with`.
-    pub(crate) inline_body_facts: std::cell::OnceCell<InlineBodyFacts>,
+    pub(crate) inline_body_facts: Memo<InlineBodyFacts>,
     /// Lazily-built [`LoopScanIndex`] of this body, dropped with it by
     /// `replace_with`.
-    pub(crate) loop_scan: std::cell::OnceCell<LoopScanIndex>,
+    pub(crate) loop_scan: Memo<LoopScanIndex>,
     /// Lazily-decoded instruction list of `jitcode.code`, in ascending `pc`
     /// order. Built on first use the same way `decoded_ops_before` used to
     /// rescan from pc 0 (`decode_op_at`, stop on a failed or non-advancing
     /// op, keep the prefix). The bytes are immutable after publication;
     /// `replace_with` drops this together with the body.
-    pub(crate) decoded_ops: std::sync::OnceLock<Box<[crate::jitcode_runtime::DecodedOp]>>,
+    pub(crate) decoded_ops: Memo<Box<[crate::jitcode_runtime::DecodedOp]>>,
     /// Per-op `-live-` / after-pops marker facts, one slot per entry of
     /// [`Self::decoded_ops`]. Filled on first query of that fact at that
     /// op start; a jit pc that is not an op boundary bypasses the table.
     /// Dropped with the body by `replace_with`.
-    pub(crate) op_marker_facts: std::sync::OnceLock<Box<[OpMarkerFacts]>>,
-    pub(crate) descent_summaries: std::cell::OnceCell<Box<[DescentSummaryMemo]>>,
-    pub(crate) helper_resume_body_summary: std::cell::OnceCell<HelperResumeBodySummary>,
-    /// Tarjan index while this body is on the current analysis stack.
-    /// Cleared when its component is published or the analysis unwinds.
-    pub(crate) helper_resume_component_index: std::cell::Cell<Option<usize>>,
+    pub(crate) op_marker_facts: Memo<Box<[OpMarkerFacts]>>,
+    pub(crate) descent_summaries: Memo<Box<[DescentSummaryMemo]>>,
+    pub(crate) helper_resume_body_summary: Memo<HelperResumeBodySummary>,
     /// Lazily-built per-pc answers of [`Self::blackhole_resume_facts`],
     /// dropped with the body by `replace_with`.
-    pub(crate) blackhole_resume_scans: std::cell::OnceCell<Box<[BlackholeResumePcScan]>>,
+    pub(crate) blackhole_resume_scans: Memo<Box<[BlackholeResumePcScan]>>,
     /// Per-op helper-resume remaining-body blocker bits. The outer table is
-    /// one `OnceCell` per [`Self::decoded_ops`] entry (one pointer until that
+    /// one [`Memo`] per [`Self::decoded_ops`] entry (one pointer until that
     /// pc is asked); a [`HelperResumePcScan`] is allocated only for an asked
     /// op. Dropped with the body by `replace_with`.
-    pub(crate) helper_resume_scans:
-        std::cell::OnceCell<Box<[std::cell::OnceCell<Box<HelperResumePcScan>>]>>,
+    pub(crate) helper_resume_scans: Memo<Box<[Memo<Box<HelperResumePcScan>>]>>,
     /// Lazily-built per-`start_pc` answers of `trace.rs
     /// loop_body_abort_permanent_pc`, dropped with the body by `replace_with`.
-    pub(crate) loop_body_abort_permanent:
-        std::cell::OnceCell<Box<[std::cell::OnceCell<Option<usize>>]>>,
+    pub(crate) loop_body_abort_permanent: Memo<Box<[WordMemo<Option<usize>>]>>,
     /// Lazily-built per-`start_pc` answers of `trace.rs
     /// collect_loop_body_referenced_roots`, dropped with the body by `replace_with`.
-    pub(crate) loop_body_referenced_roots: std::cell::OnceCell<
-        Box<[std::cell::OnceCell<Option<(Vec<usize>, std::collections::HashSet<usize>)>>]>,
-    >,
+    pub(crate) loop_body_referenced_roots:
+        Memo<Box<[Memo<Option<(Vec<usize>, std::collections::HashSet<usize>)>>]>>,
     /// `history.py` `ConstPtrJitCode.opencoder_index` for each
     /// `jitcode.constants_r` entry: the `const_ptr_table` index the last
     /// `copy_constants` minted for it, `0` when none. A cached index is used
     /// only while it still resolves to the constant's current address, so
     /// a slot the table freed and reused is never handed out. Built on first
     /// use and dropped with the body by `replace_with`.
-    pub(crate) const_r_box_indexes: std::cell::OnceCell<Box<[std::sync::atomic::AtomicU32]>>,
+    pub(crate) const_r_box_indexes: Memo<Box<[std::sync::atomic::AtomicU32]>>,
     /// Sorted unique `co_names` indexes named by `DELETE_NAME` /
     /// `DELETE_GLOBAL` in this body. Built on first `LOAD_NAME` /
     /// `LOAD_GLOBAL` cell-fold probe and dropped with the body by
     /// `replace_with`. An empty slice means the code never deletes a name.
-    pub(crate) deleted_name_indexes: std::cell::OnceCell<Box<[u32]>>,
+    pub(crate) deleted_name_indexes: Memo<Box<[u32]>>,
 }
 
 /// Decode every instruction of `code` from pc 0. Stops at the first op
@@ -781,19 +786,18 @@ pub(crate) struct InlineCallerCallFacts {
 }
 
 pub(crate) struct OpMarkerFacts {
-    pub(crate) opcode_owner_py_pc: std::cell::OnceCell<usize>,
-    pub(crate) after_pops_live_marker_in_opcode: std::cell::OnceCell<Option<usize>>,
-    pub(crate) after_pops_of_trailing_live: std::cell::OnceCell<Option<usize>>,
-    pub(crate) dest_owner_py_pc: std::cell::OnceCell<Option<usize>>,
-    pub(crate) leftover_pop_slot_colors: std::cell::OnceCell<Box<[(u16, u16)]>>,
-    pub(crate) resume_pc_is_after_pops: std::cell::OnceCell<bool>,
-    pub(crate) resume_pc_hides_pop_dests: std::cell::OnceCell<bool>,
-    pub(crate) liveness_reg_indices:
-        std::cell::OnceCell<std::sync::Arc<crate::state::FrameLivenessRegIndices>>,
-    pub(crate) forward_py_pc: std::cell::OnceCell<Option<u32>>,
+    pub(crate) opcode_owner_py_pc: WordMemo<usize>,
+    pub(crate) after_pops_live_marker_in_opcode: WordMemo<Option<usize>>,
+    pub(crate) after_pops_of_trailing_live: WordMemo<Option<usize>>,
+    pub(crate) dest_owner_py_pc: WordMemo<Option<usize>>,
+    pub(crate) leftover_pop_slot_colors: Memo<Box<[(u16, u16)]>>,
+    pub(crate) resume_pc_is_after_pops: ByteMemo<bool>,
+    pub(crate) resume_pc_hides_pop_dests: ByteMemo<bool>,
+    pub(crate) liveness_reg_indices: Memo<std::sync::Arc<crate::state::FrameLivenessRegIndices>>,
+    pub(crate) forward_py_pc: Memo<Option<u32>>,
     /// Cached `(resume_marker_jit_pc, result_register, call_result_register)`
     /// for a helper CALL op (`paused_helper_caller_frame_from_banks`).
-    pub(crate) helper_parent_call_info: std::cell::OnceCell<
+    pub(crate) helper_parent_call_info: Memo<
         Option<(
             usize,
             Option<(char, usize)>,
@@ -801,30 +805,26 @@ pub(crate) struct OpMarkerFacts {
         )>,
     >,
     /// Cached static call-site facts for `compute_inline_caller_frame`.
-    pub(crate) inline_caller_call_facts: std::cell::OnceCell<Option<InlineCallerCallFacts>>,
+    pub(crate) inline_caller_call_facts: Memo<Option<InlineCallerCallFacts>>,
     /// Cached `collapsed_resume_marker_for_helper` per `HelperReturn` variant.
-    pub(crate) collapsed_resume_marker: [std::cell::OnceCell<Option<usize>>; 3],
+    pub(crate) collapsed_resume_marker: [WordMemo<Option<usize>>; 3],
 }
 
 impl OpMarkerFacts {
     fn new() -> Self {
         Self {
-            opcode_owner_py_pc: std::cell::OnceCell::new(),
-            after_pops_live_marker_in_opcode: std::cell::OnceCell::new(),
-            after_pops_of_trailing_live: std::cell::OnceCell::new(),
-            dest_owner_py_pc: std::cell::OnceCell::new(),
-            leftover_pop_slot_colors: std::cell::OnceCell::new(),
-            resume_pc_is_after_pops: std::cell::OnceCell::new(),
-            resume_pc_hides_pop_dests: std::cell::OnceCell::new(),
-            liveness_reg_indices: std::cell::OnceCell::new(),
-            forward_py_pc: std::cell::OnceCell::new(),
-            helper_parent_call_info: std::cell::OnceCell::new(),
-            inline_caller_call_facts: std::cell::OnceCell::new(),
-            collapsed_resume_marker: [
-                std::cell::OnceCell::new(),
-                std::cell::OnceCell::new(),
-                std::cell::OnceCell::new(),
-            ],
+            opcode_owner_py_pc: WordMemo::new(),
+            after_pops_live_marker_in_opcode: WordMemo::new(),
+            after_pops_of_trailing_live: WordMemo::new(),
+            dest_owner_py_pc: WordMemo::new(),
+            leftover_pop_slot_colors: Memo::new(),
+            resume_pc_is_after_pops: ByteMemo::new(),
+            resume_pc_hides_pop_dests: ByteMemo::new(),
+            liveness_reg_indices: Memo::new(),
+            forward_py_pc: Memo::new(),
+            helper_parent_call_info: Memo::new(),
+            inline_caller_call_facts: Memo::new(),
+            collapsed_resume_marker: Default::default(),
         }
     }
 }
@@ -843,7 +843,7 @@ impl PyJitCodePayload {
         Some(
             &self
                 .descent_summaries
-                .get_or_init(|| (0..=count).map(|_| DescentSummaryMemo::default()).collect())[slot],
+                .get_or_init(|| (0..=count).map(|_| Memo::new()).collect())[slot],
         )
     }
     /// [`LoopScanIndex`] of this body, decoded on first use.
@@ -917,7 +917,7 @@ impl PyJitCodePayload {
         let n = ops.len();
         let table = self
             .helper_resume_scans
-            .get_or_init(|| (0..n).map(|_| std::cell::OnceCell::new()).collect());
+            .get_or_init(|| (0..n).map(|_| Memo::new()).collect());
         Some(
             table[i]
                 .get_or_init(|| Box::new(HelperResumePcScan::new()))
@@ -927,7 +927,7 @@ impl PyJitCodePayload {
 
     /// Remaining-body facts from `pc` under `in_flight_callee_may_raise`.
     ///
-    /// Same owner and per-op `OnceCell` shape as
+    /// Same owner and per-op memo shape as
     /// [`Self::helper_resume_scan_at`]. The
     /// answer is a property of this body after publication, so the first
     /// abort from a pc pays the scan and later aborts read the slot.
@@ -943,7 +943,7 @@ impl PyJitCodePayload {
                 .collect()
         });
         match memo.get(pc) {
-            Some(slot) => *slot.slots[usize::from(in_flight_callee_may_raise)].get_or_init(|| {
+            Some(slot) => slot.slots[usize::from(in_flight_callee_may_raise)].get_or_init(|| {
                 compute_blackhole_resume_facts(jitcode, pc, in_flight_callee_may_raise)
             }),
             None => compute_blackhole_resume_facts(jitcode, pc, in_flight_callee_may_raise),
@@ -1011,12 +1011,12 @@ pub struct PyJitCode {
 // SAFETY: `PyJitCode` payload replacement is restricted to the codewriter
 // publication path, which runs under pyre's single-threaded JIT setup before
 // the populated object is handed to runtime readers. Runtime-visible index
-// stamping uses atomics on the inner `RuntimeJitCode`. The lazily-built
-// `sub_descr_pool` / `blackhole_resume_scans` / `helper_resume_scans`
-// `OnceCell`s and the `decoded_ops` / `op_marker_facts` `OnceLock`s
-// are initialized only from the trace-side walker, which runs
-// under the GIL alongside the process-global `METAINTERP_SD` store.
+// stamping uses atomics on the inner `RuntimeJitCode`, and the lazily
+// computed facts are `crate::memo` cells.
 unsafe impl Sync for PyJitCode {}
+// SAFETY: `code_ptr` names a code object that is never freed, and no field
+// belongs to the thread that built the payload.
+unsafe impl Send for PyJitCode {}
 
 impl Deref for PyJitCode {
     type Target = PyJitCodePayload;
@@ -1187,20 +1187,19 @@ impl PyJitCode {
             code_ptr,
             w_code: ConstSlotR::new(w_code as i64),
             has_abort,
-            sub_descr_pool: std::cell::OnceCell::new(),
-            inline_body_facts: std::cell::OnceCell::new(),
-            loop_scan: std::cell::OnceCell::new(),
-            decoded_ops: std::sync::OnceLock::new(),
-            op_marker_facts: std::sync::OnceLock::new(),
-            descent_summaries: std::cell::OnceCell::new(),
-            helper_resume_body_summary: std::cell::OnceCell::new(),
-            helper_resume_component_index: std::cell::Cell::new(None),
-            blackhole_resume_scans: std::cell::OnceCell::new(),
-            helper_resume_scans: std::cell::OnceCell::new(),
-            loop_body_abort_permanent: std::cell::OnceCell::new(),
-            loop_body_referenced_roots: std::cell::OnceCell::new(),
-            const_r_box_indexes: std::cell::OnceCell::new(),
-            deleted_name_indexes: std::cell::OnceCell::new(),
+            sub_descr_pool: Memo::new(),
+            inline_body_facts: Memo::new(),
+            loop_scan: Memo::new(),
+            decoded_ops: Memo::new(),
+            op_marker_facts: Memo::new(),
+            descent_summaries: Memo::new(),
+            helper_resume_body_summary: Memo::new(),
+            blackhole_resume_scans: Memo::new(),
+            helper_resume_scans: Memo::new(),
+            loop_body_abort_permanent: Memo::new(),
+            loop_body_referenced_roots: Memo::new(),
+            const_r_box_indexes: Memo::new(),
+            deleted_name_indexes: Memo::new(),
         })
     }
 
@@ -1254,7 +1253,6 @@ impl PyJitCode {
             op_marker_facts,
             descent_summaries,
             helper_resume_body_summary,
-            helper_resume_component_index,
             blackhole_resume_scans,
             helper_resume_scans,
             loop_body_abort_permanent,
@@ -1285,7 +1283,6 @@ impl PyJitCode {
             current.op_marker_facts = op_marker_facts;
             current.descent_summaries = descent_summaries;
             current.helper_resume_body_summary = helper_resume_body_summary;
-            current.helper_resume_component_index = helper_resume_component_index;
             current.blackhole_resume_scans = blackhole_resume_scans;
             current.helper_resume_scans = helper_resume_scans;
             current.loop_body_abort_permanent = loop_body_abort_permanent;
