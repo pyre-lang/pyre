@@ -5509,6 +5509,7 @@ mod tests {
             std::slice::from_ref(&runtime),
             &[],
             &all_liveness,
+            None,
             FailArgSource::Slice(&[]),
             None,
             None,
@@ -5604,6 +5605,7 @@ mod tests {
             &jitcodes,
             &[],
             &all_liveness,
+            None,
             FailArgSource::Slice(&[]),
             None,
             None,
@@ -5660,6 +5662,7 @@ mod tests {
             &rd_numb,
             &[],
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             &NullAllocator,
@@ -5712,6 +5715,7 @@ mod tests {
                 std::slice::from_ref(&runtime),
                 &[],
                 &all_liveness,
+                None,
                 FailArgSource::Slice(&deadframe),
                 None, // rd_virtuals
                 None, // rd_guard_pendingfields
@@ -5780,6 +5784,7 @@ mod tests {
             std::slice::from_ref(&runtime),
             &[],
             &all_liveness,
+            None,
             FailArgSource::Slice(&deadframe),
             None, // rd_virtuals
             None, // rd_guard_pendingfields
@@ -5825,6 +5830,7 @@ mod tests {
             &[0, 0],
             &[],
             &[],
+            None,
             FailArgSource::Slice(&[]),
             Some((vec![0x1234], vec![7])),
             &NullAllocator,
@@ -5846,6 +5852,7 @@ mod tests {
             &[0, 0],
             &[],
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             &NullAllocator,
@@ -5879,6 +5886,7 @@ mod tests {
             &[0, 0],
             &consts,
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             &NullAllocator,
@@ -6164,6 +6172,12 @@ pub struct ResumeDataDirectReader<'a> {
     /// RPython uses self.cpu (from metainterp_sd.cpu) for allocate_with_vtable etc.
     allocator: &'a dyn BlackholeAllocator,
 
+    /// resume.py `self.callinfocollection = metainterp_sd.callinfocollection`:
+    /// the helpers `concat_strings` / `slice_string` call and the
+    /// calldescr `allocate_raw_buffer` uses. Held directly for the same
+    /// reason as `all_liveness`.
+    callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
+
     /// resume.py `self.metainterp_sd.liveness_info` — shared
     /// packed `all_liveness` buffer used by `_prepare_next_section` /
     /// `enumerate_vars`. RPython reaches it through `self.metainterp_sd`;
@@ -6308,23 +6322,6 @@ pub trait BlackholeAllocator {
     fn bh_strsetitem(&self, string: i64, index: usize, char: i64) {
         let _ = (string, index, char);
     }
-    /// resume.py concat_strings(str1, str2) — implementations
-    /// look up `OS_STR_CONCAT` via `callinfocollection.funcptr_for_oopspec`
-    /// (resume.py) and call it directly.  The variant carries
-    /// no funcptr.
-    fn os_str_concat(&self, str1: i64, str2: i64) -> i64 {
-        let _ = (str1, str2);
-        0
-    }
-    /// resume.py slice_string(str, start, length) →
-    /// `funcptr_for_oopspec(OS_STR_SLICE)(str, start, stop)` where the
-    /// caller pre-computes `stop = start + length` (the OS_STR_SLICE
-    /// oopspec signature).  Implementations resolve the funcptr via
-    /// `callinfocollection`.
-    fn os_str_slice(&self, str: i64, start: i64, stop: i64) -> i64 {
-        let _ = (str, start, stop);
-        0
-    }
     /// resume.py allocate_unicode(length) →
     /// cpu.bh_newunicode(length)
     fn bh_newunicode(&self, length: usize) -> i64 {
@@ -6336,25 +6333,15 @@ pub trait BlackholeAllocator {
     fn bh_unicodesetitem(&self, string: i64, index: usize, char: i64) {
         let _ = (string, index, char);
     }
-    /// resume.py concat_unicodes(str1, str2) →
-    /// `funcptr_for_oopspec(OS_UNI_CONCAT)(str1, str2)`. Implementations
-    /// resolve the funcptr via `callinfocollection`.
-    fn os_uni_concat(&self, str1: i64, str2: i64) -> i64 {
-        let _ = (str1, str2);
-        0
-    }
-    /// resume.py slice_unicode(str, start, length) →
-    /// `funcptr_for_oopspec(OS_UNI_SLICE)(str, start, stop)` where the
-    /// caller pre-computes `stop = start + length`.  Implementations
-    /// resolve the funcptr via `callinfocollection`.
-    fn os_uni_slice(&self, str: i64, start: i64, stop: i64) -> i64 {
-        let _ = (str, start, stop);
-        0
-    }
-    /// resume.py allocate_raw_buffer(func, size)
-    fn allocate_raw_buffer(&self, func: i64, size: usize) -> i64 {
-        let _ = (func, size);
-        0
+    /// `cpu.bh_call_i(func, args_i, None, None, calldescr)`, which
+    /// resume.py `allocate_raw_buffer` runs on the
+    /// `OS_RAW_MALLOC_VARSIZE_CHAR` calldescr. The default dispatches
+    /// through the calldescr's ABI (`llmodel.py` call stub).
+    fn bh_call_i(&self, func: i64, args_i: &[i64], calldescr: &majit_ir::DescrRef) -> i64 {
+        let cd = calldescr
+            .as_call_descr()
+            .expect("bh_call_i: calldescr must be a CallDescr");
+        crate::executor::do_call_positional(cd, func, args_i)
     }
     /// resume.py:1547 cpu.bh_raw_store_f(buffer, offset, value, descr) —
     /// float raw store dispatched from setrawbuffer_item when
@@ -7493,6 +7480,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         rd_numb: &'a [u8],
         rd_consts: &'a [majit_ir::Const],
         all_liveness: &'a [u8],
+        callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
         deadframe: FailArgSource<'a>,
         all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
         allocator: &'a dyn BlackholeAllocator,
@@ -7501,6 +7489,7 @@ impl<'a> ResumeDataDirectReader<'a> {
             Reader::new(rd_numb),
             rd_consts,
             all_liveness,
+            callinfocollection,
             deadframe,
             all_virtuals,
             allocator,
@@ -7514,6 +7503,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         numb_root: &'a majit_ir::NumberingRef,
         rd_consts: &'a [majit_ir::Const],
         all_liveness: &'a [u8],
+        callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
         deadframe: FailArgSource<'a>,
         all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
         allocator: &'a dyn BlackholeAllocator,
@@ -7522,6 +7512,7 @@ impl<'a> ResumeDataDirectReader<'a> {
             Reader::from_numbering(numb_root),
             rd_consts,
             all_liveness,
+            callinfocollection,
             deadframe,
             all_virtuals,
             allocator,
@@ -7533,6 +7524,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         mut resumecodereader: Reader<'a>,
         rd_consts: &'a [majit_ir::Const],
         all_liveness: &'a [u8],
+        callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
         deadframe: FailArgSource<'a>,
         all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
         allocator: &'a dyn BlackholeAllocator,
@@ -7588,6 +7580,7 @@ impl<'a> ResumeDataDirectReader<'a> {
             virtuals_cache,
             virtualizable_root_base_depth: None,
             allocator,
+            callinfocollection,
             all_liveness,
             virtualizable_ptr: 0,
             #[cfg(test)]
@@ -7864,14 +7857,37 @@ impl<'a> ResumeDataDirectReader<'a> {
         }
     }
 
-    /// resume.py allocate_raw_buffer(func, size) → calldescr =
-    /// `callinfo_for_oopspec(OS_RAW_MALLOC_VARSIZE_CHAR)`,
-    /// `cpu.bh_call_i(func, [size], None, None, calldescr)` — pyre's
-    /// `BlackholeAllocator::allocate_raw_buffer` keeps the wrapped form
-    /// (the calldescr / cic resolution lives inside the allocator impl
-    /// because pyre lacks a callinfocollection on the reader side).
+    /// resume.py allocate_raw_buffer(func, size): `calldescr, _ =
+    /// cic.callinfo_for_oopspec(OS_RAW_MALLOC_VARSIZE_CHAR)`, then
+    /// `cpu.bh_call_i(func, [size], None, None, calldescr)`.
     pub fn allocate_raw_buffer(&self, func: i64, size: usize) -> i64 {
-        self.allocator.allocate_raw_buffer(func, size)
+        let (calldescr, _) = self
+            .callinfocollection()
+            .callinfo_for_oopspec(majit_ir::OopSpecIndex::RawMallocVarsizeChar);
+        let calldescr =
+            calldescr.expect("callinfocollection has no OS_RAW_MALLOC_VARSIZE_CHAR row");
+        self.allocator.bh_call_i(func, &[size as i64], calldescr)
+    }
+
+    /// resume.py `self.callinfocollection`.
+    fn callinfocollection(&self) -> &'a majit_ir::CallInfoCollection {
+        self.callinfocollection
+            .expect("resume.py ResumeDataDirectReader: callinfocollection required")
+    }
+
+    /// resume.py `cic.funcptr_for_oopspec(oopspec)(*args)`: call the helper
+    /// the codewriter registered for `oopspec` directly, with the ABI of its
+    /// calldescr.
+    fn call_oopspec_helper(&self, oopspec: majit_ir::OopSpecIndex, args: &[i64]) -> i64 {
+        let (calldescr, func) = self.callinfocollection().callinfo_for_oopspec(oopspec);
+        let cd = calldescr
+            .and_then(|d| d.as_call_descr())
+            .unwrap_or_else(|| panic!("callinfocollection has no {oopspec:?} row"));
+        assert_ne!(
+            func, 0,
+            "callinfocollection {oopspec:?} row has no function"
+        );
+        crate::executor::do_call_positional(cd, func as i64, args)
     }
 
     /// resume.py allocate_string(length) — forward to allocator.
@@ -7890,18 +7906,15 @@ impl<'a> ResumeDataDirectReader<'a> {
         self.allocator.bh_strsetitem(string, index, char);
     }
 
-    /// resume.py concat_strings(str1num, str2num) — decode
-    /// the two ref sources and dispatch to OS_STR_CONCAT.  The funcptr
-    /// is resolved by the allocator via
-    /// `callinfocollection.funcptr_for_oopspec(OS_STR_CONCAT)`
-    /// (resume.py); the variant carries no funcptr.
+    /// resume.py concat_strings(str1num, str2num) — decode the two ref
+    /// sources and call `cic.funcptr_for_oopspec(OS_STR_CONCAT)`.
     pub fn concat_strings(
         &mut self,
         str1_source: &VirtualFieldSource,
         str2_source: &VirtualFieldSource,
     ) -> i64 {
         let (str1, str2) = self.decode_concat_operands(str1_source, str2_source);
-        self.allocator.os_str_concat(str1, str2)
+        self.call_oopspec_helper(majit_ir::OopSpecIndex::StrConcat, &[str1, str2])
     }
 
     /// resume.py `concat_strings` / `concat_unicodes` hold `str1` in a
@@ -7925,8 +7938,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py slice_string(strnum, startnum, lengthnum) →
-    /// OS_STR_SLICE funcptr(str, start, start + length).  Funcptr is
-    /// resolved by the allocator via `callinfocollection`.
+    /// `cic.funcptr_for_oopspec(OS_STR_SLICE)(str, start, start + length)`.
     pub fn slice_string(
         &mut self,
         str_source: &VirtualFieldSource,
@@ -7937,7 +7949,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         let start = self.decode_field_source_int(start_source);
         let length = self.decode_field_source_int(length_source);
         let stop = start.wrapping_add(length);
-        self.allocator.os_str_slice(str, start, stop)
+        self.call_oopspec_helper(majit_ir::OopSpecIndex::StrSlice, &[str, start, stop])
     }
 
     /// resume.py allocate_unicode(length) → cpu.bh_newunicode.
@@ -7952,15 +7964,15 @@ impl<'a> ResumeDataDirectReader<'a> {
         self.allocator.bh_unicodesetitem(string, index, char);
     }
 
-    /// resume.py concat_unicodes(str1num, str2num).  Funcptr
-    /// is resolved by the allocator via `callinfocollection`.
+    /// resume.py concat_unicodes(str1num, str2num) →
+    /// `cic.funcptr_for_oopspec(OS_UNI_CONCAT)(str1, str2)`.
     pub fn concat_unicodes(
         &mut self,
         str1_source: &VirtualFieldSource,
         str2_source: &VirtualFieldSource,
     ) -> i64 {
         let (str1, str2) = self.decode_concat_operands(str1_source, str2_source);
-        self.allocator.os_uni_concat(str1, str2)
+        self.call_oopspec_helper(majit_ir::OopSpecIndex::UniConcat, &[str1, str2])
     }
 
     /// resume.py setrawbuffer_item(buffer, fieldnum, offset,
@@ -7995,8 +8007,8 @@ impl<'a> ResumeDataDirectReader<'a> {
         }
     }
 
-    /// resume.py slice_unicode(strnum, startnum, lengthnum).
-    /// Funcptr resolved by the allocator via `callinfocollection`.
+    /// resume.py slice_unicode(strnum, startnum, lengthnum) →
+    /// `cic.funcptr_for_oopspec(OS_UNI_SLICE)(str, start, start + length)`.
     pub fn slice_unicode(
         &mut self,
         str_source: &VirtualFieldSource,
@@ -8007,7 +8019,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         let start = self.decode_field_source_int(start_source);
         let length = self.decode_field_source_int(length_source);
         let stop = start.wrapping_add(length);
-        self.allocator.os_uni_slice(str, start, stop)
+        self.call_oopspec_helper(majit_ir::OopSpecIndex::UniSlice, &[str, start, stop])
     }
 
     /// `resume.py setarrayitem(array, index, fieldnum, descr)`
@@ -9113,6 +9125,7 @@ mod setfields_tests {
             &[0, 0],
             consts,
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             alloc,
@@ -9222,6 +9235,7 @@ mod setfields_tests {
             &[0, 0],
             &consts,
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             &alloc,
@@ -9378,6 +9392,7 @@ mod setfields_tests {
             &[0, 0],
             &consts,
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             &alloc,
@@ -9434,6 +9449,7 @@ mod setfields_tests {
             &[0, 0],
             &consts,
             &[],
+            None,
             FailArgSource::Slice(&[]),
             None,
             &alloc,
@@ -9492,14 +9508,6 @@ mod pendingfields_tests {
         fn bh_setfield_gc_r(&self, struct_ptr: i64, value: i64, _descr_info: &FieldDescrInfo) {
             self.stores.borrow_mut().push((struct_ptr, value));
         }
-        fn os_str_concat(&self, str1: i64, str2: i64) -> i64 {
-            self.stores.borrow_mut().push((str1, str2));
-            0
-        }
-        fn os_uni_concat(&self, str1: i64, str2: i64) -> i64 {
-            self.stores.borrow_mut().push((str1, str2));
-            0
-        }
     }
 
     fn empty_virtual_obj(descr: majit_ir::DescrRef) -> VirtualInfo {
@@ -9548,8 +9556,15 @@ mod pendingfields_tests {
             tag(0, TAGVIRTUAL).unwrap(),
             tag(1, TAGVIRTUAL).unwrap(),
         )];
-        let mut reader =
-            ResumeDataDirectReader::new(&[0, 0], &[], &[], FailArgSource::Slice(&[]), None, &alloc);
+        let mut reader = ResumeDataDirectReader::new(
+            &[0, 0],
+            &[],
+            &[],
+            None,
+            FailArgSource::Slice(&[]),
+            None,
+            &alloc,
+        );
         reader.prepare_virtuals(Some(&virtuals));
         reader.virtuals_cache.set_ptr(0, FROM_SPACE);
         let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
@@ -9591,6 +9606,7 @@ mod pendingfields_tests {
             &[0, 0],
             &[],
             &[],
+            None,
             FailArgSource::Slice(&deadframe),
             None,
             &alloc,
@@ -9619,7 +9635,32 @@ mod pendingfields_tests {
     /// forwarded `str1`.
     #[test]
     fn concat_strings_rereads_str1_after_str2_alloc() {
+        static CALLS: std::sync::Mutex<Vec<(i64, i64)>> = std::sync::Mutex::new(Vec::new());
+        extern "C" fn record_concat(str1: i64, str2: i64) -> i64 {
+            CALLS.lock().unwrap().push((str1, str2));
+            0
+        }
         let _test_gil = crate::test_gil();
+        CALLS.lock().unwrap().clear();
+        let mut cic = majit_ir::CallInfoCollection::new();
+        for oopspec in [
+            majit_ir::OopSpecIndex::StrConcat,
+            majit_ir::OopSpecIndex::UniConcat,
+        ] {
+            let calldescr = crate::make_call_descr_with_effect(
+                &[Type::Ref, Type::Ref],
+                Type::Ref,
+                majit_ir::EffectInfo::const_new(
+                    majit_ir::ExtraEffect::ElidableOrMemoryError,
+                    oopspec,
+                ),
+            );
+            cic.add(
+                oopspec,
+                calldescr,
+                record_concat as *const () as usize as u64,
+            );
+        }
         let alloc = MovingAllocator::default();
         let virtuals = [
             empty_virtual_obj(size_descr()),
@@ -9630,6 +9671,7 @@ mod pendingfields_tests {
             &[0, 0],
             &[],
             &[],
+            Some(&cic),
             FailArgSource::Slice(&deadframe),
             None,
             &alloc,
@@ -9648,13 +9690,49 @@ mod pendingfields_tests {
         majit_gc::shadow_stack::pop_resume_ref_roots_to(roots_depth);
 
         assert_eq!(
-            *alloc.stores.borrow(),
+            *CALLS.lock().unwrap(),
             vec![
                 (TO_SPACE, reader.virtuals_cache.get_ptr(0)),
                 (TO_SPACE, reader.virtuals_cache.get_ptr(1)),
             ],
-            "concat must use the forwarded str1, not the pre-str2-alloc pointer"
+            "the OS_STR_CONCAT / OS_UNI_CONCAT helper must get the forwarded str1"
         );
+    }
+
+    /// resume.py `allocate_raw_buffer` takes only the calldescr from
+    /// `callinfo_for_oopspec(OS_RAW_MALLOC_VARSIZE_CHAR)` and calls the
+    /// virtual's own `func` with `[size]` through `cpu.bh_call_i`.
+    #[test]
+    fn allocate_raw_buffer_calls_func_with_the_oopspec_calldescr() {
+        extern "C" fn fake_malloc(size: i64) -> i64 {
+            0x10_0000 + size
+        }
+        let _test_gil = crate::test_gil();
+        let mut cic = majit_ir::CallInfoCollection::new();
+        let calldescr = crate::make_call_descr_with_effect(
+            &[Type::Int],
+            Type::Int,
+            majit_ir::EffectInfo::const_new(
+                majit_ir::ExtraEffect::CanRaise,
+                majit_ir::OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        cic.add(
+            majit_ir::OopSpecIndex::RawMallocVarsizeChar,
+            calldescr,
+            0xdead,
+        );
+        let reader = ResumeDataDirectReader::new(
+            &[0, 0],
+            &[],
+            &[],
+            Some(&cic),
+            FailArgSource::Slice(&[]),
+            None,
+            &NullAllocator,
+        );
+        let buffer = reader.allocate_raw_buffer(fake_malloc as *const () as usize as i64, 24);
+        assert_eq!(buffer, 0x10_0000 + 24);
     }
 
     /// resume.py `consume_virtualref_info` keeps `virtual` in a GC-traced
@@ -9684,6 +9762,7 @@ mod pendingfields_tests {
             &numb,
             &[],
             &[],
+            None,
             FailArgSource::Slice(&deadframe),
             None,
             &alloc,
@@ -9720,6 +9799,7 @@ mod pendingfields_tests {
             &[0, 0],
             &[],
             &[],
+            None,
             FailArgSource::Slice(&deadframe),
             None,
             &alloc,
@@ -9803,7 +9883,8 @@ mod deadframe_owner_tests {
                 .shadow_root();
             let source = FailArgSource::from_held_root(root, &descr, 1);
             let alloc = NoAlloc;
-            let mut reader = ResumeDataDirectReader::new(&[0, 0], &[], &[], source, None, &alloc);
+            let mut reader =
+                ResumeDataDirectReader::new(&[0, 0], &[], &[], None, source, None, &alloc);
             let mut bound = reader.bind_deadframe_root();
             let mut saw_from = false;
             majit_gc::shadow_stack::walk_resume_ref_roots(|slot| {
@@ -10271,6 +10352,7 @@ pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
     jitcodes: &[std::sync::Arc<crate::jitcode::JitCode>],
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
+    callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
     deadframe: FailArgSource<'a>,
     rd_virtuals: Option<&'a [VirtualInfo]>,
     rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
@@ -10286,6 +10368,7 @@ pub fn blackhole_from_resumedata<'a, P: crate::blackhole::BlackholeInterpPool>(
         |jitcode_pos, pc| setposition_from_jitcodes(jitcodes, jitcode_pos, pc),
         rd_consts,
         all_liveness,
+        callinfocollection,
         deadframe,
         rd_virtuals,
         rd_guard_pendingfields,
@@ -10307,6 +10390,7 @@ pub fn blackhole_from_resumedata_with<'a, 'jc, P, F>(
     resolve_jitcode: F,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
+    callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
     deadframe: FailArgSource<'a>,
     rd_virtuals: Option<&'a [VirtualInfo]>,
     rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
@@ -10351,6 +10435,7 @@ where
         numb_root,
         rd_consts,
         all_liveness,
+        callinfocollection,
         deadframe,
         all_virtuals,
         allocator,
@@ -10497,6 +10582,7 @@ pub fn force_from_resumedata<'a>(
     profiler: &crate::jitprof::JitProfiler,
     rd_consts: &'a [majit_ir::Const],
     all_liveness: &'a [u8],
+    callinfocollection: Option<&'a majit_ir::CallInfoCollection>,
     deadframe: FailArgSource<'a>,
     rd_virtuals: Option<&'a [VirtualInfo]>,
     rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
@@ -10514,8 +10600,15 @@ pub fn force_from_resumedata<'a>(
     // allocate before this call, and a minor would then decode the
     // header from a stale slice while the bind below reloads the rest.
     let rd_numb = numb_root.as_slice();
-    let mut resumereader =
-        ResumeDataDirectReader::new(rd_numb, rd_consts, all_liveness, deadframe, None, allocator);
+    let mut resumereader = ResumeDataDirectReader::new(
+        rd_numb,
+        rd_consts,
+        all_liveness,
+        callinfocollection,
+        deadframe,
+        None,
+        allocator,
+    );
     resumereader.resumecodereader.bind_numbering(numb_root);
     let mut resumereader = resumereader.bind_deadframe_root();
     // resume.py common-case __init__ calls self._prepare(storage)

@@ -1376,7 +1376,11 @@ pub fn materialize_bridge_virtual(
             // ...)`. The recorded `CALL_I` without that result leaves the
             // register with no concrete, and the bridge declines.
             let buffer_addr = if let Some(allocator) = cache.allocator() {
-                let addr = allocator.allocate_raw_buffer(*func, *size);
+                let addr = allocator.bh_call_i(
+                    *func,
+                    &[*size as i64],
+                    calldescr.expect("OS_RAW_MALLOC_VARSIZE_CHAR calldescr (callinfocollection)"),
+                );
                 if addr == 0 {
                     bridge_materialize_once("[bridgeB] raw buffer alloc returned 0");
                     return OpRef::NONE;
@@ -2515,7 +2519,13 @@ mod tests {
             buf: RefCell<Vec<u8>>,
         }
         impl crate::resume::BlackholeAllocator for RecAllocator {
-            fn allocate_raw_buffer(&self, _func: i64, size: usize) -> i64 {
+            fn bh_call_i(
+                &self,
+                _func: i64,
+                args_i: &[i64],
+                _calldescr: &majit_ir::DescrRef,
+            ) -> i64 {
+                let size = args_i[0] as usize;
                 let mut buf = self.buf.borrow_mut();
                 buf.clear();
                 buf.resize(size, 0);
