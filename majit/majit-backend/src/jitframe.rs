@@ -746,6 +746,34 @@ impl JitframeDescrFacts {
     }
 }
 
+/// The facts of the descr a CPU currently holds (`AbstractLLCPU.gc_ll_descr`).
+///
+/// Every entry into compiled code reads them, so [`Self::get`] takes no lock.
+/// A descr is installed while the CPU is set up; the value it replaces is
+/// leaked, since another thread may still be copying it.
+pub struct JitframeFactsCell(std::sync::atomic::AtomicPtr<JitframeDescrFacts>);
+
+impl JitframeFactsCell {
+    pub fn new(facts: JitframeDescrFacts) -> Self {
+        Self(std::sync::atomic::AtomicPtr::new(Box::into_raw(Box::new(
+            facts,
+        ))))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> JitframeDescrFacts {
+        // SAFETY: the pointer comes from `Box::into_raw` and is never freed.
+        unsafe { *self.0.load(std::sync::atomic::Ordering::Acquire) }
+    }
+
+    pub fn set(&self, facts: JitframeDescrFacts) {
+        self.0.store(
+            Box::into_raw(Box::new(facts)),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
 /// Process-global copy of the standalone descr's facts.
 ///
 /// `install_gc_standalone` has no CPU (`AbstractLLCPU`) to store
