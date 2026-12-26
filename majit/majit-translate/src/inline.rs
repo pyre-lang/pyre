@@ -7,11 +7,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::call::{CallControl, CallKind};
+use crate::call::{AnalysisCache, CallControl, CallKind};
 use crate::model::{
     BlockId, CallFuncPtr, ExitSwitch, FunctionGraph, Link, OpKind, SpaceOperation,
     remap_control_flow_metadata_var,
 };
+use crate::translator::backendopt::inline::CannotInline;
 
 fn remap_call_funcptr<
     F: Fn(&crate::flowspace::model::Variable) -> crate::flowspace::model::Variable,
@@ -75,11 +76,14 @@ pub(crate) fn marked_for_inlining(graph: &FunctionGraph) -> bool {
 /// `prepare` supplies the caller's post-rtyper projection of a callee;
 /// copying that projection preserves types without modifying its shared
 /// operation-index bindings. The full 32.4-threshold heuristic is disabled.
+///
+/// Like `auto_inlining`, a call that stays although its graph has
+/// `_always_inline_ = True` is a `CannotInline`; `'try'` tolerates it.
 pub(crate) fn inline_marked_graph(
     graph: &mut FunctionGraph,
     cc: &mut CallControl,
     prepare: &mut impl FnMut(&FunctionGraph, &crate::parse::CallPath, &mut CallControl) -> FunctionGraph,
-) -> usize {
+) -> Result<usize, CannotInline> {
     fn recursive(
         g: &FunctionGraph,
         target: &crate::model::GraphKey,
@@ -105,6 +109,30 @@ pub(crate) fn inline_marked_graph(
                     && (&callee.graph_key() == target || recursive(&callee, target, cc, seen))
             })
     }
+    /// Why a call to the marked graph `callee` has to stay a call.
+    fn refusal(
+        graph: &FunctionGraph,
+        block: &crate::model::Block,
+        op_index: usize,
+        callee: &FunctionGraph,
+        cc: &CallControl,
+        analysis: &mut AnalysisCache,
+    ) -> Option<&'static str> {
+        if callee.graph_key() == graph.graph_key()
+            || recursive(callee, &callee.graph_key(), cc, &mut Vec::new())
+        {
+            Some("inlining a recursive function")
+        } else if block.canraise()
+            && op_index + 1 == block.operations.len()
+            && !propagates_exception(graph, block)
+            && !guard_can_take_exceptions(block, callee, cc, analysis)
+        {
+            Some("can't handle exceptions")
+        } else {
+            None
+        }
+    }
+    let mut analysis = AnalysisCache::default();
     let mut count = 0;
     loop {
         let site = graph.iterblocks().into_iter().find_map(|block| {
@@ -117,14 +145,8 @@ pub(crate) fn inline_marked_graph(
                         return None;
                     };
                     let (path, callee) = cc.target_to_path_and_graph(target)?;
-                    // `BaseInliner.inline_once` refuses exception-guarded sites
-                    // until guarded exception rewiring is available in this IR.
                     if !marked_for_inlining(&callee)
-                        || (matches!(block.exitswitch, Some(ExitSwitch::LastException))
-                            && op_index + 1 == block.operations.len()
-                            && !propagates_exception(block, graph.exceptblock))
-                        || callee.graph_key() == graph.graph_key()
-                        || recursive(&callee, &callee.graph_key(), cc, &mut Vec::new())
+                        || refusal(graph, block, op_index, &callee, cc, &mut analysis).is_some()
                     {
                         return None;
                     }
@@ -141,19 +163,147 @@ pub(crate) fn inline_marked_graph(
         inline_call_site(graph, site);
         count += 1;
     }
-    count
+    let mut invalid = Vec::new();
+    for block in graph.iterblocks() {
+        for (op_index, op) in block.operations.iter().enumerate() {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some((_, callee)) = cc.target_to_path_and_graph(target) else {
+                continue;
+            };
+            // `auto_inlining` skips `parentgraph == graph` instead of failing.
+            if marked_for_inlining(&callee)
+                && callee.graph_key() != graph.graph_key()
+                && callee.hints.iter().any(|h| h == "always_inline")
+                && let Some(msg) = refusal(graph, block, op_index, &callee, cc, &mut analysis)
+            {
+                invalid.push((callee.name.clone(), msg.to_string()));
+            }
+        }
+    }
+    CannotInline::unless_empty(&graph.name, &invalid)?;
+    Ok(count)
 }
 
-/// A lowered Result tail can spell an unhandled exception as a catch followed
-/// by the identical raise. `BaseInliner.rewire_exceptblock_no_guard` handles
-/// this through the caller's exceptblock, without an exception matcher.
-fn propagates_exception(block: &crate::model::Block, exceptblock: BlockId) -> bool {
-    block.canraise() && block.exits.len() == 2 && block.exits[0].exitcase.is_none() && {
-        let link = &block.exits[1];
-        link.target == exceptblock
-            && link.args.len() == 2
+/// Whether the exception exit of `block` only raises what it caught again.
+///
+/// Returning the Result of a call has no `try` upstream, and so no exception
+/// exit. The lowered Result spells it as a catch whose link enters
+/// exceptblock with the caught pair, directly or through the block that
+/// `set_raise_from_instance` closes. `BaseInliner.rewire_exceptblock_no_guard`
+/// handles such a call.
+fn propagates_exception(graph: &FunctionGraph, block: &crate::model::Block) -> bool {
+    let [normal, link] = block.exits.as_slice() else {
+        return false;
+    };
+    if !block.canraise() || normal.exitcase.is_some() {
+        return false;
+    }
+    if link.target == graph.exceptblock {
+        return link.args.len() == 2
             && link.last_exception.as_ref() == link.args.first()
-            && link.last_exc_value.as_ref() == link.args.get(1)
+            && link.last_exc_value.as_ref() == link.args.get(1);
+    }
+    let handler = &graph.blocks[link.target.0];
+    let [raise] = handler.exits.as_slice() else {
+        return false;
+    };
+    if handler.exitswitch.is_some()
+        || raise.target != graph.exceptblock
+        || link.args.len() != handler.inputargs.len()
+    {
+        return false;
+    }
+    let received = |caught: &Option<crate::model::LinkArg>| -> Vec<_> {
+        link.args
+            .iter()
+            .zip(&handler.inputargs)
+            .filter(|(arg, _)| caught.as_ref() == Some(*arg))
+            .map(|(_, input)| input.clone())
+            .collect()
+    };
+    let mut etypes = received(&link.last_exception);
+    let mut evalues = received(&link.last_exc_value);
+    for op in &handler.operations {
+        let is_type = crate::front::result_exc::is_type_of_call(&op.kind);
+        let operand = match &op.kind {
+            OpKind::Call { args, .. } if is_type => args.first().and_then(|arg| arg.as_variable()),
+            kind => crate::front::exc_from_raise::ll_assert_not_none_arg(kind),
+        };
+        if !operand.is_some_and(|value| evalues.contains(value)) {
+            return false;
+        }
+        let known = if is_type { &mut etypes } else { &mut evalues };
+        known.extend(op.result.clone());
+    }
+    let raises = |index: usize, caught: &[crate::flowspace::model::Variable]| {
+        raise
+            .args
+            .get(index)
+            .and_then(|arg| arg.as_variable())
+            .is_some_and(|var| caught.contains(var))
+    };
+    raises(0, &etypes) && raises(1, &evalues)
+}
+
+/// Whether the handler around a call still sees every exception of `callee`
+/// once its blocks are part of the caller.
+///
+/// As in `any_call_to_raising_graphs`, an operation that raises without an
+/// exception exit of its own would leave the caller past the handler. In a
+/// block that ends in its exceptblock, the exit itself is linked to the
+/// handler, which is what `BaseInliner.inline_once` does for
+/// `inline_guarded_calls_no_matter_what`. Upstream's
+/// `any_call_to_raising_graphs` refuses such a callee too, but there
+/// `dispatch_bytecode` holds these calls and `handle_bytecode` the handler;
+/// the portal here is one graph. The handler has to take every exception:
+/// choosing between typed ones is `generic_exception_matching`, which this
+/// IR does not have.
+fn guard_can_take_exceptions(
+    block: &crate::model::Block,
+    callee: &FunctionGraph,
+    cc: &CallControl,
+    analysis: &mut AnalysisCache,
+) -> bool {
+    let reaches_exceptblock = callee
+        .iterblocks()
+        .iter()
+        .flat_map(|b| &b.exits)
+        .any(|link| link.target == callee.exceptblock);
+    unguarded_raising_ops(callee, cc, analysis).is_empty()
+        && (!reaches_exceptblock || catch_all_exit(block).is_some())
+}
+
+/// The operations of `callee` that raise without an exception exit.
+pub(crate) fn unguarded_raising_ops<'g>(
+    callee: &'g FunctionGraph,
+    cc: &CallControl,
+    analysis: &mut AnalysisCache,
+) -> Vec<&'g SpaceOperation> {
+    let mut raising = Vec::new();
+    for block in callee.iterblocks() {
+        let consider_ops_to = block.operations.len() - usize::from(block.canraise());
+        raising.extend(
+            block.operations[..consider_ops_to]
+                .iter()
+                .filter(|op| cc.can_raise_op(op, analysis)),
+        );
+    }
+    raising
+}
+
+/// The only exception exit of a guarded block, when it takes everything.
+fn catch_all_exit(block: &crate::model::Block) -> Option<&Link> {
+    match block.exits.as_slice() {
+        [normal, handler]
+            if block.canraise()
+                && normal.exitcase.is_none()
+                && handler.catches_all_exceptions() =>
+        {
+            Some(handler)
+        }
+        _ => None,
     }
 }
 
@@ -224,14 +374,19 @@ fn inline_call_site(
     // `Inliner.do_inline` leaves only the normal exit in the afterblock.
     // For a propagation-only guard, copied callee exceptions already target
     // the caller's exceptblock via `rewire_exceptblock_no_guard` below.
-    let propagation =
-        op_index + 1 == block.operations.len() && propagates_exception(block, graph.exceptblock);
-    let after_exitswitch = if propagation {
+    let exception_guarded = op_index + 1 == block.operations.len() && block.canraise();
+    // The handler of a guarded call, for `rewire_exceptblock_with_guard`.
+    let handler = if exception_guarded && !propagates_exception(graph, block) {
+        catch_all_exit(block).cloned()
+    } else {
+        None
+    };
+    let after_exitswitch = if exception_guarded {
         None
     } else {
         block.exitswitch.clone()
     };
-    let after_exits = if propagation {
+    let after_exits = if exception_guarded {
         vec![block.exits[0].clone()]
     } else {
         block.exits.clone()
@@ -385,8 +540,10 @@ fn inline_call_site(
     }
     // `Inliner.rewire_exceptblock_no_guard`: an edge into the copied
     // exceptblock targets the host `graph.exceptblock` and keeps only
-    // etype and evalue. The guarded rewire stays unreachable.
-    rewire_copied_exceptblock(graph, &block_map, callee.exceptblock);
+    // etype and evalue. A guarded site takes them to its handler below.
+    if handler.is_none() {
+        rewire_copied_exceptblock(graph, &block_map, callee.exceptblock);
+    }
 
     // Connect caller's before-block to callee entry.
     //
@@ -450,7 +607,58 @@ fn inline_call_site(
             graph.ensure_variable_at_block(merge_id, var);
         }
     }
+    if let Some(handler) = &handler {
+        let raising = callee
+            .iterblocks()
+            .iter()
+            .filter(|b| b.id != callee.exceptblock)
+            .map(|b| block_map[&b.id])
+            .collect();
+        rewire_exceptblock_with_guard(graph, raising, block_map[&callee.exceptblock], handler);
+    }
     merge_block_id.and_then(|(_, args)| args.into_iter().next())
+}
+
+/// `Inliner.rewire_exceptblock_with_guard` for a handler that takes every
+/// exception, where `exception_match` has nothing to decide.
+///
+/// Each edge into the copied exceptblock becomes the handler's link: etype
+/// and evalue stand in for its `last_exception` and `last_exc_value`, and the
+/// caller values it passes on are threaded to the raising block. `raising` are
+/// the copies of reachable callee blocks, as in `mkentrymap`. Runs once the
+/// entry link exists, since threading follows the predecessors.
+fn rewire_exceptblock_with_guard(
+    graph: &mut FunctionGraph,
+    raising: Vec<BlockId>,
+    copied_except: BlockId,
+    handler: &Link,
+) {
+    for id in raising {
+        for exit in 0..graph.blocks[id.0].exits.len() {
+            if graph.blocks[id.0].exits[exit].target != copied_except {
+                continue;
+            }
+            let mut args = Vec::with_capacity(handler.args.len());
+            for arg in &handler.args {
+                let link = &graph.blocks[id.0].exits[exit];
+                args.push(if Some(arg) == handler.last_exception.as_ref() {
+                    link.args[0].clone()
+                } else if Some(arg) == handler.last_exc_value.as_ref() {
+                    link.args[1].clone()
+                } else if let Some(var) = arg.as_variable() {
+                    let local = graph
+                        .ensure_variable_at_block_local(id, &var)
+                        .expect("a value the handler uses is defined before the call");
+                    crate::model::LinkArg::Value(local)
+                } else {
+                    arg.clone()
+                });
+            }
+            let link = &mut graph.blocks[id.0].exits[exit];
+            link.args = args;
+            link.target = handler.target;
+        }
+    }
 }
 
 /// Caller values live across the inlined call.
@@ -2259,7 +2467,7 @@ mod tests {
         cc.find_all_graphs_for_tests();
         let mut caller = calling_graph("caller", "marked");
         assert_eq!(
-            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()),
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()).unwrap(),
             1
         );
         let calls: Vec<_> = caller
@@ -2279,7 +2487,16 @@ mod tests {
 
     #[test]
     fn minimal_inline_refuses_recursive_dont_inline_noted_and_guarded_sites() {
-        for mode in ["recursive", "dont_inline", "compiled_body", "guarded"] {
+        for (mode, hint, fails) in [
+            ("recursive", "always_inline", true),
+            ("recursive", "always_inline_try", false),
+            ("allocates", "always_inline", true),
+            // `unknown` has no graph, so it raises past the handler.
+            ("guarded", "always_inline", true),
+            ("guarded", "always_inline_try", false),
+            ("dont_inline", "always_inline", false),
+            ("compiled_body", "always_inline", false),
+        ] {
             let mut callee = calling_graph(
                 "marked",
                 if mode == "recursive" {
@@ -2288,7 +2505,15 @@ mod tests {
                     "unknown"
                 },
             );
-            callee.hints.push("always_inline".into());
+            callee.hints.push(hint.into());
+            if mode == "allocates" {
+                // Its MemoryError would leave the caller past the handler.
+                for op in &mut callee.blocks[callee.startblock.0].operations {
+                    if let OpKind::Call { target, .. } = &mut op.kind {
+                        *target = CallTarget::synthetic_transparent_ctor("Continue");
+                    }
+                }
+            }
             callee.func.dont_inline = mode == "dont_inline";
             if mode == "compiled_body" {
                 callee
@@ -2299,14 +2524,15 @@ mod tests {
             cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
             cc.find_all_graphs_for_tests();
             let mut caller = calling_graph("caller", "marked");
+            if mode == "allocates" {
+                (caller, ..) = guarded_caller("marked");
+            }
             if mode == "guarded" {
                 caller.blocks[caller.startblock.0].exitswitch = Some(ExitSwitch::LastException);
             }
-            assert_eq!(
-                inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()),
-                0,
-                "{mode}"
-            );
+            let result = inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone());
+            assert_eq!(result.is_err(), fails, "{mode} {hint}: {result:?}");
+            assert_eq!(result.unwrap_or(0), 0, "{mode} {hint}");
         }
     }
 
@@ -2352,7 +2578,7 @@ mod tests {
             vec![normal, except],
         );
         assert_eq!(
-            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()),
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()).unwrap(),
             1
         );
         let raised: Vec<_> = caller
@@ -2364,6 +2590,135 @@ mod tests {
         assert_eq!(raised.len(), 1);
         assert_eq!(raised[0].args, expected);
         assert!(caller.iterblocks().iter().all(|b| !b.canraise()));
+    }
+
+    /// A caller `try: v = callee() except Exception: handler(kept, evalue)`,
+    /// where `kept` is a value from before the call.
+    fn guarded_caller(callee: &str) -> (FunctionGraph, BlockId, crate::flowspace::model::Variable) {
+        use crate::model::LinkArg;
+        let mut caller = calling_graph("caller", callee);
+        let entry = caller.startblock;
+        let kept = caller.alloc_value_var();
+        caller.blocks[entry.0].inputargs.push(kept.clone());
+        let (handler, args) = caller.create_block_with_arg_vars(2);
+        caller.set_return(handler, Some(args[1].clone()));
+        let etype = LinkArg::Value(caller.alloc_value_var());
+        let evalue = LinkArg::Value(caller.alloc_value_var());
+        let mut except = Link::new_mixed(
+            vec![LinkArg::Value(kept.clone()), evalue.clone()],
+            handler,
+            Some(crate::model::exception_exitcase()),
+        );
+        except.last_exception = Some(etype);
+        except.last_exc_value = Some(evalue);
+        let normal = caller.blocks[entry.0].exits[0].clone();
+        caller.set_control_flow_metadata(
+            entry,
+            Some(ExitSwitch::LastException),
+            vec![normal, except],
+        );
+        (caller, handler, kept)
+    }
+
+    #[test]
+    fn minimal_inline_links_the_callee_exception_to_a_catch_all_handler() {
+        let mut callee = FunctionGraph::new("raises");
+        callee.hints.push("always_inline".into());
+        callee.set_raise(callee.startblock, "");
+        let unreachable = callee.create_block();
+        callee.set_raise(unreachable, "");
+        let evalue = callee.blocks[callee.startblock.0].exits[0].args[1].clone();
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["raises"]), callee);
+        cc.find_all_graphs_for_tests();
+        let (mut caller, handler, kept) = guarded_caller("raises");
+        assert_eq!(
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()).unwrap(),
+            1
+        );
+        let blocks = caller.iterblocks();
+        assert!(blocks.iter().all(|b| !b.canraise()));
+        let into = |target: BlockId| {
+            blocks
+                .iter()
+                .flat_map(|b| b.exits.iter().map(move |link| (*b, link)))
+                .filter(|(_, link)| link.target == target)
+                .collect::<Vec<_>>()
+        };
+        assert!(into(caller.exceptblock).is_empty());
+        let handled = into(handler);
+        assert_eq!(handled.len(), 1);
+        let (raising, link) = handled[0];
+        assert_eq!(link.args.len(), 2);
+        assert_eq!(link.args[1], evalue);
+        let passed = link.args[0].as_variable().expect("the kept value");
+        assert!(*passed == kept || raising.inputargs.contains(passed));
+    }
+
+    /// `f(x)` in tail position: the catch raises the same instance again, so
+    /// an unknown call in the callee is no obstacle.
+    #[test]
+    fn minimal_inline_sees_a_reraise_as_no_handler() {
+        let mut callee = calling_graph("marked", "unknown");
+        callee.hints.push("always_inline".into());
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
+        cc.find_all_graphs_for_tests();
+        for reraises in [true, false] {
+            let (mut caller, handler, _) = guarded_caller("marked");
+            let caught = caller.blocks[handler.0].inputargs[usize::from(reraises)].clone();
+            crate::front::exc_from_raise::set_raise_from_instance(&mut caller, handler, caught);
+            let result = inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone());
+            assert_eq!(result.is_ok(), reraises, "{result:?}");
+            assert_eq!(
+                caller.iterblocks().iter().any(|b| b.id == handler),
+                !reraises
+            );
+        }
+    }
+
+    #[test]
+    fn minimal_inline_keeps_a_call_of_the_graph_to_itself() {
+        let mut graph = calling_graph("marked", "marked");
+        graph.hints.push("always_inline".into());
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["marked"]), graph.clone());
+        cc.find_all_graphs_for_tests();
+        let result = inline_marked_graph(&mut graph, &mut cc, &mut |g, _, _| g.clone());
+        assert_eq!(result.unwrap(), 0);
+    }
+
+    #[test]
+    fn minimal_inline_drops_the_handler_of_a_callee_that_cannot_raise() {
+        let mut callee = FunctionGraph::new("quiet");
+        callee.hints.push("always_inline".into());
+        let entry = callee.startblock;
+        // `cast_pointer`, spelled as a call until jtransform.
+        callee.push_op_var(
+            entry,
+            OpKind::Call {
+                target: CallTarget::function_path([crate::runtime_names::shims::CAST_INSTANCE]),
+                args: vec![],
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+        let one = callee.push_op_var(entry, OpKind::ConstInt(1), true);
+        callee.set_return(entry, one);
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["quiet"]), callee);
+        cc.find_all_graphs_for_tests();
+        let (mut caller, handler, _) = guarded_caller("quiet");
+        assert_eq!(
+            inline_marked_graph(&mut caller, &mut cc, &mut |g, _, _| g.clone()).unwrap(),
+            1
+        );
+        assert!(
+            caller
+                .iterblocks()
+                .iter()
+                .all(|b| !b.canraise() && b.id != handler)
+        );
     }
 
     #[test]

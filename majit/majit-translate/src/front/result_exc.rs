@@ -14939,7 +14939,7 @@ fn emit_path_replay(
     remap
 }
 
-fn is_type_of_call(kind: &OpKind) -> bool {
+pub(crate) fn is_type_of_call(kind: &OpKind) -> bool {
     matches!(
         kind,
         OpKind::Call {
