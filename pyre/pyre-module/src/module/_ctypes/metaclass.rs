@@ -741,21 +741,19 @@ fn simple_init_stginfo(mut cls: PyObjectRef) -> PyResult {
             pycsimpletype_type(),
             &[w_name, bases, roots.get(ns_slot)],
         )?;
-        let cls = roots.get(cls_slot);
-        // The new class does not move, but nothing references it until the
-        // first `set_type_attr` below completes and that store allocates its
-        // key string, so it takes one pin for liveness.
-        let swapped = roots.pin_root(swapped);
-        if cfg!(target_endian = "little") {
-            set_type_attr(cls, "__ctype_le__", cls);
-            set_type_attr(cls, "__ctype_be__", swapped);
-            set_type_attr(swapped, "__ctype_le__", cls);
-            set_type_attr(swapped, "__ctype_be__", swapped);
+        // Nothing references the new class until the first `set_type_attr`
+        // below completes, and that store allocates its key string.  A heap
+        // type is a nursery object, so both classes are read back out of
+        // their root slots for each store.
+        let swapped_slot = roots.pin_roots(&[swapped]);
+        let (le_slot, be_slot) = if cfg!(target_endian = "little") {
+            (cls_slot, swapped_slot)
         } else {
-            set_type_attr(cls, "__ctype_le__", swapped);
-            set_type_attr(cls, "__ctype_be__", cls);
-            set_type_attr(swapped, "__ctype_le__", swapped);
-            set_type_attr(swapped, "__ctype_be__", cls);
+            (swapped_slot, cls_slot)
+        };
+        for slot in [cls_slot, swapped_slot] {
+            set_type_attr(roots.get(slot), "__ctype_le__", roots.get(le_slot));
+            set_type_attr(roots.get(slot), "__ctype_be__", roots.get(be_slot));
         }
     }
     Ok(pyre_object::w_none())
@@ -2123,10 +2121,10 @@ fn cfield_new_internal_from(args: &[PyObjectRef], kwargs: Option<PyObjectRef>) -
         byte_size as usize,
         index.max(0) as usize,
     );
-    // `field` does not move, but nothing else references it before the return
-    // and the argument decoding below allocates, so it takes one pin.
+    // Nothing else references `field` before the return and the argument
+    // decoding below allocates, so it is read back out of its root slot.
     let field_roots = pyre_object::gc_roots::push_roots();
-    let field = field_roots.pin_root(field);
+    let field_slot = field_roots.pin_roots(&[field]);
     let bit_size = get("bit_size", 7)?
         .map(pyre_interpreter::baseobjspace::int_w)
         .transpose()?;
@@ -2149,7 +2147,9 @@ fn cfield_new_internal_from(args: &[PyObjectRef], kwargs: Option<PyObjectRef>) -
         // the value already built.
         let roots = pyre_object::gc_roots::push_roots();
         let d_slot = roots.base();
-        let _ = roots.pin_root(pyre_interpreter::baseobjspace::getdict_native(field));
+        let _ = roots.pin_root(pyre_interpreter::baseobjspace::getdict_native(
+            field_roots.get(field_slot),
+        ));
         let put = |key: &str, value: PyObjectRef| {
             // SAFETY: the slot holds the field dict pinned above.
             unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), key, value) };
@@ -2158,7 +2158,7 @@ fn cfield_new_internal_from(args: &[PyObjectRef], kwargs: Option<PyObjectRef>) -
         put("bit_offset", pyre_object::w_int_new(bit_offset));
         put("is_bitfield", pyre_object::w_bool_from(true));
     }
-    Ok(field)
+    Ok(field_roots.get(field_slot))
 }
 
 // ── Structure / Union instances ────────────────────────────────────────
@@ -2187,14 +2187,14 @@ fn structure_new(args: &[PyObjectRef]) -> PyResult {
     }
     // The instance `dict` moves and the buffer allocates, so the buffer is
     // built first and the dict word is read back out of a root slot for the
-    // store; `obj` does not move and takes one pin for liveness.
+    // store; `obj` moves too and is reloaded for the return.
     let roots = pyre_object::gc_roots::push_roots();
-    let obj = roots.pin_root(obj);
+    let _ = roots.pin_root(obj);
     let d_slot = roots.base() + 1;
     let _ = roots.pin_root(d);
     let buffer = pyre_object::w_bytearray_new(size);
     unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), "_b_", buffer) };
-    Ok(obj)
+    Ok(roots.get(roots.base()))
 }
 
 /// `StructOrUnion.__new__(cls)` — the base `__new__`, not a subclass
@@ -2844,50 +2844,69 @@ fn array_set_slice(
 
 // ── c_char array `.value` / `.raw` ─────────────────────────────────────
 
+/// Build the `name` getset from its three accessors and store it on the class
+/// in `cls_slot`. Each accessor and the class are nursery objects, so all four
+/// live in root slots across the allocations.
+fn install_array_getset(
+    roots: &pyre_object::gc_roots::RootScope,
+    cls_slot: usize,
+    name: &'static str,
+    get: fn(&[PyObjectRef]) -> PyResult,
+    set: fn(&[PyObjectRef]) -> PyResult,
+    del: fn(&[PyObjectRef]) -> PyResult,
+) {
+    let get_slot = roots.pin_roots(&[pyre_interpreter::make_builtin_function_with_arity(
+        name, get, 2,
+    )]);
+    let set_slot = roots.pin_roots(&[pyre_interpreter::make_builtin_function_with_arity(
+        name, set, 3,
+    )]);
+    let del_slot = roots.pin_roots(&[pyre_interpreter::make_builtin_function_with_arity(
+        name, del, 2,
+    )]);
+    let getset = pyre_interpreter::typedef::make_getset_property_named(
+        roots.get(get_slot),
+        roots.get(set_slot),
+        roots.get(del_slot),
+        name,
+    );
+    set_type_attr(roots.get(cls_slot), name, getset);
+}
+
+fn array_value_del(_args: &[PyObjectRef]) -> PyResult {
+    Err(pyre_interpreter::PyError::type_error(
+        "can't delete attribute",
+    ))
+}
+
+/// [3.15-spec] `raw` is a getset without a deleter; `lib_pypy/_ctypes/array.py`
+/// has a `property`, whose error names it "property of '%s' object has no
+/// deleter".
+fn char_array_raw_del(args: &[PyObjectRef]) -> PyResult {
+    Err(pyre_interpreter::PyError::attribute_error(format!(
+        "attribute 'raw' of '{}' objects cannot be deleted",
+        cdata::value_type_name(args[1]),
+    )))
+}
+
 fn install_char_array_getsets(cls: PyObjectRef) {
-    let _root_scope = pyre_object::gc_roots::push_roots();
-    let cls = pyre_object::gc_roots::pin_root(cls);
-    let value_get =
-        pyre_interpreter::make_builtin_function_with_arity("value", char_array_get_value, 2);
-    let value_get = pyre_object::gc_roots::pin_root(value_get);
-    let value_set =
-        pyre_interpreter::make_builtin_function_with_arity("value", char_array_set_value, 3);
-    let value_set = pyre_object::gc_roots::pin_root(value_set);
-    let value_del = pyre_interpreter::make_builtin_function_with_arity(
+    let roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = roots.pin_roots(&[cls]);
+    install_array_getset(
+        &roots,
+        cls_slot,
         "value",
-        |_args| {
-            Err(pyre_interpreter::PyError::type_error(
-                "can't delete attribute",
-            ))
-        },
-        2,
+        char_array_get_value,
+        char_array_set_value,
+        array_value_del,
     );
-    let value_del = pyre_object::gc_roots::pin_root(value_del);
-    set_type_attr(
-        cls,
-        "value",
-        pyre_interpreter::typedef::make_getset_property_named(
-            value_get, value_set, value_del, "value",
-        ),
-    );
-    let raw_get = pyre_interpreter::make_builtin_function_with_arity("raw", char_array_get_raw, 2);
-    let raw_get = pyre_object::gc_roots::pin_root(raw_get);
-    let raw_set = pyre_interpreter::make_builtin_function_with_arity("raw", char_array_set_raw, 3);
-    let raw_set = pyre_object::gc_roots::pin_root(raw_set);
-    let raw_del = pyre_interpreter::make_builtin_function_with_arity(
+    install_array_getset(
+        &roots,
+        cls_slot,
         "raw",
-        |_args| {
-            Err(pyre_interpreter::PyError::attribute_error(
-                "cannot delete attribute",
-            ))
-        },
-        2,
-    );
-    let raw_del = pyre_object::gc_roots::pin_root(raw_del);
-    set_type_attr(
-        cls,
-        "raw",
-        pyre_interpreter::typedef::make_getset_property_named(raw_get, raw_set, raw_del, "raw"),
+        char_array_get_raw,
+        char_array_set_raw,
+        char_array_raw_del,
     );
 }
 
@@ -2952,30 +2971,15 @@ fn char_array_set_raw(args: &[PyObjectRef]) -> PyResult {
 }
 
 fn install_wchar_array_getsets(cls: PyObjectRef) {
-    let _root_scope = pyre_object::gc_roots::push_roots();
-    let cls = pyre_object::gc_roots::pin_root(cls);
-    let value_get =
-        pyre_interpreter::make_builtin_function_with_arity("value", wchar_array_get_value, 2);
-    let value_get = pyre_object::gc_roots::pin_root(value_get);
-    let value_set =
-        pyre_interpreter::make_builtin_function_with_arity("value", wchar_array_set_value, 3);
-    let value_set = pyre_object::gc_roots::pin_root(value_set);
-    let value_del = pyre_interpreter::make_builtin_function_with_arity(
+    let roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = roots.pin_roots(&[cls]);
+    install_array_getset(
+        &roots,
+        cls_slot,
         "value",
-        |_args| {
-            Err(pyre_interpreter::PyError::type_error(
-                "can't delete attribute",
-            ))
-        },
-        2,
-    );
-    let value_del = pyre_object::gc_roots::pin_root(value_del);
-    set_type_attr(
-        cls,
-        "value",
-        pyre_interpreter::typedef::make_getset_property_named(
-            value_get, value_set, value_del, "value",
-        ),
+        wchar_array_get_value,
+        wchar_array_set_value,
+        array_value_del,
     );
 }
 
@@ -3157,16 +3161,16 @@ fn pointer_new(args: &[PyObjectRef]) -> PyResult {
             "ctypes instance has no dict",
         ));
     }
-    // The instance `dict` moves under the buffer allocation; `obj` does not
-    // move and takes one pin for liveness.
+    // The instance and its `dict` move under the buffer allocation; both are
+    // read back out of their root slots.
     let roots = pyre_object::gc_roots::push_roots();
-    let obj = roots.pin_root(obj);
+    let _ = roots.pin_root(obj);
     let d_slot = roots.base() + 1;
     let _ = roots.pin_root(d);
     let psize = cfield::pointer_size();
     let buffer = pyre_object::w_bytearray_new(psize);
     unsafe { pyre_object::w_dict_setitem_str(roots.get(d_slot), "_b_", buffer) };
-    Ok(obj)
+    Ok(roots.get(roots.base()))
 }
 
 fn pointer_init(args: &[PyObjectRef]) -> PyResult {

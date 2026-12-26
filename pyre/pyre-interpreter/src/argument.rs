@@ -877,12 +877,13 @@ pub(crate) use scope_load;
 /// non-moving so the pointer stays valid across a later collection — a
 /// moving nursery twin would leave a forwarded stub in the field.
 /// `malloc_varsize` does not ask `threshold_reached`. A refused malloc
-/// returns null with MemoryError pending.
-fn freeze_one_gc_array(values: &[PyObjectRef]) -> *mut pyre_object::FixedObjectArray {
-    if values.is_empty() {
+/// returns null with MemoryError pending. The items are the `n` published root
+/// slots starting at `base`.
+fn freeze_one_gc_array(base: usize, n: usize) -> *mut pyre_object::FixedObjectArray {
+    if n == 0 {
         pyre_object::object_array::prebuilt_empty_object_array()
     } else {
-        unsafe { pyre_object::object_array::alloc_mro_block_young_nonmoving_gc(values) }
+        unsafe { pyre_object::object_array::alloc_mro_block_young_nonmoving_gc(base, n) }
     }
 }
 
@@ -1032,28 +1033,19 @@ impl Arguments {
         names_is_some: bool,
         values_is_some: bool,
     ) -> Result<(), crate::PyError> {
-        let arguments_w: Vec<PyObjectRef> = (0..n_args)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(args_base + i))
-            .collect();
-        self.arguments_w_gc = freeze_one_gc_array(&arguments_w);
+        self.arguments_w_gc = freeze_one_gc_array(args_base, n_args);
         if self.arguments_w_gc.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
         let args_gc_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::publish_roots(&[self.arguments_w_gc as PyObjectRef]);
-        let keyword_names_w: Vec<PyObjectRef> = (0..n_names)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
-            .collect();
-        self.keyword_names_w_gc = freeze_one_gc_array(&keyword_names_w);
+        self.keyword_names_w_gc = freeze_one_gc_array(names_base, n_names);
         if self.keyword_names_w_gc.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
         let names_gc_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::publish_roots(&[self.keyword_names_w_gc as PyObjectRef]);
-        let keywords_w: Vec<PyObjectRef> = (0..n_values)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
-            .collect();
-        self.keywords_w_gc = freeze_one_gc_array(&keywords_w);
+        self.keywords_w_gc = freeze_one_gc_array(values_base, n_values);
         if self.keywords_w_gc.is_null() {
             return Err(crate::runtime_ops::fetch_memory_error());
         }
@@ -1178,25 +1170,12 @@ impl Arguments {
         let names_base = pyre_object::gc_roots::publish_roots(names);
         let values_base = pyre_object::gc_roots::publish_roots(values);
         pyre_object::gc_roots::normalize_roots(args_base, n_args + n_names + n_values);
-        let arguments_w: Vec<PyObjectRef> = (0..n_args)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(args_base + i))
-            .collect();
-        let keyword_names_w: Vec<PyObjectRef> = (0..n_names)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
-            .collect();
-        let keywords_w: Vec<PyObjectRef> = (0..n_values)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
-            .collect();
-        let args_live = pyre_object::gc_roots::publish_roots(&arguments_w);
-        let names_live = pyre_object::gc_roots::publish_roots(&keyword_names_w);
-        let values_live = pyre_object::gc_roots::publish_roots(&keywords_w);
-        pyre_object::gc_roots::normalize_roots(args_live, n_args + n_names + n_values);
         self.freeze_from_live_pins(
-            args_live,
+            args_base,
             n_args,
-            names_live,
+            names_base,
             n_names,
-            values_live,
+            values_base,
             n_values,
             names_is_some,
             values_is_some,

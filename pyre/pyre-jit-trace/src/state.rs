@@ -7051,7 +7051,7 @@ pub(crate) fn set_concrete_stack_depth(frame: usize, depth: usize) {
 ///
 /// The `(callee_nlocals, callee_vsd)` pair CALL_ASSEMBLER emission
 /// (`trace_opcode.rs`) uses for the callee frame. The second value is
-/// sized to match `PyFrame::__init__` (`alloc_fixed_array_with_header(
+/// sized to match `createframe_obj` (`alloc_fixed_array_with_header(
 /// num_locals + num_cells + max_stack, ...)`) — heap capacity rather
 /// than live depth. Used when the callee has a JCT but no live frame
 /// yet (e.g. a `compile_tmp_callback` target).
@@ -14126,7 +14126,7 @@ impl JitState for PyreJitState {
                 // past that shadow. Fall back to the metadata-derived
                 // size — `metadata.stack_base + metadata.max_stackdepth` is the
                 // same `nlocals + ncells + max_stackdepth` the codewriter
-                // committed to and `PyFrame::__init__` allocates.
+                // committed to and `createframe_obj` allocates.
                 let bridge_array_len = concrete_frame_array_len(resume_decoded_vable_addr(boxes))
                     .or_else(|| {
                         METAINTERP_SD.with(|r| {

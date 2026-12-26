@@ -146,10 +146,11 @@ impl crate::lltype::GcType for W_BytearrayObjectUser {
 /// Allocate a new bytearray from an owned byte buffer.
 ///
 /// The `data` buffer lives in a GC-managed non-moving storage box (reusing the
-/// shared `bytes` data box tid — identical `Vec<u8>` type); the sweep reclaims
-/// it through the box tid's drop glue. The `W_BytearrayObject` body is allocated
-/// on the nursery bump (`try_gc_alloc_nursery_raw`) so the collector traces
-/// through it and greys the box, mirroring `w_tuple_new`/`w_set_new`. Falls back to
+/// shared `bytes` data box tid — identical `Vec<u8>` type), born young so a
+/// dropped bytearray's buffer goes at the next minor; the box tid's drop glue
+/// frees the `Vec`. The `W_BytearrayObject` body is a `malloc_fixedsize`
+/// (`try_gc_alloc_collecting_raw`): a full nursery runs a minor collection
+/// instead of placing the body in the old generation. Falls back to
 /// `malloc_typed`/`malloc_raw` when no GC hook is installed (unit tests).
 ///
 /// Not a residual boundary itself: its only callers are the two
@@ -159,19 +160,23 @@ fn w_bytearray_alloc(buf: Vec<u8>) -> PyObjectRef {
     let length = buf.len();
     let alloc = length;
     // `build_bytes` (bytesobject.rs): the data box has no heap edge until
-    // the body is written, and both `get_instantiate` and the post-pressure
-    // collect can move nursery pointers. Pin the box, the class, and the
+    // the body is written, and `get_instantiate`, the body allocation and the
+    // post-pressure collect can each move nursery pointers. Pin the box, the class, and the
     // body; reload after the last collection; remember the old-to-young
     // data edge.
     let _roots = crate::gc_roots::push_roots();
-    let data =
-        crate::gc_storage::gc_alloc_storage_box(buf, crate::bytesobject::bytes_data_gc_type_id());
+    let data = crate::gc_storage::gc_alloc_young_storage_box(
+        buf,
+        crate::bytesobject::bytes_data_gc_type_id(),
+    );
     let data_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(data as PyObjectRef);
     let class_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(get_instantiate(&BYTEARRAY_TYPE));
-    let raw =
-        crate::gc_hook::try_gc_alloc_nursery_raw(W_BYTEARRAY_GC_TYPE_ID, W_BYTEARRAY_OBJECT_SIZE);
+    let raw = crate::gc_hook::try_gc_alloc_collecting_raw(
+        W_BYTEARRAY_GC_TYPE_ID,
+        W_BYTEARRAY_OBJECT_SIZE,
+    );
     // `W_BytearrayObject.__init__` completes or raises; a failed body
     // allocation is not pinned, accounted, or published.
     if crate::gc_hook::gc_alloc_failed_pending() && raw.is_null() {
@@ -296,19 +301,19 @@ pub fn w_bytearray_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> Py
     let length = bytes.len();
     let alloc = length;
     // Same rooting as `w_bytearray_alloc`: the data box has no heap edge until
-    // the body is written, and the post-pressure collect can move nursery
-    // pointers. Pin the box, the class, and the body; reload after the last
+    // the body is written, and the body allocation and the post-pressure
+    // collect can each move nursery pointers. Pin the box, the class, and the body; reload after the last
     // collection.
     let _roots = crate::gc_roots::push_roots();
     let class_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(w_class);
-    let data = crate::gc_storage::gc_alloc_storage_box(
+    let data = crate::gc_storage::gc_alloc_young_storage_box(
         bytes.to_vec(),
         crate::bytesobject::bytes_data_gc_type_id(),
     );
     let data_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(data as PyObjectRef);
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
+    let raw = crate::gc_hook::try_gc_alloc_collecting_raw(
         W_BYTEARRAY_USER_GC_TYPE_ID,
         W_BYTEARRAY_USER_OBJECT_SIZE,
     );

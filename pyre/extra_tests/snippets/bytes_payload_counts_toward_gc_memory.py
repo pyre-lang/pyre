@@ -14,11 +14,24 @@ block of live `bytes` is the whole assertion.  It reads as a formatted size
 rather than a count of bytes, which is what PyPy spells too, so the arm parses
 it.  The reference build reports its GC statistics as a list and has no such
 field; there the arm does not apply.
+
+The second arm reads the same field for the opposite case.  A `bytearray` that
+is dropped at once dies in the nursery: `malloc_fixedsize` runs a minor
+collection when the nursery is full, so a loop of them holds nothing.  A body,
+a buffer or an argument scope born old instead stays until the next major, and
+the heap grows with the iteration count.  It runs in a child with
+`PYPY_GC_NURSERY` pinned: the default nursery is sized from the last-level
+cache, and on a host with a large one the loop ends before the nursery fills.
 """
 import gc
+import os
+import subprocess
+import sys
 
 MB = 1024 * 1024
 COUNT = 64
+DROPPED = 50000
+NURSERY = '4M'
 
 UNITS = {'kB': 1024, 'MB': 1024 ** 2, 'GB': 1024 ** 3}
 
@@ -52,5 +65,28 @@ def a_live_bytes_payload_is_counted():
     gc.collect()
 
 
-a_live_bytes_payload_is_counted()
-print('OK')
+def a_dropped_bytearray_dies_in_the_nursery():
+    gc.collect()
+    before = total_gc_memory()
+    if before is None:
+        return
+    # A major reclaims the old-born shape as well, so the peak is what
+    # separates the two.
+    peak = before
+    for _ in range(4):
+        for _ in range(DROPPED):
+            bytearray()
+        peak = max(peak, total_gc_memory())
+    assert peak - before < 8 * MB, (before, peak)
+
+
+if sys.argv[1:] == ['dropped']:
+    a_dropped_bytearray_dies_in_the_nursery()
+else:
+    subprocess.run(
+        [sys.executable, os.path.abspath(__file__), 'dropped'],
+        env={**os.environ, 'PYPY_GC_NURSERY': NURSERY},
+        check=True,
+    )
+    a_live_bytes_payload_is_counted()
+    print('OK')

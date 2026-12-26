@@ -3748,7 +3748,7 @@ pub fn parse_builtin_signature(
     defaults_w: Option<&[PyObjectRef]>,
     w_kw_defs: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    // `Arguments::with_kw` allocates. `ShadowStackFrameworkGCTransformer.push_roots`
+    // `Arguments::new` allocates. `ShadowStackFrameworkGCTransformer.push_roots`
     // writes the whole livevar set before that call; `pin_roots` / `pin_root`
     // would query after the first write and leave later groups unpublished.
     // Publish every group (`publish_roots`), then one `normalize_roots` over
@@ -3765,9 +3765,6 @@ pub fn parse_builtin_signature(
     let defaults_base = pyre_object::gc_roots::publish_roots(defaults_slice);
     let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
     pyre_object::gc_roots::normalize_roots(pos_base, npos + nkw + nkw + ndef + 1);
-    // `Function.w_kw_defs` is filled at registration
-    // (`with_registered_kwonly_defaults` / `interp2app` `_getdefaults`).
-    let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
     let pos_now: Vec<PyObjectRef> = (0..npos)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
         .collect();
@@ -3777,19 +3774,24 @@ pub fn parse_builtin_signature(
     let values_now: Vec<PyObjectRef> = (0..nkw)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
         .collect();
-    let defaults_now: Option<Vec<PyObjectRef>> = if ndef == 0 {
-        None
-    } else {
-        Some(
-            (0..ndef)
-                .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
-                .collect(),
-        )
-    };
-    let arguments = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?;
+    let arguments = crate::argument::Arguments::new(
+        pos_now,
+        Some(names_now),
+        Some(values_now),
+        None,
+        None,
+        false,
+        None,
+    )?;
     // `interp2app._getdefaults` → `Function.defs_w`. Required slots stay
     // absent so `_match_signature` raises `ArgErrMissing` (`argument.py`).
-    let defaults = defaults_now.as_deref();
+    // `Arguments::new` allocates, so the defaults are read after it
+    // (`pop_roots`). `Function.w_kw_defs` is filled at registration
+    // (`with_registered_kwonly_defaults` / `interp2app` `_getdefaults`).
+    let defaults: Vec<PyObjectRef> = (0..ndef)
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
+        .collect();
+    let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
     // Clinic `_PyArg_UnpackKeywords` names a method by its function, not
     // `Type.function`.  All-posonly descriptors keep the qualified
     // parse_obj spelling (`dict.get() takes no keyword arguments`).
@@ -3836,13 +3838,7 @@ pub fn parse_builtin_signature(
         let npos_user = npos.saturating_sub(skip);
         crate::builtins::clinic_arity(fname, npos_user, nkw, 0, n, 0)?;
     }
-    let scope_w = match arguments._parse(
-        pyre_object::PY_NULL,
-        sig,
-        defaults.unwrap_or(&[]),
-        w_kw_defs,
-        0,
-    ) {
+    let scope_w = match arguments._parse(pyre_object::PY_NULL, sig, &defaults, w_kw_defs, 0) {
         Ok(scope) => scope,
         Err(err) => {
             let names_now: Vec<PyObjectRef> = (0..nkw)
