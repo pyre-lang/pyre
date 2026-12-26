@@ -1620,9 +1620,22 @@ impl CodeWriter {
         // CFG colour that disagrees is a hard error; a Void CFG return
         // is `s_ImpossibleValue` / `impossible_repr`, not FUNC.RESULT.
         {
+            // `FUNC.ARGS` is `[v.concretetype for v in graph.getargs()]`
+            // (`lltype.py` `getfunctionptr`), so the registers the callers fill
+            // are the ones this body reads. `getkind(SingleFloat)` is
+            // `'int'`.
+            let cfg_classes = cfg_non_void_arg_classes(rewritten_graph);
             let arg_classes = match callcontrol.declared_non_void_arg_classes(path) {
-                Some(classes) => classes,
-                None => cfg_non_void_arg_classes(rewritten_graph),
+                Some(classes) => {
+                    assert_eq!(
+                        classes.replace('S', "i"),
+                        cfg_classes,
+                        "graph {} ({path}) declared FUNC.ARGS disagree with its input kinds",
+                        rewritten_graph.name
+                    );
+                    classes
+                }
+                None => cfg_classes,
             };
             let cfg_kind = graph_result_kind(rewritten_graph);
             let declared_kind = callcontrol.declared_return_kind(path);
@@ -3773,7 +3786,19 @@ fn stamp_classdef_hints_on_graph(
 fn cfg_non_void_arg_classes(graph: &FunctionGraph) -> String {
     let start_block = graph.block(graph.startblock);
     let mut arg_classes = String::new();
-    for (index, arg) in start_block.inputargs.iter().enumerate() {
+    // `graph_arg_types` reads the leading `Input` operations of a graph that
+    // carries no `inputargs`; both sides list the same parameters.
+    let args: Vec<_> = if start_block.inputargs.is_empty() {
+        start_block
+            .operations
+            .iter()
+            .take_while(|op| matches!(op.kind, crate::model::OpKind::Input { .. }))
+            .filter_map(|op| op.result.as_ref())
+            .collect()
+    } else {
+        start_block.inputargs.iter().collect()
+    };
+    for (index, arg) in args.into_iter().enumerate() {
         use crate::model::ConcreteType;
         let class = match FunctionGraph::concretetype_of(arg) {
             ConcreteType::Signed => 'i',

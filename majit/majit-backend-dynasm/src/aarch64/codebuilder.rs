@@ -105,20 +105,14 @@ impl<'a> AssemblerARM64<'a> {
     }
 
     /// `codebuilder.py ADD_rr_shifted` — `add Xd, Xn, Xm, LSL #imm` (64-bit).
-    ///
-    /// Upstream aarch64 keeps factor 1 (`aarch64/regalloc.py`
-    /// `_prepare_op_gc_load_indexed`); this backend accepts the x86 factor
-    /// set (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
-    /// `emit_gc_load_or_indexed` can pass 2/4/8 through as a shifted ADD.
     pub(crate) fn emit_add_rr_shifted(&mut self, rd: u8, rn: u8, rm: u8, lsl: u32) {
         let word = encode_add_rr_shifted(rd, rn, rm, lsl);
         dynasm!(self.mc ; .arch aarch64 ; .u32 word);
     }
 
     /// Scaled register-offset LDR/STR: `<t>, [Xn, Xm, LSL #log2(size)]`
-    /// (option=LSL/UXTX, S=1). Used when `factor == abs(size)` so the shift
-    /// sits in the addressing mode instead of an `ADD_rr_shifted` on the
-    /// index chain.
+    /// (option=LSL/UXTX, S=1); `codebuilder.py` `LDR_rr`, `STR_size_rr` and
+    /// the other register-offset forms with `scaled=1`.
     pub(crate) fn emit_ldst_rr_scaled(
         &mut self,
         rt: u8,

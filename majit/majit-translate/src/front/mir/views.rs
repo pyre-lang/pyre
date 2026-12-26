@@ -8002,6 +8002,17 @@ impl<'a> Lowering<'a> {
             .push(crate::decline::ADDRESS_PAIR_WITHOUT_REPR.to_string());
     }
 
+    /// Whether a call of the import `fd` names the one graph its defining
+    /// crate has for every instantiation: `enqueue_spec` makes no graph per
+    /// type argument for an item of `rlib/jit.py`
+    /// (`loop_unrolling_heuristic`). An unsubstituted `&T` of that graph is
+    /// one word.
+    pub(in crate::front::mir) fn takes_the_generic_body(&self, fd: &FunDecl) -> bool {
+        !crate::front::clause_spec::decl_has_unstructured_body(fd)
+            && fun_decl_has_body_in_loaded_crate(fd, self.struct_fields, self.llbc)
+            && self.callee_is_host_builtin(fd)
+    }
+
     /// Which formals of a bodyless generic `fd` are leftover F1 slices once
     /// `T` is the call's own type argument. `<[T]>::get` of `[SlotValue]`
     /// takes `&[SlotValue]`, two words (`callparse.py` `getrinputs`).
@@ -8009,7 +8020,9 @@ impl<'a> Lowering<'a> {
     /// way. A callee that returns a tuple (`align_to`, `split_at`) has none:
     /// a residual call returns one word.
     fn opaque_f1_slice_inputs(&self, fd: &FunDecl, generics: &serde_json::Value) -> Vec<bool> {
-        if crate::front::clause_spec::decl_has_unstructured_body(fd) {
+        if crate::front::clause_spec::decl_has_unstructured_body(fd)
+            || self.takes_the_generic_body(fd)
+        {
             return Vec::new();
         }
         let Some((types, consts)) =

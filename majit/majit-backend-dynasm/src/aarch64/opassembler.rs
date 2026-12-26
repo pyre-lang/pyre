@@ -10,6 +10,7 @@
 use dynasmrt::{DynasmApi, dynasm};
 
 use super::assembler::{AssemblerARM64, aarch64_unsigned_ldst_imm_fits};
+use super::regalloc::check_imm_arg;
 use crate::jump::RegallocMoves;
 use crate::regloc::{Loc, RegLoc};
 
@@ -247,48 +248,108 @@ impl<'a> AssemblerARM64<'a> {
     // aarch64/opassembler.py emit_op_gc_store
     // x86/assembler.py:1746 genop_gc_store — size_loc
 
-    /// aarch64/opassembler.py `_emit_op_gc_load_indexed` parity.
-    /// Folds `ofs` into the index via ADD (with LARGE_IMM_SCRATCH = x16
-    /// spillover when the immediate does not fit the ADD encoding),
-    /// then emits the sized load from `[base + combined_index]`.  The
-    /// upstream aarch64 regalloc asserts the IR-level `factor == 1`
-    /// (see `_prepare_op_gc_load_indexed` at regalloc.py:566), so the
-    /// index already carries byte-scaled units by construction.
+    /// aarch64/opassembler.py `_gc_indexed_addr`: the register offset of an
+    /// indexed access, and whether the access shifts it by log2(size).
     ///
-    /// `ofs` is kept at full i64 width to mirror upstream's `ofs_loc.value`
-    /// (regalloc.py:566 passes the raw Signed); `_try_use_older_box` may
-    /// fold large displacements into the offset immediate, so narrowing to
-    /// i32 would silently truncate those.
+    /// Upstream takes the scaled form for a non-negative `ofs` only, and
+    /// loads a negative one into `ip0`. Here a negative multiple of the item
+    /// size is scaled too, and a small one is a SUB_ri on the index.
+    ///
+    /// `ofs` is kept at full i64 width like upstream's `ofs_loc.value`:
+    /// `_try_use_older_box` may fold large displacements into it.
+    fn gc_indexed_addr(
+        &mut self,
+        index: &RegLoc,
+        ofs: i64,
+        factor: i64,
+        size: usize,
+    ) -> (RegLoc, bool) {
+        // leave the base alone: it is usually a just-loaded pointer
+        let ip0 = crate::aarch64::registers::IP0;
+        let k = factor.trailing_zeros();
+        let (addend, scaled) = if factor == 1 {
+            (ofs, false)
+        } else if factor == size as i64 && ofs & (factor - 1) == 0 {
+            (ofs >> k, true)
+        } else {
+            // a register offset can only be shifted by log2(access size)
+            if check_imm_arg(ofs) {
+                dynasm!(self.mc ; .arch aarch64 ; lsl X(ip0.value), X(index.value), k);
+                if ofs != 0 {
+                    self.emit_add_ri(ip0.value, ip0.value, ofs as u32);
+                }
+            } else {
+                self.emit_mov_imm64(ip0.value as u32, ofs);
+                self.emit_add_rr_shifted(ip0.value, ip0.value, index.value, k);
+            }
+            return (ip0, false);
+        };
+        if addend == 0 {
+            return (*index, scaled);
+        }
+        if check_imm_arg(addend) {
+            self.emit_add_ri(ip0.value, index.value, addend as u32);
+        } else if check_imm_arg(addend.wrapping_neg()) {
+            self.emit_sub_ri(ip0.value, index.value, -addend as u32);
+        } else {
+            self.emit_mov_imm64(ip0.value as u32, addend);
+            dynasm!(self.mc ; .arch aarch64
+                ; add X(ip0.value), X(ip0.value), X(index.value));
+        }
+        (ip0, scaled)
+    }
+
+    /// aarch64/opassembler.py `_emit_op_gc_load_indexed`.
     pub(crate) fn emit_op_gcload_indexed_regalloc(
         &mut self,
         base: &RegLoc,
         index: &RegLoc,
         dst: &RegLoc,
         ofs: i64,
-        size: i64,
+        factor: i64,
+        nsize: i64,
     ) {
-        let abs_size = size.unsigned_abs() as usize;
-        let signed = size < 0;
-        if ofs != 0 {
-            // aarch64/opassembler.py:403-408 — combined = index + ofs
-            // staged through x16 (LARGE_IMM_SCRATCH).  `check_imm_arg`
-            // (regalloc.py:161) admits 0..4095 for ADD_ri; anything else
-            // falls back to `mov x16, #ofs; add x16, x16, index`.
-            if (0..4096).contains(&ofs) {
-                // `opassembler.py:403 ADD_ri(ip0, index, ofs)` is a single
-                // instruction; dynasm's `add Xd|SP, Xn|SP, #uimm` form rejects a
-                // dynamic register operand, so encode the word directly
-                // (`codebuilder.py ADD_ri`).
-                self.emit_add_ri(16, index.value, ofs as u32);
-            } else {
-                self.emit_mov_imm64(16, ofs);
-                dynasm!(self.mc ; .arch aarch64
-                    ; add x16, x16, X(index.value));
-            }
-            let combined = RegLoc::new(16, false);
-            self.emit_load_sized(base, 0, Some(&combined), dst, abs_size, signed);
+        let size = nsize.unsigned_abs() as usize;
+        let signed = nsize < 0;
+        let (index, scaled) = self.gc_indexed_addr(index, ofs, factor, size);
+        if scaled {
+            self.emit_ldst_rr_scaled(
+                dst.value,
+                base.value,
+                index.value,
+                size,
+                signed,
+                dst.is_xmm,
+                false,
+            );
         } else {
-            self.emit_load_sized(base, 0, Some(index), dst, abs_size, signed);
+            self.emit_load_sized(base, 0, Some(&index), dst, size, signed);
+        }
+    }
+
+    /// aarch64/opassembler.py `emit_op_gc_store_indexed`.
+    pub(crate) fn emit_op_gcstore_indexed_regalloc(
+        &mut self,
+        base: &RegLoc,
+        index: &RegLoc,
+        val: &RegLoc,
+        ofs: i64,
+        factor: i64,
+        size: usize,
+    ) {
+        let (index, scaled) = self.gc_indexed_addr(index, ofs, factor, size);
+        if scaled {
+            self.emit_ldst_rr_scaled(
+                val.value,
+                base.value,
+                index.value,
+                size,
+                false,
+                val.is_xmm,
+                true,
+            );
+        } else {
+            self.emit_store_sized(base, 0, Some(&index), val, size);
         }
     }
 
@@ -307,8 +368,8 @@ impl<'a> AssemblerARM64<'a> {
                 if (-256..0).contains(&o) {
                     self.emit_stur_sized(base, o as i32, val, size);
                 } else {
-                    // `prepare_op_gc_store` and `emit_gc_indexed_ofs_loc` load
-                    // any other offset into a scratch register.
+                    // `prepare_op_gc_store` loads any other offset into a
+                    // scratch register.
                     assert!(
                         aarch64_unsigned_ldst_imm_fits(o, size),
                         "gc store offset {o} is not encodable for size {size}"
