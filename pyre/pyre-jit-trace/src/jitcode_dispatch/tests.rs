@@ -12012,7 +12012,7 @@ fn with_authoritative_hint_walk<R>(
 ///
 /// The helper body runs for real: `opimpl_goto_if_not` branches on loaded
 /// field values, so the walk also installs a cpu whose `bh_getfield_gc_*`
-/// read live memory. `new_block` is what its `bh_new_with_vtable` returns.
+/// read live memory. `new_block` is what its first `bh_new*` returns.
 ///
 /// The body's guards snapshot the portal's `-live-`, and
 /// `get_list_of_active_boxes` reads a box out of every live register, so the
@@ -12032,9 +12032,7 @@ fn with_authoritative_descent_walk<R>(
     snapshot_sym.jitcode = install_single_live_jitcode("authoritative_descent_portal", w_code);
     let mut mode = test_fbw_mode();
     mode.snapshot_sym = &snapshot_sym;
-    let cpu = AllocTestCpu {
-        block: new_block as i64,
-    };
+    let cpu = AllocTestCpu::new([new_block as i64]);
     tc.set_cpu(Some(&cpu));
     let mut regs_r = [tc.const_ref(1); 4];
     let mut concrete_r = [ConcreteValue::Null; 4];
