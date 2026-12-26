@@ -408,8 +408,26 @@ pub struct UnwrapSpec_FastFunc_Unwrap;
 #[derive(Debug, Clone)]
 pub struct FastFuncNotSupported;
 
-#[derive(Debug, Clone)]
-pub struct BuiltinActivation;
+/// Generated `_run(self, space, scope_w)` FunDecl. The formal is the
+/// `_parse` / `parse_obj` `FixedObjectArray` header as one GCREF, not a
+/// host slice. Pyre wrappers do not take `space` (TLS / implicit).
+pub type BuiltinActivationRunFn = fn(scope_w: PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
+
+/// PyPy's per-unwrap-spec activation class (`UnwrapSpec_EmitRun._make_unwrap_activation_class`)
+/// plus its `behavior` field are one generated function per builtin here:
+/// each Rust behaviour is a distinct typed fn item, so `run` is that
+/// FunDecl (`BuiltinActivation._run`) rather than a `dyn` vtable.
+///
+/// `gateway.py BuiltinActivation._immutable_ = True` and the generated
+/// `activation_cls._immutable_ = True`. `run` is stamped once in the
+/// static `BuiltinActivation { run: __run_*, ... }` and never written
+/// again, so a constant activation folds `(*activation).run` to that
+/// FunDecl.
+#[repr(C)]
+#[majit_macros::jit_immutable_fields("run")]
+pub struct BuiltinActivation {
+    pub run: BuiltinActivationRunFn,
+}
 
 pub struct GatewayCache {
     base: crate::baseobjspace::SpaceCache<usize, usize, crate::baseobjspace::SpaceHandle>,
@@ -1033,6 +1051,68 @@ pub fn for_each_builtin_fastfunc_2_descriptor(mut visit: impl FnMut(&BuiltinFast
     }
 }
 
+/// Translation-visible registry of generated `BuiltinActivation._run` bodies.
+///
+/// RPython's `BuiltinActivation._run` is a PBC whose possible function values
+/// are discovered by the annotator and become the candidate graph list on the
+/// eventual `indirect_call`. Rust erases that family to
+/// [`BuiltinActivationRunFn`], so `#[pyre_function]` publishes the same set
+/// here. The registry is process-global, matching the immutable generated
+/// function objects; it is not runtime interpreter state.
+#[derive(Clone, Copy)]
+pub struct BuiltinActivationDescriptor {
+    pub path: &'static str,
+    pub run: BuiltinActivationRunFn,
+}
+
+/// `distributed_slice` rejects wasm32, which carries the same set in
+/// [`WASM_BUILTIN_ACTIVATION_DESCRIPTORS`]; read both through
+/// [`for_each_builtin_activation_descriptor`].
+#[cfg(not(target_arch = "wasm32"))]
+#[linkme::distributed_slice]
+pub static BUILTIN_ACTIVATION_DESCRIPTORS: [BuiltinActivationDescriptor];
+
+/// The same registry on wasm32, populated at constructor time.
+///
+/// `linkme` has no wasm32 arm: a static with a custom `link_section` must be
+/// a plain list of bytes there, with no relocation for a pointer field, and a
+/// descriptor holds a path and a function pointer. A constructor runs before
+/// any exported function of the module, so the set is complete by the time
+/// `jit_trace_fnaddrs` binds addresses, and it is emitted beside the
+/// activation so it inherits that module's `cfg` gates.
+#[cfg(target_arch = "wasm32")]
+pub static WASM_BUILTIN_ACTIVATION_DESCRIPTORS: std::sync::Mutex<Vec<BuiltinActivationDescriptor>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Append one generated `_run` body to [`WASM_BUILTIN_ACTIVATION_DESCRIPTORS`].
+///
+/// Called only from the constructor `#[pyre_function]` emits. An entry
+/// appended after `jit_trace_fnaddrs` has been read is not published.
+#[cfg(target_arch = "wasm32")]
+pub fn register_builtin_activation_descriptor(path: &'static str, run: BuiltinActivationRunFn) {
+    WASM_BUILTIN_ACTIVATION_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(BuiltinActivationDescriptor { path, run });
+}
+
+/// Visit every registered `BuiltinActivation._run` body, whichever
+/// population the target carries.
+pub fn for_each_builtin_activation_descriptor(mut visit: impl FnMut(&BuiltinActivationDescriptor)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for descr in BUILTIN_ACTIVATION_DESCRIPTORS {
+        visit(&descr);
+    }
+    #[cfg(target_arch = "wasm32")]
+    for descr in WASM_BUILTIN_ACTIVATION_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        visit(descr);
+    }
+}
+
 /// The type a method descriptor belongs to, and the layout test its receiver
 /// must satisfy — `PyDescrObject.d_type`, and the `self` entry of PyPy's
 /// `interp2app` unwrap_spec.
@@ -1080,20 +1160,35 @@ pub struct WrapperCall {
 /// `self.docstring = doc or func.__doc__`). It is consulted by
 /// `BuiltinCode::getdocstring`, which is the lazy fallback used by
 /// `Function.fget_func_doc` (function.py).
+///
+/// `gateway.py BuiltinCode._immutable_ = True` (the class flag, not
+/// `_immutable_fields_`). The listed fields are written during
+/// registration — `builtin_code_new_full` plus the `builtin_code_set_*`
+/// / `stamp_method_owners` stamps — before the Function is published.
+/// `Function.getcode` then `_get_immutable_code` promotes the code object,
+/// and these loads become constants (`activation` and then
+/// `(*activation).run`). `ob` is the object header, not listed.
+/// `module` (`with_module`) and `new_self` (`builtin_code_set_new_self`
+/// from `ensure_static_new`, which also runs when a user class is built)
+/// are first-writer stamps that can land after the function is reachable,
+/// so they stay ordinary fields.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields(
     "name",
     "func",
     "func_args0",
     "func_args1",
+    "fastfunc_0",
+    "fastfunc_1",
     "fastfunc_2",
+    "fastfunc_3",
+    "fastfunc_4",
     "docstring",
     "fast_natural_arity",
     "sig",
     "owner",
-    "module",
     "wrapper",
-    "new_self"
+    "activation"
 )]
 pub struct BuiltinCode {
     pub ob: PyObject,
@@ -1161,6 +1256,12 @@ pub struct BuiltinCode {
     /// is not one.  `'static` like the rest, so it is neither a Drop
     /// obligation nor a GC pointer.
     pub wrapper: *const WrapperCall,
+    /// `UnwrapSpec_EmitRun.make_activation` / `BuiltinCode.activation`.
+    /// Null until a fastfunc-eligible registration stamps it. The pointee
+    /// is a leaked `'static` `BuiltinActivation`, so the raw pointer
+    /// carries no Drop obligation and is not a GC pointer, matching `sig`
+    /// / `wrapper`.
+    pub activation: *const BuiltinActivation,
     /// `tp_new_wrapper`'s `self` — the type whose `tp_new` this code is, or
     /// null for every builtin that is not a `__new__` carrier.  It is the same
     /// value `Function::w_new_self` holds, stamped from the same place, and it
@@ -1356,6 +1457,7 @@ fn builtin_code_new_full(
         owner: std::ptr::null(),
         module: "",
         wrapper: std::ptr::null(),
+        activation: std::ptr::null(),
         new_self: pyre_object::PY_NULL,
     }) as PyObjectRef;
     // `fastfunc_N` stays `None` here. `BuiltinCode.__init__` `make_fastfunc`
@@ -1492,7 +1594,29 @@ builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_2, fastfunc_2, BuiltinFas
 builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_3, fastfunc_3, BuiltinFastFn3);
 builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_4, fastfunc_4, BuiltinFastFn4);
 
+/// Stamp `BuiltinCode.activation` (`gateway.py` `BuiltinCode.__init__`
+/// `UnwrapSpec_EmitRun.make_activation`). The stored value is a `'static`
+/// `BuiltinActivation` whose `run` field is a typed fn item so the
+/// annotator PBC of the field is the FunDecl set (`FunctionReprBase.call`
+/// `descs = list(s_pbc.descriptions)`).
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+pub unsafe fn builtin_code_set_activation(
+    code: PyObjectRef,
+    activation: &'static BuiltinActivation,
+) {
+    unsafe {
+        (*(code as *mut BuiltinCode)).activation = activation;
+    }
+}
+
 /// `BuiltinCode0.fastcall_0`.
+///
+/// Receiver presence and `__new__` (`new_self`) are tested here
+/// ([`builtin_code_check_receiver_present`]). The owner layout test lives in
+/// the generated `__fastfunc_0` (`descr_self_interp_w`); the fallback arm
+/// reaches [`builtin_code_call`], which runs the full check.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
@@ -1503,7 +1627,7 @@ pub unsafe fn builtin_code_fastcall_0(
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[code, w_func]);
     let code = roots.get(base);
-    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[]) }?;
+    unsafe { builtin_code_check_receiver_present(code as *const BuiltinCode, &[]) }?;
     let code = roots.get(base);
     let bc = code as *const BuiltinCode;
     // pyre-only fallback: PyPy `BuiltinCode0` always has `fastfunc_0`.
@@ -1515,14 +1639,13 @@ pub unsafe fn builtin_code_fastcall_0(
 
 /// `BuiltinCode1.fastcall_1`.
 ///
-/// `fastfunc_1` holds a Rust `fn` item, whose `Result` return is two words. A
-/// target without a jitcode has no one-word entry to call through that
-/// pointer, so the invocation stays inside this residual, as in
-/// [`builtin_code_call`].
+/// Receiver presence and `__new__` (`new_self`) are tested here
+/// ([`builtin_code_check_receiver_present`]). The owner layout test lives in
+/// the generated `__fastfunc_1` (`descr_self_interp_w`); the fallback arm
+/// reaches [`builtin_code_call`], which runs the full check.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_1(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1532,7 +1655,7 @@ pub unsafe fn builtin_code_fastcall_1(
     let base = roots.pin_roots(&[code, w_func, w1]);
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
-    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1]) }?;
+    unsafe { builtin_code_check_receiver_present(code as *const BuiltinCode, &[w1]) }?;
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
     let bc = code as *const BuiltinCode;
@@ -1545,11 +1668,13 @@ pub unsafe fn builtin_code_fastcall_1(
 
 /// `BuiltinCode2.fastcall_2`.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
+/// Receiver presence and `__new__` (`new_self`) are tested here
+/// ([`builtin_code_check_receiver_present`]). The owner layout test lives in
+/// the generated `__fastfunc_2` (`descr_self_interp_w`); the fallback arm
+/// reaches [`builtin_code_call`], which runs the full check.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_2(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1561,7 +1686,7 @@ pub unsafe fn builtin_code_fastcall_2(
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
     let w2 = roots.get(base + 3);
-    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1, w2]) }?;
+    unsafe { builtin_code_check_receiver_present(code as *const BuiltinCode, &[w1, w2]) }?;
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
     let w2 = roots.get(base + 3);
@@ -1575,11 +1700,13 @@ pub unsafe fn builtin_code_fastcall_2(
 
 /// `BuiltinCode3.fastcall_3`.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
+/// Receiver presence and `__new__` (`new_self`) are tested here
+/// ([`builtin_code_check_receiver_present`]). The owner layout test lives in
+/// the generated `__fastfunc_3` (`descr_self_interp_w`); the fallback arm
+/// reaches [`builtin_code_call`], which runs the full check.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_3(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1593,7 +1720,7 @@ pub unsafe fn builtin_code_fastcall_3(
     let w1 = roots.get(base + 2);
     let w2 = roots.get(base + 3);
     let w3 = roots.get(base + 4);
-    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1, w2, w3]) }?;
+    unsafe { builtin_code_check_receiver_present(code as *const BuiltinCode, &[w1, w2, w3]) }?;
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
     let w2 = roots.get(base + 3);
@@ -1608,11 +1735,13 @@ pub unsafe fn builtin_code_fastcall_3(
 
 /// `BuiltinCode4.fastcall_4`.
 ///
-/// Residual for the reason [`builtin_code_fastcall_1`] gives.
+/// Receiver presence and `__new__` (`new_self`) are tested here
+/// ([`builtin_code_check_receiver_present`]). The owner layout test lives in
+/// the generated `__fastfunc_4` (`descr_self_interp_w`); the fallback arm
+/// reaches [`builtin_code_call`], which runs the full check.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
 pub unsafe fn builtin_code_fastcall_4(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1628,7 +1757,7 @@ pub unsafe fn builtin_code_fastcall_4(
     let w2 = roots.get(base + 3);
     let w3 = roots.get(base + 4);
     let w4 = roots.get(base + 5);
-    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w1, w2, w3, w4]) }?;
+    unsafe { builtin_code_check_receiver_present(code as *const BuiltinCode, &[w1, w2, w3, w4]) }?;
     let code = roots.get(base);
     let w1 = roots.get(base + 2);
     let w2 = roots.get(base + 3);
@@ -1699,17 +1828,19 @@ fn tp_new_wrapper_check(
     Ok(pyre_object::PY_NULL)
 }
 
-/// `method_check_args`'s `descr_check` half: the receiver a descriptor was
-/// published for has to be present and of the owning type.
+/// Receiver presence and `__new__` (`tp_new_wrapper`) half of
+/// `method_check_args`'s `descr_check`. Does not read `owner.is_instance`:
+/// that layout test lives in the generated `__fastfunc_*` body
+/// (`descr_self_interp_w`) and in [`builtin_code_check_receiver`].
 ///
 /// It runs ahead of the clinic's argument parsing, so a call that is wrong in
-/// both respects reports the receiver — `BytesIO.seek(1, 2, 3, 4)` names the
-/// `int`, not the count, and `deque.appendleft(x=1)` reports the missing
-/// receiver rather than the keyword.
+/// both respects reports the receiver — `deque.appendleft(x=1)` reports the
+/// missing receiver rather than the keyword. A `*args` signature would bind
+/// an absent receiver successfully, so presence stays in the dispatcher.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-pub(crate) unsafe fn builtin_code_check_receiver(
+pub(crate) unsafe fn builtin_code_check_receiver_present(
     code: *const BuiltinCode,
     positional: &[PyObjectRef],
 ) -> Result<(), crate::PyError> {
@@ -1739,6 +1870,37 @@ pub(crate) unsafe fn builtin_code_check_receiver(
     // receiver at all arrives with its `self` slot present but empty.  Reading
     // that slot as an argument reported a missing receiver as a foreign one,
     // and let a receiverless call past an owner carrying no layout test.
+    let receiver = positional.first().copied().filter(|r| !r.is_null());
+    if receiver.is_none() {
+        let owner = unsafe { &*owner };
+        receiver_mismatch(owner.type_name, unsafe { (*code).name }, None)?;
+    }
+    Ok(())
+}
+
+/// `method_check_args`'s `descr_check` half: the receiver a descriptor was
+/// published for has to be present and of the owning type.
+///
+/// Presence and `__new__` are [`builtin_code_check_receiver_present`]. This
+/// function then runs `owner.is_instance`. Look-inside dispatchers call only
+/// the presence half; the generated `__fastfunc_*` body runs the layout test.
+/// Residual paths ([`builtin_code_call`], keyword dispatch,
+/// [`builtin_code_binding_error`]) still run the full check here.
+///
+/// A call that is wrong in both respects reports the receiver —
+/// `BytesIO.seek(1, 2, 3, 4)` names the `int`, not the count.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+pub(crate) unsafe fn builtin_code_check_receiver(
+    code: *const BuiltinCode,
+    positional: &[PyObjectRef],
+) -> Result<(), crate::PyError> {
+    unsafe { builtin_code_check_receiver_present(code, positional) }?;
+    let owner = unsafe { (*code).owner };
+    if owner.is_null() {
+        return Ok(());
+    }
     let receiver = positional.first().copied().filter(|r| !r.is_null());
     let owner = unsafe { &*owner };
     let accepted = matches!(receiver, Some(receiver)
@@ -1856,6 +2018,55 @@ pub unsafe fn builtin_code_call(
     }
     let wrapper = unsafe { &*wrapper };
     crate::host_seam::catch_sandbox_stub(|| (wrapper.call)(wrapper.slot, &live_args))
+}
+
+/// Whether [`builtin_code_call`] would dispatch straight to `((*code).func)(args)`
+/// rather than `wrapper.call`. Passthrough `func_args0` / `func_args1` are
+/// not read by [`builtin_code_call`]; they override `funcrun_obj` upstream
+/// (`BuiltinCodePassThroughArguments0.funcrun` / `Arguments1.funcrun_obj`)
+/// and need an `Arguments` object, not a bound scope.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[inline]
+unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
+    let activation = unsafe { (*code).activation };
+    !activation.is_null()
+        && unsafe { (*code).wrapper }.is_null()
+        && unsafe { (*code).func_args0 }.is_none()
+        && unsafe { (*code).func_args1 }.is_none()
+}
+
+/// `gateway.py BuiltinCode.funcrun_obj` after `args.parse_obj`:
+/// `activation._run(space, scope_w)`. Look-inside (no `dont_look_inside`,
+/// no `not_rpython`). `scope_w` is the bound `_parse` array as one GCREF.
+///
+/// The run route is taken only when [`builtin_code_call`] would go
+/// straight to `func`: a stamped `activation`, no slot `wrapper`, no
+/// passthrough `func_args0`/`func_args1`. Those leftover shapes need a
+/// host slice of the bound scope (`wrapper.call`, arity-on-slice) and stay
+/// on [`builtin_code_call_scope`]. Receiver / `new_self` checks already ran
+/// on the positional bind path (`builtin_code_check_receiver_present`); a
+/// stamped `__fastfunc_*` runs the owner `descr_check` on named slots. The `run`
+/// call sits inside `host_seam::catch_sandbox_stub`, the same closure shape
+/// `builtin_code_fastcall_1` uses around `fastfunc`. Nothing between entry
+/// and `run` / `call_scope` can collect (`BuiltinCode.funcrun_obj` holds no
+/// roots there).
+///
+/// # Safety
+/// `obj` must point to a valid `BuiltinCode`. `scope_w` is null or a
+/// `FixedObjectArray`.
+pub unsafe fn builtin_code_funcrun_obj(
+    obj: PyObjectRef,
+    scope_w: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let code = obj as *const BuiltinCode;
+    if unsafe { builtin_code_activation_can_run(code) } {
+        let activation = unsafe { (*code).activation };
+        crate::host_seam::catch_sandbox_stub(|| unsafe { ((*activation).run)(scope_w) })
+    } else {
+        unsafe { builtin_code_call_scope(obj, scope_w) }
+    }
 }
 
 /// `gateway.py BuiltinCode.funcrun_obj`: `scope_w = args.parse_obj(...)`;
@@ -2072,6 +2283,10 @@ fn arity_mismatch(
 /// `call::parse_builtin_signature` produced.  `pos_args` leads with the
 /// receiver.
 ///
+/// The bind path tests only presence before `_parse`. A foreign receiver is
+/// still reported before the binding error, so the full owner layout test
+/// ([`builtin_code_check_receiver`]) runs here first.
+///
 /// # Safety
 /// `obj` must point to a valid `BuiltinCode`.
 #[cold]
@@ -2084,6 +2299,20 @@ pub unsafe fn builtin_code_binding_error(
     kw_names: &[rustpython_wtf8::Wtf8Buf],
     err: crate::PyError,
 ) -> crate::PyError {
+    let n = pos_args.len();
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.publish(&[obj]);
+    let args_base = roots.publish(pos_args);
+    roots.normalize(obj_slot, 1 + n);
+    let mut err = err;
+    let err_slot = err.pin(&roots);
+    let obj = roots.get(obj_slot);
+    let args_now: Vec<PyObjectRef> = (0..n).map(|i| roots.get(args_base + i)).collect();
+    if let Err(e) = unsafe { builtin_code_check_receiver(obj as *const BuiltinCode, &args_now) } {
+        return e;
+    }
+    err.reload(&roots, err_slot);
+    let obj = roots.get(obj_slot);
     let code = unsafe { &*(obj as *const BuiltinCode) };
     let keyword_only_method = !code.owner.is_null()
         && sig.varargname.is_none()
@@ -4025,6 +4254,223 @@ mod tests {
         );
         let encode_errors = unsafe { crate::function::function_list_getitem(encode_defs, 1) };
         assert!(encode_errors.is_null());
+    }
+
+    #[crate::pyre_function]
+    fn g234_pair(a: i64, #[default(2i64)] b: i64) -> i64 {
+        a + b
+    }
+
+    fn register_g234_pair() -> PyObjectRef {
+        g234_pair_pyre_apply_kwonly_defaults(function_set_null_positional_defaults(
+            make_builtin_function_with_arity_and_maybe_sig(
+                "g234_pair",
+                g234_pair,
+                g234_pair_pyre_arity(),
+                g234_pair_pyre_sig(),
+            ),
+            g234_pair_pyre_ndef(),
+        ))
+    }
+
+    fn activation_ptr(func: PyObjectRef) -> *const BuiltinActivation {
+        let code = unsafe { crate::function::getcode(func) } as PyObjectRef;
+        unsafe { (*(code as *const BuiltinCode)).activation }
+    }
+
+    /// A stamped fastfunc builtin called through the HOPELESS/arity-mismatch
+    /// bind path with an omitted default returns the same result as the
+    /// wrapper filling that slot.
+    #[test]
+    fn stamped_fastfunc_bind_path_fills_omitted_default() {
+        crate::typedef::init_typeobjects();
+        let func = register_g234_pair();
+        assert!(!activation_ptr(func).is_null());
+        let result = crate::call::builtin_code_call_positional(func, &[pyre_object::w_int_new(40)])
+            .expect("bind path with omitted default");
+        assert_eq!(unsafe { pyre_object::w_int_get_value(result) }, 42);
+        let both = crate::call::builtin_code_call_positional(
+            func,
+            &[pyre_object::w_int_new(40), pyre_object::w_int_new(3)],
+        )
+        .expect("exact arity still works");
+        assert_eq!(unsafe { pyre_object::w_int_get_value(both) }, 43);
+    }
+
+    /// An unstamped builtin still goes through `builtin_code_call_scope`
+    /// (`activation` stays null; the bind path still returns).
+    #[test]
+    fn unstamped_builtin_bind_path_uses_call_scope() {
+        crate::typedef::init_typeobjects();
+        fn body(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+            Ok(args.first().copied().unwrap_or(pyre_object::PY_NULL))
+        }
+        let func = make_builtin_function_with_arity_and_maybe_sig(
+            "g234_unstamped",
+            body,
+            HOPELESS,
+            Some(Signature::new(vec!["x"], None, None, 0, 0)),
+        );
+        assert!(activation_ptr(func).is_null());
+        let result = crate::call::builtin_code_call_positional(func, &[pyre_object::w_int_new(7)])
+            .expect("unstamped bind path");
+        assert_eq!(unsafe { pyre_object::w_int_get_value(result) }, 7);
+    }
+
+    /// A stamped `__run_*` body refuses a foreign receiver with the
+    /// `receiver_mismatch` wording. The look-inside dispatcher no longer
+    /// reads `owner.is_instance`; this is the test that path now relies on.
+    #[test]
+    fn stamped_activation_run_rejects_foreign_receiver() {
+        crate::test_hooks::install_hash_hook();
+        crate::typedef::init_typeobjects();
+
+        let _roots = pyre_object::gc_roots::push_roots();
+        let float_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_float_new(1.5));
+
+        let mut type_slots: Vec<usize> = Vec::new();
+        if let Some(cache) = crate::typedef::TYPEOBJECT_CACHE.get() {
+            for &addr in cache.values() {
+                let tp = addr as PyObjectRef;
+                if tp.is_null() || !unsafe { pyre_object::is_type(tp) } {
+                    continue;
+                }
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(tp);
+                type_slots.push(slot);
+            }
+        }
+        pyre_object::lltype::for_each_type_object_fnaddr(|_, func| {
+            let tp = func();
+            if tp.is_null() || !unsafe { pyre_object::is_type(tp) } {
+                return;
+            }
+            if type_slots
+                .iter()
+                .any(|&slot| std::ptr::eq(pyre_object::gc_roots::shadow_stack_get(slot), tp))
+            {
+                return;
+            }
+            let slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(tp);
+            type_slots.push(slot);
+        });
+
+        let mut saw_bytesio = false;
+        let mut saw_stringio = false;
+        let mut saw_deque = false;
+        let mut checked = 0usize;
+
+        for &tp_slot in &type_slots {
+            let tp = pyre_object::gc_roots::shadow_stack_get(tp_slot);
+            let ns = unsafe { pyre_object::w_type_get_dict_ptr(tp) } as PyObjectRef;
+            if ns.is_null() {
+                continue;
+            }
+            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(ns);
+            let entries = unsafe {
+                pyre_object::w_dict_items(pyre_object::gc_roots::shadow_stack_get(ns_slot))
+            };
+            let entry_slots: Vec<usize> = entries
+                .iter()
+                .map(|(_, entry)| {
+                    let slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = pyre_object::gc_roots::pin_root(*entry);
+                    slot
+                })
+                .collect();
+            for entry_slot in entry_slots {
+                let entry = pyre_object::gc_roots::shadow_stack_get(entry_slot);
+                if entry.is_null() {
+                    continue;
+                }
+                let descr = unsafe {
+                    if pyre_object::function::is_classmethod(entry) {
+                        pyre_object::function::w_classmethod_get_func(entry)
+                    } else if pyre_object::function::is_staticmethod(entry) {
+                        pyre_object::function::w_staticmethod_get_func(entry)
+                    } else {
+                        entry
+                    }
+                };
+                if descr.is_null() || !unsafe { crate::function::is_function_carrier(descr) } {
+                    continue;
+                }
+                let descr_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(descr);
+                let descr = pyre_object::gc_roots::shadow_stack_get(descr_slot);
+                let code = unsafe { crate::function::getcode(descr) } as PyObjectRef;
+                if code.is_null() || !unsafe { is_builtin_code(code) } {
+                    continue;
+                }
+                let code_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(code);
+                let code = pyre_object::gc_roots::shadow_stack_get(code_slot);
+                let bc = code as *const BuiltinCode;
+                let activation = unsafe { (*bc).activation };
+                if activation.is_null() {
+                    continue;
+                }
+                let owner_ptr = unsafe { (*bc).owner };
+                if owner_ptr.is_null() {
+                    continue;
+                }
+                let owner = unsafe { &*owner_ptr };
+                if owner.is_instance.is_none() {
+                    continue;
+                }
+                let n = match unsafe { (*bc).sig.as_ref() } {
+                    Some(sig) => sig.scope_length().max(1),
+                    None => 1,
+                };
+                let arr = crate::argument::alloc_scope_array(n).expect("scope array");
+                let arr_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(arr as PyObjectRef);
+                let float = pyre_object::gc_roots::shadow_stack_get(float_slot);
+                unsafe {
+                    (*(pyre_object::gc_roots::shadow_stack_get(arr_slot)
+                        as *mut pyre_object::FixedObjectArray))
+                        .set_ref(0, float);
+                }
+                let float = pyre_object::gc_roots::shadow_stack_get(float_slot);
+                let code = pyre_object::gc_roots::shadow_stack_get(code_slot);
+                let bc = code as *const BuiltinCode;
+                let owner = unsafe { &*(*bc).owner };
+                let name = unsafe { (*bc).name };
+                let type_name = owner.type_name;
+                let expected = receiver_mismatch(type_name, name, Some(float))
+                    .expect_err("receiver_mismatch is a TypeError");
+                let expected_text = expected.message_text();
+                let activation = unsafe { (*bc).activation };
+                let scope = pyre_object::gc_roots::shadow_stack_get(arr_slot);
+                match unsafe { ((*activation).run)(scope) } {
+                    Ok(_) => panic!("{type_name}.{name} accepted a float receiver"),
+                    Err(err) => {
+                        let got = err.message_text();
+                        assert_eq!(
+                            got, expected_text,
+                            "{type_name}.{name} foreign-receiver error"
+                        );
+                    }
+                }
+                match type_name {
+                    "_io.BytesIO" => saw_bytesio = true,
+                    "_io.StringIO" => saw_stringio = true,
+                    "collections.deque" => saw_deque = true,
+                    _ => {}
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "no stamped method with a layout test was found"
+        );
+        assert!(saw_bytesio, "no stamped _io.BytesIO method was checked");
+        assert!(saw_stringio, "no stamped _io.StringIO method was checked");
+        assert!(saw_deque, "no stamped collections.deque method was checked");
     }
 }
 

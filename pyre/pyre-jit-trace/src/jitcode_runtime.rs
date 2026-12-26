@@ -445,6 +445,10 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
             let Some((impl_path, method)) = path.rsplit_once("::") else {
                 continue;
             };
+            // Most targets are no trait method; they have no slot in any vtable.
+            if !slot_offsets.iter().any(|(_, slot, _)| slot == method) {
+                continue;
+            }
             let (owner_path, identity_trait) = ict_split_impl_identity(impl_path);
             for impl_entry in impls {
                 if !pyre_interpreter::dyn_impl_key_matches(owner_path, impl_entry.impl_key) {
@@ -1839,7 +1843,11 @@ fn publish_packed_parent_layouts() {
 }
 
 fn load_descr_uncached(index: usize) -> BhDescr {
-    load_descr_with_parent(index, descr_layout_at)
+    let mut bh = load_descr_with_parent(index, descr_layout_at);
+    if let BhDescr::Call { calldescr } = &mut bh {
+        crate::runtime_fnaddr_patch::rewrite_fn_ptr_stub(calldescr);
+    }
+    bh
 }
 
 /// Read the serialized descriptor without resolving runtime addresses or
@@ -3416,6 +3424,29 @@ fn restore_translated_call_extra_info(bh: &mut BhDescr) {
         panic!("translated EffectInfo {id} was not published before its CallDescr")
     });
     calldescr.extra_info = cell.get().clone();
+}
+
+/// [`fn_ptr_stub_of`] the global pool's entry at `index`: the memoized one,
+/// which has the relocated address.
+pub fn fn_ptr_stub_at(index: usize) -> Option<(i64, DescrRef)> {
+    fn_ptr_stub_of(majit_metainterp::RuntimeDescrTable::get(
+        &LAZY_RUNTIME_DESCR_TABLE,
+        index,
+    )?)
+}
+
+/// `descr.py CallDescr.create_call_stub`: the call stub of a calldescr and
+/// the calldescr of `stub(func, args...)`. `None` when the recorded call is
+/// the native call.
+pub(crate) fn fn_ptr_stub_of(entry: &majit_metainterp::RuntimeBhDescr) -> Option<(i64, DescrRef)> {
+    let BhDescr::Call { calldescr } = entry.as_bh_descr()? else {
+        return None;
+    };
+    let through = calldescr.through_fn_ptr_stub()?;
+    Some((
+        calldescr.fn_ptr_stub,
+        crate::descr::make_call_descr_from_bh(&through),
+    ))
 }
 
 fn load_runtime_descr(index: usize) -> majit_metainterp::RuntimeBhDescr {
@@ -6182,6 +6213,94 @@ mod tests {
         assert!(found > 0, "expected JitCode for argument::Arguments::new");
     }
 
+    /// Binder `setarrayitem` of `scope_w` must rehydrate to the portal
+    /// `pyobject_gcarray_descr` (`cpu.arraydescrof(ARRAY)` / `descr.py`
+    /// `get_array_descr` one descr per ARRAY). Heapcache keys on
+    /// `DescrRef::index()`, not the bytecode `d` operand.
+    #[test]
+    fn match_signature_setarrayitem_is_the_portal_object_gcarray_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let idx = compute_pathed_jitcode_index("argument::Arguments::match_signature")
+            .expect("generated `match_signature` jitcode must be in the build-time table");
+        let jc = get_jitcode_by_index(idx).expect("match_signature body");
+        let portal = crate::state::pyobject_gcarray_descr();
+        let interned = majit_ir::descr::interned_array_gccache_key(
+            majit_jitcode::codewriter::jtransform::OBJECT_REF_GCARRAY_TYPE_ID,
+        );
+        let mut dumps = Vec::new();
+        let mut saw = 0usize;
+        let mut mismatched = Vec::new();
+        for op in decoded_ops(&jc.code) {
+            if !op.opname.starts_with("setarrayitem_gc")
+                && !op.opname.starts_with("getarrayitem_gc")
+                && op.opname != "arraylen_gc"
+                && !op.opname.starts_with("new_array")
+            {
+                continue;
+            }
+            let Some(d_index) = decoded_op_descr_index(&jc.code, &op) else {
+                dumps.push(format!("pc={} {} no d operand", op.pc, op.opname));
+                continue;
+            };
+            let bh = get_descr_by_index(d_index as usize);
+            let resolved = descr_ref_at(d_index as usize);
+            let dump = match bh {
+                Some(BhDescr::Array {
+                    base_size,
+                    itemsize,
+                    len_offset,
+                    type_id,
+                    array_type_id,
+                    item_type,
+                    is_gc_managed,
+                    ..
+                }) => format!(
+                    "pc={} {} d={d_index} atid={array_type_id:?} packed={type_id:#x} \
+                     interned={interned:#x} base={base_size} item={itemsize} \
+                     len={len_offset:?} item_type={item_type:?} gc={is_gc_managed} \
+                     resolved_index={} portal_index={} ptr_eq={}",
+                    op.pc,
+                    op.opname,
+                    resolved.as_ref().map(|d| d.index()).unwrap_or(u32::MAX),
+                    portal.index(),
+                    resolved
+                        .as_ref()
+                        .map(|d| std::sync::Arc::ptr_eq(d, &portal))
+                        .unwrap_or(false),
+                ),
+                other => format!(
+                    "pc={} {} d={d_index} bh={other:?} resolved_index={}",
+                    op.pc,
+                    op.opname,
+                    resolved.as_ref().map(|d| d.index()).unwrap_or(u32::MAX),
+                ),
+            };
+            dumps.push(dump);
+            if op.opname.starts_with("setarrayitem_gc_r") {
+                saw += 1;
+                let same = resolved
+                    .as_ref()
+                    .map(|d| std::sync::Arc::ptr_eq(d, &portal))
+                    .unwrap_or(false);
+                if !same {
+                    mismatched.push(dumps.last().cloned().unwrap());
+                }
+            }
+        }
+        assert!(
+            saw > 0,
+            "match_signature has no setarrayitem_gc_r; dumps:\n{}",
+            dumps.join("\n")
+        );
+        assert!(
+            mismatched.is_empty(),
+            "match_signature setarrayitem_gc_r must rehydrate to \
+             pyobject_gcarray_descr(); mismatched:\n{}\nall:\n{}",
+            mismatched.join("\n"),
+            dumps.join("\n")
+        );
+    }
+
     #[test]
     fn pathed_tables_are_sorted_with_unique_keys() {
         for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
@@ -8255,5 +8374,90 @@ mod tests {
             let seeded: Vec<Value> = operands.map(|pos| marker[pos]).collect();
             assert_eq!(live, seeded, "`{key}` runtime seeder order");
         }
+    }
+
+    /// A codewritten `__run_*` graph is keyed by the live
+    /// `BuiltinActivation.run` word (`pyjitpl.py`
+    /// `MetaInterpStaticData.bytecode_for_address`; the heap function
+    /// pointer is `jitcode.fnaddr`).
+    #[test]
+    fn builtin_activation_run_words_are_jitcode_addresses() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let index = jitcode_index();
+        let mut harvest_keys = std::collections::BTreeSet::new();
+        for path in &index.paths {
+            if let Some(p) = path {
+                harvest_keys.insert(p.canonical_key());
+                harvest_keys.insert(p.display_name());
+            }
+        }
+        for group in &index.alias_groups {
+            for p in group {
+                harvest_keys.insert(p.canonical_key());
+                harvest_keys.insert(p.display_name());
+            }
+        }
+
+        let mut misses = Vec::new();
+        let mut encode_hit = false;
+        let mut put_seen = false;
+        let mut put_hit = false;
+        pyre_interpreter::gateway::for_each_builtin_activation_descriptor(|activation| {
+            let addr = activation.run as *const () as usize;
+            let stripped = activation
+                .path
+                .split_once("::")
+                .map(|(_, rest)| rest)
+                .unwrap_or(activation.path);
+            let jitcode_present =
+                harvest_keys.contains(activation.path) || harvest_keys.contains(stripped);
+            let ict = crate::state::bytecode_for_address(addr);
+            if activation.path.contains("_codecs::__run_readbuffer_encode") {
+                encode_hit = ict.is_some();
+            }
+            if activation
+                .path
+                .contains("_queue::simplequeue_methods::__run_put")
+            {
+                put_seen = true;
+                put_hit = ict.is_some();
+            }
+            if jitcode_present && ict.is_none() {
+                misses.push(activation.path);
+            }
+        });
+        assert!(
+            misses.is_empty(),
+            "codewritten __run_* must be keyed by the live run word: {misses:?}"
+        );
+        assert!(
+            encode_hit,
+            "_codecs::__run_readbuffer_encode must be bytecode_for_address HIT"
+        );
+        if put_seen {
+            assert!(
+                put_hit,
+                "_queue::simplequeue_methods::__run_put must be bytecode_for_address HIT"
+            );
+        }
+    }
+
+    /// CALL_KW wrap-permute misses descend `gateway.py BuiltinCode.funcrun_obj`
+    /// through the same seeded helpers the positional bind path uses.
+    #[test]
+    fn call_kw_miss_funcrun_obj_helpers_are_seeded() {
+        let run = pathed_jitcode_cached("gateway::builtin_code_funcrun_obj")
+            .expect("seeded gateway::builtin_code_funcrun_obj");
+        assert_eq!(
+            run.calldescr().arg_classes.as_str(),
+            "rr",
+            "funcrun_obj zip-splits mixed args by this ABI"
+        );
+        let bind = pathed_jitcode_cached("argument::Arguments::match_signature")
+            .expect("seeded argument::Arguments::match_signature");
+        assert!(
+            !bind.calldescr().arg_classes.is_empty(),
+            "match_signature binder must have an ABI"
+        );
     }
 }

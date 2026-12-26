@@ -1590,6 +1590,7 @@ fn emit_call_mut(
                     owner_typeptr_hint: false,
                     host_index: None,
                     scalar_word: None,
+                    declared_fn_ptr: false,
                 },
                 value: LinkArg::Value(value),
                 ty: item.value_ty,

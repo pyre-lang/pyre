@@ -535,6 +535,12 @@ fn publish_optional_static_ref_addrs(entries: &mut Vec<(&'static str, i64)>) {
     if addr != 0 {
         entries.push(("module::gc::hook::HOOKS_OBJECT", addr));
     }
+    for (key, addr) in module::zlib::runtime_type_static_addrs() {
+        let addr = addr as i64;
+        if addr != 0 {
+            entries.push((key, addr));
+        }
+    }
 }
 
 /// Residual-call targets that only this crate's modules provide.

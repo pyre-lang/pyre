@@ -1436,6 +1436,7 @@ mod result_erased_intern_tests {
             void_word_abi: false,
             extra_info: EffectInfo::new(ExtraEffect::CannotRaise, OopSpecIndex::None),
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         }
     }

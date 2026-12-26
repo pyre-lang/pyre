@@ -2953,9 +2953,8 @@ pub fn dyn_impl_vtables() -> &'static [DynImplVtable] {
 /// differ by a crate or module prefix. Vtable constants match by exact
 /// `(impl_key, trait_leaf)` equality instead.
 pub fn dyn_impl_key_matches(impl_path: &str, impl_key: &str) -> bool {
-    impl_path == impl_key
-        || impl_path.ends_with(&format!("::{impl_key}"))
-        || impl_key.ends_with(&format!("::{impl_path}"))
+    let ends_with = |path: &str, leaf| path.strip_suffix(leaf).is_some_and(|p| p.ends_with("::"));
+    impl_path == impl_key || ends_with(impl_path, impl_key) || ends_with(impl_key, impl_path)
 }
 
 /// Registered rustc vtable for `(impl_key, trait_leaf)`, if present.
@@ -3042,8 +3041,10 @@ struct JitTraceFnaddrTables {
     abi_unsound_arguments: Vec<i64>,
     abi_unsound_results: Vec<i64>,
     /// Path → address, last row wins (`HashMap` collect last-wins).
-    by_path: std::collections::HashMap<&'static str, i64>,
+    by_path: FnaddrPathIndex,
 }
+
+type FnaddrPathIndex = std::collections::HashMap<&'static str, i64, rustc_hash::FxBuildHasher>;
 
 static JIT_TRACE_FNADDR_TABLES: std::sync::OnceLock<JitTraceFnaddrTables> =
     std::sync::OnceLock::new();
@@ -3148,8 +3149,8 @@ fn jit_stringbuilder_append(
     pyre_object::rbuilder::rbuilder_runtime::jit_ll_append_res0(builder, piece);
 }
 
-fn fnaddr_path_index(rows: &[(&'static str, i64)]) -> std::collections::HashMap<&'static str, i64> {
-    let mut by_path = std::collections::HashMap::with_capacity(rows.len());
+fn fnaddr_path_index(rows: &[(&'static str, i64)]) -> FnaddrPathIndex {
+    let mut by_path = FnaddrPathIndex::with_capacity_and_hasher(rows.len(), Default::default());
     for &(path, addr) in rows {
         by_path.insert(path, addr);
     }
@@ -3323,6 +3324,26 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             descr.path,
             descr.func as *const (),
         );
+    });
+
+    // RPython `MetaInterpStaticData.bytecode_for_address` keys
+    // `jitcode.fnaddr` = `getfunctionptr(graph)`. The heap
+    // `BuiltinActivation.run` word is the raw `__run_*` FunDecl, so the
+    // published address for that graph must be the same raw pointer —
+    // otherwise the walker residual-calls a Result-returning fn. Harvest
+    // / `CallPath::display_name` is crate-stripped; first-wins over
+    // generated adapters needs that spelling as well as the wrap-style
+    // `concat!(module_path!(), "::", stringify!(name))` full path.
+    crate::gateway::for_each_builtin_activation_descriptor(|activation| {
+        push_abi_unsound_fnaddr(
+            &mut entries,
+            &mut abi_unsound_results,
+            activation.path,
+            activation.run as *const (),
+        );
+        if let Some((_crate_seg, rest)) = activation.path.split_once("::") {
+            push_raw_fnaddr(&mut entries, rest, activation.run as *const ());
+        }
     });
 
     // `type_object()` accessors are `dont_look_inside` (`majit-translate`
@@ -14125,6 +14146,27 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::typedef::__majit_wrap_int_descr_bit_length"],
             expected,
+        );
+    }
+
+    #[test]
+    fn jit_trace_fnaddrs_covers_raw_run_activation() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let mut found: Option<(&'static str, i64)> = None;
+        crate::gateway::for_each_builtin_activation_descriptor(|activation| {
+            if activation.path.ends_with("::__run_readbuffer_encode") {
+                found = Some((activation.path, activation.run as *const () as usize as i64));
+            }
+        });
+        let (full_path, expected) = found.expect("readbuffer_encode activation is in the census");
+        assert_eq!(bindings[full_path], expected);
+        assert_eq!(
+            bindings["module::_codecs::__run_readbuffer_encode"],
+            expected,
+        );
+        assert!(
+            is_abi_unsound_result_residual(expected as usize),
+            "{full_path} is a raw __run_* with a Result<*mut T, E> return"
         );
     }
 

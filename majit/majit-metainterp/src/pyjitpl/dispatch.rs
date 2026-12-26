@@ -1844,6 +1844,32 @@ impl Drop for ResidualRefRoot {
     }
 }
 
+/// `descr.py CallDescr.create_call_stub`: the call the descr's FUNC runs. A
+/// funcptr whose native ABI is not the descr's words is an argument of its
+/// call stub; the funcptr register then leads the int bank.
+fn residual_call_through_stub(
+    func: i64,
+    funcptr_reg: u16,
+    mut args_i: CallArgs,
+    calldescr: &majit_jitcode::jitcode::BhCallDescr,
+    trace_descr: majit_ir::DescrRef,
+) -> (
+    JitCallTarget,
+    CallArgs,
+    std::borrow::Cow<'_, majit_jitcode::jitcode::BhCallDescr>,
+    majit_ir::DescrRef,
+) {
+    use std::borrow::Cow;
+    let Some(through) = calldescr.through_fn_ptr_stub() else {
+        let target = JitCallTarget::from_fnaddr(func);
+        return (target, args_i, Cow::Borrowed(calldescr), trace_descr);
+    };
+    args_i.insert(0, JitCallArg::int(funcptr_reg));
+    let trace_descr = crate::call_descr::call_descr_from_bh(&through);
+    let target = JitCallTarget::from_fnaddr(calldescr.fn_ptr_stub);
+    (target, args_i, Cow::Owned(through), trace_descr)
+}
+
 fn host_requested_walk_abort(
     ctx: &mut TraceCtx,
     func: usize,
@@ -12577,6 +12603,64 @@ mod tests {
             .filter(|op| op.opcode == OpCode::GuardNoException)
             .count();
         assert_eq!(guard_count, 1);
+    }
+
+    /// `descr.py CallDescr.create_call_stub`: a funcptr whose native ABI is
+    /// not the calldescr's words is called, and recorded, as an argument of
+    /// its call stub.
+    #[test]
+    fn residual_call_through_a_rust_pointer_records_its_call_stub() {
+        let _test_gil = crate::test_gil();
+        fn callee(value: i64) -> Result<i64, (i64, i64)> {
+            Ok(value + 1)
+        }
+        extern "C" fn stub(func: i64, value: i64) -> i64 {
+            let func: fn(i64) -> Result<i64, (i64, i64)> =
+                unsafe { std::mem::transmute(func as usize) };
+            func(value).unwrap_or(0)
+        }
+        let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+        let mut builder = JitCodeBuilder::new();
+        let func = builder.add_fn_ptr(callee as *const ());
+        builder.residual_call_int_canonical_via_target_with_effect_info(
+            func,
+            &[JitCallArg::int(0)],
+            1,
+            residual_effect(majit_ir::descr::ExtraEffect::CanRaise),
+        );
+        builder.live(&mut asm, &[], &[], &[]);
+        builder.int_guard_value(1);
+        let stub = stub as *const () as i64;
+        let jitcode = builder.finish().with_fn_ptr_stub_for_tests(stub);
+
+        let mut ctx = context_with_liveness(&[Type::Int], &asm);
+        let action = trace_jitcode_with_args(
+            &mut ctx,
+            &mut DummySym,
+            &jitcode,
+            0,
+            |_pc| 0,
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 41)],
+        );
+        assert!(matches!(action, TraceAction::Continue), "got {action:?}");
+        let call = ctx
+            .ops()
+            .iter()
+            .find(|op| op.opcode == OpCode::CallI)
+            .expect("the call is recorded")
+            .clone();
+        let args: Vec<_> = call.getarglist().iter().map(|a| a.to_opref()).collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(ctx.box_value(args[0]), Some(majit_ir::Value::Int(stub)));
+        assert_eq!(
+            ctx.box_value(args[1]),
+            Some(majit_ir::Value::Int(callee as *const () as i64))
+        );
+        assert_eq!(args[2], OpRef::input_arg_int(0));
+        assert_eq!(
+            ctx.box_value(call.pos().get()),
+            Some(majit_ir::Value::Int(42))
+        );
     }
 
     #[test]

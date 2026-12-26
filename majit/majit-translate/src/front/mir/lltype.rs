@@ -6538,8 +6538,12 @@ pub(in crate::front::mir) fn raw_field_address_value_type(
 /// (`Rvalue::Ref` aliases the referent, `resolve_place` collapses `Deref`,
 /// and `Ptr(Signed)` does not exist), so a captured `&usize` / `&mut i64`
 /// is the integer.  Without the peel the field stays `Ref` and a later
-/// `int_add` assembles as `int_add/ri>i`.  An ordinary struct's `&P` field
-/// is a pointer the program stores and compares, so it keeps the Ref bank.
+/// `int_add` assembles as `int_add/ri>i`.  A shared borrow of a function
+/// pointer (`&fn(..)`, `&Option<fn(..)>`) is the same scalar: the body reads
+/// the capture as the function address (`history.getkind` of `Ptr(FuncType)`
+/// is `'int'`).  An ordinary struct's `&P` field is a pointer the program
+/// stores and compares, so it keeps the Ref bank; a borrow of a function
+/// pointer is a raw address in any owner.
 ///
 /// A raw `*u8` field is CCHARP in any owner; a raw `*mut i8` field is
 /// an address: `history.py` `getkind` of a raw `Ptr` is `'int'`. [`fat_part_value_type`]
@@ -6558,6 +6562,24 @@ pub(in crate::front::mir) fn adt_field_read_value_type(
 ) -> ValueType {
     if let Some(raw) = raw_field_address_value_type(place_ty, field_ty, llbc) {
         return raw;
+    }
+    // `history.getkind` of `Ptr(FuncType)` is `'int'`. The intern
+    // classifier already returns Int for a `FnPtr` / `Option<fn>` field.
+    // When `place_ty` is the GC owner (`Ref(Some(name))`), `declared` is
+    // that owner and `resolved => resolved` would keep Ref. Classify
+    // from `field_ty` only: a closure env that aliases a `FnOnce` fn-ptr
+    // must not paint captured PyObject slots Int.
+    if tyref_is_declared_fn_ptr(field_ty, llbc) {
+        return ValueType::Int;
+    }
+    // Closure-env `&fn(..)` / `&Option<fn(..)>`: the body reads the
+    // capture through that borrow as a scalar, the same way
+    // `tyref_shared_borrow_primitive_value` peels `&usize`.
+    if owner_is_closure_env
+        && (tyref_closure_env_borrowed_fn_ptr(field_ty, llbc)
+            || tyref_closure_env_borrowed_fn_ptr(place_ty, llbc))
+    {
+        return ValueType::Int;
     }
     let declared = if container_is_enum {
         tyref_enum_payload_value_type(
@@ -7926,6 +7948,11 @@ pub(in crate::front::mir) fn tyref_fieldless_enum_def<'l>(
     let def_id = adt_node_def_id(node)?;
     llbc.type_by_id(def_id)
         .filter(|td| type_decl_is_fieldless_enum(td, llbc))
+}
+
+/// Crate-qualified path of the fieldless enum `ty`.
+pub(crate) fn fieldless_enum_path(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    tyref_fieldless_enum_def(ty, llbc).map(|td| td.item_meta.name_path())
 }
 
 /// Discriminant-scalar spelling of a fieldless enum field, including a
@@ -9650,6 +9677,9 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
             && tyref_inline_rust_vec_item_kind(ty, llbc).is_none()
         {
             return ValueType::Ref(None);
+        }
+        if tyref_closure_env_borrowed_fn_ptr(ty, llbc) {
+            return ValueType::Int;
         }
         if let Some(peeled) = closure_env_shared_word_value(ty, llbc, struct_fields).or_else(|| {
             tyref_is_borrowed_transparent_scalar(
@@ -17893,9 +17923,29 @@ pub(in crate::front::mir) fn type_node_is_mut_ref<'l>(
 /// `Ptr(Struct(raw) "RustVec")`). A raw buffer address (`*mut u8`) is the
 /// type-erased byte pointer, not this origin.
 pub(in crate::front::mir) fn tyref_is_ptr_to_int_cast_origin(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_declared_fn_ptr(ty, llbc) || tyref_ptr_pointee_is_vec(ty, llbc)
+}
+
+/// Declared type is a function pointer or `Option<fn>` (`Ptr(FuncType)`).
+/// `history.getkind` of that pointer is `'int'`.
+pub(in crate::front::mir) fn tyref_is_declared_fn_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_option_payload_is_fn_ptr(ty, llbc)
         || tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
-        || tyref_ptr_pointee_is_vec(ty, llbc)
+}
+
+/// Shared borrow of a function pointer (`&fn(..)`, `&Option<fn(..)>`).
+/// Peels exactly one shared `&` and tests [`tyref_is_declared_fn_ptr`]
+/// on the pointee; `&&fn` is declined. Callers gate on
+/// `owner_is_closure_env`: an ordinary struct's `&P` is a pointer the
+/// program stores.
+pub(in crate::front::mir) fn tyref_closure_env_borrowed_fn_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(pointee) = type_node_shared_ref_pointee(node, llbc) else {
+        return false;
+    };
+    tyref_is_declared_fn_ptr(&TyRef::Other(pointee.clone().into()), llbc)
 }
 
 /// `Option<fn(..)>` — the nullable raw function pointer, one machine address.
@@ -17950,9 +18000,7 @@ pub(in crate::front::mir) fn tyref_fn_ptr_input_class_root(
 ) -> Option<String> {
     let owned = tyref_shared_borrow_option_pointee(ty, llbc);
     let ty = owned.as_ref().unwrap_or(ty);
-    if tyref_option_payload_is_fn_ptr(ty, llbc)
-        || tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
-    {
+    if tyref_is_declared_fn_ptr(ty, llbc) {
         return Some(tyref_to_ast_string(ty, llbc));
     }
     None
@@ -23273,21 +23321,34 @@ fn str_return_class_join(a: StrReturnClass, b: StrReturnClass) -> StrReturnClass
 /// `Str` and reflows callers, the annotator's notify-on-returnblock
 /// fixpoint. A `String` formal that is returned unchanged is the union
 /// of reaching actuals (`bookkeeper.py` `Bookkeeper.pbc_call`).
+///
+/// A `Result<String, E>` that lowers to an exception link returns its `Ok`
+/// payload (`exceptiontransform.py` `create_exception_handling`), so its
+/// class is the class of every `Ok` source. An `Err` source is the raising
+/// path and contributes `s_ImpossibleValue`.
 pub(in crate::front::mir) fn fun_decl_string_return_is_ll_str_identity(
     llbc: &Llbc,
     fd: &FunDecl,
+    spec: crate::ErrorCarrierSpec<'_>,
 ) -> bool {
-    string_return_is_ll_str(llbc, fd)
+    output_returns_rust_heap_string(&fd.signature.output, llbc, spec)
+        && fd.has_unstructured_body()
+        && matches!(
+            string_return_class_of(llbc, fd.def_id, spec),
+            StrReturnClass::Str
+        )
 }
 
-fn string_return_is_ll_str(llbc: &Llbc, fd: &FunDecl) -> bool {
-    if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
-        return false;
-    }
-    if !fd.has_unstructured_body() {
-        return false;
-    }
-    matches!(string_return_class_of(llbc, fd.def_id), StrReturnClass::Str)
+/// `FUNC.RESULT` is a rust-heap `String`: the declared output, or the `Ok`
+/// payload of an output that lowers to an exception link.
+fn output_returns_rust_heap_string(
+    output: &TyRef,
+    llbc: &Llbc,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> bool {
+    tyref_is_rust_heap_string(output, llbc)
+        || crate::front::result_exc::result_exc_projected_ok(output, llbc, spec)
+            .is_some_and(|ok| tyref_is_rust_heap_string(&ok, llbc))
 }
 
 /// Return-var binding of `start_id`, computed as the annotator's
@@ -23304,8 +23365,12 @@ fn string_return_is_ll_str(llbc: &Llbc, fd: &FunDecl) -> bool {
 /// (`string_formals_are_external`): some caller outside the Regular-call
 /// family may pass a native String. The loop is `addpendingblock` /
 /// `reflowpendingblock` until the join is stable.
-fn string_return_class_of(llbc: &Llbc, start_id: u64) -> StrReturnClass {
-    let mut worklist = string_return_closure(llbc, start_id);
+fn string_return_class_of(
+    llbc: &Llbc,
+    start_id: u64,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> StrReturnClass {
+    let mut worklist = string_return_closure(llbc, start_id, spec);
     if worklist.is_empty() {
         return StrReturnClass::Uninit;
     }
@@ -23315,7 +23380,7 @@ fn string_return_class_of(llbc: &Llbc, start_id: u64) -> StrReturnClass {
     // needs no whole-program scan.
     let needs_formal_union = worklist_has_private_string_formal(llbc, &worklist);
     let address_taken = if needs_formal_union {
-        expand_string_return_callers(llbc, &mut worklist);
+        expand_string_return_callers(llbc, &mut worklist, spec);
         collect_address_taken_funs(llbc)
     } else {
         std::collections::HashSet::new()
@@ -23421,7 +23486,11 @@ fn worklist_has_private_string_formal(llbc: &Llbc, worklist: &[u64]) -> bool {
     false
 }
 
-fn expand_string_return_callers(llbc: &Llbc, worklist: &mut Vec<u64>) {
+fn expand_string_return_callers(
+    llbc: &Llbc,
+    worklist: &mut Vec<u64>,
+    spec: crate::ErrorCarrierSpec<'_>,
+) {
     let mut seen: std::collections::HashSet<u64> = worklist.iter().copied().collect();
     loop {
         let mut added = false;
@@ -23429,7 +23498,7 @@ fn expand_string_return_callers(llbc: &Llbc, worklist: &mut Vec<u64>) {
             if seen.contains(&fd.def_id) {
                 continue;
             }
-            if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
+            if !output_returns_rust_heap_string(&fd.signature.output, llbc, spec) {
                 continue;
             }
             if !fd.has_unstructured_body() {
@@ -23635,7 +23704,11 @@ fn operand_ty_str_class(llbc: &Llbc, op: &Operand) -> StrReturnClass {
     }
 }
 
-fn string_return_closure(llbc: &Llbc, start_id: u64) -> Vec<u64> {
+fn string_return_closure(
+    llbc: &Llbc,
+    start_id: u64,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> Vec<u64> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![start_id];
@@ -23646,7 +23719,7 @@ fn string_return_closure(llbc: &Llbc, start_id: u64) -> Vec<u64> {
         let Some(fd) = llbc.fn_by_id(id) else {
             continue;
         };
-        if !tyref_is_rust_heap_string(&fd.signature.output, llbc) {
+        if !output_returns_rust_heap_string(&fd.signature.output, llbc, spec) {
             continue;
         }
         if !fd.has_unstructured_body() {
@@ -23745,7 +23818,7 @@ fn string_return_class_in_body(
                     }
                 }
                 StmtKind::Assign(place, rvalue) => {
-                    let class = rvalue_str_class(llbc, rvalue, &mut state);
+                    let class = rvalue_str_class(llbc, &place.ty, rvalue, &mut state);
                     assign_str_class(place, class, &mut state);
                 }
                 _ => {}
@@ -23764,7 +23837,7 @@ fn string_return_class_in_body(
                         call_actuals.push((callee, i + 1, class));
                     }
                 }
-                let class = call_str_class(llbc, call, classes);
+                let class = call_str_class(llbc, call, classes, &state);
                 assign_str_class(&call.dest, class, &mut state);
             }
             TermKind::Return => {
@@ -23800,7 +23873,12 @@ fn string_return_class_in_body(
     (return_class, call_actuals)
 }
 
-fn rvalue_str_class(llbc: &Llbc, rvalue: &Rvalue, state: &mut [StrReturnClass]) -> StrReturnClass {
+fn rvalue_str_class(
+    llbc: &Llbc,
+    dest_ty: &TyRef,
+    rvalue: &Rvalue,
+    state: &mut [StrReturnClass],
+) -> StrReturnClass {
     match rvalue {
         Rvalue::Ref { place, kind, .. } if borrow_kind_is_exclusive(kind) => {
             kill_str_class(place, state);
@@ -23811,8 +23889,50 @@ fn rvalue_str_class(llbc: &Llbc, rvalue: &Rvalue, state: &mut [StrReturnClass]) 
             StrReturnClass::NotStr
         }
         Rvalue::Use(op, _) => operand_str_class(llbc, op, state),
+        // A `Result<String, E>` local carries the class of its `Ok` payload.
+        Rvalue::Aggregate(kind, operands) if tyref_is_result_of_heap_string(dest_ty, llbc) => {
+            match (adt_aggregate_variant_index(kind), operands.as_slice()) {
+                (Some(RESULT_OK_VARIANT), [payload]) => operand_str_class(llbc, payload, state),
+                (Some(RESULT_ERR_VARIANT), _) => StrReturnClass::Uninit,
+                _ => StrReturnClass::NotStr,
+            }
+        }
         _ => StrReturnClass::NotStr,
     }
+}
+
+const RESULT_OK_VARIANT: u64 = 0;
+const RESULT_ERR_VARIANT: u64 = 1;
+
+fn tyref_is_result_of_heap_string(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_result_ok(ty, llbc)
+        .is_some_and(|ok| tyref_is_rust_heap_string(&ok, llbc))
+}
+
+/// The local whose class `place` reads: `(_r as Ok).0` of a
+/// `Result<String, E>`, or `(_c as Continue).0` of the `ControlFlow` that
+/// `Try::branch` built from it. Both payloads are field 0 of variant 0.
+fn string_payload_shell_local(llbc: &Llbc, place: &Place) -> Option<usize> {
+    let PlaceKind::Projection(shell, elem) = &place.kind else {
+        return None;
+    };
+    let PlaceKind::Local(local) = shell.kind else {
+        return None;
+    };
+    let field = elem.field_payload()?.as_array()?;
+    if field.first()?.as_u64() != Some(0) || field.get(1)?.as_u64() != Some(0) {
+        return None;
+    }
+    let shell_path = tyref_node(&shell.ty, llbc)
+        .and_then(adt_node_def_id)
+        .and_then(|id| llbc.type_by_id(id))?
+        .item_meta
+        .name_path_str();
+    (matches!(
+        shell_path,
+        "core::result::Result" | "core::ops::control_flow::ControlFlow"
+    ) && tyref_is_rust_heap_string(&place.ty, llbc))
+    .then_some(local as usize)
 }
 
 fn operand_str_class(llbc: &Llbc, op: &Operand, state: &[StrReturnClass]) -> StrReturnClass {
@@ -23830,7 +23950,10 @@ fn place_str_class(llbc: &Llbc, place: &Place, state: &[StrReturnClass]) -> StrR
             .get(i as usize)
             .copied()
             .unwrap_or(StrReturnClass::Uninit),
-        PlaceKind::Projection(..) => ty_str_class(llbc, &place.ty),
+        PlaceKind::Projection(..) => match string_payload_shell_local(llbc, place) {
+            Some(shell) => state.get(shell).copied().unwrap_or(StrReturnClass::Uninit),
+            None => ty_str_class(llbc, &place.ty),
+        },
         PlaceKind::Global { .. } | PlaceKind::Unknown => StrReturnClass::NotStr,
     }
 }
@@ -23868,11 +23991,15 @@ fn call_str_class(
     llbc: &Llbc,
     call: &CallPayload,
     classes: &std::collections::HashMap<u64, StrReturnClass>,
+    state: &[StrReturnClass],
 ) -> StrReturnClass {
     // Opaque `ToString::to_string` of already-STR is a STR source even
     // though the FunDecl has no body (`rstr.py` `AbstractStringRepr.ll_str`).
-    if call_is_rstr_to_string(llbc, call) {
+    if call_is_rstr_to_string(llbc, call) || call_is_rstr_owned_copy(llbc, call) {
         return StrReturnClass::Str;
+    }
+    if let Some(class) = question_mark_str_class(llbc, call, state) {
+        return class;
     }
     if to_string_input_is_rstr_ll_str(llbc, &call.dest.ty) {
         return StrReturnClass::Str;
@@ -23913,6 +24040,47 @@ fn call_is_rstr_to_string(llbc: &Llbc, call: &CallPayload) -> bool {
         })
         .or_else(|| callee.signature.inputs.first().cloned());
     input_ty.is_some_and(|ty| to_string_input_is_rstr_ll_str(llbc, &ty))
+}
+
+/// `<str as ToOwned>::to_owned` of an already-STR word: the call-site
+/// lowering is the receiver itself
+/// (`Lowering::is_string_clone_identity`).
+fn call_is_rstr_owned_copy(llbc: &Llbc, call: &CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let (Some(path), [receiver]) = (regular_call_name_path(reg, llbc), call.args.as_slice()) else {
+        return false;
+    };
+    path.rsplit("::").next() == Some("to_owned")
+        && operand_ty_str_class(llbc, receiver) == StrReturnClass::Str
+}
+
+/// The two calls `?` makes on a `Result<String, E>`. `Try::branch` moves the
+/// `Ok` payload into `Continue`, so the class of the shell goes with it.
+/// `FromResidual::from_residual` builds an `Err`, which has no payload to
+/// return (`s_ImpossibleValue`).
+fn question_mark_str_class(
+    llbc: &Llbc,
+    call: &CallPayload,
+    state: &[StrReturnClass],
+) -> Option<StrReturnClass> {
+    let CallFunc::Regular(reg) = &call.func else {
+        return None;
+    };
+    match regular_call_name_path(reg, llbc)?.as_str() {
+        "core::result::<Impl>::branch" => {
+            let [Operand::Copy(shell) | Operand::Move(shell)] = call.args.as_slice() else {
+                return None;
+            };
+            tyref_is_result_of_heap_string(&shell.ty, llbc)
+                .then(|| place_str_class(llbc, shell, state))
+        }
+        "core::result::<Impl>::from_residual" => {
+            tyref_is_result_of_heap_string(&call.dest.ty, llbc).then_some(StrReturnClass::Uninit)
+        }
+        _ => None,
+    }
 }
 
 /// Already-STR receiver of `to_string`. A rust-heap `String` is the
@@ -24654,8 +24822,10 @@ pub(in crate::front::mir) fn render_adt_payload_type_args(
 /// slot hooks), which the classifier declined outright when that census was
 /// taken.  [`operand_fn_ptr_family`] now admits them as
 /// `FnPtrFamily::Unknown` — an `unsafe fn` pointer is the same value with
-/// the same ABI as a safe one, so `graphs: None` is an honest residual for
-/// it; only `BuiltinWrapper` stays closed to it, because that family is
+/// the same ABI as a safe one, and `graphs: None` claims nothing about the
+/// callee (`fnaddr_publication::fn_ptr_residual` decides from the declared
+/// type how the residual call reaches it);
+/// only `BuiltinWrapper` stays closed to it, because that family is
 /// matched on signature *shape* and an `unsafe fn` of that shape is not one
 /// of its members.  **The `on` column has not been re-measured since**; the
 /// `off` column is unaffected by construction, since this arm emits nothing

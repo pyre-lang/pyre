@@ -283,6 +283,68 @@ mod tests {
         assert_eq!(err.kind, pyre_interpreter::PyErrorKind::TypeError);
     }
 
+    fn activation_of(func: PyObjectRef) -> *const pyre_interpreter::gateway::BuiltinActivation {
+        let code = unsafe { pyre_interpreter::getcode(func) } as PyObjectRef;
+        unsafe { (*(code as *const pyre_interpreter::gateway::BuiltinCode)).activation }
+    }
+
+    /// Fastfunc-eligible `#[pyre_methods]` stamp `activation`; kw-only
+    /// methods stay unstamped.
+    #[test]
+    fn fastfunc_method_stamps_activation_and_kwonly_does_not() {
+        pyre_interpreter::typedef::init_typeobjects();
+        let cls = type_object();
+        let dict = unsafe { pyre_object::w_type_get_dict_ptr(cls) } as PyObjectRef;
+        let getstate =
+            unsafe { pyre_object::w_dict_getitem_str(dict, "getstate") }.expect("getstate");
+        assert!(
+            !activation_of(getstate).is_null(),
+            "fastfunc-eligible getstate stamps activation"
+        );
+        let combine = unsafe { pyre_object::w_dict_getitem_str(dict, "combine") }.expect("combine");
+        assert!(
+            activation_of(combine).is_null(),
+            "kw-only combine stays unstamped"
+        );
+    }
+
+    /// `apply_kwonly_defaults` stamps a fastfunc `#[pyre_function]`; a
+    /// kw-only function stays unstamped. Plain `make_builtin_function`
+    /// does not stamp.
+    #[test]
+    fn apply_kwonly_stamps_activation_on_fastfunc_function() {
+        pyre_interpreter::typedef::init_typeobjects();
+        let via_make = pyre_interpreter::make_builtin_function("_seed_from_path", _seed_from_path);
+        assert!(
+            activation_of(via_make).is_null(),
+            "make_builtin_function does not stamp"
+        );
+        let stamped = _seed_from_path_pyre_apply_kwonly_defaults(
+            pyre_interpreter::make_builtin_function_with_arity_and_maybe_sig(
+                "_seed_from_path",
+                _seed_from_path,
+                _seed_from_path_pyre_arity(),
+                _seed_from_path_pyre_sig(),
+            ),
+        );
+        assert!(
+            !activation_of(stamped).is_null(),
+            "apply_kwonly_defaults stamps a fastfunc function"
+        );
+        let kwonly = _kwonly_bound_probe_pyre_apply_kwonly_defaults(
+            pyre_interpreter::make_builtin_function_with_arity_and_maybe_sig(
+                "_kwonly_bound_probe",
+                _kwonly_bound_probe,
+                _kwonly_bound_probe_pyre_arity(),
+                _kwonly_bound_probe_pyre_sig(),
+            ),
+        );
+        assert!(
+            activation_of(kwonly).is_null(),
+            "kw-only function stays unstamped"
+        );
+    }
+
     /// `Vec<i64>` return auto-wraps to a list.
     #[test]
     fn path_bytes_returns_list() {

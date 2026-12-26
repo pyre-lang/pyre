@@ -929,6 +929,38 @@ fn is_residual_call(opcode: u8) -> bool {
     )
 }
 
+/// `BhCallDescr.fn_ptr_stub` of the residual call at `pc`: the function
+/// `bhimpl_residual_call_*` runs in place of the funcptr, or `0`.
+fn residual_call_fn_ptr_stub(jitcode: &JitCode, pc: usize, opcode: u8) -> i64 {
+    let lists = match opcode {
+        insns::BC_RESIDUAL_CALL_R_V | insns::BC_RESIDUAL_CALL_R_I | insns::BC_RESIDUAL_CALL_R_R => {
+            1
+        }
+        insns::BC_RESIDUAL_CALL_IR_V
+        | insns::BC_RESIDUAL_CALL_IR_I
+        | insns::BC_RESIDUAL_CALL_IR_R => 2,
+        _ => 3,
+    };
+    // `iIRFd`: funcptr, then one counted register list per bank, then descr.
+    let mut at = pc + 2;
+    for _ in 0..lists {
+        let Some(&count) = jitcode.code.get(at) else {
+            return 0;
+        };
+        at += 1 + count as usize;
+    }
+    let Some((&lo, &hi)) = jitcode.code.get(at).zip(jitcode.code.get(at + 1)) else {
+        return 0;
+    };
+    match jitcode
+        .descr_at(u16::from_le_bytes([lo, hi]) as usize)
+        .and_then(RuntimeBhDescr::as_bh_descr)
+    {
+        Some(CanonicalBhDescr::Call { calldescr }) => calldescr.fn_ptr_stub,
+        _ => 0,
+    }
+}
+
 fn is_inline_call(opcode: u8) -> bool {
     matches!(
         opcode,
@@ -1104,7 +1136,8 @@ pub fn compute_blackhole_may_reject_unresolved_call(
                         .get(funcptr_reg - num_regs_i)
                         .is_some_and(|&target| is_symbolic_fnaddr(target))
                 };
-                if unresolved {
+                if unresolved || is_symbolic_fnaddr(residual_call_fn_ptr_stub(jitcode, pc, opcode))
+                {
                     return true;
                 }
                 continue;
@@ -1762,6 +1795,25 @@ pub(crate) fn read_label(code: &[u8], cursor: &mut usize) -> usize {
     let value = majit_jitcode::jitcode::read_label_at(code, *cursor);
     *cursor += majit_jitcode::jitcode::LABEL_OPERAND_SIZE;
     value
+}
+
+#[cfg(test)]
+impl JitCode {
+    /// Name `stub` on every calldescr of a hand-built body.
+    pub(crate) fn with_fn_ptr_stub_for_tests(mut self, stub: i64) -> Self {
+        for entry in &mut self.exec.descrs {
+            let (RuntimeBhDescr::Descr(canonical)
+            | RuntimeBhDescr::ResolvedDescr { canonical, .. }) = entry
+            else {
+                continue;
+            };
+            if let CanonicalBhDescr::Call { calldescr } = canonical.as_mut() {
+                calldescr.fn_ptr_stub = stub;
+            }
+        }
+        self.blackhole_may_reject_unresolved_call = std::sync::OnceLock::new();
+        self
+    }
 }
 
 #[cfg(test)]

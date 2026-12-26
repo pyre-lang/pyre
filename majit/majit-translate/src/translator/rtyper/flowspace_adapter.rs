@@ -18527,6 +18527,7 @@ mod tests {
                 args: vec![vars[2].clone()],
                 graphs: None,
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Int,
             },
         };
@@ -18561,6 +18562,7 @@ mod tests {
                     "eval_with_jit",
                 ])]),
                 family_key: None,
+                signature: None,
                 result_ty: ValueType::Int,
             },
         };
@@ -18591,6 +18593,7 @@ mod tests {
                 args: vec![vars[2].clone()],
                 graphs: None,
                 family_key: Some(crate::model::IndirectFamilyKey::dyn_trait("Handler", "run")),
+                signature: None,
                 result_ty: ValueType::Int,
             },
         };
@@ -18642,6 +18645,7 @@ mod tests {
                     "mapdict::MapdictMixinAccess",
                     "getclass",
                 )),
+                signature: None,
                 result_ty: ValueType::Int,
             },
         };
@@ -18697,6 +18701,7 @@ mod tests {
                         "mapdict::MapdictMixinAccess",
                         "getclass",
                     )),
+                    signature: None,
                     result_ty: ValueType::Bool,
                 },
                 true,
@@ -19412,6 +19417,7 @@ mod tests {
                         family_key: Some(crate::model::IndirectFamilyKey::dyn_trait(
                             "Handler", "x",
                         )),
+                        signature: None,
                         result_ty: ValueType::Int,
                     },
                 },
@@ -19493,6 +19499,7 @@ mod tests {
                         family_key: Some(crate::model::IndirectFamilyKey::dyn_trait(
                             "Handler", "x",
                         )),
+                        signature: None,
                         result_ty: ValueType::Int,
                     },
                 },

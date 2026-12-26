@@ -17,6 +17,7 @@ mod dyn_fat_vtable;
 mod dyn_impl_vtables;
 mod fast2locals_codewriter;
 mod fixed_list_as_slice;
+mod fn_ptr_abi;
 mod gc_root_type_ids;
 mod getitem_slot_string_not_str;
 mod import_mir;

@@ -7942,6 +7942,7 @@ pub(crate) fn emit_call_once(
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: LinkArg::Value(value),
                     ty: item.value_ty,
@@ -9783,6 +9784,7 @@ fn rewire_one_option_ok_or_else_try_site(
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     ty: site.payload_ty.clone(),
                     pure: true,
@@ -9892,6 +9894,7 @@ fn rewire_one_option_ok_or_else_try_site(
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     ty: ValueType::Int,
                     pure: true,
@@ -19390,6 +19393,7 @@ pub(crate) fn build_shell(
         owner_typeptr_hint: false,
         host_index: None,
         scalar_word: None,
+        declared_fn_ptr: false,
     };
     let payload_spelling = result_suffix_payload_spelling(suffix, variant);
     let f1 = payload_spelling.is_some_and(|spelling| {
@@ -22266,9 +22270,9 @@ fn classify_slot_value(
         }
         if let OpKind::IndirectCall { result_ty, .. } = kind {
             return classify_result_dest_slot(graph, source, var, result_ty, || {
-                // Capture (`desugar/call.rs`) skips a family IndirectCall
-                // whose Ok payload shares the Result shell's Ref bank.
-                // `Some(false)` is that skipped shape; remint onto Ref.
+                // `desugar/call.rs` records a Result IndirectCall whose
+                // error is the carrier; that site is a capture above.
+                // `Some(false)` without a capture remints onto Ref.
                 // `exceptiontransform.py` `gen_exc_check` / `RaiseAnalyzer.can_raise`.
                 Ok(SlotAction::Remint {
                     call_block: source,
@@ -24360,6 +24364,7 @@ mod static_result_shell_tests {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: LinkArg::Value(value),
                     ty: ValueType::Int,
@@ -24412,6 +24417,7 @@ mod static_result_shell_tests {
                     owner_typeptr_hint: false,
                     host_index: None,
                     scalar_word: None,
+                    declared_fn_ptr: false,
                 },
                 value: LinkArg::Value(disc),
                 ty: ValueType::Int,
@@ -24435,6 +24441,7 @@ mod static_result_shell_tests {
                     owner_typeptr_hint: false,
                     host_index: None,
                     scalar_word: None,
+                    declared_fn_ptr: false,
                 },
                 value: LinkArg::Const(crate::flowspace::model::Constant::new(value)),
                 ty,
@@ -25555,6 +25562,90 @@ mod static_result_shell_tests {
         assert!(return_link_values(&graph).contains(&forwarded));
     }
 
+    /// Tail-forward of a family `IndirectCall` whose dest is
+    /// `Result<T, PyError>`: the caller rule records the site, remints
+    /// the Ok payload, and installs `LastException`. The callee rule
+    /// then sees `tail_forwarded_returns > 0` and does not decline
+    /// "no rewritable returns". `exceptiontransform.py`
+    /// `create_exception_handling`.
+    #[test]
+    fn tail_forwarded_result_indirect_call_is_rewritten_not_declined() {
+        let mut graph = FunctionGraph::new("tail_indirect_fnptr");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let arg = graph.alloc_value_var();
+        graph.blocks[start.0].inputargs = vec![funcptr.clone(), arg.clone()];
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg],
+                    graphs: None,
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "gateway::BuiltinActivation",
+                        "run",
+                    )),
+                    signature: None,
+                    result_ty: ValueType::Ref(Some("result::Result<*mut PyObject,PyError>".into())),
+                },
+                true,
+            )
+            .expect("indirect call");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+
+        let outcome = rewire_result_exc_call_sites(
+            &mut graph,
+            &[ResultExcCall::new(
+                r.clone(),
+                Some("<*mut PyObject,PyError>".to_string()),
+                ValueType::Ref(Some("pyobject::PyObject".into())),
+            )],
+            true,
+            pyerror_spec(),
+            &mut [],
+        )
+        .expect("caller rule rewires the IndirectCall");
+        assert_eq!(outcome.tail_forwards, 1);
+        assert!(matches!(
+            graph.blocks[start.0].exitswitch,
+            Some(ExitSwitch::LastException)
+        ));
+        assert_eq!(
+            lower_result_exc_returns_for_sum(
+                &mut graph,
+                outcome.tail_forwards,
+                pyerror_spec(),
+                None
+            )
+            .expect("callee rule accepts a reminted tail-forward"),
+            0
+        );
+        let last = graph.blocks[start.0]
+            .operations
+            .last()
+            .expect("call remains");
+        match &last.kind {
+            OpKind::IndirectCall {
+                result_ty,
+                family_key,
+                ..
+            } => {
+                assert_eq!(
+                    *result_ty,
+                    ValueType::Ref(Some("pyobject::PyObject".into()))
+                );
+                assert!(family_key.as_ref().is_some_and(|k| k.is_fnptr_field()));
+            }
+            other => panic!("expected IndirectCall, got {other:?}"),
+        }
+        let [normal, exc] = graph.blocks[start.0].exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        assert_eq!(normal.target, graph.returnblock);
+        assert_eq!(exc.target, graph.exceptblock);
+    }
+
     #[test]
     fn container_payload_result_base_matches_the_carrier_leaf() {
         let spec = carrier_spec();
@@ -26343,6 +26434,7 @@ mod static_result_shell_tests {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: LinkArg::Value(value),
                     ty,
@@ -26422,6 +26514,7 @@ mod static_result_shell_tests {
                     owner_typeptr_hint: false,
                     host_index: None,
                     scalar_word: None,
+                    declared_fn_ptr: false,
                 },
                 value: LinkArg::Value(consumed),
                 ty: ValueType::Ref(None),
@@ -26776,6 +26869,7 @@ mod indirect_call_try_tests {
                         "AsyncAction",
                         "perform",
                     )),
+                    signature: None,
                     result_ty: ValueType::Ref(None),
                 },
                 true,
@@ -27079,6 +27173,76 @@ mod tail_forward_close_tests {
         assert_eq!(exc.target, graph.exceptblock);
         assert!(exc.last_exception.is_some());
         assert!(exc.last_exc_value.is_some());
+    }
+
+    /// `return ((*activation).run)(scope_w)` is `OpKind::IndirectCall`
+    /// whose dest is the Result shell. Same `LastException` the direct
+    /// `Call` tail-forward installs (`exceptiontransform.py`
+    /// `create_exception_handling`).
+    #[test]
+    fn a_direct_tail_forward_of_an_indirect_call_gets_an_exception_edge() {
+        let mut graph = FunctionGraph::new("tail_direct_indirect");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let arg = graph.alloc_value_var();
+        graph.blocks[start.0].inputargs = vec![funcptr.clone(), arg.clone()];
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg],
+                    graphs: None,
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "gateway::BuiltinActivation",
+                        "run",
+                    )),
+                    signature: None,
+                    result_ty: ValueType::Ref(Some("result::Result<*mut PyObject,PyError>".into())),
+                },
+                true,
+            )
+            .expect("indirect call result");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+
+        let outcome = rewire_one_call_site(
+            &mut graph,
+            &r,
+            "",
+            &ValueType::Ref(Some("pyobject::PyObject".into())),
+            None,
+            None,
+            true,
+            true,
+            &[ResultExcCall::new(
+                r.clone(),
+                None,
+                ValueType::Ref(Some("pyobject::PyObject".into())),
+            )],
+            crate::ErrorCarrierSpec::default(),
+            &mut [],
+            &mut Vec::new(),
+        )
+        .expect("tail forward");
+        assert!(matches!(outcome, SiteOutcome::TailForward));
+        let a = &graph.blocks[start.0];
+        assert!(matches!(a.exitswitch, Some(ExitSwitch::LastException)));
+        let [normal, exc] = a.exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        assert_eq!(normal.target, graph.returnblock);
+        assert_eq!(exc.target, graph.exceptblock);
+        assert!(exc.last_exception.is_some());
+        assert!(exc.last_exc_value.is_some());
+        match &a.operations.last().expect("call remains").kind {
+            OpKind::IndirectCall { result_ty, .. } => {
+                assert_eq!(
+                    *result_ty,
+                    ValueType::Ref(Some("pyobject::PyObject".into()))
+                );
+            }
+            other => panic!("expected IndirectCall, got {other:?}"),
+        }
     }
 
     /// `saved_depth, accounted = slots(); r = f(); restore(saved_depth, accounted); return r`
@@ -29732,6 +29896,7 @@ mod rebuilt_shell_collapse_tests {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: LinkArg::Value(value),
                     ty,
@@ -29883,6 +30048,7 @@ mod rebuilt_shell_collapse_tests {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: LinkArg::Value(value),
                     ty,
@@ -37697,6 +37863,7 @@ mod merged_continue_tests {
                     "gateway::BuiltinCode",
                     "fastfunc_2",
                 )),
+                signature: None,
                 result_ty,
             },
         ]
@@ -37712,8 +37879,8 @@ mod merged_continue_tests {
             .expect("cond");
         graph.set_branch(start, cond, call_bb, vec![], indirect_bb, vec![]);
 
-        // Direct classify, empty capture list: the family IndirectCall
-        // is the skipped-capture shape.
+        // Direct classify, empty capture list: an IndirectCall without a
+        // capture.
         let action = classify_slot_value(&graph, indirect_bb.0, &indirect_result, &[], 0)
             .expect("indirect payload Result classifies");
         assert!(

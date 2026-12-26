@@ -11319,6 +11319,7 @@ impl<'a> Lowering<'a> {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: crate::model::LinkArg::Value(value),
                     ty,

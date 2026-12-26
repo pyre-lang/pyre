@@ -11145,6 +11145,29 @@ fn try_do_residual_or_indirect_call<Sym: WalkSym>(
     )
 }
 
+/// `descr.py CallDescr.create_call_stub`: after a `bytecode_for_address` miss
+/// the call runs `stub(funcbox, args...)` when the funcptr's native ABI is not
+/// the calldescr's words. The recorded op names the stub, so compiled code
+/// calls a word function.
+fn fn_ptr_stub_subst<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    descr_index: usize,
+    funcptr: OpRef,
+    allboxes: &[OpRef],
+) -> Option<DirectResidualSubst> {
+    let (stub, descr) = ctx.raw_descrs.fn_ptr_stub_at(descr_index)?;
+    let stub = ctx.trace_ctx.const_int(stub);
+    let mut through = Vec::with_capacity(allboxes.len() + 1);
+    through.push(stub);
+    through.push(funcptr);
+    through.extend_from_slice(&allboxes[1..]);
+    Some(DirectResidualSubst {
+        funcptr: stub,
+        descr,
+        allboxes: through,
+    })
+}
+
 /// `pyopcode.py PyFrame._load_global` is an ordinary interpreter call.
 /// The legacy opcode lowering carries code/name-index operands instead of
 /// its `varname` STR. Bind those immutable operands to the generated
@@ -13096,14 +13119,13 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
         None => (funcptr, descr, allboxes),
     };
-    let call_descr = descr
+    let ei = descr
         .as_call_descr()
         .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
             pc: op.pc,
             descr_index,
-        })?;
-    let descr_key = descr.index();
-    let ei = call_descr.get_extra_info();
+        })?
+        .get_extra_info();
     // `do_residual_or_indirect_call` (`pyjitpl.py`) before `do_residual_call`.
     if !skip_indirect
         && let Some(outcome) = try_do_residual_or_indirect_call(
@@ -13121,6 +13143,27 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     {
         return Ok(outcome);
     }
+
+    // `descr.py CallDescr.create_call_stub`: `do_residual_call` runs the
+    // stub of the funcptr's type, not the raw pointer. A substituted funcptr
+    // is a word function already, called with its own descr.
+    let through_stub = if skip_indirect {
+        None
+    } else {
+        fn_ptr_stub_subst(ctx, descr_index, funcptr, &allboxes)
+    };
+    let (funcptr, descr, allboxes) = match through_stub {
+        Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
+        None => (funcptr, descr, allboxes),
+    };
+    let call_descr = descr
+        .as_call_descr()
+        .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
+            pc: op.pc,
+            descr_index,
+        })?;
+    let descr_key = descr.index();
+    let ei = call_descr.get_extra_info();
 
     // pyjitpl.py forces-branch sub-case: when the descr's
     // `call_release_gil_target` is a non-NULL `(realfuncaddr, saveerr)`
@@ -13330,7 +13373,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 pc: op.pc,
                 descr_index,
             })?;
-    let descr_key = descr.index();
     // Copy the recognition tag out of the descr borrow now: the DELETE_ATTR
     // fold gate below runs after the StoreAttr arm's `descr = specialized_
     // descr` reassignment, which the live `original_call_descr` borrow would
@@ -14574,6 +14616,21 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         return Ok(outcome);
     }
 
+    // `descr.py CallDescr.create_call_stub`: `do_residual_call` runs the
+    // stub of the funcptr's type, not the raw pointer.
+    let (funcptr, descr, allboxes) = match fn_ptr_stub_subst(ctx, descr_index, funcptr, &allboxes) {
+        Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
+        None => (funcptr, descr, allboxes),
+    };
+    let call_descr = descr
+        .as_call_descr()
+        .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
+            pc: op.pc,
+            descr_index,
+        })?;
+    let descr_key = descr.index();
+    let ei = call_descr.get_extra_info();
+
     // pyjitpl.py forces-branch sub-case: route release-gil through
     // `direct_call_release_gil`.  Mirrors `dispatch_residual_call_iRd_kind`.
     // pyjitpl.py forces-branch sub-case, ahead of the release-gil one:
@@ -14749,7 +14806,6 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
             pc: op.pc,
             descr_index,
         })?;
-    let descr_key = descr.index();
     // Void shape `_irf_v/iIRFd` (`pyjitpl.py opimpl_residual_call_irf_v =
     // _opimpl_residual_call3`) has no `>X` dst byte; see
     // `dispatch_residual_call_iRd_kind` for the void operand-layout note.
@@ -14800,6 +14856,21 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     )? {
         return Ok(outcome);
     }
+
+    // `descr.py CallDescr.create_call_stub`: `do_residual_call` runs the
+    // stub of the funcptr's type, not the raw pointer.
+    let (funcptr, descr, allboxes) = match fn_ptr_stub_subst(ctx, descr_index, funcptr, &allboxes) {
+        Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
+        None => (funcptr, descr, allboxes),
+    };
+    let call_descr = descr
+        .as_call_descr()
+        .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
+            pc: op.pc,
+            descr_index,
+        })?;
+    let descr_key = descr.index();
+    let ei = call_descr.get_extra_info();
 
     // pyjitpl.py forces-branch sub-case, ahead of the release-gil one:
     //     if effectinfo.oopspecindex == effectinfo.OS_LIBFFI_CALL:

@@ -959,12 +959,14 @@ pub(crate) fn remap_op_kind(
             args,
             graphs,
             family_key,
+            signature,
             result_ty,
         } => OpKind::IndirectCall {
             funcptr: remap_var(funcptr),
             args: args.iter().map(&remap_var).collect(),
             graphs: graphs.clone(),
             family_key: family_key.clone(),
+            signature: signature.clone(),
             result_ty: result_ty.clone(),
         },
         OpKind::RecordQuasiImmutField {

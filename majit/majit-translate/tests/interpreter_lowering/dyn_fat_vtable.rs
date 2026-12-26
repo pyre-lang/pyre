@@ -751,6 +751,7 @@ fn transform_indirect_vtable_residual_graph(
             args,
             graphs: Some(family),
             family_key: None,
+            signature: None,
             result_ty: ValueType::Ref(None),
         },
     });
