@@ -6448,6 +6448,47 @@ fn llmodel_alloc(type_id: u32, size: usize) -> i64 {
     ptr as i64
 }
 
+/// Byte offset of `chars` in the low-level STR and UNICODE (`hash`,
+/// `length`, `chars`), as the backends' `bh_strsetitem` use it.
+const LOWLEVEL_STRING_CHARS_OFFSET: usize = 2 * std::mem::size_of::<usize>();
+
+/// `gc_ll_descr.gc_malloc_str` / `gc_malloc_unicode`: a varsize birth of the
+/// published low-level string type with `length` stamped at
+/// `BUILTIN_STRING_LEN_OFFSET`. A GC that owns the heap needs the type id;
+/// without one the zeroed raw block of `llmodel_alloc` is the string.
+/// gc.py `malloc_array` returns null when
+/// `ovfcheck(basesize + ovfcheck(itemsize * num_elem))` overflows.
+fn llmodel_alloc_lowlevel_string(
+    type_id: u32,
+    base_size: usize,
+    item_size: usize,
+    length: usize,
+) -> i64 {
+    assert!(
+        type_id != 0 || !majit_gc::gc_allocator_installed(),
+        "llmodel bh_newstr/bh_newunicode: the low-level string type is unpublished"
+    );
+    let Some(size) = item_size
+        .checked_mul(length)
+        .and_then(|items| base_size.checked_add(items))
+    else {
+        return 0;
+    };
+    let ptr = llmodel_alloc(type_id, size);
+    if ptr != 0 {
+        unsafe {
+            majit_backend::llmodel::write_int_at_mem(
+                ptr as usize,
+                majit_backend::BUILTIN_STRING_LEN_OFFSET,
+                std::mem::size_of::<usize>(),
+                length as i64,
+                false,
+            );
+        }
+    }
+    ptr
+}
+
 /// descr.py `unpack_interiorfielddescr`: `(ofs, itemsize, fieldsize)`
 /// with `ofs = arraydescr.basesize + fielddescr.offset`. The store then
 /// adds `itemindex * itemsize` (`llmodel.py bh_setinteriorfield_gc_*`).
@@ -6513,6 +6554,89 @@ impl BlackholeAllocator for LlmodelBlackholeAllocator {
     fn bh_new_array_clear(&self, length: usize, arraydescr: &majit_ir::DescrRef) -> i64 {
         self.bh_new_array(length, arraydescr)
     }
+
+    /// `llmodel.py bh_newstr` → `gc_ll_descr.gc_malloc_str(length)`.
+    fn bh_newstr(&self, length: usize) -> i64 {
+        llmodel_alloc_lowlevel_string(
+            majit_gc::lowlevel_str_type_id(),
+            majit_backend::BUILTIN_STR_TOKEN_BASE_SIZE,
+            1,
+            length,
+        )
+    }
+
+    /// `llmodel.py bh_strsetitem`: `s.chars[index] = chr(newvalue)`.
+    fn bh_strsetitem(&self, string: i64, index: usize, char: i64) {
+        let char = majit_backend::checked_str_char(char);
+        unsafe {
+            majit_backend::llmodel::write_int_at_mem(
+                string as usize,
+                LOWLEVEL_STRING_CHARS_OFFSET + index,
+                1,
+                i64::from(char),
+                false,
+            );
+        }
+    }
+
+    /// `llmodel.py bh_newunicode` → `gc_ll_descr.gc_malloc_unicode(length)`.
+    fn bh_newunicode(&self, length: usize) -> i64 {
+        llmodel_alloc_lowlevel_string(
+            majit_gc::lowlevel_unicode_type_id(),
+            LOWLEVEL_STRING_CHARS_OFFSET,
+            4,
+            length,
+        )
+    }
+
+    /// `llmodel.py bh_unicodesetitem`: `u.chars[index] = unichr(newvalue)`.
+    fn bh_unicodesetitem(&self, string: i64, index: usize, char: i64) {
+        let char = majit_backend::checked_unicode_char(char);
+        unsafe {
+            majit_backend::llmodel::write_int_at_mem(
+                string as usize,
+                LOWLEVEL_STRING_CHARS_OFFSET + 4 * index,
+                4,
+                i64::from(char),
+                false,
+            );
+        }
+    }
+
+    /// `llmodel.py bh_raw_store_i`: `ofs, size, sign =
+    /// unpack_arraydescr_size(descr)`, `assert ofs == 0`, then
+    /// `write_int_at_mem(addr, offset, size, newvalue)`.
+    fn bh_raw_store_i(&self, buffer: i64, offset: i64, value: i64, descr: &majit_ir::DescrRef) {
+        let ad = descr
+            .as_array_descr()
+            .expect("llmodel.py bh_raw_store_i requires an ArrayDescr");
+        assert_eq!(
+            ad.base_size(),
+            0,
+            "bh_raw_store_i requires a lengthless raw array"
+        );
+        unsafe {
+            majit_backend::llmodel::write_int_at_mem(
+                buffer as usize,
+                offset as usize,
+                ad.item_size(),
+                value,
+                false,
+            );
+        }
+    }
+
+    /// `llmodel.py bh_raw_store_f`: `write_float_at_mem(addr, offset, newvalue)`.
+    fn bh_raw_store_f(&self, buffer: i64, offset: i64, value: i64, _descr: &majit_ir::DescrRef) {
+        unsafe {
+            majit_backend::llmodel::write_float_at_mem(
+                buffer as usize,
+                offset as usize,
+                f64::from_bits(value as u64),
+            );
+        }
+    }
+
     fn bh_setfield_gc_i(&self, struct_ptr: i64, value: i64, descr_info: &majit_ir::FieldDescrInfo) {
         if struct_ptr == 0 {
             return;
@@ -6765,6 +6889,66 @@ mod llmodel_interiorfield_tests {
             );
             assert_eq!((base.wrapping_add(32) as *const f64).read_unaligned(), 1.5);
         }
+    }
+
+    /// `llmodel.py bh_newstr` / `bh_strsetitem` and the unicode pair build a
+    /// real low-level string: `length` stamped, `chars` written.
+    #[test]
+    fn llmodel_allocator_builds_lowlevel_strings() {
+        let _test_gil = crate::test_gil();
+        let allocator = LlmodelBlackholeAllocator;
+        let word = std::mem::size_of::<usize>();
+        let s = allocator.bh_newstr(3);
+        assert_ne!(s, 0);
+        for (i, c) in b"abc".iter().enumerate() {
+            allocator.bh_strsetitem(s, i, i64::from(*c));
+        }
+        let u = allocator.bh_newunicode(2);
+        assert_ne!(u, 0);
+        allocator.bh_unicodesetitem(u, 0, 0x3b1);
+        allocator.bh_unicodesetitem(u, 1, 0x1f600);
+        unsafe {
+            let s = s as usize;
+            assert_eq!(((s + word) as *const usize).read_unaligned(), 3);
+            let chars = std::slice::from_raw_parts((s + 2 * word) as *const u8, 3);
+            assert_eq!(chars, b"abc");
+            let u = u as usize;
+            assert_eq!(((u + word) as *const usize).read_unaligned(), 2);
+            assert_eq!(((u + 2 * word) as *const u32).read_unaligned(), 0x3b1);
+            assert_eq!(((u + 2 * word + 4) as *const u32).read_unaligned(), 0x1f600);
+        }
+        // gc.py `malloc_array`: an overflowing total size is a null result.
+        assert_eq!(allocator.bh_newunicode(usize::MAX / 2), 0);
+        assert_eq!(allocator.bh_newstr(usize::MAX), 0);
+    }
+
+    /// `llmodel.py bh_raw_store_i` stores `itemsize` bytes and
+    /// `bh_raw_store_f` a double, at `offset` into the raw buffer.
+    #[test]
+    fn llmodel_allocator_raw_store_writes_buffer() {
+        let allocator = LlmodelBlackholeAllocator;
+        let mut buffer = [0u8; 16];
+        let base = buffer.as_mut_ptr() as i64;
+        let i32_descr: majit_ir::DescrRef = Arc::new(majit_ir::descr::SimpleArrayDescr::new(
+            0,
+            0,
+            4,
+            0,
+            majit_ir::Type::Int,
+        ));
+        let f64_descr: majit_ir::DescrRef = Arc::new(majit_ir::descr::SimpleArrayDescr::new(
+            1,
+            0,
+            8,
+            0,
+            majit_ir::Type::Float,
+        ));
+        allocator.bh_raw_store_i(base, 2, 0x0102_0304, &i32_descr);
+        allocator.bh_raw_store_f(base, 8, 2.5f64.to_bits() as i64, &f64_descr);
+        assert_eq!(&buffer[2..6], &0x0102_0304i32.to_ne_bytes());
+        assert_eq!(&buffer[..2], &[0, 0]);
+        assert_eq!(&buffer[6..8], &[0, 0]);
+        assert_eq!(&buffer[8..16], &2.5f64.to_ne_bytes());
     }
 }
 
