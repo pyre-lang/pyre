@@ -24272,6 +24272,7 @@ mod tests {
     /// Instance path must call through the live SizeDescr, not a minted copy.
     #[test]
     fn materialize_virtual_instance_uses_the_live_descr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         let _ = driver_pair();
         // `w_class_obj_for_vtable` reads the vtable as a `PyType` once any test
@@ -24302,6 +24303,7 @@ mod tests {
     /// resume.py VStructInfo.allocate uses self.typedescr.
     #[test]
     fn materialize_virtual_struct_uses_the_live_typedescr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         let _ = driver_pair();
         let (descr, used) = live_size_descr(24, 0);
@@ -24391,6 +24393,7 @@ mod tests {
     /// resume.py VArrayInfoClear.allocate uses self.arraydescr.
     #[test]
     fn materialize_virtual_array_uses_the_live_arraydescr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         let _ = driver_pair();
         let (descr, used) = live_array_descr();
@@ -24414,6 +24417,7 @@ mod tests {
     /// resume.py VArrayStructInfo.allocate uses self.arraydescr.
     #[test]
     fn materialize_virtual_arraystruct_uses_the_live_arraydescr() {
+        let _test_gil = crate::TestGilGuard::acquire();
         init_gc_subsystem();
         let _ = driver_pair();
         let (descr, used) = live_array_descr();

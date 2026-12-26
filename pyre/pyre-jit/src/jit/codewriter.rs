@@ -21420,6 +21420,7 @@ mod tests {
 
     #[test]
     fn inline_landing_call_metadata_describes_its_paused_stack() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let cases = [
             (
@@ -21845,6 +21846,7 @@ mod tests {
 
     #[test]
     fn for_iter_uncovered_mismatch_runs_operation_error_preamble_after_match() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         let code = first_nested_function_code(
             "def f(it):\n    for _ in it:\n        pass\n    return 0\n",
@@ -22112,6 +22114,7 @@ mod tests {
 
     #[test]
     fn uncovered_explicit_raise_runs_handle_operation_error() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pyopcode.py handle_bytecode` `except OperationError`: RAISE_VARARGS
         // with an empty `co_exceptiontable` still runs `handle_operation_error`
         // (`attach_tb=True`) then `Raise.nomoreblocks`.
@@ -23752,6 +23755,7 @@ mod tests {
 
     #[test]
     fn drain_unfinished_graphs_stamps_payload_w_code_from_get_jitcode() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The queue holds only `CodeObject*`. The wrapper travels as
         // `get_jitcode`'s argument onto `skeleton.w_code` at enqueue;
         // the drain refill copies that stamp onto the populated payload.
@@ -23780,6 +23784,7 @@ mod tests {
 
     #[test]
     fn get_jitcode_skeleton_w_code_is_forwarded_by_root_walk_before_install() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `install_jitcodes` rejects skeletons, so a `get_jitcode` stamp
         // lives only on `CallControl.jitcodes` until the drain. The jitcode
         // root walk must forward that slot without waiting for sd.jitcodes.
@@ -24079,6 +24084,7 @@ mod tests {
 
     #[test]
     fn portal_dense_jit_merge_point_live_precedes_promote_guards() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Generator bodies use the dispatch loop (`interp_jit.py
         // PyFrame.dispatch`), so there is one loop-head `jit_merge_point`.
         let code = first_nested_function_code(
@@ -26622,6 +26628,7 @@ def f(x):
 
     #[test]
     fn operation_error_preamble_assembled_calls_keep_live_catch_adjacency() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let code = first_nested_function_code(
             "def f(x):\n    try:\n        return 10 // x\n    except Exception:\n        return 0\n",
         );
@@ -26951,6 +26958,7 @@ def f(x):
 
     #[test]
     fn f4_lowered_opcodes_compile_without_abort_permanent() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Helper to recursively collect a CodeObject and all nested CodeObjects
         // from its constants table.
         fn collect_codes(code: &CodeObject, out: &mut Vec<CodeObject>) {
