@@ -89,6 +89,7 @@ getrandom = { workspace = true }
 indexmap = { workspace = true }
 paste = { workspace = true }
 parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # Remaining Windows FFI host_env does not wrap 1:1 (WinSock types).
 # `not(host_env)` SEH still reads Foundation exception codes.

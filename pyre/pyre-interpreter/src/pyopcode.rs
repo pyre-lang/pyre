@@ -405,6 +405,28 @@ pub fn decode_instruction_forward(
     }
 }
 
+/// The pc of the instruction the dispatch loop runs next when an opcode falls
+/// through to `pc`: `pc` past the inline cache units of the opcode before it.
+///
+/// `last_instr + 1` names the first cache unit of an opcode that has any. An
+/// upstream bytecode has none, so `dispatch_bytecode` runs one iteration per
+/// opcode; running a no-op iteration per cache unit made `LOAD_ATTR` ten.
+/// The loop is bounded by the widest cache region of the instruction set.
+#[inline]
+#[majit_macros::unroll_safe]
+pub fn dispatch_pc_past_caches(code: &CodeObject, pc: usize) -> usize {
+    let mut next = pc;
+    while next < code_instructions_len(code)
+        && matches!(
+            instruction_from_code_unit_word(code_unit_at(code, next)),
+            Instruction::Cache
+        )
+    {
+        next += 1;
+    }
+    next
+}
+
 /// Scalar-PC half of [`decode_instruction_forward`] for the JIT dispatch loop.
 /// `usize::MAX` represents the same bytecode-corruption cases as the public decoder.
 #[inline]
@@ -4247,11 +4269,11 @@ fn jump_target_backward(instructions: &[CodeUnit], next_instr: usize, delta: usi
 /// region covers it.
 ///
 /// The backward mirror of [`skip_caches`].  pyre materializes each cache word
-/// as an `Instruction::Cache` unit and dispatches it as a no-op, so a frame's
-/// `last_instr` can name one, and `next_instr() = last_instr + 1` steps into
-/// the region rather than over it.  That is sound for dispatch and for every
-/// resume coordinate, and it is exactly what a Python-visible offset must not
-/// be: `f_lasti` names an instruction (`_PyInterpreterFrame_LASTI` is derived
+/// as an `Instruction::Cache` unit, and `next_instr() = last_instr + 1` steps
+/// into the region rather than over it (the dispatch loop skips the rest with
+/// [`dispatch_pc_past_caches`]), so a resume coordinate can name one.  That is
+/// exactly what a Python-visible offset must not be:
+/// `f_lasti` names an instruction (`_PyInterpreterFrame_LASTI` is derived
 /// from `instr_ptr`, which `TARGET(CALL)` sets before advancing over the
 /// caches), and `frame.f_lineno = N` indexes `mark_stacks`, whose cache
 /// entries keep `MARK_UNINITIALIZED`.
@@ -4289,7 +4311,7 @@ mod tests {
     use super::{
         decode_instruction_at, decode_instruction_for_dispatch, decode_instruction_forward,
         decode_instruction_forward_dispatch, decode_instruction_forward_packed,
-        decode_instruction_forward_pc,
+        decode_instruction_forward_pc, dispatch_pc_past_caches,
     };
     use crate::bytecode::{CodeObject, CodeUnit, CodeUnits, Instruction, OpArgByte};
     use crate::{OpArgState, compile_exec};
@@ -4528,6 +4550,23 @@ mod tests {
         assert_eq!(decode_instruction_forward_packed(&code, 2), expected);
         assert_eq!(decode_instruction_forward_dispatch(&code, 0), (2, expected));
         assert_eq!(decode_instruction_forward_dispatch(&code, 2), (2, expected));
+    }
+
+    #[test]
+    fn dispatch_pc_skips_only_cache_units() {
+        let mut code = compile_exec("x = 1").expect("compile failed");
+        code.instructions = CodeUnits::from([
+            CodeUnit::new(Instruction::Reserved, OpArgByte::new(0)),
+            CodeUnit::new(Instruction::Cache, OpArgByte::new(0)),
+            CodeUnit::new(Instruction::Cache, OpArgByte::new(0x7f)),
+            CodeUnit::new(Instruction::ExtendedArg, OpArgByte::new(1)),
+            CodeUnit::new(Instruction::Reserved, OpArgByte::new(0)),
+            CodeUnit::new(Instruction::Cache, OpArgByte::new(0)),
+        ]);
+        let next: Vec<usize> = (0..=6)
+            .map(|pc| dispatch_pc_past_caches(&code, pc))
+            .collect();
+        assert_eq!(next, [0, 3, 3, 3, 4, 6, 6]);
     }
 
     // A JIT jump/loop-header/resume coordinate points at the real opcode past

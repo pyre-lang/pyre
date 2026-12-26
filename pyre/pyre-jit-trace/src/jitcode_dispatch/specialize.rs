@@ -18781,11 +18781,7 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
     _dst: usize,
     dst_bank: char,
 ) -> Result<Option<OpRef>, DispatchError> {
-    if !ctx.is_authoritative_executor
-        || dst_bank != 'r'
-        || r_args.len() != 1
-        || ctx.fbw_mode.inline_subwalk
-    {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
         return Ok(None);
     }
 

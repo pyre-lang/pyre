@@ -6317,6 +6317,11 @@ fn compile_tuple_hash_bridge_close(
             meta.partial_trace().is_some(),
         )
     };
+    // Collect live reds before a compile takes the tracer
+    // (`compile_loop_body` `self.tracing.take()`), and root them across it.
+    let roots = pyre_object::gc_roots::push_roots();
+    let mut live_args = live_tuple_hash_args(jump_args);
+    let live_base = crate::eval::publish_close_live(&live_args, &roots);
     if has_targets && !has_partial_trace {
         let outcome = {
             let (driver, _) = crate::eval::driver_pair();
@@ -6325,11 +6330,10 @@ fn compile_tuple_hash_bridge_close(
                 .meta_mut()
                 .compile_trace(green_key, &boxes, true)
         };
+        crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
         match outcome {
             majit_metainterp::CompileOutcome::Compiled { .. } => {
-                return Some(finish_tuple_hash_bridge_compiled(live_tuple_hash_args(
-                    jump_args,
-                )));
+                return Some(finish_tuple_hash_bridge_compiled(live_args));
             }
             _ => {
                 let still_tracing = {
@@ -6337,7 +6341,7 @@ fn compile_tuple_hash_bridge_close(
                     driver.is_tracing()
                 };
                 if !still_tracing {
-                    return Some(end_tuple_hash_bridge_drained_compile());
+                    return Some(end_drained_bridge_close(live_args));
                 }
                 // `reached_loop_header`: compile_trace did not raise;
                 // fall through to the `current_merge_points` scan.
@@ -6345,13 +6349,11 @@ fn compile_tuple_hash_bridge_close(
         }
     }
 
-    // Collect live reds before `compile_loop` takes the tracer
-    // (`compile_loop_body` `self.tracing.take()`).
-    let live_args = live_tuple_hash_args(jump_args);
     let outcome = {
         let (driver, _) = crate::eval::driver_pair();
         driver.tracing_session().meta_mut().compile_loop(&boxes)
     };
+    crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
     if majit_metainterp::majit_log_enabled() {
         eprintln!("[tuple.hash] bridge compile_loop outcome={outcome:?} key={green_key}");
     }
@@ -6384,20 +6386,11 @@ fn compile_tuple_hash_bridge_close(
                 None
             } else {
                 // Bridges never mark `JC_TRACING` (`handle_guard_failure`).
-                Some(BridgeResolution::ResumeBlackhole)
+                Some(continue_from_merge_point(live_args))
             }
         }
-        majit_metainterp::CompileOutcome::Aborted => Some(end_tuple_hash_bridge_drained_compile()),
+        majit_metainterp::CompileOutcome::Aborted => Some(end_drained_bridge_close(live_args)),
     }
-}
-
-/// End a jd3 bridge close whose compile already drained History.
-/// `MetaInterp.abort_trace` consumes the `pending_abort_reason` the
-/// compile staged (`pyjitpl.py aborted_tracing(stb.reason)`).
-fn end_tuple_hash_bridge_drained_compile() -> BridgeResolution {
-    let (driver, _) = crate::eval::driver_pair();
-    driver.tracing_session().meta_mut().abort_trace(false);
-    BridgeResolution::ResumeBlackhole
 }
 
 fn finish_tuple_hash_bridge_compiled(live_args: Option<Vec<majit_ir::Value>>) -> BridgeResolution {
@@ -6761,6 +6754,11 @@ fn compile_sortkey_bridge_close(
             meta.partial_trace().is_some(),
         )
     };
+    // Collect live reds before a compile takes the tracer
+    // (`compile_loop_body` `self.tracing.take()`), and root them across it.
+    let roots = pyre_object::gc_roots::push_roots();
+    let mut live_args = live_sortkey_args(jump_args);
+    let live_base = crate::eval::publish_close_live(&live_args, &roots);
     if has_targets && !has_partial_trace {
         let outcome = {
             let (driver, _) = crate::eval::driver_pair();
@@ -6769,9 +6767,10 @@ fn compile_sortkey_bridge_close(
                 .meta_mut()
                 .compile_trace(green_key, &boxes, true)
         };
+        crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
         match outcome {
             majit_metainterp::CompileOutcome::Compiled { .. } => {
-                return Some(finish_sortkey_bridge_compiled(live_sortkey_args(jump_args)));
+                return Some(finish_sortkey_bridge_compiled(live_args));
             }
             _ => {
                 let still_tracing = {
@@ -6779,7 +6778,7 @@ fn compile_sortkey_bridge_close(
                     driver.is_tracing()
                 };
                 if !still_tracing {
-                    return Some(end_sortkey_bridge_drained_compile());
+                    return Some(end_drained_bridge_close(live_args));
                 }
                 // `reached_loop_header`: compile_trace did not raise;
                 // fall through to the `current_merge_points` scan.
@@ -6787,13 +6786,11 @@ fn compile_sortkey_bridge_close(
         }
     }
 
-    // Collect live reds before `compile_loop` takes the tracer
-    // (`compile_loop_body` `self.tracing.take()`).
-    let live_args = live_sortkey_args(jump_args);
     let outcome = {
         let (driver, _) = crate::eval::driver_pair();
         driver.tracing_session().meta_mut().compile_loop(&boxes)
     };
+    crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
     if majit_metainterp::majit_log_enabled() {
         eprintln!("[sortkey] bridge compile_loop outcome={outcome:?} key={green_key}");
     }
@@ -6826,20 +6823,11 @@ fn compile_sortkey_bridge_close(
                 None
             } else {
                 // Bridges never mark `JC_TRACING` (`handle_guard_failure`).
-                Some(BridgeResolution::ResumeBlackhole)
+                Some(continue_from_merge_point(live_args))
             }
         }
-        majit_metainterp::CompileOutcome::Aborted => Some(end_sortkey_bridge_drained_compile()),
+        majit_metainterp::CompileOutcome::Aborted => Some(end_drained_bridge_close(live_args)),
     }
-}
-
-/// End a jd4 bridge close whose compile already drained History.
-/// `MetaInterp.abort_trace` consumes the `pending_abort_reason` the
-/// compile staged (`pyjitpl.py aborted_tracing(stb.reason)`).
-fn end_sortkey_bridge_drained_compile() -> BridgeResolution {
-    let (driver, _) = crate::eval::driver_pair();
-    driver.tracing_session().meta_mut().abort_trace(false);
-    BridgeResolution::ResumeBlackhole
 }
 
 fn finish_sortkey_bridge_compiled(live_args: Option<Vec<majit_ir::Value>>) -> BridgeResolution {
@@ -7181,7 +7169,12 @@ fn compile_bridge_jump(
     jump_args: &[majit_ir::OpRef],
     continue_args: ContinueArgs,
 ) -> BridgeResolution {
-    let (outcome, early_live_args) = {
+    // `live_arg_boxes`, read before a compile takes the tracer and rooted
+    // across it.
+    let roots = pyre_object::gc_roots::push_roots();
+    let mut live_args = continue_live_args(jump_args, continue_args);
+    let live_base = crate::eval::publish_close_live(&live_args, &roots);
+    let outcome = {
         let (driver, _) = crate::eval::driver_pair();
         // recorder → compile edge (`MetaInterp.compile_trace` jumpargs).
         let boxes: Vec<Operand> = {
@@ -7210,40 +7203,57 @@ fn compile_bridge_jump(
             })
         };
         if let Some(target) = jump_into {
-            (
-                driver
-                    .tracing_session()
-                    .meta_mut()
-                    .compile_trace(target, &boxes, true),
-                None,
-            )
+            driver
+                .tracing_session()
+                .meta_mut()
+                .compile_trace(target, &boxes, true)
         } else {
-            // compile_loop takes the trace ctx.
-            let live_args = continue_live_args(jump_args, continue_args);
-            (
-                driver.tracing_session().meta_mut().compile_loop(&boxes),
-                Some(live_args),
-            )
+            driver.tracing_session().meta_mut().compile_loop(&boxes)
         }
     };
+    crate::eval::refresh_close_live(&mut live_args, &roots, live_base);
     match outcome {
         majit_metainterp::CompileOutcome::Compiled { .. } => {
-            // `raise_continue_running_normally(live_arg_boxes, loop_token)`:
-            // read the jump args' concretes before the session is cleared.
-            let live_args =
-                early_live_args.unwrap_or_else(|| continue_live_args(jump_args, continue_args));
+            // `raise_continue_running_normally(live_arg_boxes, loop_token)`.
             let (driver, _) = crate::eval::driver_pair();
             driver.tracing_session().meta_mut().finish_trace_live();
             driver.tracing_session().meta_mut().clear_pending_abort();
             driver.tracing_session().meta_mut().clear_trace_session();
-            match live_args {
-                Some(args) => BridgeResolution::CompiledContinueLive(args),
-                None => BridgeResolution::ResumeBlackhole,
-            }
+            continue_from_merge_point(live_args)
         }
-        _ => {
+        _ if crate::eval::driver_pair().0.is_tracing() => {
             cancel_novable_bridge_walk(majit_metainterp::SwitchToBlackhole::giveup(), continue_args)
         }
+        majit_metainterp::CompileOutcome::Cancelled => continue_from_merge_point(live_args),
+        _ => end_drained_bridge_close(live_args),
+    }
+}
+
+/// End a bridge close whose compile consumed the trace and gave it up.
+/// `MetaInterp.abort_trace` consumes the `pending_abort_reason` the
+/// compile staged (`pyjitpl.py aborted_tracing(stb.reason)`).
+///
+/// The frames `abort_trace` stages for the blackhole stand on the merge point
+/// the portal restarts from, so they are dropped.
+fn end_drained_bridge_close(live_args: Option<Vec<majit_ir::Value>>) -> BridgeResolution {
+    let (driver, _) = crate::eval::driver_pair();
+    driver.tracing_session().meta_mut().abort_trace(false);
+    driver.discard_pending_abort_blackhole();
+    continue_from_merge_point(live_args)
+}
+
+/// Where a bridge walk stopped at `reached_loop_header` goes on.
+///
+/// The walk executed everything up to the merge point, so the portal restarts
+/// from `live_arg_boxes`. `pyjitpl.py run_blackhole_interp_to_cancel_tracing`
+/// answers the same for a cancelled close: the frames it converts stand on
+/// `jit_merge_point`, whose `bhimpl` raises `ContinueRunningNormally` with
+/// those values. Resuming the guard instead would run the walk's residual
+/// calls a second time.
+fn continue_from_merge_point(live_args: Option<Vec<majit_ir::Value>>) -> BridgeResolution {
+    match live_args {
+        Some(args) => BridgeResolution::CompiledContinueLive(args),
+        None => BridgeResolution::ResumeBlackhole,
     }
 }
 
