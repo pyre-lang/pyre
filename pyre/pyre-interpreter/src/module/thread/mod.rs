@@ -154,8 +154,17 @@ static GIL_ENV_DISABLED: OnceLock<bool> = OnceLock::new();
 /// One owner of that decision: [`apply_gil_env`] and `sys.flags.gil` both
 /// read this, so the flag does not re-parse the environment.
 pub fn gil_env_disabled() -> bool {
-    *GIL_ENV_DISABLED
-        .get_or_init(|| std::env::var_os("PYRE_GIL").as_deref() == Some(std::ffi::OsStr::new("0")))
+    *GIL_ENV_DISABLED.get_or_init(|| {
+        #[cfg(not(feature = "sandbox"))]
+        {
+            std::env::var_os("PYRE_GIL").as_deref() == Some(std::ffi::OsStr::new("0"))
+        }
+        // The host env is off-limits under sandbox; the GIL stays on.
+        #[cfg(feature = "sandbox")]
+        {
+            false
+        }
+    })
 }
 
 /// If [`gil_env_disabled`], call [`majit_gc::rgil::disable_gil`] once.

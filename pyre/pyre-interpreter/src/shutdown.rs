@@ -189,6 +189,7 @@ fn release_delivers_no_finalizer(mut value: pyre_object::PyObjectRef) -> bool {
 /// how many of them it collected after. `swept` is the count
 /// [`release_delivers_no_finalizer`] exists to keep near zero; a run where it
 /// tracks `released` is one where the walk is back to a mark-and-sweep per name.
+#[cfg(not(feature = "sandbox"))]
 fn teardown_census(released: usize, swept: usize) {
     if std::env::var_os("PYRE_GC_DIAG").is_none() {
         return;
@@ -371,6 +372,8 @@ fn clear_shutdown_modules(
         let mut dict = unsafe { pyre_object::w_module_get_w_dict(module) };
         clear_shutdown_module_dict(&mut dict, ec_ptr, &mut released_count, &mut swept);
     }
+    // The host env and stderr are off-limits under sandbox.
+    #[cfg(not(feature = "sandbox"))]
     teardown_census(released_count, swept);
     collect_and_run_finalizers(ec_ptr);
 }
