@@ -762,15 +762,17 @@ pub struct OptionalModuleHooks {
     /// table; a core build never installs the hooks, so the rows are
     /// absent there (`flowcontext.py` `FlowContext.find_global`).
     pub publish_static_ref_addrs: fn(&mut Vec<(&'static str, i64)>),
-    /// `Some(calls_python)` when `obj` is a cdata flavor this path handles.
-    pub cffi_finalizer_kind: fn(PyObjectRef) -> Option<bool>,
+    /// `Some(calls_python)` when `obj` is an instance of a `pyre-module` class
+    /// whose `_finalize_` runs from the finalizer queue.
+    pub finalizer_kind: fn(PyObjectRef) -> Option<bool>,
     /// `W_CData.call` receiver whose ctype is a function pointer.
     pub cdata_is_function_pointer: fn(PyObjectRef) -> bool,
     /// `W_CType.size?` watcher. `ptr` is the ctype. `None` without the module.
     pub ctype_size_qmut: fn(
         pyre_object::gc_hook::GCREF,
     ) -> Option<std::sync::Arc<pyre_object::quasiimmut::QuasiImmut>>,
-    pub run_cffi_finalize: fn(PyObjectRef),
+    /// `W_Root._finalize_` of an object `finalizer_kind` answers for.
+    pub run_finalize: fn(PyObjectRef),
     pub close_cffi_fileobj: fn(PyObjectRef),
     pub load_cffi1_module: fn(&str, &std::path::Path, usize) -> Result<PyObjectRef, crate::PyError>,
     pub ctypes_buffer_view:

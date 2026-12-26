@@ -534,6 +534,10 @@ def last_run_peak_rss_mb():
 
 
 
+# How long a timed-out child gets to act on SIGTERM before SIGKILL.
+KILL_GRACE_S = 10
+
+
 def _run_timed_unix(args, timeout_s, env=None, keep_output=False):
     # `os.wait4` rather than `getrusage(RUSAGE_CHILDREN)` around
     # `subprocess.run`: `ru_maxrss` on RUSAGE_CHILDREN is a running maximum
@@ -552,6 +556,7 @@ def _run_timed_unix(args, timeout_s, env=None, keep_output=False):
     import threading
 
     timed_out = False
+    reaped = threading.Event()
 
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         proc = subprocess.Popen(args, stdout=out_f, stderr=err_f, env=env)
@@ -562,11 +567,18 @@ def _run_timed_unix(args, timeout_s, env=None, keep_output=False):
             # ECHILD. os.kill does not reap; the zombie still owns the pid
             # until wait4 collects it, so the signal cannot hit a recycled pid.
             nonlocal timed_out
+            if reaped.is_set():
+                return
             timed_out = True
-            try:
-                os.kill(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            # SIGTERM first: `cpython_tests/run.py` ends its modules on it, and
+            # each module leads a session this process cannot signal as one.
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(proc.pid, sig)
+                except ProcessLookupError:
+                    return
+                if reaped.wait(KILL_GRACE_S):
+                    return
 
         timer = threading.Timer(timeout_s, _kill) if timeout_s else None
         if timer is not None:
@@ -574,8 +586,10 @@ def _run_timed_unix(args, timeout_s, env=None, keep_output=False):
         try:
             _pid, status, usage = os.wait4(proc.pid, 0)
         finally:
+            reaped.set()
             if timer is not None:
                 timer.cancel()
+                timer.join()
         # Popen still believes the child is running; tell it otherwise so its
         # finalizer neither waits nor warns.
         proc.returncode = -(status & 0x7F) if status & 0x7F else (status >> 8)

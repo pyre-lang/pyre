@@ -702,8 +702,7 @@
       "dynasm": "PASS"
     },
     "test.test_kqueue": {
-      "dynasm": "FAIL",
-      "reason": "test_fork needs select's kqueue_tracking_after_fork (open kqueues invalidated in a forked child)"
+      "dynasm": "PASS"
     },
     "test.test_launcher": {
       "dynasm": "SKIP",

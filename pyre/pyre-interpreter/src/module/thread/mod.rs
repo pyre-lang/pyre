@@ -788,9 +788,21 @@ pub(crate) fn current_exceptions() -> PyObjectRef {
     result
 }
 
+/// Forks between the first process and this one.
+static FORK_DEPTH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// A value that differs between a process and the children it forks. An object
+/// whose OS resource does not survive a fork records it when it opens the
+/// resource, and is stale once the two disagree.
+#[majit_macros::dont_look_inside]
+pub fn fork_depth() -> i64 {
+    FORK_DEPTH.load(Ordering::Relaxed)
+}
+
 /// `pypy/module/thread/os_thread.py:reinit_threads`.
 #[cfg(all(unix, feature = "host_env", not(feature = "sandbox")))]
 pub(crate) fn after_fork_child() {
+    FORK_DEPTH.fetch_add(1, Ordering::Relaxed);
     let ident = current_ident();
     // Before anything below, which reaches Python objects and can therefore
     // collect.  The mutex rebuild is already done — `rgil::allocate` hands it

@@ -1775,6 +1775,13 @@ impl TypeDecl {
             })
     }
 
+    /// Whether some emitted target layout records a `repr`. Without one,
+    /// a false [`Self::is_repr_transparent`] says nothing about the type.
+    pub fn has_recorded_repr(&self) -> bool {
+        self.layout_entries()
+            .is_some_and(|entries| entries.iter().any(|entry| entry.value.repr.is_some()))
+    }
+
     /// Whether every emitted target layout records `repr_algo == "C"`
     /// (`rffi.py` `CStruct` / `lltype.Struct`). Missing layout is Rust.
     pub fn is_repr_c(&self) -> bool {

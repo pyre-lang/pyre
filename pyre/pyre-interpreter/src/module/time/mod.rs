@@ -1,6 +1,7 @@
 //! time module — PyPy: pypy/module/time/
 
 pub mod interp_time;
+pub mod timeutils;
 
 use interp_time as t;
 

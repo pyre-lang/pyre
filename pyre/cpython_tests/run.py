@@ -183,6 +183,11 @@ PLATFORM_GATED = {
         lambda p: p in ("darwin", "ios", "tvos", "watchos"),
         "Apple-specific",
     ),
+    # `if not hasattr(select, "kqueue"): raise unittest.SkipTest(...)`
+    "test.test_kqueue": (
+        lambda p: p in ("darwin", "ios", "tvos", "watchos", "dragonfly") or "bsd" in p,
+        "test works only on BSD",
+    ),
     # `if sys.platform[:3] == 'win': raise unittest.SkipTest(...)`
     "test.test_threadsignals": (
         lambda p: p[:3] != "win",
@@ -927,6 +932,62 @@ def build_one_test_extension(binary: Path, name: str, source: Path,
     return ""
 
 
+class LiveModules:
+    """Module processes still running, so an interrupted run can end them.
+
+    Each module but `NEED_TTY` leads its own session, so neither the terminal's
+    Ctrl-C nor a signal sent to this runner reaches it.
+    """
+
+    def __init__(self) -> None:
+        # Re-entrant: a second signal can arrive while the handler of the first
+        # is inside `stop`. Modules start on worker threads only, so a handler
+        # never interrupts the step between a launch and its `add`.
+        self._lock = threading.RLock()
+        self._procs: set[subprocess.Popen] = set()
+        self._stopped = False
+
+    def add(self, proc: "subprocess.Popen") -> None:
+        with self._lock:
+            self._procs.add(proc)
+            stopped = self._stopped
+        if stopped:
+            kill_module(proc)
+
+    def discard(self, proc: "subprocess.Popen") -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            procs = list(self._procs)
+        for proc in procs:
+            kill_module(proc)
+
+
+LIVE_MODULES = LiveModules()
+
+# `libregrtest/worker.py` `NEED_TTY`: a new session has no controlling terminal.
+NEED_TTY = {"test.test_ioctl"}
+
+
+def kill_module(proc: "subprocess.Popen") -> None:
+    """Kill a module together with every process it started."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True)
+        proc.kill()
+        return
+    # `libregrtest/run_workers.py` `WorkerThread._kill`.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        # A `NEED_TTY` module leads no group. For any other one nothing is left
+        # in the group; macOS answers EPERM when it holds only zombies.
+        proc.kill()
+
+
 def reap(proc: "subprocess.Popen") -> None:
     """End a timed-out module and everything it started.
 
@@ -936,15 +997,13 @@ def reap(proc: "subprocess.Popen") -> None:
     same way under CPython as under pyre — measured both ways.  The drain that
     collects the partial output then never sees EOF, so a run that meant to
     record one TIMEOUT stops instead, for as long as the orphans live.
-    `taskkill /T` walks the tree while the child still parents it.
+    `taskkill /T` walks the tree while the child still parents it; on POSIX the
+    module leads a process group that its descendants stay in.
 
     POSIX fills the exception's buffers before raising and needs the child
     reaped and nothing read, which is what `subprocess.run` does there too.
     """
-    if sys.platform == "win32":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                       capture_output=True)
-    proc.kill()
+    kill_module(proc)
     (proc.communicate if sys.platform == "win32" else proc.wait)()
 
 
@@ -1036,7 +1095,9 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
                 cmd, cwd=cwd, env=module_env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
+                start_new_session=sys.platform != "win32" and module not in NEED_TTY,
             ) as proc:
+                LIVE_MODULES.add(proc)
                 try:
                     out, err = proc.communicate(timeout=timeout)
                 except subprocess.TimeoutExpired as expired:
@@ -1052,6 +1113,8 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
                         partial = partial.decode("utf-8", "replace")
                     reap(proc)
                     return "TIMEOUT", f"timeout {timeout}s {last_stderr_line(partial)}"[:300], 0
+                finally:
+                    LIVE_MODULES.discard(proc)
             # The resource the loader ran out of is one this suite spends
             # itself, sixteen modules at a time, so the second launch of the
             # same command usually succeeds.  Nothing is hidden by trying: an
@@ -1503,19 +1566,27 @@ def main() -> int:
         target=watch_still_running, name="still-running", daemon=True,
     )
     watcher.start()
+
+    def interrupted(signum, _frame) -> None:
+        # Before unwinding: the executor's exit waits for the running modules.
+        LIVE_MODULES.stop()
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupted)
     try:
         parallel_modules = [m for m in to_run if m not in SERIAL_MODULES]
         serial_modules = [m for m in to_run if m in SERIAL_MODULES]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futs = {
-                pool.submit(run_tracked, m): m
-                for m in parallel_modules
-            }
-            for fut in concurrent.futures.as_completed(futs):
-                m = futs[fut]
-                record_result(m, fut.result())
-        for m in serial_modules:
-            record_result(m, run_tracked(m))
+        for jobs, modules in ((args.jobs, parallel_modules), (1, serial_modules)):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+                futs = {pool.submit(run_tracked, m): m for m in modules}
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        record_result(futs[fut], fut.result())
+                except BaseException:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
     finally:
         stop_watch.set()
         watcher.join(timeout=2)

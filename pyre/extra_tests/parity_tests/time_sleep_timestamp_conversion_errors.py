@@ -37,6 +37,30 @@ raises(
     match="timestamp out of range for C PyTime_t",
 )
 raises(ValueError, time.sleep, -1, match="sleep length must be non-negative")
+# A float is rounded away from zero, so a tiny negative one stays negative.
+raises(ValueError, time.sleep, -1e-12, match="sleep length must be non-negative")
+
+
+class Index:
+    def __index__(self):
+        return 0
+
+    def __float__(self):
+        raise ZeroDivisionError
+
+
+class Overflowing:
+    def __index__(self):
+        raise OverflowError("replaced")
+
+
+assert time.sleep(Index()) is None
+raises(
+    OverflowError,
+    time.sleep,
+    Overflowing(),
+    match="timestamp out of range for C PyTime_t",
+)
 assert time.sleep(0) is None
 
 print("OK")

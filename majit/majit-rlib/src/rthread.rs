@@ -132,15 +132,9 @@ pub type TLOCKP = *mut RpyOpaqueThreadLock;
 /// by value to the llexternals (`c_thread_releaselock(self._lock)`).
 /// `_lock` is set once at allocation (`Lock._immutable_fields_`), is owned by
 /// this value, and stays valid until `Drop` frees it. Do not write it.
-///
-/// The field is `pub` for the translator only. Charon exports a struct with a
-/// private field as `Opaque` to the other crates, and a by-value store of an
-/// opaque struct (`W_Lock.lock`) is lowered as one word: the address of the
-/// temporary instead of its `_lock`.
 #[majit_macros::jit_immutable_fields("_lock")]
 pub struct ThreadLock {
-    #[doc(hidden)]
-    pub _lock: TLOCKP,
+    _lock: TLOCKP,
 }
 
 // The native primitive is reached only through the raw pointer. `reinit`

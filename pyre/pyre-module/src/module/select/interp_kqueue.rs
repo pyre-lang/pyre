@@ -8,6 +8,8 @@
 #[cfg(all(target_os = "macos", feature = "host_env"))]
 use super::interp_kevent::W_Kevent;
 #[cfg(all(target_os = "macos", feature = "host_env"))]
+use pyre_interpreter::module::time::timeutils::timestamp_w;
+#[cfg(all(target_os = "macos", feature = "host_env"))]
 use pyre_object::PyObjectRef;
 
 /// `interp_kqueue.py` `eci`.
@@ -44,20 +46,12 @@ mod ll {
         save_err = RFFI_SAVE_ERRNO
     );
 
-    /// `interp_kqueue.py fill_timespec`: `int(time_float)` and
-    /// `int(1e9 * (time_float - sec))`.
-    pub(super) fn fill_timespec(secs: f64) -> Result<libc::timespec, pyre_interpreter::PyError> {
-        if !secs.is_finite() || secs > i64::MAX as f64 {
-            return Err(pyre_interpreter::PyError::overflow_error(
-                "timeout is too large",
-            ));
+    /// `interp_kqueue.py fill_timespec`.
+    pub(super) fn fill_timespec(timeout: std::time::Duration) -> libc::timespec {
+        libc::timespec {
+            tv_sec: timeout.as_secs() as _,
+            tv_nsec: timeout.subsec_nanos() as _,
         }
-        let sec = secs as i64;
-        let nsec = ((secs - sec as f64) * 1e9) as i64;
-        Ok(libc::timespec {
-            tv_sec: sec as _,
-            tv_nsec: nsec as _,
-        })
     }
 }
 
@@ -72,6 +66,8 @@ mod ll {
 #[pyre_interpreter::pyre_class("select.kqueue", cpython_mutable)]
 pub struct W_Kqueue {
     kqfd: i32,
+    /// `fork_depth()` of the process that opened `kqfd`.
+    fork_depth: i64,
 }
 
 #[cfg(all(target_os = "macos", feature = "host_env"))]
@@ -80,6 +76,7 @@ impl Default for W_Kqueue {
         W_Kqueue {
             ob: Default::default(),
             kqfd: -1,
+            fork_depth: pyre_interpreter::module::thread::fork_depth(),
         }
     }
 }
@@ -90,22 +87,58 @@ fn kqueue_oserror(errno: i32, what: &str) -> pyre_interpreter::PyError {
     pyre_interpreter::PyError::os_error_with_errno(errno, format!("{what}: {e}"))
 }
 
+#[cfg(all(target_os = "macos", feature = "host_env"))]
+impl W_Kqueue {
+    /// `W_Kqueue.__init__`.
+    fn new(kqfd: i32) -> PyObjectRef {
+        let obj = W_Kqueue::allocate(W_Kqueue {
+            kqfd,
+            ..Default::default()
+        });
+        pyre_interpreter::executioncontext::register_finalizer(obj);
+        obj
+    }
+
+    /// `W_Kqueue._finalize_` — `close`, ignoring errors.
+    pub(crate) fn _finalize_(&mut self) {
+        let _ = kqueue_queue_internal_close(self);
+    }
+
+    /// The open descriptor, or -1.
+    ///
+    /// [3.15-spec] `kqueue_tracking_after_fork` closes every open kqueue in a
+    /// forked child ↔ PyPy `W_Kqueue` keeps `kqfd` — `kqueue.closed` is True in
+    /// the child and `close()` does not raise; evidence: `test_kqueue.py`
+    /// `TestKQueue.test_fork`. The kernel does not pass a kqueue to a child, so
+    /// the number may already name another file there.
+    fn open_fd(&self) -> i32 {
+        if self.fork_depth == pyre_interpreter::module::thread::fork_depth() {
+            self.kqfd
+        } else {
+            -1
+        }
+    }
+}
+
 /// `kqueue_queue_internal_close`: mark `kqfd = -1` first, then close.
-/// Returns the saved errno, or 0. A finalizer swallows this; the
-/// Python `close` method reports it.
+/// Returns the saved errno, or 0, which the Python `close` method reports.
 #[cfg(all(target_os = "macos", feature = "host_env"))]
 fn kqueue_queue_internal_close(self_: &mut W_Kqueue) -> i32 {
-    if self_.kqfd < 0 {
+    let kqfd = self_.open_fd();
+    if kqfd < 0 {
         return 0;
     }
-    let kqfd = self_.kqfd;
     self_.kqfd = -1;
     let rc = unsafe { majit_rlib::_rsocket_rffi::socketclose(kqfd) };
-    if rc < 0 {
+    let errno = if rc < 0 {
         majit_rlib::rposix::get_saved_errno()
     } else {
         0
-    }
+    };
+    pyre_interpreter::executioncontext::may_unregister_rpython_finalizer(
+        self_ as *mut W_Kqueue as PyObjectRef,
+    );
+    errno
 }
 
 #[cfg(all(target_os = "macos", feature = "host_env"))]
@@ -126,28 +159,30 @@ impl W_Kqueue {
         if let Err(errno) = majit_rlib::rposix::set_inheritable(kqfd, false) {
             return Err(kqueue_oserror(errno, "kqueue"));
         }
-        Ok(W_Kqueue::allocate(W_Kqueue {
-            kqfd,
-            ..Default::default()
-        }))
+        Ok(W_Kqueue::new(kqfd))
     }
 
     /// `interp_kqueue.py descr_fromfd` — wraps an existing fd.
+    ///
+    /// [3.15-spec] `select_kqueue_fromfd_impl` takes a C int ↔ PyPy
+    /// `unwrap_spec(fd=int)` keeps the machine word — `fromfd(2**32 + 7)`
+    /// raises OverflowError, and an object is read through `__index__`, not
+    /// `__int__`; evidence: v3.15.0 `Modules/selectmodule.c`
+    /// `select.kqueue.fromfd` declares `fd: int`, converted by `PyLong_AsInt`;
+    /// 3.15.2t raises, PyPy 8.0.0 returns a kqueue whose `fileno()` is the
+    /// wide value.
     #[classmethod]
-    fn fromfd(_cls: PyObjectRef, fd: i64) -> PyObjectRef {
-        W_Kqueue::allocate(W_Kqueue {
-            kqfd: fd as i32,
-            ..Default::default()
-        })
+    fn fromfd(_cls: PyObjectRef, fd: PyIndexCInt) -> PyObjectRef {
+        W_Kqueue::new(fd)
     }
 
     #[getter]
     fn closed(&self) -> bool {
-        self.kqfd < 0
+        self.open_fd() < 0
     }
 
     fn fileno(&self) -> Result<i64, pyre_interpreter::PyError> {
-        if self.kqfd < 0 {
+        if self.open_fd() < 0 {
             return Err(pyre_interpreter::PyError::value_error(
                 "I/O operation on closed kqueue fd",
             ));
@@ -170,13 +205,25 @@ impl W_Kqueue {
     /// `interp_kqueue.py descr_control` — apply `changelist` (a list
     /// of kevents or None) and collect up to `max_events` triggered
     /// events.  `timeout` is in seconds (float) or None to block.
+    ///
+    /// [3.15-spec] `select_kqueue_control_impl` takes `maxevents` as a C int
+    /// and converts the timeout before it iterates the changelist ↔ PyPy
+    /// `descr_control` takes a machine word and lists the changelist first —
+    /// `control(None, 2**40, 0)` raises OverflowError, and a bad timeout wins
+    /// over a changelist that is not iterable; evidence: v3.15.0
+    /// `Modules/selectmodule.c` `select.kqueue.control` declares
+    /// `maxevents: int`, and `select_kqueue_control_impl` calls
+    /// `_PyTime_FromSecondsObject` before `PySequence_Fast`. 3.15.2t calls the
+    /// timeout's `__float__` before the changelist's `__iter__`, PyPy 8.0.0
+    /// after it. The argument error messages are the ones of that function,
+    /// and `timestamp_w` is the timeout's whole conversion.
     fn control(
         &mut self,
-        w_changelist: PyObjectRef,
-        max_events: i64,
+        mut w_changelist: PyObjectRef,
+        max_events: PyIndexCInt,
         #[default(pyre_object::w_none())] mut w_timeout: PyObjectRef,
     ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-        if self.kqfd < 0 {
+        if self.open_fd() < 0 {
             return Err(pyre_interpreter::PyError::value_error(
                 "I/O operation on closed kqueue fd",
             ));
@@ -187,15 +234,51 @@ impl W_Kqueue {
             )));
         }
 
+        let timeout_is_none = unsafe { pyre_object::is_none(w_timeout) };
+        let timeout: Option<std::time::Duration> = if timeout_is_none {
+            None
+        } else {
+            let nanos = match pyre_object::with_roots!(w_changelist, w_timeout => timestamp_w(w_timeout))
+            {
+                Ok(nanos) => nanos,
+                Err(err) if err.kind == pyre_interpreter::PyErrorKind::TypeError => {
+                    let name = match pyre_interpreter::typedef::r#type(w_timeout) {
+                        Some(tp) => unsafe {
+                            pyre_interpreter::baseobjspace::type_fully_qualified_name(tp.as_ptr())
+                        },
+                        None => rustpython_wtf8::Wtf8Buf::from("object"),
+                    };
+                    return Err(pyre_interpreter::PyError::type_error(format!(
+                        "timeout must be a real number or None, not {name}"
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if nanos < 0 {
+                return Err(pyre_interpreter::PyError::value_error(
+                    "timeout must be positive or None",
+                ));
+            }
+            Some(std::time::Duration::from_nanos(nanos as u64))
+        };
+
         let changelist_is_none = unsafe { pyre_object::is_none(w_changelist) };
         let mut changelist: Vec<libc::kevent> = Vec::new();
         if !changelist_is_none {
             // `descr_control` — `space.listview` accepts any iterable.
-            let items = pyre_object::with_roots!(w_timeout => pyre_interpreter::baseobjspace::unpackiterable(w_changelist, -1))?;
+            let w_iter = match pyre_interpreter::baseobjspace::iter(w_changelist) {
+                Err(err) if err.kind == pyre_interpreter::PyErrorKind::TypeError => {
+                    return Err(pyre_interpreter::PyError::type_error(
+                        "changelist is not iterable",
+                    ));
+                }
+                w_iter => w_iter?,
+            };
+            let items = pyre_interpreter::baseobjspace::unpackiterable(w_iter, -1)?;
             for item in items {
                 let ev = W_Kevent::from_obj(item).ok_or_else(|| {
                     pyre_interpreter::PyError::type_error(
-                        "arg 1 must be a sequence of kevent objects",
+                        "changelist must be an iterable of select.kevent objects",
                     )
                 })?;
                 changelist.push(libc::kevent {
@@ -209,39 +292,10 @@ impl W_Kqueue {
             }
         }
 
-        let timeout_is_none = unsafe { pyre_object::is_none(w_timeout) };
-        // `(timespec, deadline)`. `None` is a null timeout pointer. The
-        // timespec stays in this local so each pass can point at it, and an
-        // EINTR retry overwrites the same slot before the next call.
-        let mut timed: Option<(libc::timespec, std::time::Instant)> = if timeout_is_none {
-            None
-        } else {
-            // `descr_control` — `space.float_w` honours `__float__`.
-            let secs = pyre_interpreter::baseobjspace::float_w(w_timeout)?;
-            if secs < 0.0 {
-                return Err(pyre_interpreter::PyError::value_error(format!(
-                    "Timeout must be None or >= 0, got {secs}"
-                )));
-            }
-            let ts = ll::fill_timespec(secs)?;
-            let deadline = std::time::Duration::try_from_secs_f64(secs)
-                .ok()
-                .and_then(|d| std::time::Instant::now().checked_add(d))
-                .ok_or_else(|| pyre_interpreter::PyError::overflow_error("timeout is too large"))?;
-            Some((ts, deadline))
-        };
-
-        let mut eventlist = vec![
-            libc::kevent {
-                ident: 0,
-                filter: 0,
-                flags: 0,
-                fflags: 0,
-                data: 0,
-                udata: core::ptr::null_mut(),
-            };
-            max_events as usize
-        ];
+        let mut eventlist: Vec<libc::kevent> = Vec::new();
+        eventlist
+            .try_reserve_exact(max_events as usize)
+            .map_err(|_| pyre_interpreter::PyError::memory_error(""))?;
         // `None` passes a null changelist. A present list passes its pointer
         // even when the list is empty (`nchanges == 0`).
         let pchangelist: *const libc::kevent = if changelist_is_none {
@@ -251,6 +305,18 @@ impl W_Kqueue {
         };
         let nchanges = changelist.len() as i32;
 
+        // `(timespec, deadline)`. `None` is a null timeout pointer. The
+        // timespec stays in this local so each pass can point at it, and an
+        // EINTR retry overwrites the same slot before the next call. The
+        // deadline counts from here, after the changelist has been iterated.
+        let mut timed: Option<(libc::timespec, std::time::Instant)> = match timeout {
+            None => None,
+            Some(timeout) => Some((
+                ll::fill_timespec(timeout),
+                std::time::Instant::now() + timeout,
+            )),
+        };
+
         let nfds = loop {
             let ptimeout: *const libc::timespec = match timed.as_ref() {
                 Some((ts, _)) => ts,
@@ -258,11 +324,11 @@ impl W_Kqueue {
             };
             let n = unsafe {
                 ll::syscall_kevent(
-                    self.kqfd,
+                    self.open_fd(),
                     pchangelist,
                     nchanges,
                     eventlist.as_mut_ptr(),
-                    max_events as i32,
+                    max_events,
                     ptimeout,
                 )
             };
@@ -273,13 +339,8 @@ impl W_Kqueue {
             if errno == libc::EINTR {
                 pyre_interpreter::module::signal::interp_signal::checksignals_now()?;
                 if let Some((ts, dl)) = timed.as_mut() {
-                    let now = std::time::Instant::now();
-                    let remaining = if now >= *dl {
-                        0.0
-                    } else {
-                        (*dl - now).as_secs_f64()
-                    };
-                    *ts = ll::fill_timespec(remaining)?;
+                    *ts =
+                        ll::fill_timespec(dl.saturating_duration_since(std::time::Instant::now()));
                 }
                 continue;
             }
@@ -289,7 +350,9 @@ impl W_Kqueue {
         // Each `allocate` can move the previous kevent. Pin as they are
         // minted; `w_list_new` reads the live slots back.
         let mut result = pyre_object::gc_roots::RootedItems::new();
-        for evt in eventlist.iter().take(nfds as usize) {
+        // SAFETY: the kernel filled the first `nfds <= max_events` entries.
+        unsafe { eventlist.set_len(nfds as usize) };
+        for evt in eventlist.iter() {
             result.push(W_Kevent::allocate(W_Kevent {
                 ident: evt.ident as u64,
                 filter: evt.filter,
@@ -302,6 +365,20 @@ impl W_Kqueue {
         }
         Ok(pyre_object::w_list_new(result.take()))
     }
+}
+
+/// The GC types this module owns, in `build_gc` registration order.
+#[cfg(all(target_os = "macos", feature = "host_env"))]
+pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType>) {
+    use pyre_interpreter::importing::{ModuleGcLayout, ModuleGcType};
+    use pyre_object::lltype::PyreClassPyTypeOf;
+    // `W_Kqueue.typedef.acceptable_as_base_class = False`: no mapdict prefix
+    // and no inline GC edge beyond the header's `w_class`.
+    types.push(ModuleGcType {
+        descriptor: <W_Kqueue as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::Object,
+        destructor: None,
+    });
 }
 
 #[cfg(all(test, target_os = "macos", feature = "host_env"))]
