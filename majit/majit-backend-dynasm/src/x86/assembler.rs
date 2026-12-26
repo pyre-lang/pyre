@@ -2194,6 +2194,10 @@ pub struct Assembler386<'a> {
     /// machine-code buffer* (i.e. pre-`rawstart`); `patch_stack_checks`
     /// adds `rawstart` to obtain the absolute address.
     frame_depth_to_patch: Vec<usize>,
+    /// Starting buffer offset for the current `assemble_loop` / `assemble_bridge`.
+    assemble_entry_offset: usize,
+    /// Per-op byte offsets relative to `assemble_entry_offset` (`asminfo.ops_offset`).
+    ops_offset: Vec<i64>,
     /// `Assembler386.pending_slowpaths`, created empty in `setup`.
     /// `flush_pending_slowpaths` is the first act of
     /// `write_pending_failure_recoveries`: a slow-path body may append a
@@ -2353,6 +2357,8 @@ pub struct CompiledCode {
     /// `MachineDataBlockWrapper.done`: the ranges that hold `ConstFloatLoc`
     /// bytes. They stay mapped for as long as this code does.
     pub data_blocks: Vec<AsmMemoryBlock>,
+    /// Per-op byte offsets relative to `entry_offset` (`asminfo.ops_offset`).
+    pub ops_offset: Vec<i64>,
 }
 
 impl CompiledCode {
@@ -2454,6 +2460,8 @@ impl<'a> Assembler386<'a> {
             pending_force_cell: None,
             cpu_handle,
             frame_depth_to_patch: Vec::new(),
+            assemble_entry_offset: 0,
+            ops_offset: Vec::new(),
             pending_slowpaths: Vec::new(),
             pending_memoryerror_trampoline: None,
             jump_target_frame_depth: 0,
@@ -3321,6 +3329,8 @@ impl<'a> Assembler386<'a> {
         dynasm!(self.mc ; =>entry_label);
         self.self_entry_label = Some(entry_label);
         let entry = self.mc.offset();
+        self.assemble_entry_offset = entry.0;
+        self.ops_offset = vec![0; self.operations.len()];
         // `regalloc.py prepare_loop`: 64-bit `redirect_call_assembler` writes
         // at most 13 bytes at `_ll_function_addr`. The first label must sit
         // past them.
@@ -3384,6 +3394,7 @@ impl<'a> Assembler386<'a> {
             frame_depth: self.frame_depth,
             invalidate_positions,
             data_blocks,
+            ops_offset: std::mem::take(&mut self.ops_offset),
         })
     }
 
@@ -3470,6 +3481,8 @@ impl<'a> Assembler386<'a> {
         // `regalloc.py prepare_bridge`: `min_bytes_before_label = 0`.
         self.min_bytes_before_label = 0;
         let entry = self.mc.offset();
+        self.assemble_entry_offset = entry.0;
+        self.ops_offset = vec![0; self.operations.len()];
         self._assemble(false)?;
         // As in `assemble_loop`: before any address is published.
         self.fail_descrs.seal()?;
@@ -3535,6 +3548,7 @@ impl<'a> Assembler386<'a> {
             frame_depth: self.frame_depth,
             invalidate_positions,
             data_blocks,
+            ops_offset: std::mem::take(&mut self.ops_offset),
         })
     }
 
@@ -8942,6 +8956,16 @@ impl<'a> crate::jump::RegallocMoves for Assembler386<'a> {
 /// op's emitter through these while its register managers still hold the
 /// state of that op.
 impl RegAllocAssembler for Assembler386<'_> {
+    fn mark_op_offset(&mut self, op_index: usize) {
+        if let Some(slot) = self.ops_offset.get_mut(op_index) {
+            *slot = self
+                .mc
+                .offset()
+                .0
+                .saturating_sub(self.assemble_entry_offset) as i64;
+        }
+    }
+
     fn regalloc_perform(
         &mut self,
         regalloc: &RegAlloc<'_>,

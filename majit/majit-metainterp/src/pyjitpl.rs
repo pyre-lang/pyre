@@ -3159,13 +3159,20 @@ pub struct JitHookDebugInfo {
 
 /// `rpython/rlib/jit.py` `JitHookInterface`.
 pub trait JitHookInterface: Send + Sync {
+    /// Upstream `JitHookInterface.are_hooks_enabled` defaults to `True`.
     fn are_hooks_enabled(&self) -> bool {
-        false
+        true
     }
     fn wants_compile_ops(&self) -> bool {
         true
     }
+    /// Upstream `JitHookInterface.before_compile`.
+    fn before_compile(&self, _info: JitHookDebugInfo) {}
+    /// Upstream `JitHookInterface.after_compile`.
     fn after_compile(&self, _info: JitHookDebugInfo) {}
+    /// Upstream `JitHookInterface.before_compile_bridge`.
+    fn before_compile_bridge(&self, _info: JitHookDebugInfo) {}
+    /// Upstream `JitHookInterface.after_compile_bridge`.
     fn after_compile_bridge(&self, _info: JitHookDebugInfo) {}
     fn on_abort(
         &self,
@@ -3185,15 +3192,7 @@ pub trait JitHookInterface: Send + Sync {
     }
 }
 
-struct EmptyConstLookup;
-
-impl majit_ir::resoperation::ConstLookup<majit_ir::Value> for EmptyConstLookup {
-    fn lookup(&self, _pos: u32) -> Option<&majit_ir::Value> {
-        None
-    }
-}
-
-fn opcode_snake_name(name: &str) -> String {
+pub(crate) fn opcode_snake_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for (i, ch) in name.chars().enumerate() {
         if ch.is_ascii_uppercase() {
@@ -6770,15 +6769,25 @@ impl<M: Clone> MetaInterp<M> {
     fn build_jit_hook_ops<T: AsRef<majit_ir::Op>>(
         &self,
         ops: &[T],
-        default_offset: i64,
+        ops_offset: Option<&[i64]>,
     ) -> Vec<JitHookOp> {
-        let lookup = EmptyConstLookup;
+        let loc_lookup = |jd_idx: usize, hash: u64| {
+            self.warm_state_ref_for_driver(jd_idx)
+                .map(|ws| ws.get_location(hash))
+                .unwrap_or_default()
+        };
+        let mut logops = crate::logger::LogOperationsFormatter::new(true, &loc_lookup);
         let mut out = Vec::with_capacity(ops.len());
-        for op_ref in ops {
+        for (idx, op_ref) in ops.iter().enumerate() {
             let op = op_ref.as_ref();
             let name = opcode_snake_name(op.opcode.name());
-            let formatted = majit_ir::format_trace(std::slice::from_ref(&op), &lookup);
-            let repr = formatted.trim().to_string();
+            // `interp_resop.py` `wrap_oplist` calls `logops.repr_of_resop(op)`
+            // without `ops_offset`; the per-op offset lives on `op.offset`.
+            let repr = logops.repr_of_resop(op, None);
+            let default_offset = match ops_offset {
+                Some(offsets) => offsets.get(idx).copied().unwrap_or(0),
+                None => -1,
+            };
             let (offset, kind) = if op.opcode == OpCode::DebugMergePoint {
                 let args = op.getarglist();
                 let jd_idx = args
@@ -6802,43 +6811,25 @@ impl<M: Clone> MetaInterp<M> {
                         _ => None,
                     })
                     .unwrap_or(0);
-                let mut gk = majit_ir::GreenKey::default();
-                for arg in args.iter().skip(3) {
-                    match arg.const_value() {
-                        Some(Value::Int(v)) => {
-                            gk.values.push(v);
-                            gk.types.push(majit_ir::GreenType::Int);
-                        }
-                        Some(Value::Ref(r)) => {
-                            gk.values.push(r.0 as i64);
-                            gk.types.push(majit_ir::GreenType::Ref);
-                        }
-                        Some(Value::Float(f)) => {
-                            gk.values.push(f.to_bits() as i64);
-                            gk.types.push(majit_ir::GreenType::Float);
-                        }
-                        Some(Value::Void) | None => {}
-                    }
-                }
+                // Keep empty green keys as `Some(GreenKey::default())` so
+                // zero-green-argument drivers still call `wrap_greenkey`
+                // (`interp_resop.py` `wrap_oplist`).
+                let gk = crate::logger::green_key_from_dmp_args(&args);
                 let jd_name = self
                     .staticdata
                     .with_jitdriver_sd(jd_idx, |jd| jd.name.clone())
                     .unwrap_or_else(|| "jitdriver".to_string());
-                let greenkey_repr = if !gk.values.is_empty() {
-                    let hash = gk.get_uhash();
-                    self.warm_state_ref_for_driver(jd_idx)
-                        .map(|ws| ws.get_location(hash))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
+                let greenkey_repr = self
+                    .warm_state_ref_for_driver(jd_idx)
+                    .map(|ws| ws.get_location(gk.get_uhash()))
+                    .unwrap_or_default();
                 (
                     -1,
                     JitHookOpKind::DebugMergePoint {
                         jd_name,
                         call_depth,
                         call_id,
-                        greenkey: (!gk.values.is_empty()).then_some(gk),
+                        greenkey: Some(gk),
                         greenkey_repr,
                     },
                 )
@@ -6864,21 +6855,17 @@ impl<M: Clone> MetaInterp<M> {
         out
     }
 
-    fn emit_after_compile_hook<T: AsRef<majit_ir::Op>>(
+    fn emit_before_compile_hook<T: AsRef<majit_ir::Op>>(
         &self,
         compiling_jd: usize,
         green_key_hash: u64,
-        typed_greenkey: Option<majit_ir::GreenKey>,
         loop_type: &'static str,
         loop_no: i64,
-        asminfo: &majit_backend::AsmInfo,
         ops: &[T],
-    ) {
-        let Some(iface) = self.staticdata.jit_hook_iface() else {
-            return;
-        };
+    ) -> Option<std::sync::Arc<dyn JitHookInterface>> {
+        let iface = self.staticdata.jit_hook_iface()?;
         if !iface.are_hooks_enabled() {
-            return;
+            return None;
         }
         let jd_name = self
             .staticdata
@@ -6890,7 +6877,46 @@ impl<M: Clone> MetaInterp<M> {
             .unwrap_or_default();
         let hook_ops = iface
             .wants_compile_ops()
-            .then(|| self.build_jit_hook_ops(ops, 0));
+            .then(|| self.build_jit_hook_ops(ops, None));
+        iface.before_compile(JitHookDebugInfo {
+            jitdriver_name: jd_name,
+            greenkey: self.pending_hook_greenkey.clone(),
+            greenkey_repr,
+            loop_type,
+            loop_no,
+            bridge_no: 0,
+            asmaddr: 0,
+            asmlen: 0,
+            ops: hook_ops,
+        });
+        Some(iface)
+    }
+
+    fn emit_after_compile_hook<T: AsRef<majit_ir::Op>>(
+        &self,
+        iface: Option<std::sync::Arc<dyn JitHookInterface>>,
+        compiling_jd: usize,
+        green_key_hash: u64,
+        typed_greenkey: Option<majit_ir::GreenKey>,
+        loop_type: &'static str,
+        loop_no: i64,
+        asminfo: &majit_backend::AsmInfo,
+        ops: &[T],
+    ) {
+        let Some(iface) = iface else {
+            return;
+        };
+        let jd_name = self
+            .staticdata
+            .with_jitdriver_sd(compiling_jd, |jd| jd.name.clone())
+            .unwrap_or_else(|| "jitdriver".to_string());
+        let greenkey_repr = self
+            .warm_state_ref_for_driver(compiling_jd)
+            .map(|ws| ws.get_location(green_key_hash))
+            .unwrap_or_default();
+        let hook_ops = iface
+            .wants_compile_ops()
+            .then(|| self.build_jit_hook_ops(ops, Some(&asminfo.ops_offset)));
         iface.after_compile(JitHookDebugInfo {
             jitdriver_name: jd_name,
             greenkey: typed_greenkey,
@@ -6904,19 +6930,16 @@ impl<M: Clone> MetaInterp<M> {
         });
     }
 
-    fn emit_after_compile_bridge_hook<T: AsRef<majit_ir::Op>>(
+    fn emit_before_compile_bridge_hook<T: AsRef<majit_ir::Op>>(
         &self,
         compiling_jd: usize,
         loop_no: i64,
         bridge_no: i64,
-        asminfo: &majit_backend::AsmInfo,
         ops: &[T],
-    ) {
-        let Some(iface) = self.staticdata.jit_hook_iface() else {
-            return;
-        };
+    ) -> Option<std::sync::Arc<dyn JitHookInterface>> {
+        let iface = self.staticdata.jit_hook_iface()?;
         if !iface.are_hooks_enabled() {
-            return;
+            return None;
         }
         let jd_name = self
             .staticdata
@@ -6924,7 +6947,40 @@ impl<M: Clone> MetaInterp<M> {
             .unwrap_or_else(|| "jitdriver".to_string());
         let hook_ops = iface
             .wants_compile_ops()
-            .then(|| self.build_jit_hook_ops(ops, 0));
+            .then(|| self.build_jit_hook_ops(ops, None));
+        iface.before_compile_bridge(JitHookDebugInfo {
+            jitdriver_name: jd_name,
+            greenkey: None,
+            greenkey_repr: String::new(),
+            loop_type: "bridge",
+            loop_no,
+            bridge_no,
+            asmaddr: 0,
+            asmlen: 0,
+            ops: hook_ops,
+        });
+        Some(iface)
+    }
+
+    fn emit_after_compile_bridge_hook<T: AsRef<majit_ir::Op>>(
+        &self,
+        iface: Option<std::sync::Arc<dyn JitHookInterface>>,
+        compiling_jd: usize,
+        loop_no: i64,
+        bridge_no: i64,
+        asminfo: &majit_backend::AsmInfo,
+        ops: &[T],
+    ) {
+        let Some(iface) = iface else {
+            return;
+        };
+        let jd_name = self
+            .staticdata
+            .with_jitdriver_sd(compiling_jd, |jd| jd.name.clone())
+            .unwrap_or_else(|| "jitdriver".to_string());
+        let hook_ops = iface
+            .wants_compile_ops()
+            .then(|| self.build_jit_hook_ops(ops, Some(&asminfo.ops_offset)));
         iface.after_compile_bridge(JitHookDebugInfo {
             jitdriver_name: jd_name,
             greenkey: None,
@@ -6954,11 +7010,33 @@ impl<M: Clone> MetaInterp<M> {
                 .current_merge_points
                 .first()
                 .map(|mp| mp.green_key_typed.clone());
-            self.pending_abort_ops = Some(self.build_jit_hook_ops(ctx.recorder.ops(), -1));
+            self.pending_abort_ops = Some(self.build_jit_hook_ops(ctx.recorder.ops(), None));
         } else {
             self.pending_abort_jd_index = None;
             self.pending_abort_green_key_typed = None;
             self.pending_abort_ops = None;
+        }
+    }
+
+    fn stage_pending_abort_from_detached<T: AsRef<majit_ir::Op>>(
+        &mut self,
+        has_merge_points: bool,
+        green_key: u64,
+        permanent: bool,
+        ops: &[T],
+    ) {
+        self.pending_abort_has_merge_points = has_merge_points;
+        self.pending_abort_green_key = has_merge_points.then_some(green_key);
+        self.pending_abort_permanent = permanent;
+        if has_merge_points && self.staticdata.are_jit_hooks_enabled() {
+            self.pending_abort_jd_index = self.active_jitdriver_sd;
+            self.pending_abort_green_key_typed = self.pending_hook_greenkey.take();
+            self.pending_abort_ops = Some(self.build_jit_hook_ops(ops, None));
+        } else {
+            self.pending_abort_jd_index = None;
+            self.pending_abort_green_key_typed = None;
+            self.pending_abort_ops = None;
+            self.pending_hook_greenkey = None;
         }
     }
 
@@ -6977,7 +7055,7 @@ impl<M: Clone> MetaInterp<M> {
                     .current_merge_points
                     .first()
                     .map(|mp| mp.green_key_typed.clone());
-                let ops = self.build_jit_hook_ops(ctx.recorder.ops(), -1);
+                let ops = self.build_jit_hook_ops(ctx.recorder.ops(), None);
                 (typed_gk, Some(ops))
             } else {
                 (None, None)
@@ -10041,8 +10119,10 @@ impl<M: Clone> MetaInterp<M> {
                 if self.cancelled_too_many_times() {
                     crate::debug::log_one("jit-tracing", "retrace cancelled too many times");
                     self.clear_retrace_state();
-                    if let Some(ctx) = self.tracing.take() {
-                        self.abort_tracing_on_compiling_driver(ctx.green_key, false);
+                    if let Some(mut ctx) = self.tracing.take() {
+                        let green_key = ctx.green_key;
+                        self.stage_pending_abort_from_ctx(&mut ctx, green_key, false);
+                        self.abort_tracing_on_compiling_driver(green_key, false);
                     }
                     // Keep tracing + session in lockstep (pyjitpl.py:3015).
                     self.clear_trace_session();
@@ -10060,8 +10140,10 @@ impl<M: Clone> MetaInterp<M> {
             } else {
                 // pyjitpl.py:2994-2995: position mismatch — abort.
                 self.clear_retrace_state();
-                if let Some(ctx) = self.tracing.take() {
-                    self.abort_tracing_on_compiling_driver(ctx.green_key, false);
+                if let Some(mut ctx) = self.tracing.take() {
+                    let green_key = ctx.green_key;
+                    self.stage_pending_abort_from_ctx(&mut ctx, green_key, false);
+                    self.abort_tracing_on_compiling_driver(green_key, false);
                 }
                 // Keep tracing + session in lockstep (pyjitpl.py:3015).
                 self.clear_trace_session();
@@ -10202,7 +10284,7 @@ impl<M: Clone> MetaInterp<M> {
         // (compile.py patch_new_loop_to_load_virtualizable_fields). Clone
         // merge-point data out of the parked ctx
         // so later `&mut` accesses do not fight a live `&MergePoint`.
-        let (orig_vable_loop, cross_loop_cut, call_pure_results) = {
+        let (orig_vable_loop, cross_loop_cut, call_pure_results, matched_hook_greenkey) = {
             let ctx = self.compile_tracing.as_ref().unwrap();
             let n_inputargs = ctx.num_inputargs();
             // `reached_loop_header` `same_greenkey`: typed greens, not a
@@ -10211,9 +10293,22 @@ impl<M: Clone> MetaInterp<M> {
                 .as_ref()
                 .or(cut_inner_green_key.as_ref())
                 .or_else(|| ctx.green_key_values());
-            let cut_merge_point = scan_key
-                .and_then(|live| ctx.find_merge_point_same_greenkey(live))
-                .filter(|mp| mp.position.has_prefix_ops(n_inputargs));
+            let matched_merge_point =
+                scan_key.and_then(|live| ctx.find_merge_point_same_greenkey(live));
+            let cut_merge_point =
+                matched_merge_point.filter(|mp| mp.position.has_prefix_ops(n_inputargs));
+            let matched_hook_greenkey = if self.staticdata.are_jit_hooks_enabled() {
+                matched_merge_point
+                    .map(|mp| mp.green_key_typed.clone())
+                    .or_else(|| {
+                        ctx.current_merge_points
+                            .first()
+                            .map(|mp| mp.green_key_typed.clone())
+                    })
+                    .or_else(|| ctx.green_key_values().cloned())
+            } else {
+                None
+            };
             let orig_vable_loop =
                 self.orig_vable_for_cut(cut_merge_point, ctx, driver_descriptor.as_ref());
             let cross_loop_cut = cut_merge_point.map(|mp| {
@@ -10234,8 +10329,14 @@ impl<M: Clone> MetaInterp<M> {
             });
             // compile.py compile_simple_loop: call_pure_results = metainterp.call_pure_results
             let call_pure_results = ctx.call_pure_results.clone();
-            (orig_vable_loop, cross_loop_cut, call_pure_results)
+            (
+                orig_vable_loop,
+                cross_loop_cut,
+                call_pure_results,
+                matched_hook_greenkey,
+            )
         };
+        self.pending_hook_greenkey = matched_hook_greenkey;
         // Before `close_loop` and the later `take` of `compile_tracing`.
         // Optimization allocates `NUMBERING` with the ctx already detached.
         self.publish_orig_vable(orig_vable_loop);
@@ -10282,16 +10383,6 @@ impl<M: Clone> MetaInterp<M> {
             .recorder
             .materialize_into_ops();
         self.capture_interpret_abort_values();
-        self.pending_hook_greenkey = if self.staticdata.are_jit_hooks_enabled() {
-            self.compile_tracing.as_ref().and_then(|ctx| {
-                ctx.current_merge_points
-                    .first()
-                    .map(|mp| mp.green_key_typed.clone())
-                    .or_else(|| ctx.green_key_values().cloned())
-            })
-        } else {
-            None
-        };
         let ctx = self.compile_tracing.take().unwrap();
         let mut recorder = ctx.recorder;
         // JUMP args / merge-point boxes are front-end identities. Compile
@@ -11283,6 +11374,13 @@ impl<M: Clone> MetaInterp<M> {
             &compiled_ops,
         );
         self.assign_loop_token_number(&token);
+        let hook_iface = self.emit_before_compile_hook(
+            compiling_jd,
+            green_key,
+            "loop",
+            token.number(),
+            &compiled_ops,
+        );
         #[cfg(debug_assertions)]
         crate::history::TreeLoop::check_consistency_of(&inputargs, &compiled_ops, true);
         let compile_result = {
@@ -11295,6 +11393,7 @@ impl<M: Clone> MetaInterp<M> {
         let compile_result = match compile_result {
             Ok(r) => r,
             Err(e) => {
+                self.pending_hook_greenkey = None;
                 let is_invalid_loop = self.note_jit_panic_or_reraise(e, "compile_loop", green_key);
                 if is_invalid_loop {
                     // compile.py compile_loop: jitlog.trace_aborted on InvalidLoop.
@@ -11328,6 +11427,19 @@ impl<M: Clone> MetaInterp<M> {
                 self.last_compiled_artifact_token = Some(token.clone());
                 // compile.py `store_hash`: assign jitcounter hashes.
                 self.assign_guard_hashes(&compiled_ops);
+                // `compile.py` `send_loop_to_backend` runs `after_compile`
+                // before attaching the procedure or recording dependencies.
+                let typed_greenkey = self.pending_hook_greenkey.take();
+                self.emit_after_compile_hook(
+                    hook_iface,
+                    compiling_jd,
+                    green_key,
+                    typed_greenkey,
+                    "loop",
+                    token.number(),
+                    &asminfo,
+                    &compiled_ops,
+                );
                 // compile.py send_loop_to_backend registers the token
                 // with the memory manager before record_loop_or_bridge reads it.
                 self.keep_compiled_token_alive(&token);
@@ -11395,16 +11507,6 @@ impl<M: Clone> MetaInterp<M> {
                     num_ops_after,
                     &opcodes_after,
                 );
-                let typed_greenkey = self.pending_hook_greenkey.take();
-                self.emit_after_compile_hook(
-                    compiling_jd,
-                    green_key,
-                    typed_greenkey,
-                    "loop",
-                    token.number(),
-                    &asminfo,
-                    &compiled_ops,
-                );
                 // pyjitpl.py:3025: self.exported_state = None
                 self.exported_state = None;
                 let from_retry = self.cancel_count > 0;
@@ -11422,6 +11524,7 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
             Err(e) => {
+                self.pending_hook_greenkey = None;
                 self.staticdata.stats.inc_loops_aborted();
                 let msg = format!("JIT compilation failed: {e}");
                 crate::debug::log_one("jit-summary", &msg);
@@ -12133,6 +12236,7 @@ impl<M: Clone> MetaInterp<M> {
             let pin = crate::warmstate::GreenRefPin::pin(&green_key_typed);
             let mut live = pin.live_clone(&green_key_typed);
             let Some(token) = self.get_procedure_token_for_key(&pin, &mut live) else {
+                self.pending_hook_greenkey = None;
                 return false;
             };
             pin.reload(&mut live);
@@ -12142,7 +12246,10 @@ impl<M: Clone> MetaInterp<M> {
         };
         let partial = match self.partial_trace.take() {
             Some(p) => p,
-            None => return false,
+            None => {
+                self.pending_hook_greenkey = None;
+                return false;
+            }
         };
         let _partial_live = self.publish_live_ops(&partial.ops);
         let mut start_state = match self.exported_state.take() {
@@ -12152,6 +12259,7 @@ impl<M: Clone> MetaInterp<M> {
                 // the metainterp (`reached_loop_header` keeps tracing).
                 drop(_partial_live);
                 self.partial_trace = Some(partial);
+                self.pending_hook_greenkey = None;
                 return false;
             }
         };
@@ -12777,6 +12885,13 @@ impl<M: Clone> MetaInterp<M> {
             &combined_ops,
         );
         self.assign_loop_token_number(&token);
+        let hook_iface = self.emit_before_compile_hook(
+            compiling_jd,
+            green_key,
+            "loop",
+            token.number(),
+            &combined_ops,
+        );
         #[cfg(debug_assertions)]
         crate::history::TreeLoop::check_consistency_of(&inputargs, &combined_ops, true);
         let compile_result = {
@@ -12794,6 +12909,7 @@ impl<M: Clone> MetaInterp<M> {
         let compile_result = match compile_result {
             Ok(r) => r,
             Err(payload) => {
+                self.pending_hook_greenkey = None;
                 self.note_jit_panic_or_reraise(payload, "compile_retrace", green_key);
                 self.abort_tracing_on_compiling_driver(green_key, false);
                 return false;
@@ -12803,6 +12919,17 @@ impl<M: Clone> MetaInterp<M> {
             Ok(asminfo) => {
                 self.last_compiled_artifact_token = Some(token.clone());
                 self.assign_guard_hashes(&combined_ops);
+                let typed_greenkey = self.pending_hook_greenkey.take();
+                self.emit_after_compile_hook(
+                    hook_iface,
+                    compiling_jd,
+                    green_key,
+                    typed_greenkey,
+                    "loop",
+                    token.number(),
+                    &asminfo,
+                    &combined_ops,
+                );
                 // `compile.py` `propagate_original_jitcell_token` walks LABEL
                 // descrs only. The seeded `target_tokens` also hold the
                 // previous loop's labels, which this trace may JUMP to;
@@ -12870,16 +12997,6 @@ impl<M: Clone> MetaInterp<M> {
 
                 self.staticdata
                     .on_compile_loop(green_key, 0, num_combined_ops, &opcodes_after);
-                let typed_greenkey = self.pending_hook_greenkey.take();
-                self.emit_after_compile_hook(
-                    compiling_jd,
-                    green_key,
-                    typed_greenkey,
-                    "loop",
-                    token.number(),
-                    &asminfo,
-                    &combined_ops,
-                );
                 self.last_quasi_immutable_deps = quasi_immutable_deps;
                 jitlog_guard.disarm();
                 true
@@ -13020,6 +13137,14 @@ impl<M: Clone> MetaInterp<M> {
             }
             crate::history::TreeLoop::check_consistency_of_branch(&combined_ops, &mut seen, true);
         }
+        let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
+        let bridge_no = majit_ir::descr_identity(&bridge.source_descr) as i64;
+        let hook_iface = self.emit_before_compile_bridge_hook(
+            compiling_jd,
+            source_jct.number(),
+            bridge_no,
+            &combined_ops,
+        );
         let bridge_result = {
             let _backend_scope = self.staticdata.profiler.enter_backend();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -13050,6 +13175,14 @@ impl<M: Clone> MetaInterp<M> {
                 self.last_compiled_artifact_token = Some(source_jct.clone());
                 // compile.py `store_hash` for bridge guards.
                 self.assign_guard_hashes(&combined_ops);
+                self.emit_after_compile_bridge_hook(
+                    hook_iface,
+                    compiling_jd,
+                    source_jct.number(),
+                    bridge_no,
+                    &info,
+                    &combined_ops,
+                );
                 // `compile.py` `propagate_original_jitcell_token` walks LABEL
                 // descrs only. The seeded `target_tokens` also hold the
                 // previous loop's labels, which this trace may JUMP to;
@@ -13115,18 +13248,10 @@ impl<M: Clone> MetaInterp<M> {
                 self.staticdata.log_bridge_compile();
                 self.staticdata.stats.inc_bridges_compiled();
                 crate::loop_census::note_compiled(green_key, "bridge");
-                let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
                 self.staticdata.on_compile_bridge(
                     green_key,
                     majit_ir::descr_identity(&bridge.source_descr),
                     num_combined_ops,
-                );
-                self.emit_after_compile_bridge_hook(
-                    compiling_jd,
-                    source_jct.number(),
-                    majit_ir::descr_identity(&bridge.source_descr) as i64,
-                    &info,
-                    &combined_ops,
                 );
                 true
             }
@@ -13623,6 +13748,7 @@ impl<M: Clone> MetaInterp<M> {
             None
         };
         let mut ctx = self.compile_tracing.take().unwrap();
+        let finish_has_merge_points = !ctx.current_merge_points.is_empty();
         let mut constants: majit_ir::ConstMap<majit_ir::Value> = Default::default();
         let number_from_recorder = ctx.recorder.has_byte_buffer();
         let snapshot_maps = if number_from_recorder {
@@ -13770,7 +13896,12 @@ impl<M: Clone> MetaInterp<M> {
                 // `pyjitpl.py aborted_tracing` reads greenkey from
                 // `current_merge_points` and skips `on_abort` when that
                 // list is empty (a bridge).
-                self.stage_pending_abort_from_compile_tracing(green_key, false);
+                self.stage_pending_abort_from_detached(
+                    finish_has_merge_points,
+                    green_key,
+                    false,
+                    &trace.ops,
+                );
                 crate::mc_diag_bump(47);
                 return Err(SwitchToBlackhole::giveup());
             }
@@ -13921,7 +14052,15 @@ impl<M: Clone> MetaInterp<M> {
             &inputargs,
             &optimized_ops,
         );
+        let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
         self.assign_loop_token_number(&token);
+        let hook_iface = self.emit_before_compile_hook(
+            compiling_jd,
+            green_key,
+            "entry bridge",
+            token.number(),
+            &optimized_ops,
+        );
         #[cfg(debug_assertions)]
         crate::history::TreeLoop::check_consistency_of(&inputargs, &optimized_ops, true);
         let compile_loop_result = {
@@ -13934,13 +14073,23 @@ impl<M: Clone> MetaInterp<M> {
             Ok(asminfo) => {
                 self.last_compiled_artifact_token = Some(token.clone());
                 self.assign_guard_hashes(&optimized_ops);
+                let typed_greenkey = self.pending_hook_greenkey.take();
+                self.emit_after_compile_hook(
+                    hook_iface,
+                    compiling_jd,
+                    green_key,
+                    typed_greenkey,
+                    "entry bridge",
+                    token.number(),
+                    &asminfo,
+                    &optimized_ops,
+                );
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
                 self.record_loop_or_bridge(&token, &optimized_ops);
                 self.take_back_all_descrs(std::mem::take(&mut optimizer.all_descrs));
                 // Box identity: see compile_loop site.
                 self.raise_next_global_opref(compute_next_global_opref(&inputargs, &optimized_ops));
-                let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
                 {
                     // The retired entry's count does not follow it here. The
                     // token this compile installs came out of
@@ -14005,16 +14154,6 @@ impl<M: Clone> MetaInterp<M> {
                     num_ops_after,
                     &opcodes_after,
                 );
-                let typed_greenkey = self.pending_hook_greenkey.take();
-                self.emit_after_compile_hook(
-                    compiling_jd,
-                    green_key,
-                    typed_greenkey,
-                    "entry bridge",
-                    token.number(),
-                    &asminfo,
-                    &optimized_ops,
-                );
             }
             Err(e) => {
                 let msg = format!("finish_and_compile: compile_loop FAILED key={green_key}: {e:?}");
@@ -14024,7 +14163,12 @@ impl<M: Clone> MetaInterp<M> {
                 // `pyjitpl.py aborted_tracing` is the single bump site for
                 // `stats.aborted()`. `on_abort` runs only when
                 // `current_merge_points` is non-empty.
-                self.stage_pending_abort_from_compile_tracing(green_key, false);
+                self.stage_pending_abort_from_detached(
+                    finish_has_merge_points,
+                    green_key,
+                    false,
+                    &trace.ops,
+                );
                 crate::mc_diag_bump(48);
                 return Err(SwitchToBlackhole::giveup());
             }
@@ -14230,6 +14374,7 @@ impl<M: Clone> MetaInterp<M> {
                 // compile.py:228-230: trace.cut_at(cut_at); return None
                 self.abort_tracing_on_compiling_driver(green_key, false);
                 self.compile_snapshot_refs.clear();
+                self.pending_hook_greenkey = None;
                 return None;
             }
         };
@@ -14285,6 +14430,7 @@ impl<M: Clone> MetaInterp<M> {
             }
             self.abort_tracing_on_compiling_driver(green_key, false);
             self.compile_snapshot_refs.clear();
+            self.pending_hook_greenkey = None;
             return None;
         }
 
@@ -14377,7 +14523,15 @@ impl<M: Clone> MetaInterp<M> {
             &inputargs,
             &compiled_ops,
         );
+        let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
         self.assign_loop_token_number(&token);
+        let hook_iface = self.emit_before_compile_hook(
+            compiling_jd,
+            green_key,
+            "loop",
+            token.number(),
+            &compiled_ops,
+        );
         #[cfg(debug_assertions)]
         crate::history::TreeLoop::check_consistency_of(&inputargs, &compiled_ops, true);
         let compile_loop_result = {
@@ -14398,6 +14552,17 @@ impl<M: Clone> MetaInterp<M> {
                     crate::mc_diag_bump(75);
                 }
                 self.assign_guard_hashes(&compiled_ops);
+                let typed_greenkey = self.pending_hook_greenkey.take();
+                self.emit_after_compile_hook(
+                    hook_iface,
+                    compiling_jd,
+                    green_key,
+                    typed_greenkey,
+                    "loop",
+                    token.number(),
+                    &asminfo,
+                    &compiled_ops,
+                );
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
                 self.record_loop_or_bridge(&token, &compiled_ops);
@@ -14428,22 +14593,12 @@ impl<M: Clone> MetaInterp<M> {
                     num_ops_after,
                     &opcodes_after,
                 );
-                let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
-                let typed_greenkey = self.pending_hook_greenkey.take();
-                self.emit_after_compile_hook(
-                    compiling_jd,
-                    green_key,
-                    typed_greenkey,
-                    "loop",
-                    token.number(),
-                    &asminfo,
-                    &compiled_ops,
-                );
                 // compile.py compile_simple_loop: return target_token
                 self.compile_snapshot_refs.clear();
                 Some((green_key, token))
             }
             Err(e) => {
+                self.pending_hook_greenkey = None;
                 self.staticdata.stats.inc_loops_aborted();
                 if crate::majit_log_enabled() {
                     eprintln!(
@@ -16971,7 +17126,27 @@ impl<M: Clone> MetaInterp<M> {
             &entry_inputargs,
             &optimized_ops,
         );
+        self.pending_hook_greenkey = if self.staticdata.are_jit_hooks_enabled() {
+            self.tracing
+                .as_ref()
+                .or(self.compile_tracing.as_ref())
+                .and_then(|ctx| {
+                    ctx.current_merge_points
+                        .first()
+                        .map(|mp| mp.green_key_typed.clone())
+                        .or_else(|| ctx.green_key_values().cloned())
+                })
+        } else {
+            None
+        };
         self.assign_loop_token_number(&token);
+        let hook_iface = self.emit_before_compile_hook(
+            compiling_jd,
+            original_green_key,
+            "entry bridge",
+            token.number(),
+            &optimized_ops,
+        );
         #[cfg(debug_assertions)]
         crate::history::TreeLoop::check_consistency_of(&entry_inputargs, &optimized_ops, true);
         let compile_result = {
@@ -16985,6 +17160,7 @@ impl<M: Clone> MetaInterp<M> {
         let compile_result = match compile_result {
             Ok(r) => r,
             Err(payload) => {
+                self.pending_hook_greenkey = None;
                 crate::mc_diag_bump(38); // compile_entry_bridge: backend compile_loop panicked
                 self.note_jit_panic_or_reraise(payload, "compile_entry_bridge backend", green_key);
                 self.jitlog_trace_aborted();
@@ -16998,6 +17174,17 @@ impl<M: Clone> MetaInterp<M> {
                 // dependency against the owning token published by this compile.
                 self.last_compiled_artifact_token = Some(token.clone());
                 self.assign_guard_hashes(&optimized_ops);
+                let typed_greenkey = self.pending_hook_greenkey.take();
+                self.emit_after_compile_hook(
+                    hook_iface,
+                    compiling_jd,
+                    original_green_key,
+                    typed_greenkey,
+                    "entry bridge",
+                    token.number(),
+                    &asminfo,
+                    &optimized_ops,
+                );
                 self.keep_compiled_token_alive(&token);
                 // compile.py record_loop_or_bridge.
                 self.last_quasi_immutable_deps =
@@ -17057,28 +17244,10 @@ impl<M: Clone> MetaInterp<M> {
                     num_optimized_ops,
                     &opcodes_after,
                 );
-                let typed_greenkey = self
-                    .tracing
-                    .as_ref()
-                    .or(self.compile_tracing.as_ref())
-                    .and_then(|ctx| {
-                        ctx.current_merge_points
-                            .first()
-                            .map(|mp| mp.green_key_typed.clone())
-                            .or_else(|| ctx.green_key_values().cloned())
-                    });
-                self.emit_after_compile_hook(
-                    compiling_jd,
-                    original_green_key,
-                    typed_greenkey,
-                    "entry bridge",
-                    token.number(),
-                    &asminfo,
-                    &optimized_ops,
-                );
                 true
             }
             Err(_) => {
+                self.pending_hook_greenkey = None;
                 crate::mc_diag_bump(39); // compile_entry_bridge: backend refused the loop
                 self.jitlog_trace_aborted();
                 false
@@ -17683,6 +17852,14 @@ impl<M: Clone> MetaInterp<M> {
                     true,
                 );
             }
+            let hook_compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
+            let hook_bridge_no = majit_ir::descr_identity(fail_descr_arc) as i64;
+            let hook_iface = self.emit_before_compile_bridge_hook(
+                hook_compiling_jd,
+                source_jct.number(),
+                hook_bridge_no,
+                &optimized_ops,
+            );
             let bridge_result = {
                 let _backend_scope = self.staticdata.profiler.enter_backend();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -17695,7 +17872,7 @@ impl<M: Clone> MetaInterp<M> {
                 }))
             };
             match bridge_result {
-                Ok(r) => r,
+                Ok(r) => r.map(|info| (info, hook_iface, hook_compiling_jd, hook_bridge_no)),
                 Err(payload) => {
                     let is_invalid_loop = self.note_jit_panic_or_reraise(
                         payload,
@@ -17716,7 +17893,7 @@ impl<M: Clone> MetaInterp<M> {
         };
 
         match result {
-            Ok(info) => {
+            Ok((info, hook_iface, compiling_jd, bridge_no)) => {
                 // x86/assembler.py assemble_bridge: log_patch_guard after
                 // the guard JMP is patched to the new bridge.
                 majit_rlib::rjitlog::log_patch_guard(
@@ -17732,6 +17909,14 @@ impl<M: Clone> MetaInterp<M> {
                 }
                 // compile.py store_hash for bridge guards.
                 self.assign_guard_hashes(&optimized_ops);
+                self.emit_after_compile_bridge_hook(
+                    hook_iface,
+                    compiling_jd,
+                    source_jct.number(),
+                    bridge_no,
+                    &info,
+                    &optimized_ops,
+                );
                 // `compile.py propagate_original_jitcell_token`: every
                 // LABEL's TargetToken is rebound to
                 // `new_loop.original_jitcell_token`, which
@@ -17776,18 +17961,10 @@ impl<M: Clone> MetaInterp<M> {
                 // `Backend::compile_bridge` via `clt.compiling_a_bridge()`
                 // (x86/runner.py, model.py:309-314 parity).  allow-line-citation
 
-                let compiling_jd = self.active_jitdriver_sd.unwrap_or(0);
                 self.staticdata.on_compile_bridge(
                     green_key,
                     majit_ir::descr_identity(fail_descr_arc),
                     num_optimized_ops,
-                );
-                self.emit_after_compile_bridge_hook(
-                    compiling_jd,
-                    source_jct.number(),
-                    majit_ir::descr_identity(fail_descr_arc) as i64,
-                    &info,
-                    &optimized_ops,
                 );
                 true
             }
@@ -19305,16 +19482,11 @@ impl<M: Clone> MetaInterp<M> {
                     }
                     self.tracing
                         .as_ref()
-                        .map(|ctx| self.build_jit_hook_ops(ctx.recorder.ops(), -1))
+                        .map(|ctx| self.build_jit_hook_ops(ctx.recorder.ops(), None))
                 } else {
                     None
                 }
             });
-            let too_long_entry = self
-                .aborted_tracing_greenkey
-                .get_mut()
-                .as_ref()
-                .map(|(h, k)| (*h, k.clone()));
             self.staticdata.on_trace_abort(green_key, permanent);
             if let Some(iface) = self.staticdata.jit_hook_iface()
                 && iface.are_hooks_enabled()
@@ -19335,12 +19507,12 @@ impl<M: Clone> MetaInterp<M> {
                     abort_ops.unwrap_or_default(),
                 );
             }
+            // Read `aborted_tracing_greenkey` AFTER `on_abort` so GC during
+            // `on_abort` forwards the rooted field rather than a stale clone.
             if let Some(tl_jd_idx) = self.aborted_tracing_jitdriver.get() {
+                let too_long_entry = self.aborted_tracing_greenkey.get_mut().clone();
                 if let Some((tl_hash, tl_gk)) = too_long_entry {
                     self.staticdata.on_trace_abort(tl_hash, false);
-                    // Clear before invoking the hook so re-entrant activity sees clean state.
-                    self.aborted_tracing_jitdriver.set(None);
-                    *self.aborted_tracing_greenkey.get_mut() = None;
                     if let Some(iface) = self.staticdata.jit_hook_iface()
                         && iface.are_hooks_enabled()
                     {
@@ -19354,10 +19526,9 @@ impl<M: Clone> MetaInterp<M> {
                             .unwrap_or_default();
                         iface.on_trace_too_long(&tl_jd_name, Some(&tl_gk), &tl_repr);
                     }
-                } else {
-                    self.aborted_tracing_jitdriver.set(None);
-                    *self.aborted_tracing_greenkey.get_mut() = None;
                 }
+                self.aborted_tracing_jitdriver.set(None);
+                *self.aborted_tracing_greenkey.get_mut() = None;
             }
         } else {
             // Bridge: greenkey stays None. Do not call `on_abort`.
@@ -40387,6 +40558,81 @@ mod tests {
         assert_eq!(opcode_snake_name("DebugMergePoint"), "debug_merge_point");
         assert_eq!(opcode_snake_name("IntAdd"), "int_add");
         assert_eq!(opcode_snake_name("CallI"), "call_i");
+    }
+
+    #[test]
+    fn test_jit_hook_defaults_empty_dmp_and_detached_abort() {
+        let _test_gil = crate::test_gil();
+
+        // Default `are_hooks_enabled()` must be true (`rlib/jit.py` `JitHookInterface`).
+        struct DefaultEnabledHooks {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            aborts: Arc<Mutex<Vec<(i32, bool, usize)>>>,
+        }
+        impl JitHookInterface for DefaultEnabledHooks {
+            fn before_compile(&self, _info: JitHookDebugInfo) {
+                self.events.lock().push("before_compile");
+            }
+            fn after_compile(&self, _info: JitHookDebugInfo) {
+                self.events.lock().push("after_compile");
+            }
+            fn on_abort(
+                &self,
+                reason: i32,
+                _jd_name: &str,
+                greenkey: Option<&majit_ir::GreenKey>,
+                _greenkey_repr: &str,
+                ops: Vec<JitHookOp>,
+            ) {
+                self.aborts
+                    .lock()
+                    .push((reason, greenkey.is_some(), ops.len()));
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let aborts = Arc::new(Mutex::new(Vec::new()));
+        let hooks = Arc::new(DefaultEnabledHooks {
+            events: events.clone(),
+            aborts: aborts.clone(),
+        });
+        assert!(hooks.are_hooks_enabled());
+
+        let mut meta = MetaInterp::<()>::new(1);
+        meta.finish_setup_descrs_for_jitdrivers();
+        meta.set_jit_hook_interface(hooks);
+
+        // Empty DebugMergePoint green key must remain `Some(GreenKey::default())`.
+        let arena = majit_ir::CompileArena::new();
+        let dmp = OpRc::new(Op::new(
+            OpCode::DebugMergePoint,
+            &[
+                arena.mint_const(Value::Int(0)),
+                arena.mint_const(Value::Int(0)),
+                arena.mint_const(Value::Int(0)),
+            ],
+        ));
+        let built = meta.build_jit_hook_ops(&[dmp.clone()], None);
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].offset, -1);
+        assert!(built[0].repr.starts_with("debug_merge_point(0, 0, '"));
+        match &built[0].kind {
+            JitHookOpKind::DebugMergePoint { greenkey, .. } => {
+                assert!(greenkey.is_some(), "empty greenkey must not become None");
+                assert!(greenkey.as_ref().unwrap().values.is_empty());
+            }
+            other => panic!("expected DebugMergePoint, got {other:?}"),
+        }
+
+        // Detached abort staging preserves merge-point eligibility and ops.
+        let green_key = gk(93);
+        meta.pending_hook_greenkey = Some(green_key.clone());
+        meta.stage_pending_abort_from_detached(true, green_key.get_uhash(), false, &[dmp]);
+        meta.aborted_tracing(counters::ABORT_BAD_LOOP);
+        let ab = aborts.lock();
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].0, counters::ABORT_BAD_LOOP);
+        assert!(ab[0].1);
+        assert_eq!(ab[0].2, 1);
     }
 
     #[test]

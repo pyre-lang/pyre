@@ -981,6 +981,10 @@ pub struct AssemblerARM64<'a> {
     /// `emit_check_frame_depth`, rewritten by `patch_stack_checks` once the
     /// final `frame_depth` is known.
     frame_depth_to_patch: Vec<usize>,
+    /// Starting buffer offset for the current `assemble_loop` / `assemble_bridge`.
+    assemble_entry_offset: usize,
+    /// Per-op byte offsets relative to `assemble_entry_offset` (`asminfo.ops_offset`).
+    ops_offset: Vec<i64>,
     /// assembler.py:1167-1171 `_assemble`: the frame depth of a cross-loop
     /// JUMP target (its `target_frame_depth`), or 0 when the trace has no
     /// external JUMP.  The closing `br` enters the target loop's body, which
@@ -1235,6 +1239,8 @@ pub struct CompiledCode {
     /// `MachineDataBlockWrapper.done`: the ranges that hold `ConstFloatLoc`
     /// bytes. They stay mapped for as long as this code does.
     pub data_blocks: Vec<AsmMemoryBlock>,
+    /// Per-op byte offsets relative to `entry_offset` (`asminfo.ops_offset`).
+    pub ops_offset: Vec<i64>,
 }
 
 impl CompiledCode {
@@ -1297,6 +1303,8 @@ impl<'a> AssemblerARM64<'a> {
             frame_depth: JITFRAME_FIXED_SIZE,
             previous_rd_locs: majit_ir::RdLocs::new(),
             frame_depth_to_patch: Vec::new(),
+            assemble_entry_offset: 0,
+            ops_offset: Vec::new(),
             jump_target_frame_depth: 0,
             fail_descrs: FailDescrCells::default(),
             fail_descr_cell_type_id: None,
@@ -2349,6 +2357,8 @@ impl<'a> AssemblerARM64<'a> {
         dynasm!(self.mc ; =>entry_label);
         self.self_entry_label = Some(entry_label);
         let entry = self.mc.offset();
+        self.assemble_entry_offset = entry.0;
+        self.ops_offset = vec![0; self.operations.len()];
         self._assemble(true)?;
         // Every cell is pushed during `_assemble`. A failed cell allocation
         // returns here, before `patch_pending_failure_recoveries` and
@@ -2406,6 +2416,7 @@ impl<'a> AssemblerARM64<'a> {
             frame_depth: self.frame_depth,
             invalidate_positions,
             data_blocks,
+            ops_offset: std::mem::take(&mut self.ops_offset),
         })
     }
 
@@ -2501,6 +2512,8 @@ impl<'a> AssemblerARM64<'a> {
 
         // assembler.py:641 prepare_bridge
         let entry = self.mc.offset();
+        self.assemble_entry_offset = entry.0;
+        self.ops_offset = vec![0; self.operations.len()];
         self._assemble(false)?;
         // As in `assemble_loop`: before any address is published.
         self.fail_descrs.seal()?;
@@ -2564,6 +2577,7 @@ impl<'a> AssemblerARM64<'a> {
             frame_depth: self.frame_depth,
             invalidate_positions,
             data_blocks,
+            ops_offset: std::mem::take(&mut self.ops_offset),
         })
     }
 
@@ -9265,6 +9279,16 @@ impl<'a> crate::jump::RegallocMoves for AssemblerARM64<'a> {
 /// locations to its emitter while the register managers still hold the
 /// state of that op.
 impl RegAllocAssembler for AssemblerARM64<'_> {
+    fn mark_op_offset(&mut self, op_index: usize) {
+        if let Some(slot) = self.ops_offset.get_mut(op_index) {
+            *slot = self
+                .mc
+                .offset()
+                .0
+                .saturating_sub(self.assemble_entry_offset) as i64;
+        }
+    }
+
     fn regalloc_perform(
         &mut self,
         regalloc: &RegAlloc<'_>,

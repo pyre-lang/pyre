@@ -3724,6 +3724,7 @@ impl Backend for DynasmBackend {
         // `assembler.py materialize_loop` appends the loop's blocks to
         // `get_asmmemmgr_blocks(looptoken)`: the `CompiledLoopToken` owns the
         // code, and with it the in-code gcref table its tracer names.
+        let ops_offset = map_prepared_ops_offset(ops, &prepared_ops, &compiled.ops_offset);
         let compiled = Arc::new(compiled);
         token.set_compiled(Box::new(Arc::downgrade(&compiled)));
         token
@@ -3735,6 +3736,7 @@ impl Backend for DynasmBackend {
         Ok(AsmInfo {
             code_addr,
             code_size,
+            ops_offset,
         })
     }
 
@@ -4094,6 +4096,7 @@ impl Backend for DynasmBackend {
             });
         }
 
+        let ops_offset = map_prepared_ops_offset(ops, &prepared_ops, &compiled.ops_offset);
         let clt = original_token.compiled_loop_token_expect();
         clt.asmmemmgr_blocks.lock().push(Box::new(compiled));
 
@@ -4121,6 +4124,7 @@ impl Backend for DynasmBackend {
         Ok(AsmInfo {
             code_addr: bridge_addr,
             code_size,
+            ops_offset,
         })
     }
 
@@ -7299,5 +7303,74 @@ fn inject_builtin_string_descrs_cached(
             _ => continue,
         };
         op.setdescr(Arc::clone(descr));
+    }
+}
+
+/// Map assembler offsets recorded against `prepared_ops` (after debug-counter
+/// injection and GC rewriting) back to the caller's original `input_ops` order.
+/// Follows `Forwarded::Op` chains (`logger.py` `op.get_box_replacement()`);
+/// ops dropped during rewriting (e.g. `DebugMergePoint`) default to `0`.
+fn map_prepared_ops_offset(
+    input_ops: &[OpRc],
+    prepared_ops: &[OpRc],
+    prepared_offsets: &[i64],
+) -> Vec<i64> {
+    use majit_ir::forwarding::{Forwarded, ForwardingHost};
+    if prepared_offsets.is_empty() {
+        return Vec::new();
+    }
+    let mut by_ptr: IndexMap<usize, i64, rustc_hash::FxBuildHasher> =
+        IndexMap::with_capacity_and_hasher(prepared_ops.len(), rustc_hash::FxBuildHasher);
+    for (op, &ofs) in prepared_ops.iter().zip(prepared_offsets.iter()) {
+        by_ptr.insert(OpRc::as_ptr(op) as usize, ofs);
+    }
+    let mut out = Vec::with_capacity(input_ops.len());
+    for op in input_ops {
+        let mut ofs = by_ptr.get(&(OpRc::as_ptr(op) as usize)).copied();
+        if ofs.is_none() {
+            let mut cur = op.clone();
+            for _ in 0..16 {
+                match cur.get_forwarded() {
+                    Forwarded::Op(next) => {
+                        if let Some(&mapped) = by_ptr.get(&(OpRc::as_ptr(&next) as usize)) {
+                            ofs = Some(mapped);
+                            break;
+                        }
+                        cur = next;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        out.push(ofs.unwrap_or(0));
+    }
+    out
+}
+
+#[cfg(test)]
+mod ops_offset_tests {
+    use super::*;
+    use majit_ir::forwarding::ForwardingHost;
+    use majit_ir::{Op, OpCode};
+
+    #[test]
+    fn map_prepared_ops_offset_tracks_rewritten_and_dropped_ops() {
+        let dmp = OpRc::new(Op::new(OpCode::DebugMergePoint, &[]));
+        let add = OpRc::new(Op::new(OpCode::IntAdd, &[]));
+        let getfield = OpRc::new(Op::new(OpCode::GetfieldGcI, &[]));
+        let gc_load = OpRc::new(Op::new(OpCode::GcLoadI, &[]));
+        getfield.set_forwarded_op(&gc_load);
+        let finish = OpRc::new(Op::new(OpCode::Finish, &[]));
+        let injected = OpRc::new(Op::new(OpCode::IntSub, &[]));
+
+        let input_ops = vec![dmp, add.clone(), getfield, finish.clone()];
+        let prepared_ops = vec![injected, add, gc_load, finish];
+        let prepared_offsets = vec![4, 12, 24, 40];
+
+        assert_eq!(
+            map_prepared_ops_offset(&input_ops, &prepared_ops, &prepared_offsets),
+            vec![0, 12, 24, 40]
+        );
+        assert!(map_prepared_ops_offset(&input_ops, &prepared_ops, &[]).is_empty());
     }
 }

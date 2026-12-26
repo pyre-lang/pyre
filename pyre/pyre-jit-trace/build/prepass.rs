@@ -145,6 +145,7 @@ fn space_cache_header_addr(inst: &pyre_interpreter::SpaceCacheInstance) -> i64 {
         pyre_interpreter::SpaceCacheInstance::ClassDictStrategy(arc) => arc_inner_header_addr(arc),
         pyre_interpreter::SpaceCacheInstance::SysState(arc) => arc_inner_header_addr(arc),
         pyre_interpreter::SpaceCacheInstance::AppReCache(arc) => arc_inner_header_addr(arc),
+        pyre_interpreter::SpaceCacheInstance::PyPyJitCache(arc) => arc_inner_header_addr(arc),
     }
 }
 
@@ -156,6 +157,9 @@ fn space_cache_variant_qualname(key: pyre_interpreter::SpaceCacheClass) -> &'sta
         pyre_interpreter::SpaceCacheClass::SysState => "baseobjspace::SpaceCacheInstance::SysState",
         pyre_interpreter::SpaceCacheClass::AppReCache => {
             "baseobjspace::SpaceCacheInstance::AppReCache"
+        }
+        pyre_interpreter::SpaceCacheClass::PyPyJitCache => {
+            "baseobjspace::SpaceCacheInstance::PyPyJitCache"
         }
     }
 }

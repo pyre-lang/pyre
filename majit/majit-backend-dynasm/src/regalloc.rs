@@ -1089,6 +1089,8 @@ impl RegisterManager {
 /// `regalloc_mov` comes from [`RegallocMoves`], which `remap_frame_layout`
 /// drives the same way.
 pub(crate) trait RegAllocAssembler: RegallocMoves {
+    /// Record the starting machine-code offset for `op_index` (`asminfo.ops_offset`).
+    fn mark_op_offset(&mut self, _op_index: usize) {}
     /// assembler.py `regalloc_perform`. `gcmap` is the map a collecting op
     /// captured with `get_gcmap` before its call (`malloc_cond`, `cond_call`).
     fn regalloc_perform(
@@ -1720,6 +1722,9 @@ impl<'a> RegAlloc<'a> {
         for (i, op) in operations.iter().enumerate() {
             self.rm.position = i as i32;
             self.xrm.position = i as i32;
+            // Upstream x86/aarch64 walkers mark before the dead-op skip so
+            // skipped side-effect-free ops record the current code position.
+            asm.mark_op_offset(i);
 
             // x86/regalloc.py:383-386 skip dead ops
             let result = Operand::from_bound_op(op);

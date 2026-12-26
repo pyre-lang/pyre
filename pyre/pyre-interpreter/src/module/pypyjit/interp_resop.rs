@@ -2,9 +2,295 @@
 //! `DebugMergePoint`, `JitLoopInfo`, `JitInfoSnapshot`, `get_stats_snapshot`,
 //! and `get_stats_asmmemmgr`.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use pyre_interpreter::baseobjspace;
 use pyre_interpreter::{PyError, PyErrorKind};
 use pyre_object::*;
+
+/// `pypy/module/pypyjit/interp_resop.py` `Cache`, owned per `ObjSpace` via
+/// `space.fromcache(SpaceCacheClass::PyPyJitCache)`.
+pub struct Cache {
+    _space: baseobjspace::SpaceHandle,
+    w_compile_hook: AtomicUsize,
+    w_abort_hook: AtomicUsize,
+    w_trace_too_long_hook: AtomicUsize,
+    compile_hook_with_ops: AtomicBool,
+    in_recursion: AtomicBool,
+}
+
+impl Cache {
+    pub fn new(space: baseobjspace::SpaceHandle) -> Self {
+        Self {
+            _space: space,
+            w_compile_hook: AtomicUsize::new(0),
+            w_abort_hook: AtomicUsize::new(0),
+            w_trace_too_long_hook: AtomicUsize::new(0),
+            compile_hook_with_ops: AtomicBool::new(false),
+            in_recursion: AtomicBool::new(false),
+        }
+    }
+
+    fn store_hook_slot(slot: &AtomicUsize, w_hook: PyObjectRef) {
+        let addr = if w_hook.is_null() || unsafe { is_none(w_hook) } {
+            0
+        } else {
+            w_hook as usize
+        };
+        slot.store(addr, Ordering::Release);
+        if addr != 0 {
+            // `walk_object_space_cache_roots` is gated by `prebuilt_roots_dirty`
+            // on minor GCs; mark dirty so a newly installed young callable is
+            // forwarded on the next minor collection.
+            pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+        }
+    }
+
+    pub fn walk_roots(&self, forward: &mut dyn FnMut(&mut PyObjectRef)) {
+        for slot in [
+            &self.w_compile_hook,
+            &self.w_abort_hook,
+            &self.w_trace_too_long_hook,
+        ] {
+            let addr = slot.load(Ordering::Relaxed);
+            if addr == 0 {
+                continue;
+            }
+            let mut root = addr as PyObjectRef;
+            forward(&mut root);
+            slot.store(root as usize, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn set_compile_hook(&self, w_hook: PyObjectRef, with_ops: bool) {
+        Self::store_hook_slot(&self.w_compile_hook, w_hook);
+        self.compile_hook_with_ops
+            .store(with_ops, Ordering::Release);
+        self.in_recursion.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_abort_hook(&self, w_hook: PyObjectRef) {
+        Self::store_hook_slot(&self.w_abort_hook, w_hook);
+        self.in_recursion.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_trace_too_long_hook(&self, w_hook: PyObjectRef) {
+        Self::store_hook_slot(&self.w_trace_too_long_hook, w_hook);
+        self.in_recursion.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn are_hooks_enabled(&self) -> bool {
+        self.w_compile_hook.load(Ordering::Acquire) != 0
+            || self.w_abort_hook.load(Ordering::Acquire) != 0
+            || self.w_trace_too_long_hook.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn wants_compile_ops(&self) -> bool {
+        self.compile_hook_with_ops.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn in_recursion(&self) -> bool {
+        self.in_recursion.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_in_recursion(&self, val: bool) {
+        self.in_recursion.store(val, Ordering::Release);
+    }
+
+    pub(crate) fn compile_hook_addr(&self) -> usize {
+        self.w_compile_hook.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn abort_hook_addr(&self) -> usize {
+        self.w_abort_hook.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn trace_too_long_hook_addr(&self) -> usize {
+        self.w_trace_too_long_hook.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn compile_hook_or_none(&self) -> PyObjectRef {
+        match self.compile_hook_addr() {
+            0 => w_none(),
+            addr => addr as PyObjectRef,
+        }
+    }
+
+    pub(crate) fn abort_hook_or_none(&self) -> PyObjectRef {
+        match self.abort_hook_addr() {
+            0 => w_none(),
+            addr => addr as PyObjectRef,
+        }
+    }
+
+    pub(crate) fn trace_too_long_hook_or_none(&self) -> PyObjectRef {
+        match self.trace_too_long_hook_addr() {
+            0 => w_none(),
+            addr => addr as PyObjectRef,
+        }
+    }
+}
+
+/// Obtain the `pypyjit` hook [`Cache`] owned by `space`
+/// (`space.fromcache(Cache)`).
+pub fn cache_for_space(space: &baseobjspace::ObjSpace) -> std::sync::Arc<Cache> {
+    match space.fromcache(baseobjspace::SpaceCacheClass::PyPyJitCache) {
+        baseobjspace::SpaceCacheInstance::PyPyJitCache(cache) => cache,
+        _ => unreachable!("PyPyJitCache fromcache"),
+    }
+}
+
+/// Obtain the `pypyjit` hook [`Cache`] for the current object space.
+pub fn current_cache() -> std::sync::Arc<Cache> {
+    cache_for_space(baseobjspace::object_space())
+}
+
+pub(crate) fn pin_greenkey_code_ref(
+    roots: &pyre_object::gc_roots::RootScope,
+    jd_name: &str,
+    greenkey: Option<&majit_ir::GreenKey>,
+) -> Option<usize> {
+    if jd_name != "pypyjit" {
+        return None;
+    }
+    let gk = greenkey?;
+    if gk.values.len() < 3 {
+        return None;
+    }
+    let code_ptr = gk.values[2] as PyObjectRef;
+    let slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(code_ptr);
+    Some(slot)
+}
+
+/// `pypy/module/pypyjit/interp_resop.py` `wrap_greenkey`, reading any
+/// `pypyjit` `PyCode` ref from its pre-pinned shadow-stack slot so allocations
+/// cannot invalidate it.
+pub(crate) fn wrap_greenkey_pinned(
+    roots: &pyre_object::gc_roots::RootScope,
+    jd_name: &str,
+    greenkey: Option<&majit_ir::GreenKey>,
+    greenkey_repr: &str,
+    code_slot: Option<usize>,
+) -> PyObjectRef {
+    let Some(gk) = greenkey else {
+        return w_none();
+    };
+    if jd_name == "pypyjit"
+        && gk.values.len() >= 3
+        && let Some(slot) = code_slot
+    {
+        let next_instr = gk.values[0];
+        let is_being_profiled = gk.values[1] != 0;
+        let w_ofs = w_int_new(next_instr);
+        let ofs_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(w_ofs);
+        let w_code = pyre_object::gc_roots::shadow_stack_get(slot);
+        let w_ofs = pyre_object::gc_roots::shadow_stack_get(ofs_slot);
+        let w_prof = w_bool_from(is_being_profiled);
+        return w_tuple_new_from_slice(&[w_code, w_ofs, w_prof]);
+    }
+    w_str_new_managed(greenkey_repr)
+}
+
+/// `pypy/module/pypyjit/interp_resop.py` `wrap_oplist`, using pre-pinned
+/// `DebugMergePoint` code slots pushed before any allocation occurred.
+pub(crate) fn wrap_oplist_pinned(
+    roots: &pyre_object::gc_roots::RootScope,
+    ops: &[majit_metainterp::JitHookOp],
+    dmp_code_slots: &[Option<usize>],
+) -> PyObjectRef {
+    if ops.is_empty() {
+        return w_list_new_empty();
+    }
+    let _ = wrapped_op::public_type();
+    let _ = guard_op::public_type();
+    let _ = debug_merge_point::public_type();
+
+    let mut item_slots: Vec<usize> = Vec::with_capacity(ops.len());
+    for (idx, op) in ops.iter().enumerate() {
+        let w_name = w_str_new_managed(&op.name);
+        let name_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(w_name);
+
+        let w_repr = w_str_new_managed(&op.repr);
+        let repr_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(w_repr);
+
+        let obj = match &op.kind {
+            majit_metainterp::JitHookOpKind::DebugMergePoint {
+                jd_name,
+                call_depth,
+                call_id,
+                greenkey,
+                greenkey_repr,
+            } => {
+                let w_jd_name = w_str_new_managed(jd_name);
+                let jd_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = roots.pin_root(w_jd_name);
+
+                let code_slot = dmp_code_slots.get(idx).copied().flatten();
+                let w_gk = wrap_greenkey_pinned(
+                    roots,
+                    jd_name,
+                    greenkey.as_ref(),
+                    greenkey_repr,
+                    code_slot,
+                );
+                let gk_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = roots.pin_root(w_gk);
+
+                debug_merge_point::W_DebugMergePoint::allocate(
+                    debug_merge_point::W_DebugMergePoint {
+                        ob: PyObject {
+                            ob_type: std::ptr::null(),
+                            w_class: std::ptr::null_mut(),
+                        },
+                        w_name: pyre_object::gc_roots::shadow_stack_get(name_slot),
+                        w_repr: pyre_object::gc_roots::shadow_stack_get(repr_slot),
+                        offset: -1,
+                        w_jd_name: pyre_object::gc_roots::shadow_stack_get(jd_slot),
+                        call_depth: *call_depth,
+                        call_id: *call_id,
+                        w_greenkey: pyre_object::gc_roots::shadow_stack_get(gk_slot),
+                    },
+                )
+            }
+            majit_metainterp::JitHookOpKind::Guard { hash } => {
+                guard_op::W_GuardOp::allocate(guard_op::W_GuardOp {
+                    ob: PyObject {
+                        ob_type: std::ptr::null(),
+                        w_class: std::ptr::null_mut(),
+                    },
+                    w_name: pyre_object::gc_roots::shadow_stack_get(name_slot),
+                    w_repr: pyre_object::gc_roots::shadow_stack_get(repr_slot),
+                    offset: op.offset,
+                    hash: *hash,
+                })
+            }
+            majit_metainterp::JitHookOpKind::Normal => {
+                wrapped_op::W_WrappedOp::allocate(wrapped_op::W_WrappedOp {
+                    ob: PyObject {
+                        ob_type: std::ptr::null(),
+                        w_class: std::ptr::null_mut(),
+                    },
+                    w_name: pyre_object::gc_roots::shadow_stack_get(name_slot),
+                    w_repr: pyre_object::gc_roots::shadow_stack_get(repr_slot),
+                    offset: op.offset,
+                })
+            }
+        };
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(obj);
+        item_slots.push(slot);
+    }
+
+    let items: Vec<PyObjectRef> = item_slots
+        .into_iter()
+        .map(pyre_object::gc_roots::shadow_stack_get)
+        .collect();
+    w_list_new_object(items)
+}
 
 fn w_str_from_arg(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let text = baseobjspace::text_wtf8_w(obj)?.to_owned();
@@ -816,6 +1102,7 @@ pub(super) fn get_stats_asmmemmgr(args: &[PyObjectRef]) -> Result<PyObjectRef, P
 
 /// `pypy/module/pypyjit/interp_resop.py` `set_compile_hook`.
 pub(super) fn set_compile_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    let cache = current_cache();
     let roots = pyre_object::gc_roots::push_roots();
     let base = pin_opt_slice(&roots, args, 2);
     let operations = match reload_slot(base, 1) {
@@ -824,21 +1111,23 @@ pub(super) fn set_compile_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyEr
     };
     let w_hook = reload_slot(base, 0).unwrap_or_else(w_none);
     drop(roots);
-    super::hooks::set_compile_hook_state(w_hook, operations != 0);
+    cache.set_compile_hook(w_hook, operations != 0);
     Ok(w_none())
 }
 
 /// `pypy/module/pypyjit/interp_resop.py` `set_abort_hook`.
 pub(super) fn set_abort_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    let cache = current_cache();
     let w_hook = args.first().copied().unwrap_or_else(w_none);
-    super::hooks::set_abort_hook_state(w_hook);
+    cache.set_abort_hook(w_hook);
     Ok(w_none())
 }
 
 /// `pypy/module/pypyjit/interp_resop.py` `set_trace_too_long_hook`.
 pub(super) fn set_trace_too_long_hook(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    let cache = current_cache();
     let w_hook = args.first().copied().unwrap_or_else(w_none);
-    super::hooks::set_trace_too_long_hook_state(w_hook);
+    cache.set_trace_too_long_hook(w_hook);
     Ok(w_none())
 }
 
@@ -1248,6 +1537,30 @@ mod tests {
         assert!(hooks::are_hooks_enabled());
         pyre_interpreter::call::call_function_impl_result(set_tl, &[w_none()]).unwrap();
         assert!(!hooks::are_hooks_enabled());
+    }
+
+    #[test]
+    fn pypyjit_cache_is_isolated_per_space_and_preserves_empty_greenkey() {
+        let _ctx = pyre_interpreter::PyExecutionContext::default();
+        let space_a = baseobjspace::ObjSpace::new();
+        let space_b = baseobjspace::ObjSpace::new();
+        let cache_a = cache_for_space(&space_a);
+        let cache_b = cache_for_space(&space_b);
+        assert!(!std::sync::Arc::ptr_eq(&cache_a, &cache_b));
+
+        let hook_fn =
+            pyre_interpreter::gateway::make_module_builtin_function("noop", |_| Ok(w_none()));
+        cache_a.set_compile_hook(hook_fn, true);
+        assert!(cache_a.are_hooks_enabled());
+        assert!(!cache_b.are_hooks_enabled());
+        assert!(!current_cache().are_hooks_enabled());
+
+        // Empty green key on non-pypyjit driver returns the repr string, not None.
+        let roots = pyre_object::gc_roots::push_roots();
+        let empty = majit_ir::GreenKey::default();
+        let w_gk = wrap_greenkey_pinned(&roots, "unpackiterable", Some(&empty), "loc_str", None);
+        assert!(unsafe { !is_none(w_gk) });
+        assert_eq!(unsafe { w_str_get_wtf8(w_gk) }, "loc_str");
     }
 }
 

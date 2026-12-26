@@ -279,6 +279,9 @@ pub struct AsmInfo {
     pub code_addr: usize,
     /// Size of the generated code in bytes.
     pub code_size: usize,
+    /// Per-op byte offsets relative to the trace entry point (`asminfo.ops_offset`).
+    /// Parallel to the compiled `ops` slice; empty when a backend does not emit them.
+    pub ops_offset: Vec<i64>,
 }
 
 /// Tracks alternative loop versions to compile after the main loop.

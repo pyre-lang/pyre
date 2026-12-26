@@ -7774,6 +7774,8 @@ impl majit_metainterp::JitHookInterface for PyPyJitHookInterface {
         pyre_interpreter::module::pypyjit::hooks::wants_compile_ops()
     }
 
+    fn before_compile(&self, _info: majit_metainterp::JitHookDebugInfo) {}
+
     fn after_compile(&self, info: majit_metainterp::JitHookDebugInfo) {
         if !pyre_interpreter::module::pypyjit::hooks::can_fire_compile_hook() {
             return;
@@ -7781,6 +7783,8 @@ impl majit_metainterp::JitHookInterface for PyPyJitHookInterface {
         let _nested = NestedTraceGuard::enter(&driver_pair().0);
         pyre_interpreter::module::pypyjit::hooks::on_after_compile(info, false);
     }
+
+    fn before_compile_bridge(&self, _info: majit_metainterp::JitHookDebugInfo) {}
 
     fn after_compile_bridge(&self, info: majit_metainterp::JitHookDebugInfo) {
         if !pyre_interpreter::module::pypyjit::hooks::can_fire_compile_hook() {

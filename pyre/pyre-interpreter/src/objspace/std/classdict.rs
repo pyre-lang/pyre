@@ -102,7 +102,9 @@ impl ClassDictStrategyCache {
 fn class_dict_strategy_from_space(space: &ObjSpace) -> Arc<ClassDictStrategyCache> {
     match space.fromcache(SpaceCacheClass::ClassDictStrategy) {
         SpaceCacheInstance::ClassDictStrategy(strategy) => strategy,
-        SpaceCacheInstance::SysState(_) | SpaceCacheInstance::AppReCache(_) => {
+        SpaceCacheInstance::SysState(_)
+        | SpaceCacheInstance::AppReCache(_)
+        | SpaceCacheInstance::PyPyJitCache(_) => {
             unreachable!("ClassDictStrategy fromcache")
         }
     }

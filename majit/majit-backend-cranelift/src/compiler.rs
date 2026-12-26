@@ -22098,6 +22098,7 @@ impl majit_backend::Backend for CraneliftBackend {
         let info = AsmInfo {
             code_addr: compiled.code_ptr as usize,
             code_size: compiled.code_size,
+            ops_offset: Vec::new(),
         };
         register_call_assembler_target(token, &compiled)?;
         if let Err(err) = install_call_assembler_expectations(
@@ -22308,6 +22309,7 @@ impl majit_backend::Backend for CraneliftBackend {
         let info = AsmInfo {
             code_addr: compiled.code_ptr as usize,
             code_size: compiled.code_size,
+            ops_offset: Vec::new(),
         };
         install_call_assembler_expectations(
             CallAssemblerCallerId::BridgeTrace(compiled.trace_id),

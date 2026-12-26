@@ -5927,6 +5927,7 @@ impl majit_backend::Backend for WasmBackend {
         Ok(AsmInfo {
             code_addr: 0,
             code_size,
+            ops_offset: Vec::new(),
         })
     }
 
@@ -6626,6 +6627,7 @@ impl majit_backend::Backend for WasmBackend {
                             return Ok(AsmInfo {
                                 code_addr: 0,
                                 code_size: 0,
+                                ops_offset: Vec::new(),
                             });
                         }
                     }
@@ -7013,6 +7015,7 @@ impl majit_backend::Backend for WasmBackend {
         Ok(AsmInfo {
             code_addr: 0,
             code_size,
+            ops_offset: Vec::new(),
         })
     }
 
