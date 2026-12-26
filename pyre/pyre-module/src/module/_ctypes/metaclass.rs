@@ -2879,10 +2879,14 @@ fn array_value_del(_args: &[PyObjectRef]) -> PyResult {
     ))
 }
 
-fn char_array_raw_del(_args: &[PyObjectRef]) -> PyResult {
-    Err(pyre_interpreter::PyError::attribute_error(
-        "cannot delete attribute",
-    ))
+/// [3.15-spec] `raw` is a getset without a deleter; `lib_pypy/_ctypes/array.py`
+/// has a `property`, whose error names it "property of '%s' object has no
+/// deleter".
+fn char_array_raw_del(args: &[PyObjectRef]) -> PyResult {
+    Err(pyre_interpreter::PyError::attribute_error(format!(
+        "attribute 'raw' of '{}' objects cannot be deleted",
+        cdata::value_type_name(args[1]),
+    )))
 }
 
 fn install_char_array_getsets(cls: PyObjectRef) {

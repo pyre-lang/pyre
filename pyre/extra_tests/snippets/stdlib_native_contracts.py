@@ -22,12 +22,14 @@ from ctypes import (
     CFUNCTYPE,
     Structure,
     c_byte,
+    c_char,
     c_double,
     c_int,
     c_longlong,
     c_short,
     c_ubyte,
     c_void_p,
+    c_wchar,
     cast,
 )
 
@@ -436,6 +438,28 @@ def apply_body(function, value):
 
 assert APPLY(apply_body)(inner, 20) == 42
 assert cast(pair_callback, c_void_p).value
+
+
+# A character array's `value` and `raw` refuse deletion; `raw` names the
+# receiver's own class.
+class CharArray(c_char * 3):
+    pass
+
+
+for owner, name, kind, message in (
+    (c_char * 3, "value", TypeError, "can't delete attribute"),
+    (c_wchar * 3, "value", TypeError, "can't delete attribute"),
+    (c_char * 3, "raw", AttributeError,
+     "attribute 'raw' of 'c_char_Array_3' objects cannot be deleted"),
+    (CharArray, "raw", AttributeError,
+     "attribute 'raw' of 'CharArray' objects cannot be deleted"),
+):
+    try:
+        delattr(owner(), name)
+    except kind as exc:
+        assert str(exc) == message, str(exc)
+    else:
+        raise AssertionError((owner, name))
 
 
 # struct: buffer arguments go through the space buffer protocol, so a
