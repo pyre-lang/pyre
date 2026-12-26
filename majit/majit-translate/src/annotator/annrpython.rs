@@ -4015,6 +4015,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let p1 = _ptr::new(ll_ptrtype.clone(), Ok(None));

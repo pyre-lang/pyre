@@ -5117,6 +5117,7 @@ mod tests {
                             args: vec![],
                             result:
                                 crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void,
+                            _id: Default::default(),
                         },
                     ),
                 },
@@ -5141,6 +5142,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             }),
         });
         let args = super::super::argument::ArgumentsForTranslation::new(
@@ -5169,6 +5171,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![OBJECTPTR.clone()],
                 result: OBJECTPTR.clone(),
+                _id: Default::default(),
             }),
         });
         let args =
@@ -5200,6 +5203,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args =
@@ -5225,6 +5229,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args = super::super::argument::ArgumentsForTranslation::new(
@@ -5252,6 +5257,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             }),
         }));
         let args = super::super::argument::ArgumentsForTranslation::new(vec![], None, None);
@@ -5272,6 +5278,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let s_attr = SomeString::new(false, false);
@@ -5295,6 +5302,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let s_attr = SomeString::new(false, false);
@@ -5321,6 +5329,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut s_attr = SomeString::new(false, false);
@@ -5341,6 +5350,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut s_attr = SomeString::new(false, false);
@@ -6544,6 +6554,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let mut p1 = SomeValue::Ptr(SomePtr::new(ll_ptrtype.clone()));
@@ -6570,6 +6581,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let p1 = _ptr::new(ll_ptrtype.clone(), Ok(None));

@@ -12018,6 +12018,7 @@ fn jit_intrinsic_false_funcptr(
     let ft = FuncType {
         args: vec![arg_lltype],
         result: LowLevelType::Bool,
+        _id: Default::default(),
     };
     let ptr = functionptr_for_graph_with_type(&graph, ft.clone());
     Ok(Constant::with_concretetype(

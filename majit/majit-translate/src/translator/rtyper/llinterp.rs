@@ -4767,6 +4767,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
         )
     }
@@ -5531,7 +5532,11 @@ mod tests {
 
     fn graphless(name: &str, args: Vec<LowLevelType>, result: LowLevelType) -> _ptr {
         functionptr(
-            FuncType { args, result },
+            FuncType {
+                args,
+                result,
+                _id: Default::default(),
+            },
             name,
             None,
             Some(name.to_string()),
@@ -5792,6 +5797,7 @@ mod tests {
         let arity_ft = FuncType {
             args: vec![],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let arity_ptr = functionptr_for_graph_with_type(&graph, arity_ft);
         let arity_err = eval_funcptr(&arity_ptr, &[]).expect_err("arity mismatch");
@@ -5809,6 +5815,7 @@ mod tests {
         let type_ft = FuncType {
             args: vec![LowLevelType::Float, LowLevelType::Float],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let type_ptr = functionptr_for_graph_with_type(&graph, type_ft);
         let type_err = eval_funcptr(
@@ -5858,6 +5865,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Unsigned],
             result: LowLevelType::Unsigned,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         let out = eval_funcptr(&ptr, &[LowLevelValue::Unsigned(7)]).expect("unsigned identity");
@@ -5904,6 +5912,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::SingleFloat],
             result: LowLevelType::SingleFloat,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         let interp = Rc::new(LLInterpreter::new(fixture_typer(), false, None));
@@ -6759,6 +6768,7 @@ mod tests {
         let tgt = LowLevelType::Func(Box::new(FuncType {
             args: vec![],
             result: LowLevelType::Void,
+            _id: Default::default(),
         }));
         let err = super::cast_primitive(&tgt, None, &LLValue::Int(1), "cast_primitive")
             .expect_err("non-Primitive TGT");
@@ -7317,6 +7327,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::SignedLongLongLong,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         let out = eval_funcptr(&ptr, &[LowLevelValue::Signed(1)]).expect("cast to 128-bit");

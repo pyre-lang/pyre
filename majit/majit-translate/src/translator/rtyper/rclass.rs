@@ -336,6 +336,7 @@ static OBJECT_FAMILY: LazyLock<ObjectFamilyTypes> = LazyLock::new(|| {
         TO: PtrTarget::Func(FuncType {
             args: Vec::new(),
             result: objectptr.clone(),
+            _id: Default::default(),
         }),
     }));
     let body = Struct::with_hints(
@@ -4061,6 +4062,7 @@ impl InstanceRepr {
             lltype::FuncType {
                 args: vec![source_repr.lowleveltype().clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
         )))
     }
@@ -5846,6 +5848,7 @@ impl Repr for InstanceRepr {
                     FuncType {
                         args: vec![arg_lltype],
                         result: result_lltype,
+                        _id: Default::default(),
                     },
                     "PyError::to_exc_object",
                     Some("PyError.to_exc_object".to_string()),

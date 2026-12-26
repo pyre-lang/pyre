@@ -186,6 +186,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             }),
         };
         let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
@@ -421,6 +422,7 @@ mod tests {
         let ft = FuncType {
             args: vec![OBJECTPTR.clone()],
             result: OBJECTPTR.clone(),
+            _id: Default::default(),
         };
         f_var.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
             TO: PtrTarget::Func(ft),

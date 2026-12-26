@@ -50,7 +50,7 @@ thread_local! {
     static PTR_BECOME_TARGETS: RefCell<HashMap<u64, _ptr>> = RefCell::new(HashMap::new());
 
     /// `TLS.seeing` of `saferecursive`: the calls that are running.
-    static TLS_SEEING: RefCell<Vec<(&'static str, SeeingKey)>> = const { RefCell::new(Vec::new()) };
+    static TLS_SEEING: RefCell<Vec<(&'static str, u64)>> = const { RefCell::new(Vec::new()) };
 
     /// `_subarray._cache` (lltype.py) — keyed by the parent
     /// container's identity and the `baseoffset_or_fieldname`, so two
@@ -817,19 +817,8 @@ impl fmt::Debug for ContainerId {
     }
 }
 
-/// `id(arg)` in the `seeingkey` of `saferecursive`.
-#[derive(PartialEq)]
-enum SeeingKey {
-    Container(u64),
-    /// A function type behind this forward reference (`target_id`).
-    Forward(usize),
-    /// A function type has no id of its own, so an equal one counts as the
-    /// same object.
-    Func(FuncType),
-}
-
 /// `saferecursive(func, '...')` of the functions below.
-fn saferecursive(func: &'static str, id: SeeingKey, body: impl FnOnce() -> String) -> String {
+fn saferecursive(func: &'static str, id: u64, body: impl FnOnce() -> String) -> String {
     /// The `finally` of `saferecursive`.
     struct Seeing;
     impl Drop for Seeing {
@@ -857,9 +846,6 @@ impl fmt::Display for LowLevelType {
             LowLevelType::FixedSizeArray(t) => t.fmt(f),
             LowLevelType::Opaque(t) => t.fmt(f),
             LowLevelType::ForwardReference(t) => match t.resolved() {
-                Some(LowLevelType::Func(real)) => {
-                    f.write_str(&real._str(SeeingKey::Forward(t.target_id())))
-                }
                 Some(real) => real.fmt(f),
                 None => f.write_str(match t._gckind {
                     GcKind::Raw => "ForwardReference",
@@ -888,25 +874,19 @@ impl fmt::Display for PtrTarget {
     }
 }
 
-impl FuncType {
-    /// `__str__`.
-    fn _str(&self, id: SeeingKey) -> String {
-        saferecursive("FuncType.__str__", id, || {
-            let args: Vec<String> = self.args.iter().map(ToString::to_string).collect();
-            format!("Func ( {} ) -> {}", args.join(", "), self.result)
-        })
-    }
-}
-
+/// `FuncType.__str__`.
 impl fmt::Display for FuncType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self._str(SeeingKey::Func(self.clone())))
+        f.write_str(&saferecursive("FuncType.__str__", self._id.0, || {
+            let args: Vec<String> = self.args.iter().map(ToString::to_string).collect();
+            format!("Func ( {} ) -> {}", args.join(", "), self.result)
+        }))
     }
 }
 
 impl Struct {
     fn _str_fields(&self) -> String {
-        let id = SeeingKey::Container(self._id.0);
+        let id = self._id.0;
         saferecursive("Struct._str_fields", id, || {
             let field = |name: &String| format!("{name}: {}", self._flds.get(name).unwrap());
             self._names.iter().map(field).collect::<Vec<_>>().join(", ")
@@ -924,7 +904,7 @@ impl fmt::Display for Struct {
 
 impl Array {
     fn _str_fields(&self) -> String {
-        let id = SeeingKey::Container(self._id.0);
+        let id = self._id.0;
         saferecursive("Array._str_fields", id, || {
             let of = match &self.OF {
                 LowLevelType::ForwardReference(t) => t.resolved(),
@@ -970,7 +950,7 @@ impl fmt::Display for Array {
 
 impl FixedSizeArray {
     fn _str_fields(&self) -> String {
-        let id = SeeingKey::Container(self._id.0);
+        let id = self._id.0;
         saferecursive("FixedSizeArray._str_fields", id, || self.OF.to_string())
     }
 }
@@ -1395,6 +1375,7 @@ impl Hash for LowLevelType {
 pub struct FuncType {
     pub args: Vec<ConcretetypePlaceholder>,
     pub result: ConcretetypePlaceholder,
+    pub _id: ContainerId,
 }
 
 /// RPython `Struct`/`GcStruct` (`lltype.py`).
@@ -1921,10 +1902,7 @@ fn repr_const(value: &ConstValue) -> String {
         | ConstValue::RInt(..) => format!("{value}L"),
         ConstValue::Float(bits) => repr_float(f64::from_bits(*bits)),
         ConstValue::SingleFloat(bits) => {
-            format!(
-                "r_singlefloat({})",
-                repr_float(f32::from_bits(*bits).into())
-            )
+            format!("r_singlefloat({})", str_float(f32::from_bits(*bits).into()))
         }
         ConstValue::LongFloat(value) => repr_longfloat(value),
         ConstValue::ByteStr(value) => {
@@ -1944,8 +1922,12 @@ fn repr_const(value: &ConstValue) -> String {
                 items.iter().map(item).collect::<Vec<_>>().join(", ")
             )
         }
+        ConstValue::ModuleDict(dict) => repr_const(&ConstValue::Dict(Arc::new(
+            dict.items().into_iter().collect(),
+        ))),
         ConstValue::LowLevelType(T) => format!("<{T}>"),
         ConstValue::LLPtr(ptr) => format!("<{ptr}>"),
+        ConstValue::Repr(repr) => repr.as_repr().repr_string(),
         value => value.to_string(),
     }
 }
@@ -1974,6 +1956,32 @@ fn repr_float(value: f64) -> String {
     }
 }
 
+/// `str` of a float: `'%.12g'`, with `.0` after an integer.
+fn str_float(value: f64) -> String {
+    if !value.is_finite() {
+        return repr_float(value);
+    }
+    let short = |digits: &str| {
+        let digits = digits.trim_end_matches('0');
+        digits.strip_suffix('.').unwrap_or(digits).to_string()
+    };
+    let digits = format!("{value:.11e}");
+    let (mantissa, exponent) = digits.split_once('e').expect("an exponent");
+    let exponent: i32 = exponent.parse().expect("an exponent");
+    match exponent {
+        -4..=10 => {
+            let digits = short(&format!("{value:.*}", (11 - exponent) as usize));
+            let point = if digits.contains('.') { "" } else { ".0" };
+            format!("{digits}{point}")
+        }
+        11 => format!("{value:.0}.0"),
+        _ => {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{}e{sign}{:02}", short(mantissa), exponent.abs())
+        }
+    }
+}
+
 impl LowLevelValue {
     /// `repr(value)` of a container cell.
     fn _repr(&self) -> String {
@@ -1989,10 +1997,7 @@ impl LowLevelValue {
             LowLevelValue::Bool(false) => "False".to_string(),
             LowLevelValue::Float(bits) => repr_float(f64::from_bits(*bits)),
             LowLevelValue::SingleFloat(bits) => {
-                format!(
-                    "r_singlefloat({})",
-                    repr_float(f32::from_bits(*bits).into())
-                )
+                format!("r_singlefloat({})", str_float(f32::from_bits(*bits).into()))
             }
             LowLevelValue::LongFloat(value) => repr_longfloat(value),
             LowLevelValue::Char(c) => repr_str("", &[(*c).into()]),
@@ -2169,7 +2174,11 @@ impl fmt::Display for _ptr_obj {
             _ptr_obj::Wref(wref) => wref.fmt(f),
             _ptr_obj::Subarray(obj) => obj.fmt(f),
             _ptr_obj::ArrayLenRef(obj) => {
-                write!(f, "<_arraylenref object at {:#x}>", obj._identity)
+                write!(
+                    f,
+                    "<rpython.rtyper.lltypesystem.lltype._arraylenref object at {:#x}>",
+                    obj._identity
+                )
             }
             _ptr_obj::EndMarker(obj) => obj.fmt(f),
             _ptr_obj::IntCast(n) => n.fmt(f),
@@ -6211,6 +6220,7 @@ impl ForwardReference {
             );
         }
         match &mut realcontainertype {
+            LowLevelType::Func(t) => t._id = ContainerId::default(),
             LowLevelType::Struct(t) => t._id = ContainerId::default(),
             LowLevelType::Array(t) => t._id = ContainerId::default(),
             LowLevelType::FixedSizeArray(t) => t._id = ContainerId::default(),
@@ -8173,6 +8183,7 @@ where
         FuncType {
             args: llinputs,
             result: lloutput,
+            _id: Default::default(),
         }
     };
     Ok(functionptr_for_graph_with_type(graph, ft))
@@ -8672,6 +8683,22 @@ mod tests {
             array(LowLevelType::Float, 4, &floats).to_string(),
             "* array [ 1.0, 0.1, 1e+16, 1e-07 ]"
         );
+        // `r_singlefloat.__repr__` formats with `%s`.
+        let singles = [0.1f32, 3.0, 1e-5, 1e11, 1e12, 1e16];
+        let singles = singles.map(|x| LowLevelValue::SingleFloat(x.to_bits()));
+        let text = [
+            "0.10000000149",
+            "3.0",
+            "9.99999974738e-06",
+            "99999997952.0",
+            "999999995904.0",
+            "1.00000002726e+16",
+        ];
+        let text = text.map(|x| format!("r_singlefloat({x})")).join(", ");
+        assert_eq!(
+            array(LowLevelType::SingleFloat, 6, &singles).to_string(),
+            format!("* array [ {text} ]")
+        );
         let unsigned = [LowLevelValue::Unsigned(7)];
         assert_eq!(
             array(LowLevelType::Unsigned, 1, &unsigned).to_string(),
@@ -8789,6 +8816,11 @@ mod tests {
         let chars = Array::with_hints(LowLevelType::Char, hints(&["nolength", "immutable"]));
         let void = Array::with_hints(LowLevelType::Char, hints(&["render_as_void"]));
         let list = ConstValue::List(Arc::new(vec![ConstValue::None]));
+        let module_dict = crate::flowspace::model::ModuleDict::default();
+        module_dict.set("x", ConstValue::Int(3));
+        let string_repr = crate::flowspace::model::ReprConst::new_shared(
+            crate::translator::rtyper::rstr::string_repr(),
+        );
         let others = [
             ("render_as_void", ConstValue::Int(1)),
             ("a", ConstValue::Float(1.0f64.to_bits())),
@@ -8797,6 +8829,8 @@ mod tests {
                 ConstValue::Tuple(vec![ConstValue::byte_str("x"), list]),
             ),
             ("c", ConstValue::Tuple(vec![ConstValue::UInt(2)])),
+            ("d", ConstValue::ModuleDict(module_dict)),
+            ("e", ConstValue::Repr(string_repr)),
         ];
         let others = others
             .map(|(name, value)| (name.to_string(), value))
@@ -8805,6 +8839,7 @@ mod tests {
         let func = FuncType {
             args: vec![LowLevelType::Signed, ptr(boxed(chars.clone()))],
             result: LowLevelType::Void,
+            _id: Default::default(),
         };
         let fixed = FixedSizeArray::new(LowLevelType::Float, 2);
         for (T, text) in [
@@ -8815,7 +8850,7 @@ mod tests {
             (boxed(void), "Array of void {'render_as_void': True} "),
             (
                 boxed(others),
-                "Array of void {'render_as_void': 1, 'a': 1.0, 'b': ('x', [None]), 'c': (2L,)} ",
+                "Array of void {'render_as_void': 1, 'a': 1.0, 'b': ('x', [None]), 'c': (2L,), 'd': {'x': 3}, 'e': <StringRepr * GcStruct rpy_string { hash, chars }>} ",
             ),
             (boxed(Array::gc(LowLevelType::Signed)), "GcArray of Signed "),
             (
@@ -8877,6 +8912,7 @@ mod tests {
             LowLevelType::Func(Box::new(FuncType {
                 args: vec![ptr(T.clone())],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }))
         };
         let (become_real, this) = forward();
@@ -8888,7 +8924,13 @@ mod tests {
         let (become_real, this) = forward();
         let real = func(&this);
         become_real.r#become(array(&real)).unwrap();
+        let other = func(&this);
+        assert_eq!(real, other);
         assert_eq!(real.to_string(), "Func ( * Array of * ...  ) -> Void");
+        assert_eq!(
+            other.to_string(),
+            "Func ( * Array of * Func ( * Array of ...  ) -> Void  ) -> Void"
+        );
     }
 
     /// `_struct._getattr` and `_array.getitem` check the cell unless
@@ -9227,6 +9269,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Ptr(Box::new(self_ptr_t.clone()))],
                 result: LowLevelType::Ptr(Box::new(rtti_ptr_t)),
+                _id: Default::default(),
             },
             "query",
             None,
@@ -9236,6 +9279,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Ptr(Box::new(self_ptr_t))],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "destr",
             None,
@@ -9447,6 +9491,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "f",
             None,
@@ -9465,6 +9510,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "g",
             None,
@@ -9483,6 +9529,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "h",
             None,
@@ -9497,6 +9544,7 @@ mod tests {
         let ft = FuncType {
             args: vec![],
             result: LowLevelType::Void,
+            _id: Default::default(),
         };
         let p1 = functionptr(ft.clone(), "f", None, Some("f".to_string()));
         let _ptr_obj::Func(func) = p1._obj().unwrap() else {
@@ -9604,6 +9652,7 @@ mod tests {
                 TO: PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             })),
         ] {
@@ -9687,6 +9736,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Void, LowLevelType::Void],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         }));
         assert_eq!(ptr.short_name(), "Ptr Func(Void, Void)->Void");
@@ -9714,6 +9764,7 @@ mod tests {
                 TO: PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             },
             Err(DelayedPointer),
@@ -10889,6 +10940,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -10906,6 +10958,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -10923,6 +10976,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "f".into(),
             None,
@@ -10938,6 +10992,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             },
             "f".into(),
             None,

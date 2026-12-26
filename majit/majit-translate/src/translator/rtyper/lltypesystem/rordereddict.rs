@@ -16337,7 +16337,11 @@ mod tests {
     fn funcptr_repr(args: Vec<LowLevelType>, result: LowLevelType) -> Arc<dyn Repr> {
         use crate::translator::rtyper::rmodel::PtrRepr;
         Arc::new(PtrRepr::new(Ptr {
-            TO: PtrTarget::Func(FuncType { args, result }),
+            TO: PtrTarget::Func(FuncType {
+                args,
+                result,
+                _id: Default::default(),
+            }),
         })) as Arc<dyn Repr>
     }
 
@@ -16354,7 +16358,11 @@ mod tests {
     fn funcptr_const(name: &str, args: Vec<LowLevelType>, result: LowLevelType) -> ConstValue {
         ConstValue::LLPtr(Box::new(
             crate::translator::rtyper::lltypesystem::lltype::functionptr(
-                FuncType { args, result },
+                FuncType {
+                    args,
+                    result,
+                    _id: Default::default(),
+                },
                 name,
                 None,
                 None::<String>,
@@ -16404,6 +16412,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed; n_args],
                 result,
+                _id: Default::default(),
             },
         )))
     }
@@ -16527,6 +16536,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![key_lltype.clone()],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }));
         let helper = build_ll_keyhash_custom_helper_graph(
@@ -16562,6 +16572,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![key_lltype.clone(), key_lltype.clone()],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             }),
         }));
         let helper = build_ll_keyeq_custom_helper_graph(

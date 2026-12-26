@@ -953,6 +953,7 @@ pub fn llhelper_args(f: &HostObject, ARGS: Vec<LowLevelType>, RESULT: LowLevelTy
             TO: PtrTarget::Func(FuncType {
                 args: ARGS,
                 result: RESULT,
+                _id: Default::default(),
             }),
         },
         f,
@@ -1365,7 +1366,11 @@ impl MixLevelHelperAnnotator {
                 .getdelayedrepr(&s_result, false)?
                 .lowleveltype()
                 .clone();
-            Some(LowLevelType::Func(Box::new(FuncType { args, result })))
+            Some(LowLevelType::Func(Box::new(FuncType {
+                args,
+                result,
+                _id: Default::default(),
+            })))
         } else {
             None
         };
@@ -2203,6 +2208,7 @@ mod tests {
         let func_t = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let fnptr = lltype::functionptr(
             func_t,
@@ -2271,6 +2277,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let s_f = lowlevel_type_const_annotation(LowLevelType::Ptr(Box::new(f_type.clone())));
@@ -2292,6 +2299,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let ptr_lltype = LowLevelType::Ptr(Box::new(f_type.clone()));

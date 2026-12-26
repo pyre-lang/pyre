@@ -2815,6 +2815,7 @@ mod tests {
             FuncType {
                 args: vec![LowLevelType::Ptr(Box::new(self_ptr_t))],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "destr",
             None,
@@ -3079,6 +3080,7 @@ mod tests {
         let null_destr = nullptr(LowLevelType::Func(Box::new(FuncType {
             args: vec![LowLevelType::Ptr(Box::new(self_ptr_t))],
             result: LowLevelType::Void,
+            _id: Default::default(),
         })))
         .unwrap();
         attachRuntimeTypeInfo_with_ptrs(&mut struct_ty, None, Some(null_destr)).unwrap();

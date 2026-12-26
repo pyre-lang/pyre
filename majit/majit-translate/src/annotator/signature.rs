@@ -488,7 +488,7 @@ impl std::fmt::Debug for EnforcedArg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EnforcedArg::Const(value) => value.fmt(f),
-            EnforcedArg::Spec(spec) => spec().fmt(f),
+            EnforcedArg::Spec(_) => f.write_str("<annotation>"),
             EnforcedArg::Function(_) => f.write_str("<function>"),
         }
     }

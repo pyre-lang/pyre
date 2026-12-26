@@ -3631,6 +3631,7 @@ mod tests {
         let func_type = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let key = GraphKey::of(graph).as_usize();
         let ptr = functionptr(func_type, name, Some(key), Some(name.to_string()));

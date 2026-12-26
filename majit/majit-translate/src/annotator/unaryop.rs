@@ -6453,6 +6453,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "f",
             None,
@@ -6462,6 +6463,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         s_ptr.base.const_box = Some(Constant::new(ConstValue::LLPtr(Box::new(ptr))));
@@ -6654,6 +6656,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut v_ptr = Variable::named("p");
@@ -6688,6 +6691,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut v_ptr = Variable::named("p");
@@ -6833,6 +6837,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let _ = someptr_nonconst_attr_error(SomeValue::Ptr(s_ptr), false);
@@ -6848,6 +6853,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let _ = someptr_nonconst_attr_error(SomeValue::Ptr(s_ptr), true);

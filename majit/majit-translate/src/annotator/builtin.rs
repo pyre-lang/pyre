@@ -5906,6 +5906,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }));
         let s_arg = SomeValue::Integer(SomeInteger::new(false, false));
@@ -5931,6 +5932,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }));
         let s_arg = SomeValue::Integer(SomeInteger::new(false, false));

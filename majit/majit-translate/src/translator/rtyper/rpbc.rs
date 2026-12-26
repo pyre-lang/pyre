@@ -557,6 +557,7 @@ pub(crate) mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed; arity],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             name,
             None,
@@ -664,6 +665,7 @@ pub(crate) mod tests {
                 fntype: FuncType {
                     args: vec![LowLevelType::Signed],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 },
                 attrname: None,
             })));
@@ -673,6 +675,7 @@ pub(crate) mod tests {
             fntype: FuncType {
                 args: vec![LowLevelType::Signed, LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             attrname: None,
         };

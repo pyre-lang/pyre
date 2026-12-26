@@ -1426,6 +1426,7 @@ mod tests {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![lltype::LowLevelType::Signed],
                 result: lltype::LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let s_ptr = SomeValue::Ptr(SomePtr::new(ptr.clone()));
@@ -1520,6 +1521,7 @@ mod tests {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![crate::translator::rtyper::rclass::OBJECTPTR.clone()],
                 result: lltype::LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args = ArgumentsForTranslation::new(vec![Some(inst)], None, None);
@@ -1549,6 +1551,7 @@ mod tests {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![unrelated],
                 result: lltype::LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args = ArgumentsForTranslation::new(vec![Some(inst)], None, None);
@@ -1570,6 +1573,7 @@ mod tests {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![crate::translator::rtyper::rclass::OBJECTPTR.clone()],
                 result: lltype::LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args = ArgumentsForTranslation::new(vec![Some(s_none())], None, None);
@@ -1616,6 +1620,7 @@ mod tests {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![],
                 result: lltype::LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let SomeValue::Ptr(s_ptr) = lltype_to_annotation(ptr.clone()) else {
@@ -1689,6 +1694,7 @@ mod tests {
                 lltype::LowLevelType::Func(Box::new(lltype::FuncType {
                     args: vec![],
                     result: lltype::LowLevelType::Void,
+                    _id: Default::default(),
                 })),
             ),
             (

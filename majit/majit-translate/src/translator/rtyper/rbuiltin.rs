@@ -1716,6 +1716,7 @@ pub fn rtype_is_possibly_shadowing(
         FuncType {
             args: vec![r_arg.lowleveltype().clone()],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "is_possibly_shadowing",
         Some("is_possibly_shadowing".to_string()),
@@ -1744,6 +1745,7 @@ pub fn rtype_sys_exc_info_code(hop: &HighLevelOp, _kwds_i: &HashMap<String, usiz
         FuncType {
             args: vec![],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "sys_exc_info_code",
         Some("sys_exc_info_code".to_string()),
@@ -1777,6 +1779,7 @@ pub fn rtype_sys_exc_info_direct_fn(
         FuncType {
             args: vec![],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "sys_exc_info_direct_fn",
         Some("sys_exc_info_direct_fn".to_string()),
@@ -1808,6 +1811,7 @@ pub fn rtype_dummy_family(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -
         FuncType {
             args: vec![],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "dummy_family",
         Some("dummy_family".to_string()),
@@ -1846,6 +1850,7 @@ pub fn rtype_error_pin(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> R
                 r_roots.lowleveltype().clone(),
             ],
             result: r_result.lowleveltype().clone(),
+            _id: Default::default(),
         },
         "error.pin",
         Some("error.pin".to_string()),
@@ -2435,6 +2440,7 @@ pub fn rtype_bigint_from(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) ->
         FuncType {
             args: vec![arg_lltype],
             result: result_lltype,
+            _id: Default::default(),
         },
         "bigint_from",
         Some("BigInt.from".to_string()),
@@ -2595,6 +2601,7 @@ pub fn rtype_malloc_raw(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> 
         FuncType {
             args: vec![arg_lltype],
             result: result_lltype,
+            _id: Default::default(),
         },
         "malloc_raw",
         Some("malloc_raw".to_string()),
@@ -2737,6 +2744,7 @@ fn rtype_alloc_varsize_gc_header(
         FuncType {
             args: vec![r_size.lowleveltype().clone(), r_tid.lowleveltype().clone()],
             result: result_lltype.clone(),
+            _id: Default::default(),
         },
         external_name,
         Some(external_name.to_string()),
@@ -2781,6 +2789,7 @@ fn rtype_dealloc_varsize_gc_header(
                 r_size.lowleveltype().clone(),
             ],
             result: LowLevelType::Void,
+            _id: Default::default(),
         },
         "dealloc_varsize_with_gc_header",
         Some("dealloc_varsize_with_gc_header".to_string()),
@@ -2841,6 +2850,7 @@ fn rtype_std_alloc_raw(
         FuncType {
             args: vec![arg_lltype],
             result: result_lltype,
+            _id: Default::default(),
         },
         external_name,
         Some(format!("std.alloc.{external_name}")),
@@ -7839,6 +7849,7 @@ pub(crate) mod tests {
                 TO: PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             })))));
         let src = Variable::named("src");
@@ -8846,6 +8857,7 @@ pub(crate) mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
             "dummy_cond_call_fn",
             None,
@@ -8930,6 +8942,7 @@ pub(crate) mod tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "dummy_cond_call_void_fn",
             None,

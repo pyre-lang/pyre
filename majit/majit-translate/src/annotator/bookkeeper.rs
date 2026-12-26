@@ -11183,6 +11183,7 @@ fn empty_functype() -> crate::translator::rtyper::lltypesystem::lltype::FuncType
     FuncType {
         args: vec![],
         result: LowLevelType::Void,
+        _id: Default::default(),
     }
 }
 
@@ -11234,7 +11235,11 @@ pub(crate) fn func_type_from_fn_spelling(
         let ret = after.strip_prefix("->")?;
         fn_ptr_result_lltype(ret.trim(), is_carrier, is_exception_sum)
     };
-    Some(FuncType { args, result })
+    Some(FuncType {
+        args,
+        result,
+        _id: Default::default(),
+    })
 }
 
 /// First parenthesized group of a `fn(...)` spelling, with nested
@@ -14630,6 +14635,7 @@ mod tests {
         let expected = FuncType {
             args: vec![OBJECTPTR.clone()],
             result: OBJECTPTR.clone(),
+            _id: Default::default(),
         };
         assert_eq!(
             pa.ll_ptrtype.TO,
@@ -14673,6 +14679,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Float],
                 result: OBJECTPTR.clone(),
+                _id: Default::default(),
             }),
             "a non-carrier Result stays the ADT (`getfunctionptr` of that return annotation)"
         );
@@ -14690,6 +14697,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
             "carrier Result<(), E> is Void (`getcallable` of the success return)"
         );
@@ -14704,6 +14712,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
             "carrier Result<i64, E> is Signed (`valuetype_to_lltype` of the payload)"
         );
@@ -14765,6 +14774,7 @@ mod tests {
                 PtrTarget::Func(FuncType {
                     args: vec![],
                     result: STRPTR.clone(),
+                    _id: Default::default(),
                 }),
                 "{spelling}: FUNC.RESULT is STRPTR (`rpath.py` s_Str0 / `rstr.py` one string type)"
             );
@@ -14798,6 +14808,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![STRPTR.clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
             "PathBuf arg is STRPTR (`rpath.py` s_Str0)"
         );
@@ -14812,6 +14823,7 @@ mod tests {
         let expected = FuncType {
             args: vec![LowLevelType::Unsigned, LowLevelType::Unsigned],
             result: GCREF.clone(),
+            _id: Default::default(),
         };
         for spelling in [
             "fn(u32, usize) -> *mut GCREFOpaque",
@@ -14847,6 +14859,7 @@ mod tests {
                     crate::translator::rtyper::lltypesystem::rffi::CArrayPtr(LowLevelType::Bool),
                 ],
                 result: GCREF.clone(),
+                _id: Default::default(),
             }),
             "*mut bool FUNC arg is CArrayPtr(Bool); RESULT GCREFOpaque is GCREF"
         );
@@ -14859,6 +14872,7 @@ mod tests {
                 crate::translator::rtyper::lltypesystem::rffi::CArrayPtr(LowLevelType::Bool),
             ],
             result: GCREF.clone(),
+            _id: Default::default(),
         };
         for spelling in [
             "unsafe fn(u32, usize, *mut GCREF, *mut bool) -> GCREF",
@@ -14892,6 +14906,7 @@ mod tests {
                     crate::translator::rtyper::lltypesystem::rffi::CArrayPtr(LowLevelType::Bool),
                 ],
                 result: GCREF.clone(),
+                _id: Default::default(),
             }),
             "*mut GCREFOpaque FUNC arg is the GCREF word"
         );
@@ -26013,6 +26028,7 @@ mod tests {
             TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let mut v_callable = Variable::named("adtmeth");

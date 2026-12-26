@@ -4916,6 +4916,7 @@ mod opname_spine_prejit_tests {
                 FuncType {
                     args: vec![LowLevelType::Signed],
                     result: LowLevelType::Signed,
+                    _id: Default::default(),
                 },
             );
             let result = variable_with_lltype("call_result", LowLevelType::Signed);
@@ -5088,6 +5089,7 @@ mod opname_spine_prejit_tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![OBJECTPTR.clone()],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }))
     }
@@ -5125,6 +5127,7 @@ mod opname_spine_prejit_tests {
         let ft = FuncType {
             args: vec![OBJECTPTR.clone()],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = functionptr(ft, "c_fn", None, Some("c_fn".to_string()));
         let c_fn = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
@@ -5258,6 +5261,7 @@ mod opname_spine_prejit_tests {
         let ft = FuncType {
             args: vec![items_array_ptr_lltype(&LowLevelType::Signed)],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = functionptr_for_graph_with_type(&helper.graph, ft);
         let l = variable_with_lltype("l", items_array_ptr_lltype(&LowLevelType::Signed));
@@ -5306,6 +5310,7 @@ mod opname_spine_prejit_tests {
         let ft = FuncType {
             args: vec![STRPTR.clone(), STRPTR.clone()],
             result: STRPTR.clone(),
+            _id: Default::default(),
         };
         let funcptr = functionptr_for_graph_with_type(&helper.graph, ft);
         let s1 = variable_with_lltype("s1", STRPTR.clone());
@@ -6121,6 +6126,7 @@ mod opname_spine_prejit_tests {
             FuncType {
                 args: vec![GCREF.clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "push",
             None,
@@ -6568,6 +6574,7 @@ mod opname_spine_prejit_tests {
         let ft = FuncType {
             args: vec![OBJECTPTR.clone()],
             result: CLASSTYPE.clone(),
+            _id: Default::default(),
         };
         let helper_graph = &helper.graph.as_ref().expect("ll_inst_type pygraph").graph;
         let fptr = functionptr_for_graph_with_type(helper_graph, ft);
@@ -6652,6 +6659,7 @@ mod opname_spine_prejit_tests {
                 TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(FuncType {
                     args: vec![GCREF.clone(), LowLevelType::Signed],
                     result: GCREF.clone(),
+                    _id: Default::default(),
                 }),
             },
         ));
@@ -7007,6 +7015,7 @@ mod opname_spine_prejit_tests {
             FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             },
         );
         let fptr_ty = LowLevelType::Ptr(Box::new(fptr._TYPE.clone()));

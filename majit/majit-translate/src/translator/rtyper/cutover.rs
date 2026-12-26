@@ -3748,6 +3748,7 @@ fn seed_stub_declared_funcptr_type(
     entry.set_declared_funcptr_type(crate::translator::rtyper::lltypesystem::lltype::FuncType {
         args: arg_lltypes.to_vec(),
         result,
+        _id: Default::default(),
     });
 }
 
@@ -6134,7 +6135,11 @@ fn declared_funcptr_type_from_legacy(
     } else {
         return_token_to_lltype(legacy.return_type.as_deref())?
     };
-    Some(crate::translator::rtyper::lltypesystem::lltype::FuncType { args, result })
+    Some(crate::translator::rtyper::lltypesystem::lltype::FuncType {
+        args,
+        result,
+        _id: Default::default(),
+    })
 }
 
 /// Register a batch of annotator-only residual
@@ -15407,6 +15412,7 @@ mod tests {
             .set_declared_funcptr_type(FuncType {
                 args: vec![GCREF.clone()],
                 result: GCREF.clone(),
+                _id: Default::default(),
             });
 
         let mut graph = LegacyGraph::new("get_index_storage");
@@ -15599,6 +15605,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
         );
         let arg0 = Hlvalue::Constant(Constant::with_concretetype(
@@ -17280,6 +17287,7 @@ mod tests {
         entry.set_declared_funcptr_type(FuncType {
             args: vec![],
             result: SIGNED,
+            _id: Default::default(),
         });
         FunctionDesc::consider_call_site(
             &[entry.function_desc.clone()],
@@ -22384,6 +22392,7 @@ mod tests {
                     crate::translator::rtyper::lltypesystem::lltype::FuncType {
                         args: vec![],
                         result: LowLevelType::Void,
+                        _id: Default::default(),
                     },
                 ),
             },
@@ -34067,6 +34076,7 @@ mod tests {
             crate::translator::rtyper::lltypesystem::lltype::FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
         ));
         let result = build_stub_pygraph_for_lltype("synth".to_string(), sig, func_ll);
@@ -34309,6 +34319,7 @@ mod tests {
                 crate::translator::rtyper::lltypesystem::lltype::FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 },
             ))],
             result_lltype: LowLevelType::Unsigned,

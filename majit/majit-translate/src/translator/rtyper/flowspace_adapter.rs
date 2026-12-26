@@ -14537,6 +14537,7 @@ mod tests {
                 LowLevelType::Signed,
             ],
             result: LowLevelType::Bool,
+            _id: Default::default(),
         });
         let op = SpaceOperation {
             result: Some(vars[6].clone()),

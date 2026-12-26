@@ -491,11 +491,7 @@ pub trait Repr: Debug + std::any::Any {
     /// RPython `Repr.__repr__` (`rmodel.py`):
     /// `return '<%s %s>' % (self.__class__.__name__, self.lowleveltype)`.
     fn repr_string(&self) -> String {
-        format!(
-            "<{} {}>",
-            self.class_name(),
-            self.lowleveltype().short_name()
-        )
+        format!("<{} {}>", self.class_name(), self.lowleveltype())
     }
 
     /// RPython `Repr.compact_repr` (`rmodel.py`):
@@ -3855,6 +3851,7 @@ mod tests {
                 TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 }),
             },
         ));
@@ -4123,6 +4120,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
@@ -4573,6 +4571,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let r_ptr = Arc::new(PtrRepr::new(ptr.clone()));
@@ -4607,6 +4606,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let rtyper = rtyper_for_tests();
@@ -5117,6 +5117,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         };
         let adtmeth = SomeLLADTMeth::new(LowLevelPointerType::Ptr(ptr.clone()), ConstValue::None);
@@ -5615,6 +5616,7 @@ mod tests {
                     TO: PtrTarget::Func(FuncType {
                         args: vec![arg],
                         result: LowLevelType::Void,
+                        _id: Default::default(),
                     }),
                 },
                 Ok(None),

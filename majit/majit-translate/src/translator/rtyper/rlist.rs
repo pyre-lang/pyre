@@ -3223,6 +3223,7 @@ fn rust_vec_newhint_funcptr(
         FuncType {
             args: vec![LowLevelType::Signed],
             result: result_lltype.clone(),
+            _id: Default::default(),
         },
         path,
         None,
@@ -3252,6 +3253,7 @@ fn rust_vec_setitem_fast_funcptr(
                 item_lltype.clone(),
             ],
             result: LowLevelType::Void,
+            _id: Default::default(),
         },
         path,
         None,
@@ -8027,7 +8029,11 @@ fn named_helper_funcptr(
     result: LowLevelType,
 ) -> Result<Constant, TyperError> {
     let fptr = functionptr(
-        FuncType { args, result },
+        FuncType {
+            args,
+            result,
+            _id: Default::default(),
+        },
         name,
         None,
         Some(name.to_string()),
