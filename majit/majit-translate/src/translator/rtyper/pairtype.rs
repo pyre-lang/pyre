@@ -201,6 +201,10 @@ pub enum ReprClassId {
     /// (`Ptr(GcStruct('utf8iter', ('_utf8', Ptr(STR)), ('_end', Signed),
     /// ('_pos', Signed)))`).
     Utf8StringIteratorRepr,
+    /// `lltypesystem/rstr.py StringIteratorRepr(BaseStringIteratorRepr)`.
+    StringIteratorRepr,
+    /// `lltypesystem/rstr.py UnicodeIteratorRepr(BaseStringIteratorRepr)`.
+    UnicodeIteratorRepr,
 }
 
 impl ReprClassId {
@@ -281,6 +285,8 @@ impl ReprClassId {
             RangeIteratorRepr => &[RangeIteratorRepr, Repr],
             EnumerateIteratorRepr => &[EnumerateIteratorRepr, Repr],
             Utf8StringIteratorRepr => &[Utf8StringIteratorRepr, Repr],
+            StringIteratorRepr => &[StringIteratorRepr, Repr],
+            UnicodeIteratorRepr => &[UnicodeIteratorRepr, Repr],
         }
     }
 }

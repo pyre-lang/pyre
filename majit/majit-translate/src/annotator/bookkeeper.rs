@@ -42,7 +42,7 @@ use super::dictdef::{DictDef, DictKey};
 use super::listdef::ListDef;
 use super::model::{
     AnnotatorError, SomeBool, SomeBuiltin, SomeChar, SomeDict, SomeFloat, SomeInteger, SomeList,
-    SomeLongFloat, SomeOrderedDict, SomePBC, SomeSingleFloat, SomeString, SomeTuple, SomeType,
+    SomeLongFloat, SomeOrderedDict, SomePBC, SomeSingleFloat, SomeString, SomeTuple,
     SomeUnicodeCodePoint, SomeUnicodeString, SomeValue, s_impossible_value, s_none, union,
 };
 use super::policy::AnnotatorPolicy;
@@ -50,7 +50,7 @@ use crate::flowspace::argument::CallShape;
 use crate::flowspace::argument::Signature;
 use crate::flowspace::bytecode::cpython_code_signature;
 use crate::flowspace::model::{
-    BlockRef, ConstValue, Constant, GraphKey, GraphRef, HostGetAttrError, HostObject,
+    BlockRef, ConstValue, Constant, GraphKey, GraphRef, HostGetAttrError, HostObject, ModuleDict,
     NativeInstanceDict,
 };
 use crate::model::IndirectFamilyKey;
@@ -69,6 +69,7 @@ use crate::tool::algo::unionfind::UnionFind;
 pub enum ImmutableCacheKey {
     HostObject(HostObject),
     PrebuiltDict(ArcIdentity),
+    ModuleDict(ModuleDict),
     PrebuiltList(ListArcIdentity),
 }
 
@@ -234,6 +235,29 @@ pub fn analyzer_for_no_result(
         .insert(
             qualname.to_string(),
             super::builtin::BuiltinAnalyzer::NoResult(analyser),
+        )
+        .is_some()
+    {
+        panic!("bookkeeper.rs: duplicate BUILTIN_ANALYZERS entry for {qualname}");
+    }
+}
+
+/// [`analyzer_for`] of an analyser that does not read `self.bookkeeper`.
+pub fn analyzer_for_no_bookkeeper(
+    reg: &mut HashMap<String, super::builtin::BuiltinAnalyzer>,
+    qualname: &str,
+    analyser: fn(
+        args_s: &[Option<crate::annotator::model::SomeValue>],
+        kwds_s: &HashMap<String, Option<crate::annotator::model::SomeValue>>,
+    ) -> Result<
+        crate::annotator::model::SomeValue,
+        crate::annotator::model::AnnotatorError,
+    >,
+) {
+    if reg
+        .insert(
+            qualname.to_string(),
+            super::builtin::BuiltinAnalyzer::NoBookkeeper(analyser),
         )
         .is_some()
     {
@@ -784,7 +808,8 @@ pub(crate) struct MethodDescKey {
 /// pseudo-call identities.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum EmulatedPbcCallKey {
-    Position(PositionKey),
+    /// `bookkeeper.position_key`, which is `None` outside of an operation.
+    Position(Option<PositionKey>),
     Graph(GraphKey),
     ClassDef(ClassDefKey),
     RDictCall {
@@ -5475,8 +5500,8 @@ impl Bookkeeper {
 
     /// `Bookkeeper.getdesc` for a [`ConstValue`] key (`bookkeeper.py`
     /// `obj_key = Constant(pyobj)`). HostObject constants reuse
-    /// [`Self::getdesc`]; a `Repr` constant (`Repr._freeze_`) is the
-    /// frozen-PBC fallback, cached under `ConstValue::Repr`.
+    /// [`Self::getdesc`]; a `Repr` or `LowLevelType` constant (their
+    /// `_freeze_`) is the frozen-PBC fallback, cached under the constant.
     /// `ConstValue::Function` is cached under that same `descs` map
     /// keyed by the Function constant (`GraphFunc.id` via
     /// `_hashable_identity`). A Charon `__fn_const` must reuse
@@ -5507,7 +5532,7 @@ impl Bookkeeper {
                     .insert_const(x.clone(), entry.clone());
                 Ok(entry)
             }
-            ConstValue::Repr(_) => {
+            ConstValue::Repr(_) | ConstValue::LowLevelType(_) => {
                 if let Some(existing) = self.descs.borrow().get_const(x) {
                     return Ok(existing.clone());
                 }
@@ -9378,7 +9403,9 @@ impl Bookkeeper {
             ConstValue::List(items) => {
                 self.immutable_list_with_key(Some(c), &c.value, items.as_slice())
             }
-            ConstValue::Dict(_) => self.immutable_dict_with_key(Some(c), &c.value),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+                self.immutable_dict_with_key(Some(c), &c.value)
+            }
             // Legacy `ConstUInt` stored as `ConstValue::Int` with
             // `concretetype = Unsigned`. Prefer `ConstValue::UInt`; this
             // arm still annotates leftover Int+Unsigned stamps as
@@ -9540,7 +9567,9 @@ impl Bookkeeper {
                 Ok(SomeValue::Tuple(SomeTuple::new(items_s)))
             }
             ConstValue::List(items) => self.immutable_list_with_key(None, x, items.as_slice()),
-            ConstValue::Dict(_) => self.immutable_dict_with_key(None, x),
+            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+                self.immutable_dict_with_key(None, x)
+            }
             ConstValue::HostObject(obj) => self.immutablevalue_hostobject(obj, x),
             ConstValue::Function(_) => {
                 // Same `descs` cache as `getdesc_for_const` (`bookkeeper.py`
@@ -9605,21 +9634,14 @@ impl Bookkeeper {
                 s.base.const_box = Some(Constant::new(x.clone()));
                 Ok(SomeValue::Address(s))
             }
-            ConstValue::Repr(_) => {
-                // `Repr._freeze_` returns true, so this is the `_freeze_`
-                // arm: `SomePBC([getdesc(x)])` (bookkeeper.py
-                // immutablevalue). getdesc caches one FrozenDesc per
-                // object; Repr identity is the carrier's Arc data pointer.
+            ConstValue::Repr(_) | ConstValue::LowLevelType(_) => {
+                // `Repr._freeze_` and `LowLevelType._freeze_` return true,
+                // so this is the `_freeze_` arm: `SomePBC([getdesc(x)])`
+                // (bookkeeper.py immutablevalue). getdesc caches one
+                // FrozenDesc per object; Repr identity is the carrier's Arc
+                // data pointer, LowLevelType compares by structure.
                 let entry = self.getdesc_for_const(x)?;
                 Ok(SomeValue::PBC(SomePBC::new(vec![entry], false)))
-            }
-            ConstValue::LowLevelType(_) => {
-                // `LowLevelType._freeze_()` (`lltype.py`). `ann_cast_int_to_ptr`
-                // reads `PtrT.const` (`lltype.py`). SomeType so `is_constant()`
-                // holds and `getrepr` is `get_type_repr` (`rclass.py`).
-                let mut s = SomeType::new();
-                s.base.const_box = Some(Constant::new(x.clone()));
-                Ok(SomeValue::Type(s))
             }
             ConstValue::Code(_)
             | ConstValue::Graphs(_)
@@ -11161,6 +11183,7 @@ fn empty_functype() -> crate::translator::rtyper::lltypesystem::lltype::FuncType
     FuncType {
         args: vec![],
         result: LowLevelType::Void,
+        _id: Default::default(),
     }
 }
 
@@ -11212,7 +11235,11 @@ pub(crate) fn func_type_from_fn_spelling(
         let ret = after.strip_prefix("->")?;
         fn_ptr_result_lltype(ret.trim(), is_carrier, is_exception_sum)
     };
-    Some(FuncType { args, result })
+    Some(FuncType {
+        args,
+        result,
+        _id: Default::default(),
+    })
 }
 
 /// First parenthesized group of a `fn(...)` spelling, with nested
@@ -12004,6 +12031,7 @@ fn prebuilt_dict_cache_key(x: &ConstValue) -> Option<ImmutableCacheKey> {
     match x {
         ConstValue::List(l) => Some(ImmutableCacheKey::PrebuiltList(ListArcIdentity(l.clone()))),
         ConstValue::Dict(d) => Some(ImmutableCacheKey::PrebuiltDict(ArcIdentity(d.clone()))),
+        ConstValue::ModuleDict(d) => Some(ImmutableCacheKey::ModuleDict(d.clone())),
         ConstValue::HostObject(obj) => Some(ImmutableCacheKey::HostObject(obj.clone())),
         _ => None,
     }
@@ -12029,6 +12057,7 @@ fn r_dict_item_key(dictkeycontainer: &ConstValue) -> Result<ConstValue, Annotato
 fn prebuilt_dict_len(x: &ConstValue) -> Result<usize, AnnotatorError> {
     match x {
         ConstValue::Dict(items) => Ok(items.len()),
+        ConstValue::ModuleDict(dict) => Ok(dict.len()),
         ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
             match host_instance_attr(obj, "_dict")? {
                 ConstValue::Dict(items) => Ok(items.len()),
@@ -12046,6 +12075,7 @@ fn prebuilt_dict_len(x: &ConstValue) -> Result<usize, AnnotatorError> {
 fn prebuilt_dict_items(x: &ConstValue) -> Result<Vec<(ConstValue, ConstValue)>, AnnotatorError> {
     match x {
         ConstValue::Dict(items) => Ok(items.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+        ConstValue::ModuleDict(dict) => Ok(dict.items()),
         ConstValue::HostObject(obj) if is_objectmodel_r_dict_instance(obj) => {
             let inner = host_instance_attr(obj, "_dict")?;
             let ConstValue::Dict(items) = inner else {
@@ -14605,6 +14635,7 @@ mod tests {
         let expected = FuncType {
             args: vec![OBJECTPTR.clone()],
             result: OBJECTPTR.clone(),
+            _id: Default::default(),
         };
         assert_eq!(
             pa.ll_ptrtype.TO,
@@ -14648,6 +14679,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Float],
                 result: OBJECTPTR.clone(),
+                _id: Default::default(),
             }),
             "a non-carrier Result stays the ADT (`getfunctionptr` of that return annotation)"
         );
@@ -14665,6 +14697,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
             "carrier Result<(), E> is Void (`getcallable` of the success return)"
         );
@@ -14679,6 +14712,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
             "carrier Result<i64, E> is Signed (`valuetype_to_lltype` of the payload)"
         );
@@ -14740,6 +14774,7 @@ mod tests {
                 PtrTarget::Func(FuncType {
                     args: vec![],
                     result: STRPTR.clone(),
+                    _id: Default::default(),
                 }),
                 "{spelling}: FUNC.RESULT is STRPTR (`rpath.py` s_Str0 / `rstr.py` one string type)"
             );
@@ -14773,6 +14808,7 @@ mod tests {
             PtrTarget::Func(FuncType {
                 args: vec![STRPTR.clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
             "PathBuf arg is STRPTR (`rpath.py` s_Str0)"
         );
@@ -14787,6 +14823,7 @@ mod tests {
         let expected = FuncType {
             args: vec![LowLevelType::Unsigned, LowLevelType::Unsigned],
             result: GCREF.clone(),
+            _id: Default::default(),
         };
         for spelling in [
             "fn(u32, usize) -> *mut GCREFOpaque",
@@ -14822,6 +14859,7 @@ mod tests {
                     crate::translator::rtyper::lltypesystem::rffi::CArrayPtr(LowLevelType::Bool),
                 ],
                 result: GCREF.clone(),
+                _id: Default::default(),
             }),
             "*mut bool FUNC arg is CArrayPtr(Bool); RESULT GCREFOpaque is GCREF"
         );
@@ -14834,6 +14872,7 @@ mod tests {
                 crate::translator::rtyper::lltypesystem::rffi::CArrayPtr(LowLevelType::Bool),
             ],
             result: GCREF.clone(),
+            _id: Default::default(),
         };
         for spelling in [
             "unsafe fn(u32, usize, *mut GCREF, *mut bool) -> GCREF",
@@ -14867,6 +14906,7 @@ mod tests {
                     crate::translator::rtyper::lltypesystem::rffi::CArrayPtr(LowLevelType::Bool),
                 ],
                 result: GCREF.clone(),
+                _id: Default::default(),
             }),
             "*mut GCREFOpaque FUNC arg is the GCREF word"
         );
@@ -23607,6 +23647,60 @@ mod tests {
         }
     }
 
+    /// `StringBuilderEntry` (`rlib/rstring.py`) is registered on the class
+    /// object, not on its name.
+    #[test]
+    fn string_builder_call_takes_an_optional_init_size() {
+        let builder = |name: &str| {
+            crate::flowspace::model::HOST_ENV
+                .import_module("rpython.rlib.rstring")
+                .and_then(|module| module.module_get(name))
+                .expect(name)
+        };
+        let bk = bk();
+        let _guard = bk.at_position(None);
+        let int = || SomeValue::Integer(SomeInteger::new(false, false));
+        for (name, args_s, ok) in [
+            ("StringBuilder", vec![], true),
+            ("StringBuilder", vec![Some(int())], true),
+            // An unbound annotation is the default `s_init_size=None`; the
+            // constant `None` is not.
+            ("UnicodeBuilder", vec![None], true),
+            ("UnicodeBuilder", vec![Some(s_none())], false),
+            ("UnicodeBuilder", vec![None, None], false),
+        ] {
+            let s_class = bk
+                .immutablevalue(&ConstValue::HostObject(builder(name)))
+                .expect("a builder class annotates");
+            let result = s_class.call(&ArgumentsForTranslation::new(args_s, None, None));
+            match (name, ok) {
+                (_, false) => assert!(result.is_err()),
+                ("StringBuilder", _) => {
+                    assert!(matches!(result, Ok(Some(SomeValue::StringBuilder(_)))));
+                }
+                _ => assert!(matches!(result, Ok(Some(SomeValue::UnicodeBuilder(_))))),
+            }
+        }
+        // `class StringBuilder(AbstractStringBuilder): _tp = str`.
+        let base = builder("AbstractStringBuilder");
+        for (name, tp) in [("StringBuilder", "str"), ("UnicodeBuilder", "unicode")] {
+            let class = builder(name);
+            assert!(class.is_subclass_of(&base));
+            assert_eq!(
+                class.class_get("_tp"),
+                crate::flowspace::model::HOST_ENV
+                    .lookup_builtin(tp)
+                    .map(ConstValue::HostObject)
+            );
+            assert_eq!(class.module_name(), Some("rpython.rlib.rstring"));
+        }
+        let namesake = HostObject::new_class("rpython.rlib.rstring.StringBuilder", vec![]);
+        assert!(matches!(
+            bk.immutablevalue(&ConstValue::HostObject(namesake)),
+            Ok(SomeValue::PBC(_))
+        ));
+    }
+
     #[test]
     fn immutablevalue_long_raises_value_error() {
         let bk = bk();
@@ -24520,6 +24614,38 @@ mod tests {
                 assert_eq!(pbc.descriptions.len(), 1);
             }
             other => panic!("expected SomePBC, got {other:?}"),
+        }
+    }
+
+    /// `FrozenDesc._read_attribute` is `getattr(pyobj, attr)`.
+    #[test]
+    fn frozen_lltype_and_repr_constants_expose_their_attributes() {
+        use crate::flowspace::model::ReprConst;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, string_iterator_repr};
+
+        let bk = bk();
+        let LowLevelType::Ptr(ptr) = &*STRPTR else {
+            panic!("STR is a pointer");
+        };
+        let lltype = |t: LowLevelType| ConstValue::LowLevelType(Box::new(t));
+        let string_repr = ConstValue::Repr(ReprConst::new_shared(
+            crate::translator::rtyper::rstr::string_repr(),
+        ));
+        for (pyobj, attr, expected) in [
+            (lltype(STRPTR.clone()), "TO", lltype(ptr.TO.clone().into())),
+            (string_repr.clone(), "lowleveltype", lltype(STRPTR.clone())),
+            (
+                string_repr.clone(),
+                "iterator_repr",
+                ConstValue::Repr(ReprConst::new_shared(string_iterator_repr())),
+            ),
+        ] {
+            let DescEntry::Frozen(desc) = bk.getdesc_for_const(&pyobj).expect("frozen") else {
+                panic!("expected a FrozenDesc");
+            };
+            assert_eq!(desc.borrow().read_attribute(attr), Ok(expected));
+            assert!(!desc.borrow().has_attribute("missing").expect("getattr"));
         }
     }
 
@@ -25902,6 +26028,7 @@ mod tests {
             TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let mut v_callable = Variable::named("adtmeth");

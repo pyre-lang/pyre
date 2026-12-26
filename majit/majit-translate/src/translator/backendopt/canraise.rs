@@ -436,6 +436,7 @@ mod tests {
             lltype::FuncType {
                 args: Vec::new(),
                 result: lltype::LowLevelType::Void,
+                _id: Default::default(),
             },
             "callee",
             graph_key,

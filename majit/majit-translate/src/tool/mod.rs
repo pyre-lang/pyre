@@ -12,6 +12,7 @@
 //! | `error`               | `error.py`                    |
 //! | `flattenrec`          | `flattenrec.py`               |
 //! | `gcc_cache`           | `gcc_cache.py`                |
+//! | `leakfinder`          | `leakfinder.py`               |
 //! | `pairtype`            | `pairtype.py`                 |
 //! | `sourcetools`         | `sourcetools.py`              |
 //! | `udir`                | `udir.py`                     |
@@ -20,5 +21,6 @@ pub mod algo;
 pub use majit_eci::{ansi_print, gcc_cache, udir};
 pub mod error;
 pub mod flattenrec;
+pub mod leakfinder;
 pub mod pairtype;
 pub mod sourcetools;

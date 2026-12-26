@@ -3166,6 +3166,7 @@ fn const_value_type(value: &ConstValue) -> ValueType {
         ConstValue::None
         | ConstValue::Atom(_)
         | ConstValue::Dict(_)
+        | ConstValue::ModuleDict(_)
         | ConstValue::Tuple(_)
         | ConstValue::List(_)
         | ConstValue::Graphs(_)

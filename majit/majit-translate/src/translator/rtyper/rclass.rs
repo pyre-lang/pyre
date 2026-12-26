@@ -336,6 +336,7 @@ static OBJECT_FAMILY: LazyLock<ObjectFamilyTypes> = LazyLock::new(|| {
         TO: PtrTarget::Func(FuncType {
             args: Vec::new(),
             result: objectptr.clone(),
+            _id: Default::default(),
         }),
     }));
     let body = Struct::with_hints(
@@ -509,6 +510,7 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         ConstValue::Tuple(items) => !items.is_empty(),
         ConstValue::List(items) => !items.is_empty(),
         ConstValue::Dict(items) => !items.is_empty(),
+        ConstValue::ModuleDict(dict) => dict.len() != 0,
         ConstValue::LLAddress(addr) | ConstValue::AddressAsInt(addr) => addr.nonzero(),
         ConstValue::Atom(_)
         | ConstValue::Code(_)
@@ -4060,6 +4062,7 @@ impl InstanceRepr {
             lltype::FuncType {
                 args: vec![source_repr.lowleveltype().clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
         )))
     }
@@ -5845,6 +5848,7 @@ impl Repr for InstanceRepr {
                     FuncType {
                         args: vec![arg_lltype],
                         result: result_lltype,
+                        _id: Default::default(),
                     },
                     "PyError::to_exc_object",
                     Some("PyError.to_exc_object".to_string()),
@@ -8706,13 +8710,13 @@ pub(crate) mod tests {
             panic!("prebuilt instance must be a Struct");
         };
         let super_field = outer
-            ._getattr("super")
+            ._getattr("super", false)
             .expect("variant instance has 'super' field");
         let lltype::LowLevelValue::Struct(super_struct) = super_field else {
             panic!("super field must be a Struct value");
         };
         let disc = super_struct
-            ._getattr("inst___discriminant")
+            ._getattr("inst___discriminant", false)
             .expect("enum base stores inst___discriminant");
         assert_eq!(
             disc,
@@ -9615,13 +9619,13 @@ pub(crate) mod tests {
             panic!("prebuilt instance must be a Struct");
         };
         let super_field = outer
-            ._getattr("super")
+            ._getattr("super", false)
             .expect("ExcClass instance has 'super' field");
         let lltype::LowLevelValue::Struct(super_struct) = super_field else {
             panic!("super field must be a Struct value");
         };
         let typeptr_val = super_struct
-            ._getattr("typeptr")
+            ._getattr("typeptr", false)
             .expect("OBJECT.typeptr field present");
         let lltype::LowLevelValue::Ptr(typeptr) = typeptr_val else {
             panic!("typeptr must be a Ptr value");
@@ -9969,7 +9973,7 @@ pub(crate) mod tests {
         let fields = repr.fields();
         let (field, _) = fields.get("value").expect("nonconstant instance field");
         assert!(matches!(
-            object._getattr(field).unwrap(),
+            object._getattr(field, false).unwrap(),
             lltype::LowLevelValue::Signed(42)
         ));
     }

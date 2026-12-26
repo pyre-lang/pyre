@@ -120,6 +120,7 @@ pub fn annotate(
     let ftype = FuncType {
         args: arg_types,
         result: result_type,
+        _id: Default::default(),
     };
     let name = func.simple_name().to_string();
     let fptr = functionptr(

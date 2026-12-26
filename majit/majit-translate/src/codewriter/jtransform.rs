@@ -63607,6 +63607,7 @@ mod tests {
                     crate::translator::rtyper::rclass::NONGCOBJECTPTR.clone(),
                 ],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             },
         );
 

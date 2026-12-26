@@ -200,6 +200,7 @@ mod tests {
             FuncType {
                 args: vec![VTYPEPTR.clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "force",
             None,
@@ -232,6 +233,7 @@ mod tests {
             FuncType {
                 args: vec![VTYPEPTR.clone()],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "force",
             None,

@@ -888,6 +888,7 @@ mod tests {
         let functype = FuncType {
             args: vec![],
             result: LowLevelType::Void,
+            _id: Default::default(),
         };
         let ptr = _ptr::new(
             Ptr {

@@ -2953,6 +2953,7 @@ mod tests {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![lltype::LowLevelType::Signed],
                 result: lltype::LowLevelType::Signed,
+                _id: Default::default(),
             }),
         })));
         v
@@ -2991,6 +2992,7 @@ mod tests {
                     TO: lltype::PtrTarget::Func(lltype::FuncType {
                         args: vec![],
                         result: lltype::LowLevelType::Void,
+                        _id: Default::default(),
                     }),
                 },
                 Err(lltype::DelayedPointer),

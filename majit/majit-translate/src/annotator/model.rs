@@ -895,6 +895,11 @@ impl SomeObjectTrait for SomeUnicodeString {
     }
 }
 
+/// `isinstance(s, SomeInteger)`: `SomeBool` derives from `SomeInteger`.
+fn is_some_integer(s: &SomeValue) -> bool {
+    matches!(s, SomeValue::Integer(_) | SomeValue::Bool(_))
+}
+
 /// RPython `class SomeStringBuilder(SomeObject)` (`rlib/rstring.py`).
 ///
 /// The annotator shape for a `StringBuilder()` value.  It carries no
@@ -938,9 +943,12 @@ impl SomeStringBuilder {
         s_start: &SomeValue,
         s_end: &SomeValue,
     ) -> SomeValue {
-        assert!(matches!(s_str, SomeValue::None_(_) | SomeValue::String(_)));
-        assert!(matches!(s_start, SomeValue::Integer(_)));
-        assert!(matches!(s_end, SomeValue::Integer(_)));
+        assert!(matches!(
+            s_str,
+            SomeValue::None_(_) | SomeValue::String(_) | SomeValue::Char(_)
+        ));
+        assert!(is_some_integer(s_start));
+        assert!(is_some_integer(s_end));
         s_none()
     }
 
@@ -952,7 +960,7 @@ impl SomeStringBuilder {
         s_times: &SomeValue,
     ) -> SomeValue {
         assert!(matches!(s_char, SomeValue::String(_) | SomeValue::Char(_)));
-        assert!(matches!(s_times, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_times));
         s_none()
     }
 
@@ -960,7 +968,7 @@ impl SomeStringBuilder {
     /// (rstring.py) → `s_None`.
     pub fn method_append_charpsize(&self, s_ptr: &SomeValue, s_size: &SomeValue) -> SomeValue {
         assert!(matches!(s_ptr, SomeValue::Ptr(_)));
-        assert!(matches!(s_size, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_size));
         s_none()
     }
 
@@ -1020,10 +1028,10 @@ impl SomeUnicodeBuilder {
     ) -> SomeValue {
         assert!(matches!(
             s_str,
-            SomeValue::None_(_) | SomeValue::UnicodeString(_)
+            SomeValue::None_(_) | SomeValue::UnicodeString(_) | SomeValue::UnicodeCodePoint(_)
         ));
-        assert!(matches!(s_start, SomeValue::Integer(_)));
-        assert!(matches!(s_end, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_start));
+        assert!(is_some_integer(s_end));
         s_none()
     }
 
@@ -1035,7 +1043,7 @@ impl SomeUnicodeBuilder {
         s_times: &SomeValue,
     ) -> SomeValue {
         assert!(matches!(s_char, SomeValue::UnicodeCodePoint(_)));
-        assert!(matches!(s_times, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_times));
         s_none()
     }
 
@@ -1043,7 +1051,7 @@ impl SomeUnicodeBuilder {
     /// (rstring.py) → `s_None`.
     pub fn method_append_charpsize(&self, s_ptr: &SomeValue, s_size: &SomeValue) -> SomeValue {
         assert!(matches!(s_ptr, SomeValue::Ptr(_)));
-        assert!(matches!(s_size, SomeValue::Integer(_)));
+        assert!(is_some_integer(s_size));
         s_none()
     }
 
@@ -2853,13 +2861,20 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountNextDead
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::GcRawrefcountInit
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLOp { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::StringBuilder { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::HLStr { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::LLStr { .. }
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::Float2LongLong
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::LongLong2Float
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::NonConstant
+                            | crate::translator::rtyper::extregistry::ExtRegistryEntry::AssertNotNone
                     ) {
                         return entry
-                            .compute_result_annotation(&bk, &args_s_opt, &kwds_s)
+                            .compute_result_annotation(Some(&bk), &args_s_opt, &kwds_s)
                             .map(Some);
                     }
                 }
-                super::builtin::call_builtin(&bk, &sb.analyser_name, &args_s_opt, &kwds_s)
+                super::builtin::call_builtin(Some(&bk), &sb.analyser_name, &args_s_opt, &kwds_s)
             }
             // Upstream raises the bare message; the callee's lattice tag is
             // added because pyre's panic path drops the graph/block context
@@ -5102,6 +5117,7 @@ mod tests {
                             args: vec![],
                             result:
                                 crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void,
+                            _id: Default::default(),
                         },
                     ),
                 },
@@ -5126,6 +5142,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             }),
         });
         let args = super::super::argument::ArgumentsForTranslation::new(
@@ -5154,6 +5171,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![OBJECTPTR.clone()],
                 result: OBJECTPTR.clone(),
+                _id: Default::default(),
             }),
         });
         let args =
@@ -5185,6 +5203,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args =
@@ -5210,6 +5229,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let args = super::super::argument::ArgumentsForTranslation::new(
@@ -5237,6 +5257,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Bool,
+                _id: Default::default(),
             }),
         }));
         let args = super::super::argument::ArgumentsForTranslation::new(vec![], None, None);
@@ -5257,6 +5278,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let s_attr = SomeString::new(false, false);
@@ -5280,6 +5302,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let s_attr = SomeString::new(false, false);
@@ -5306,6 +5329,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut s_attr = SomeString::new(false, false);
@@ -5326,6 +5350,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut s_attr = SomeString::new(false, false);
@@ -6529,6 +6554,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let mut p1 = SomeValue::Ptr(SomePtr::new(ll_ptrtype.clone()));
@@ -6555,6 +6581,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         };
         let p1 = _ptr::new(ll_ptrtype.clone(), Ok(None));

@@ -1308,6 +1308,7 @@ mod tests {
                 LowLevelType::Signed,
             ],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let leaf = str_ll_find_char_leaf();
         let funcptr = functionptr(ft, &leaf, None, Some(leaf.clone()));
@@ -1632,6 +1633,7 @@ mod tests {
                     LowLevelType::Signed,
                 ],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             };
             let leaf = str_ll_find_char_leaf();
             let funcptr = functionptr(ft, &leaf, None, Some(leaf.clone()));
@@ -1824,6 +1826,7 @@ mod tests {
                 LowLevelType::Signed,
             ],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let leaf = str_search_elidable_leaf();
         let funcptr = functionptr(ft, &leaf, None, Some(leaf.clone()));
@@ -2417,6 +2420,7 @@ mod tests {
             let ft = FuncType {
                 args: vec![arg.clone()],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             };
             let funcptr = functionptr(ft, "helper", Some(graph_id), Some("helper".to_string()));
             let callee =
@@ -2518,6 +2522,7 @@ mod tests {
             let ft = FuncType {
                 args: vec![arg.clone()],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             };
             let funcptr = functionptr(ft, "helper", Some(graph_id), Some("helper".to_string()));
             let callee =
@@ -2625,6 +2630,7 @@ mod tests {
             let ft = FuncType {
                 args: vec![arg.clone()],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             };
             let funcptr = functionptr(ft, "helper", Some(graph_id), Some("helper".to_string()));
             let callee =
@@ -3602,6 +3608,7 @@ mod tests {
         let ft = FuncType {
             args: vec![arg.clone()],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = functionptr(
             ft,
@@ -3645,6 +3652,7 @@ mod tests {
         let ft = FuncType {
             args: vec![arg.clone()],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = functionptr_for_graph_with_type(&callee_graph, ft);
         let parent = caller_direct_call_of(funcptr, arg);
@@ -3706,6 +3714,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::Bool,
+            _id: Default::default(),
         };
         let isconst = _func::new::<&str>(
             ft.clone(),
@@ -3760,6 +3769,7 @@ mod tests {
         let ft = FuncType {
             args: vec![arg.clone()],
             result: arg.clone(),
+            _id: Default::default(),
         };
         let funcptr = functionptr_for_graph_with_type(&callee_graph, ft);
         let parent = caller_direct_call_of(funcptr, arg);
@@ -3779,6 +3789,7 @@ mod tests {
         let ft = FuncType {
             args: vec![arg],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let func = crate::translator::rtyper::lltypesystem::lltype::_func::new(
             ft,

@@ -2424,19 +2424,7 @@ fn init_somestring_overrides(
         SomeValueTag::String,
         Specialization {
             apply: pure(|ann, hl| {
-                let s = match ann.annotation(&hl.args[0]) {
-                    Some(SomeValue::String(s)) => s,
-                    _ => panic!("string.len: arg 0 not SomeString"),
-                };
-                if s.is_constant()
-                    && let Some(c) = &s.inner.base.const_box
-                    && let ConstValue::ByteStr(v) = &c.value
-                {
-                    let mut i = SomeInteger::new(true, false);
-                    i.base.const_box = Some(Constant::new(ConstValue::Int(v.len() as i64)));
-                    return SomeValue::Integer(i);
-                }
-                SomeValue::Integer(SomeInteger::new(true, false))
+                string_len(&ann.annotation(&hl.args[0]).expect("string.len: unbound"))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2561,10 +2549,8 @@ fn init_somechar_overrides(
         OpKind::Len,
         SomeValueTag::Char,
         Specialization {
-            apply: pure(|_ann, _hl| {
-                let mut i = SomeInteger::new(true, false);
-                i.base.const_box = Some(Constant::new(ConstValue::Int(1)));
-                SomeValue::Integer(i)
+            apply: pure(|ann, hl| {
+                string_len(&ann.annotation(&hl.args[0]).expect("char.len: unbound"))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2593,10 +2579,8 @@ fn init_someunicodecp_overrides(
         OpKind::Len,
         SomeValueTag::UnicodeCodePoint,
         Specialization {
-            apply: pure(|_ann, _hl| {
-                let mut i = SomeInteger::new(true, false);
-                i.base.const_box = Some(Constant::new(ConstValue::Int(1)));
-                SomeValue::Integer(i)
+            apply: pure(|ann, hl| {
+                string_len(&ann.annotation(&hl.args[0]).expect("char.len: unbound"))
             }),
             can_only_throw: CanOnlyThrow::Absent,
         },
@@ -2912,29 +2896,70 @@ fn str_method_splitlines(ann: &RPythonAnnotator, s_self: &SomeValue) -> SomeValu
 /// `SomeString.method_decode` (`unaryop.py`), checked against the
 /// encodings both accept. `receiver` is the word each puts in its
 /// message.
-fn check_constant_encoding(s_enc: &SomeValue, receiver: &str) -> Result<(), AnnotatorError> {
+fn check_constant_encoding<'a>(
+    s_enc: &'a SomeValue,
+    receiver: &str,
+) -> Result<&'a str, AnnotatorError> {
     let Some(enc) = s_enc.const_() else {
         return Err(AnnotatorError::new("Non-constant encoding not supported"));
     };
-    if !matches!(enc.as_text(), Some("ascii" | "latin-1" | "utf-8" | "utf8")) {
-        let enc = enc
-            .as_text()
-            .map_or_else(|| format!("{enc:?}"), str::to_string);
-        return Err(AnnotatorError::new(format!(
-            "Encoding {enc} not supported for {receiver}"
-        )));
+    match enc.as_text() {
+        Some(enc @ ("ascii" | "latin-1" | "utf-8" | "utf8")) => Ok(enc),
+        text => {
+            let enc = text.map_or_else(|| format!("{enc:?}"), str::to_string);
+            Err(AnnotatorError::new(format!(
+                "Encoding {enc} not supported for {receiver}"
+            )))
+        }
     }
+}
+
+/// The `'utf-8'` arm of `SomeUnicodeString.method_encode` and
+/// `SomeString.method_decode` (`unaryop.py`): `bookkeeper.emulate_pbc_call`
+/// on the codec function that the rtyper's helper calls, so that it is
+/// annotated like any other function of the program.
+fn emulate_codec_call(
+    ann: &RPythonAnnotator,
+    codec: &str,
+    args_s: &[SomeValue],
+) -> Result<(), AnnotatorError> {
+    let bookkeeper = &ann.bookkeeper;
+    let s_codec = bookkeeper.immutablevalue(&ConstValue::HostObject(
+        crate::rlib::runicode::function(codec),
+    ))?;
+    bookkeeper.emulate_pbc_call(
+        super::bookkeeper::EmulatedPbcCallKey::Position(bookkeeper.current_position_key()),
+        &s_codec,
+        args_s,
+        &[],
+        None,
+    )?;
     Ok(())
 }
 
+/// `self.len()` of a string annotation (`unaryop.py`): `SomeString.len`,
+/// the `SomeChar` / `SomeUnicodeCodePoint` override, and `SomeObject.len`,
+/// which `SomeUnicodeString` inherits.
+fn string_len(s_self: &SomeValue) -> SomeValue {
+    let length = match s_self {
+        SomeValue::Char(_) | SomeValue::UnicodeCodePoint(_) => Some(1),
+        SomeValue::String(s) => match &s.inner.base.const_box {
+            Some(Constant {
+                value: ConstValue::ByteStr(v),
+                ..
+            }) => Some(v.len() as i64),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut s_len = SomeInteger::new(true, false);
+    s_len.base.const_box = length.map(|n| Constant::new(ConstValue::Int(n)));
+    SomeValue::Integer(s_len)
+}
+
 /// `SomeUnicodeString.method_encode(self, s_enc)` (`unaryop.py`).
-///
-/// For `'utf-8'` upstream also runs `emulate_pbc_call` on
-/// `runicode.unicode_encode_utf_8_elidable`, so that the function is
-/// annotated by the time `AbstractUnicodeRepr.ll_encode_utf8` calls it.
-/// `rlib/runicode.rs` synthesises that function as an already typed graph,
-/// which leaves no flow graph to annotate here.
 fn unicode_method_encode(
+    ann: &RPythonAnnotator,
     s_self: &SomeValue,
     s_enc: &SomeValue,
 ) -> Result<SomeValue, AnnotatorError> {
@@ -2943,20 +2968,57 @@ fn unicode_method_encode(
         SomeValue::UnicodeCodePoint(s) => s.inner.no_nul,
         other => panic!("method_encode: unexpected {other:?}"),
     };
-    check_constant_encoding(s_enc, "unicode")?;
+    if check_constant_encoding(s_enc, "unicode")? == "utf-8" {
+        let bookkeeper = &ann.bookkeeper;
+        let s_errorhandler = bookkeeper.immutablevalue(&ConstValue::HostObject(
+            crate::rlib::runicode::function("default_unicode_error_encode"),
+        ))?;
+        // NB. keep the arguments in sync with `ll_encode_utf8` (rtyper/rstr.py).
+        emulate_codec_call(
+            ann,
+            "unicode_encode_utf_8_elidable",
+            &[
+                s_self.clone(),
+                string_len(s_self),
+                bookkeeper.immutablevalue(&ConstValue::byte_str("strict"))?,
+                s_errorhandler,
+                bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
+            ],
+        )?;
+    }
     Ok(SomeValue::String(SomeString::new(false, no_nul)))
 }
 
-/// `SomeString.method_decode(self, s_enc)` (`unaryop.py`). The `'utf-8'`
-/// `emulate_pbc_call` on `runicode.str_decode_utf_8_elidable` has no
-/// counterpart, for the reason given on [`unicode_method_encode`].
-fn str_method_decode(s_self: &SomeValue, s_enc: &SomeValue) -> Result<SomeValue, AnnotatorError> {
+/// `SomeString.method_decode(self, s_enc)` (`unaryop.py`).
+fn str_method_decode(
+    ann: &RPythonAnnotator,
+    s_self: &SomeValue,
+    s_enc: &SomeValue,
+) -> Result<SomeValue, AnnotatorError> {
     let no_nul = match s_self {
         SomeValue::String(s) => s.inner.no_nul,
         SomeValue::Char(s) => s.inner.no_nul,
         other => panic!("method_decode: unexpected {other:?}"),
     };
-    check_constant_encoding(s_enc, "strings")?;
+    if check_constant_encoding(s_enc, "strings")? == "utf-8" {
+        let bookkeeper = &ann.bookkeeper;
+        let s_errorhandler = bookkeeper.immutablevalue(&ConstValue::HostObject(
+            crate::rlib::runicode::function("default_unicode_error_decode"),
+        ))?;
+        // NB. keep the arguments in sync with `ll_decode_utf8` (rtyper/rstr.py).
+        emulate_codec_call(
+            ann,
+            "str_decode_utf_8_elidable",
+            &[
+                s_self.clone(),
+                string_len(s_self),
+                bookkeeper.immutablevalue(&ConstValue::byte_str("strict"))?,
+                bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
+                s_errorhandler,
+                bookkeeper.immutablevalue(&ConstValue::Bool(true))?,
+            ],
+        )?;
+    }
     Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
         false, no_nul,
     )))
@@ -2979,29 +3041,25 @@ fn char_method_isupper(_ann: &RPythonAnnotator, _s_self: &SomeValue) -> SomeValu
     SomeValue::Bool(SomeBool::new())
 }
 
-/// `StringBuilder.append(self, s_str)` (rstring.py) — void; the
-/// model asserts the arg is str/char and the call binds Impossible.
+/// `StringBuilder.append(self, s_str)` (rstring.py) → `s_None`.
 fn stringbuilder_method_append(
     _ann: &RPythonAnnotator,
     s_self: &super::model::SomeStringBuilder,
     s_str: &SomeValue,
-) -> Option<SomeValue> {
-    let _ = s_self.method_append(s_str);
-    None
+) -> SomeValue {
+    s_self.method_append(s_str)
 }
 
-/// `StringBuilder.append_slice(self, s_str, s_start, s_end)` (rstring.py) —
-/// void; the model asserts a str arg with integer bounds and the call binds
-/// Impossible.
+/// `StringBuilder.append_slice(self, s_str, s_start, s_end)` (rstring.py)
+/// → `s_None`.
 fn stringbuilder_method_append_slice(
     _ann: &RPythonAnnotator,
     s_self: &super::model::SomeStringBuilder,
     s_str: &SomeValue,
     s_start: &SomeValue,
     s_end: &SomeValue,
-) -> Option<SomeValue> {
-    let _ = s_self.method_append_slice(s_str, s_start, s_end);
-    None
+) -> SomeValue {
+    s_self.method_append_slice(s_str, s_start, s_end)
 }
 
 /// `StringBuilder.build(self)` (rstring.py) → `SomeString`.
@@ -3147,9 +3205,12 @@ pub(crate) fn find_method(s_self: &SomeValue, name: &str) -> Option<SomeBuiltinM
             "clone_from" => "rustvec_method_clone_from",
             _ => return None,
         },
-        // rstring.py — the `UnicodeBuilder` surface the rtyper
-        // lowers so far (`UnicodeBuilderRepr::rtype_method`): getlength.
+        // rstring.py — the `UnicodeBuilder` call surface, the methods
+        // `UnicodeBuilderRepr::rtype_method` lowers.
         SomeValue::UnicodeBuilder(_) => match name {
+            "append" => "unicodebuilder_method_append",
+            "append_slice" => "unicodebuilder_method_append_slice",
+            "build" => "unicodebuilder_method_build",
             "getlength" => "unicodebuilder_method_getlength",
             _ => return None,
         },
@@ -3896,7 +3957,7 @@ pub(crate) fn call_builtin_method(
             let [s_enc] = scope.as_slice() else {
                 unreachable!();
             };
-            str_method_decode(&method.s_self, s_enc)?
+            str_method_decode(ann, &method.s_self, s_enc)?
         }
         "unicode_method_encode" => {
             let scope =
@@ -3904,7 +3965,7 @@ pub(crate) fn call_builtin_method(
             let [s_enc] = scope.as_slice() else {
                 unreachable!();
             };
-            unicode_method_encode(&method.s_self, s_enc)?
+            unicode_method_encode(ann, &method.s_self, s_enc)?
         }
         "method_format" => {
             if !kwds.is_empty() {
@@ -4047,9 +4108,7 @@ pub(crate) fn call_builtin_method(
             let [s_str] = scope.as_slice() else {
                 unreachable!();
             };
-            // Void analyser (None = no result): early-return the threaded
-            // Option so the simple_call binds Impossible without blocking.
-            return Ok(stringbuilder_method_append(ann, s_self, s_str));
+            stringbuilder_method_append(ann, s_self, s_str)
         }
         "stringbuilder_method_append_slice" => {
             let SomeValue::StringBuilder(s_self) = &*method.s_self else {
@@ -4065,10 +4124,7 @@ pub(crate) fn call_builtin_method(
             let [s_str, s_start, s_end] = scope.as_slice() else {
                 unreachable!();
             };
-            // Void analyser: early-return the threaded Option (see append).
-            return Ok(stringbuilder_method_append_slice(
-                ann, s_self, s_str, s_start, s_end,
-            ));
+            stringbuilder_method_append_slice(ann, s_self, s_str, s_start, s_end)
         }
         "stringbuilder_method_build" => {
             let SomeValue::StringBuilder(s_self) = &*method.s_self else {
@@ -4089,6 +4145,43 @@ pub(crate) fn call_builtin_method(
                 unreachable!();
             };
             stringbuilder_method_getlength(ann, s_self)
+        }
+        "unicodebuilder_method_append" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope =
+                bind_builtin_method_args(args_s, kwds, &["s_str"], None, &method.analyser_name)?;
+            let [s_str] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_append(s_str)
+        }
+        "unicodebuilder_method_append_slice" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_str", "s_start", "s_end"],
+                None,
+                &method.analyser_name,
+            )?;
+            let [s_str, s_start, s_end] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_append_slice(s_str, s_start, s_end)
+        }
+        "unicodebuilder_method_build" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(args_s, kwds, &[], None, &method.analyser_name)?;
+            let [] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_build()
         }
         "unicodebuilder_method_getlength" => {
             let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
@@ -6360,6 +6453,7 @@ mod tests {
             FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             },
             "f",
             None,
@@ -6369,6 +6463,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         s_ptr.base.const_box = Some(Constant::new(ConstValue::LLPtr(Box::new(ptr))));
@@ -6561,6 +6656,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut v_ptr = Variable::named("p");
@@ -6595,6 +6691,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let mut v_ptr = Variable::named("p");
@@ -6740,6 +6837,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let _ = someptr_nonconst_attr_error(SomeValue::Ptr(s_ptr), false);
@@ -6755,6 +6853,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![],
                 result: LowLevelType::Void,
+                _id: Default::default(),
             }),
         });
         let _ = someptr_nonconst_attr_error(SomeValue::Ptr(s_ptr), true);
@@ -6946,7 +7045,8 @@ mod tests {
             call_builtin_method(&ann, &method, &args)
         };
         let string = SomeValue::String(SomeString::new(true, true));
-        let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(true, false));
+        // `enforceargs(s=unicode)` on the encoder rejects a nullable receiver.
+        let unicode = SomeValue::UnicodeString(SomeUnicodeString::new(false, false));
 
         for enc in ["ascii", "latin-1", "utf-8", "utf8"] {
             for (s_self, no_nul) in [
@@ -7437,10 +7537,14 @@ mod tests {
 
     #[test]
     fn consider_somenone_getattr_returns_impossible() {
-        let (hl, ann) = hl1(
+        let (mut hl, ann) = hl1(
             OpKind::GetAttr,
             SomeValue::None_(super::super::model::SomeNone::new()),
         );
+        hl.args
+            .push(Hlvalue::Constant(Constant::new(ConstValue::byte_str(
+                "attr",
+            ))));
         let r = hl.consider(&ann).unwrap().unwrap();
         assert!(matches!(r, SomeValue::Impossible), "got {:?}", r);
     }
@@ -7747,6 +7851,15 @@ mod tests {
         }
         assert!(s_builder.find_method("frobnicate").is_none());
 
+        // A `SomeChar` is a `SomeString`, and a `SomeBool` a `SomeInteger`.
+        let s_bool = SomeValue::Bool(SomeBool::new());
+        let s_slice = super::super::model::SomeStringBuilder::new().method_append_slice(
+            &SomeValue::Char(super::super::model::SomeChar::new(false)),
+            &s_bool,
+            &s_bool,
+        );
+        assert_eq!(s_slice, super::super::model::s_none());
+
         // build() → SomeString.
         let build =
             SomeBuiltinMethod::new("stringbuilder_method_build", s_builder.clone(), "build");
@@ -7768,7 +7881,7 @@ mod tests {
             Some(SomeValue::Integer(_))
         ));
 
-        // append(str) → void (None).
+        // append(str) → s_None.
         let append =
             SomeBuiltinMethod::new("stringbuilder_method_append", s_builder.clone(), "append");
         let str_arg = super::super::argument::ArgumentsForTranslation::new(
@@ -7776,12 +7889,10 @@ mod tests {
             None,
             None,
         );
-        assert!(
-            call_builtin_method(&ann, &append, &str_arg)
-                .expect("append call")
-                .is_none(),
-            "append is a void analyser → None"
-        );
+        assert!(matches!(
+            call_builtin_method(&ann, &append, &str_arg).expect("append call"),
+            Some(SomeValue::None_(_))
+        ));
     }
 
     #[test]

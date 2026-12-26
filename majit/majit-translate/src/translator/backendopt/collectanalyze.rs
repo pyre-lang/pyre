@@ -239,6 +239,7 @@ mod tests {
         let functype = lltype::FuncType {
             args: vec![],
             result: lltype::LowLevelType::Void,
+            _id: Default::default(),
         };
         lltype::_func::new(functype, "ext".to_string(), None, None::<String>, attrs)
     }

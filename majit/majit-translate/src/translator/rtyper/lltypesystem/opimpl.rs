@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::lltypesystem::llmemory::{cast_adr_to_ptr, cast_int_to_adr};
-use crate::translator::rtyper::lltypesystem::lltype::{_address, LowLevelType};
+use crate::translator::rtyper::lltypesystem::lltype::{_address, LowLevelType, LowLevelValue};
 
 /// Fold callable signature. `None` mirrors upstream's "exception →
 /// no fold" path (`constfold.py`).
@@ -1852,13 +1852,12 @@ pub fn op_cast_char_to_int(args: &[ConstValue]) -> Option<ConstValue> {
 
 /// RPython `op_cast_int_to_unichar` (`opimpl.py`) —
 /// `unichr(b)`. The Rust carrier for `unichar` is a length-1
-/// [`ConstValue::UniStr`].
+/// [`ConstValue::UniStr`], or [`ConstValue::UniChar`] for a surrogate.
 pub fn op_cast_int_to_unichar(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
         [ConstValue::Int(n)] => {
             let cp = u32::try_from(*n).ok()?;
-            let ch = char::from_u32(cp)?;
-            Some(ConstValue::UniStr(ch.to_string()))
+            (cp <= u32::from(char::MAX)).then(|| LowLevelValue::unichar_constvalue(cp))
         }
         _ => None,
     }
@@ -1867,6 +1866,7 @@ pub fn op_cast_int_to_unichar(args: &[ConstValue]) -> Option<ConstValue> {
 /// RPython `op_cast_unichar_to_int` (`opimpl.py`) — `ord(b)`.
 pub fn op_cast_unichar_to_int(args: &[ConstValue]) -> Option<ConstValue> {
     match args {
+        [ConstValue::UniChar(cp)] => Some(ConstValue::Int(i64::from(*cp))),
         [ConstValue::UniStr(s)] => {
             let mut chars = s.chars();
             let first = chars.next()?;
@@ -2158,17 +2158,18 @@ pub fn op_char_ge(args: &[ConstValue]) -> Option<ConstValue> {
 }
 
 /// RPython `op_unichar_eq`/`op_unichar_ne` (`opimpl.py`).
-fn unichar_pair(args: &[ConstValue]) -> Option<(char, char)> {
-    match args {
-        [ConstValue::UniStr(a), ConstValue::UniStr(b)] => {
-            let mut ai = a.chars();
-            let mut bi = b.chars();
-            let (a0, b0) = (ai.next()?, bi.next()?);
-            if ai.next().is_some() || bi.next().is_some() {
-                return None;
-            }
-            Some((a0, b0))
+fn unichar_pair(args: &[ConstValue]) -> Option<(u32, u32)> {
+    let ord = |value: &ConstValue| match value {
+        ConstValue::UniStr(s) => {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            chars.next().is_none().then_some(u32::from(c))
         }
+        ConstValue::UniChar(cp) => Some(*cp),
+        _ => None,
+    };
+    match args {
+        [a, b] => Some((ord(a)?, ord(b)?)),
         _ => None,
     }
 }
@@ -2749,8 +2750,15 @@ mod tests {
             op_cast_int_to_unichar(&[i('가' as i64)]),
             Some(ConstValue::UniStr("가".to_string()))
         );
-        // Surrogate code points are invalid → no fold.
-        assert_eq!(op_cast_int_to_unichar(&[i(0xD800)]), None);
+        assert_eq!(
+            op_cast_int_to_unichar(&[i(0xD800)]),
+            Some(ConstValue::UniChar(0xD800))
+        );
+        assert_eq!(
+            op_cast_unichar_to_int(&[ConstValue::UniChar(0xD800)]),
+            Some(i(0xD800))
+        );
+        assert_eq!(op_cast_int_to_unichar(&[i(0x11_0000)]), None);
         assert_eq!(op_cast_int_to_unichar(&[i(-1)]), None);
         assert_eq!(
             op_cast_unichar_to_int(&[ConstValue::UniStr("가".to_string())]),
@@ -2782,6 +2790,13 @@ mod tests {
         let b_ = ConstValue::UniStr("나".to_string());
         assert_eq!(op_unichar_eq(&[a.clone(), a.clone()]), Some(b(true)));
         assert_eq!(op_unichar_ne(&[a.clone(), b_]), Some(b(true)));
+        // A surrogate is its bare code point.
+        let surrogate = ConstValue::UniChar(0xD800);
+        assert_eq!(
+            op_unichar_eq(&[surrogate.clone(), surrogate.clone()]),
+            Some(b(true))
+        );
+        assert_eq!(op_unichar_ne(&[surrogate, a.clone()]), Some(b(true)));
         // Multi-char unistrings refuse to fold.
         assert_eq!(op_unichar_eq(&[ConstValue::UniStr("ab".into()), a]), None);
     }
@@ -3141,7 +3156,13 @@ mod tests {
         let _ptr_obj::Subarray(sub) = item1ptr._obj().unwrap() else {
             panic!("a primitive-array interior pointer holds a _subarray");
         };
-        assert_eq!(sub.getitem(0), Some(LowLevelValue::Signed(42)));
+        assert_eq!(
+            sub.getitem(
+                0,
+                crate::translator::rtyper::lltypesystem::lltype::UninitializedOk::False
+            ),
+            Ok(LowLevelValue::Signed(42))
+        );
     }
 
     #[test]

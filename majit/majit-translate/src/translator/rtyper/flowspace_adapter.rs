@@ -12962,7 +12962,7 @@ mod tests {
             .immutablevalue(&ConstValue::byte_str("Wtf8"))
             .expect("Wtf8 root constant");
         let s_dest = crate::annotator::builtin::call_builtin(
-            &bk,
+            Some(&bk),
             crate::runtime_names::shims::CAST_INSTANCE,
             &[Some(s_obj), Some(s_root)],
             &std::collections::HashMap::new(),
@@ -14555,6 +14555,7 @@ mod tests {
                 LowLevelType::Signed,
             ],
             result: LowLevelType::Bool,
+            _id: Default::default(),
         });
         let op = SpaceOperation {
             result: Some(vars[6].clone()),

@@ -1048,6 +1048,7 @@ fn is_valid_contains_key(cv: &ConstValue) -> bool {
         ConstValue::Tuple(items) => items.iter().all(is_valid_contains_key),
         ConstValue::List(_)
         | ConstValue::Dict(_)
+        | ConstValue::ModuleDict(_)
         | ConstValue::Code(_)
         | ConstValue::Graphs(_)
         | ConstValue::LowLevelType(_)

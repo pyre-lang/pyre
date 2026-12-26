@@ -352,6 +352,7 @@ pub(crate) fn genop_helper_call(
         FuncType {
             args,
             result: result.clone(),
+            _id: Default::default(),
         },
         path,
         None,
@@ -392,7 +393,11 @@ fn rlib_funcptr(
     result: LowLevelType,
 ) -> Result<Constant, TyperError> {
     let fptr = functionptr(
-        FuncType { args, result },
+        FuncType {
+            args,
+            result,
+            _id: Default::default(),
+        },
         path,
         None,
         Some(path.to_string()),

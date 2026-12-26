@@ -15,7 +15,7 @@ use crate::flowspace::pygraph::PyGraph;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _ptr, _ptr_obj, Array, ForwardReference, LowLevelType, LowLevelValue, MallocFlavor, Ptr,
-    PtrTarget, Struct, malloc, nullptr,
+    PtrTarget, Struct, UninitializedOk, malloc, nullptr,
 };
 use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, chars_array_ptr_lltype_from_strptr};
 use crate::translator::rtyper::rmodel::{Repr, ReprState, gc_flavor_const, lowlevel_type_const};
@@ -156,12 +156,14 @@ impl LLHelpers {
 
     /// RPython `LLHelpers.ll_stritem_nonneg`.
     pub fn ll_stritem_nonneg(s: &_ptr, i: usize) -> Result<u32, String> {
-        with_bytearray_chars(s, "ll_stritem_nonneg", |chars| match chars.getitem(i) {
-            Some(LowLevelValue::Char(c)) => Ok(c as u32),
-            Some(other) => Err(format!(
-                "ll_stritem_nonneg: chars[{i}] expected Char, got {other:?}"
-            )),
-            None => Err("str getitem index out of bound".to_string()),
+        with_bytearray_chars(s, "ll_stritem_nonneg", |chars| {
+            match chars.getitem(i, UninitializedOk::False) {
+                Ok(LowLevelValue::Char(c)) => Ok(c as u32),
+                Ok(other) => Err(format!(
+                    "ll_stritem_nonneg: chars[{i}] expected Char, got {other:?}"
+                )),
+                Err(e) => Err(e),
+            }
         })
     }
 }
@@ -265,8 +267,8 @@ pub fn hlbytearray(ll_b: &_ptr) -> Result<Vec<u8>, String> {
     with_bytearray_chars(ll_b, "hlbytearray", |chars| {
         let mut bytes = Vec::with_capacity(chars.getlength());
         for i in 0..chars.getlength() {
-            match chars.getitem(i) {
-                Some(LowLevelValue::Char(c)) => bytes.push(c as u32 as u8),
+            match chars.getitem(i, UninitializedOk::False) {
+                Ok(LowLevelValue::Char(c)) => bytes.push(c as u32 as u8),
                 other => {
                     return Err(format!(
                         "hlbytearray: chars[{i}] expected Char, got {other:?}"

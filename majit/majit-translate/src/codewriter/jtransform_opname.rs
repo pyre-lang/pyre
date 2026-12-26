@@ -5749,6 +5749,7 @@ mod tests {
             let func_type = FuncType {
                 args: func_args,
                 result: LowLevelType::Unsigned,
+                _id: Default::default(),
             };
             let funcptr = Ptr {
                 TO: PtrTarget::Func(func_type),
@@ -5829,6 +5830,7 @@ mod tests {
         let ft = FuncType {
             args: vec![],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let ptr = functionptr_for_graph_with_type(&graph, ft);
         (ptr, graph)
@@ -5951,6 +5953,7 @@ mod tests {
         let create_ft = FuncType {
             args: vec![dict_ptr.clone()],
             result: LowLevelType::Void,
+            _id: Default::default(),
         };
         let create_fn = functionptr(
             create_ft,
@@ -5967,6 +5970,7 @@ mod tests {
                 LowLevelType::Void,
             ],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let lookup_fns = index_width_rows()
             .into_iter()
@@ -6043,6 +6047,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::Bool,
+            _id: Default::default(),
         };
         let funcptr = functionptr(
             ft,
@@ -7116,6 +7121,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Signed; n],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = functionptr(ft, "compute", None, Some("compute".to_string()));
         let callee = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
@@ -7212,6 +7218,7 @@ mod tests {
                 .map(|v| v.concretetype().unwrap_or(LowLevelType::Void))
                 .collect(),
             result: LowLevelType::Void,
+            _id: Default::default(),
         };
         let funcptr = functionptr(ft, "compute", None, Some("compute".to_string()));
         let callee = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
@@ -7282,6 +7289,7 @@ mod tests {
         let ft = FuncType {
             args: vec![],
             result: LowLevelType::Float,
+            _id: Default::default(),
         };
         let funcptr = functionptr(ft, "compute", None, Some("compute".to_string()));
         let callee = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
@@ -7606,6 +7614,7 @@ mod tests {
         let func_type = FuncType {
             args: vec![uchar],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = Ptr {
             TO: PtrTarget::Func(func_type),
@@ -7665,6 +7674,7 @@ mod tests {
         let ft = FuncType {
             args: vec![],
             result: ptr_ty.clone(),
+            _id: Default::default(),
         };
         let funcptr = functionptr(ft, "compute", None, Some("compute".to_string()));
         let callee = constant_with_lltype(ConstValue::LLPtr(Box::new(funcptr)), LowLevelType::Void);
@@ -8706,6 +8716,7 @@ mod tests {
             TO: PtrTarget::Func(FuncType {
                 args: vec![LowLevelType::Signed],
                 result: LowLevelType::Signed,
+                _id: Default::default(),
             }),
         }));
         let f = variable_with_lltype("f", fnptr_ty);
@@ -9385,6 +9396,7 @@ mod tests {
         let func_type = FuncType {
             args: vec![ptr_ty],
             result: LowLevelType::Signed,
+            _id: Default::default(),
         };
         let funcptr = Ptr {
             TO: PtrTarget::Func(func_type),
@@ -9650,6 +9662,7 @@ mod tests {
         let ft = FuncType {
             args: vec![LowLevelType::Signed],
             result: LowLevelType::Bool,
+            _id: Default::default(),
         };
         let fp = functionptr::<&str>(
             ft,

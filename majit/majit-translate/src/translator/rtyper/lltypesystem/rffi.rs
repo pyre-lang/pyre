@@ -778,7 +778,11 @@ pub fn CArrayPtr(tp: LowLevelType) -> LowLevelType {
 /// RPython `CCallback(args, res)` (`rffi.py`).
 pub fn CCallback(args: Vec<LowLevelType>, res: LowLevelType) -> LowLevelType {
     LowLevelType::Ptr(Box::new(Ptr {
-        TO: PtrTarget::Func(FuncType { args, result: res }),
+        TO: PtrTarget::Func(FuncType {
+            args,
+            result: res,
+            _id: Default::default(),
+        }),
     }))
 }
 
@@ -786,7 +790,15 @@ pub fn CCallback(args: Vec<LowLevelType>, res: LowLevelType) -> LowLevelType {
 /// used by `extfunc.py`. Full wrapper generation remains with the broader
 /// `rffi.py` runtime port.
 pub fn llexternal(name: &str, args: Vec<LowLevelType>, result: LowLevelType) -> _ptr {
-    functionptr_with_external_name(FuncType { args, result }, name, None::<String>)
+    functionptr_with_external_name(
+        FuncType {
+            args,
+            result,
+            _id: Default::default(),
+        },
+        name,
+        None::<String>,
+    )
 }
 
 /// RPython `make(STRUCT, **fields)` (`rffi.py`).
@@ -1269,6 +1281,7 @@ pub(crate) fn build_ll_get_raw_address_of_string_helper_graph(
         FuncType {
             args: vec![STRPTR.clone()],
             result: (*CCHARP).clone(),
+            _id: Default::default(),
         },
         "_get_raw_address_buf_from_string",
         Some("_get_raw_address_buf_from_string".to_string()),

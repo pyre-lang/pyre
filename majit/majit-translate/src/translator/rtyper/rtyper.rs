@@ -2831,6 +2831,7 @@ impl RPythonTyper {
                     FuncType {
                         args: args_ll,
                         result: r_result.lowleveltype().clone(),
+                        _id: Default::default(),
                     },
                     callee_host.simple_name(),
                     Some(callee_host.qualname()),

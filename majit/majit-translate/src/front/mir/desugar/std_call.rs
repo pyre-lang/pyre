@@ -15775,10 +15775,25 @@ impl<'a> Lowering<'a> {
         to_float: bool,
     ) -> Result<(), LowerError> {
         let bb_id = self.emit_bb(mir_bb);
-        let (leaf, result_ty) = if to_float {
-            ("longlong2float", ValueType::Float)
+        let (leaf, result_ty, operand) = if to_float {
+            // The bits are a `u64`; `longlong2float` takes an `r_int64`
+            // (`rstruct/ieee.py`: `longlong2float(cast(LONGLONG, uint))`).
+            // `LONGLONG` is `Signed`, annotated as `int`, on a 64-bit word.
+            let mask = if crate::codewriter::longlong::is_64_bit() {
+                "intmask"
+            } else {
+                "longlongmask"
+            };
+            let bits = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(bits.clone()),
+                kind: crate::front::mir::operation::rarithmetic_mask(mask, operand, ValueType::Int),
+            });
+            ("longlong2float", ValueType::Float, bits)
         } else {
-            ("float2longlong", ValueType::Int)
+            ("float2longlong", ValueType::Int, operand)
         };
         let res = self
             .graph

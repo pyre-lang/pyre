@@ -42,29 +42,34 @@
 
 #![allow(non_upper_case_globals)]
 
+use rustpython_wtf8::{CodePoint, Wtf8Buf};
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[cfg(test)]
 use crate::annotator::annrpython::RPythonAnnotator;
 use crate::flowspace::model::{
     AlwaysInline, Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc,
-    GraphKey, GraphRef, Hlvalue, Link, SpaceOperation, Variable, c_last_exception,
+    GraphKey, GraphRef, HOST_ENV, Hlvalue, HostObject, Link, ReprConst, SpaceOperation, Variable,
+    c_last_exception,
 };
 use crate::flowspace::pygraph::PyGraph;
+use crate::tool::sourcetools::SourceModule;
 use crate::translator::backendopt::constfold::{MALLOC_ZERO_FILLED_TAG_ID, WE_ARE_JITTED_TAG_ID};
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _func, _ptr, _ptr_obj, Array, ForwardReference, FuncType, GCREF, GcKind, LowLevelType,
-    LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, WeakContainer,
+    LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct, UninitializedOk, WeakContainer,
     functionptr_for_graph_with_type, malloc,
 };
 use crate::translator::rtyper::pairtype::ReprClassId;
 use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, gc_flavor_const, lowlevel_type_const,
 };
+use crate::translator::rtyper::rrange::NextIndexIterator;
 use crate::translator::rtyper::rtyper::{
     ConvertedTo, GenopResult, HighLevelOp, LowLevelFunction, RPythonTyper, constant_with_lltype,
     exception_args, functionptr_const, helper_pygraph_from_graph, variable_with_lltype,
@@ -243,10 +248,10 @@ pub(crate) fn ll_strhash_value(s: &[u8]) -> i64 {
 /// `LLHelpers._ll_strhash` (`lltypesystem/rstr.py`) over UNICODE
 /// `chars`: `_hash_string` on the code points, then the `x == 0`
 /// replacement with `29872897`. Empty is `-1`.
-pub(crate) fn ll_unicodehash_value(chars: &[char]) -> i64 {
+pub(crate) fn ll_unicodehash_value<C: Copy + Into<u32>>(chars: &[C]) -> i64 {
     substitute_uncomputed_hash(hash_string(
         chars.len(),
-        |i| u32::from(chars[i]),
+        |i| chars[i].into(),
         crate::layout::target_signed_size(),
     ))
 }
@@ -262,12 +267,22 @@ pub(crate) fn ll_unicodehash_value(chars: &[char]) -> i64 {
 pub(crate) enum ConstUnicodeCacheKey {
     Unicode(String),
     Bytes(Vec<u8>),
+    /// A one-character `unicode` that a Rust string cannot hold.
+    Surrogate(u32),
 }
 
 impl ConstUnicodeCacheKey {
     /// Host `unicode` value, kept as given.
     pub(crate) fn from_unicode(text: &str) -> Self {
         ConstUnicodeCacheKey::Unicode(text.to_string())
+    }
+
+    /// `unichr(code)`.
+    pub(crate) fn from_unichar(code: u32) -> Self {
+        match char::from_u32(code) {
+            Some(ch) => ConstUnicodeCacheKey::Unicode(ch.to_string()),
+            None => ConstUnicodeCacheKey::Surrogate(code),
+        }
     }
 
     /// Host `str` value. ASCII bytes decode to the equal `unicode` key
@@ -439,10 +454,10 @@ pub(crate) fn prebuilt_str_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
     };
     let mut bytes = Vec::with_capacity(chars.getlength());
     for i in 0..chars.getlength() {
-        match chars.getitem(i) {
+        match chars.getitem(i, UninitializedOk::False) {
             // `u8 as char` is the Latin-1 embedding `llstr` writes, so the
             // low byte round-trips every value 0..=255.
-            Some(LowLevelValue::Char(c)) => bytes.push(c as u32 as u8),
+            Ok(LowLevelValue::Char(c)) => bytes.push(c as u32 as u8),
             _ => return None,
         }
     }
@@ -455,15 +470,12 @@ pub(crate) fn prebuilt_str_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
     Some((bytes, hash))
 }
 
-/// Inverse of `alloc_array_unicode`: read back the UTF-8 payload and
-/// `hash`-slot value of a prebuilt `Ptr(UNICODE)` container.  Mirror of
-/// [`prebuilt_str_bytes_and_hash`] with `chars` as `UniChar` instead of
-/// `Char`; the codewriter routes the pair through `emit_str_const_r`
-/// with `as_unicode_object`.
+/// Inverse of `alloc_array_unicode`: read back the `UniChar` cells and
+/// the `hash`-slot value of a prebuilt `Ptr(UNICODE)` container.
 ///
 /// Returns `None` for null, a non-struct target, a missing/empty-typed
 /// `chars` field, or a non-`UniChar` element (a `Ptr(STR)` container).
-pub(crate) fn prebuilt_unicode_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
+pub(crate) fn prebuilt_unicode_chars_and_hash(p: &_ptr) -> Option<(Vec<u32>, Option<i64>)> {
     if !p.nonzero() {
         return None;
     }
@@ -477,18 +489,29 @@ pub(crate) fn prebuilt_unicode_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)
     let Some((_, LowLevelValue::Array(chars))) = fields.iter().find(|(n, _)| n == "chars") else {
         return None;
     };
-    let mut text = String::new();
-    for i in 0..chars.getlength() {
-        match chars.getitem(i) {
-            Some(LowLevelValue::UniChar(c)) => text.push(c),
-            _ => return None,
-        }
-    }
-    let bytes = text.into_bytes();
+    let cells = (0..chars.getlength())
+        .map(|i| match chars.getitem(i, UninitializedOk::False) {
+            Ok(LowLevelValue::UniChar(c)) => Some(c),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
     let hash = match fields.iter().find(|(n, _)| n == "hash") {
-        Some((_, LowLevelValue::Signed(h))) => *h,
-        _ => ll_strhash_value(&bytes),
+        Some((_, LowLevelValue::Signed(h))) => Some(*h),
+        _ => None,
     };
+    Some((cells, hash))
+}
+
+/// [`prebuilt_unicode_chars_and_hash`] with the cells as (W)UTF-8 text.
+/// Mirror of [`prebuilt_str_bytes_and_hash`].
+pub(crate) fn prebuilt_unicode_bytes_and_hash(p: &_ptr) -> Option<(Vec<u8>, i64)> {
+    let (cells, hash) = prebuilt_unicode_chars_and_hash(p)?;
+    let text: Wtf8Buf = cells
+        .into_iter()
+        .map(CodePoint::from_u32)
+        .collect::<Option<_>>()?;
+    let bytes = text.into_bytes();
+    let hash = hash.unwrap_or_else(|| ll_strhash_value(&bytes));
     Some((bytes, hash))
 }
 
@@ -635,7 +658,7 @@ fn alloc_array_unicode(value: &str) -> Result<_ptr, String> {
     alloc_array_unicode_chars(&chars)
 }
 
-fn alloc_array_unicode_chars(chars_in: &[char]) -> Result<_ptr, String> {
+fn alloc_array_unicode_chars<C: Copy + Into<u32>>(chars_in: &[C]) -> Result<_ptr, String> {
     let unicode_body = match UNICODE.clone() {
         LowLevelType::ForwardReference(fwd) => fwd.resolved().ok_or_else(|| {
             "alloc_array_unicode: UNICODE ForwardReference is not resolved".to_string()
@@ -653,14 +676,12 @@ fn alloc_array_unicode_chars(chars_in: &[char]) -> Result<_ptr, String> {
     let _ptr_obj::Struct(s) = obj else {
         return Err("alloc_array_unicode: UNICODE pointer does not target a Struct".to_string());
     };
-    let chars_value = s
-        ._getattr("chars")
-        .ok_or_else(|| "alloc_array_unicode: UNICODE struct has no chars field".to_string())?;
+    let chars_value = s._getattr("chars", false)?;
     let LowLevelValue::Array(chars) = chars_value else {
         return Err("alloc_array_unicode: UNICODE struct chars field is not an Array".to_string());
     };
     for (i, ch) in chars_in.iter().copied().enumerate() {
-        chars.setitem(i, LowLevelValue::UniChar(ch));
+        chars.setitem(i, LowLevelValue::UniChar(ch.into()));
     }
     Ok(ptr)
 }
@@ -668,10 +689,11 @@ fn alloc_array_unicode_chars(chars_in: &[char]) -> Result<_ptr, String> {
 /// Code points written into `chars` for a `CONST_UNICODE_CACHE` key.
 /// A `unicode` character is stored as itself. A byte is
 /// `cast_primitive(UniChar, ch)` (the same ordinal).
-fn unicode_cache_chars(key: &ConstUnicodeCacheKey) -> Vec<char> {
+fn unicode_cache_chars(key: &ConstUnicodeCacheKey) -> Vec<u32> {
     match key {
-        ConstUnicodeCacheKey::Unicode(text) => text.chars().collect(),
-        ConstUnicodeCacheKey::Bytes(bytes) => bytes.iter().copied().map(char::from).collect(),
+        ConstUnicodeCacheKey::Unicode(text) => text.chars().map(u32::from).collect(),
+        ConstUnicodeCacheKey::Bytes(bytes) => bytes.iter().copied().map(u32::from).collect(),
+        ConstUnicodeCacheKey::Surrogate(code) => vec![*code],
     }
 }
 
@@ -931,17 +953,240 @@ pub type UniCharRepr = crate::translator::rtyper::rstr::AbstractUniCharRepr;
 /// RPython `class LLHelpers(AbstractLLHelpers)` (`lltypesystem/rstr.py`).
 pub type LLHelpers = crate::translator::rtyper::rstr::AbstractLLHelpers;
 
-/// RPython `class BaseStringIteratorRepr(AbstractStringIteratorRepr)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BaseStringIteratorRepr;
+/// RPython `class BaseStringIteratorRepr(AbstractStringIteratorRepr)`, whose
+/// two instances are `string_repr.iterator_repr` (`StringIteratorRepr`) and
+/// `unicode_repr.iterator_repr` (`UnicodeIteratorRepr`). They differ in their
+/// `lowleveltype` alone.
+#[derive(Debug)]
+pub struct BaseStringIteratorRepr {
+    state: ReprState,
+    /// `Ptr(GcStruct('stringiter' / 'unicodeiter', ('string',
+    /// string_lltype), ('length', Signed), ('index', Signed)))`.
+    lltype: LowLevelType,
+    string_lltype: LowLevelType,
+    item_lltype: LowLevelType,
+    class_name: &'static str,
+    class_id: ReprClassId,
+}
 
-/// RPython `class StringIteratorRepr(BaseStringIteratorRepr)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StringIteratorRepr;
+impl BaseStringIteratorRepr {
+    fn new(
+        name: &str,
+        string_lltype: LowLevelType,
+        item_lltype: LowLevelType,
+        class_name: &'static str,
+        class_id: ReprClassId,
+    ) -> Self {
+        let st = Struct::gc(
+            name,
+            vec![
+                ("string".to_string(), string_lltype.clone()),
+                ("length".to_string(), LowLevelType::Signed),
+                ("index".to_string(), LowLevelType::Signed),
+            ],
+        );
+        BaseStringIteratorRepr {
+            state: ReprState::new(),
+            lltype: LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Struct(st),
+            })),
+            string_lltype,
+            item_lltype,
+            class_name,
+            class_id,
+        }
+    }
 
-/// RPython `class UnicodeIteratorRepr(BaseStringIteratorRepr)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UnicodeIteratorRepr;
+    /// `hop.gendirectcall(self.<name>, *args_v)` of a one-argument helper
+    /// with the low-level `signature` (argument, result).
+    fn gendirectcall(
+        &self,
+        hop: &HighLevelOp,
+        name: &str,
+        (arg, result): (&LowLevelType, &LowLevelType),
+        args_v: Vec<Hlvalue>,
+    ) -> RTypeResult {
+        let function = ITERATOR_HELPERS
+            .module_get(name)
+            .unwrap_or_else(|| panic!("no rstr.{name}"));
+        let graph = hop
+            .rtyper
+            .annotate_helper(&function, vec![arg.clone().into()])?;
+        let helper = LowLevelFunction::from_pygraph(name, vec![arg.clone()], result.clone(), graph);
+        hop.gendirectcall(&helper, args_v)
+    }
+}
+
+impl NextIndexIterator for BaseStringIteratorRepr {
+    /// `external_item_repr = char_repr` / `unichar_repr`.
+    fn external_item_repr(&self) -> Arc<dyn Repr> {
+        match self.class_id {
+            ReprClassId::UnicodeIteratorRepr => crate::translator::rtyper::rstr::unichar_repr(),
+            _ => crate::translator::rtyper::rstr::char_repr(),
+        }
+    }
+
+    fn gen_ll_getnextindex(&self, hop: &HighLevelOp, v_iter: Hlvalue) -> RTypeResult {
+        self.gendirectcall(
+            hop,
+            "ll_getnextindex",
+            (&self.lltype, &LowLevelType::Signed),
+            vec![v_iter],
+        )
+    }
+}
+
+/// RPython `string_repr.iterator_repr = StringIteratorRepr()`.
+pub(crate) fn string_iterator_repr() -> Arc<BaseStringIteratorRepr> {
+    static REPR: LazyLock<Arc<BaseStringIteratorRepr>> = LazyLock::new(|| {
+        Arc::new(BaseStringIteratorRepr::new(
+            "stringiter",
+            STRPTR.clone(),
+            LowLevelType::Char,
+            "StringIteratorRepr",
+            ReprClassId::StringIteratorRepr,
+        ))
+    });
+    REPR.clone()
+}
+
+/// RPython `unicode_repr.iterator_repr = UnicodeIteratorRepr()`.
+pub(crate) fn unicode_iterator_repr() -> Arc<BaseStringIteratorRepr> {
+    static REPR: LazyLock<Arc<BaseStringIteratorRepr>> = LazyLock::new(|| {
+        Arc::new(BaseStringIteratorRepr::new(
+            "unicodeiter",
+            UNICODEPTR.clone(),
+            LowLevelType::UniChar,
+            "UnicodeIteratorRepr",
+            ReprClassId::UnicodeIteratorRepr,
+        ))
+    });
+    REPR.clone()
+}
+
+/// RPython `BaseLLStringRepr.make_iterator_repr(self, variant=None)`
+/// (`lltypesystem/rstr.py`), with `self.repr.iterator_repr` passed in.
+pub(crate) fn make_string_iterator_repr(
+    iterator_repr: fn() -> Arc<BaseStringIteratorRepr>,
+    variant: &[String],
+) -> Result<Arc<dyn Repr>, TyperError> {
+    if !variant.is_empty() {
+        return Err(TyperError::message(format!(
+            "unsupported {variant:?} iterator over a str/unicode"
+        )));
+    }
+    Ok(iterator_repr())
+}
+
+impl Repr for BaseStringIteratorRepr {
+    fn lowleveltype(&self) -> &LowLevelType {
+        &self.lltype
+    }
+
+    fn state(&self) -> &ReprState {
+        &self.state
+    }
+
+    fn class_name(&self) -> &'static str {
+        self.class_name
+    }
+
+    fn repr_class_id(&self) -> ReprClassId {
+        self.class_id
+    }
+
+    /// `IteratorRepr.rtype_iter` (`rmodel.py`): `iter(iter(x)) <==> iter(x)`.
+    fn rtype_iter(&self, hop: &HighLevelOp) -> RTypeResult {
+        let vlist = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
+        Ok(Some(vlist[0].clone()))
+    }
+
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
+    }
+
+    /// RPython `AbstractStringIteratorRepr.newiter(self, hop)` (`rstr.py`).
+    /// `hop.args_r[0].repr` is the string repr of a string or a character.
+    fn newiter(&self, hop: &HighLevelOp) -> RTypeResult {
+        let string_repr: Arc<dyn Repr> = match self.class_id {
+            ReprClassId::UnicodeIteratorRepr => crate::translator::rtyper::rstr::unicode_repr(),
+            _ => crate::translator::rtyper::rstr::string_repr(),
+        };
+        let v_str = hop.inputargs(vec![ConvertedTo::Repr(string_repr.as_ref())])?;
+        self.gendirectcall(
+            hop,
+            "ll_striter",
+            (&self.string_lltype, &self.lltype),
+            v_str,
+        )
+    }
+
+    /// RPython `AbstractStringIteratorRepr.rtype_next(self, hop)` (`rstr.py`).
+    fn rtype_next(&self, hop: &HighLevelOp) -> RTypeResult {
+        let v_iter = hop.inputargs(vec![ConvertedTo::Repr(self)])?;
+        // record that we know about it
+        hop.has_implicit_exception("StopIteration");
+        hop.exception_is_here()?;
+        self.gendirectcall(hop, "ll_strnext", (&self.lltype, &self.item_lltype), v_iter)
+    }
+}
+
+/// `ll_striter`, `ll_strnext` and `ll_getnextindex` of
+/// `rpython/rtyper/lltypesystem/rstr.py`. The error message formats a bare
+/// value: the compiler turns `%` with a tuple display into an f-string.
+const ITERATOR_HELPERS_SOURCE: &str = r#"
+def ll_striter(string):
+    if typeOf(string) == string_repr.lowleveltype:
+        TP = string_repr.iterator_repr.lowleveltype.TO
+    elif typeOf(string) == unicode_repr.lowleveltype:
+        TP = unicode_repr.iterator_repr.lowleveltype.TO
+    else:
+        raise TypeError("Unknown string type %s" % typeOf(string))
+    iter = malloc(TP)
+    iter.string = string
+    iter.length = len(string.chars)    # load this value only once
+    iter.index = 0
+    return iter
+
+def ll_strnext(iter):
+    index = iter.index
+    if index >= iter.length:
+        raise StopIteration
+    iter.index = index + 1
+    return iter.string.chars[index]
+
+def ll_getnextindex(iter):
+    return iter.index
+"#;
+
+static ITERATOR_HELPERS: LazyLock<HostObject> = LazyLock::new(|| {
+    let name = "rpython.rtyper.lltypesystem.rstr";
+    let source = SourceModule::new(name, "lltypesystem/rstr.py", ITERATOR_HELPERS_SOURCE);
+    let lltype = HOST_ENV
+        .import_module("rpython.rtyper.lltypesystem.lltype")
+        .expect("lltype");
+    for name in ["typeOf", "malloc"] {
+        let value = lltype.module_get(name).expect("lltype function");
+        source.bind(name, ConstValue::HostObject(value));
+    }
+    source.bind(
+        "string_repr",
+        ConstValue::Repr(ReprConst::new_shared(
+            crate::translator::rtyper::rstr::string_repr(),
+        )),
+    );
+    source.bind(
+        "unicode_repr",
+        ConstValue::Repr(ReprConst::new_shared(
+            crate::translator::rtyper::rstr::unicode_repr(),
+        )),
+    );
+    for name in ["ll_striter", "ll_strnext", "ll_getnextindex"] {
+        source.def(name, |_| ());
+    }
+    source.module().clone()
+});
 
 /// Translator-synthesised `Utf8StringIterator` (`rutf8.py`):
 ///
@@ -956,7 +1201,7 @@ pub struct UnicodeIteratorRepr;
 ///
 /// `lowleveltype = Ptr(GcStruct('utf8iter', ('_utf8', Ptr(STR)),
 /// ('_end', Signed), ('_pos', Signed)))`.  Distinct from
-/// [`StringIteratorRepr`] (byte `ll_striter` / `ll_strnext`).
+/// [`string_iterator_repr`] (byte `ll_striter` / `ll_strnext`).
 #[derive(Debug)]
 pub struct Utf8StringIteratorRepr {
     state: ReprState,
@@ -1009,6 +1254,11 @@ impl Repr for Utf8StringIteratorRepr {
 
     fn repr_class_id(&self) -> ReprClassId {
         ReprClassId::Utf8StringIteratorRepr
+    }
+
+    /// `IteratorRepr.rtype_method_next` (`rmodel.py`).
+    fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
     }
 
     /// `IteratorRepr.rtype_iter` (`rmodel.py`) — an iterator is its own
@@ -2095,18 +2345,6 @@ pub(crate) fn build_ll_unichr_as_utf8_helper_graph(
     ))
 }
 
-pub fn ll_striter() -> Result<(), TyperError> {
-    Err(rstr_deferred("ll_striter"))
-}
-
-pub fn ll_strnext() -> Result<(), TyperError> {
-    Err(rstr_deferred("ll_strnext"))
-}
-
-pub fn ll_getnextindex() -> Result<(), TyperError> {
-    Err(rstr_deferred("ll_getnextindex"))
-}
-
 // LLHelpers — `lltypesystem/rstr.py` `class LLHelpers(AbstractLLHelpers)`.
 //
 // Each helper is synthesised as a single-block low-level graph the
@@ -2604,9 +2842,7 @@ pub(crate) fn build_ll_convert_chars_helper_graph(
         StringKind, blk, branch, emit_bin, emit_getitem, emit_len, emit_ord, emit_un, goto, hl,
         signed_const, v,
     };
-    use crate::rlib::runicode::{
-        emit_cmp, emit_int, finish_named_graph, hls, new_graph, with_args,
-    };
+    use crate::rlib::rstring::{emit_cmp, emit_int, finish_named_graph, hls, new_graph, with_args};
     use crate::translator::rtyper::rmodel::{gc_flavor_const, lowlevel_type_const};
 
     let src_kind = StringKind::from_ptr(src_ptr.clone())?;
@@ -11782,6 +12018,7 @@ fn jit_intrinsic_false_funcptr(
     let ft = FuncType {
         args: vec![arg_lltype],
         result: LowLevelType::Bool,
+        _id: Default::default(),
     };
     let ptr = functionptr_for_graph_with_type(&graph, ft.clone());
     Ok(Constant::with_concretetype(
@@ -15274,14 +15511,25 @@ mod tests {
         let _ptr_obj::Struct(s) = obj else {
             panic!("STR pointer must target a Struct");
         };
-        let chars_value = s._getattr("chars").expect("chars field must be present");
+        let chars_value = s
+            ._getattr("chars", false)
+            .expect("chars field must be present");
         let LowLevelValue::Array(chars) = chars_value else {
             panic!("chars field must be an Array");
         };
         assert_eq!(chars.getlength(), 3);
-        assert_eq!(chars.getitem(0), Some(LowLevelValue::Char('F')));
-        assert_eq!(chars.getitem(1), Some(LowLevelValue::Char('o')));
-        assert_eq!(chars.getitem(2), Some(LowLevelValue::Char('o')));
+        assert_eq!(
+            chars.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::Char('F'))
+        );
+        assert_eq!(
+            chars.getitem(1, UninitializedOk::False),
+            Ok(LowLevelValue::Char('o'))
+        );
+        assert_eq!(
+            chars.getitem(2, UninitializedOk::False),
+            Ok(LowLevelValue::Char('o'))
+        );
     }
 
     /// `llstr` fills `chars[i]` with the Latin-1 embedding of each
@@ -15298,14 +15546,14 @@ mod tests {
         let _ptr_obj::Struct(s) = obj else {
             panic!("llstr pointer must target a Struct");
         };
-        let LowLevelValue::Array(chars) = s._getattr("chars").expect("chars field") else {
+        let LowLevelValue::Array(chars) = s._getattr("chars", false).expect("chars field") else {
             panic!("chars field must be an Array");
         };
         assert_eq!(chars.getlength(), bytes.len());
         for (i, b) in bytes.iter().enumerate() {
             assert_eq!(
-                chars.getitem(i),
-                Some(LowLevelValue::Char(*b as char)),
+                chars.getitem(i, UninitializedOk::False),
+                Ok(LowLevelValue::Char(*b as char)),
                 "chars[{i}] must round-trip byte {b:#x}"
             );
         }
@@ -15417,10 +15665,20 @@ mod tests {
             const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unicode("")).expect("empty");
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(&empty),
-            Some((Vec::new(), ll_unicodehash_value(&[])))
+            Some((Vec::new(), ll_unicodehash_value::<char>(&[])))
         );
-        assert_eq!(ll_unicodehash_value(&[]), -1);
+        assert_eq!(ll_unicodehash_value::<char>(&[]), -1);
         assert_eq!(ll_unicodehash_value(&['a']), ll_strhash_value(b"a"));
+        let surrogate = const_unicode_cache_llunicode(&ConstUnicodeCacheKey::from_unichar(0xD800))
+            .expect("a surrogate character");
+        assert_eq!(
+            prebuilt_unicode_chars_and_hash(&surrogate),
+            Some((vec![0xD800], Some(ll_unicodehash_value(&[0xD800u32]))))
+        );
+        assert_eq!(
+            ConstUnicodeCacheKey::from_unichar(u32::from('α')),
+            ConstUnicodeCacheKey::from_unicode("α")
+        );
     }
 
     /// `CONST_STR_CACHE` (rstr.py / `StringRepr.CACHE`): repeated
@@ -15512,7 +15770,7 @@ mod tests {
             const_unicode_cache_llunicode(&empty_key).expect("empty unicode cache")
         );
         assert_eq!(prebuilt_unicode_bytes_and_hash(&u1), Some((Vec::new(), -1)));
-        assert_eq!(ll_unicodehash_value(&[]), -1);
+        assert_eq!(ll_unicodehash_value::<char>(&[]), -1);
     }
 
     /// A live `WeakValueDictionary` hit (`BaseLLStringRepr.convert_const`)
@@ -15609,6 +15867,10 @@ mod tests {
             prebuilt_unicode_bytes_and_hash(&p).expect("prebuilt UNICODE must decode");
         assert_eq!(got_bytes, "αβγ".as_bytes());
         assert_eq!(got_hash, 0, "alloc_array_unicode leaves hash at 0");
+        assert_eq!(
+            prebuilt_unicode_chars_and_hash(&p),
+            Some((vec![0x3b1, 0x3b2, 0x3b3], Some(0)))
+        );
         let empty = alloc_array_unicode("").expect("empty unicode");
         assert_eq!(
             prebuilt_unicode_bytes_and_hash(&empty),
@@ -15696,14 +15958,25 @@ mod tests {
         let _ptr_obj::Struct(s) = obj else {
             panic!("UNICODE pointer must target a Struct");
         };
-        let chars_value = s._getattr("chars").expect("chars field must be present");
+        let chars_value = s
+            ._getattr("chars", false)
+            .expect("chars field must be present");
         let LowLevelValue::Array(chars) = chars_value else {
             panic!("chars field must be an Array");
         };
         assert_eq!(chars.getlength(), 3);
-        assert_eq!(chars.getitem(0), Some(LowLevelValue::UniChar('α')));
-        assert_eq!(chars.getitem(1), Some(LowLevelValue::UniChar('β')));
-        assert_eq!(chars.getitem(2), Some(LowLevelValue::UniChar('γ')));
+        assert_eq!(
+            chars.getitem(0, UninitializedOk::False),
+            Ok(LowLevelValue::UniChar(u32::from('α')))
+        );
+        assert_eq!(
+            chars.getitem(1, UninitializedOk::False),
+            Ok(LowLevelValue::UniChar(u32::from('β')))
+        );
+        assert_eq!(
+            chars.getitem(2, UninitializedOk::False),
+            Ok(LowLevelValue::UniChar(u32::from('γ')))
+        );
     }
 
     /// `LLHelpers.ll_chr2str` allocates a length-1 STR and stores the
@@ -19875,10 +20148,6 @@ mod tests {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = RPythonTyper::new(&ann);
         ll_join(&rtyper).expect("ll_join");
-
-        let err = ll_striter().expect_err("iterator helper is deferred");
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("ll_striter"));
     }
 
     #[test]

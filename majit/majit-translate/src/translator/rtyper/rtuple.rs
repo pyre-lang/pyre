@@ -1268,12 +1268,7 @@ impl Repr for Length1TupleIteratorRepr {
         method_name: &str,
         hop: &crate::translator::rtyper::rtyper::HighLevelOp,
     ) -> RTypeResult {
-        match method_name {
-            "next" => self.rtype_next(hop),
-            other => Err(TyperError::message(format!(
-                "missing Length1TupleIteratorRepr.rtype_method_{other}"
-            ))),
-        }
+        crate::translator::rtyper::rmodel::iterator_rtype_method(self, method_name, hop)
     }
 
     /// RPython `AbstractTupleIteratorRepr.newiter(self, hop)` (rtuple.py).

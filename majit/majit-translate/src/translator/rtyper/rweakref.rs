@@ -300,6 +300,7 @@ fn emulated_weakref_lltype() -> LowLevelType {
             _arrayfld: None,
             _gckind: GcKind::Gc,
             _runtime_type_info: None,
+            _id: Default::default(),
         }),
     }))
 }

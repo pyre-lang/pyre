@@ -279,6 +279,7 @@ mod tests {
                 crate::translator::rtyper::lltypesystem::lltype::FuncType {
                     args: vec![],
                     result: LowLevelType::Void,
+                    _id: Default::default(),
                 },
             ))
         };

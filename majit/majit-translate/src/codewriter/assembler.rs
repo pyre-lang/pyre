@@ -4835,25 +4835,17 @@ impl AssemblerEncode for Assembler {
             return self.emit_str_const_r(bytes, hash, StrConstKind::Str, Some(p), state);
         }
         if let ConstValue::LLPtr(p) = value
-            && let Some((utf8, stored_hash)) =
-                crate::translator::rtyper::lltypesystem::rstr::prebuilt_unicode_bytes_and_hash(p)
+            && let Some((cells, stored_hash)) =
+                crate::translator::rtyper::lltypesystem::rstr::prebuilt_unicode_chars_and_hash(p)
         {
-            // `prebuilt_unicode_bytes_and_hash` is the inverse of
-            // `alloc_array_unicode`: UTF-8 of the `UniChar` sequence.
             // The runtime UNICODE block stores UCS-4 cells
             // (`rstr.py UNICODE` / `unicode_as_unichars`), and
             // `UnicodeRepr.convert_const` writes `ll_strhash` over
             // those cells (`LLHelpers.ll_strhash` / `ll_hash_string`
             // of `s.chars`).
-            let cells: Vec<u32> = std::str::from_utf8(&utf8)
-                .expect("prebuilt Ptr(UNICODE) UTF-8")
-                .chars()
-                .map(u32::from)
-                .collect();
-            let hash = if stored_hash == 0 {
-                ll_strhash_unichars(&cells)
-            } else {
-                stored_hash
+            let hash = match stored_hash {
+                Some(hash) if hash != 0 => hash,
+                _ => ll_strhash_unichars(&cells),
             };
             return self.emit_str_const_r(
                 unicode_const_bytes(&cells),
