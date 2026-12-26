@@ -16186,8 +16186,11 @@ fn actual_is_none(arg: &crate::flowspace::model::Variable) -> bool {
 /// register and is dropped.
 ///
 /// - `rnone.py` `pairtype(NoneRepr, Repr).convert_from_to`:
-///   `inputconst(r_to, None)`, the null pointer of the formal's bank. A
-///   formal that is no pointer rejects it.
+///   `inputconst(r_to, None)`, the null pointer of the formal's bank
+///   (`rclass.py` `InstanceRepr.convert_const`, `rstr.py`
+///   `BaseLLStringRepr.convert_const`). A number (`rint.py`
+///   `IntegerRepr.convert_const`) and an address (`raddress.py`
+///   `AddressRepr.convert_const`) reject it.
 /// - `rpbc.py` `pairtype(SingleFrozenPBCRepr,
 ///   MultipleFrozenPBCRepr).convert_from_to` / `convert_desc`: a single
 ///   FrozenPBC whose formal is Ref becomes a GCREF of that prebuilt. A
@@ -16207,11 +16210,11 @@ fn convert_void_actual(
         {
             GCREF.clone()
         }
-        // `getkind` of a raw `Ptr` and of `Address` is `'int'`. A number has
-        // no null (`rint.py` `IntegerRepr.convert_const`).
-        crate::model::ValueType::Int
-            if is_none && matches!(lltype, Some(LowLevelType::Ptr(_) | LowLevelType::Address)) =>
-        {
+        crate::model::ValueType::Str | crate::model::ValueType::StringBuilder if is_none => {
+            GCREF.clone()
+        }
+        // `getkind` of a raw `Ptr` is `'int'`.
+        crate::model::ValueType::Int if is_none && matches!(lltype, Some(LowLevelType::Ptr(_))) => {
             LowLevelType::Signed
         }
         _ => return None,
@@ -39205,8 +39208,16 @@ mod tests {
     #[test]
     fn residual_call_of_a_declared_function_keeps_its_constant_actuals() {
         use crate::model::{ConcreteType, LinkArg};
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, nullptr};
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
 
+        let LowLevelType::Ptr(charp) = &*CCHARP else {
+            panic!("CCHARP is a Ptr");
+        };
+        let nullptr = LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(nullptr(charp.TO.clone().into()).unwrap())),
+            (*CCHARP).clone(),
+        ));
         let declared = CallTarget::function_path(["external"]).with_fun_decl_id(7);
         let null = || {
             LinkArg::Const(crate::flowspace::model::Constant::with_concretetype(
@@ -39216,6 +39227,7 @@ mod tests {
         };
         for (target, constant, words) in [
             (declared.clone(), null(), 2),
+            (declared.clone(), nullptr, 2),
             (declared, LinkArg::from(ConstValue::byte_str("Root")), 1),
             (CallTarget::function_path(["intrinsic"]), null(), 1),
         ] {
@@ -39250,13 +39262,13 @@ mod tests {
     }
 
     /// `rnone.py` `convert_from_to` is `inputconst(r_to, None)`: a pointer
-    /// formal takes its null, and `rint.py` `IntegerRepr.convert_const`
-    /// rejects `None` for a number.
+    /// formal takes its null, and `convert_const` of a number or an address
+    /// rejects `None`.
     #[test]
     fn none_actual_converts_to_a_pointer_formal_only() {
         use crate::annotator::model::{SomeNone, SomeValue};
         use crate::model::ConcreteType;
-        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
         use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
 
         let none = crate::flowspace::model::Variable::new();
@@ -39270,7 +39282,11 @@ mod tests {
             kind(ValueType::Int, (*CCHARP).clone()),
             Some(ConcreteType::Signed)
         );
+        for ty in [ValueType::Str, ValueType::StringBuilder] {
+            assert_eq!(kind(ty, GCREF.clone()), Some(ConcreteType::GcRef));
+        }
         assert_eq!(kind(ValueType::Int, LowLevelType::Signed), None);
+        assert_eq!(kind(ValueType::Int, LowLevelType::Address), None);
         assert_eq!(kind(ValueType::Unsigned, LowLevelType::Unsigned), None);
     }
 

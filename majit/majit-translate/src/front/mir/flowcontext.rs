@@ -1062,11 +1062,10 @@ pub(in crate::front::mir) fn pygraph_initial_block(
     let mut local_var: Vec<Option<Variable>> = vec![None; n_locals];
 
     let arg_count = locals.arg_count as usize;
-    // Same STR-view marks as the body (`pair_len_shadows`): dict keys and
-    // a `dont_look_inside` residual's shared `&[u8]` (`rstr.py` `STR`).
+    // Same STR-view marks as the body (`pair_len_shadows`): dict keys.
     // `pygraph.py` has no flowed body, so owner-view locals stay empty.
     let mut str_views = vec![false; n_locals];
-    mark_param_str_views(&graph.name, locals, llbc, residual_raw_addr, &mut str_views);
+    mark_param_str_views(&graph.name, locals, llbc, &mut str_views);
     let len_shadow = pair_len_shadows_of(
         &graph.name,
         locals,
@@ -2055,14 +2054,7 @@ impl<'a> Lowering<'a> {
             list_view_native_vec,
             native_vec_header_locals,
             block_u8,
-        ) = pair_len_shadows(
-            body,
-            llbc,
-            &name,
-            accum,
-            static_addrs.error_carrier,
-            self_dont_look_inside,
-        );
+        ) = pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
         let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);

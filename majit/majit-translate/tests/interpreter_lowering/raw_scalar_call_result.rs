@@ -1042,26 +1042,26 @@ fn is_int_bank(ty: &ValueType) -> bool {
 }
 
 #[test]
-fn copy_string_to_raw_residual_keeps_gc_src_and_ccharp_dst() {
+fn copy_string_to_raw_residual_takes_a_src_window_and_ccharp_dst() {
     // `rstr.py copy_string_to_raw` is residual (`oopspec` /
-    // `copy_raw_to_string` `@jit.dont_look_inside`): GC string + raw
-    // `CCHARP`. `jtransform.py rewrite_op_cast_ptr_to_adr` rejects a GC
-    // source, so the Address conversion stays inside the residual.
+    // `copy_raw_to_string` `@jit.dont_look_inside`). The `&[u8]` source is
+    // a data word and a length; the raw side of both copies is a `CCHARP`.
     let llbc = rlib_llbc();
     let copy = lower_named(llbc, "copy_string_to_raw").expect("lower copy_string_to_raw");
     let tys = residual_input_types(&copy);
-    assert_eq!(tys.len(), 3, "copy_string_to_raw takes src, dst, length");
-    assert!(
-        matches!(tys[0], ValueType::Str),
-        "src is the GC string (`rstr.py copy_string_to_raw`), got {:?}",
-        tys[0]
+    assert_eq!(
+        tys.len(),
+        4,
+        "copy_string_to_raw takes src data, src length, dst, length"
     );
-    assert!(
-        is_int_bank(tys[1]),
-        "dst is raw CCHARP (`getkind` int), got {:?}",
-        tys[1]
-    );
-    assert!(is_int_bank(tys[2]), "length is Signed, got {:?}", tys[2]);
+    for (ty, what) in tys.iter().zip([
+        "src data is raw CCHARP (`getkind` int)",
+        "src length is Signed",
+        "dst is raw CCHARP (`getkind` int)",
+        "length is Signed",
+    ]) {
+        assert!(is_int_bank(ty), "{what}, got {ty:?}");
+    }
 
     let back = lower_named(llbc, "copy_raw_to_string").expect("lower copy_raw_to_string");
     let back_tys = residual_input_types(&back);
