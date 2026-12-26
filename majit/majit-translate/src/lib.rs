@@ -267,7 +267,6 @@ fn build_semantic_program_via_active_frontend(
                 &std::env::var("HOST").unwrap_or_default(),
             );
             let mut discovered = Vec::new();
-            let mut raw_structs = Vec::new();
             let mut foldable_cross = Vec::new();
             let mut foldable_impl_by_ord = Vec::new();
             let mut duplicate_leaf_facts = front::mir::DuplicateLeafFacts::default();
@@ -505,22 +504,17 @@ fn build_semantic_program_via_active_frontend(
             rooted_value_producers.dedup();
             published_structs.sort_by(|a, b| a.path.cmp(&b.path));
             published_structs.dedup_by(|a, b| a.path == b.path);
-            for llbc in &loaded_llbcs {
-                raw_structs.extend(front::mir::discover_raw_struct_paths(
-                    llbc,
-                    &gc_struct_ids,
-                    &immutable_fields,
-                    &raw_alloc_flavor_structs,
-                ));
-            }
-            raw_structs.sort();
-            raw_structs.dedup();
+            front::mir::link_raw_struct_paths(
+                &loaded_llbcs.iter().collect::<Vec<_>>(),
+                &discovered,
+                &gc_struct_ids,
+                &immutable_fields,
+                &raw_alloc_flavor_structs,
+            );
             for (ord, (p, mut llbc)) in paths.iter().zip(loaded_llbcs).enumerate() {
                 llbc.set_exception_carrier(static_addrs.error_carrier.carrier_path);
                 front::mir::mark_foreign_scope_owners(&llbc, &scope_owning_identities);
                 front::mir::mark_foreign_rooted_value_producers(&llbc, &rooted_value_producers);
-                llbc.register_transparent_scalar_kinds(discovered.iter().cloned());
-                llbc.register_raw_struct_paths(raw_structs.iter().cloned());
                 llbc.register_raw_alloc_flavor_paths(raw_alloc_flavor_structs.iter().cloned());
                 // Before the struct bodies: an imported `Self` declaration is
                 // one of the opaque declarations they fill in.

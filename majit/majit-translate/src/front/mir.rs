@@ -9104,6 +9104,12 @@ fn note_raw_word_owner(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) {
     let name = td.item_meta.name_path();
+    // rstr `STR` is `GcStruct('rpy_string')` (`rstr.py`), not a C struct.
+    // It carries no `GcType` seed, so the storage walk below reads its
+    // scalar words as raw storage; `pointee_is_raw_word` has the same test.
+    if is_rstr_str_layout_declaration(&name) {
+        return;
+    }
     let mut stack = Vec::new();
     // `RootScope` is the `save_point` address word (`history.py` `getkind`
     // of a raw `Ptr` / `llmemory.Address`). A depending crate sees an
@@ -13319,8 +13325,8 @@ pub use self::consteval::link_transparent_scalar_types;
 pub(crate) use self::consteval::register_ambiguous_impl_foldable_const_lits;
 pub(crate) use self::consteval::{
     attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_struct_paths,
-    discover_transparent_scalar_kinds, harvest_named_const_folds, push_named_const_folds,
-    register_foldable_const_lits, transparent_scalar_inner_value_for_path,
+    discover_transparent_scalar_kinds, harvest_named_const_folds, link_raw_struct_paths,
+    push_named_const_folds, register_foldable_const_lits, transparent_scalar_inner_value_for_path,
     type_flag_for_external_transparent_scalar,
 };
 pub use self::desugar::callee::discover_fnptr_field_families;

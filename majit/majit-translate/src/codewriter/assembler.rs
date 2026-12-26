@@ -6459,7 +6459,7 @@ fn minted_exception_instance_layout(
             {
                 continue;
             }
-            let (flag, ty, size) = type_flag_from_str(&row.ty, &cc.raw_alloc_flavor_structs);
+            let (flag, ty, size) = cc.type_flag(&row.ty);
             if ty == majit_ir::value::Type::Void || size == 0 {
                 continue;
             }
@@ -7252,9 +7252,8 @@ fn bh_result_variant_field_specs(
             continue;
         };
         let (field_flag, field_type, field_size) =
-            super::call::enum_variant_word_int_option_seat(field_type_str).unwrap_or_else(|| {
-                type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs)
-            });
+            super::call::enum_variant_word_int_option_seat(field_type_str)
+                .unwrap_or_else(|| cc.type_flag(field_type_str));
         if field_type == majit_ir::value::Type::Void || field_size == 0 {
             continue;
         }
@@ -7452,8 +7451,7 @@ fn bh_all_field_specs_for_struct_into(
                     && is_explicit_shell_variant_owner(root_owner)
                     && explicit_shell_leaves_tag_slot(cc, root_owner)
                 {
-                    let (flag, ty, size) =
-                        type_flag_from_str(inner_ty, &cc.raw_alloc_flavor_structs);
+                    let (flag, ty, size) = cc.type_flag(inner_ty);
                     (flag != majit_ir::descr::ArrayFlag::Struct).then_some((flag, ty, size))
                 } else {
                     None
@@ -7541,11 +7539,7 @@ fn bh_all_field_specs_for_struct_into(
                 .struct_layout_for(field_type_str)
                 .map(|layout| layout.size)
                 .filter(|&s| s > 0);
-            super::call::get_type_flag_with_size(
-                field_type_str,
-                &cc.raw_alloc_flavor_structs,
-                layout_size,
-            )
+            cc.type_flag_with_size(field_type_str, layout_size)
         };
         if field_type == majit_ir::value::Type::Void || field_size == 0 {
             continue;
@@ -7655,8 +7649,7 @@ fn heuristic_struct_size_for_bh(cc: &CallControl, owner: &str) -> Option<usize> 
                 .map(|layout| layout.size)
                 .unwrap_or(std::mem::size_of::<usize>())
         } else {
-            let (_, field_type, size) =
-                type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs);
+            let (_, field_type, size) = cc.type_flag(field_type_str);
             if field_type == majit_ir::value::Type::Void || size == 0 {
                 continue;
             }

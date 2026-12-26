@@ -9666,3 +9666,98 @@ fn sre_info_all_lowers_flags_named_const_to_const_prebuilt() {
         "all must not residualize FLAGS as FunctionPath: {graph:?}"
     );
 }
+
+/// A `repr(C)` struct whose field is a transparent word another artefact
+/// declares is raw storage: the field's type is `Opaque` in this artefact,
+/// so its kind has to be linked before the struct is judged.
+#[test]
+fn linked_transparent_field_keeps_a_repr_c_struct_raw() {
+    let type_decl = |def_id: u64, path: [&str; 2], kind: serde_json::Value, repr, offsets| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": {
+                "name": [{"Ident": [path[0], 0]}, {"Ident": [path[1], 0]}],
+                "span": {"data": {
+                    "file_id": 0,
+                    "beg": {"line": 1, "col": 0},
+                    "end": {"line": 1, "col": 16}
+                }},
+                "source_text": "",
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": true
+            },
+            "kind": kind,
+            "layout": [{
+                "key": "aarch64-apple-darwin",
+                "value": {
+                    "size": 8,
+                    "align": 8,
+                    "variant_layouts": [{"field_offsets": offsets}],
+                    "repr": repr
+                }
+            }]
+        })
+    };
+    let word_ty = serde_json::json!({
+        "Value": [7, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}]
+    });
+    let field = |name: serde_json::Value, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "attr_info": null});
+    let flags = |kind| {
+        type_decl(
+            1,
+            ["shared", "Flags"],
+            kind,
+            serde_json::json!({"repr_algo": "Rust", "align_modif": null, "transparent": true}),
+            serde_json::json!([0]),
+        )
+    };
+    let artifact = |crate_name: &str, type_decls: serde_json::Value| {
+        let file = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": crate_name,
+                "type_decls": type_decls,
+                "fun_decls": [],
+                "global_decls": [],
+                "trait_decls": [],
+                "trait_impls": []
+            }
+        });
+        Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+    };
+    let defining = artifact(
+        "shared",
+        serde_json::json!([
+            null,
+            flags(serde_json::json!({"Struct": [field(serde_json::Value::Null, word_ty.clone())]}))
+        ]),
+    );
+    let block = type_decl(
+        2,
+        ["dependent", "Block"],
+        serde_json::json!({"Struct": [
+            field(serde_json::json!("size"), word_ty),
+            field(
+                serde_json::json!("flags"),
+                serde_json::json!({"Value": [8, {"Adt": {"id": 1, "generics": {"types": []}}}]})
+            )
+        ]}),
+        serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false}),
+        serde_json::json!([0, 8]),
+    );
+    let dependent = artifact(
+        "dependent",
+        serde_json::json!([null, flags(serde_json::json!("Opaque")), block]),
+    );
+    let llbcs = [defining, dependent];
+    let unlinked = super::discover_raw_struct_paths(
+        &llbcs[1],
+        &std::collections::HashSet::new(),
+        &super::ImmutableFieldsTable::new(),
+        &std::collections::HashSet::new(),
+    );
+    assert!(unlinked.is_empty(), "unlinked={unlinked:?}");
+    super::link_transparent_scalar_types(&llbcs);
+    assert!(llbcs[1].is_raw_struct_path("dependent::Block"));
+}

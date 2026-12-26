@@ -125,6 +125,7 @@ fn rust_vec_helper_ops(
     arg_hls: Vec<Hlvalue>,
     result: Hlvalue,
     legacy_result: Option<&Variable>,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
 ) -> Result<Vec<FlowspaceOp>, TyperError> {
     use majit_ir::rvec::VecOp;
     let path = majit_ir::rvec::vec_helper_path(op, kind);
@@ -154,7 +155,8 @@ fn rust_vec_helper_ops(
     }
     let (opname, method) = match op {
         VecOp::NewEmpty | VecOp::NewHint | VecOp::AllocAndSet | VecOp::NewFixed => {
-            let item = newrustvec_item_lltype(kind, legacy_result);
+            let item =
+                bookkeeper.registered_raw_ptrtype(newrustvec_item_lltype(kind, legacy_result));
             let item_const =
                 Hlvalue::Constant(Constant::new(ConstValue::LowLevelType(Box::new(item))));
             let mut args = Vec::with_capacity(arg_hls.len() + 1);
@@ -3908,9 +3910,14 @@ fn emit_function_path_high_level_op(
 ) -> Result<Vec<FlowspaceOp>, TyperError> {
     use crate::runtime_names::shims;
     match kind {
-        FunctionPathHighLevel::VecHelper(vec_op, kind) => {
-            rust_vec_helper_ops(vec_op, kind, arg_hls, result, op.result.as_ref())
-        }
+        FunctionPathHighLevel::VecHelper(vec_op, kind) => rust_vec_helper_ops(
+            vec_op,
+            kind,
+            arg_hls,
+            result,
+            op.result.as_ref(),
+            call_registry.bookkeeper(),
+        ),
         FunctionPathHighLevel::VirtualizableHint(kind) => {
             let source = arg_hls.first().cloned().ok_or_else(|| {
                 TyperError::message("virtualizable hint call requires a value argument".to_string())
@@ -4289,6 +4296,7 @@ fn emit_function_path_high_level_op(
                     arg_hls,
                     result,
                     op.result.as_ref(),
+                    call_registry.bookkeeper(),
                 );
             }
             Ok(vec![FlowspaceOp::new("newlist", vec![], result)])
@@ -5554,7 +5562,16 @@ pub fn translate_op(
                 .enumerate()
                 .map(|(i, v)| {
                     let role = format!("args[{i}]");
-                    lookup_link_arg(value_map, v, op, &role)
+                    let mut arg = lookup_link_arg(value_map, v, op, &role)?;
+                    // PTRTYPE of `cast_int_to_ptr` / `cast_pointer`.
+                    if let Hlvalue::Constant(c) = &mut arg
+                        && let ConstValue::LowLevelType(ll) = &mut c.value
+                    {
+                        **ll = call_registry
+                            .bookkeeper()
+                            .registered_raw_ptrtype((**ll).clone());
+                    }
+                    Ok(arg)
                 })
                 .collect();
             let arg_hls = arg_hls?;

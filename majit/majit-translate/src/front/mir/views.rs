@@ -9457,7 +9457,8 @@ pub(crate) fn rust_vec_header_lltype(
     let item = match kind {
         majit_ir::rvec::VecItemKind::Int => match item_spelling {
             Some("usize" | "u64") => LowLevelType::Unsigned,
-            _ => LowLevelType::Signed,
+            Some(spelling) => raw_struct_item_ptr_lltype(spelling).unwrap_or(LowLevelType::Signed),
+            None => LowLevelType::Signed,
         },
         majit_ir::rvec::VecItemKind::Float => LowLevelType::Float,
         majit_ir::rvec::VecItemKind::Ref => {
@@ -9465,6 +9466,33 @@ pub(crate) fn rust_vec_header_lltype(
         }
     };
     rust_vec_lltype(&item)
+}
+
+/// `Ptr(OpaqueType(T, raw))` of a `*mut T` / `*const T` item whose `T` is a
+/// raw struct. The spelling names the struct and not its fields, so the
+/// container is opaque here; `Bookkeeper::registered_raw_ptrtype` answers
+/// the registered `Struct` of that name. A pointer to a primitive stays the
+/// address word.
+fn raw_struct_item_ptr_lltype(
+    item: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        GcKind, LowLevelType, OpaqueType, Ptr, PtrTarget,
+    };
+    use majit_ir::rvec::{VecItemKind, vec_item_kind_for_spelling};
+    if vec_item_kind_for_spelling(item, crate::layout::target_word_size()) != Some(VecItemKind::Ref)
+    {
+        return None;
+    }
+    let pointee = item
+        .strip_prefix("*mut ")
+        .or_else(|| item.strip_prefix("*const "))?;
+    Some(LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Opaque(OpaqueType {
+            tag: pointee.trim().to_string(),
+            _gckind: GcKind::Raw,
+        }),
+    })))
 }
 
 /// Stamp `rust_vec_lltype` on `var` when `ty` is a one-word `Vec`.
@@ -9655,6 +9683,22 @@ fn rust_vec_one_word_copy_struct_physical(ty: &TyRef, llbc: &Llbc) -> Option<Str
     Some(rust_vec_one_word_copy_struct_item(ty, llbc)?.physical)
 }
 
+/// `*mut T` spelling of a `Vec` item that points to a raw
+/// struct (`Llbc::is_raw_struct_path`). `history.py` `getkind` of a `Ptr`
+/// whose `TO._gckind` is `'raw'` is `'int'`; the pointee's declaration
+/// answers that, the item spelling does not.
+fn rust_vec_raw_struct_ptr_item(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let item = rust_vec_item_tyref(ty, llbc)?;
+    let item = tyref_node(&item, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
+    let pointee = strip_ty_indirections(item.get("RawPtr")?.as_array()?.first()?, llbc)
+        .and_then(|node| type_node_peel_aliases(node, llbc))?;
+    let pointee = &llbc.type_by_id(adt_node_def_id(pointee)?)?.item_meta;
+    if !llbc.is_raw_struct_path(pointee.name_path_str()) {
+        return None;
+    }
+    Some(format!("*mut {}", pointee.name_path_stripped()))
+}
+
 /// Logical item of a `&[T]` / `&mut [T]` whose item is a one-word `Copy`
 /// struct ([`one_word_copy_struct_item`]).
 pub(in crate::front::mir) fn pair_slice_one_word_copy_struct_item(
@@ -9680,10 +9724,13 @@ pub(in crate::front::mir) fn tyref_rust_vec_class_root(ty: &TyRef, llbc: &Llbc) 
 
 /// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
 /// borrow, or behind a raw pointer. `None` when the items are not one word.
-/// A one-word `Copy` struct item is recorded as `Vec<{physical}>`.
+/// A one-word `Copy` struct item is recorded as `Vec<{physical}>`, a raw
+/// struct pointer item under the registered owner path of its pointee.
 pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
-    if let Some(physical) = rust_vec_one_word_copy_struct_physical(ty, llbc) {
-        return Some(format!("Vec<{physical}>"));
+    if let Some(item) = rust_vec_one_word_copy_struct_physical(ty, llbc)
+        .or_else(|| rust_vec_raw_struct_ptr_item(ty, llbc))
+    {
+        return Some(format!("Vec<{item}>"));
     }
     let node = tyref_rust_vec_adt_node(ty, llbc)?;
     let ast = charon_type_value_to_ast_string(node, llbc, 0);
@@ -9786,6 +9833,12 @@ pub(in crate::front::mir) fn tyref_rust_vec_projection(
         return Some(RustVecProjection {
             kind: majit_ir::rvec::VecItemKind::Int,
             annotation_item: physical,
+        });
+    }
+    if let Some(annotation_item) = rust_vec_raw_struct_ptr_item(ty, llbc) {
+        return Some(RustVecProjection {
+            kind: majit_ir::rvec::VecItemKind::Int,
+            annotation_item,
         });
     }
     if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {

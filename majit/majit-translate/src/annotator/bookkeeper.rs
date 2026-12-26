@@ -1798,6 +1798,18 @@ fn field_spelling_lltype(
         if pointee == "u8" {
             return crate::translator::rtyper::lltypesystem::rffi::CCHARP.clone();
         }
+        // `rffi.py` `VOIDP` / `VOIDPP`: a `void *` field is the same `Ptr`
+        // that a null or a cast of that type carries.
+        if is_c_void_leaf_spelling(&pointee) {
+            return crate::translator::rtyper::lltypesystem::rffi::VOIDP.clone();
+        }
+        if pointee
+            .strip_prefix("*const ")
+            .or_else(|| pointee.strip_prefix("*mut "))
+            .is_some_and(is_c_void_leaf_spelling)
+        {
+            return crate::translator::rtyper::lltypesystem::rffi::VOIDPP.clone();
+        }
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
@@ -3799,6 +3811,36 @@ impl Bookkeeper {
         let registry = registry.as_ref()?;
         let layouts = self.struct_layouts.borrow().clone()?;
         raw_struct_ptr_from_layout(registry, &layouts, class_root)
+    }
+
+    /// The `Ptr` of the registered raw struct `ll` names, or `ll` itself.
+    ///
+    /// An lltype `Struct` is one object, so every `Ptr(S)` compares equal
+    /// (`lltype.py` `Ptr.__eq__`). The front end builds a pointer constant
+    /// from the declaration alone, before the layouts exist; its container
+    /// carries the struct's name and an approximation of its fields.
+    pub fn registered_raw_ptrtype(
+        &self,
+        ll: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
+    ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+        let LowLevelType::Ptr(ptr) = &ll else {
+            return ll;
+        };
+        if ptr._gckind() != GcKind::Raw {
+            return ll;
+        }
+        let name = match &ptr.TO {
+            PtrTarget::Struct(st) => &st._name,
+            PtrTarget::Opaque(opaque) => &opaque.tag,
+            _ => return ll,
+        };
+        match self.raw_struct_ptr_annotation(name) {
+            Some(super::model::SomeValue::Ptr(s_ptr)) => {
+                LowLevelType::Ptr(Box::new(s_ptr.ll_ptrtype))
+            }
+            _ => ll,
+        }
     }
 
     /// True when `pointee` has a harvested layout whose gckind is Gc
@@ -7830,8 +7872,9 @@ impl Bookkeeper {
     /// Signedness is the item lltype, not the register kind. `usize` and
     /// `u64` are `SomeInteger(unsigned=True)` (`rint.py` `unsigned_repr`,
     /// the type `descr.py` `get_type_flag` reads as FLAG_UNSIGNED).
-    /// `isize` and `i64` stay signed. Float and reference items still come
-    /// from `SomeRustVec::for_kind`.
+    /// `isize` and `i64` stay signed. A pointer to a raw struct is
+    /// `SomePtr`. Float and GC reference items still come from
+    /// `SomeRustVec::for_kind`.
     pub fn project_rust_vec(&self, ty: &str) -> Option<SomeValue> {
         use majit_ir::rvec::VecItemKind;
         let kind =
@@ -7844,9 +7887,23 @@ impl Bookkeeper {
                     false, unsigned,
                 )))
             }
-            VecItemKind::Float | VecItemKind::Ref => super::model::SomeRustVec::for_kind(kind),
+            VecItemKind::Ref => match self.raw_struct_ptr_vec_item(ty) {
+                Some(s_item) => super::model::SomeRustVec::new(s_item),
+                None => super::model::SomeRustVec::for_kind(kind),
+            },
+            VecItemKind::Float => super::model::SomeRustVec::for_kind(kind),
         };
         Some(SomeValue::RustVec(s_vec))
+    }
+
+    /// `SomePtr` item of a `Vec<*mut T>` / `Vec<*const T>` spelling whose `T`
+    /// is a registered raw struct. `None` for a GC pointee.
+    fn raw_struct_ptr_vec_item(&self, ty: &str) -> Option<SomeValue> {
+        let item = majit_ir::rvec::vec_item_spelling(ty)?.trim();
+        let pointee = item
+            .strip_prefix("*mut ")
+            .or_else(|| item.strip_prefix("*const "))?;
+        self.raw_struct_ptr_annotation(pointee.trim())
     }
 
     /// Stored raw pointers (`*mut T` / `*const T`) and the `PyObjectRef`
@@ -21374,6 +21431,35 @@ mod tests {
             raw_struct_ptr_from_layout(&reg, &layouts, owner).is_none(),
             "repr(transparent) wrapper is the inner field, not a raw ADT"
         );
+    }
+
+    /// A `void *` field is `rffi.VOIDP`, the `Ptr` a null or a cast of that
+    /// type carries. `llannotation.py` has no union of `SomeAddress` and
+    /// `SomePtr`, so an `Address` field could not merge with either.
+    #[test]
+    fn void_pointer_field_is_voidp() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rffi::{VOIDP, VOIDPP};
+
+        let reg = crate::front::StructFieldRegistry::default();
+        let (layouts, _ids) = crate::test_support::layout_table_for(&[], GcKind::Raw);
+        for gckind in [GcKind::Raw, GcKind::Gc] {
+            for (spelling, expected) in [
+                ("*const core::ffi::c_void", &*VOIDP),
+                ("*mut c_void", &*VOIDP),
+                ("*mut *mut core::ffi::c_void", &*VOIDPP),
+            ] {
+                let field = super::field_spelling_lltype(
+                    &reg,
+                    &layouts,
+                    spelling,
+                    gckind,
+                    1,
+                    &mut HashMap::new(),
+                );
+                assert_eq!(&field, expected, "{spelling} in a {gckind:?} owner");
+            }
+        }
     }
 
     /// `PyObject` is the inlined field-0 parent of `W_IntObject`, so
