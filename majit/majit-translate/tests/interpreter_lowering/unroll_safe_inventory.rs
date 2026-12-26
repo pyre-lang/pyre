@@ -479,6 +479,17 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     ("build_map_from_refs", "pyopcode.py BUILD_MAP pair store"),
     ("match_keys_value", "pyopcode.py MATCH_KEYS"),
     ("match_class_value", "pyopcode.py _match_class"),
+    // `pyopcode.py match_class_attr` finds a repeated name in the `seen` dict
+    // and needs no hint. Here a scan of the earlier rounds answers it; the
+    // rounds are bounded by the pattern's own sub-pattern count.
+    //
+    // Evidence: the synth corpus on dynasm/cranelift/wasm keeps
+    // `fbw_rolled_back_with_effects=0` (a `JITSTATS_BADNESS_FIELDS`
+    // member, gated corpus-wide).
+    (
+        "match_class_attr",
+        "pyopcode.py match_class_attr `seen` lookup",
+    ),
     (
         "validate_check_eg_match_class",
         "pyopcode.py check_except_star_type_valid",

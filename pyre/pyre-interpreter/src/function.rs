@@ -77,9 +77,16 @@ pub unsafe fn function_fixedview(w_seq: PyObjectRef) -> *mut FixedObjectArray {
         if let Some(block) = pyre_object::tupleobject::w_tuple_wrappeditems(w_seq) {
             return block as *mut FixedObjectArray;
         }
-        // `Cls_ii` / `Cls_ff` box each item; the copy roots the earlier boxes.
-        let items = pyre_object::w_tuple_items_copy_as_vec(w_seq);
-        pyre_object::alloc_mro_block_young_gc(&items)
+        // `specialisedtupleobject.py tolist`: `[wraps[i](value_i) ...]`, two
+        // items. Reading an item can box it, so the first is rooted across
+        // the second.
+        debug_assert_eq!(n, 2);
+        let roots = pyre_object::gc_roots::push_roots();
+        let seq_slot = roots.pin_roots(&[w_seq]);
+        let first = pyre_object::w_tuple_getitem(roots.get(seq_slot), 0).unwrap_or(PY_NULL);
+        let first_slot = roots.pin_roots(&[first]);
+        let second = pyre_object::w_tuple_getitem(roots.get(seq_slot), 1).unwrap_or(PY_NULL);
+        pyre_object::alloc_mro_block_young_gc(&[roots.get(first_slot), second])
     }
 }
 
@@ -92,23 +99,26 @@ pub unsafe fn function_fixedview_from_slice(values: &[PyObjectRef]) -> *mut Fixe
     unsafe { pyre_object::alloc_mro_block_young_gc(values) }
 }
 
-/// `space.newtuple(values_w[:])` from a `defs_w` / `closure` list.
+/// `space.newtuple(values_w[:])` from a `defs_w` / `closure` list. Null with
+/// MemoryError pending is a refused allocation.
 pub unsafe fn function_list_as_tuple(arr: *mut FixedObjectArray) -> PyObjectRef {
     unsafe {
         let n = function_list_len(arr);
-        if n == 0 {
-            return pyre_object::w_tuple_new(Vec::new());
-        }
         let roots = pyre_object::gc_roots::push_roots();
         let arr_slot = roots.pin_roots(&[arr as PyObjectRef]);
-        let mut items = Vec::with_capacity(n);
-        for i in 0..n {
-            items.push(function_list_getitem(
-                roots.get(arr_slot) as *mut FixedObjectArray,
-                i,
-            ));
+        let block = crate::baseobjspace::tuple_ll_newlist(n as i64);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return PY_NULL;
         }
-        pyre_object::w_tuple_new(items)
+        let block_slot = roots.pin_roots(&[block as PyObjectRef]);
+        for i in 0..n {
+            pyre_object::object_array::items_block_set_ref(
+                roots.get(block_slot) as *mut pyre_object::object_array::ItemsBlock,
+                i,
+                function_list_getitem(roots.get(arr_slot) as *mut FixedObjectArray, i),
+            );
+        }
+        pyre_object::wraptuple(roots.get(block_slot) as *mut pyre_object::object_array::ItemsBlock)
     }
 }
 

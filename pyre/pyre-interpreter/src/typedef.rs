@@ -17441,7 +17441,9 @@ fn init_function_type_common(ns: PyObjectRef) {
             args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
             "__defaults__",
         )?;
-        Ok(unsafe { crate::function::fget_func_defaults(func) })
+        crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
+            crate::function::fget_func_defaults(func)
+        })
     });
     let defaults_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(defaults_getter);
@@ -17571,7 +17573,9 @@ fn init_function_type_common(ns: PyObjectRef) {
             args.get(1).copied().unwrap_or(pyre_object::PY_NULL),
             "__closure__",
         )?;
-        Ok(unsafe { crate::function::fget_func_closure(func) })
+        crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
+            crate::function::fget_func_closure(func)
+        })
     });
     let closure_getter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(closure_getter);
@@ -17900,7 +17904,9 @@ fn classmethod_descriptor_descr_call_args(
 pub(crate) unsafe fn direct_member_get(member: PyObjectRef, obj: PyObjectRef) -> crate::PyResult {
     match unsafe { pyre_object::w_member_get_direct_kind(member) } {
         pyre_object::MEMBER_FUNCTION_CLOSURE => {
-            Ok(unsafe { crate::function::fget_func_closure(obj) })
+            crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
+                crate::function::fget_func_closure(obj)
+            })
         }
         pyre_object::MEMBER_FUNCTION_DOC => Ok(unsafe { crate::function::fget_func_doc(obj) }),
         pyre_object::MEMBER_FUNCTION_GLOBALS => {

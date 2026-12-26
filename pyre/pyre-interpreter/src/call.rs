@@ -6297,10 +6297,10 @@ pub fn pack_varargs(
             }
             i += 1;
         }
-        let w_star = unsafe {
+        let w_star = crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
             pyre_object::wraptuple(pyre_object::gc_roots::shadow_stack_get(block_slot)
                 as *mut pyre_object::object_array::ItemsBlock)
-        };
+        })?;
         let slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = _roots.pin_root(w_star);
         Some(slot)

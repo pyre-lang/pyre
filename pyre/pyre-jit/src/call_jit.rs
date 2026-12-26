@@ -4,15 +4,13 @@
 //! Separated from pyre-interpreter/src/call.rs so pyre-interpreter stays JIT-free.
 
 use pyre_interpreter::{locals_w, locals_w_mut};
-use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::sync::{Arc, Once};
 
 use pyre_interpreter::bytecode::{Instruction, OpArgState};
 use pyre_interpreter::{
-    PyResult, function_get_closure, function_get_defaults, function_get_globals_obj,
-    function_get_name, is_function, register_jit_exc_clearer, register_jit_exc_raiser,
-    register_jit_function_caller,
+    PyResult, function_get_closure, function_get_globals_obj, function_get_name, is_function,
+    register_jit_exc_clearer, register_jit_exc_raiser, register_jit_function_caller,
 };
 use pyre_object::intobject::w_int_get_value;
 use pyre_object::intobject::w_int_new;
@@ -620,19 +618,15 @@ struct JitCalleeFrameRootArea {
 /// can reach it.
 fn alloc_callee_frame(
     code: *const (),
-    args: &[PyObjectRef],
+    args_w: *mut pyre_object::FixedObjectArray,
     w_globals: PyObjectRef,
     execution_context: *const pyre_interpreter::PyExecutionContext,
 ) -> *mut PyFrame {
     // `baseobjspace.py createframe` takes no argument list. Pin the
-    // positionals across `pick_builtin` and write them after
+    // argument list across `pick_builtin` and write its items after
     // (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
     let roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(2 + args.len());
-    live.push(code as PyObjectRef);
-    live.push(w_globals);
-    live.extend_from_slice(args);
-    let base = roots.pin_roots(&live);
+    let base = roots.pin_roots(&[code as PyObjectRef, w_globals, args_w as PyObjectRef]);
     let mut frame = match PyFrame::try_new_for_call_with_closure_and_globals_obj(
         roots.get(base) as *const (),
         roots.get(base + 1),
@@ -646,8 +640,9 @@ fn alloc_callee_frame(
             return std::ptr::null_mut();
         }
     };
-    for i in 0..args.len() {
-        frame.set_locals_w(i, roots.get(base + 2 + i));
+    let args_w = unsafe { &*(roots.get(base + 2) as *const pyre_object::FixedObjectArray) };
+    for i in 0..args_w.len() {
+        frame.set_locals_w(i, args_w.as_slice()[i]);
     }
     let boxed = match pyre_interpreter::pyframe::FrameBox::new(frame) {
         Ok(boxed) => boxed,
@@ -2065,7 +2060,7 @@ pub extern "C" fn jit_force_recursive_call_1(
     }
     let caller_roots = pyre_object::gc_roots::push_roots();
     let caller_slot = caller_roots.pin_roots(&[caller_frame as PyObjectRef]);
-    let frame_ptr = create_callee_frame_impl(caller_frame, callable, &[boxed_arg]);
+    let frame_ptr = create_callee_frame_impl(caller_frame, callable, &mut [boxed_arg]);
     if frame_ptr == 0 {
         return 0;
     }
@@ -7835,109 +7830,13 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
 
 // ── Callee frame creation for call_assembler ─────────────────────
 
-/// Public wrapper for trace-through inlining.
-pub fn create_callee_frame_impl_pub(caller_frame: i64, callable: i64, args: &[PyObjectRef]) -> i64 {
-    create_callee_frame_impl(caller_frame, callable, args)
-}
-
-fn fill_positional_defaults_for_jit_call<'a>(
-    callable: PyObjectRef,
-    w_code: PyObjectRef,
-    args: &'a [PyObjectRef],
-) -> Cow<'a, [PyObjectRef]> {
-    let defaults = unsafe { function_get_defaults(callable) };
-    let ndefaults = unsafe { pyre_interpreter::function::function_list_len(defaults) };
-    if ndefaults == 0 {
-        return Cow::Borrowed(args);
-    }
-
-    let code = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
-    let nparams = code.arg_count as usize;
-    if args.len() >= nparams {
-        return Cow::Borrowed(args);
-    }
-    let first_default = nparams.saturating_sub(ndefaults);
-    if args.len() < first_default {
-        // function.py:_flat_pycall_defaults is entered only after argument
-        // matching proves that all required positional parameters are present.
-        // Do not synthesize PY_NULL for missing required args here; callers
-        // that reach this helper without enough args must keep the original
-        // frame shape and let the normal call/resume path handle the error.
-        return Cow::Borrowed(args);
-    }
-
-    let defaults_to_load = nparams - first_default;
-    let default_start = ndefaults - defaults_to_load;
-    let mut full = Vec::with_capacity(nparams);
-    full.extend_from_slice(args);
-    for i in args.len()..nparams {
-        if i >= first_default {
-            let default_idx = default_start + (i - first_default);
-            let default =
-                unsafe { pyre_interpreter::function::function_list_getitem(defaults, default_idx) };
-            if default.is_null() {
-                if majit_metainterp::majit_log_enabled() {
-                    eprintln!(
-                        "[jit][defaults] list access failed default_idx={default_idx} defaults={defaults:p}"
-                    );
-                }
-                return Cow::Borrowed(args);
-            }
-            full.push(default);
-        } else {
-            full.push(PY_NULL);
-        }
-    }
-    Cow::Owned(full)
-}
-
-/// Locals `createframe` stores, matched the way `funccall` matches them.
-///
-/// `def f(*args)` has one local, and that local is the packed tuple.
-/// Copying the raw positional into it makes `len(args)` raise
-/// `TypeError` on the int. A mismatch still uses the defaults-only
-/// slice: the assembler entry has no error return, and the previous
-/// frame shape is what that path already ran. A refused allocation is
-/// returned instead, and the frame creator publishes it.
-fn scope_args_for_jit_callee(
-    callable: PyObjectRef,
-    w_code: PyObjectRef,
-    args: &[PyObjectRef],
-) -> Result<Vec<PyObjectRef>, pyre_interpreter::PyError> {
-    let roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(2 + args.len());
-    live.push(callable);
-    live.push(w_code);
-    live.extend_from_slice(args);
-    let base = roots.pin_roots(&live);
-    let callable = roots.get(base);
-    let w_code = roots.get(base + 1);
-    let mut positional = Vec::with_capacity(args.len());
-    for i in 0..args.len() {
-        positional.push(roots.get(base + 2 + i));
-    }
-    let code_ref = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
-    match pyre_interpreter::call::fill_user_function_args(callable, code_ref, &positional, false) {
-        Ok(filled) => return Ok(unsafe { (*filled).as_slice().to_vec() }),
-        Err(e) if e.kind == pyre_interpreter::PyErrorKind::MemoryError => return Err(e),
-        Err(_) => {}
-    }
-    let callable = roots.get(base);
-    let w_code = roots.get(base + 1);
-    positional.clear();
-    for i in 0..args.len() {
-        positional.push(roots.get(base + 2 + i));
-    }
-    Ok(fill_positional_defaults_for_jit_call(callable, w_code, &positional).into_owned())
-}
-
 /// Self-recursive entries have the caller's code and no function object,
 /// so defaults stay unbound here. `pack_varargs` still builds the
 /// `*args` / `**kwargs` locals `createframe` writes.
 fn scope_args_for_jit_code(
     code: *const (),
     args: &[PyObjectRef],
-) -> Result<Vec<PyObjectRef>, pyre_interpreter::PyError> {
+) -> Result<*mut pyre_object::FixedObjectArray, pyre_interpreter::PyError> {
     let code_ref = unsafe { &*(pyre_interpreter::w_code_get_ptr(code as PyObjectRef)) };
     let n = args.len();
     let roots = pyre_object::gc_roots::push_roots();
@@ -7948,8 +7847,7 @@ fn scope_args_for_jit_code(
     for i in 0..n {
         unsafe { (*arr).set_ref(i, roots.get(args_base + i)) }
     }
-    let packed = pyre_interpreter::call::pack_varargs(code_ref, roots.get(arr_slot) as *mut _)?;
-    Ok(unsafe { (*packed).as_slice().to_vec() })
+    pyre_interpreter::call::pack_varargs(code_ref, roots.get(arr_slot) as *mut _)
 }
 
 fn create_callee_frame_impl_1_boxed(
@@ -7957,7 +7855,7 @@ fn create_callee_frame_impl_1_boxed(
     callable: PyObjectRef,
     boxed_arg: PyObjectRef,
 ) -> i64 {
-    create_callee_frame_impl(caller_frame, callable as i64, &[boxed_arg])
+    create_callee_frame_impl(caller_frame, callable as i64, &mut [boxed_arg])
 }
 
 fn create_self_recursive_callee_frame_impl_1_boxed(
@@ -7977,8 +7875,12 @@ fn create_self_recursive_callee_frame_impl_1_boxed(
     let func_code = roots.get(base) as *const ();
     let w_globals = roots.get(base + 1);
     let boxed_arg = roots.get(base + 2);
-    let frame_ptr =
-        alloc_matched_self_recursive_frame(func_code, w_globals, &[boxed_arg], execution_context);
+    let frame_ptr = alloc_matched_self_recursive_frame(
+        func_code,
+        w_globals,
+        &mut [boxed_arg],
+        execution_context,
+    );
     if !frame_ptr.is_null() && majit_metainterp::majit_log_enabled() {
         let f = unsafe { &*frame_ptr };
         eprintln!(
@@ -7989,22 +7891,17 @@ fn create_self_recursive_callee_frame_impl_1_boxed(
     frame_ptr as i64
 }
 
-fn create_callee_frame_impl(_caller_frame: i64, callable: i64, args: &[PyObjectRef]) -> i64 {
-    // `getexecutioncontext` can allocate the thread's first context. Pin
-    // first, or that allocation forwards `callable` and the positionals
-    // before the match below sees them.
+fn create_callee_frame_impl(_caller_frame: i64, callable: i64, args: &mut [PyObjectRef]) -> i64 {
+    // `getexecutioncontext` can allocate the thread's first context. The
+    // caller's words are live across it, so write them back afterwards
+    // (`framework.py` `pop_roots`).
     let roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(1 + args.len());
-    live.push(callable as PyObjectRef);
-    live.extend_from_slice(args);
-    let base = roots.pin_roots(&live);
+    let base = roots.publish(&[callable as PyObjectRef]);
+    let args_base = roots.publish(args);
+    roots.normalize(base, 1 + args.len());
     let execution_context = pyre_interpreter::call::getexecutioncontext();
-    let callable = roots.get(base);
-    let mut positional = Vec::with_capacity(args.len());
-    for i in 0..args.len() {
-        positional.push(roots.get(base + 1 + i));
-    }
-    create_callee_frame_in_ctx(execution_context, callable, &positional)
+    pyre_object::gc_roots::shadow_stack_copy_range(args_base, args);
+    create_callee_frame_in_ctx(execution_context, roots.get(base), args)
 }
 
 /// [`create_callee_frame_impl`] with the execution context passed directly.
@@ -8017,33 +7914,39 @@ fn create_callee_frame_impl(_caller_frame: i64, callable: i64, args: &[PyObjectR
 fn create_callee_frame_in_ctx(
     execution_context: *const pyre_interpreter::PyExecutionContext,
     callable: PyObjectRef,
-    args: &[PyObjectRef],
+    args: &mut [PyObjectRef],
 ) -> i64 {
-    // `fill_user_function_args` allocates the `*args` tuple. The code and
-    // globals `createframe` stores are reloaded from these pins: the words
-    // captured before that allocation are not live across it.
+    // `PyCode.funcrun` creates the frame and parses the arguments into it.
+    // Here the matching comes first, so a mismatch raises with no frame
+    // built. One code object serves both, whatever a `__kwdefaults__` key's
+    // `__eq__` assigns to `callable.__code__` during the matching.
+    //
+    // Everything is published before the first forwarding query, which can
+    // wait behind another thread's collection. `args` is written back after
+    // the last one, for `fill_user_function_args` to publish.
     let roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(1 + args.len());
-    live.push(callable);
-    live.extend_from_slice(args);
-    let base = roots.pin_roots(&live);
+    let base = roots.publish(&[callable]);
+    let args_base = roots.publish(args);
+    roots.normalize(base, 1 + args.len());
+    let code_slot = roots.pin_roots(&[unsafe { pyre_interpreter::getcode(roots.get(base)) }]);
+    pyre_object::gc_roots::shadow_stack_copy_range(args_base, args);
     let callable = roots.get(base);
-    let mut positional = Vec::with_capacity(args.len());
-    for i in 0..args.len() {
-        positional.push(roots.get(base + 1 + i));
-    }
-    let w_code = unsafe { pyre_interpreter::getcode(callable) };
-    let filled = match scope_args_for_jit_callee(callable, w_code, &positional) {
-        Ok(filled) => filled,
-        Err(e) => {
-            publish_residual_call_error(e);
-            return 0;
-        }
-    };
-    let callable = roots.get(base);
-    let w_code = unsafe { pyre_interpreter::getcode(callable) };
-    let w_globals = unsafe { function_get_globals_obj(callable) };
-    alloc_callee_frame(w_code as *const (), &filled, w_globals, execution_context) as i64
+    let code_ref = unsafe { &*(pyre_interpreter::w_code_get_ptr(roots.get(code_slot))) };
+    let args_w =
+        match pyre_interpreter::call::fill_user_function_args(callable, code_ref, args, false) {
+            Ok(args_w) => args_w,
+            Err(e) => {
+                publish_residual_call_error(e);
+                return 0;
+            }
+        };
+    let w_globals = unsafe { function_get_globals_obj(roots.get(base)) };
+    alloc_callee_frame(
+        roots.get(code_slot) as *const (),
+        args_w,
+        w_globals,
+        execution_context,
+    ) as i64
 }
 
 /// Self-recursive entries carry code and globals as raw words. Pin them
@@ -8051,22 +7954,19 @@ fn create_callee_frame_in_ctx(
 fn alloc_matched_self_recursive_frame(
     func_code: *const (),
     w_globals: PyObjectRef,
-    args: &[PyObjectRef],
+    args: &mut [PyObjectRef],
     execution_context: *const pyre_interpreter::PyExecutionContext,
 ) -> *mut PyFrame {
     let roots = pyre_object::gc_roots::push_roots();
-    let mut live = Vec::with_capacity(2 + args.len());
-    live.push(func_code as PyObjectRef);
-    live.push(w_globals);
-    live.extend_from_slice(args);
-    let base = roots.pin_roots(&live);
-    let mut positional = Vec::with_capacity(args.len());
-    for i in 0..args.len() {
-        positional.push(roots.get(base + 2 + i));
-    }
+    // Publish everything before the first forwarding query, and write `args`
+    // back for `scope_args_for_jit_code` to publish.
+    let base = roots.publish(&[func_code as PyObjectRef, w_globals]);
+    let args_base = roots.publish(args);
+    roots.normalize(base, 2 + args.len());
+    pyre_object::gc_roots::shadow_stack_copy_range(args_base, args);
     let func_code = roots.get(base) as *const ();
-    let filled = match scope_args_for_jit_code(func_code, &positional) {
-        Ok(filled) => filled,
+    let args_w = match scope_args_for_jit_code(func_code, args) {
+        Ok(args_w) => args_w,
         Err(e) => {
             publish_residual_call_error(e);
             return std::ptr::null_mut();
@@ -8074,12 +7974,12 @@ fn alloc_matched_self_recursive_frame(
     };
     let func_code = roots.get(base) as *const ();
     let w_globals = roots.get(base + 1);
-    alloc_callee_frame(func_code, &filled, w_globals, execution_context)
+    alloc_callee_frame(func_code, args_w, w_globals, execution_context)
 }
 
 #[majit_macros::dont_look_inside]
 pub extern "C" fn jit_create_callee_frame_0(caller_frame: i64, callable: i64) -> i64 {
-    create_callee_frame_impl(caller_frame, callable, &[])
+    create_callee_frame_impl(caller_frame, callable, &mut [])
 }
 
 #[majit_macros::dont_look_inside]
@@ -8139,7 +8039,7 @@ pub extern "C" fn jit_create_self_recursive_callee_frame_1_raw_int(
     let boxed = roots.get(boxed_at);
 
     let frame_ptr =
-        alloc_matched_self_recursive_frame(func_code, w_globals, &[boxed], execution_context);
+        alloc_matched_self_recursive_frame(func_code, w_globals, &mut [boxed], execution_context);
     if !frame_ptr.is_null() && majit_metainterp::majit_log_enabled() {
         let f = unsafe { &*frame_ptr };
         eprintln!(
@@ -8176,7 +8076,7 @@ pub extern "C" fn jit_create_callee_frame_2(
     arg0: PyObjectRef,
     arg1: PyObjectRef,
 ) -> i64 {
-    create_callee_frame_impl(caller_frame, callable, &[arg0, arg1])
+    create_callee_frame_impl(caller_frame, callable, &mut [arg0, arg1])
 }
 
 #[majit_macros::dont_look_inside]
@@ -8187,7 +8087,7 @@ pub extern "C" fn jit_create_callee_frame_3(
     arg1: PyObjectRef,
     arg2: PyObjectRef,
 ) -> i64 {
-    create_callee_frame_impl(caller_frame, callable, &[arg0, arg1, arg2])
+    create_callee_frame_impl(caller_frame, callable, &mut [arg0, arg1, arg2])
 }
 
 #[majit_macros::dont_look_inside]
@@ -8199,7 +8099,7 @@ pub extern "C" fn jit_create_callee_frame_4(
     arg2: PyObjectRef,
     arg3: PyObjectRef,
 ) -> i64 {
-    create_callee_frame_impl(caller_frame, callable, &[arg0, arg1, arg2, arg3])
+    create_callee_frame_impl(caller_frame, callable, &mut [arg0, arg1, arg2, arg3])
 }
 
 pub fn callee_frame_helper(nargs: usize) -> Option<*const ()> {
@@ -8259,7 +8159,7 @@ pub extern "C" fn jit_drop_callee_frame(frame_ptr: i64) {
 fn bh_call_self_recursive_portal(
     ec: *const pyre_interpreter::PyExecutionContext,
     callable: PyObjectRef,
-    args: &[PyObjectRef],
+    args: &mut [PyObjectRef],
 ) -> Option<i64> {
     // "Is the caller running this same code object?" is an identity test on
     // the chain slot, which is what `vref_referent` exists for: it returns
@@ -8893,8 +8793,8 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
                 }
             };
         }
-        let call_args = reload_args();
-        if let Some(result) = bh_call_self_recursive_portal(ec, callable, &call_args) {
+        let mut call_args = reload_args();
+        if let Some(result) = bh_call_self_recursive_portal(ec, callable, &mut call_args) {
             return result;
         }
         let saved_ctx = pyre_interpreter::call::take_last_exec_ctx();
@@ -9156,6 +9056,55 @@ pub extern "C" fn bh_load_global_fn(
     );
     publish_residual_call_error(err);
     PY_NULL
+}
+
+#[cfg(test)]
+mod tests_create_callee_frame {
+    use super::*;
+
+    /// A mismatch between the arguments and the signature is the call's
+    /// TypeError, not a frame with unbound locals.
+    #[test]
+    fn argument_mismatch_raises_and_creates_no_frame() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let code = pyre_interpreter::compile_exec("def f(a, b, c=30): pass").unwrap();
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.execute_frame(None).expect("define f");
+        let roots = pyre_object::gc_roots::push_roots();
+        let w_f = unsafe { pyre_object::w_dict_getitem_str(frame.get_w_globals(), "f") };
+        let f = roots.pin_roots(&[w_f.expect("f")]);
+        let one = || w_int_new(1);
+
+        for (args, message) in [
+            (
+                &mut [one()][..],
+                "f() missing 1 required positional argument: 'b'",
+            ),
+            (
+                &mut [one(), one(), one(), one()][..],
+                "f() takes from 2 to 3 positional arguments but 4 were given",
+            ),
+        ] {
+            clear_residual_call_exception();
+            assert_eq!(create_callee_frame_impl(0, roots.get(f) as i64, args), 0);
+            let carrier = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.get());
+            assert_ne!(carrier, 0, "the mismatch was not published");
+            let error = pyre_interpreter::PyError::from_raw(carrier as PyObjectRef);
+            assert_eq!(error.kind, pyre_interpreter::PyErrorKind::TypeError);
+            assert_eq!(error.message_text(), message);
+        }
+        clear_residual_call_exception();
+
+        let ptr = create_callee_frame_impl(0, roots.get(f) as i64, &mut [one(), w_int_new(2)]);
+        assert_ne!(ptr, 0);
+        let callee = unsafe { &*(ptr as *const PyFrame) };
+        let locals: Vec<i64> = (0..3)
+            .map(|i| unsafe { w_int_get_value(locals_w!(callee)[i]) })
+            .collect();
+        jit_drop_callee_frame(ptr);
+        assert_eq!(locals, [1, 2, 30]);
+    }
 }
 
 #[cfg(test)]

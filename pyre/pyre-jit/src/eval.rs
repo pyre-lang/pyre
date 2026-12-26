@@ -11346,6 +11346,24 @@ fn tuple_hash_function_entry_jit(
     }
 }
 
+/// Root the GC references among the jump arguments. [`refresh_close_live`]
+/// reads them back in the same order.
+fn publish_close_live(
+    close_live: &Option<Vec<majit_ir::Value>>,
+    roots: &gc_roots::RootScope,
+) -> usize {
+    let live_base = gc_roots::shadow_stack_len();
+    for value in close_live.iter().flatten() {
+        if let majit_ir::Value::Ref(r) = *value {
+            if r != majit_ir::GcRef::NO_CONCRETE {
+                let _ = roots.publish(&[r.0 as pyre_object::PyObjectRef]);
+            }
+        }
+    }
+    roots.normalize(live_base, gc_roots::shadow_stack_len() - live_base);
+    live_base
+}
+
 fn refresh_close_live(
     close_live: &mut Option<Vec<majit_ir::Value>>,
     roots: &gc_roots::RootScope,
@@ -11621,17 +11639,7 @@ fn drive_tuple_hash_trace(
             // Jump-arg concretes stay rooted across `compile_loop`, which
             // can collect; re-read after it (`pyjitpl.py compile_loop`
             // reads `live_arg_boxes` after the compile).
-            let live_refs: Vec<pyre_object::PyObjectRef> = close_live
-                .iter()
-                .flatten()
-                .filter_map(|v| match *v {
-                    majit_ir::Value::Ref(r) if r != majit_ir::GcRef::NO_CONCRETE => {
-                        Some(r.0 as pyre_object::PyObjectRef)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let live_base = roots.pin_roots(&live_refs);
+            let live_base = publish_close_live(&close_live, &roots);
             let outcome = meta.compile_loop(&jump_boxes);
             refresh_close_live(&mut close_live, &roots, live_base);
             if majit_metainterp::majit_log_enabled() {
@@ -14647,17 +14655,7 @@ fn drive_sortkey_trace(
             // Jump-arg concretes stay rooted across `compile_loop`, which
             // can collect; re-read after it (`pyjitpl.py compile_loop`
             // reads `live_arg_boxes` after the compile).
-            let live_refs: Vec<pyre_object::PyObjectRef> = close_live
-                .iter()
-                .flatten()
-                .filter_map(|v| match *v {
-                    majit_ir::Value::Ref(r) if r != majit_ir::GcRef::NO_CONCRETE => {
-                        Some(r.0 as pyre_object::PyObjectRef)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let live_base = roots.pin_roots(&live_refs);
+            let live_base = publish_close_live(&close_live, &roots);
             let outcome = meta.compile_loop(&jump_boxes);
             refresh_close_live(&mut close_live, &roots, live_base);
             match outcome {

@@ -3376,7 +3376,7 @@ unsafe fn tuple_descr_getslice(obj: PyObjectRef, index: PyObjectRef) -> PyResult
     if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
-    Ok(pyre_object::tupleobject::wraptuple(block))
+    crate::runtime_ops::fresh_alloc_or_memory_error!(pyre_object::tupleobject::wraptuple(block))
 }
 
 /// `W_TupleObject` and a tuple user subclass store `wrappeditems`. A
@@ -10292,7 +10292,9 @@ pub(crate) fn descr_del_dict(_obj: PyObjectRef) -> PyResult {
 
 /// `interp_exceptions.py W_BaseException.descr_getargs`.
 pub(crate) fn descr_getargs(obj: PyObjectRef) -> PyResult {
-    Ok(unsafe { pyre_object::interp_exceptions::w_exception_get_args(obj) })
+    crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
+        pyre_object::interp_exceptions::w_exception_get_args(obj)
+    })
 }
 
 /// `interp_exceptions.py descr_delargs` / `descr_delcause` /
@@ -11306,7 +11308,9 @@ pub(crate) fn object_getattr_miss(
                     return Ok(w_str_new_managed(&name));
                 }
                 "__closure__" => {
-                    return Ok(unsafe { crate::function::fget_func_closure(obj) });
+                    return crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
+                        crate::function::fget_func_closure(obj)
+                    });
                 }
                 "__globals__" => {
                     // `function.py` `Function.w_func_globals` is the function's
@@ -11315,7 +11319,9 @@ pub(crate) fn object_getattr_miss(
                     return Ok(unsafe { crate::function_get_globals_obj(obj) });
                 }
                 "__defaults__" => {
-                    return Ok(unsafe { crate::function::fget_func_defaults(obj) });
+                    return crate::runtime_ops::fresh_alloc_or_memory_error!(unsafe {
+                        crate::function::fget_func_defaults(obj)
+                    });
                 }
                 "__kwdefaults__" => {
                     let kwdefaults = crate::function_get_kwdefaults(obj);

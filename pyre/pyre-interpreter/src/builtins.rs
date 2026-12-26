@@ -24888,20 +24888,18 @@ pub(crate) fn sort_rooted_items(
     // listobject.py descr_sort finally: `sorter.list[i] = w_obj.w_item` when
     // `isinstance(w_obj, KeyContainer)`. Write unwrapped items into the
     // snapshot in permutation order so the caller restores from `item_base`.
+    // The containers are read from `key_base`, so no write is read back.
     if key_fn_slot.is_some() {
-        let mut unwrapped = Vec::with_capacity(item_len);
-        for &idx in &order {
+        for (i, &idx) in order.iter().enumerate() {
             let obj = pyre_object::gc_roots::shadow_stack_get(key_base + idx);
-            unwrapped.push(unsafe {
+            let w_item = unsafe {
                 if pyre_object::listobject::is_key_container(obj) {
                     pyre_object::listobject::key_container_w_item(obj)
                 } else {
                     obj
                 }
-            });
-        }
-        for (i, item) in unwrapped.into_iter().enumerate() {
-            pyre_object::gc_roots::shadow_stack_set(item_base + i, item);
+            };
+            pyre_object::gc_roots::shadow_stack_set(item_base + i, w_item);
         }
         order = (0..item_len).collect();
     }
