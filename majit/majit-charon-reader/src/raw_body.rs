@@ -64,6 +64,13 @@ enum Repr {
 }
 
 impl RawBody {
+    /// A body holding `value`'s JSON text.
+    pub(crate) fn from_value(value: &serde_json::Value) -> Self {
+        RawBody(Repr::Owned(
+            serde_json::value::to_raw_value(value).expect("a JSON value serializes"),
+        ))
+    }
+
     /// Byte length of the body's JSON text.
     pub fn len(&self) -> usize {
         match &self.0 {

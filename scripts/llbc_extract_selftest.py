@@ -240,7 +240,7 @@ def run_layout_sidecar(engine) -> int:
             "charon_version": "probe",
             "translated": {
                 "crate_name": "probe",
-                "files": [{"name": {"Local": "src/lib.rs"}}],
+                "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
                 "item_names": item_names,
                 "type_decls": type_decls,
                 "fun_decls": fun_decls,
@@ -250,23 +250,24 @@ def run_layout_sidecar(engine) -> int:
         full = root / "probe.full"
         full.write_text(json.dumps(artefact, ensure_ascii=False), encoding="utf-8")
         dest = root / "probe.layouts.ullbc"
-        engine.write_layout_sidecar(full, dest)
+        engine.write_layout_sidecar(full, dest, full)
         slim = json.loads(dest.read_text(encoding="utf-8"))
         expected = {
             "charon_version": "probe",
             "has_errors": False,
             "translated": {
                 "crate_name": "probe",
-                "files": [{"name": {"Local": "src/lib.rs"}}],
+                "files": [{"id": 0, "name": {"Local": "src/lib.rs"}}],
                 "item_names": item_names,
                 "type_decls": type_decls,
                 "fun_decls": [],
-                "target_fun_decls_version": 1,
+                "target_fun_decls_version": 2,
                 "target_decl_dedup": [{"Value": [91, "Bool"]}],
                 "target_fun_decls": [
                     None if row is None else dict(row, body=None)
                     for row in fun_decls
                 ],
+                "target_integer_literals": [],
             },
         }
         encoded = json.dumps(type_decls, ensure_ascii=False).encode("utf-8")
@@ -274,6 +275,167 @@ def run_layout_sidecar(engine) -> int:
         leftover = list(dest.parent.glob(f".{dest.name}.tmp-*"))
         ok = slim == expected and wide and leftover == []
         print(f"{'ok  ' if ok else 'FAIL'} layout sidecar keeps type dedup definitions and drops bodies")
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def run_target_integer_literals(engine) -> int:
+    """Record the literals a target's own extraction spells differently.
+
+    The two artefacts number files, declarations and hash-consed constants
+    independently, as two Charon runs do.
+    """
+    root = pathlib.Path(tempfile.mkdtemp()).resolve()
+    usize = {"Deduplicated": 1}
+
+    def literal(value):
+        return [{"Integer": {"Unsigned": ["Usize", str(value)]}}, usize]
+
+    def artefact(*, word, first_id, file_id, impls, twins, swapped, extra_block):
+        def function(name, line, blocks):
+            return {
+                "def_id": 0,
+                "item_meta": {
+                    "name": [{"Ident": ["probe", 0]}, *name],
+                    "span": {
+                        "Untagged": {
+                            "data": {
+                                "file_id": file_id,
+                                "beg": {"line": line, "col": 0},
+                                "end": {"line": line, "col": 9},
+                            }
+                        }
+                    },
+                },
+                "body": {"Unstructured": {"body": blocks}},
+            }
+
+        def assign(*consts):
+            return {
+                "statements": [
+                    {"kind": {"Assign": [{"kind": {"Local": local}}, {"Use": [{"Const": const}]}]}}
+                    for local, const in consts
+                ],
+                "terminator": {"kind": "Return"},
+            }
+
+        switch = {
+            "statements": [],
+            "terminator": {
+                "kind": {
+                    "Switch": {
+                        "data": {
+                            "branches": [
+                                [{"Value": [first_id + 1, literal(word * 2 + 1)]}, 1],
+                                [{"Deduplicated": first_id}, 2],
+                            ]
+                        },
+                        "branches": [1, 2],
+                    }
+                }
+            },
+        }
+        cfg_block = [assign((0, literal(word)))] if extra_block else []
+        rows = [
+            None,
+            function(
+                [{"Ident": ["OFFSET", 0]}], 1, [assign((0, {"Value": [first_id, literal(word)]}))]
+            ),
+            function([{"Ident": ["by_size", 0]}], 2, [switch]),
+            function([{"Ident": ["same", 0]}], 3, [assign((0, literal(7)))]),
+            function([{"Ident": ["cfg_differs", 0]}], 4, [assign((0, literal(word))), *cfg_block]),
+            # One statement order per artefact, so the literals of the two
+            # locals line up only by position.
+            function(
+                [{"Ident": ["reordered", 0]}],
+                6,
+                [assign(*([(1, literal(word)), (0, literal(7))][:: -1 if swapped else 1]))],
+            ),
+            *(
+                function(
+                    [{"Impl": i + first_id}, {"Ident": [name, 0]}],
+                    line,
+                    [assign((0, literal(value)))],
+                )
+                for name, line, values in (("bits", 5, impls), ("twin", 7, twins))
+                for i, value in enumerate(values)
+            ),
+        ]
+        for i, row in enumerate(rows):
+            if row is not None:
+                row["def_id"] = i
+        return {
+            "charon_version": "probe",
+            "translated": {
+                "crate_name": "probe",
+                "files": [{"id": file_id, "name": {"Local": "src/lib.rs"}, "crate_name": "probe"}],
+                "type_decls": [],
+                "fun_decls": rows,
+            },
+            "has_errors": False,
+        }
+
+    def kind(value):
+        return {"Integer": {"Unsigned": ["Usize", str(value)]}}
+
+    try:
+        host = root / "probe.ullbc"
+        full = root / "probe.full"
+        dest = root / "probe.layouts.ullbc"
+        host.write_text(
+            json.dumps(
+                artefact(
+                    word=8,
+                    first_id=40,
+                    file_id=3,
+                    impls=(8, 16),
+                    twins=(8, 8),
+                    swapped=True,
+                    extra_block=False,
+                )
+            ),
+            encoding="utf-8",
+        )
+        full.write_text(
+            json.dumps(
+                artefact(
+                    word=4,
+                    first_id=5,
+                    file_id=9,
+                    impls=(4, 8),
+                    twins=(4,),
+                    swapped=False,
+                    extra_block=True,
+                )
+            ),
+            encoding="utf-8",
+        )
+        engine.write_layout_sidecar(full, dest, host)
+        rows = json.loads(dest.read_text(encoding="utf-8"))["translated"][
+            "target_integer_literals"
+        ]
+        arm = "/Unstructured/body/0/terminator/kind/Switch/data/branches"
+        # `same` agrees, `cfg_differs` has another shape, `reordered` assigns
+        # its locals in another order, the two `bits` impls share one key while
+        # disagreeing on the target, and one `twin` impl is missing there.
+        expected = [
+            [
+                1,
+                [
+                    [
+                        "/Unstructured/body/0/statements/0/kind/Assign/1/Use/0/Const",
+                        kind(8),
+                        kind(4),
+                    ]
+                ],
+            ],
+            [2, [[f"{arm}/0/0", kind(17), kind(9)], [f"{arm}/1/0", kind(8), kind(4)]]],
+        ]
+        ok = rows == expected
+        print(f"{'ok  ' if ok else 'FAIL'} layout sidecar records target-valued integer literals")
+        if not ok:
+            print(json.dumps(rows, indent=1))
         return 0 if ok else 1
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -992,6 +1154,7 @@ def main() -> None:
         run(engine)
         + run_fingerprint(engine)
         + run_layout_sidecar(engine)
+        + run_target_integer_literals(engine)
         + run_parse_layout_targets_env(engine)
         + run_stamp_skip(engine)
         + run_child_dirs_whose_rs_mention(engine)

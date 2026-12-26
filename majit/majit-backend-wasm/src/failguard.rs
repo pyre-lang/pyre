@@ -20,12 +20,10 @@ pub struct WasmFailDescr {
     /// and backend-only synthetic descriptors.
     pub fail_locs: Vec<Option<usize>>,
     pub is_finish: bool,
-    /// Byte offset of each fail-arg's GUARD_NOT_FORCED(_2) force word,
-    /// parallel to `fail_locs`. Live entries are
-    /// `FrameGeometry::force_slot_ofs(compact_rank)` (`emit_force_arm`);
-    /// holes are `FORCE_LOC_HOLE`. `force_arg_word` indexes this the way
+    /// Where a force reads each fail argument of a GUARD_NOT_FORCED(_2),
+    /// parallel to `fail_locs`. `force_arg_word` indexes this the way
     /// `llmodel.py` `_decode_pos` indexes `descr.rd_locs`.
-    pub force_locs: Vec<u32>,
+    pub force_locs: Vec<crate::codegen::ForceLoc>,
     /// Guest address of this guard's bridge-target cell. The same address
     /// is stamped on the metainterp descr's `adr_jump_offset` until
     /// `compile_bridge` patches it and clears that slot. The cell allocation
@@ -148,7 +146,7 @@ pub struct WasmFrameData {
     /// [`Self::boxed`] only. A live frame reads `jf_savedata`.
     pub savedata: i64,
     frame: Option<LiveFrame>,
-    /// `force()` snapshot: fail args live at `force_locs`, tagged.
+    /// `force()` snapshot: fail args live at `force_locs`.
     read_force: bool,
     /// Off-GC host-buffer owner. Keeps the entry JitFrame alive after
     /// `execute_token` returns. The wasm32 host-buffer path.

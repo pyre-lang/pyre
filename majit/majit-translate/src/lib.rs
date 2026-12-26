@@ -1283,7 +1283,7 @@ mod target_fnaddr_manifest_tests {
             ]
         });
         if manifest {
-            translated["target_fun_decls_version"] = serde_json::json!(1);
+            translated["target_fun_decls_version"] = serde_json::json!(2);
             translated["target_decl_dedup"] = serde_json::json!([{"Value": [91, "Bool"]}]);
             translated["target_fun_decls"] = serde_json::json!([
                 null,
@@ -1883,7 +1883,7 @@ mod target_fnaddr_manifest_tests {
             "translated": {
                 "crate_name": "example_runtime",
                 "fun_decls": [],
-                "target_fun_decls_version": 2,
+                "target_fun_decls_version": 3,
                 "target_fun_decls": []
             }
         }))

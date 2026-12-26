@@ -218,8 +218,26 @@ pub fn materialize_unbound_label_args(
 pub const FRAME_SLOT_BASE: u64 = 8;
 pub(crate) const SLOT_SIZE: u64 = 8;
 
-/// Unused `WasmFailDescr.force_locs` entry: a logical hole owns no force word.
-pub const FORCE_LOC_HOLE: u32 = u32::MAX;
+/// Where `force` reads one fail argument of a GUARD_NOT_FORCED(_2), the way
+/// `store_info_on_descr` leaves one position per fail argument in `rd_locs`.
+/// The locations are fixed when the module is built, so the trace writes only
+/// the words that live nowhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForceLoc {
+    /// Reads 0: a logical hole, a null constant, or the result of the call the
+    /// guard brackets, which is not defined while a force can run.
+    Zero,
+    /// Byte offset of a force word `emit_force_arm` writes.
+    Word(u32),
+    /// Byte offset of the Ref's home. The home is in the frame's gcmap, so a
+    /// collection the bracketed call performs forwards it; the force words are
+    /// not traced.
+    Home(u32),
+    /// Address of a non-null `ConstPtr`'s GC-table slot, which the collector
+    /// forwards. The guard descr of an armed frame keeps the
+    /// CompiledLoopToken, and with it the table.
+    GcTable(u32),
+}
 
 /// Scratch i64 locals reserved past the value locals for `emit_umulhi`
 /// (al, ah, bl, bh, mid1).
@@ -656,9 +674,9 @@ impl FrameGeometry {
 
     /// Compact geometry for one token:
     /// `[value slots | dispatch key | Ref homes | force slots]`.
-    /// `value_slots` includes frame[0]. `force_slots` is the maximum live
-    /// fail-arg count any `GUARD_NOT_FORCED` / `GUARD_NOT_FORCED_2` writes
-    /// through [`Self::force_slot_ofs`] (`emit_force_arm`); zero when the
+    /// `value_slots` includes frame[0]. `force_slots` is the maximum count of
+    /// force words any `GUARD_NOT_FORCED` / `GUARD_NOT_FORCED_2` writes
+    /// through [`Self::force_slot_ofs`] ([`frame_force_slots`]); zero when the
     /// trace has none. Residual calls use the module-static scratch, so this
     /// object does not reserve a call area. A later bridge that needs more
     /// slots keeps these offsets and appends a tail (`extend`);
@@ -799,31 +817,6 @@ impl FrameGeometry {
             );
             self.tail_base + (3 * (slot - prefix) + 1) * SLOT_SIZE
         }
-    }
-
-    /// Byte offsets `emit_force_arm` stores to, parallel to `fail_locs`.
-    /// Live entries are [`Self::force_slot_ofs`] at compact rank; holes are
-    /// [`FORCE_LOC_HOLE`]. [`Self::force_slot_ofs`] needs a tail when
-    /// `rank >= prefix_force_slots`; a no-tail geometry keeps
-    /// `force_slot_base + rank * SLOT_SIZE` for those ranks.
-    pub fn force_locs_for(self, fail_locs: &[Option<usize>]) -> Vec<u32> {
-        let mut rank = 0u64;
-        fail_locs
-            .iter()
-            .map(|slot| {
-                if slot.is_some() {
-                    let ofs = if rank < self.prefix_force_slots as u64 || self.has_tail() {
-                        self.force_slot_ofs(rank) as u32
-                    } else {
-                        (self.force_slot_base + rank * SLOT_SIZE) as u32
-                    };
-                    rank += 1;
-                    ofs
-                } else {
-                    FORCE_LOC_HOLE
-                }
-            })
-            .collect()
     }
 
     /// Byte offset of the first tail force word. Zero when [`Self::has_tail`]
@@ -1949,9 +1942,9 @@ impl RefHomes {
         // arriving later is what reads them; x86 keeps that guard's gcmap as
         // `finish_gcmap` for the same reason.  Ordinary liveness stops at the
         // guard — nothing consumes them after it — so a Ref that crosses no
-        // collecting call would take no home and `emit_force_arm` would publish
-        // its raw pointer into the untraced exit slots.  Give every one of them
-        // a traced home to name instead.
+        // collecting call would take no home, and its raw pointer would have
+        // to go into the untraced force words.  Give every one of them a
+        // traced home for `ForceLoc::Home` to name instead.
         for op in ops
             .iter()
             .filter(|op| matches!(op.opcode, OpCode::GuardNotForced | OpCode::GuardNotForced2))
@@ -2171,6 +2164,8 @@ struct InlinedRegionSpan {
     ops_start: usize,
     /// See [`InlinedBridge::param_dispatch`].
     param_dispatch: bool,
+    /// See [`InlinedBridge::gc_table_base`].
+    gc_table_base: u32,
     inputarg_ids: Vec<u32>,
 }
 
@@ -2188,6 +2183,7 @@ impl InlinedRegionSpan {
                 let span = Self {
                     ops_start: start,
                     param_dispatch: bridge.param_dispatch,
+                    gc_table_base: bridge.gc_table_base,
                     inputarg_ids: bridge.inputargs.iter().map(|ia| ia.index).collect(),
                 };
                 start += bridge.ops.len();
@@ -2204,6 +2200,15 @@ impl InlinedRegionSpan {
             .rev()
             .find(|span| span.ops_start <= op_idx)
             .map_or(owner, |span| span.param_dispatch)
+    }
+
+    /// Base of the GC table the operation at `op_idx` was compiled against.
+    fn gc_table_base_at(spans: &[Self], owner: u32, op_idx: usize) -> u32 {
+        spans
+            .iter()
+            .rev()
+            .find(|span| span.ops_start <= op_idx)
+            .map_or(owner, |span| span.gc_table_base)
     }
 }
 
@@ -3050,14 +3055,77 @@ pub fn frame_value_slots(inputargs: &[InputArgRc], ops: &[Op]) -> usize {
     normal_frame_value_slots(inputargs, ops) + LabelResumeData::collect(inputargs, ops).scalar_slots
 }
 
-/// Live fail-arg count `emit_force_arm` writes through [`FrameGeometry::force_slot_ofs`].
-/// Zero when the trace has no `GUARD_NOT_FORCED` / `GUARD_NOT_FORCED_2`.
+/// Whether a fail argument can need a force word ([`ForceLoc::Word`]). A Ref
+/// box is read out of its home and a null out of nothing.
+fn may_need_force_word(arg: OpRef) -> bool {
+    if arg.is_none() {
+        return false;
+    }
+    if arg.is_constant() {
+        return !arg.as_const_ptr().is_some_and(|g| g.is_null());
+    }
+    arg.ty() != Some(Type::Ref)
+}
+
+/// Most force words one guard of the trace stores through
+/// [`FrameGeometry::force_slot_ofs`]. Zero when the trace has no
+/// `GUARD_NOT_FORCED` / `GUARD_NOT_FORCED_2`.
 pub fn frame_force_slots(_inputargs: &[InputArgRc], ops: &[Op]) -> usize {
     ops.iter()
         .filter(|op| matches!(op.opcode, OpCode::GuardNotForced | OpCode::GuardNotForced2))
-        .map(|op| live_exit_fail_args(op).len())
+        .map(|op| {
+            live_exit_fail_args(op)
+                .into_iter()
+                .filter(|&arg| may_need_force_word(arg))
+                .count()
+        })
         .max()
         .unwrap_or(0)
+}
+
+/// [`ForceLoc`] of each logical fail argument of `guard_op`. `undefined` is the
+/// result of the call the guard brackets.
+fn force_locs(
+    guard_op: &Op,
+    undefined: Option<u32>,
+    ref_homes: &RefHomes,
+    frame: FrameGeometry,
+    const_tables: &ConstPtrTables,
+    const_table_base: u32,
+) -> Vec<ForceLoc> {
+    let args = exit_fail_args(guard_op);
+    let live = live_fail_arg_mask(guard_op.getdescr().as_ref(), args.len());
+    let mut words = 0;
+    args.into_iter()
+        .zip(live)
+        .map(|(arg, live)| {
+            // Inline-Const failargs have no `raw()` index (`ConstPtr` panics).
+            if !live
+                || arg.is_none()
+                || (!arg.is_constant() && undefined == Some(arg.raw()))
+                || arg.as_const_ptr().is_some_and(|g| g.is_null())
+            {
+                return ForceLoc::Zero;
+            }
+            if let Some(home) = ref_homes.home(arg) {
+                return ForceLoc::Home(frame.home_ofs(home as u64) as u32);
+            }
+            if let Some(g) = arg.as_const_ptr()
+                && let Some((base, index)) = const_tables.slot(const_table_base, g.0)
+            {
+                return ForceLoc::GcTable(
+                    base + index * std::mem::size_of::<majit_ir::GcRef>() as u32,
+                );
+            }
+            assert!(
+                may_need_force_word(arg),
+                "a Ref fail argument of a force guard has a home: {arg:?}"
+            );
+            let word = ForceLoc::Word(frame.force_slot_ofs(words) as u32);
+            words += 1;
+            word
+        })
+        .collect()
 }
 
 /// `CondCallGcWb` / `CondCallGcWbArray` are the rewriter's already-decided
@@ -4076,13 +4144,11 @@ pub struct GuardExit {
     pub fail_arg_refs: Vec<OpRef>,
     pub fail_arg_types: Vec<Type>,
     pub is_finish: bool,
-    /// Signed-item indices of the Ref homes kept alive by
-    /// GUARD_NOT_FORCED(_2).  This is the wasm equivalent of the guard token's
-    /// compile-time `gcmap` which `store_force_descr` saves as
-    /// `assembler._finish_gcmap`; it must not be reconstructed from runtime
-    /// fail-argument words after FINISH.
-    pub force_ref_home_indices: Vec<u32>,
-    /// `GUARD_NOT_FORCED_2`: this guard's homes are `assembler._finish_gcmap`.
+    /// GUARD_NOT_FORCED(_2): where `force` reads each logical fail argument.
+    /// Empty for any other exit.
+    pub force_locs: Vec<ForceLoc>,
+    /// `GUARD_NOT_FORCED_2`: the homes in `force_locs` are the gcmap
+    /// `store_force_descr` saves as `assembler._finish_gcmap`.
     pub publishes_finish_gcmap: bool,
     /// Compile-time map the exit stores in `jf_gcmap`. `0` stores a null map.
     pub exit_gcmap_ptr: usize,
@@ -4852,7 +4918,7 @@ fn collect_guards_and_vars(inputargs: &[InputArgRc], ops: &[Op]) -> (Vec<GuardEx
                 fail_arg_refs: fail_args,
                 fail_arg_types,
                 is_finish: op.opcode == OpCode::Finish,
-                force_ref_home_indices: Vec::new(),
+                force_locs: Vec::new(),
                 publishes_finish_gcmap: false,
                 exit_gcmap_ptr: 0,
                 counter_value_spill,
@@ -6222,34 +6288,42 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         &region_spans,
     );
     let num_ref_homes = ref_homes.len();
-    // x86 `store_force_descr` keeps the guard token's already-computed gcmap
-    // as `_finish_gcmap`.  Record the same static locations now that RefHomes
-    // has assigned them.  Runtime values are deliberately not inspected:
-    // constants and GcRefs are values, not tagged frame coordinates.
+    let mut const_tables = ConstPtrTables {
+        entries: Vec::new(),
+    };
+    const_tables.push(*gc_table_base, gc_const_keys);
+    for bridge in emitted_bridges {
+        const_tables.push(bridge.gc_table_base, &bridge.gc_const_keys);
+    }
+    // x86 `store_force_descr` / `store_info_on_descr`: the locations are static
+    // once RefHomes has assigned the homes.
     let sign = std::mem::size_of::<isize>();
-    for (guard, op) in guards.iter_mut().zip(
+    for (guard, (op_idx, op)) in guards.iter_mut().zip(
         analysis_ops
             .iter()
-            .filter(|op| op.opcode.is_guard() || op.opcode == OpCode::Finish),
+            .enumerate()
+            .filter(|(_, op)| op.opcode.is_guard() || op.opcode == OpCode::Finish),
     ) {
         if !matches!(op.opcode, OpCode::GuardNotForced | OpCode::GuardNotForced2) {
             continue;
         }
         guard.publishes_finish_gcmap = op.opcode == OpCode::GuardNotForced2;
-        let live = live_fail_arg_extent(guard.meta_descr.as_ref(), guard.fail_arg_refs.len());
-        for (&arg, &tp) in guard
-            .fail_arg_refs
-            .iter()
-            .zip(&guard.fail_arg_types)
-            .take(live)
-        {
-            if tp == Type::Ref
-                && let Some(home) = ref_homes.home(arg)
-            {
-                let offset = frame.home_ofs(home as u64) as usize;
-                guard.force_ref_home_indices.push((offset / sign) as u32);
-            }
-        }
+        // Everything a GUARD_NOT_FORCED names is defined before the call it
+        // brackets, except the call's own result. A void call has no result;
+        // `pos().raw()` is `_count` and must not blank a failarg whose `_index`
+        // equals that count.
+        let undefined = (op.opcode == OpCode::GuardNotForced && op_idx > 0)
+            .then(|| &analysis_ops[op_idx - 1])
+            .filter(|call| call_publishes_force_descr(call.opcode))
+            .and_then(result_value_raw);
+        guard.force_locs = force_locs(
+            op,
+            undefined,
+            &ref_homes,
+            *frame,
+            &const_tables,
+            InlinedRegionSpan::gc_table_base_at(&region_spans, *gc_table_base, op_idx),
+        );
     }
     // `generate_quick_failure` stores `guardtok.gcmap` into `jf_gcmap` and
     // the descr into `jf_descr` before the recovery stub returns. A FINISH
@@ -6275,7 +6349,14 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             }
         }
         if guard.publishes_finish_gcmap {
-            pending_finish.clone_from(&guard.force_ref_home_indices);
+            pending_finish = guard
+                .force_locs
+                .iter()
+                .filter_map(|loc| match loc {
+                    ForceLoc::Home(ofs) => Some(ofs / sign as u32),
+                    _ => None,
+                })
+                .collect();
         }
         guard.exit_gcmap_ptr = if guard.is_finish && indices == [FINISH_RESULT_ITEM] {
             GCMAP_FOR_FINISH.as_ptr() as usize
@@ -6664,13 +6745,14 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         &label_resume,
         *bridge_cells_base,
         &cell_addrs,
+        &guards,
         bridge_dispatch,
         *bridge_entry_arity,
         *bridge_param_dispatch,
         has_frame_guards,
         *invalidated_flag_addr,
         *gc_table_base,
-        gc_const_keys,
+        &const_tables,
         &gc_table_bases,
         *fail_index_base,
         *external_jump_slot,
@@ -7299,13 +7381,14 @@ fn build_function(
     label_resume: &LabelResumeData,
     cells_base: u32,
     cell_addrs: &[u32],
+    guard_exits: &[GuardExit],
     bridge_dispatch: bool,
     bridge_entry_arity: Option<usize>,
     bridge_param_dispatch: bool,
     has_frame_guards: bool,
     invalidated_flag_addr: u32,
     gc_table_base: u32,
-    gc_const_keys: &[usize],
+    const_tables: &ConstPtrTables,
     gc_table_bases: &IndexMap<u32, u32>,
     fail_index_base: u32,
     external_jump_slot: u32,
@@ -7531,13 +7614,6 @@ fn build_function(
     // arg, so the guard must rematerialize the load — cranelift
     // `resolve_failarg_opref` / `GC_TABLE_VAR_INDEX`.
     let gc_table_slots = gc_table_failarg_slots(ops, gc_table_base, gc_table_bases);
-    let mut const_tables = ConstPtrTables {
-        entries: Vec::new(),
-    };
-    const_tables.push(gc_table_base, gc_const_keys);
-    for bridge in inlined_bridges {
-        const_tables.push(bridge.gc_table_base, &bridge.gc_const_keys);
-    }
     let inline_guards: Vec<InlineGuard<'_>> = inlined_bridges
         .iter()
         .enumerate()
@@ -7560,6 +7636,7 @@ fn build_function(
     let guard_dispatch = BridgeDispatch {
         cells_base,
         cell_addrs,
+        guard_exits,
         fail_index_base,
         bridge_slot_local,
         enabled: bridge_dispatch,
@@ -7576,7 +7653,7 @@ fn build_function(
         spill_helpers: spill_helper_indices,
         exit_table_base: ca.exit_table_base,
         gc_table_slots: &gc_table_slots,
-        const_tables: &const_tables,
+        const_tables,
         const_table_base: gc_table_base,
         attached: ca.attached,
         guard_exit: guard_exit_outline,
@@ -7892,17 +7969,6 @@ fn build_function(
             Vec::new()
         };
 
-    let mut table_base_by_op = vec![gc_table_base; ops.len()];
-    if !inlined_bridges.is_empty() {
-        let mut start = bridge_start;
-        for bridge in inlined_bridges {
-            for slot in &mut table_base_by_op[start..start + bridge.ops.len()] {
-                *slot = bridge.gc_table_base;
-            }
-            start += bridge.ops.len();
-        }
-    }
-
     for (op_idx, op) in ops.iter().enumerate() {
         if skip_nursery_tid_store_at == Some(op_idx) {
             skip_nursery_tid_store_at = None;
@@ -8074,7 +8140,11 @@ fn build_function(
                 bridge_param_dispatch,
                 op_idx,
             ),
-            const_table_base: table_base_by_op[op_idx],
+            const_table_base: InlinedRegionSpan::gc_table_base_at(
+                &region_spans,
+                gc_table_base,
+                op_idx,
+            ),
             ..guard_dispatch
         };
         // The guard whose condition the previous op already pushed and tested.
@@ -8680,24 +8750,12 @@ fn build_function(
                 // to test, it is what `store_token_in_vable` emits before a
                 // FINISH so a force arriving while the virtualizable is still
                 // armed can still rebuild a deadframe. Arm, do not test.
-                // `emit_force_arm` publishes home offsets, not contents;
-                // store the failarg homes first so `decoded_force_word` /
-                // `_finish_gcmap` read the current pointers.
+                // `ForceLoc::Home` names a home, not its contents; store the
+                // failarg homes first so `force_arg_word` / `_finish_gcmap`
+                // read the current pointers.
                 let homes = live_failarg_homes(op, ref_homes);
                 emit_store_site_homes(&mut sink, value_types, &homes, None, frame);
-                emit_force_arm(
-                    &mut sink,
-                    value_types,
-                    ref_homes,
-                    frame,
-                    op,
-                    exit_index(op, guard_idx, guard_dispatch.attached),
-                    None,
-                    guard_dispatch.const_tables,
-                    guard_dispatch.const_table_base,
-                    guard_dispatch.exit_table_base,
-                    guard_idx.wrapping_sub(guard_dispatch.fail_index_base),
-                );
+                emit_force_arm(&mut sink, value_types, op, guard_idx, guard_dispatch);
                 guard_idx += 1;
             }
             OpCode::GuardNoException => {
@@ -11022,8 +11080,6 @@ fn build_function(
                 emit_force_bracket_before_call(
                     &mut sink,
                     value_types,
-                    ref_homes,
-                    frame,
                     ops,
                     op_idx,
                     guard_idx,
@@ -11392,8 +11448,6 @@ fn build_function(
                 emit_force_bracket_before_call(
                     &mut sink,
                     value_types,
-                    ref_homes,
-                    frame,
                     ops,
                     op_idx,
                     guard_idx,
@@ -12770,6 +12824,8 @@ struct BridgeDispatch<'a> {
     /// Per-guard cell addresses, indexed by `guard_idx - fail_index_base`.
     /// A zero entry falls back to `cells_base + index * 4`.
     cell_addrs: &'a [u32],
+    /// The module's exits, indexed like `cell_addrs`.
+    guard_exits: &'a [GuardExit],
     fail_index_base: u32,
     bridge_slot_local: u32,
     enabled: bool,
@@ -13285,8 +13341,6 @@ fn call_publishes_force_descr(opcode: OpCode) -> bool {
 fn emit_force_bracket_before_call(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    ref_homes: &RefHomes,
-    frame: FrameGeometry,
     ops: &[Op],
     op_idx: usize,
     guard_idx: u32,
@@ -13304,96 +13358,35 @@ fn emit_force_bracket_before_call(
     ) {
         return;
     }
-    // Everything the guard names is defined by an op at or before the call --
-    // except the call's own result, whose local still holds the PREVIOUS
-    // iteration's value here. A void call has no result; `pos().raw()` is
-    // `_count` and must not blank a failarg whose `_index` equals that count.
-    emit_force_arm(
-        sink,
-        value_types,
-        ref_homes,
-        frame,
-        next_op,
-        exit_index(next_op, guard_idx, dispatch.attached),
-        result_value_raw(&ops[op_idx]),
-        dispatch.const_tables,
-        dispatch.const_table_base,
-        dispatch.exit_table_base,
-        guard_idx.wrapping_sub(dispatch.fail_index_base),
-    );
+    emit_force_arm(sink, value_types, next_op, guard_idx, dispatch);
 }
 
 /// x86 `store_force_descr` / `_store_force_index`: publish where a force that
-/// lands while this frame is still reachable reads its state from — upstream
-/// writes the guard's descr into `jf_force_descr` and its fail arguments into
-/// the frame. Publish the same coordinate here: the guard's exit index plus
-/// one in `jf_force_descr`, and its fail arguments in force-only locations.
+/// lands while this frame is still reachable reads its state from — the guard's
+/// descr in `jf_force_descr`. The descr's [`ForceLoc`]s say where each fail
+/// argument is; only the ones with no location of their own are stored here.
 /// This is written unconditionally, not on a failure branch, because the reader
 /// runs while the bracketed call is still on the stack.
-///
-/// A Ref argument is published as its **home slot offset**, tagged
-/// `offset * 2 + 1`, rather than as its value. The force slots are not in
-/// `build_home_gcmap`'s traced set — that set is type-precise, and blanket
-/// marking a slot that holds a scalar would offer the collector an integer to
-/// mistake for a nursery address — so a Ref value copied here would not be
-/// forwarded by a collection the bracketed call performs, and
-/// `dead_frame_from_forced_frame` would read a from-space address. The home
-/// slot IS traced and holds the same value, so naming it survives the
-/// collection. Ref pointers are 8-aligned, which is what makes the low tag bit
-/// free to tell an offset from a value.
-///
-/// A non-null `ConstPtr` has no home, and its compile-time address goes stale
-/// when the bracketed call collects. Its GC-table slot is published as
-/// `slot_addr | 3` (a homed Ref has bit 1 clear, because home offsets are
-/// 8-aligned), and the reader loads the forwarded entry. The guard descr of an
-/// armed frame keeps the CompiledLoopToken, and with it the table.
-/// `undefined` and a null constant publish 0.
-#[allow(clippy::too_many_arguments)]
 fn emit_force_arm(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    ref_homes: &RefHomes,
-    frame: FrameGeometry,
     guard_op: &Op,
-    exit_idx: u32,
-    undefined: Option<u32>,
-    const_tables: &ConstPtrTables,
-    const_table_base: u32,
-    exit_table_base: u32,
-    exit_local: u32,
+    guard_idx: u32,
+    dispatch: BridgeDispatch<'_>,
 ) {
-    // `counter_value_spill` answers `None` for anything but a GUARD_VALUE, so
-    // the counter slot has nothing to contribute to a force bracket.
-    //
-    // The force reader follows the same per-descriptor locations as normal
-    // deopt; logical holes must not consume physical force slots either.
-    let force_args = live_exit_fail_args(guard_op);
-    for (i, &arg_ref) in force_args.iter().enumerate() {
-        sink.local_get(0);
-        // Inline-Const failargs have no `raw()` index (`ConstPtr` panics).
-        if !arg_ref.is_constant() && undefined == Some(arg_ref.raw()) {
-            sink.i64_const(0);
-        } else if let Some(home) = ref_homes.home(arg_ref) {
-            let ofs = frame.home_ofs(home as u64);
-            sink.i64_const((ofs as i64) * 2 + 1);
-        } else if let Some(g) = arg_ref.as_const_ptr() {
-            if g.is_null() {
-                sink.i64_const(0);
-            } else if let Some((base, index)) = const_tables.slot(const_table_base, g.0) {
-                let addr = i64::from(base)
-                    + i64::from(index) * std::mem::size_of::<majit_ir::GcRef>() as i64;
-                sink.i64_const(addr | 3);
-            } else {
-                emit_resolve(sink, value_types, arg_ref);
-            }
-        } else {
-            emit_resolve(sink, value_types, arg_ref);
+    let exit_local = guard_idx.wrapping_sub(dispatch.fail_index_base) as usize;
+    let locs = &dispatch.guard_exits[exit_local].force_locs;
+    for (arg, loc) in exit_fail_args(guard_op).into_iter().zip(locs) {
+        if let ForceLoc::Word(ofs) = *loc {
+            sink.local_get(0);
+            emit_resolve(sink, value_types, arg);
+            sink.i64_store(mem64(ofs as u64));
         }
-        sink.i64_store(mem64(frame.force_slot_ofs(i as u64)));
     }
-    // x86 `store_force_descr`: the guard's descr cell, separate from `jf_descr`.
-    // Zero remains the unarmed sentinel. `force` copies this word into `jf_descr`.
-    if exit_table_base == 0 {
+    // The guard's descr cell, separate from `jf_descr`. Zero remains the
+    // unarmed sentinel. `force` copies this word into `jf_descr`.
+    if dispatch.exit_table_base == 0 {
+        let exit_idx = exit_index(guard_op, guard_idx, dispatch.attached);
         sink.local_get(0);
         sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
         sink.i32_sub();
@@ -13406,12 +13399,11 @@ fn emit_force_arm(
         sink.i64_const(exit_idx as i64);
         sink.i64_store(mem64(0));
     } else {
-        let _ = exit_idx;
         emit_store_loaded_header(
             sink,
             majit_backend::jitframe::JF_FORCE_DESCR_OFS as u64,
-            exit_table_base,
-            exit_local as usize,
+            dispatch.exit_table_base,
+            exit_local,
             0,
         );
     }
@@ -15043,6 +15035,7 @@ mod tests {
         );
         let regions = [InlinedRegionSpan {
             param_dispatch: false,
+            gc_table_base: 0,
             ops_start: 1,
             inputarg_ids: vec![0],
         }];
@@ -15462,6 +15455,7 @@ mod tests {
         let region = InlinedRegionSpan {
             ops_start: 3,
             param_dispatch: false,
+            gc_table_base: 0,
             inputarg_ids: Vec::new(),
         };
         let liveness = HomeLiveness::collect_with_regions(&[], &ops, &[region]);
@@ -15774,6 +15768,7 @@ mod tests {
         let dispatch = BridgeDispatch {
             cells_base: 0,
             cell_addrs: &[],
+            guard_exits: &[],
             fail_index_base: 0,
             bridge_slot_local: 0,
             enabled: false,

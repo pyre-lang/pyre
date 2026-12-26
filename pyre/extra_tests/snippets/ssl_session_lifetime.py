@@ -54,4 +54,148 @@ for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
     gc.collect()
     assert context_ref() is None
 
+
+def raised(function, *args):
+    try:
+        function(*args)
+    except Exception as error:
+        return type(error), str(error)
+    raise AssertionError("no exception")
+
+
+def contexts():
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.check_hostname = False
+    client.verify_mode = ssl.CERT_NONE
+    client.maximum_version = ssl.TLSVersion.TLSv1_2
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(CERT)
+    return client, server
+
+
+def connections(client_context, server_context, client_owner=None):
+    bios = [ssl.MemoryBIO() for _ in range(4)]
+    client = client_context._wrap_bio(
+        bios[0], bios[1], False, "localhost", owner=client_owner
+    )
+    server = server_context._wrap_bio(bios[2], bios[3], True, None)
+    return client, server, bios
+
+
+def handshake(client, server, bios):
+    done = [False, False]
+    for _ in range(32):
+        for index, connection in enumerate((client, server)):
+            try:
+                connection.do_handshake()
+                done[index] = True
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                pass
+        for output, target in ((bios[1], bios[2]), (bios[3], bios[0])):
+            data = output.read()
+            if data:
+                target.write(data)
+        if all(done):
+            return
+    raise AssertionError("handshake stalled")
+
+
+class Owner:
+    pass
+
+
+def set_owner(connection, value):
+    connection.owner = value
+
+
+def set_context(connection, value):
+    connection.context = value
+
+
+def set_session(connection, value):
+    connection.session = value
+
+
+client_context, server_context = contexts()
+client, server, bios = connections(client_context, server_context)
+assert client.owner is None
+owner = Owner()
+client.owner = owner
+assert client.owner is owner
+del owner
+gc.collect()
+assert client.owner is None
+owner = Owner()
+for value, name in ((3, "int"), (None, "NoneType")):
+    client.owner = owner
+    assert raised(set_owner, client, value) == (
+        TypeError, f"cannot create weak reference to '{name}' object")
+    assert client.owner is None
+del owner
+
+
+def wrap_bio(context, server_side, **kwargs):
+    bios = [ssl.MemoryBIO() for _ in range(2)]
+    return context._wrap_bio(*bios, server_side, None, **kwargs)
+
+
+# Construction assigns the owner and then the session through the setters.
+assert wrap_bio(client_context, False, owner=None, session=None).owner is None
+for kwargs in ({"owner": 3}, {"owner": 3, "session": 3}):
+    assert raised(lambda: wrap_bio(client_context, False, **kwargs)) == (
+        TypeError, "cannot create weak reference to 'int' object")
+assert raised(lambda: wrap_bio(client_context, False, session=3)) == (
+    TypeError, "Value is not a SSLSession.")
+error, _ = raised(lambda: wrap_bio(server_context, False, session=3))
+assert error is ssl.SSLError
+for value in (3, None):
+    assert raised(set_context, client, value) == (
+        TypeError, "The value must be a SSLContext")
+    assert raised(set_session, client, value) == (
+        TypeError, "Value is not a SSLSession.")
+
+# Both contexts hand the callback the connection's owner, or the connection
+# itself when nothing owns it.
+seen = []
+client_context._msg_callback = lambda connection, *_: seen.append(connection)
+server_context.sni_callback = lambda connection, *_: seen.append(connection)
+client, server, bios = connections(client_context, server_context)
+handshake(client, server, bios)
+assert client in seen and server in seen
+assert all(connection in (client, server) for connection in seen)
+session = client.session
+assert raised(set_session, client, session) == (
+    ValueError, "Cannot set session after handshake.")
+
+seen.clear()
+client, server, bios = connections(client_context, server_context)
+owner, server_owner = Owner(), Owner()
+client.owner, server.owner = owner, server_owner
+client.session = session
+handshake(client, server, bios)
+assert owner in seen and server_owner in seen
+assert all(connection in (owner, server_owner) for connection in seen)
+assert client.session_reused
+
+other, _, _ = connections(*contexts())
+assert raised(set_session, other, session) == (
+    ValueError, "Session refers to a different SSLContext.")
+client_context._msg_callback = None
+
+# The context check comes first, so the server connection shares the context.
+both = ssl.SSLContext(ssl.PROTOCOL_TLS)
+both.check_hostname = False
+both.verify_mode = ssl.CERT_NONE
+both.maximum_version = ssl.TLSVersion.TLSv1_2
+both.load_cert_chain(CERT)
+client, server, bios = connections(both, both)
+handshake(client, server, bios)
+_, server, _ = connections(both, both)
+for assign in (
+    lambda: set_session(server, client.session),
+    lambda: wrap_bio(both, True, session=client.session),
+):
+    assert raised(assign) == (
+        ValueError, "Cannot set session for server-side SSLSocket.")
+
 print("OK")

@@ -549,6 +549,15 @@ impl FunDecl {
         })
     }
 
+    /// Replace the body text, forgetting what was derived from the old one.
+    pub(crate) fn replace_body(&mut self, body: crate::RawBody) {
+        self.body = Some(body);
+        self.has_unstructured_body.take();
+        self.first_arg_local_name.take();
+        self.splices_promoted.take();
+        self.release_unstructured_shared();
+    }
+
     /// [`FunDecl::unstructured`], parsed on first query and shared until
     /// [`FunDecl::release_unstructured_shared`]. For readers that do not modify the body.
     pub fn unstructured_shared(&self) -> Option<Arc<Unstructured>> {
@@ -3856,6 +3865,56 @@ pub(crate) fn attach_promoted_inits(
     }
 }
 
+/// Read again the promoted initializers whose function is in `rewritten`,
+/// after [`attach_promoted_inits`] recorded their previous bodies.
+pub(crate) fn refresh_promoted_inits(
+    file: &mut crate::schema::LlbcFile,
+    dedup_const: &[(u64, crate::DedupBody)],
+    rewritten: &[u64],
+) {
+    let stale: Vec<usize> = file
+        .translated
+        .global_decls
+        .iter()
+        .flatten()
+        .filter(|gd| gd.init_fun_id().is_some_and(|id| rewritten.contains(&id)))
+        .map(|gd| gd.def_id as usize)
+        .collect();
+    let Some(table) = file
+        .translated
+        .fun_decls
+        .iter()
+        .flatten()
+        .find_map(|fd| fd.promoted_inits.clone())
+        .filter(|table| {
+            stale
+                .iter()
+                .any(|&at| table.get(at).is_some_and(Option::is_some))
+        })
+    else {
+        return;
+    };
+    // An initializer is recorded as it reads before any splice.
+    for fd in file.translated.fun_decls.iter_mut().flatten() {
+        fd.promoted_inits = None;
+        fd.splices_promoted.take();
+    }
+    let mut table = Arc::into_inner(table).expect("every declaration dropped its table");
+    for at in stale {
+        if let Some(entry) = table.get_mut(at)
+            && entry.is_some()
+            && let Some(gd) = file.translated.global_decls[at].as_ref()
+        {
+            *entry = promoted_init_from_global(file, gd, dedup_const);
+        }
+    }
+    let table = Arc::new(table);
+    for fd in file.translated.fun_decls.iter_mut().flatten() {
+        fd.promoted_inits = Some(Arc::clone(&table));
+        fd.splices_promoted.take();
+    }
+}
+
 fn collect_checked_binop_calls(file: &crate::schema::LlbcFile) -> Arc<[(u64, &'static str)]> {
     const INTRINSICS: [(&str, &'static str); 3] = [
         ("core::intrinsics::add_with_overflow", "AddChecked"),
@@ -6388,6 +6447,155 @@ mod tests {
                 .and_then(|layout| layout.struct_field_offset(4)),
             Some(40)
         );
+    }
+
+    /// A host artefact whose promoted `_0 = const 8` initializer (function 1)
+    /// is read by function 0, and whose function 2 switches on 17 and 8, with
+    /// a wasm32 sidecar whose rows are `literals`.
+    fn attach_target_literals(literals: Value) -> crate::Llbc {
+        let span = serde_json::json!({"Deduplicated": 0});
+        let usize_ty = serde_json::json!({"Deduplicated": 1});
+        let int = |n: u32| serde_json::json!([usize_kind(n), usize_ty]);
+        let assign = |local: u64, rvalue: Value| {
+            serde_json::json!({"span": span, "kind": {"Assign": [
+                {"kind": {"Local": local}, "ty": usize_ty}, rvalue
+            ]}})
+        };
+        let fun = |def_id: u64, statements: Value, terminator: Value| {
+            serde_json::json!({
+                "def_id": def_id,
+                "item_meta": {
+                    "name": [{"Ident": [format!("f{def_id}"), 0]}],
+                    "span": span,
+                    "source_text": null,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                    "is_local": true
+                },
+                "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty},
+                "body": {"Unstructured": {
+                    "span": span,
+                    "locals": {"arg_count": 0, "locals": [
+                        {"index": 0, "name": null, "span": span, "ty": usize_ty}
+                    ]},
+                    "body": [{
+                        "statements": statements,
+                        "terminator": {"span": span, "kind": terminator},
+                        "kind": "Regular"
+                    }]
+                }}
+            })
+        };
+        let read = serde_json::json!({"Use": [{"Copy": [{
+            "kind": {"Global": {"generics": null, "id": 0}}, "ty": usize_ty
+        }, null]}, null]});
+        let host = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [
+                    fun(0, serde_json::json!([assign(0, read)]), serde_json::json!("Return")),
+                    fun(
+                        1,
+                        serde_json::json!([assign(
+                            0,
+                            serde_json::json!({"Use": [{"Const": {"Value": [5, int(8)]}}, null]})
+                        )]),
+                        serde_json::json!("Return")
+                    ),
+                    fun(2, serde_json::json!([]), serde_json::json!({"Switch": {
+                        "data": {
+                            "scrutinee": {"Value": {"Copy": [{
+                                "kind": {"Local": 0}, "ty": usize_ty
+                            }, null]}},
+                            "branches": [
+                                [{"Value": [6, int(17)]}, 0],
+                                [{"Deduplicated": 5}, 0]
+                            ],
+                            "fallback": 0
+                        },
+                        "branches": [0]
+                    }}))
+                ],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [{"Builtin": ["PromotedConst", 0]}],
+                        "span": span,
+                        "source_text": null,
+                        "attr_info": {
+                            "attributes": [], "inline": null, "rename": null, "public": true
+                        },
+                        "is_local": true
+                    },
+                    "global_kind": "AnonConst",
+                    "value": [{"Call": [{"kind": {"Fun": 1}}]}]
+                }]
+            }
+        });
+        let sidecar = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [],
+                "target_integer_literals": literals
+            }
+        });
+        let load = |doc: Value| {
+            crate::Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses")
+        };
+        let mut host = load(host);
+        host.attach_layout_sidecar(load(sidecar));
+        host
+    }
+
+    fn usize_kind(n: u32) -> Value {
+        serde_json::json!({"Integer": {"Unsigned": ["Usize", n.to_string()]}})
+    }
+
+    const PROMOTED_LITERAL: &str = "/Unstructured/body/0/statements/0/kind/Assign/1/Use/0/Const";
+    const FIRST_ARM: &str = "/Unstructured/body/0/terminator/kind/Switch/data/branches/0/0";
+    const SECOND_ARM: &str = "/Unstructured/body/0/terminator/kind/Switch/data/branches/1/0";
+
+    #[test]
+    fn sidecar_integer_literals_replace_the_host_values() {
+        let llbc = attach_target_literals(serde_json::json!([
+            [1, [[PROMOTED_LITERAL, usize_kind(8), usize_kind(4)]]],
+            [
+                2,
+                [
+                    [FIRST_ARM, usize_kind(17), usize_kind(9)],
+                    [SECOND_ARM, usize_kind(8), usize_kind(4)]
+                ]
+            ]
+        ]));
+        let kind_at = |fun: u64, path: &str| {
+            let body = llbc.fn_by_id(fun).unwrap().body.as_ref().unwrap();
+            let body: Value = serde_json::from_str(&body.get()).unwrap();
+            llbc.const_expr_kind(body.pointer(path).unwrap()).unwrap()
+        };
+        assert_eq!(kind_at(1, PROMOTED_LITERAL), usize_kind(4));
+        assert_eq!(kind_at(2, FIRST_ARM), usize_kind(9));
+        assert_eq!(kind_at(2, SECOND_ARM), usize_kind(4));
+
+        // The splice of the promoted initializer into its reader follows.
+        let reader = llbc.fn_by_id(0).unwrap().unstructured().unwrap();
+        let assigned = reader.body()[0]
+            .statements
+            .iter()
+            .find_map(|st| st.kind_value().pointer("/Assign/1/Use/0/Const"))
+            .expect("the promoted read is spliced");
+        assert_eq!(llbc.const_expr_kind(assigned), Some(usize_kind(4)));
+    }
+
+    #[test]
+    #[should_panic(expected = "holds another literal")]
+    fn sidecar_integer_literals_reject_another_host_artefact() {
+        attach_target_literals(serde_json::json!([[
+            1,
+            [[PROMOTED_LITERAL, usize_kind(16), usize_kind(8)]]
+        ]]));
     }
 
     /// Host and sidecar number TypeDecls independently. A unique

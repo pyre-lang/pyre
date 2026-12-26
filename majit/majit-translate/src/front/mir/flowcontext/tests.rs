@@ -10167,6 +10167,42 @@ fn cellfamily_set_ever_mutated_writes_the_cell_field() {
     );
 }
 
+/// `W_SSLSocket::set_owner` stores GC references with `Cell::set`, the first
+/// one as `self.owner.set(w_none())`: the call that makes the argument ends
+/// the block that borrows the cell. Each store is `setfield` of `owner` on the
+/// socket, never of the word that `owner` holds.
+#[test]
+fn cell_set_of_a_call_result_writes_the_cell_field() {
+    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
+        return;
+    };
+    let graph = crate::front::mir::lower_function(
+        llbc,
+        "pyre_module::module::_ssl::ssl_socket_methods::<Impl>::set_owner",
+    )
+    .expect("lower W_SSLSocket::set_owner");
+    let written: Vec<&str> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. }
+                if matches!(field.name.as_str(), "owner" | "value") =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        written,
+        ["owner", "owner"],
+        "Cell::set must setfield owner\n{}",
+        graph.dump()
+    );
+}
+
 /// `descroperation::add` / `::sub` of two `PyObjectRef` is Python add
 /// (`annotator/binaryop.py`), not `lltype.direct_ptradd`
 /// (`rbuiltin.py` `rtype_direct_ptradd`). The callee is not the core

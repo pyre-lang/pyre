@@ -7736,7 +7736,7 @@ fn layout_sidecar_and_exception_carrier_skip_transparent_inner() {
             "files": []
         });
         if with_target_fun_decls {
-            translated["target_fun_decls_version"] = serde_json::json!(1);
+            translated["target_fun_decls_version"] = serde_json::json!(2);
             translated["target_fun_decls"] = serde_json::json!([]);
         }
         let file = serde_json::json!({
