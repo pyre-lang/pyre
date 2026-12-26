@@ -10,6 +10,7 @@ use pyre_object::dictmultiobject::{DictStrategy, DictStrategyMethods, StrategyKi
 use pyre_object::*;
 use rustpython_wtf8::Wtf8;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `classdict.py ClassDictStrategy`.
 ///
@@ -28,9 +29,8 @@ pub struct ClassDictStrategy {
 impl ClassDictStrategy {
     /// The process-wide space is prebuilt, and so is its strategy. An isolated
     /// space builds an ordinary collected object: its destructor drops
-    /// `space`. The address is stable, so a reference stays valid while the
-    /// instance is reachable from [`ClassDictStrategyCache::walk_roots`] or
-    /// from a dict's `dstrategy`.
+    /// `space`. The address is stable, so a reference stays valid while a
+    /// [`ClassDictStrategyRoot`] or a dict's `dstrategy` holds the instance.
     fn new(space: SpaceHandle) -> &'static Self {
         let prebuilt = matches!(space, SpaceHandle::ProcessWide);
         let instance = Self {
@@ -40,12 +40,7 @@ impl ClassDictStrategy {
         let strategy = if prebuilt {
             pyre_object::lltype::malloc_typed_immortal(instance)
         } else {
-            let strategy = pyre_object::lltype::malloc_typed_young_nonmoving(instance);
-            // `InternalSpaceCache.content` is a prebuilt-family structure and
-            // `Cache.getorbuild` publishes this young object into it with no
-            // collection point in between.
-            pyre_object::gc_roots::mark_prebuilt_roots_dirty();
-            strategy
+            pyre_object::lltype::malloc_typed_young_nonmoving(instance)
         };
         unsafe { strategy.as_ref() }.expect("ClassDictStrategy allocation failed")
     }
@@ -57,11 +52,38 @@ impl ClassDictStrategy {
     }
 }
 
+/// The reference a [`ClassDictStrategyCache`] owns: a registered root slot,
+/// released with the cache. The collector does not trace the `Arc` that
+/// carries the cache, and a handle can outlive `ObjSpace.finish`.
+struct ClassDictStrategyRoot(Option<Box<AtomicUsize>>);
+
+impl ClassDictStrategyRoot {
+    /// Registers the slot while it is empty, so `build` may collect.
+    /// `None` when no collector is installed: `build` then allocates an
+    /// object nothing reclaims.
+    fn new(
+        build: impl FnOnce() -> &'static ClassDictStrategy,
+    ) -> (Self, &'static ClassDictStrategy) {
+        let slot = Box::new(AtomicUsize::new(0));
+        let registered = unsafe { pyre_object::gc_hook::try_gc_add_root(slot.as_ptr().cast()) };
+        let strategy = build();
+        slot.store(std::ptr::from_ref(strategy) as usize, Ordering::Release);
+        (Self(registered.then_some(slot)), strategy)
+    }
+}
+
+impl Drop for ClassDictStrategyRoot {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            pyre_object::gc_hook::try_gc_remove_root(slot.as_ptr().cast());
+        }
+    }
+}
+
 /// Native `Cache.getorbuild` ownership. Dicts retain `strategy`, never this Arc.
 /// The cache owner keeps isolated spaces alive; the instance holds the
 /// construction-time weak space handle so `ObjSpace.finish` can release it.
-/// `strategy` is a root while the space publishes this cache: `finish` ends
-/// that for an isolated space, and the instance then lives as long as its dicts.
+/// `strategy` lives as long as this cache or a dict that uses it.
 #[majit_macros::jit_immutable_fields("strategy")]
 pub struct ClassDictStrategyCache {
     #[expect(
@@ -70,6 +92,8 @@ pub struct ClassDictStrategyCache {
     )]
     space: SpaceHandle,
     strategy: &'static ClassDictStrategy,
+    #[expect(dead_code, reason = "Dropping it releases `strategy`")]
+    root: ClassDictStrategyRoot,
 }
 
 #[expect(non_upper_case_globals, reason = "rclass getgcflavor marker")]
@@ -77,20 +101,15 @@ pub const _alloc_flavor_ClassDictStrategyCache: &str = "raw";
 
 impl ClassDictStrategyCache {
     pub fn new(space: SpaceHandle, owner: SpaceHandle) -> Self {
+        let (root, strategy) = ClassDictStrategyRoot::new(|| ClassDictStrategy::new(space));
         Self {
             space: owner,
-            strategy: ClassDictStrategy::new(space),
+            strategy,
+            root,
         }
     }
     pub fn strategy_ref(&self) -> &'static DictStrategy {
         self.strategy.strategy_ref()
-    }
-    /// `strategy` never moves, so the visited word is a copy.
-    pub fn walk_roots(&self, forward: &mut dyn FnMut(&mut PyObjectRef)) {
-        let strategy = std::ptr::from_ref(self.strategy) as PyObjectRef;
-        let mut slot = strategy;
-        forward(&mut slot);
-        debug_assert!(std::ptr::eq(slot, strategy));
     }
 }
 

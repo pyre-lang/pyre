@@ -18511,6 +18511,112 @@ impl CallControl {
     // shared skeleton here — that would add a third analysis framework
     // duplicating `graphanalyze.rs` over the wrong graph model.
 
+    /// `raise_analyzer_ignore_memoryerror.can_raise(op)`.
+    pub(crate) fn can_raise_op_ignoring_memoryerror(
+        &self,
+        op: &SpaceOperation,
+        cache: &mut AnalysisCache,
+    ) -> bool {
+        self.analyze_can_raise_op(
+            op,
+            &mut CallTracker::new(),
+            &mut cache.can_raise_ignore_memoryerror,
+            true,
+        )
+    }
+
+    /// `GraphAnalyzer.analyze(op, seen)` of the raise analyzer:
+    /// `analyze_simple_operation` answers `LL_OPERATIONS[op.opname].canraise`
+    /// (canraise.py), a call answers for its callee.
+    fn analyze_can_raise_op(
+        &self,
+        op: &SpaceOperation,
+        seen: &mut CallTracker,
+        analyzed: &mut AnalyzedCalls,
+        ignore_memoryerror: bool,
+    ) -> bool {
+        match &op.kind {
+            // The analyzer runs over the rtyped graph, before
+            // `jtransform.rewrite_op_jit_force_quasi_immutable`
+            // turns this Call into `OpKind::JitForceQuasiImmutable`
+            // on the cloned graph. Treat it as the llop:
+            // `LL_OPERATIONS['jit_force_quasi_immutable']` has no
+            // canraise (`lloperation.py`), so
+            // `RaiseAnalyzer.analyze_simple_operation`
+            // (`canraise.py`) answers False rather than
+            // recursing into the native method body.
+            // `rclass.py InstanceRepr.hook_setfield` is the
+            // llop's producer.
+            OpKind::Call { target, .. }
+                if crate::codewriter::jtransform::is_jit_force_quasi_immutable_target(
+                    self, target,
+                ) =>
+            {
+                false
+            }
+            // `RaiseAnalyzer.analyze_simple_operation` answers
+            // False: `LL_OPERATIONS['gc_writebarrier']` has no
+            // canraise (`lloperation.py`). The Call is the llop.
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if crate::codewriter::jtransform::is_gc_write_barrier_path(segments) => false,
+            OpKind::Call { target, .. } if crate::model::fn_const_segments(target).is_some() => {
+                // `__fn_const` is a function item (`rewrite_op_direct_call`
+                // rewrites it to `ConstFnAddr`), not an invocation.
+                false
+            }
+            // `lloperation.py` `jit_conditional_call` is `LLOp()`
+            // so `canraise=()`. `RaiseAnalyzer.analyze_simple_operation`
+            // (`canraise.py`) answers False. The Call is the
+            // interpreter-facing form `lower_graph` emits
+            // (`oopspec jit.conditional_call`); callee effects
+            // reach through the `we_are_jitted()`-false
+            // `direct_call`. Do not walk a harvested residual
+            // body (`if cond: function(*args)`).
+            OpKind::Call { target, .. } if is_jit_conditional_call_target(target) => false,
+            // `lltype.nullptr(T)` and a string literal are Constants
+            // (`rbuiltin.py rtype_const_result`), not operations.
+            kind if crate::model::is_core_ptr_null_call(kind)
+                || crate::model::is_str_const_define(kind) =>
+            {
+                false
+            }
+            // A pointer cast is an llop that this graph still spells as a
+            // call (`LL_OPERATIONS['cast_pointer'].canraise == ()`).
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if let Some(class) =
+                crate::codewriter::jtransform::model_call_llop_name(segments)
+                    .and_then(llop_raise_class) =>
+            {
+                raise_class_can_raise(class, ignore_memoryerror)
+            }
+            // An aggregate or variant constructor is `malloc` plus stores
+            // (`rclass.py InstanceRepr.new_instance`), and `malloc` is
+            // `LLOp(canmallocgc=True)`: `canraise == (MemoryError,)`.
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            } => raise_class_can_raise(RaiseClass::MemoryErrorOnly, ignore_memoryerror),
+            OpKind::Call { target, .. } => {
+                let callee_path = match self.target_to_path(target) {
+                    Some(p) => p,
+                    None => return true, // unresolvable → conservative
+                };
+                self.analyze_can_raise_impl(&callee_path, seen, analyzed, ignore_memoryerror)
+            }
+            OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
+                None => true, // graphanalyze.py → top_result()
+                Some(graphs) => graphs.iter().any(|callee_path| {
+                    self.analyze_can_raise_impl(callee_path, seen, analyzed, ignore_memoryerror)
+                }),
+            },
+            other => raise_class_can_raise(op_can_raise(other, self), ignore_memoryerror),
+        }
+    }
+
     /// RPython: RaiseAnalyzer.analyze() — transitive can-raise analysis.
     ///
     /// canraise.py: RaiseAnalyzer(BoolGraphAnalyzer)
@@ -18553,82 +18659,9 @@ impl CallControl {
         }
         let result = 'walk: {
             for block in graph.iterblocks() {
-                // RPython: analyze_simple_operation(op) per operation.
-                // canraise.py: LL_OPERATIONS[op.opname].canraise
                 for op in &block.operations {
-                    let op_result = match &op.kind {
-                        // The analyzer runs over the rtyped graph, before
-                        // `jtransform.rewrite_op_jit_force_quasi_immutable`
-                        // turns this Call into `OpKind::JitForceQuasiImmutable`
-                        // on the cloned graph. Treat it as the llop:
-                        // `LL_OPERATIONS['jit_force_quasi_immutable']` has no
-                        // canraise (`lloperation.py`), so
-                        // `RaiseAnalyzer.analyze_simple_operation`
-                        // (`canraise.py`) answers False rather than
-                        // recursing into the native method body.
-                        // `rclass.py InstanceRepr.hook_setfield` is the
-                        // llop's producer.
-                        OpKind::Call { target, .. }
-                            if crate::codewriter::jtransform::is_jit_force_quasi_immutable_target(
-                                self, target,
-                            ) =>
-                        {
-                            false
-                        }
-                        // `RaiseAnalyzer.analyze_simple_operation` answers
-                        // False: `LL_OPERATIONS['gc_writebarrier']` has no
-                        // canraise (`lloperation.py`). The Call is the llop.
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if crate::codewriter::jtransform::is_gc_write_barrier_path(segments) => {
-                            false
-                        }
-                        OpKind::Call { target, .. }
-                            if crate::model::fn_const_segments(target).is_some() =>
-                        {
-                            // `__fn_const` is a function item (`rewrite_op_direct_call`
-                            // rewrites it to `ConstFnAddr`), not an invocation.
-                            false
-                        }
-                        // `lloperation.py` `jit_conditional_call` is `LLOp()`
-                        // so `canraise=()`. `RaiseAnalyzer.analyze_simple_operation`
-                        // (`canraise.py`) answers False. The Call is the
-                        // interpreter-facing form `lower_graph` emits
-                        // (`oopspec jit.conditional_call`); callee effects
-                        // reach through the `we_are_jitted()`-false
-                        // `direct_call`. Do not walk a harvested residual
-                        // body (`if cond: function(*args)`).
-                        OpKind::Call { target, .. }
-                            if is_jit_conditional_call_target(target) =>
-                        {
-                            false
-                        }
-                        OpKind::Call { target, .. } => {
-                            let callee_path = match self.target_to_path(target) {
-                                Some(p) => p,
-                                None => break 'walk true, // unresolvable → conservative
-                            };
-                            self.analyze_can_raise_impl(
-                                &callee_path,
-                                seen,
-                                analyzed,
-                                ignore_memoryerror,
-                            )
-                        }
-                        OpKind::IndirectCall { graphs, .. } => match indirect_call_family(graphs) {
-                            None => true, // graphanalyze.py → top_result()
-                            Some(graphs) => graphs.iter().any(|callee_path| {
-                                self.analyze_can_raise_impl(
-                                    callee_path,
-                                    seen,
-                                    analyzed,
-                                    ignore_memoryerror,
-                                )
-                            }),
-                        },
-                        other => raise_class_can_raise(op_can_raise(other, self), ignore_memoryerror),
-                    };
+                    let op_result =
+                        self.analyze_can_raise_op(op, seen, analyzed, ignore_memoryerror);
                     if op_result {
                         break 'walk true;
                     }
@@ -42627,6 +42660,63 @@ mod tests {
                 .len(),
             0,
         );
+    }
+
+    /// A null pointer is a Constant, `cast_pointer` has no `canraise`, `malloc`
+    /// has `(MemoryError,)`; a call without a graph is still taken to raise.
+    #[test]
+    fn a_cast_cannot_raise_and_a_constructor_raises_only_memoryerror() {
+        let mut cc = CallControl::new();
+        for (name, target) in [
+            (
+                "null",
+                CallTarget::function_path(["core", "ptr", "null_mut"]),
+            ),
+            (
+                "casts",
+                CallTarget::function_path([crate::runtime_names::shims::CAST_INSTANCE]),
+            ),
+            (
+                "constructs",
+                CallTarget::SyntheticTransparentCtor {
+                    name: "Continue".into(),
+                    owner_path: vec!["StepResult".into()],
+                    owner_id: None,
+                    is_struct: false,
+                    variant_tag: Some(0),
+                    payload_void: false,
+                    repr_transparent: false,
+                },
+            ),
+            ("calls_unknown", CallTarget::function_path(["unknown"])),
+        ] {
+            let mut graph = FunctionGraph::new(name);
+            let entry = graph.startblock;
+            let result = graph.push_op_var(
+                entry,
+                OpKind::Call {
+                    target,
+                    args: vec![],
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            );
+            graph.set_return(entry, result);
+            cc.register_function_graph(CallPath::from_segments([name]), graph);
+        }
+        let mut cache = AnalysisCache::default();
+        for (name, expected) in [
+            ("null", CanRaise::No),
+            ("casts", CanRaise::No),
+            ("constructs", CanRaise::MemoryErrorOnly),
+            ("calls_unknown", CanRaise::Yes),
+        ] {
+            assert_eq!(
+                cc._canraise(&CallTarget::function_path([name]), &mut cache),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]

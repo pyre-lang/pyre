@@ -5985,16 +5985,19 @@ static MODULE_DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGr
         )
     });
 
-/// `DictStrategy`, the `rclass.OBJECT` root of the strategy classes.
+/// `DictStrategy`, the abstract base of the strategy classes.
 ///
-/// `heaptracker.has_gcstruct_a_vtable` answers False for the root itself, so
-/// its SizeDescr carries a null vtable. `heaptracker.all_fielddescrs` skips
+/// It derives from `rclass.OBJECT`, so `heaptracker.has_gcstruct_a_vtable`
+/// holds and its SizeDescr carries its own class table, although no instance
+/// has that class word. `heaptracker.all_fielddescrs` skips
 /// `typeptr`, which leaves the listed fields empty; the word keeps its own
 /// `get_field_descr` row. It points at a raw struct, so `get_type_flag` is
 /// `FLAG_UNSIGNED`, and the `immutable` hint of `OBJECT` makes it pure.
 static DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
-        use pyre_object::dictstrategy::{DICT_STRATEGY_GC_TYPE_ID_CELL, DictStrategy};
+        use pyre_object::dictstrategy::{
+            DICT_STRATEGY_CLASS, DICT_STRATEGY_GC_TYPE_ID_CELL, DictStrategy,
+        };
         let type_id = published_class_tid(&DICT_STRATEGY_GC_TYPE_ID_CELL);
         let typeptr = majit_ir::descr::SimpleFieldDescrSpec {
             index: u32::MAX,
@@ -6017,7 +6020,7 @@ static DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
             core::mem::size_of::<DictStrategy>(),
             type_id,
             majit_ir::descr::path_hash("dictstrategy::DictStrategy"),
-            0,
+            &DICT_STRATEGY_CLASS as *const _ as usize,
             true,
             type_id == 0,
             true,
@@ -16555,7 +16558,7 @@ mod tests {
     }
 
     #[test]
-    fn dict_strategy_root_is_an_object_header_without_a_vtable() {
+    fn dict_strategy_base_has_its_own_class_table() {
         let _test_gil = crate::TestGilGuard::acquire();
         let group = &*DICT_STRATEGY_DESCR_GROUP;
         let size = group.size_descr.as_ref();
@@ -16563,7 +16566,11 @@ mod tests {
             size.size(),
             core::mem::size_of::<pyre_object::dictstrategy::DictStrategy>()
         );
-        assert!(!size.is_object());
+        assert!(size.is_object());
+        assert_eq!(
+            size.vtable(),
+            &pyre_object::dictstrategy::DICT_STRATEGY_CLASS as *const _ as usize
+        );
         assert!(size.all_fielddescrs().is_empty());
         assert_eq!(size.headerless(), size.type_id() == 0);
         let typeptr = &group.field_descrs[0];

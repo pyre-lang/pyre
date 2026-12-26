@@ -15,6 +15,12 @@ unsafe impl Sync for DictStrategy {}
 pub static DICT_STRATEGY_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::auto();
 
+/// `DictStrategy`'s own class table, a subclass of `rclass.OBJECT`
+/// (`rclass.InstanceRepr`). The class is abstract: no instance carries this
+/// class word, so the table is the `super` prefix without method slots.
+pub static DICT_STRATEGY_CLASS: crate::pyobject::PyType =
+    crate::pyobject::new_pytype("DictStrategy");
+
 impl crate::lltype::GcType for DictStrategy {
     fn type_id() -> u32 {
         DICT_STRATEGY_GC_TYPE_ID_CELL.get()
@@ -504,36 +510,36 @@ macro_rules! dict_strategy_class {
                 majit_ir::icf_identity!(concat!(module_path!(), "::", stringify!(walk_gc_refs)));
                 unsafe { <super::$ty as $crate::dictmultiobject::DictStrategyMethods>::walk_gc_refs(&*(strategy as *const _ as *const super::$ty), w_dict, visitor) }
             }
-            fn visit_functions(visit: &mut dyn FnMut(&'static str, usize)) {
-                visit(concat!(module_path!(), "::strategy_kind"), strategy_kind as *const () as usize);
-                visit(concat!(module_path!(), "::get_empty_storage"), get_empty_storage as *const () as usize);
-                visit(concat!(module_path!(), "::getitem"), getitem as *const () as usize);
-                visit(concat!(module_path!(), "::getitem_str"), getitem_str as *const () as usize);
-                visit(concat!(module_path!(), "::getitem_str_hashed"), getitem_str_hashed as *const () as usize);
-                visit(concat!(module_path!(), "::setitem"), setitem as *const () as usize);
-                visit(concat!(module_path!(), "::setitem_str"), setitem_str as *const () as usize);
-                visit(concat!(module_path!(), "::setitem_str_hashed"), setitem_str_hashed as *const () as usize);
-                visit(concat!(module_path!(), "::delitem"), delitem as *const () as usize);
-                visit(concat!(module_path!(), "::length"), length as *const () as usize);
-                visit(concat!(module_path!(), "::setdefault"), setdefault as *const () as usize);
-                visit(concat!(module_path!(), "::w_keys"), w_keys as *const () as usize);
-                visit(concat!(module_path!(), "::values"), values as *const () as usize);
-                visit(concat!(module_path!(), "::items"), items as *const () as usize);
-                visit(concat!(module_path!(), "::nth_key"), nth_key as *const () as usize);
-                visit(concat!(module_path!(), "::nth_value"), nth_value as *const () as usize);
-                visit(concat!(module_path!(), "::next_slot"), next_slot as *const () as usize);
-                visit(concat!(module_path!(), "::prev_slot"), prev_slot as *const () as usize);
-                visit(concat!(module_path!(), "::pop"), pop as *const () as usize);
-                visit(concat!(module_path!(), "::popitem"), popitem as *const () as usize);
-                visit(concat!(module_path!(), "::getiterreversed"), getiterreversed as *const () as usize);
-                visit(concat!(module_path!(), "::copy"), copy as *const () as usize);
-                visit(concat!(module_path!(), "::clear"), clear as *const () as usize);
-                visit(concat!(module_path!(), "::switch_to_object_strategy"), switch_to_object_strategy as *const () as usize);
-                visit(concat!(module_path!(), "::listview_bytes"), listview_bytes as *const () as usize);
-                visit(concat!(module_path!(), "::listview_ascii"), listview_ascii as *const () as usize);
-                visit(concat!(module_path!(), "::listview_int"), listview_int as *const () as usize);
-                visit(concat!(module_path!(), "::view_as_kwargs"), view_as_kwargs as *const () as usize);
-                visit(concat!(module_path!(), "::walk_gc_refs"), walk_gc_refs as *const () as usize);
+            fn visit_functions(visit: &mut dyn FnMut(&'static str, $crate::lltype::FnPtrFieldFunction)) {
+                visit(concat!(module_path!(), "::strategy_kind"), $crate::lltype::FnPtrFieldFunction::of1(strategy_kind));
+                visit(concat!(module_path!(), "::get_empty_storage"), $crate::lltype::FnPtrFieldFunction::of1(get_empty_storage));
+                visit(concat!(module_path!(), "::getitem"), $crate::lltype::FnPtrFieldFunction::of3(getitem));
+                visit(concat!(module_path!(), "::getitem_str"), $crate::lltype::FnPtrFieldFunction::of3(getitem_str));
+                visit(concat!(module_path!(), "::getitem_str_hashed"), $crate::lltype::FnPtrFieldFunction::of4(getitem_str_hashed));
+                visit(concat!(module_path!(), "::setitem"), $crate::lltype::FnPtrFieldFunction::of4(setitem));
+                visit(concat!(module_path!(), "::setitem_str"), $crate::lltype::FnPtrFieldFunction::of4(setitem_str));
+                visit(concat!(module_path!(), "::setitem_str_hashed"), $crate::lltype::FnPtrFieldFunction::of5(setitem_str_hashed));
+                visit(concat!(module_path!(), "::delitem"), $crate::lltype::FnPtrFieldFunction::of3(delitem));
+                visit(concat!(module_path!(), "::length"), $crate::lltype::FnPtrFieldFunction::of2(length));
+                visit(concat!(module_path!(), "::setdefault"), $crate::lltype::FnPtrFieldFunction::of4(setdefault));
+                visit(concat!(module_path!(), "::w_keys"), $crate::lltype::FnPtrFieldFunction::of2(w_keys));
+                visit(concat!(module_path!(), "::values"), $crate::lltype::FnPtrFieldFunction::of2(values));
+                visit(concat!(module_path!(), "::items"), $crate::lltype::FnPtrFieldFunction::of2(items));
+                visit(concat!(module_path!(), "::nth_key"), $crate::lltype::FnPtrFieldFunction::of3(nth_key));
+                visit(concat!(module_path!(), "::nth_value"), $crate::lltype::FnPtrFieldFunction::of3(nth_value));
+                visit(concat!(module_path!(), "::next_slot"), $crate::lltype::FnPtrFieldFunction::of3(next_slot));
+                visit(concat!(module_path!(), "::prev_slot"), $crate::lltype::FnPtrFieldFunction::of3(prev_slot));
+                visit(concat!(module_path!(), "::pop"), $crate::lltype::FnPtrFieldFunction::of4(pop));
+                visit(concat!(module_path!(), "::popitem"), $crate::lltype::FnPtrFieldFunction::of2(popitem));
+                visit(concat!(module_path!(), "::getiterreversed"), $crate::lltype::FnPtrFieldFunction::of2(getiterreversed));
+                visit(concat!(module_path!(), "::copy"), $crate::lltype::FnPtrFieldFunction::of2(copy));
+                visit(concat!(module_path!(), "::clear"), $crate::lltype::FnPtrFieldFunction::of2(clear));
+                visit(concat!(module_path!(), "::switch_to_object_strategy"), $crate::lltype::FnPtrFieldFunction::of2(switch_to_object_strategy));
+                visit(concat!(module_path!(), "::listview_bytes"), $crate::lltype::FnPtrFieldFunction::of2(listview_bytes));
+                visit(concat!(module_path!(), "::listview_ascii"), $crate::lltype::FnPtrFieldFunction::of2(listview_ascii));
+                visit(concat!(module_path!(), "::listview_int"), $crate::lltype::FnPtrFieldFunction::of2(listview_int));
+                visit(concat!(module_path!(), "::view_as_kwargs"), $crate::lltype::FnPtrFieldFunction::of2(view_as_kwargs));
+                visit(concat!(module_path!(), "::walk_gc_refs"), $crate::lltype::FnPtrFieldFunction::of3(walk_gc_refs));
             }
             #[cfg(not(target_arch = "wasm32"))]
             #[::linkme::distributed_slice($crate::lltype::FNPTR_FIELD_FUNCTIONS)]
