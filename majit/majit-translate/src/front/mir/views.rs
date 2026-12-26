@@ -3797,10 +3797,8 @@ impl<'a> Lowering<'a> {
         offset_path: &[&str],
     ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
-        // `rbuiltin.py` `gen_cast`: only a proven integer ORIG is
-        // Primitive → Primitive. An int-banked raw `Ptr` (`rffi.CCHARP`)
-        // and a word with no known producer are `cast_ptr_to_int`.
-        let header = if self.var_is_int_kind(&block) && !orig_lltype_is_ptr(&block) {
+        // A word with no known producer is `cast_ptr_to_int`.
+        let header = if self.orig_is_integer(&block) {
             block
         } else {
             push_cast_ptr_to_int(&mut self.graph, bb_id, block)
@@ -3828,9 +3826,9 @@ impl<'a> Lowering<'a> {
     }
 
     /// Pair / window pointer word (`rbuiltin.py` `gen_cast`). Only a proven
-    /// integer ORIG is `r_uint` alone. An int-banked raw `Ptr`
-    /// (`rffi.CCHARP`) and a word with no known producer are
-    /// `cast_ptr_to_int` then `r_uint`.
+    /// integer ORIG is `r_uint` alone. An `Address` is `cast_adr_to_int`
+    /// then `r_uint`; a raw `Ptr` (`rffi.CCHARP`) and a word with no known
+    /// producer are `cast_ptr_to_int` then `r_uint`.
     pub(in crate::front::mir) fn emit_gen_cast_ptr_to_unsigned(
         &mut self,
         mir_bb: usize,
@@ -3842,7 +3840,7 @@ impl<'a> Lowering<'a> {
             ptr.concretetype(),
             Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed)
         );
-        if orig_is_signed || (self.var_is_int_kind(&ptr) && !orig_lltype_is_ptr(&ptr)) {
+        if orig_is_signed || self.orig_is_integer(&ptr) {
             return self.retype_word(mir_bb, ptr, &ValueType::Int, &ValueType::Unsigned);
         }
         let bb_id = self.emit_bb(mir_bb);
