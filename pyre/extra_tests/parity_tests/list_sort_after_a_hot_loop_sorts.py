@@ -100,4 +100,53 @@ for k in range(300):
     h = t([(j * 37 + k) % 11 for j in range(40)])
     assert h == sorted(h), (k, h)
 
+# Tuple ordering finds the first items that differ (identity, then `==`) and
+# asks those two for the order; equal prefixes order by length.
+def check_tuple_order():
+    import operator
+
+    class Tup(tuple):
+        pass
+
+    class Odd:
+        def __eq__(self, other):
+            return False
+        def __lt__(self, other):
+            return "lt"
+        __gt__ = __le__ = __ge__ = __lt__
+        __hash__ = None
+
+    nan = float("nan")
+    odd = Odd()
+    numbers = [0, 1, -1, 2**62, 2**70, True, 0.0, -0.0, 1.5, nan, float("inf")]
+    texts = ["", "a", "b", "\u00e9"]
+    values = [(), (1,), (1, 2, 3), (1, 2, 4), (1, 2), ((1, 2), 3), ((1, 3), 3),
+              Tup((1, 2)), Tup((0, 5)), (None, 1), (None, 2), (odd, 1), (b"a", 1), (b"b", 0)]
+    values += [(x, y) for x in numbers for y in (0, 1, 2.0, nan)]
+    values += [(x, y) for x in texts for y in (0, "z")]
+    for op in (operator.lt, operator.le, operator.gt, operator.ge):
+        for a in values:
+            for b in values:
+                try:
+                    want = op(len(a), len(b))
+                    for x, y in zip(a, b):
+                        if not (x is y or x == y):
+                            want = op(x, y)
+                            break
+                except TypeError:
+                    want = TypeError
+                try:
+                    got = op(a, b)
+                except TypeError:
+                    got = TypeError
+                assert got == want and type(got) is type(want), (op, a, b, got, want)
+    ints = [(i * 7919 % 101, i) for i in range(3000)]
+    floats = [(i * 7919 % 101 / 4, -i * 0.5) for i in range(3000)]
+    for rows in (ints, floats, [(str(a), b) for a, b in ints]):
+        rows = sorted(rows)
+        assert all(a[0] < b[0] or a[0] == b[0] and a[1] < b[1] for a, b in zip(rows, rows[1:]))
+
+
+check_tuple_order()
+
 print("OK")

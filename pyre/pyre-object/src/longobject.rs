@@ -330,6 +330,15 @@ pub extern "C" fn jit_bigint_from_u64(value: u64) -> JitBigIntResult {
     )))
 }
 
+/// `rbigint._fromfloat_finite()` (`rpython/rlib/rbigint.py`,
+/// `@jit.elidable`) with the translated one-GC-reference ABI.
+#[majit_macros::elidable_or_memerror]
+pub extern "C" fn jit_bigint_fromfloat_finite(value: f64) -> JitBigIntResult {
+    encode_jit_bigint_result(alloc_bigint_nursery_collecting(BigInt::_fromfloat_finite(
+        value,
+    )))
+}
+
 /// Rust handle clone for the translated one-GC-reference rbigint shape.
 ///
 /// `RBigInt::clone` shares the immutable digit array but returns a new by-value
@@ -857,6 +866,8 @@ mod tests {
             assert_eq!(&*cloned_zero, &*prebuilt_zero);
             assert_ne!(cloned_zero, prebuilt_zero);
         }
+        let from_float = jit_bigint_fromfloat_finite(-42.0);
+        assert_eq!(jit_bigint_eq(from_float, a), 1);
         assert_eq!(jit_bigint_eq(a, b), 0);
         assert_eq!(jit_bigint_lt(a, b), 1);
         assert_eq!(jit_bigint_ge(b, a), 1);
