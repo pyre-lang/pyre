@@ -12361,8 +12361,9 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     // `descr_call` on a class whose `__new__` is a builtin gateway: the class
     // is the wrapper's receiver.  See `resolve_type_call_builtin_new`.
     let mut type_call_class = None;
-    // When `__init__` is also a builtin gateway (`list.__init__`), walk it
-    // after `__new__` and keep the instance — `typeobject.py descr_call`.
+    // When `__init__` is also a builtin gateway (`list.__init__`) or a Python
+    // function, walk it after `__new__` and keep the instance —
+    // `typeobject.py descr_call`.
     let mut type_call_init = None;
     // A type-dict `__call__` installed from a `BuiltinCode` is a slot wrapper:
     // the same `Function` carrier under `SLOT_WRAPPER_TYPE`, so the carrier
@@ -12431,7 +12432,12 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
                     // a later decline cannot rewind the instance.
                     if let Some(init) = tp_init {
                         let init_items = 1 + r_args.len().saturating_sub(2);
-                        if let Some(why) = builtin_gateway_undescendable_reason(init, init_items) {
+                        // A Python `__init__` is entered as its own frame
+                        // (`MetaInterp.perform_call`), not as a gateway body.
+                        if unsafe { resolve_inlinable_callee(init) }.is_none()
+                            && let Some(why) =
+                                builtin_gateway_undescendable_reason(init, init_items)
+                        {
                             if fbw_inline_diag_enabled() {
                                 eprintln!(
                                     "[builtin-inline-decline] pc={} why=type.__call__ __init__ not descendable class={} detail={}",
@@ -12451,8 +12457,8 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
             },
         }
     };
-    // An exception class reaches here only as `descr_call` with both halves
-    // resolved to builtin gateways; every other shape is the residual's.
+    // An exception class reaches here only as `descr_call` with a builtin
+    // `__new__` and a resolved `__init__`; every other shape is the residual's.
     if exception_type_call && (type_call_class.is_none() || type_call_init.is_none()) {
         return Ok(None);
     }
@@ -13023,7 +13029,8 @@ pub(crate) struct BuiltinWrapperCallSite {
     pub(crate) call_site_active: Vec<OpRef>,
 }
 
-/// `typeobject.py descr_call`'s `__init__` half, walked after `__new__`.
+/// `typeobject.py descr_call`'s `__init__` half, walked after `__new__`: a
+/// builtin gateway or a Python function.
 pub(crate) struct BuiltinWrapperTypeCallInit<'a> {
     tp_init: pyre_object::PyObjectRef,
     r_args: &'a [OpRef],
@@ -13611,13 +13618,29 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                     // their pins before the `__init__` half uses them.
                     let mut init_arg_concretes = init.arg_concretes.to_vec();
                     refresh_pinned_concretes(&mut init_arg_concretes, init.arg_pins);
+                    let tp_init = pinned_obj(&tp_init_pin, init.tp_init);
+                    if let Some(resolved) = unsafe { resolve_inlinable_callee(tp_init) } {
+                        return try_walker_inline_type_call_python_init(
+                            ctx,
+                            op,
+                            code,
+                            init.r_args,
+                            dst,
+                            tp_init,
+                            resolved,
+                            value,
+                            concrete,
+                            init_arg_concretes,
+                            rewind,
+                        );
+                    }
                     let inlined = try_walker_inline_type_call_builtin_init(
                         ctx,
                         op,
                         code,
                         init.r_args,
                         dst,
-                        pinned_obj(&tp_init_pin, init.tp_init),
+                        tp_init,
                         value,
                         concrete,
                         &init_arg_concretes,
@@ -13761,6 +13784,99 @@ fn builtin_gateway_undescendable_reason(
         return Some("un-lowered helper");
     }
     None
+}
+
+/// `typeobject.py descr_call`'s `__init__` half after a builtin `__new__`
+/// already ran, for an `__init__` that is a Python function: enter it as the
+/// frame `MetaInterp.perform_call` pushes, with the instance as `self`.
+/// `constructor_result` keeps the instance as the CALL result.
+///
+/// A decline follows the rule of [`try_walker_inline_type_call_builtin_init`]:
+/// cut the whole CALL back when nothing but `__new__`'s allocation happened,
+/// and abort the walk otherwise.
+#[allow(clippy::too_many_arguments)]
+fn try_walker_inline_type_call_python_init<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    code: &[u8],
+    r_args: &[OpRef],
+    dst: usize,
+    tp_init: pyre_object::PyObjectRef,
+    (w_code, nparams, has_closure): (*const (), usize, bool),
+    instance: OpRef,
+    instance_concrete: ConcreteValue,
+    mut arg_concretes: Vec<ConcreteValue>,
+    rewind: SubWalkRewind,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    let inlined = match (
+        instance_concrete,
+        walker_concrete_ref_object(ctx, r_args[0]),
+    ) {
+        // `descr_call` looks `__init__` up on the type of the new object; the
+        // one resolved for the CALL is that of the called class.
+        (ConcreteValue::Ref(instance_obj), Some(w_type))
+            if std::ptr::eq(
+                unsafe {
+                    pyre_interpreter::objspace::std::mapdict::instance_getclass(instance_obj)
+                },
+                w_type,
+            ) =>
+        {
+            arg_concretes[0] = ConcreteValue::Ref(w_type);
+            arg_concretes[1] = ConcreteValue::Null;
+            let mut callee_args = vec![instance];
+            callee_args.extend_from_slice(&r_args[2..]);
+            let mut callee_arg_concretes = vec![instance_concrete];
+            callee_arg_concretes.extend_from_slice(&arg_concretes[2..]);
+            if fbw_inline_diag_enabled() {
+                eprintln!(
+                    "[type-call-init] pc={} class={} init=Python",
+                    op.pc,
+                    unsafe { pyre_object::w_type_get_name(w_type) },
+                );
+            }
+            let type_const = ctx.trace_ctx.const_ref(w_type as i64);
+            try_walker_inline_resolved_user_call(
+                ctx,
+                op,
+                code,
+                'r',
+                dst,
+                tp_init,
+                type_const,
+                w_type,
+                arg_concretes,
+                callee_args,
+                callee_arg_concretes,
+                None,
+                w_code,
+                nparams,
+                has_closure,
+                None,
+                None,
+                true,
+                false,
+                Some((instance, instance_concrete)),
+            )?
+        }
+        _ => None,
+    };
+    if inlined.is_some() {
+        return Ok(inlined);
+    }
+    if fbw_inline_diag_enabled() {
+        eprintln!(
+            "[type-call-rewind] pc={} why=Python __init__ after a builtin __new__ declined",
+            op.pc
+        );
+    }
+    if rewind.nothing_unrewindable_applied() && !abort_blackhole_latched() {
+        rewind.cut(ctx);
+        return Ok(None);
+    }
+    Err(super::fbw_state::fbw_decline_inline_callee(
+        ctx, op.pc, None,
+    ))
 }
 
 /// `typeobject.py descr_call`'s `__init__` half after a builtin `__new__`
