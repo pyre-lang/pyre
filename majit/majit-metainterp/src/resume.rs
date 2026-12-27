@@ -1477,10 +1477,9 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             }
         }
         majit_ir::RdVirtualInfo::VRawSliceInfo { offset, fieldnums } => {
-            let parent = fieldnums
-                .first()
-                .map(|&tagged| rd_virtual_field_source(tagged))
-                .unwrap_or(ResumeValueSource::Unavailable);
+            // resume.py VRawSliceInfo.allocate_int: assert len(self.fieldnums) == 1
+            assert_eq!(fieldnums.len(), 1, "VRawSliceInfo has exactly one parent");
+            let parent = rd_virtual_field_source(fieldnums[0]);
             VirtualInfo::VRawSlice {
                 offset: *offset,
                 parent,
@@ -4508,7 +4507,7 @@ mod tests {
         fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
             majit_ir::RdVirtualInfo::VRawSliceInfo {
                 offset: 3,
-                fieldnums: vec![],
+                fieldnums: vec![tag(0, TAGBOX).unwrap()],
             },
         )]));
         let first = super::guard_virtual_infos(fd).expect("virtuals");
@@ -4523,7 +4522,7 @@ mod tests {
         fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
             majit_ir::RdVirtualInfo::VRawSliceInfo {
                 offset: 4,
-                fieldnums: vec![],
+                fieldnums: vec![tag(0, TAGBOX).unwrap()],
             },
         )]));
         let third = super::guard_virtual_infos(fd).expect("rebuilt");
@@ -5949,7 +5948,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         let rd = majit_ir::RdVirtualInfo::VRawSliceInfo {
             offset: 0,
-            fieldnums: vec![],
+            fieldnums: vec![tag(0, TAGBOX).unwrap()],
         };
         let virtuals = [virtual_info_from_rd(&rd)];
         let mut reader = ResumeDataDirectReader::new(
@@ -7076,12 +7075,7 @@ pub trait VirtualInfoBlackholeExt {
     /// `VirtualObj` (the `rd_virtual_to_virtual_info` conversion). Used by
     /// `force_all_virtuals` to skip slots that PyPy keeps as `None`.
     fn is_empty_placeholder(&self) -> bool;
-    fn allocate(
-        &self,
-        decoder: &mut ResumeDataDirectReader,
-        index: usize,
-        allocator: &dyn BlackholeAllocator,
-    ) -> i64;
+    fn allocate(&self, decoder: &mut ResumeDataDirectReader, index: usize) -> i64;
     fn allocate_int(&self, decoder: &mut ResumeDataDirectReader, index: usize) -> i64;
 }
 
@@ -7265,7 +7259,6 @@ fn virtual_struct_field_source(
 /// that stored `Type::Int`, still decodes as Ref).
 fn abstract_virtual_struct_info_setfields(
     decoder: &mut ResumeDataDirectReader,
-    allocator: &dyn BlackholeAllocator,
     index: usize,
     parent: Option<&majit_ir::DescrRef>,
     fielddescrs: &[majit_ir::FieldDescrInfo],
@@ -7296,17 +7289,23 @@ fn abstract_virtual_struct_info_setfields(
             majit_ir::Type::Ref => {
                 let value = decoder.decode_field_source(source);
                 let struct_ptr = decoder.virtuals_cache.get_ptr(index);
-                allocator.bh_setfield_gc_r(struct_ptr, value, descr_info);
+                decoder
+                    .allocator
+                    .bh_setfield_gc_r(struct_ptr, value, descr_info);
             }
             majit_ir::Type::Float => {
                 let value = decoder.decode_field_source_float(source);
                 let struct_ptr = decoder.virtuals_cache.get_ptr(index);
-                allocator.bh_setfield_gc_f(struct_ptr, value, descr_info);
+                decoder
+                    .allocator
+                    .bh_setfield_gc_f(struct_ptr, value, descr_info);
             }
             _ => {
                 let value = decoder.decode_field_source_int(source);
                 let struct_ptr = decoder.virtuals_cache.get_ptr(index);
-                allocator.bh_setfield_gc_i(struct_ptr, value, descr_info);
+                decoder
+                    .allocator
+                    .bh_setfield_gc_i(struct_ptr, value, descr_info);
             }
         }
     }
@@ -7331,12 +7330,7 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
     ///
     /// Allocate a virtual object and fill in its fields from the decoder.
     /// Sets `virtuals_cache_ptr[index]` before filling fields (for recursive refs).
-    fn allocate(
-        &self,
-        decoder: &mut ResumeDataDirectReader,
-        index: usize,
-        allocator: &dyn BlackholeAllocator,
-    ) -> i64 {
+    fn allocate(&self, decoder: &mut ResumeDataDirectReader, index: usize) -> i64 {
         match self {
             VirtualInfo::VirtualObj {
                 fields,
@@ -7355,7 +7349,6 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 // resume.py return self.setfields(decoder, struct)
                 abstract_virtual_struct_info_setfields(
                     decoder,
-                    allocator,
                     index,
                     descr.as_ref(),
                     fielddescrs,
@@ -7380,7 +7373,6 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 // resume.py return self.setfields(decoder, struct)
                 abstract_virtual_struct_info_setfields(
                     decoder,
-                    allocator,
                     index,
                     typedescr.as_ref(),
                     fielddescrs,
@@ -7413,30 +7405,25 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                     .and_then(|d| d.as_array_descr())
                     .is_some_and(|ad| ad.is_array_of_floats());
                 if let Some(ad) = arraydescr.as_ref() {
-                    for (i, source) in items.iter().enumerate() {
-                        // resume.py: if not tagged_eq(num, UNINITIALIZED)
-                        if virtual_source_is_uninitialized(source) {
-                            continue;
+                    // resume.py: NB. the check for the kind of array elements
+                    // is moved out of the loop
+                    if is_pointers {
+                        for (i, num) in items.iter().enumerate() {
+                            if !virtual_source_is_uninitialized(num) {
+                                decoder.setarrayitem_ref(index, i, num, ad);
+                            }
                         }
-                        // decode_field_source may materialize a nested virtual
-                        // and relocate this array; re-read the forwarded
-                        // pointer from the rooted cache slot before the write
-                        // (same hazard as abstract_virtual_struct_info_setfields).
-                        if is_pointers {
-                            // resume.py:659: decoder.bh_setarrayitem_gc_r(array, i, num, arraydescr)
-                            let value = decoder.decode_field_source(source);
-                            let array = decoder.virtuals_cache.get_ptr(index);
-                            allocator.bh_setarrayitem_gc_r(array, i, value, ad);
-                        } else if is_floats {
-                            // resume.py:664: decoder.bh_setarrayitem_gc_f(array, i, num, arraydescr)
-                            let value = decoder.decode_field_source_float(source);
-                            let array = decoder.virtuals_cache.get_ptr(index);
-                            allocator.bh_setarrayitem_gc_f(array, i, value, ad);
-                        } else {
-                            // resume.py:669: decoder.bh_setarrayitem_gc_i(array, i, num, arraydescr)
-                            let value = decoder.decode_field_source_int(source);
-                            let array = decoder.virtuals_cache.get_ptr(index);
-                            allocator.bh_setarrayitem_gc_i(array, i, value, ad);
+                    } else if is_floats {
+                        for (i, num) in items.iter().enumerate() {
+                            if !virtual_source_is_uninitialized(num) {
+                                decoder.setarrayitem_float(index, i, num, ad);
+                            }
+                        }
+                    } else {
+                        for (i, num) in items.iter().enumerate() {
+                            if !virtual_source_is_uninitialized(num) {
+                                decoder.setarrayitem_int(index, i, num, ad);
+                            }
                         }
                     }
                 }
@@ -7476,7 +7463,7 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                             continue;
                         }
                         // resume.py: decoder.setinteriorfield(i, array, num, self.fielddescrs[j])
-                        decoder.setinteriorfield(i, index, source, &fielddescrs[j], allocator);
+                        decoder.setinteriorfield(i, index, source, &fielddescrs[j]);
                     }
                 }
                 decoder.virtuals_cache.get_ptr(index)
@@ -8249,7 +8236,6 @@ impl<'a> ResumeDataDirectReader<'a> {
         let rd_virtuals_len = self.rd_virtuals.unwrap().len();
         let vinfo = unsafe { &*rd_virtuals_ptr.add(index) };
         debug_assert!(index < rd_virtuals_len);
-        let allocator = self.allocator as *const dyn BlackholeAllocator;
         // resume.py `v = self.rd_virtuals[index].allocate(self, index)`.
         // RPython returns `allocate`'s result and asserts `v == cache`,
         // relying on `v` being a GC-traced stack local that a minor
@@ -8262,7 +8248,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         // pending-field `setfield` that publishes the exception into
         // `EC.sys_exc_value`) store the forwarded pointer, not a dangling
         // from-space one.
-        vinfo.allocate(self, index, unsafe { &*allocator });
+        vinfo.allocate(self, index);
         self.virtuals_cache.get_ptr(index)
     }
 
@@ -9097,7 +9083,6 @@ impl<'a> ResumeDataDirectReader<'a> {
         virtual_index: usize,
         source: &VirtualFieldSource,
         descr: &majit_ir::DescrRef,
-        allocator: &dyn BlackholeAllocator,
     ) {
         let is_pointer = descr
             .as_interior_field_descr()
@@ -9111,16 +9096,69 @@ impl<'a> ResumeDataDirectReader<'a> {
         if is_pointer {
             let value = self.decode_field_source(source);
             let array = self.virtuals_cache.get_ptr(virtual_index);
-            allocator.bh_setinteriorfield_gc_r(array, index, value, descr);
+            self.allocator
+                .bh_setinteriorfield_gc_r(array, index, value, descr);
         } else if is_float {
             let value = self.decode_field_source_float(source);
             let array = self.virtuals_cache.get_ptr(virtual_index);
-            allocator.bh_setinteriorfield_gc_f(array, index, value, descr);
+            self.allocator
+                .bh_setinteriorfield_gc_f(array, index, value, descr);
         } else {
             let value = self.decode_field_source_int(source);
             let array = self.virtuals_cache.get_ptr(virtual_index);
-            allocator.bh_setinteriorfield_gc_i(array, index, value, descr);
+            self.allocator
+                .bh_setinteriorfield_gc_i(array, index, value, descr);
         }
+    }
+
+    /// resume.py ResumeDataDirectReader.setarrayitem_int(array, index,
+    /// fieldnum, arraydescr).
+    ///
+    /// `array` is the virtual's `virtuals_cache` index: decoding the item
+    /// may materialize a nested virtual and relocate the array, so the
+    /// forwarded pointer is re-read from the rooted cache slot after the
+    /// decode (same hazard as `abstract_virtual_struct_info_setfields`).
+    pub fn setarrayitem_int(
+        &mut self,
+        array: usize,
+        index: usize,
+        fieldnum: &VirtualFieldSource,
+        arraydescr: &majit_ir::DescrRef,
+    ) {
+        let newvalue = self.decode_field_source_int(fieldnum);
+        let array = self.virtuals_cache.get_ptr(array);
+        self.allocator
+            .bh_setarrayitem_gc_i(array, index, newvalue, arraydescr);
+    }
+
+    /// resume.py ResumeDataDirectReader.setarrayitem_ref; see
+    /// `setarrayitem_int` for `array`.
+    pub fn setarrayitem_ref(
+        &mut self,
+        array: usize,
+        index: usize,
+        fieldnum: &VirtualFieldSource,
+        arraydescr: &majit_ir::DescrRef,
+    ) {
+        let newvalue = self.decode_field_source(fieldnum);
+        let array = self.virtuals_cache.get_ptr(array);
+        self.allocator
+            .bh_setarrayitem_gc_r(array, index, newvalue, arraydescr);
+    }
+
+    /// resume.py ResumeDataDirectReader.setarrayitem_float; see
+    /// `setarrayitem_int` for `array`.
+    pub fn setarrayitem_float(
+        &mut self,
+        array: usize,
+        index: usize,
+        fieldnum: &VirtualFieldSource,
+        arraydescr: &majit_ir::DescrRef,
+    ) {
+        let newvalue = self.decode_field_source_float(fieldnum);
+        let array = self.virtuals_cache.get_ptr(array);
+        self.allocator
+            .bh_setarrayitem_gc_f(array, index, newvalue, arraydescr);
     }
 
     /// resume.py int_add_const
@@ -9228,7 +9266,7 @@ mod setfields_tests {
             alloc,
         );
         reader.virtuals_cache = VirtualCache::from_caches(vec![0], vec![0]);
-        vinfo.allocate(&mut reader, 0, alloc);
+        vinfo.allocate(&mut reader, 0);
     }
 
     #[test]
@@ -9338,7 +9376,7 @@ mod setfields_tests {
             &alloc,
         );
         reader.virtuals_cache = VirtualCache::from_caches(vec![0], vec![0]);
-        vinfo.allocate(&mut reader, 0, &alloc);
+        vinfo.allocate(&mut reader, 0);
         assert_eq!(*alloc.refs.borrow(), vec![0x4444]);
         assert!(alloc.ints.borrow().is_empty());
     }
@@ -9495,7 +9533,7 @@ mod setfields_tests {
             &alloc,
         );
         reader.virtuals_cache = VirtualCache::from_caches(vec![0], vec![0]);
-        vinfo.allocate(&mut reader, 0, &alloc);
+        vinfo.allocate(&mut reader, 0);
         assert_eq!(*alloc.refs.borrow(), vec![0x6666]);
         assert_eq!(*alloc.ints.borrow(), vec![11]);
     }
@@ -9552,7 +9590,7 @@ mod setfields_tests {
             &alloc,
         );
         reader.virtuals_cache = VirtualCache::from_caches(vec![0], vec![0]);
-        vinfo.allocate(&mut reader, 0, &alloc);
+        vinfo.allocate(&mut reader, 0);
         assert_eq!(*alloc.refs.borrow(), vec![0x7777]);
         assert_eq!(*alloc.ints.borrow(), vec![13]);
     }
