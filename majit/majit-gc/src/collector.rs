@@ -4741,7 +4741,14 @@ impl MiniMarkGC {
         let Some(census) = self.rrc.c_edge_census else {
             return;
         };
-        self.rrc.c_edges = census();
+        let linked = [
+            self.rrc.p_list_young.as_slice(),
+            &self.rrc.p_list_old,
+            &self.rrc.o_list_young,
+            &self.rrc.o_list_old,
+        ]
+        .concat();
+        self.rrc.c_edges = census(&linked);
         self.rrc.c_discount.clear();
         for (_, referents) in &self.rrc.c_edges {
             for &referent in referents {
@@ -20668,6 +20675,8 @@ cache size\t: 8192 kB\n";
         /// runs concurrently.  The collector calls it on the calling thread.
         static RRC_TRIGGER_FIRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static RRC_LIGHT_FREED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static RRC_CENSUS_SEEN: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     fn rrc_test_trigger() {
@@ -20711,6 +20720,42 @@ cache size\t: 8192 kB\n";
         assert_eq!(gc.rawrefcount_from_obj(moved), mirror);
         assert_eq!(gc.rawrefcount_to_obj(mirror), moved);
         assert_eq!(gc.rawrefcount_next_dead(), 0, "nothing died");
+    }
+
+    /// The edge census is asked about the linked mirrors of both lists, before
+    /// and after their objects left the nursery, and not about one whose
+    /// object has died. A count roots the object of a P link alone in a minor.
+    #[test]
+    fn the_edge_census_is_given_the_linked_mirrors() {
+        fn census(linked: &[usize]) -> Vec<(usize, Vec<usize>)> {
+            RRC_CENSUS_SEEN.with(|seen| *seen.borrow_mut() = linked.to_vec());
+            Vec::new()
+        }
+        fn seen() -> Vec<usize> {
+            let mut seen = RRC_CENSUS_SEEN.with(|seen| seen.borrow().clone());
+            seen.sort_unstable();
+            seen
+        }
+        let mut gc = rrc_test_gc();
+        gc.rawrefcount_set_c_edge_census(census);
+        let tid = gc.register_type(TypeInfo::object(64));
+        let mut mirrors = Vec::new();
+        for held in [1, 1, 0] {
+            let object = gc.alloc_with_type(tid, 64);
+            let mirror = test_mirror(rawrefcount::REFCNT_FROM_PYPY + held);
+            match mirrors.len() {
+                1 => gc.rawrefcount_create_link_pyobj(object.0, mirror),
+                _ => gc.rawrefcount_create_link_pypy(object.0, mirror),
+            }
+            mirrors.push(mirror);
+        }
+        let mut all = mirrors.clone();
+        all.sort_unstable();
+
+        gc.do_collect_nursery();
+        assert_eq!(seen(), all);
+        gc.do_collect_nursery();
+        assert_eq!(seen(), mirrors[..1]);
     }
 
     /// incminimark.py:3264-3265 and :3320-3354: a count of exactly the link

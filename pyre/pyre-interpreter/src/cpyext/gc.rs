@@ -16,7 +16,8 @@
 //!
 //! [`c_edges`] is where every reference of that kind is collected. Besides
 //! `tp_traverse`, the sources are [`super::pyobject::borrowed_edges`], the
-//! fields `methodobject.py cfunction_attach` owns, and type-mirror fields.
+//! fields `methodobject.py cfunction_attach` owns, the items of a tuple's block,
+//! and type-mirror fields.
 
 use super::pyobject::CPyObject;
 use super::typeobject::{CPyTypeObject, TpFlags};
@@ -156,7 +157,7 @@ pub(super) fn tracked_blocks() -> Vec<usize> {
 ///
 /// The same single read `tp_dealloc_of` documents: `PyType_Ready`'s
 /// `inherit_slots` has already copied a base's slot onto the subtype.
-fn tp_traverse_of(raw: *mut CPyObject) -> Option<*const c_void> {
+pub(super) fn tp_traverse_of(raw: *mut CPyObject) -> Option<*const c_void> {
     let tp = unsafe { (*raw).ob_type };
     if !has_gc(tp) {
         return None;
@@ -266,13 +267,17 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(object: *mut CPyObject) {
 /// can break -- the position CPython takes for an untracked type.
 ///
 /// A `tp_traverse` is not the only place a reference from one mirror to another
-/// lives, so [`super::pyobject::borrowed_edges`] adds the ones this layer holds
-/// on C's behalf and [`super::typeobject::type_mirror_edges`] the ones a type
-/// mirror keeps in its own fields.
+/// lives, so [`super::pyobject::borrowed_edges`] and
+/// [`super::pyobject::item_array_edges`] add the ones this layer holds on C's
+/// behalf, [`super::tupleobject::mirror_edges`] a tuple's items and
+/// [`super::typeobject::type_mirror_edges`] the ones a type mirror keeps in its
+/// own fields.
 ///
 /// Runs with the collector borrowed, so nothing it reaches may allocate. Only
-/// mirror blocks are read, and those never move.
-pub(super) fn c_edges() -> Vec<(usize, Vec<usize>)> {
+/// mirror blocks are read, and those never move. `linked` is every mirror with
+/// an interpreter object; a reference from a block without one is C's alone,
+/// and roots what it names.
+pub(super) fn c_edges(linked: &[usize]) -> Vec<(usize, Vec<usize>)> {
     let tracked = tracked_blocks();
     let mut edges = Vec::with_capacity(tracked.len());
     for block in tracked {
@@ -287,7 +292,9 @@ pub(super) fn c_edges() -> Vec<(usize, Vec<usize>)> {
         }
     }
     super::pyobject::borrowed_edges(&mut edges);
-    super::methodobject::mirror_edges(&mut edges);
+    super::pyobject::item_array_edges(&mut edges);
+    super::methodobject::mirror_edges(linked, &mut edges);
+    super::tupleobject::mirror_edges(linked, &mut edges);
     super::typeobject::type_mirror_edges(&mut edges);
     edges
 }

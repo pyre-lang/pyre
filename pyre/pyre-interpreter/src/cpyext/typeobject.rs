@@ -4126,7 +4126,7 @@ impl Drop for TernaryArgs {
 fn ternary_args(
     positional: &[PyObjectRef],
     keywords: &[(PyObjectRef, PyObjectRef)],
-) -> TernaryArgs {
+) -> Result<TernaryArgs, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let mut live = Vec::with_capacity(positional.len() + 2 * keywords.len());
     live.extend_from_slice(positional);
@@ -4136,11 +4136,13 @@ fn ternary_args(
     }
     let base = roots.pin_roots(&live);
     let value_slot = |index: usize| pyre_object::gc_roots::shadow_stack_get(base + index);
-    let items: Vec<PyObjectRef> = (0..positional.len()).map(value_slot).collect();
-    let tuple = pyre_object::tupleobject::w_tuple_new(items);
-    let tuple_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(tuple);
-    let mut keywords_arg = std::ptr::null_mut();
+    let mut built = TernaryArgs {
+        arguments: super::tupleobject::from_args(positional.len(), value_slot),
+        keywords: std::ptr::null_mut(),
+    };
+    if built.arguments.is_null() {
+        return super::from_c_result(built.arguments).map(|_| built);
+    }
     if !keywords.is_empty() {
         let dict = pyre_object::dictmultiobject::w_dict_new();
         let dict_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -4156,12 +4158,9 @@ fn ternary_args(
                 );
             }
         }
-        keywords_arg = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(dict_slot));
+        built.keywords = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(dict_slot));
     }
-    TernaryArgs {
-        arguments: pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(tuple_slot)),
-        keywords: keywords_arg,
-    }
+    Ok(built)
 }
 
 fn split_call(args: &[PyObjectRef]) -> (Vec<PyObjectRef>, Vec<(PyObjectRef, PyObjectRef)>) {
@@ -4248,7 +4247,7 @@ fn slot_init_kw(
     // a pin would run one while they are still unrooted.
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = roots.publish(&[w_self]);
-    let built = ternary_args(positional, keywords);
+    let built = ternary_args(positional, keywords)?;
     let receiver = pyobject::make_ref(pyre_object::gc_roots::shadow_stack_get(self_slot));
     let result = unsafe {
         let call: unsafe extern "C" fn(*mut CPyObject, *mut CPyObject, *mut CPyObject) -> c_int =
@@ -7324,6 +7323,10 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         }
         return raw;
     }
+    if super::tupleobject::carries_items(tp) {
+        // And a tuple's, which the caller puts in the slots.
+        return super::tupleobject::allocate(tp, nitems.max(0) as usize);
+    }
     let roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_type);
@@ -7341,6 +7344,7 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         tp,
         size,
     );
+    super::tupleobject::mark_realized(raw);
     if unsafe { (*tp).tp_itemsize } != 0 {
         unsafe { (*(raw as *mut CPyVarObject)).ob_size = nitems };
     }
@@ -7478,6 +7482,7 @@ pub unsafe extern "C" fn PyObject_Init(
     let _ = roots.pin_root(w_type);
     let instance = pyre_object::w_instance_new(pyre_object::gc_roots::shadow_stack_get(type_slot));
     pyobject::link_allocated(instance, object, REFCNT_FROM_PYPY + 1);
+    super::tupleobject::mark_realized(object);
     object
 }
 

@@ -1187,28 +1187,24 @@ pub(super) unsafe fn tuple_from_vector(
     args: *const *mut CPyObject,
     count: usize,
 ) -> *mut CPyObject {
+    // A NULL would be taken for a slot not written yet.  The vectorcall path
+    // refuses it, and this is the same vector.
+    if (0..count).any(|index| unsafe { *args.add(index) }.is_null()) {
+        super::pyerrors::set_pending_error(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            "vectorcall argument vector holds a NULL",
+        ));
+        return std::ptr::null_mut();
+    }
     let tuple = unsafe { super::tupleobject::PyTuple_New(count as isize) };
     if tuple.is_null() {
         return std::ptr::null_mut();
     }
     for index in 0..count {
-        let item = unsafe { *args.add(index) };
-        // A NULL here would be stored as an empty slot -- `PyTuple_New` fills
-        // the block with those already, so nothing downstream would notice --
-        // and the hole reaches the interpreter as a value.  The vectorcall
-        // path refuses it, and this is the same vector.
-        if item.is_null() {
-            unsafe { pyobject::decref(tuple) };
-            super::pyerrors::set_pending_error(crate::PyError::new(
-                crate::PyErrorKind::SystemError,
-                "vectorcall argument vector holds a NULL",
-            ));
-            return std::ptr::null_mut();
-        }
-        unsafe { pyobject::incref(item) };
-        if unsafe { super::tupleobject::PyTuple_SetItem(tuple, index as isize, item) } != 0 {
-            unsafe { pyobject::decref(tuple) };
-            return std::ptr::null_mut();
+        unsafe {
+            let item = *args.add(index);
+            pyobject::incref(item);
+            super::tupleobject::PyTuple_SetItem(tuple, index as isize, item);
         }
     }
     tuple
