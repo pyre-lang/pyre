@@ -1225,8 +1225,8 @@ pub struct BuiltinCode {
     /// Variadic / keyword-only / more-than-4 signatures use
     /// HOPELESS (0x400). Defaults do not disqualify
     /// (`BuiltinCode.__init__` `make_fastfunc`). Signature positional-only
-    /// names do not disqualify; the unwrap-spec `__posonly__` marker
-    /// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `#[posonly]` on the
+    /// names do not disqualify; the unwrap-spec marker
+    /// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `__posonly__: ()` on the
     /// macro path and `builtin_code_new_with_signature_posonly_marker` on
     /// the hand-registration path.
     pub fast_natural_arity: u16,
@@ -1501,8 +1501,8 @@ pub fn with_module(module: &'static str, func: PyObjectRef) -> PyObjectRef {
 /// arguments also records that count as `fast_natural_arity`
 /// (`BuiltinCode0`..`BuiltinCode4`), so an exact positional call takes
 /// `fastcall_N`.  Defaults do not disqualify.  Signature positional-only
-/// names do not disqualify; the unwrap-spec `__posonly__` marker
-/// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `#[posonly]` on the
+/// names do not disqualify; the unwrap-spec marker
+/// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `__posonly__: ()` on the
 /// macro path and [`builtin_code_new_with_signature_posonly_marker`] on
 /// the hand-registration path.  Any other call still binds through the
 /// signature.
@@ -2071,6 +2071,7 @@ pub unsafe fn builtin_code_call(
                 unsafe { &*code },
                 receiver,
                 arity,
+                arity,
                 positional.len(),
             ));
         }
@@ -2116,7 +2117,7 @@ unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
 /// host slice of the bound scope (`wrapper.call`, arity-on-slice) and stay
 /// on [`builtin_code_call_scope`]. Receiver / `new_self` checks already ran
 /// on the positional bind path (`builtin_code_check_receiver_present`); a
-/// stamped `__fastfunc_*` runs the owner `descr_check` on named slots. The `run`
+/// generated `run` body does the owner `descr_check` on named slots. The `run`
 /// call sits inside `host_seam::catch_sandbox_stub`, the same closure shape
 /// `builtin_code_fastcall_1` uses around `fastfunc`. Nothing between entry
 /// and `run` / `call_scope` can collect (`BuiltinCode.funcrun_obj` holds no
@@ -2309,28 +2310,42 @@ fn builtin_names(
 ///   (`NAME() takes no arguments (M given)`) and exactly one is `METH_O`
 ///   (`NAME() takes exactly one argument (M given)`).
 ///
-/// The `at least` / `at most` variants belong to builtins with optional
-/// arguments; those carry no fixed arity, so they check their own counts and
-/// never reach here.
+/// With `required < total` the message names the bound the call missed
+/// (`crc32 expected at most 2 arguments, got 3`), and the ternary power slots
+/// name both (`expected 1 or 2 arguments, got 3`).  The buffer slots are
+/// `PyArg_UnpackTuple` parses, which keep the name for one argument as well.
 #[cold]
 #[inline(never)]
 fn arity_mismatch(
     code: &BuiltinCode,
     receiver: Option<PyObjectRef>,
-    expected: usize,
+    required: usize,
+    total: usize,
     given: usize,
 ) -> crate::PyError {
     let (owner, qualname) = builtin_names(code, receiver);
     // A descriptor's slice leads with the receiver; every wording below counts
     // the arguments after it.
-    let (declared, supplied) = match owner {
-        Some(_) => (expected.saturating_sub(1), given.saturating_sub(1)),
-        None => (expected, given),
-    };
+    let skip = usize::from(owner.is_some());
+    let least = required.saturating_sub(skip);
+    let declared = total.saturating_sub(skip);
+    let supplied = given.saturating_sub(skip);
     let name = code.name;
     let slot = owner.is_some_and(|owner| is_slot_wrapper(owner.type_name, name));
-    let message = if declared >= 2 {
+    let message = if least < declared && slot && matches!(name, "__pow__" | "__rpow__") {
+        format!("expected {least} or {declared} arguments, got {supplied}")
+    } else if least < declared {
+        let (at, bound) = if supplied > declared {
+            ("at most", declared)
+        } else {
+            ("at least", least)
+        };
+        let plural = if bound == 1 { "" } else { "s" };
+        format!("{name} expected {at} {bound} argument{plural}, got {supplied}")
+    } else if declared >= 2 {
         format!("{name} expected {declared} arguments, got {supplied}")
+    } else if matches!(name, "__buffer__" | "__release_buffer__") {
+        format!("{name} expected 1 argument, got {supplied}")
     } else if slot {
         format!(
             "expected {declared} argument{}, got {supplied}",
@@ -2348,9 +2363,22 @@ fn arity_mismatch(
 /// only positional parameter and whose other parameters are keyword-only
 /// (`list.sort($self, /, *, key=None, reverse=False)`).  Such a method is an
 /// argument-clinic `_PyArg_UnpackKeywords` parse under its bare name, so its
-/// errors take that wording; every other shape keeps the `Arguments` wording
-/// `call::parse_builtin_signature` produced.  `pos_args` leads with the
-/// receiver.
+/// errors take that wording.
+///
+/// A signature with positional-only parameters alone states a count and no
+/// name, so its errors are the ones a fixed arity gives: [`arity_mismatch`],
+/// and [`no_keyword_arguments`] whatever the count is. `ndef` is the length of
+/// `Function.defs_w`.
+///
+/// `[3.15-spec]` `ArgErrTooMany` / `ArgErrMissing` (`argument.py`) word these
+/// `takes N positional arguments but M were given` / `missing N required
+/// positional arguments`; 3.15t prints `get_ident() takes no arguments (1
+/// given)`, `Random.getstate() takes no arguments (1 given)` and `crc32
+/// expected at most 2 arguments, got 3`.
+///
+/// Every other shape, a constructor's `cls` included, keeps the wording
+/// `call::parse_builtin_signature` produced.  A method's `pos_args` leads with
+/// the receiver.
 ///
 /// The bind path tests only presence before `_parse`. A foreign receiver is
 /// still reported before the binding error, so the full owner layout test
@@ -2366,6 +2394,7 @@ pub unsafe fn builtin_code_binding_error(
     sig: &Signature,
     pos_args: &[PyObjectRef],
     kw_names: &[rustpython_wtf8::Wtf8Buf],
+    ndef: usize,
     err: crate::PyError,
 ) -> crate::PyError {
     let n = pos_args.len();
@@ -2383,6 +2412,23 @@ pub unsafe fn builtin_code_binding_error(
     err.reload(&roots, err_slot);
     let obj = roots.get(obj_slot);
     let code = unsafe { &*(obj as *const BuiltinCode) };
+    let total = sig.num_argnames();
+    let positional_only = sig.varargname.is_none()
+        && sig.kwargname.is_none()
+        && sig.kwonlyargcount == 0
+        && sig.posonlyargcount == total
+        && sig.argnames.first().map(|name| name.as_ref()) != Some("cls");
+    if positional_only && matches!(err.kind, crate::PyErrorKind::TypeError) {
+        let receiver = (n > 0).then(|| roots.get(args_base));
+        let required = total.saturating_sub(ndef);
+        if !kw_names.is_empty() {
+            return no_keyword_arguments(code, receiver);
+        }
+        if n < required || n > total {
+            return arity_mismatch(code, receiver, required, total, n);
+        }
+        return err;
+    }
     let keyword_only_method = !code.owner.is_null()
         && sig.varargname.is_none()
         && sig.kwargname.is_none()
@@ -3078,7 +3124,7 @@ pub fn make_module_builtin_function_with_signature_posonly_marker(
 /// Hand-registered builtins pass a `Signature` here.  A `#[pyre_function]`
 /// item keeps the arity from `<name>_pyre_arity()` through
 /// `make_builtin_function_with_arity_and_maybe_sig` (or the module twin),
-/// so an unwrap-spec `#[posonly]` marker stays `HOPELESS`.
+/// so an unwrap-spec `__posonly__` marker stays `HOPELESS`.
 pub fn make_builtin_function_maybe_sig(
     name: &'static str,
     func: BuiltinCodeFn,
@@ -4213,7 +4259,7 @@ mod tests {
         );
     }
 
-    /// `_struct.unpack_from` is a `#[pyre_function]` with a `#[posonly]`
+    /// `_struct.unpack_from` is a `#[pyre_function]` with a `__posonly__`
     /// marker, registered through `py_module!` `inline_functions:` from
     /// `_pyre_arity()`. `UnwrapSpec_FastFunc_Unwrap.visit_posonly` makes
     /// `fastfunc_eligible` false, so the arity is `HOPELESS`.

@@ -978,20 +978,7 @@ macro_rules! install {
                 stringify!($kw),
                 pyre_interpreter::gateway::with_module(
                     "_winapi",
-                    ::paste::paste! { [<$kw _pyre_apply_kwonly_defaults>] }(
-                        pyre_interpreter::gateway::function_set_null_positional_defaults(
-                            pyre_interpreter::gateway::function_set_text_signature(
-                                pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
-                                    stringify!($kw),
-                                    $kw,
-                                    ::paste::paste! { [<$kw _pyre_arity>]() },
-                                    ::paste::paste! { [<$kw _pyre_sig>]() },
-                                ),
-                                ::paste::paste! { [<$kw _pyre_text_sig>]() },
-                            ),
-                            ::paste::paste! { [<$kw _pyre_ndef>]() },
-                        ),
-                    ),
+                    pyre_interpreter::interp2app!(stringify!($kw), $kw),
                 )
             );
         )*

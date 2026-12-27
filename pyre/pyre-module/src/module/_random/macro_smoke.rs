@@ -116,17 +116,11 @@ fn _kwonly_bound_probe(
     value + adjustment
 }
 
-/// A `#[posonly]` marker on the first non-positional-only parameter ends the
-/// positional-only run before it: `base` is positional-only, so the derived
+/// A `__posonly__` marker ends the positional-only run before it: `base` is positional-only, so the derived
 /// `Signature` carries `posonlyargcount == 1` and a keyword named `base` is
 /// rejected by `raise_if_posonly_kwds`.
 #[pyre_interpreter::pyre_function]
-fn _posonly_bound_probe(
-    base: i64,
-    #[posonly]
-    #[default(0i64)]
-    offset: i64,
-) -> i64 {
+fn _posonly_bound_probe(base: i64, __posonly__: (), #[default(0i64)] offset: i64) -> i64 {
     base + offset
 }
 
@@ -288,10 +282,10 @@ mod tests {
         unsafe { (*(code as *const pyre_interpreter::gateway::BuiltinCode)).activation }
     }
 
-    /// Fastfunc-eligible `#[pyre_methods]` stamp `activation`; kw-only
-    /// methods stay unstamped.
+    /// `UnwrapSpec_EmitRun.make_activation` accepts `visit_kwonly`, so a
+    /// kw-only method stamps `activation` as a fastfunc-eligible one does.
     #[test]
-    fn fastfunc_method_stamps_activation_and_kwonly_does_not() {
+    fn fastfunc_and_kwonly_methods_stamp_activation() {
         pyre_interpreter::typedef::init_typeobjects();
         let cls = type_object();
         let dict = unsafe { pyre_object::w_type_get_dict_ptr(cls) } as PyObjectRef;
@@ -303,16 +297,16 @@ mod tests {
         );
         let combine = unsafe { pyre_object::w_dict_getitem_str(dict, "combine") }.expect("combine");
         assert!(
-            activation_of(combine).is_null(),
-            "kw-only combine stays unstamped"
+            !activation_of(combine).is_null(),
+            "kw-only combine stamps activation"
         );
     }
 
-    /// `apply_kwonly_defaults` stamps a fastfunc `#[pyre_function]`; a
-    /// kw-only function stays unstamped. Plain `make_builtin_function`
+    /// `apply_kwonly_defaults` stamps every `#[pyre_function]` that has a
+    /// `Signature`, kw-only ones included. Plain `make_builtin_function`
     /// does not stamp.
     #[test]
-    fn apply_kwonly_stamps_activation_on_fastfunc_function() {
+    fn apply_kwonly_stamps_activation_on_every_signature() {
         pyre_interpreter::typedef::init_typeobjects();
         let via_make = pyre_interpreter::make_builtin_function("_seed_from_path", _seed_from_path);
         assert!(
@@ -340,8 +334,18 @@ mod tests {
             ),
         );
         assert!(
-            activation_of(kwonly).is_null(),
-            "kw-only function stays unstamped"
+            !activation_of(kwonly).is_null(),
+            "apply_kwonly_defaults stamps a kw-only function"
+        );
+        let renamed = pyre_interpreter::interp2app!("renamed", super::_posonly_bound_probe);
+        assert!(
+            !activation_of(renamed).is_null(),
+            "interp2app! stamps a positional-only function"
+        );
+        let code = unsafe { pyre_interpreter::getcode(renamed) } as PyObjectRef;
+        assert_eq!(
+            unsafe { &*(code as *const pyre_interpreter::gateway::BuiltinCode) }.name,
+            "renamed"
         );
     }
 
@@ -405,6 +409,12 @@ mod tests {
             __majit_wrap_combine(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })
                 .expect("keyword-bound combine");
         assert_eq!(unsafe { w_int_get_value(via_keyword) }, 26);
+        // `activation._run(space, scope_w)` reads the same bound array.
+        let dict = unsafe { pyre_object::w_type_get_dict_ptr(cls) } as PyObjectRef;
+        let combine = unsafe { pyre_object::w_dict_getitem_str(dict, "combine") }.expect("combine");
+        let via_run =
+            unsafe { ((*activation_of(combine)).run)(bound) }.expect("activation combine");
+        assert_eq!(unsafe { w_int_get_value(via_run) }, 26);
 
         // The all-positional call omits `bias`, so its `#[default(0)]` applies.
         let via_positional =

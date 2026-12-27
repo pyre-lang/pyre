@@ -13,6 +13,10 @@ pyre_interpreter::py_module! {
         "error" => pyre_interpreter::builtins::lookup_exc_class("Exception")
             .expect("Exception installed"),
     },
+    interp2app: {
+        "setupterm" => interp_curses::setupterm,
+        "tigetstr"  => interp_curses::tigetstr,
+    },
     extra_init: |ns| {
         let mut ns = ns;
         let count = unsafe { fficurses::rpy_curses_int_count() };
@@ -23,54 +27,16 @@ pyre_interpreter::py_module! {
             let mut stored = pyre_object::with_roots!(ns => pyre_object::w_int_new(value));
             pyre_interpreter::__pyre_store!(ns, name, stored);
         }
-        fn install(
-            mut ns: pyre_object::PyObjectRef,
-            name: &'static str,
-            func: pyre_interpreter::BuiltinCodeFn,
-            arity: u16,
-            sig: Option<pyre_interpreter::Signature>,
-            ndef: usize,
-        ) -> pyre_object::PyObjectRef {
-            // `interp2app._getdefaults`: trailing optional positionals live
-            // on `Function.defs_w`. `setupterm(space, w_termname=None, fd=-1)`
-            // needs both slots; without them the binder treats the names as
-            // required.
-            let mut value = pyre_object::with_roots!(ns => pyre_interpreter::gateway::with_module(
-                "_minimal_curses",
-                pyre_interpreter::gateway::function_set_null_positional_defaults(
-                    pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
-                        name, func, arity, sig,
-                    ),
-                    ndef,
-                ),
-            ));
-            pyre_interpreter::__pyre_store!(ns, name, value);
-            ns
-        }
-        ns = install(
-            ns,
-            "setupterm",
-            interp_curses::setupterm,
-            interp_curses::setupterm_pyre_arity(),
-            interp_curses::setupterm_pyre_sig(),
-            interp_curses::setupterm_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "tigetstr",
-            interp_curses::tigetstr,
-            interp_curses::tigetstr_pyre_arity(),
-            interp_curses::tigetstr_pyre_sig(),
-            interp_curses::tigetstr_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "tparm",
-            interp_curses::tparm,
-            pyre_interpreter::HOPELESS,
-            Some(interp_curses::tparm_sig()),
-            0,
-        );
+        let mut tparm = pyre_object::with_roots!(ns => pyre_interpreter::gateway::with_module(
+            "_minimal_curses",
+            pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
+                "tparm",
+                interp_curses::tparm,
+                pyre_interpreter::HOPELESS,
+                Some(interp_curses::tparm_sig()),
+            ),
+        ));
+        pyre_interpreter::__pyre_store!(ns, "tparm", tparm);
         let _ = ns;
     },
 }

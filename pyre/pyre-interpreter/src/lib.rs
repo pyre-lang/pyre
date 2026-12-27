@@ -484,6 +484,9 @@ macro_rules! __pyre_store {
 ///     interpleveldefs: {
 ///         "pi"  => pyre_object::floatobject::w_float_new(pymath::math::PI),
 ///     },
+///     interp2app: {
+///         "collect" => interp_gc::collect,          // `#[pyre_function]`
+///     },
 ///     functions: {
 ///         "sin"   / 1 = interp_math::sin,           // fixed-arity
 ///         "atan2" / 2 = interp_math::atan2,
@@ -499,7 +502,9 @@ macro_rules! __pyre_store {
 /// `functions` / `module_functions` are PyPy's `interp_X.fn` string-ref
 /// shorthand expanded inline — the name appears once on the LHS, the
 /// function path once on the RHS, and the macro injects the
-/// `make_builtin_function*` call.  `extra_init: |ns| { ... }` is the
+/// `make_builtin_function*` call.  `interp2app` takes the path of a
+/// `#[pyre_function]`, whose signature already states the arity, the
+/// defaults and the activation.  `extra_init: |ns| { ... }` is the
 /// escape hatch for `buildloaders` / `startup` post-processing
 /// (constants loops, cfg gating).
 ///
@@ -520,6 +525,7 @@ macro_rules! py_module {
                 fn $ifn_name:ident ( $($ifn_args:tt)* ) $(-> $ifn_ret:ty)? $ifn_body:block
             )*
         })?
+        $(, interp2app: { $($i2a_key:literal => $($i2a_path:ident)::+),* $(,)? })?
         $(, functions: { $($fn_key:literal / $fn_arity:tt = $fn_path:expr $(; $fn_sig:expr)?),* $(,)? })?
         $(, module_functions: { $($mfn_key:literal / $mfn_arity:tt = $mfn_path:expr $(; $mfn_sig:expr)?),* $(,)? })?
         $(, extra_init: |$ns:ident| $body:block)?
@@ -615,20 +621,17 @@ macro_rules! py_module {
                     stringify!($ifn_name),
                     $crate::gateway::with_module(
                         $name,
-                        ::paste::paste! { [<$ifn_name _pyre_apply_kwonly_defaults>] }(
-                            $crate::gateway::function_set_null_positional_defaults(
-                                $crate::gateway::function_set_text_signature(
-                                    $crate::make_module_builtin_function_with_arity_and_maybe_sig(
-                                        stringify!($ifn_name),
-                                        $ifn_name,
-                                        ::paste::paste! { [<$ifn_name _pyre_arity>]() },
-                                        ::paste::paste! { [<$ifn_name _pyre_sig>]() },
-                                    ),
-                                    ::paste::paste! { [<$ifn_name _pyre_text_sig>]() },
-                                ),
-                                ::paste::paste! { [<$ifn_name _pyre_ndef>]() },
-                            ),
-                        ),
+                        $crate::interp2app!(stringify!($ifn_name), $ifn_name),
+                    )
+                );
+            )*)?
+            $($(
+                $crate::__pyre_put_new!(
+                    ns_slot,
+                    $i2a_key,
+                    $crate::gateway::with_module(
+                        $name,
+                        $crate::interp2app!($i2a_key, $($i2a_path)::+),
                     )
                 );
             )*)?
@@ -940,6 +943,44 @@ macro_rules! py_checked_arity_fn {
                             let __pyre_body: $crate::BuiltinCodeFn = $path;
                             __pyre_body(args)
                         }
+    };
+}
+
+/// `gateway.py interp2app(f)`: the module-level function object of a
+/// `#[pyre_function]`, under the app-level name `$key`.
+///
+/// `$f` is the path of the function. The signature, natural arity,
+/// `__text_signature__`, defaults and activation all come from the companions
+/// `#[pyre_function]` emits beside it, so nothing is restated here.
+///
+/// ```ignore
+/// interp2app!("collect", interp_gc::collect)
+/// ```
+#[macro_export]
+macro_rules! interp2app {
+    (@ $key:expr, [$($owner:tt)*] $head:ident :: $($rest:tt)+) => {
+        $crate::interp2app!(@ $key, [$($owner)* $head ::] $($rest)+)
+    };
+    (@ $key:expr, [$($owner:tt)*] $f:ident) => {
+        ::paste::paste! {
+            $($owner)* [<$f _pyre_apply_kwonly_defaults>](
+                $crate::gateway::function_set_null_positional_defaults(
+                    $crate::gateway::function_set_text_signature(
+                        $crate::make_module_builtin_function_with_arity_and_maybe_sig(
+                            $key,
+                            $($owner)* $f,
+                            $($owner)* [<$f _pyre_arity>](),
+                            $($owner)* [<$f _pyre_sig>](),
+                        ),
+                        $($owner)* [<$f _pyre_text_sig>](),
+                    ),
+                    $($owner)* [<$f _pyre_ndef>](),
+                ),
+            )
+        }
+    };
+    ($key:expr, $($f:tt)+) => {
+        $crate::interp2app!(@ $key, [] $($f)+)
     };
 }
 

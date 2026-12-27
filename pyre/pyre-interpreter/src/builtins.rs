@@ -3114,17 +3114,20 @@ pub(crate) fn init_memoryview_type(ns: PyObjectRef) {
         "index",
         make_builtin_function("index", memoryview_index),
     );
-    // `__exit__(self, *exc)`, `__release_buffer__(self, view)`,
-    // `__delitem__(self, *args)`, and `cast(format[, shape])` take variable
-    // / optional trailing arguments, so they register as plain
+    // `__exit__(self, *exc)` and `cast(format[, shape])` take variable /
+    // optional trailing arguments, so they register as plain
     // (non-arity-pinned) builtins.  `hex` shares bytes.hex's Signature so a
     // keyword call binds `sep` / `bytes_per_sep` before the forwarder runs.
+    type_ns_store(
+        ns_slot,
+        "__exit__",
+        make_builtin_function("__exit__", memoryview_exit),
+    );
     for (name, f) in [
-        ("__exit__", memoryview_exit as MvFn),
-        ("__release_buffer__", memoryview_release_buffer),
+        ("__release_buffer__", memoryview_release_buffer as MvFn),
         ("__delitem__", memoryview_delitem),
     ] {
-        type_ns_store(ns_slot, name, make_builtin_function(name, f));
+        type_ns_store(ns_slot, name, make_builtin_function_with_arity(name, f, 2));
     }
     type_ns_store(
         ns_slot,

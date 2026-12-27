@@ -2439,6 +2439,10 @@ crate::py_module! {
             parse_format(&fmt)?.calcsize()
         }
     },
+    interp2app: {
+        "unpack"      => struct_unpack,
+        "unpack_from" => struct_unpack_from,
+    },
     functions: {
         // `iter_unpack(fmt, buffer)` — an iterator over the records.
         "iter_unpack" / 2 = |args| {
@@ -2477,40 +2481,6 @@ crate::py_module! {
         // vararg `Signature`.  `has_vararg()` forces `HOPELESS`, routing the
         // positional path through the binder, which packs the excess
         // positionals into the tuple the body reads.
-        crate::__pyre_store!(ns, "unpack", crate::gateway::with_module(
-                "_struct",
-                struct_unpack_pyre_apply_kwonly_defaults(
-                    crate::gateway::function_set_null_positional_defaults(
-                        crate::gateway::function_set_text_signature(
-                            crate::make_module_builtin_function_with_arity_and_maybe_sig(
-                                "unpack",
-                                struct_unpack,
-                                struct_unpack_pyre_arity(),
-                                struct_unpack_pyre_sig(),
-                            ),
-                            struct_unpack_pyre_text_sig(),
-                        ),
-                        struct_unpack_pyre_ndef(),
-                    ),
-                ),
-            ));
-        crate::__pyre_store!(ns, "unpack_from", crate::gateway::with_module(
-                "_struct",
-                struct_unpack_from_pyre_apply_kwonly_defaults(
-                    crate::gateway::function_set_null_positional_defaults(
-                        crate::gateway::function_set_text_signature(
-                            crate::make_module_builtin_function_with_arity_and_maybe_sig(
-                                "unpack_from",
-                                struct_unpack_from,
-                                struct_unpack_from_pyre_arity(),
-                                struct_unpack_from_pyre_sig(),
-                            ),
-                            struct_unpack_from_pyre_text_sig(),
-                        ),
-                        struct_unpack_from_pyre_ndef(),
-                    ),
-                ),
-            ));
         crate::__pyre_store!(ns, "pack", crate::gateway::with_module(
                 "_struct",
                 crate::make_module_builtin_function_with_arity_and_maybe_sig(
@@ -2646,7 +2616,8 @@ fn struct_unpack(
 #[crate::pyre_function]
 fn struct_unpack_from(
     fmt_obj: PyObjectRef,
-    #[posonly] mut buffer: PyObjectRef,
+    __posonly__: (),
+    mut buffer: PyObjectRef,
     offset: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
     let has_offset = offset.is_some();

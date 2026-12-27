@@ -80,7 +80,8 @@ pub fn pyre_function(_attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+    let posonly_end = take_posonly_marker(&mut func.sig)?;
     let vis = &func.vis;
     let user_name = func.sig.ident.clone();
     let user_attrs = &func.attrs;
@@ -103,7 +104,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     let mut param_positional = Vec::<bool>::new();
     let mut has_varargs = false;
     let mut has_kw_markers = false;
-    let mut has_posonly = false;
+    let has_posonly = posonly_end.is_some();
     let mut kwonly_tail = false;
     let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
     let mut positional_ty_defaults = Vec::<(Type, Option<proc_macro2::TokenStream>)>::new();
@@ -132,15 +133,11 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         }
         let is_kwonly = pat_type.attrs.iter().any(|a| a.path().is_ident("kwonly"));
         let is_kwargs = pat_type.attrs.iter().any(|a| a.path().is_ident("kwargs"));
-        let is_posonly = pat_type.attrs.iter().any(|a| a.path().is_ident("posonly"));
         if is_kwonly {
             kwonly_tail = true;
         }
         if is_kwonly || is_kwargs {
             has_kw_markers = true;
-        }
-        if is_posonly {
-            has_posonly = true;
         }
         param_names.push(param_name(idx, pat_type));
         // Optional iff it has a `#[default(...)]` or is `Option<T>`.
@@ -227,7 +224,6 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         if let FnArg::Typed(pt) = arg {
             pt.attrs.retain(|a| {
                 !a.path().is_ident("default")
-                    && !a.path().is_ident("posonly")
                     && !a.path().is_ident("kwonly")
                     && !a.path().is_ident("kwargs")
             });
@@ -247,10 +243,14 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         .count();
     let qualifies_fastfunc =
         fastfunc_eligible(has_varargs, has_kw_markers, has_posonly, n_pos, false);
-    let fastfunc_name = format_ident!("__fastfunc_{}", user_name);
-    let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", user_name);
-    let (wrapper, fastfunc_items, run_items) = if qualifies_fastfunc {
-        let ws = w_param_idents(n_pos);
+    let has_activation = activation_applies(has_varargs, false);
+    let unwrap_fn_name = unwrap_fn_ident(qualifies_fastfunc, &user_name);
+    let stamp_code_fn = format_ident!("__pyre_stamp_code_{}", user_name);
+    let (wrapper, unwrap_items, run_items) = if has_activation {
+        // Every parameter owns one `scope_w` slot: the positionals, then the
+        // keyword-only tail, then `**kwargs` (`Signature.scope_length`).
+        let n_slots = param_names.len();
+        let ws = w_param_idents(n_slots);
         let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
         let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
         let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
@@ -271,9 +271,9 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         let fast_params = ws.iter().map(|w| {
             quote! { #w: ::pyre_object::PyObjectRef }
         });
-        let fastfunc_fn = quote! {
+        let unwrap_fn = quote! {
             #[allow(non_snake_case)]
-            fn #fastfunc_name(
+            fn #unwrap_fn_name(
                 #(#fast_params),*
             ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                 #fast_roots_open
@@ -283,31 +283,26 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 #body
             }
         };
-        let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", n_pos);
-        let activation_name = format_ident!("__pyre_activation_{}", user_name);
-        let stamp_code = quote! {
-            #[allow(non_snake_case)]
-            unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
-                ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
-                ::pyre_interpreter::gateway::builtin_code_set_activation(
-                    code,
-                    &#activation_name,
-                );
-            }
-        };
+        let stamp_code = emit_stamp_code(
+            &stamp_code_fn,
+            &user_name,
+            &unwrap_fn_name,
+            qualifies_fastfunc,
+            n_slots,
+        );
         (
             emit_unpack_trampoline(
                 vis,
                 &user_name,
-                &fastfunc_name,
-                n_pos,
+                &unwrap_fn_name,
+                n_slots,
                 quote! {
                     #kwargs_preamble
                     #count_preamble
                 },
             ),
-            quote! { #fastfunc_fn #stamp_code },
-            emit_run_activation(&user_name, &fastfunc_name, n_pos),
+            quote! { #unwrap_fn #stamp_code },
+            emit_run_activation(&user_name, &unwrap_fn_name, n_slots),
         )
     } else {
         let (roots_open, roots_close) = arg_roots_bracket(rooted);
@@ -340,14 +335,16 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     // `Signature` (`None`) and keeps the raw positional fast path.
     let sig_fn_name = format_ident!("{}_pyre_sig", user_name);
     let mut sig_stmts = Vec::<proc_macro2::TokenStream>::new();
-    let mut posonly_marked = false;
     let mut kwonly_marked = false;
     let mut raw_slice = false;
     // `_generate_text_signature` inputs, gathered beside the builder.
     let mut text_params = Vec::<TextSigParam>::new();
-    let mut text_posonlyargcount = 0;
+    let text_posonlyargcount = posonly_end.unwrap_or(0);
     let mut text_sig_possible = !has_varargs;
-    for arg in user_sig.inputs.iter() {
+    for (idx, arg) in user_sig.inputs.iter().enumerate() {
+        if posonly_end == Some(idx) {
+            sig_stmts.push(quote! { __b.marker_posonly(); });
+        }
         let FnArg::Typed(pt) = arg else { continue };
         let name_lit = match &*pt.pat {
             Pat::Ident(pi) => python_param_keyword(&pi.ident.to_string()),
@@ -375,17 +372,15 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             raw_slice = true;
             continue;
         }
-        if !posonly_marked && pt.attrs.iter().any(|a| a.path().is_ident("posonly")) {
-            sig_stmts.push(quote! { __b.marker_posonly(); });
-            posonly_marked = true;
-            text_posonlyargcount = text_params.len();
-        }
         if !kwonly_marked && pt.attrs.iter().any(|a| a.path().is_ident("kwonly")) {
             sig_stmts.push(quote! { __b.marker_kwonly(); });
             kwonly_marked = true;
         }
         text_params.push(TextSigParam::new(name_lit.clone(), pt, kwonly_marked)?);
         sig_stmts.push(quote! { __b.append(#name_lit); });
+    }
+    if posonly_end == Some(user_sig.inputs.len()) {
+        sig_stmts.push(quote! { __b.marker_posonly(); });
     }
     let sig_body = if raw_slice {
         quote! { ::std::option::Option::None }
@@ -454,15 +449,16 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     // Companion `<name>_pyre_apply_kwonly_defaults` — `interp2app._getdefaults`
     // → `Function.defs_w` / `Function.w_kw_defs`. Required names stay absent
-    // so `_match_signature` raises `ArgErrMissing`. A qualifying builtin also
-    // stamps `fastfunc_N` here (`BuiltinCode.__init__` `make_fastfunc`),
-    // through the Function's code object.
+    // so `_match_signature` raises `ArgErrMissing`. The activation, and
+    // `fastfunc_N` where the builtin qualifies, are stamped here through the
+    // Function's code object (`BuiltinCode.__init__` `make_activation` /
+    // `make_fastfunc`).
     let apply_kwonly_fn_name = format_ident!("{}_pyre_apply_kwonly_defaults", user_name);
     let apply_kwonly_fn_slot = format_ident!("__pyre_fn_slot");
     let pos_slots = trailing_positional_default_slots(&positional_ty_defaults, ndef);
     let apply_pos_stmts = positional_apply_to_slot(&apply_kwonly_fn_slot, &pos_slots);
     let apply_kwonly_stmts = kwonly_apply_to_slot(&apply_kwonly_fn_slot, &kwonly_default_pairs);
-    let stamped_fn = if qualifies_fastfunc {
+    let stamped_fn = if has_activation {
         stamp_after_make(&stamp_code_fn, quote! { function })
     } else {
         quote! { function }
@@ -497,7 +493,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     Ok(quote! {
         #inner_fn
-        #fastfunc_items
+        #unwrap_items
         #wrapper
         #sig_fn
         #text_sig_fn
@@ -767,7 +763,7 @@ fn w_param_idents(n: usize) -> Vec<syn::Ident> {
     (1..=n).map(|i| format_ident!("w{}", i)).collect()
 }
 
-/// Pin `w1..wN` across collecting unwraps inside `__fastfunc_*`.
+/// Pin `w1..wN` across the collecting unwraps of a named-slot body.
 fn fastfunc_roots_bracket(
     rooted: bool,
     ws: &[syn::Ident],
@@ -806,6 +802,53 @@ fn fastfunc_eligible(
     !is_property && !has_varargs && !has_kw_markers && !has_posonly && n <= 4
 }
 
+/// `UnwrapSpec_EmitRun.make_activation` runs for every unwrap spec:
+/// `visit_kwonly` / `visit_posonly` and any argument count are accepted, and
+/// only `UnwrapSpec_FastFunc_Unwrap` refuses them. A raw `&[PyObjectRef]`
+/// parameter has no `Signature` and so no bound `scope_w`; a property accessor
+/// is a `GetSetProperty` `fget` / `fset`, not a `BuiltinCode`.
+fn activation_applies(has_varargs: bool, is_property: bool) -> bool {
+    !has_varargs && !is_property
+}
+
+/// The function that unwraps the named slots and calls the behaviour. It is
+/// `fastfunc_N` itself when the unwrap spec qualifies.
+fn unwrap_fn_ident(qualifies_fastfunc: bool, name: &syn::Ident) -> syn::Ident {
+    if qualifies_fastfunc {
+        format_ident!("__fastfunc_{}", name)
+    } else {
+        format_ident!("__unwrap_{}", name)
+    }
+}
+
+/// `BuiltinCode.__init__`: `make_activation` for every unwrap spec, and
+/// `fastfunc_N` when `make_fastfunc` does not raise `FastFuncNotSupported`.
+fn emit_stamp_code(
+    stamp_code_fn: &syn::Ident,
+    name: &syn::Ident,
+    unwrap_fn: &syn::Ident,
+    qualifies_fastfunc: bool,
+    n: usize,
+) -> proc_macro2::TokenStream {
+    let activation_name = format_ident!("__pyre_activation_{}", name);
+    let stamp_fastfunc = if qualifies_fastfunc {
+        let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", n);
+        quote! { ::pyre_interpreter::gateway::#stamp_setter(code, #unwrap_fn); }
+    } else {
+        quote! {}
+    };
+    quote! {
+        #[allow(non_snake_case)]
+        unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
+            #stamp_fastfunc
+            ::pyre_interpreter::gateway::builtin_code_set_activation(
+                code,
+                &#activation_name,
+            );
+        }
+    }
+}
+
 /// `BuiltinCodeN.fast_natural_arity = N` when `fastfunc_eligible`, else
 /// `Code.HOPELESS`.
 fn fast_natural_arity_tokens(qualifies: bool, n: usize) -> proc_macro2::TokenStream {
@@ -817,8 +860,8 @@ fn fast_natural_arity_tokens(qualifies: bool, n: usize) -> proc_macro2::TokenStr
     }
 }
 
-/// Unwrap a `__fastfunc_*` parameter from a named `w_i` slot. Through the
-/// trampoline a missing trailing argument arrives as `PY_NULL` and
+/// Unwrap a parameter from a named `w_i` slot. Through the activation and
+/// the trampoline a missing argument arrives as `PY_NULL` and
 /// `#[default]` / `Option<T>` applies; through `fastcall_N` every argument
 /// is present (`BuiltinCode.__init__` `make_fastfunc`).
 fn unwrap_arg_named(
@@ -938,8 +981,8 @@ fn unwrap_arg_named(
 
 /// `UnwrapSpec_EmitRun._make_unwrap_activation_class` / `scopenext`:
 /// `getarrayitem` each slot via `FixedObjectArray` `Index` (`args.get(i)` /
-/// `PY_NULL` when `i >= len`), then `return self.behavior(...)` as
-/// `__fastfunc_*`. `getarrayitem` does not collect, so `__run_*` holds no
+/// `PY_NULL` when `i >= len`), then `return self.behavior(...)` through
+/// `unwrap_fn`. `getarrayitem` does not collect, so `__run_*` holds no
 /// shadow-stack pin of `scope_w`. The host never forms a slice of the
 /// array, and the function returns only `PyObjectRef`.
 ///
@@ -949,7 +992,7 @@ fn unwrap_arg_named(
 /// `icf_identity!` holds them apart under a folding linker.
 fn emit_run_activation(
     name: &syn::Ident,
-    fastfunc: &syn::Ident,
+    unwrap_fn: &syn::Ident,
     n: usize,
 ) -> proc_macro2::TokenStream {
     let run_name = format_ident!("__run_{}", name);
@@ -959,7 +1002,7 @@ fn emit_run_activation(
     let body = if n == 0 {
         quote! {
             let _ = scope_w;
-            #fastfunc()
+            #unwrap_fn()
         }
     } else {
         let loads = ws.iter().enumerate().map(|(i, w)| {
@@ -983,7 +1026,7 @@ fn emit_run_activation(
                 unsafe { (*__pyre_arr).len }
             };
             #(#loads)*
-            #fastfunc(#(#ws),*)
+            #unwrap_fn(#(#ws),*)
         }
     };
     quote! {
@@ -1027,14 +1070,14 @@ fn emit_run_activation(
     }
 }
 
-/// Slice trampoline for a `__fastfunc_*` body. `BuiltinCode.funcrun_obj`
+/// Slice trampoline for a named-slot body. `BuiltinCode.funcrun_obj`
 /// binds through `args.parse_obj` before `BuiltinActivation._run`; a
 /// registration with no signature never takes that path, so the same
 /// guards the non-fastfunc wrapper emits run here before the unpack.
 fn emit_unpack_trampoline(
     vis: &syn::Visibility,
     name: &syn::Ident,
-    fastfunc: &syn::Ident,
+    unwrap_fn: &syn::Ident,
     n: usize,
     guards: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
@@ -1059,13 +1102,13 @@ fn emit_unpack_trampoline(
         ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
             #guards
             #(#copies)*
-            #fastfunc(#(#ws),*)
+            #unwrap_fn(#(#ws),*)
         }
     }
 }
 
-/// Stamp `fastfunc_N` on a just-built Function (`BuiltinCode.__init__`
-/// `make_fastfunc`), after `make_builtin_function_with_arity_and_maybe_sig`.
+/// Stamp the activation and `fastfunc_N` on a just-built Function
+/// (`BuiltinCode.__init__`), after `make_builtin_function_with_arity_and_maybe_sig`.
 fn stamp_after_make(
     stamp_fn: &syn::Ident,
     built: proc_macro2::TokenStream,
@@ -1677,6 +1720,39 @@ fn reject_duplicate_param_names(names: &[String], span: proc_macro2::Span) -> sy
         }
     }
     Ok(())
+}
+
+/// Remove the `__posonly__: ()` marker from a parameter list. As in an
+/// upstream signature (`def id(space, w_object, __posonly__=None)`), the
+/// marker follows the last positional-only parameter and is not one itself
+/// (`visit_posonly`). Returns how many parameters precede it, the receiver not
+/// counted.
+fn take_posonly_marker(sig: &mut syn::Signature) -> syn::Result<Option<usize>> {
+    fn is_marker(arg: &FnArg) -> bool {
+        matches!(arg, FnArg::Typed(pt)
+            if matches!(&*pt.pat, Pat::Ident(pi) if pi.ident == "__posonly__"))
+    }
+    let Some(at) = sig.inputs.iter().position(is_marker) else {
+        return Ok(None);
+    };
+    let before = sig.inputs.iter().take(at);
+    let end = before.filter(|arg| matches!(arg, FnArg::Typed(_))).count();
+    let marker = sig.inputs[at].span();
+    if end == 0 {
+        return Err(syn::Error::new(
+            marker,
+            "`__posonly__` needs a parameter before it",
+        ));
+    }
+    sig.inputs = std::mem::take(&mut sig.inputs)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, arg)| (i != at).then_some(arg))
+        .collect();
+    if sig.inputs.iter().any(is_marker) {
+        return Err(syn::Error::new(marker, "`__posonly__` appears twice"));
+    }
+    Ok(Some(end))
 }
 
 /// The keyword name a parameter binds under — its identifier, or a
@@ -3631,6 +3707,13 @@ fn expand_pyre_methods(
         ));
     }
     let self_ty = (*imp.self_ty).clone();
+    let mut posonly_ends = Vec::<Option<usize>>::new();
+    for item in imp.items.iter_mut() {
+        posonly_ends.push(match item {
+            ImplItem::Fn(m) => take_posonly_marker(&mut m.sig)?,
+            _ => None,
+        });
+    }
     let getter_names: std::collections::HashSet<String> = imp
         .items
         .iter()
@@ -3667,6 +3750,7 @@ fn expand_pyre_methods(
             }
         };
         imp.items.push(synth);
+        posonly_ends.push(None);
     }
 
     // Collect (python_name, wrapper_ident) per method as we rewrite the
@@ -3683,7 +3767,7 @@ fn expand_pyre_methods(
     // fset=)` where both handlers share the python-visible name.
     let mut properties: Vec<PropEntry> = Vec::new();
 
-    for item in imp.items.iter() {
+    for (item, posonly_end) in imp.items.iter().zip(posonly_ends) {
         let ImplItem::Fn(m) = item else { continue };
         if m.sig.asyncness.is_some()
             || m.sig.constness.is_some()
@@ -3870,7 +3954,7 @@ fn expand_pyre_methods(
         let mut sig_stmts = Vec::<proc_macro2::TokenStream>::new();
         let mut has_varargs = false;
         let mut has_kw_markers = false;
-        let mut has_posonly = false;
+        let has_posonly = posonly_end.is_some();
         let mut kwonly_tail = false;
         let mut kwonly_marked = false;
         let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
@@ -3892,15 +3976,14 @@ fn expand_pyre_methods(
             }
             let is_kwonly = pt.attrs.iter().any(|a| a.path().is_ident("kwonly"));
             let is_kwargs = pt.attrs.iter().any(|a| a.path().is_ident("kwargs"));
-            let is_posonly = pt.attrs.iter().any(|a| a.path().is_ident("posonly"));
             if is_kwonly {
                 kwonly_tail = true;
             }
             if is_kwonly || is_kwargs {
                 has_kw_markers = true;
             }
-            if is_posonly {
-                has_posonly = true;
+            if posonly_end == Some(offset) {
+                sig_stmts.push(quote! { __b.marker_posonly(); });
             }
             let pname = param_name(offset, pt);
             // A bare `&[PyObjectRef]` (raw whole-args passthrough) suppresses
@@ -4178,6 +4261,7 @@ fn expand_pyre_methods(
             .filter(|&&positional| positional)
             .count();
         let method_n = first_arg_idx + n_pos_user;
+        let n_slots = first_arg_idx + param_names.len();
         let qualifies_fastfunc = fastfunc_eligible(
             has_varargs,
             has_kw_markers,
@@ -4186,11 +4270,12 @@ fn expand_pyre_methods(
             is_property,
         );
         let method_arity = fast_natural_arity_tokens(qualifies_fastfunc, method_n);
-        let fastfunc_name = format_ident!("__fastfunc_{}", mname);
-        let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", mname);
+        let has_activation = activation_applies(has_varargs, is_property);
+        let unwrap_fn_name = unwrap_fn_ident(qualifies_fastfunc, mname);
+        let stamp_code_fn = format_ident!("__pyre_stamp_code_{}", mname);
         let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
-        if qualifies_fastfunc {
-            let ws = w_param_idents(method_n);
+        if has_activation {
+            let ws = w_param_idents(n_slots);
             let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
             let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
             let mut fast_reread = Vec::<proc_macro2::TokenStream>::new();
@@ -4275,7 +4360,7 @@ fn expand_pyre_methods(
             });
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
-                fn #fastfunc_name(
+                fn #unwrap_fn_name(
                     #(#fast_params),*
                 ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                     #fast_recv_check
@@ -4288,24 +4373,19 @@ fn expand_pyre_methods(
                     #body
                 }
             });
-            let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", method_n);
-            let activation_name = format_ident!("__pyre_activation_{}", mname);
-            wrappers.push(quote! {
-                #[allow(non_snake_case)]
-                unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
-                    ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
-                    ::pyre_interpreter::gateway::builtin_code_set_activation(
-                        code,
-                        &#activation_name,
-                    );
-                }
-            });
+            wrappers.push(emit_stamp_code(
+                &stamp_code_fn,
+                mname,
+                &unwrap_fn_name,
+                qualifies_fastfunc,
+                n_slots,
+            ));
             let pub_vis: syn::Visibility = parse_quote! { pub };
             wrappers.push(emit_unpack_trampoline(
                 &pub_vis,
                 &wrapper_name,
-                &fastfunc_name,
-                method_n,
+                &unwrap_fn_name,
+                n_slots,
                 quote! {
                     #recv_check
                     #kwargs_preamble
@@ -4357,8 +4437,8 @@ fn expand_pyre_methods(
                 );
             }
         });
-        if qualifies_fastfunc {
-            wrappers.push(emit_run_activation(mname, &fastfunc_name, method_n));
+        if has_activation {
+            wrappers.push(emit_run_activation(mname, &unwrap_fn_name, n_slots));
         }
         // The argument `Signature` this method binds keywords against.  An
         // instance method prepends `self` as a positional-only slot (filled by
@@ -4368,13 +4448,19 @@ fn expand_pyre_methods(
         // `#[staticmethod]` / `#[classmethod]` name every slot (including
         // `cls`) as a typed parameter, so they append no synthetic receiver.
         let sig_receiver = if matches!(kind, MethodKind::Instance) {
+            // The receiver is positional-only by itself; a `__posonly__` marker
+            // further on covers it too.
+            let marker = (!has_posonly).then(|| quote! { __b.marker_posonly(); });
             quote! {
                 __b.append("self");
-                __b.marker_posonly();
+                #marker
             }
         } else {
             quote! {}
         };
+        if posonly_end == Some(param_names.len()) {
+            sig_stmts.push(quote! { __b.marker_posonly(); });
+        }
         let method_sig_body = if has_varargs {
             quote! { ::std::option::Option::None }
         } else {
@@ -4400,7 +4486,7 @@ fn expand_pyre_methods(
         // `**kwargs` slot leaves the method without a signature.
         let text_signature =
             if matches!(kind, MethodKind::Instance) && !has_varargs && text_sig_possible {
-                generate_text_signature("$self", &text_params, 0)
+                generate_text_signature("$self", &text_params, posonly_end.unwrap_or(0))
             } else {
                 None
             };
@@ -4432,7 +4518,7 @@ fn expand_pyre_methods(
                 )
             }
         };
-        let raw_fn = if qualifies_fastfunc {
+        let raw_fn = if has_activation {
             stamp_after_make(&stamp_code_fn, raw_fn)
         } else {
             raw_fn
@@ -4511,7 +4597,7 @@ fn expand_pyre_methods(
                         )
                     }
                 };
-                let descr = if qualifies_fastfunc {
+                let descr = if has_activation {
                     stamp_after_make(&stamp_code_fn, descr)
                 } else {
                     descr
@@ -4859,35 +4945,59 @@ mod tests {
     }
 
     #[test]
-    fn posonly_body_emits_no_fastfunc() {
-        let with_posonly = expand_fn("fn add(a: i64, #[posonly] b: i64) -> i64 { a + b }");
+    fn posonly_body_emits_an_activation_and_no_fastfunc() {
+        let with_posonly = expand_fn("fn add(a: i64, __posonly__: (), b: i64) -> i64 { a + b }");
         assert!(
             !with_posonly.contains("__fastfunc_"),
-            "#[posonly] must not emit __fastfunc_: {with_posonly}"
+            "`__posonly__` must not emit __fastfunc_: {with_posonly}"
         );
+        let run = fn_item_until_next(&with_posonly, "__run_add", "add_pyre_apply_kwonly_defaults");
         assert!(
-            !with_posonly.contains("__run_"),
-            "#[posonly] must not emit __run_: {with_posonly}"
+            run.contains("__unwrap_add (w1 , w2)"),
+            "`__posonly__` __run_ hands both slots to the unwrap body: {run}"
         );
+        let stamp = fn_item_until_next(&with_posonly, "__pyre_stamp_code_add", "add");
         assert!(
-            !with_posonly.contains("builtin_code_set_activation"),
-            "#[posonly] must not stamp activation: {with_posonly}"
+            stamp.contains("builtin_code_set_activation")
+                && !stamp.contains("builtin_code_set_fastfunc_"),
+            "`__posonly__` stamps the activation alone: {stamp}"
         );
         let arity = fn_item_until_next(&with_posonly, "add_pyre_arity", "add_pyre_ndef");
         assert!(
             arity.contains("HOPELESS"),
-            "#[posonly] `_pyre_arity` is HOPELESS: {arity}"
+            "`__posonly__` `_pyre_arity` is HOPELESS: {arity}"
         );
         let methods = expand_methods(
-            "impl Foo { #[staticmethod] fn add(a: i64, #[posonly] b: i64) -> i64 { a + b } }",
+            "impl Foo { #[staticmethod] fn add(a: i64, __posonly__: (), b: i64) -> i64 { a + b } }",
         );
         assert!(
             !methods.contains("__fastfunc_"),
-            "#[posonly] method must not emit __fastfunc_: {methods}"
+            "`__posonly__` method must not emit __fastfunc_: {methods}"
         );
         assert!(
             methods.contains("HOPELESS"),
-            "#[posonly] method arity is HOPELESS: {methods}"
+            "`__posonly__` method arity is HOPELESS: {methods}"
+        );
+        assert!(
+            methods.contains("__run_add") && methods.contains("builtin_code_set_activation"),
+            "`__posonly__` method stamps an activation: {methods}"
+        );
+        let all = expand_fn("fn add(a: i64, b: i64, __posonly__: ()) -> i64 { a + b }");
+        assert!(
+            all.contains("append (\"b\") ; __b . marker_posonly")
+                && all.contains("($module, a, b, /)"),
+            "a trailing marker covers every parameter: {all}"
+        );
+        assert!(
+            !all.contains("__posonly__"),
+            "the marker is not a parameter: {all}"
+        );
+        let method =
+            expand_methods("impl Foo { fn add(&self, b: i64, __posonly__: ()) -> i64 { b } }");
+        assert_eq!(
+            method.matches("marker_posonly").count(),
+            1,
+            "one marker covers the receiver and `b`: {method}"
         );
         let without = expand_fn("fn add(a: i64, b: i64) -> i64 { a + b }");
         assert!(
@@ -4916,6 +5026,43 @@ mod tests {
         );
     }
 
+    /// `UnwrapSpec_EmitRun.scopenext` numbers the receiver, the positionals
+    /// and the keyword-only tail in one run; a raw whole-args slice and a
+    /// property accessor have no bound scope.
+    #[test]
+    fn every_signature_emits_an_activation_over_all_scope_slots() {
+        let kwonly = expand_fn(
+            "fn dump(a: PyObjectRef, #[kwonly] b: i64, #[kwonly] #[default(1i64)] c: i64) -> i64 { b }",
+        );
+        let run = fn_item_until_next(&kwonly, "__run_dump", "dump_pyre_apply_kwonly_defaults");
+        assert!(
+            run.contains("__unwrap_dump (w1 , w2 , w3)"),
+            "keyword-only slots follow the positionals: {run}"
+        );
+        assert!(!kwonly.contains("builtin_code_set_fastfunc_"), "{kwonly}");
+
+        let five = expand_fn("fn five(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { a }");
+        let run5 = fn_item_until_next(&five, "__run_five", "five_pyre_apply_kwonly_defaults");
+        assert!(
+            run5.contains("__unwrap_five (w1 , w2 , w3 , w4 , w5)"),
+            "more than four arguments still bind through the activation: {run5}"
+        );
+
+        let method =
+            expand_methods("impl Foo { fn put(&self, a: i64, #[kwonly] b: i64) -> i64 { b } }");
+        let unwrap = fn_item_until_next(&method, "__unwrap_put", "__pyre_stamp_code_put");
+        assert!(
+            unwrap.find("receiver_mismatch").unwrap() < unwrap.find("gateway_int_w").unwrap(),
+            "the receiver is checked before any argument is unwrapped: {unwrap}"
+        );
+        assert!(method.contains("__unwrap_put (w1 , w2 , w3)"), "{method}");
+
+        let raw = expand_fn("fn raw(args: &[PyObjectRef]) -> i64 { 0 }");
+        assert!(!raw.contains("builtin_code_set_activation"), "{raw}");
+        let property = expand_methods("impl Foo { #[getter] fn size(&self) -> i64 { 0 } }");
+        assert!(!property.contains("__run_"), "{property}");
+    }
+
     #[test]
     fn fastfunc_eligible_emits_run_and_activation_stamp() {
         let expanded = expand_fn("fn pair(a: i64, #[default(0i64)] b: i64) -> i64 { a + b }");
@@ -4923,7 +5070,7 @@ mod tests {
             expanded.contains("__run_pair"),
             "defaulted positionals emit __run_: {expanded}"
         );
-        let stamp = fn_item_until_next(&expanded, "__pyre_stamp_fastfunc_code_pair", "pair");
+        let stamp = fn_item_until_next(&expanded, "__pyre_stamp_code_pair", "pair");
         assert!(
             stamp.contains("builtin_code_set_activation"),
             "stamp sets activation next to fastfunc: {stamp}"
@@ -4986,11 +5133,8 @@ mod tests {
             methods.contains("__run_bits"),
             "eligible method emits __run_: {methods}"
         );
-        let method_stamp = fn_item_until_next(
-            &methods,
-            "__pyre_stamp_fastfunc_code_bits",
-            "__majit_wrap_bits",
-        );
+        let method_stamp =
+            fn_item_until_next(&methods, "__pyre_stamp_code_bits", "__majit_wrap_bits");
         assert!(
             method_stamp.contains("builtin_code_set_activation"),
             "method stamp sets activation: {method_stamp}"
@@ -5047,11 +5191,7 @@ mod tests {
     #[test]
     fn fastfunc_instance_method_checks_receiver_before_unwrap() {
         let expanded = expand_methods("impl Foo { fn bits(&self, k: i64) -> i64 { k } }");
-        let fastfunc = fn_item_until_next(
-            &expanded,
-            "__fastfunc_bits",
-            "__pyre_stamp_fastfunc_code_bits",
-        );
+        let fastfunc = fn_item_until_next(&expanded, "__fastfunc_bits", "__pyre_stamp_code_bits");
         let recv = fastfunc
             .find("receiver_mismatch")
             .unwrap_or_else(|| panic!("missing receiver_mismatch in {fastfunc}"));

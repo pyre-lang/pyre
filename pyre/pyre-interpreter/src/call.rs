@@ -2145,6 +2145,7 @@ pub fn builtin_code_call_positional(
                                 sig,
                                 &args_now,
                                 &[],
+                                function_num_defaults(roots.get(fn_slot)),
                                 err,
                             )
                         });
@@ -3746,6 +3747,11 @@ fn function_defaults_vec(func: PyObjectRef) -> Option<Vec<PyObjectRef>> {
     Some(out)
 }
 
+/// `len(func.defs_w)`.
+fn function_num_defaults(func: PyObjectRef) -> usize {
+    unsafe { crate::function::function_list_len(crate::function_get_defaults(func)) }
+}
+
 fn bind_from_callable(
     callable: PyObjectRef,
     sig: &crate::Signature,
@@ -4601,7 +4607,12 @@ pub fn call_with_kwargs_in_ctx_impl(
                                 .collect();
                             let err = unsafe {
                                 crate::gateway::builtin_code_binding_error(
-                                    code, sig, &pos_now, &kw_names, err,
+                                    code,
+                                    sig,
+                                    &pos_now,
+                                    &kw_names,
+                                    function_num_defaults(current_callable()),
+                                    err,
                                 )
                             };
                             let _roots = pyre_object::gc_roots::push_roots();
@@ -4681,7 +4692,12 @@ pub fn call_with_kwargs_in_ctx_impl(
                             .collect();
                         return Err(unsafe {
                             crate::gateway::builtin_code_binding_error(
-                                code, sig, &pos_now, &kw_names, err,
+                                code,
+                                sig,
+                                &pos_now,
+                                &kw_names,
+                                function_num_defaults(current_callable()),
+                                err,
                             )
                         });
                     }

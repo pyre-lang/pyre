@@ -41,6 +41,16 @@ pyre_interpreter::py_module! {
         "GcRef"               => gcref::type_object(),
         "hooks"               => hook::hooks_object(),
     },
+    interp2app: {
+        "collect"            => interp_gc::collect,
+        "collect_step"       => interp_gc::collect_step,
+        "enable_finalizers"  => interp_gc::enable_finalizers,
+        "disable_finalizers" => interp_gc::disable_finalizers,
+        "get_objects"        => referents::get_objects,
+        "_get_stats"         => referents::get_stats,
+        "get_stats"          => app_referents::get_stats,
+        "dump_rpy_heap"      => app_referents::dump_rpy_heap,
+    },
     functions: {
         "disable"              / 0 = interp_gc::disable,
         "enable"               / 0 = interp_gc::enable,
@@ -64,109 +74,6 @@ pyre_interpreter::py_module! {
         "freeze"               / 0 = interp_gc::freeze,
         "unfreeze"             / 0 = interp_gc::unfreeze,
         "get_freeze_count"     / 0 = interp_gc::get_freeze_count,
-    },
-    // moduledef.py binds these by submodule path (`interp_gc.collect`,
-    // `referents.get_stats`, `app_referents.dump_rpy_heap`). The function
-    // pointer is that submodule function; this table only stores it.
-    extra_init: |ns| {
-        let mut ns = ns;
-        fn install(
-            mut ns: PyObjectRef,
-            name: &'static str,
-            func: pyre_interpreter::BuiltinCodeFn,
-            arity: u16,
-            sig: Option<pyre_interpreter::Signature>,
-            text_sig: Option<&'static str>,
-            ndef: usize,
-        ) -> PyObjectRef {
-            let mut value = pyre_object::with_roots!(ns => pyre_interpreter::gateway::with_module(
-                "gc",
-                pyre_interpreter::function_set_null_positional_defaults(
-                    pyre_interpreter::gateway::function_set_text_signature(
-                        pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
-                            name, func, arity, sig,
-                        ),
-                        text_sig,
-                    ),
-                    ndef,
-                ),
-            ));
-            pyre_interpreter::__pyre_store!(ns, name, value);
-            ns
-        }
-        ns = install(
-            ns,
-            "collect",
-            interp_gc::collect,
-            interp_gc::collect_pyre_arity(),
-            interp_gc::collect_pyre_sig(),
-            interp_gc::collect_pyre_text_sig(),
-            interp_gc::collect_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "collect_step",
-            interp_gc::collect_step,
-            interp_gc::collect_step_pyre_arity(),
-            interp_gc::collect_step_pyre_sig(),
-            interp_gc::collect_step_pyre_text_sig(),
-            interp_gc::collect_step_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "enable_finalizers",
-            interp_gc::enable_finalizers,
-            interp_gc::enable_finalizers_pyre_arity(),
-            interp_gc::enable_finalizers_pyre_sig(),
-            interp_gc::enable_finalizers_pyre_text_sig(),
-            interp_gc::enable_finalizers_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "disable_finalizers",
-            interp_gc::disable_finalizers,
-            interp_gc::disable_finalizers_pyre_arity(),
-            interp_gc::disable_finalizers_pyre_sig(),
-            interp_gc::disable_finalizers_pyre_text_sig(),
-            interp_gc::disable_finalizers_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "get_objects",
-            referents::get_objects,
-            referents::get_objects_pyre_arity(),
-            referents::get_objects_pyre_sig(),
-            referents::get_objects_pyre_text_sig(),
-            referents::get_objects_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "_get_stats",
-            referents::get_stats,
-            referents::get_stats_pyre_arity(),
-            referents::get_stats_pyre_sig(),
-            referents::get_stats_pyre_text_sig(),
-            referents::get_stats_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "get_stats",
-            app_referents::get_stats,
-            app_referents::get_stats_pyre_arity(),
-            app_referents::get_stats_pyre_sig(),
-            app_referents::get_stats_pyre_text_sig(),
-            app_referents::get_stats_pyre_ndef(),
-        );
-        ns = install(
-            ns,
-            "dump_rpy_heap",
-            app_referents::dump_rpy_heap,
-            app_referents::dump_rpy_heap_pyre_arity(),
-            app_referents::dump_rpy_heap_pyre_sig(),
-            app_referents::dump_rpy_heap_pyre_text_sig(),
-            app_referents::dump_rpy_heap_pyre_ndef(),
-        );
-        let _ = ns;
     },
 }
 
