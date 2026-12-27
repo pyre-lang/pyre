@@ -1113,14 +1113,27 @@ impl StructFieldRegistry {
     /// intern spelling and would make [`Self::unique_suffix_owner_key`]
     /// ambiguous, so it is ignored here. [`Self::lookup_fields`] remains
     /// the template-row fallback (`RangeInclusive<i64>` → `RangeInclusive`).
+    ///
+    /// A template name whose class identity is its unique instantiation
+    /// (`record_struct_id`) is that one class object (`bookkeeper.py`
+    /// `getuniqueclassdef`), so its rows are the instantiation's resolved
+    /// rows. The `??TypeVar` rows of the template are not its field list.
     pub(crate) fn intern_field_rows(&self, owner: &str) -> Option<&[FieldRow]> {
-        if let Some(rows) = self.fields.get(owner) {
-            return Some(rows.as_slice());
+        let rows = if let Some(rows) = self.fields.get(owner) {
+            rows.as_slice()
+        } else if let Some(key) = self.unique_longer_owner_key(owner) {
+            self.fields.get(key)?.as_slice()
+        } else {
+            self.lookup_fields(owner)?
+        };
+        if crate::front::mir::field_rows_are_unresolved_template(rows)
+            && let Some(Some(ci)) = self.class_identity.get(owner)
+            && let Some(resolved) = self.fields.get(&ci.spelling)
+            && !crate::front::mir::field_rows_are_unresolved_template(resolved)
+        {
+            return Some(resolved.as_slice());
         }
-        if let Some(key) = self.unique_longer_owner_key(owner) {
-            return self.fields.get(key).map(Vec::as_slice);
-        }
-        self.lookup_fields(owner)
+        Some(rows)
     }
 
     /// Internable struct-root spelling: an unsuffixed harvest hit
@@ -2463,6 +2476,54 @@ mod tests {
         assert!(
             !reg.struct_root_rows_known("Foo<i64>"),
             "nonsplit template rows must not intern a suffixed local struct"
+        );
+    }
+
+    /// A unique instantiation's class identity answers its resolved rows
+    /// for every alias of that one class; a template without one stays unresolved.
+    #[test]
+    fn intern_field_rows_of_a_unique_instantiation_are_its_resolved_rows() {
+        let mut reg = StructFieldRegistry::default();
+        let template_rows = vec![("__pos_0".to_string(), "Box<[??TypeVar#0]>".to_string())];
+        reg.fields
+            .insert("Names".to_string(), template_rows.clone());
+        reg.fields
+            .insert("bytecode::Names".to_string(), template_rows);
+        reg.fields.insert(
+            "bytecode::Names<String>".to_string(),
+            vec![("__pos_0".to_string(), "Box<[String]>".to_string())],
+        );
+        let identity = ClassIdentity::new(
+            majit_ir::descr::StructId::from_canonical("bytecode::Names"),
+            "bytecode::Names<String>",
+            LayoutKind::default(),
+        );
+        for name in ["Names", "bytecode::Names", "bytecode::Names<String>"] {
+            reg.class_identity
+                .insert(name.to_string(), Some(identity.clone()));
+        }
+        for name in ["Names", "bytecode::Names", "bytecode::Names<String>"] {
+            let rows = reg
+                .intern_field_rows(name)
+                .expect("unique instantiation rows");
+            assert_eq!(rows[0].ty, "Box<[String]>");
+        }
+        reg.fields.insert(
+            "m::Pair".to_string(),
+            vec![("item".to_string(), "??TypeVar#0".to_string())],
+        );
+        reg.class_identity.insert(
+            "m::Pair".to_string(),
+            Some(ClassIdentity::new(
+                majit_ir::descr::StructId::from_canonical("m::Pair"),
+                "m::Pair",
+                LayoutKind::default(),
+            )),
+        );
+        assert_eq!(
+            reg.intern_field_rows("m::Pair")
+                .map(|rows| rows[0].ty.as_str()),
+            Some("??TypeVar#0")
         );
     }
 

@@ -24803,7 +24803,7 @@ mod tests {
             .iter()
             .find_map(|constant| match constant {
                 ConstantData::Code { code } if code.obj_name.as_str() == name => {
-                    Some((**code).clone())
+                    Some(pyre_interpreter::nested_code(code).clone())
                 }
                 _ => None,
             })

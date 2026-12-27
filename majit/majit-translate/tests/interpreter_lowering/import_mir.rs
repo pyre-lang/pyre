@@ -323,13 +323,13 @@ fn check_pycode_code_ptr_is_raw_int_kind(program: &SemanticProgram) {
     // `field_row_struct_identity` intern's a raw-pointer field as
     // `lltype.py` `Ptr` of the TypeDecl identity (`class_identity_spelling`
     // / `intern_adt_type_decl_identity`), so a unique-leaf `CodeObject`
-    // harvest is `*const bytecode::CodeObject<…>` when the pointee carries
+    // harvest is `*const bytecode::UnverifiedCodeObject<…>` when the pointee carries
     // type args.
     let pointee = spelling.strip_prefix("*const ").unwrap_or(spelling);
     let leaf = pointee.split('<').next().unwrap_or(pointee);
     assert!(
-        leaf == "CodeObject" || leaf.ends_with("::CodeObject"),
-        "PyCode.code_ptr spelling must intern CodeObject, got {spelling}"
+        leaf == "UnverifiedCodeObject" || leaf.ends_with("::UnverifiedCodeObject"),
+        "PyCode.code_ptr spelling must intern UnverifiedCodeObject, got {spelling}"
     );
     let w_code = program
         .functions
@@ -402,8 +402,8 @@ fn check_pycode_code_ptr_is_raw_int_kind(program: &SemanticProgram) {
         .find(|f| f.name == "is_coroutine" && f.module_path == "baseobjspace")
         .expect("baseobjspace::is_coroutine graph");
     // Intern keys are `canonical_struct_name` of the crate-stripped TypeDecl
-    // path (`bytecode::CodeObject`). Production publishes struct_origins
-    // before annotation; do the same so a bare `CodeObject` intern lands
+    // path (`bytecode::UnverifiedCodeObject`). Production publishes struct_origins
+    // before annotation; do the same so a bare `UnverifiedCodeObject` intern lands
     // on that identity.
     majit_ir::descr::register_struct_origins(program.struct_origins.clone());
     let mut callcontrol = CallControl::new();
@@ -465,8 +465,8 @@ fn check_pycode_code_ptr_is_raw_int_kind(program: &SemanticProgram) {
 
     let bk = callcontrol.bookkeeper().expect("dual-gate bookkeeper");
     let classdef = bk
-        .getuniqueclassdef_for_struct_root("CodeObject")
-        .expect("CodeObject classdef");
+        .getuniqueclassdef_for_struct_root("UnverifiedCodeObject")
+        .expect("UnverifiedCodeObject classdef");
     let flavor = classdef
         .borrow()
         .classdesc

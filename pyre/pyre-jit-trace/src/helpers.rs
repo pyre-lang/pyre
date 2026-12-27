@@ -2242,7 +2242,7 @@ mod tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some(code.as_ref().clone()),
+                ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
                 _ => None,
             })
             .expect("expected nested function code");

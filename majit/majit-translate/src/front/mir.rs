@@ -4517,7 +4517,9 @@ fn declaration_order_instantiation_layout(
 /// `InstanceRepr._setup_repr` builds one field list per class from
 /// resolved attribute reprs; an unresolved list is not that field
 /// list (`heaptracker.py` `all_fielddescrs`).
-fn field_rows_are_unresolved_template(rows: &[crate::front::semantic::FieldRow]) -> bool {
+pub(crate) fn field_rows_are_unresolved_template(
+    rows: &[crate::front::semantic::FieldRow],
+) -> bool {
     rows.iter().any(|row| row.ty.contains("??"))
 }
 
@@ -10322,8 +10324,8 @@ pub(in crate::front::mir) fn derive_program_metadata(
                         exact_layout_from_charon(row_fields, &layout, llbc, &[]),
                     );
                 }
-                // `bytecode::CodeObject` is `repr(Rust)` and Charon leaves
-                // its offsets unresolved. A real layout, even an empty
+                // `bytecode::UnverifiedCodeObject` is `repr(Rust)` and Charon
+                // leaves its offsets unresolved. A real layout, even an empty
                 // one from a later extraction, wins; the probe fills only
                 // a missing entry. Host `offset_of` is not applied when
                 // the target word disagrees with this process.

@@ -2443,7 +2443,7 @@ mod callee_ref_owner_tests {
             .iter()
             .find_map(|constant| match constant {
                 pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                    Some((**code).clone())
+                    Some(pyre_interpreter::nested_code(code).clone())
                 }
                 _ => None,
             })

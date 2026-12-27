@@ -4955,10 +4955,7 @@ impl ConstantOpcodeHandler for PyFrame {
         Ok(pyre_object::bytesobject::w_bytes_from_bytes(value))
     }
 
-    fn code_constant(
-        &mut self,
-        code: &crate::bytecode::CodeObject,
-    ) -> Result<Self::Value, PyError> {
+    fn code_constant(&mut self, code: &crate::CodeObject) -> Result<Self::Value, PyError> {
         // Reached only for a code constant nested inside a container constant
         // (e.g. a tuple element), which has no top-level `co_consts_w` slot;
         // realize a wrapper directly.  Top-level `LOAD_CONST` of a code constant
@@ -4976,7 +4973,7 @@ impl ConstantOpcodeHandler for PyFrame {
     fn constant_at(
         &mut self,
         index: crate::bytecode::oparg::ConstIdx,
-        _enclosing: &crate::bytecode::CodeObject,
+        _enclosing: &crate::CodeObject,
     ) -> Result<Self::Value, PyError> {
         // `pyopcode.py getconstant_w`: `return self.getcode().co_consts_w[index]`.
         // `getcode` is `hint(self.pycode, promote=True)` (`pyframe.py`); the

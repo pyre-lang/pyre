@@ -6361,28 +6361,17 @@ pub fn rtype_cast_instance_intrinsic(
         return Ok(Some(gen_cast(&mut llops, &result_lltype, v_ptr)?));
     }
     // Unrelated raw owners share one address word. `cast_pointer` requires
-    // a parent chain (`lltype.castable`); `llmemory.cast_ptr_to_adr` then
-    // `cast_adr_to_ptr` is the retype that does not change gc status.
+    // a parent chain (`lltype.castable`); `rffi.cast` of a raw pointer is
+    // `ForceCastEntry.specialize_call` (`ll2ctypes.py`), one `force_cast`.
     if let (LowLevelType::Ptr(cur), LowLevelType::Ptr(dest)) =
         (r_arg0.lowleveltype(), &result_lltype)
         && cur._gckind() == crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw
         && dest._gckind() == crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw
         && crate::translator::rtyper::lltypesystem::lltype::castable(dest, cur).is_err()
     {
-        let v_adr = hop
-            .genop(
-                "cast_ptr_to_adr",
-                vec![v_ptr.clone()],
-                GenopResult::LLType(LowLevelType::Address),
-            )
-            .ok_or_else(|| {
-                TyperError::message(
-                    "rtype_cast_instance_intrinsic: cast_ptr_to_adr produced no value".to_string(),
-                )
-            })?;
         return Ok(hop.genop(
-            "cast_adr_to_ptr",
-            vec![v_adr],
+            "force_cast",
+            vec![v_ptr],
             GenopResult::LLType(result_lltype),
         ));
     }
@@ -11208,6 +11197,78 @@ pub(crate) mod tests {
         assert!(
             msg.contains("not castable") || msg.contains("refuses"),
             "GCREF → Raw must still error, got {msg}"
+        );
+    }
+
+    #[test]
+    fn rtype_cast_instance_intrinsic_between_unrelated_raw_structs_emits_force_cast() {
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::SomeInstance;
+        use crate::flowspace::model::{Hlvalue, Variable};
+
+        let hop = dummy_hop();
+        hop.rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let src_classdef = ClassDef::new_standalone("pkg.RawSrc", None);
+        src_classdef
+            .borrow()
+            .classdesc
+            .borrow()
+            .pyobj
+            .class_set("_alloc_flavor_", ConstValue::byte_str("raw"));
+        let s_src = SomeValue::Instance(SomeInstance::new(
+            Some(src_classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let r_src = hop.rtyper.getrepr(&s_src).expect("getrepr src");
+        Repr::setup(r_src.as_ref()).expect("setup flavor-raw source InstanceRepr");
+        let v = Variable::named("raw_src");
+        v.set_concretetype(Some(r_src.lowleveltype().clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v));
+        hop.args_s.borrow_mut().push(s_src);
+        hop.args_r.borrow_mut().push(Some(r_src));
+
+        let dest_classdef = ClassDef::new_standalone("pkg.RawDst", None);
+        dest_classdef
+            .borrow()
+            .classdesc
+            .borrow()
+            .pyobj
+            .class_set("_alloc_flavor_", ConstValue::byte_str("raw"));
+        let s_result = SomeValue::Instance(SomeInstance::new(
+            Some(dest_classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let r_result = hop.rtyper.getrepr(&s_result).expect("getrepr dest");
+        Repr::setup(r_result.as_ref()).expect("setup flavor-raw dest InstanceRepr");
+        let dest_lltype = r_result.lowleveltype().clone();
+        *hop.r_result.borrow_mut() = Some(r_result);
+
+        let _out = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+            .expect("Raw → unrelated Raw")
+            .expect("force_cast result");
+        let ops = hop.llops.borrow();
+        let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            ops.ops.len(),
+            1,
+            "unrelated raw structs emit one force_cast, ops={opnames:?}"
+        );
+        assert_eq!(ops.ops[0].opname, "force_cast");
+        let Hlvalue::Variable(produced) = &ops.ops[0].result else {
+            panic!(
+                "force_cast result is a Variable, got {:?}",
+                ops.ops[0].result
+            );
+        };
+        assert_eq!(produced.concretetype(), Some(dest_lltype));
+        assert!(
+            ops._called_exception_is_here_or_cannot_occur,
+            "rtype_cast_instance_intrinsic calls exception_cannot_occur"
         );
     }
 

@@ -526,7 +526,7 @@ pub static CODE_TYPE: PyType =
 
 /// `eval.py` `Code._immutable_fields_` (`co_name`) and
 /// `pycode.py` `PyCode._immutable_fields_` entries that live on the
-/// `bytecode::CodeObject` body [`PyCode::code_ptr`] addresses:
+/// `bytecode::UnverifiedCodeObject` body [`PyCode::code_ptr`] addresses:
 /// `co_name`, `co_qualname`, `co_names_w[*]`, `co_varnames[*]`,
 /// `co_cellvars[*]`, `co_freevars[*]`, `co_consts_w[*]`, `co_code`,
 /// `co_linetable`, `co_exceptiontable`, `co_flags`, `co_argcount`,
@@ -537,14 +537,14 @@ pub static CODE_TYPE: PyType =
 /// `obj_name` is `eval.Code` `name`; `locations` is the expanded
 /// linetable. `code_replace` writes the clone; `release_code_object_body`
 /// clears a body only after the graph is unpublished. The harvester keys
-/// this const's bare leaf `CodeObject`; `expand_immutable_fields_to_all_spellings`
-/// copies it onto `bytecode::CodeObject`. `source_path` stays mutable
+/// this const's bare leaf `UnverifiedCodeObject`; `expand_immutable_fields_to_all_spellings`
+/// copies it onto `bytecode::UnverifiedCodeObject`. `source_path` stays mutable
 /// (`fix_code_filenames`). `names` and `constants` are wrapper structs; the
 /// hint for `co_names_w` / `co_consts_w` sits on the field each one wraps
 /// ([`_immutable_fields_Names`], [`_immutable_fields_Constants`]).
 #[doc(hidden)]
 #[allow(non_upper_case_globals)]
-pub const _immutable_fields_CodeObject: &str = "obj_name,qualname,names,varnames[*],cellvars[*],freevars[*],constants,localspluskinds[*],instructions,linetable,exceptiontable,locations,flags,arg_count,posonlyarg_count,kwonlyarg_count,first_line_number,max_stackdepth";
+pub const _immutable_fields_UnverifiedCodeObject: &str = "obj_name,qualname,names,varnames[*],cellvars[*],freevars[*],constants,localspluskinds[*],instructions,linetable,exceptiontable,locations,flags,arg_count,posonlyarg_count,kwonlyarg_count,first_line_number,max_stackdepth";
 
 /// `pycode.py` `PyCode._immutable_fields_` `co_names_w[*]`, for the list a
 /// `bytecode::Names` wraps.
@@ -560,12 +560,17 @@ pub const _immutable_fields_Names: &str = "__pos_0[*]";
 #[allow(non_upper_case_globals)]
 pub const _immutable_fields_Constants: &str = "__pos_0";
 
-/// Host `bytecode::CodeObject` is `Box::into_raw`'d host memory, never a
+/// Host `bytecode::UnverifiedCodeObject` and its verified wrapper
+/// `bytecode::CodeObject` are `Box::into_raw`'d host memory, never a
 /// GC object. `rclass.py getgcflavor` reads `_alloc_flavor_` off the
 /// classdesc so `getinstancerepr` builds a raw `InstanceRepr`.
 #[doc(hidden)]
 #[allow(non_upper_case_globals)]
 pub const _alloc_flavor_CodeObject: &str = "raw";
+
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _alloc_flavor_UnverifiedCodeObject: &str = "raw";
 
 /// `signature.py` `class Signature`: `_immutable_ = True` and
 /// `_immutable_fields_ = ["argnames[*]"]`. The harvester keys this const's
@@ -594,7 +599,7 @@ pub const _immutable_fields_Signature: &str =
 /// immutable on `PyCode`. `co_names_w[*]` is the interned name table filled
 /// in `PyCode.__init__`; `getname_w` is a plain item read. `co_varnames[*]`
 /// holds the unwrapped names. The body's name
-/// tables and kind bytes are [`_immutable_fields_CodeObject`]. `source_path`
+/// tables and kind bytes are [`_immutable_fields_UnverifiedCodeObject`]. `source_path`
 /// stays mutable (`fix_code_filenames`).
 ///
 /// `PyCode._signature` is absent from `jit_immutable_fields`. A trace
@@ -1385,7 +1390,7 @@ unsafe fn realize_code_constant(code_slot: usize, idx: usize) -> crate::PyResult
     let code = unsafe { &*(w_code.code_ptr as *const crate::CodeObject) };
     match &crate::pyframe::code_constants(code)[idx] {
         crate::bytecode::ConstantData::Code { code } => unsafe {
-            box_code_constant_inheriting_unit(&**code as *const crate::CodeObject, w_code)
+            box_code_constant_inheriting_unit(nested_code(code) as *const crate::CodeObject, w_code)
         },
         constant => Ok(crate::pyframe::pyobject_from_constant(constant)),
     }
@@ -4137,7 +4142,10 @@ pub(crate) unsafe fn obj_to_constant_data(
             let ptr = w_code_get_ptr(obj);
             if !ptr.is_null() {
                 return Ok(ConstantData::Code {
-                    code: Box::new((*ptr).clone()),
+                    // SAFETY: `co_consts` accepts any code object. Every reader
+                    // here goes through `nested_code`, and nothing relies on
+                    // the verification.
+                    code: Box::new(unsafe { (*ptr).clone().unchecked_verified() }),
                 });
             }
         }
@@ -4416,6 +4424,22 @@ fn constants_as_mut_slice(
     tuple.as_mut()
 }
 
+/// The wrapper is `repr(transparent)` over the fields, so the address stays
+/// that of the nested `Box`.
+#[inline]
+pub fn nested_code(code: &crate::VerifiedCodeObject) -> &crate::CodeObject {
+    // SAFETY: the wrapper is `repr(transparent)` over the fields, so the
+    // address stays that of the nested `Box`.
+    unsafe { &*(code as *const _ as *const crate::CodeObject) }
+}
+
+#[inline]
+fn nested_code_mut(code: &mut crate::VerifiedCodeObject) -> &mut crate::CodeObject {
+    // SAFETY: the wrapper is `repr(transparent)` over the fields, so the
+    // address stays that of the nested `Box`.
+    unsafe { &mut *(code as *mut _ as *mut crate::CodeObject) }
+}
+
 /// Resolve compiler-emitted GET_ITER yield-from mode 1 to the coro-check
 /// modes `fixup_get_iter` writes, and walk nested code constants.
 pub fn fixup_code_get_iter(code: &mut crate::CodeObject) {
@@ -4427,7 +4451,7 @@ pub fn fixup_code_get_iter(code: &mut crate::CodeObject) {
 
 fn fixup_constant_get_iter(constant: &mut crate::bytecode::ConstantData) {
     match constant {
-        crate::bytecode::ConstantData::Code { code } => fixup_code_get_iter(code),
+        crate::bytecode::ConstantData::Code { code } => fixup_code_get_iter(nested_code_mut(code)),
         crate::bytecode::ConstantData::Tuple { elements }
         | crate::bytecode::ConstantData::Frozenset { elements } => {
             for nested in elements {
@@ -4455,10 +4479,11 @@ fn fixup_constant_get_iter(constant: &mut crate::bytecode::ConstantData) {
 fn fix_code_filenames(code: &mut crate::CodeObject, oldname: &str, newname: &str) {
     code.source_path = newname.to_owned();
     for constant in constants_as_mut_slice(&mut code.constants) {
-        if let crate::bytecode::ConstantData::Code { code: nested } = constant
-            && nested.source_path == oldname
-        {
-            fix_code_filenames(nested, oldname, newname);
+        if let crate::bytecode::ConstantData::Code { code: nested } = constant {
+            let nested = nested_code_mut(nested);
+            if nested.source_path == oldname {
+                fix_code_filenames(nested, oldname, newname);
+            }
         }
     }
 }
@@ -5381,7 +5406,7 @@ fn release_code_object_body(code: &mut crate::CodeObject) {
 fn release_constant_payload(constant: &mut crate::bytecode::ConstantData) {
     use crate::bytecode::ConstantData;
     match constant {
-        ConstantData::Code { code } => release_code_object_body(code),
+        ConstantData::Code { code } => release_code_object_body(nested_code_mut(code)),
         ConstantData::Tuple { elements } | ConstantData::Frozenset { elements } => {
             for element in elements.iter_mut() {
                 release_constant_payload(element);
@@ -5604,7 +5629,7 @@ pub extern "C" fn w_code_lookup_exceptiontable_jit_abi(obj: PyObjectRef, instr_o
 
 /// [`crate::pyopcode::owning_instruction`] keyed on the code object.
 ///
-/// `instructions` is in `_immutable_fields_CodeObject`, so the answer is a
+/// `instructions` is in `_immutable_fields_UnverifiedCodeObject`, so the answer is a
 /// function of `(code, pos)` and a constant pair folds when the trace is
 /// recorded. The residual ABI takes the `PyCode`, not a table slice, for
 /// the reason [`w_code_lookup_exceptiontable`] gives.
@@ -6131,7 +6156,9 @@ mod tests {
                 .constants
                 .iter()
                 .find_map(|constant| match constant {
-                    crate::bytecode::ConstantData::Code { code } => Some((**code).clone()),
+                    crate::bytecode::ConstantData::Code { code } => {
+                        Some(super::nested_code(code).clone())
+                    }
                     _ => None,
                 })
                 .expect("function");
@@ -6160,7 +6187,9 @@ mod tests {
                 .constants
                 .iter()
                 .find_map(|constant| match constant {
-                    crate::bytecode::ConstantData::Code { code } => Some((**code).clone()),
+                    crate::bytecode::ConstantData::Code { code } => {
+                        Some(super::nested_code(code).clone())
+                    }
                     _ => None,
                 })
                 .expect("function");
@@ -6215,7 +6244,9 @@ mod tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref().clone()),
+                crate::bytecode::ConstantData::Code { code } => {
+                    Some(super::nested_code(code).clone())
+                }
                 _ => None,
             })
             .expect("generator code");
@@ -6364,7 +6395,7 @@ mod tests {
                 .iter()
                 .filter_map(|constant| match constant {
                     crate::bytecode::ConstantData::Code { code } => {
-                        Some(&**code as *const crate::CodeObject)
+                        Some(super::nested_code(code) as *const crate::CodeObject)
                     }
                     _ => None,
                 })
@@ -6643,7 +6674,9 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(index, constant)| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some((index, code.as_ref())),
+                crate::bytecode::ConstantData::Code { code } => {
+                    Some((index, super::nested_code(code)))
+                }
                 _ => None,
             })
             .expect("outer code constant");
@@ -6652,7 +6685,9 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(index, constant)| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some((index, code.as_ref())),
+                crate::bytecode::ConstantData::Code { code } => {
+                    Some((index, super::nested_code(code)))
+                }
                 _ => None,
             })
             .expect("inner code constant");
@@ -6766,7 +6801,9 @@ mod tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref().clone()),
+                crate::bytecode::ConstantData::Code { code } => {
+                    Some(super::nested_code(code).clone())
+                }
                 _ => None,
             })
             .expect("nested code")
@@ -6897,10 +6934,14 @@ mod tests {
     fn getfreevarname_follows_the_localsplus_layout() {
         fn find_code(code: &crate::CodeObject, name: &str) -> Option<crate::CodeObject> {
             code.constants.iter().find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } if code.obj_name.as_str() == name => {
-                    Some((**code).clone())
+                crate::bytecode::ConstantData::Code { code }
+                    if super::nested_code(code).obj_name.as_str() == name =>
+                {
+                    Some(super::nested_code(code).clone())
                 }
-                crate::bytecode::ConstantData::Code { code } => find_code(code, name),
+                crate::bytecode::ConstantData::Code { code } => {
+                    find_code(super::nested_code(code), name)
+                }
                 _ => None,
             })
         }

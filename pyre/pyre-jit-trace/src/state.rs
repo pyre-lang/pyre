@@ -15,7 +15,8 @@ use majit_metainterp::{
 #[cfg(test)]
 use pyre_interpreter::{locals_w, locals_w_mut};
 
-use pyre_interpreter::bytecode::{CodeObject, Instruction, OpArg};
+use pyre_interpreter::CodeObject;
+use pyre_interpreter::bytecode::{Instruction, OpArg};
 use pyre_interpreter::pyframe::{FRAME_TYPE, PyFrame};
 use pyre_object::PyObjectRef;
 use pyre_object::boolobject::w_bool_get_value;
@@ -14944,7 +14945,8 @@ mod tests {
 
     use super::*;
     use majit_metainterp::JitState;
-    use pyre_interpreter::bytecode::{CodeObject, ConstantData, Instruction};
+    use pyre_interpreter::CodeObject;
+    use pyre_interpreter::bytecode::{ConstantData, Instruction};
     use pyre_interpreter::pyopcode::decode_instruction_at;
     use pyre_interpreter::{Mode, compile_exec, compile_source};
     use pyre_object::pyobject::{INT_TYPE, PyType};
@@ -16383,7 +16385,7 @@ mod tests {
             .constants
             .iter()
             .find_map(|c| match c {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
                 _ => None,
             })
             .expect("source should contain a function body")
@@ -16991,7 +16993,7 @@ mod tests {
             .iter()
             .find_map(|constant| match constant {
                 ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                    Some((**code).clone())
+                    Some(pyre_interpreter::nested_code(code).clone())
                 }
                 _ => None,
             })
@@ -19069,7 +19071,7 @@ mod tests {
             .iter()
             .find_map(|constant| match constant {
                 ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                    Some((**code).clone())
+                    Some(pyre_interpreter::nested_code(code).clone())
                 }
                 _ => None,
             })
@@ -21481,7 +21483,7 @@ mod indirectcalltargets_tests {
         raw_code_for_jitcode_index, walk_jitcode_code_roots_in, walk_jitcode_constants_refs_in,
     };
     use majit_metainterp::jitcode::{JitCode, JitCodeBuilder};
-    use pyre_interpreter::bytecode::CodeObject;
+    use pyre_interpreter::CodeObject;
     use std::sync::Arc;
 
     fn make_jitcode_with_fnaddr(fnaddr: usize) -> Arc<JitCode> {

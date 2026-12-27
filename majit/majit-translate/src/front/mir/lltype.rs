@@ -3561,7 +3561,7 @@ pub(in crate::front::mir) fn field_declared_immutable(
 /// Exact owner, then the generic-args-stripped template (`rclass.py`
 /// `_immutable_fields_` is a class attribute; `InstanceRepr._setup_repr`
 /// is one STRUCT per class), then the harvest leaf the marker const
-/// registers (`_immutable_fields_CodeObject` → `CodeObject`).
+/// registers (`_immutable_fields_UnverifiedCodeObject` → `UnverifiedCodeObject`).
 pub(in crate::front::mir) fn harvest_immutable_fields_for_owner_root<'a>(
     owner_root: &str,
     table: &'a ImmutableFieldsTable,

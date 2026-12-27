@@ -529,14 +529,14 @@ fn real_main() {
                 // `GcHeader`, so fields such as `instantiate` must not acquire
                 // a GC-managed parent descr merely because the pointer travels
                 // through the Ref bank.  `PyCode.code_ptr` is `*const
-                // CodeObject`, a raw host address (`history.getkind` of a
+                // UnverifiedCodeObject`, a raw host address (`history.getkind` of a
                 // `Ptr` whose `TO._gckind == 'raw'` is `"int"`); the same
                 // parent-descr rule applies so `varnames.len` does not take
                 // `protect_speculative_field`'s non-object typeid branch
                 // (`llmodel.py protect_speculative_field`).
                 struct_storage: vec![
                     majit_translate::StructStorageDescriptor::raw("pyobject::PyType"),
-                    majit_translate::StructStorageDescriptor::raw("bytecode::CodeObject"),
+                    majit_translate::StructStorageDescriptor::raw("bytecode::UnverifiedCodeObject"),
                 ],
                 ..Default::default()
             },

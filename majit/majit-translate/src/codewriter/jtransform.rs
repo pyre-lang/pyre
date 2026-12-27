@@ -28537,7 +28537,7 @@ mod tests {
         );
     }
 
-    /// `&code.obj_name` on a flavor-raw `CodeObject` is
+    /// `&code.obj_name` on a flavor-raw `UnverifiedCodeObject` is
     /// `rewrite_op_getsubstruct` (`int_add` of offsetof), not
     /// `getfield_raw_r`. `rclass.py getgcflavor` of `_alloc_flavor_ = "raw"`
     /// is STRUCT._gckind `'raw'` even when `owner_declared_gc` recorded
@@ -28548,12 +28548,13 @@ mod tests {
         use crate::codewriter::assembler::{Assembler, AssemblerExt};
         use crate::model::FieldDescriptor;
 
-        let owner = "bytecode::CodeObject";
+        let owner = "bytecode::UnverifiedCodeObject";
         let owner_id = majit_ir::descr::StructId::from_canonical(owner);
         let word = crate::layout::target_word_size();
         let obj_name_off = crate::codeobject_layout::exact_layout_for(owner)
             .and_then(|exact| exact.field_offsets.get("obj_name").copied())
-            .expect("host CodeObject records obj_name") as usize;
+            .expect("host UnverifiedCodeObject records obj_name")
+            as usize;
         let _guard =
             crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
                 (owner.to_string(), Some(owner_id)),
@@ -28568,7 +28569,7 @@ mod tests {
         assert_eq!(
             raw_taken_by_address_offset(&field, Some(&cc_fallback)),
             Some(Ok(obj_name_off)),
-            "Charon-unresolved CodeObject still names obj_name via exact_layout_for"
+            "Charon-unresolved UnverifiedCodeObject still names obj_name via exact_layout_for"
         );
 
         let mut cc = CallControl::new();

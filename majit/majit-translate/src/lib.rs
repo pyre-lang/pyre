@@ -6399,9 +6399,9 @@ fn expand_immutable_fields_to_all_spellings(
             by_struct_id.entry(sid).or_insert(entries);
         }
         // A marker const next to a foreign struct is keyed by the const's
-        // bare leaf (`_immutable_fields_CodeObject` → `CodeObject`). The
+        // bare leaf (`_immutable_fields_UnverifiedCodeObject` → `UnverifiedCodeObject`). The
         // field-read `owner_root` is the defining path
-        // (`bytecode::CodeObject`). `rclass.py _parse_field_list` reads
+        // (`bytecode::UnverifiedCodeObject`). `rclass.py _parse_field_list` reads
         // `_immutable_fields_` off the class object; `canonical_struct_name`
         // is that class's intern key once `STRUCT_ORIGIN_REGISTRY` is live.
         let canon = majit_ir::descr::canonical_struct_name(name);

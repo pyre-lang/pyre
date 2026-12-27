@@ -25,7 +25,8 @@ use pyre_jit_trace::{PyJitCode, PyJitCodeMetadata};
 
 use super::assembler::Assembler;
 use super::ssa_emitter::SSAReprEmitter;
-use pyre_interpreter::bytecode::{CodeFlags, CodeObject, Instruction, OpArgState, SpecialMethod};
+use pyre_interpreter::CodeObject;
+use pyre_interpreter::bytecode::{CodeFlags, Instruction, OpArgState, SpecialMethod};
 use pyre_interpreter::runtime_ops::{binary_op_tag, compare_op_tag};
 
 use super::flatten::{
@@ -20784,7 +20785,8 @@ mod tests {
         Block, Constant, ConstantValue, ExitSwitch, FlowValue, FunctionGraph, Link,
         SpaceOperationArg, Variable, VariableId, c_last_exception,
     };
-    use pyre_interpreter::bytecode::{CodeObject, ConstantData};
+    use pyre_interpreter::CodeObject;
+    use pyre_interpreter::bytecode::ConstantData;
     use pyre_interpreter::compile_exec;
     use std::sync::Arc;
 
@@ -20904,7 +20906,7 @@ mod tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
                 _ => None,
             })
             .expect("expected nested function code object")
@@ -20917,7 +20919,7 @@ mod tests {
             }
             for constant in code.constants.iter() {
                 if let ConstantData::Code { code } = constant
-                    && let Some(found) = walk(code, name)
+                    && let Some(found) = walk(pyre_interpreter::nested_code(code), name)
                 {
                     return Some(found);
                 }

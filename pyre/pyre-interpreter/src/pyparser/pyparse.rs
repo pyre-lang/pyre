@@ -4,7 +4,8 @@
 
 use rustpython_compiler::compile as rp_compile;
 use rustpython_compiler::{CompileError, CompileOpts, Mode, parser};
-use rustpython_compiler_core::bytecode::CodeObject;
+
+use crate::CodeObject;
 
 /// Rewrite every `\r\n` and every lone `\r` in a source as `\n`.
 ///
@@ -121,12 +122,14 @@ pub fn compile_source_with_opts(
     let opts = CompileOpts { ..opts };
     let source = universal_newline(source);
     match rp_compile(&source, mode, filename, opts.clone()) {
-        Ok(mut code) => {
+        Ok(code) => {
+            let mut code = code.into_unverified();
             crate::pycode::fixup_code_get_iter(&mut code);
             Ok(code)
         }
         Err(error) => retry_named_escape_parse(&source, error, |rewritten| {
-            rp_compile(rewritten, mode, filename, opts).map(|mut code| {
+            rp_compile(rewritten, mode, filename, opts).map(|code| {
+                let mut code = code.into_unverified();
                 crate::pycode::fixup_code_get_iter(&mut code);
                 code
             })

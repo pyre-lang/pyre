@@ -9748,7 +9748,7 @@ mod tests {
             .iter()
             .find_map(|constant| match constant {
                 pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                    Some((**code).clone())
+                    Some(pyre_interpreter::nested_code(code).clone())
                 }
                 _ => None,
             })
@@ -9789,7 +9789,7 @@ mod tests {
             for constant in code.constants.iter() {
                 if let pyre_interpreter::ConstantData::Code { code: inner } = constant {
                     if inner.obj_name.as_str() == name {
-                        return Some((**inner).clone());
+                        return Some(pyre_interpreter::nested_code(inner).clone());
                     }
                     if let Some(found) = find_in(inner, name) {
                         return Some(found);

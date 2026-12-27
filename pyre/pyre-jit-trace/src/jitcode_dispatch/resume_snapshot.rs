@@ -3584,7 +3584,9 @@ mod caller_operand_slots_tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                pyre_interpreter::bytecode::ConstantData::Code { code } => Some((**code).clone()),
+                pyre_interpreter::bytecode::ConstantData::Code { code } => {
+                    Some(pyre_interpreter::nested_code(code).clone())
+                }
                 _ => None,
             })
             .expect("source should contain a function")

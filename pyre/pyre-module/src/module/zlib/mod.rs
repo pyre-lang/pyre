@@ -111,12 +111,17 @@ fn zlib_error(msg: impl Into<String>) -> pyre_interpreter::PyError {
     )
 }
 
-fn init_error(error: backend::InitError) -> pyre_interpreter::PyError {
+/// [3.15-spec] An allocation failure in `rzlib.py` is a `MemoryError` with no
+/// value, or an `RZlibError` for `Z_MEM_ERROR`. At the v3.15.0 tag,
+/// `zlibmodule.c` raises `MemoryError` with the text each caller passes, and
+/// `pycore_blocks_output_buffer.h` `unable_allocate_msg` for the output buffer.
+fn init_error(error: backend::InitError, no_memory: &str) -> pyre_interpreter::PyError {
     match error {
         backend::InitError::InvalidOption => {
             pyre_interpreter::PyError::value_error("Invalid initialization option")
         }
         backend::InitError::Zlib(message) => zlib_error(message),
+        backend::InitError::Memory => pyre_interpreter::PyError::memory_error(no_memory),
     }
 }
 
@@ -124,12 +129,16 @@ fn init_error(error: backend::InitError) -> pyre_interpreter::PyError {
 /// `inflateInit` call in `except ValueError` and re-raise it as `zlib.error`
 /// carrying their own message; the object constructors let the `ValueError`
 /// through instead.
-fn oneshot_init_error(error: backend::InitError, bad_option: &str) -> pyre_interpreter::PyError {
-    let message = match error {
-        backend::InitError::InvalidOption => bad_option.to_owned(),
-        backend::InitError::Zlib(message) => message,
-    };
-    zlib_error(message)
+fn oneshot_init_error(
+    error: backend::InitError,
+    bad_option: &str,
+    no_memory: &str,
+) -> pyre_interpreter::PyError {
+    match error {
+        backend::InitError::InvalidOption => zlib_error(bad_option.to_owned()),
+        backend::InitError::Zlib(message) => zlib_error(message),
+        backend::InitError::Memory => pyre_interpreter::PyError::memory_error(no_memory),
+    }
 }
 
 fn eof_error(msg: &str) -> pyre_interpreter::PyError {
@@ -538,7 +547,7 @@ fn make_compress_for(
         ));
     }
     let c = backend::Compressor::new(level, method, wbits, mem_level, strategy, zdict.as_deref())
-        .map_err(init_error)?;
+        .map_err(|e| init_error(e, "Can't allocate memory for compression object"))?;
     allocate_compress(cls, c)
 }
 
@@ -653,7 +662,18 @@ fn decompress_decompress(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inter
         return Err(zlib_error("Error -2: inconsistent stream state"));
     }
     let mut d = unsafe { &*this.backend }.lock();
-    let out = d.decompress(&data, max_length).map_err(zlib_error)?;
+    let out = match d.decompress(&data, max_length) {
+        Ok(out) => out,
+        Err(backend::DecompressError::Zlib(m)) => return Err(zlib_error(m)),
+        Err(backend::DecompressError::Memory) => {
+            return Err(pyre_interpreter::PyError::memory_error(
+                "Unable to allocate output buffer.",
+            ));
+        }
+        Err(backend::DecompressError::Eof) => {
+            return Err(eof_error("End of stream already reached"));
+        }
+    };
     Ok(bytesobject::w_bytes_from_bytes(&out))
 }
 
@@ -747,7 +767,15 @@ fn init_decompress_type(ns: PyObjectRef) {
                 if d.is_finished() {
                     return Ok(bytesobject::w_bytes_from_bytes(b""));
                 }
-                let out = d.flush(length).unwrap_or_default();
+                let out = match d.flush(length) {
+                    Ok(out) => out,
+                    Err(backend::DecompressError::Memory) => {
+                        return Err(pyre_interpreter::PyError::memory_error(
+                            "Unable to allocate output buffer.",
+                        ));
+                    }
+                    Err(_) => Vec::new(),
+                };
                 Ok(bytesobject::w_bytes_from_bytes(&out))
             })
         )
@@ -837,7 +865,8 @@ fn make_decompress_for(
             "Invalid initialization option",
         ));
     }
-    let d = backend::Decompressor::new(wbits, zdict).map_err(init_error)?;
+    let d = backend::Decompressor::new(wbits, zdict)
+        .map_err(|e| init_error(e, "Can't allocate memory for decompression object"))?;
     allocate_decompress(cls, d)
 }
 
@@ -941,7 +970,8 @@ fn zdecompress_new(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter
         backend::MAX_WBITS as i64,
     ))?);
     let zdict = pyre_object::with_roots!(w_cls => zdict_or_none(w_zdict))?;
-    let d = backend::ZlibDecompressor::new(wbits, zdict).map_err(init_error)?;
+    let d = backend::ZlibDecompressor::new(wbits, zdict)
+        .map_err(|e| init_error(e, "Can't allocate memory for decompression object"))?;
     let cls = if w_cls.is_null() {
         zdecompress_type()
     } else {
@@ -993,6 +1023,9 @@ fn zdecompress_decompress(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_inte
     match d.decompress(&data, max_length) {
         Ok(out) => Ok(bytesobject::w_bytes_from_bytes(&out)),
         Err(backend::DecompressError::Zlib(m)) => Err(zlib_error(m)),
+        Err(backend::DecompressError::Memory) => Err(pyre_interpreter::PyError::memory_error(
+            "Unable to allocate output buffer.",
+        )),
         Err(backend::DecompressError::Eof) => Err(eof_error("End of stream already reached")),
     }
 }
@@ -1129,8 +1162,13 @@ pyre_interpreter::py_module! {
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             let level = pyre_object::with_roots!(wbits => int_or_default(level, -1))? as i32;
             let wbits = to_wbits(int_or_default(wbits, backend::MAX_WBITS as i64)?);
-            let out = backend::compress(&data, level, wbits)
-                .map_err(|e| oneshot_init_error(e, "Bad compression level"))?;
+            let out = backend::compress(&data, level, wbits).map_err(|e| {
+                oneshot_init_error(
+                    e,
+                    "Bad compression level",
+                    "Out of memory while compressing data",
+                )
+            })?;
             Ok(bytesobject::w_bytes_from_bytes(&out))
         }
         // interp_zlib.py `decompress(string, __posonly__=None, wbits, bufsize)`.
@@ -1156,8 +1194,14 @@ pyre_interpreter::py_module! {
             }
             // `zlib_decompress_impl`: `if (bufsize == 0) bufsize = 1;`.
             let bufsize = bufsize.max(1);
-            let out = backend::decompress(&data, wbits, bufsize as usize)
-                .map_err(|e| oneshot_init_error(e, "Bad window buffer size"))?;
+            // `backend::decompress` reports `Memory` only for its output buffer.
+            let out = backend::decompress(&data, wbits, bufsize as usize).map_err(|e| {
+                oneshot_init_error(
+                    e,
+                    "Bad window buffer size",
+                    "Unable to allocate output buffer.",
+                )
+            })?;
             Ok(bytesobject::w_bytes_from_bytes(&out))
         }
         // interp_zlib.py `Compress___new__(level, method, wbits, memLevel,

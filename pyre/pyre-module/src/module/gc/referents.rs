@@ -428,12 +428,12 @@ fn typeids_z_bytes() -> Result<Vec<u8>, pyre_interpreter::PyError> {
     let text = majit_gc::get_typeids_text().ok_or_else(|| {
         pyre_interpreter::PyError::not_implemented("operation not implemented by this GC")
     })?;
-    zlib::compress(&text, 9, zlib::MAX_WBITS).map_err(|error| {
-        let message = match error {
-            zlib::InitError::InvalidOption => "Invalid initialization option".to_owned(),
-            zlib::InitError::Zlib(message) => message,
-        };
-        pyre_interpreter::PyError::os_error(message)
+    zlib::compress(&text, 9, zlib::MAX_WBITS).map_err(|error| match error {
+        zlib::InitError::InvalidOption => {
+            pyre_interpreter::PyError::os_error("Invalid initialization option")
+        }
+        zlib::InitError::Zlib(message) => pyre_interpreter::PyError::os_error(message),
+        zlib::InitError::Memory => pyre_interpreter::PyError::memory_error(""),
     })
 }
 

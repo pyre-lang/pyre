@@ -10607,7 +10607,7 @@ pub(crate) mod tests {
         assert!(
             owners
                 .iter()
-                .any(|owner| owner == "bytecode::CodeObject<ConstantData>"),
+                .any(|owner| owner == "bytecode::UnverifiedCodeObject<ConstantData>"),
             "{owners:?}"
         );
         // Declared after `_registry`, so the rows are gone before the

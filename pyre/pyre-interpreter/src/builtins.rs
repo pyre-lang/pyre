@@ -18386,6 +18386,14 @@ fn compile_err_to_syntax_error_maybe_incomplete(
     // Slice the same string here, or a `\r\n` input reports a line that still
     // carries its carriage return and a lone-`\r` one finds no line at all.
     let source = &*crate::compile::universal_newline(source);
+    if let crate::compile::CompileError::Codegen(codegen) = &e
+        && matches!(
+            codegen.error,
+            crate::compile::codegen::error::CodegenErrorType::MemoryError
+        )
+    {
+        return crate::PyError::memory_error("");
+    }
     use rustpython_compiler::parser::{
         InterpolatedStringErrorType, LexicalErrorType, ParseErrorType,
     };
@@ -31197,8 +31205,10 @@ mod tests {
     fn return_yield_reports_invalid_syntax_at_the_yield_token() {
         let _ = new_builtin_module_dict();
         let source = "def f():\n    return yield 42\n";
-        let err = crate::pyparser::pyparse::compile_source(source, crate::compile::Mode::Exec)
-            .expect_err("return yield 42 must fail to compile");
+        let Err(err) = crate::pyparser::pyparse::compile_source(source, crate::compile::Mode::Exec)
+        else {
+            panic!("return yield 42 must fail to compile");
+        };
         let mut pyerr = compile_err_to_syntax_error(err, source, crate::compile::Mode::Exec);
         let exc = pyerr.to_exc_object();
         let msg = crate::baseobjspace::syntax_error_attr(exc, "msg");
@@ -31295,8 +31305,9 @@ mod tests {
                 10,
             ),
         ] {
-            let err = crate::pyparser::pyparse::compile_source(source, mode)
-                .expect_err("yield before comprehension must fail to compile");
+            let Err(err) = crate::pyparser::pyparse::compile_source(source, mode) else {
+                panic!("yield before comprehension must fail to compile");
+            };
             let mut pyerr = compile_err_to_syntax_error(err, source, mode);
             let exc = pyerr.to_exc_object();
             let msg = crate::baseobjspace::syntax_error_attr(exc, "msg");
@@ -31494,8 +31505,10 @@ mod tests {
                 "global x",
             ),
         ] {
-            let error =
-                crate::compile::compile_source(source, crate::compile::Mode::Exec).unwrap_err();
+            let Err(error) = crate::compile::compile_source(source, crate::compile::Mode::Exec)
+            else {
+                panic!("global/nonlocal conflict must fail to compile");
+            };
             let start = source.find(declaration).unwrap();
             assert_eq!(
                 global_nonlocal_conflict_span(&error, source),
@@ -31508,7 +31521,9 @@ mod tests {
         }
 
         let source = "def f():\n  global x\n  def g():\n    nonlocal x";
-        let error = crate::compile::compile_source(source, crate::compile::Mode::Exec).unwrap_err();
+        let Err(error) = crate::compile::compile_source(source, crate::compile::Mode::Exec) else {
+            panic!("nested nonlocal must fail to compile");
+        };
         assert_eq!(global_nonlocal_conflict_span(&error, source), None);
     }
 

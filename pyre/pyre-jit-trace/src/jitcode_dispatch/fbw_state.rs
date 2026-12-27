@@ -3100,7 +3100,7 @@ mod foriter_delivery_tests {
             .constants
             .iter()
             .find_map(|c| match c {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
                 _ => None,
             })
             .expect("source should contain a function body")

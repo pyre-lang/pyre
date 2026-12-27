@@ -7216,19 +7216,19 @@ fn generic_instantiation_keeps_published_layout_and_fat_box_field() {
         tomb,
     );
 
-    let intern_key = "bytecode::CodeObject<ConstantData>";
+    let intern_key = "bytecode::UnverifiedCodeObject<ConstantData>";
     let struct_id = |key: &str| {
         let id = struct_ids.get(key).copied().flatten();
         id.unwrap_or_else(|| panic!("{key} has no struct id"))
     };
     let intern_sid = struct_id(intern_key);
-    let template = majit_ir::descr::StructId::from_canonical("bytecode::CodeObject");
+    let template = majit_ir::descr::StructId::from_canonical("bytecode::UnverifiedCodeObject");
     assert_eq!(
         intern_sid, template,
         "unique Instantiated fill must keep the interned STRUCT"
     );
-    let published = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject")
-        .expect("CodeObject has a published layout");
+    let published = crate::codeobject_layout::exact_layout_for("bytecode::UnverifiedCodeObject")
+        .expect("UnverifiedCodeObject has a published layout");
     let interned = exact
         .get(&template)
         .expect("unique fill publishes the interned layout");
@@ -39592,8 +39592,8 @@ fn cow_class_root_payload_keeps_return_arrow() {
     );
 }
 
-/// Empty-generics TyRefs of the harvested-foreign `CodeObject` template
-/// intern as `bytecode::CodeObject<ConstantData>` — the same class root
+/// Empty-generics TyRefs of the harvested-foreign `UnverifiedCodeObject` template
+/// intern as `bytecode::UnverifiedCodeObject<ConstantData>` — the same class root
 /// `adt_node_class_root_identity` gives the Instantiated copy.
 #[test]
 fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
@@ -39614,7 +39614,7 @@ fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
     let mut seen = 0usize;
     for td in llbc.iter_type_decls() {
         let path = td.item_meta.name_path_str();
-        if path != "rustpython_compiler_core::bytecode::CodeObject" {
+        if path != "rustpython_compiler_core::bytecode::UnverifiedCodeObject" {
             continue;
         }
         if !matches!(td.kind, TypeDeclKind::Struct(_)) {
@@ -39624,8 +39624,8 @@ fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
         let root = super::adt_node_class_root_identity(&empty, llbc, tomb);
         assert_eq!(
             root.as_deref(),
-            Some("bytecode::CodeObject<ConstantData>"),
-            "empty-generics CodeObject TypeDecl id={} inst={:?} must share the Instantiated class root",
+            Some("bytecode::UnverifiedCodeObject<ConstantData>"),
+            "empty-generics UnverifiedCodeObject TypeDecl id={} inst={:?} must share the Instantiated class root",
             td.def_id,
             td.item_meta.instantiation()
         );
@@ -39633,25 +39633,26 @@ fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
         if td.item_meta.instantiation().is_none() {
             assert_eq!(
                 super::intern_adt_type_decl_identity(&ty, llbc, 0, tomb).as_deref(),
-                Some("bytecode::CodeObject<ConstantData>"),
+                Some("bytecode::UnverifiedCodeObject<ConstantData>"),
                 "empty-args template CAST intern unique-fills the Instantiated class root"
             );
         }
         assert_eq!(
             super::tyref_class_root_with(&ty, llbc, tomb).as_deref(),
-            Some("bytecode::CodeObject<ConstantData>")
+            Some("bytecode::UnverifiedCodeObject<ConstantData>")
         );
         assert_eq!(
-            super::field_row_struct_identity(&ty, llbc, "CodeObject").as_deref(),
-            Some("bytecode::CodeObject<ConstantData>"),
+            super::field_row_struct_identity(&ty, llbc, "UnverifiedCodeObject").as_deref(),
+            Some("bytecode::UnverifiedCodeObject<ConstantData>"),
             "harvest FieldRow intern of TypeDecl id={} inst={:?} must share the Instantiated class root",
             td.def_id,
             td.item_meta.instantiation()
         );
         assert_eq!(
-            super::field_row_struct_identity(&ty, llbc, "bytecode::CodeObject").as_deref(),
-            Some("bytecode::CodeObject<ConstantData>"),
-            "tombstoned-leaf layout bytecode::CodeObject intern TypeDecl id={} as the Instantiated class",
+            super::field_row_struct_identity(&ty, llbc, "bytecode::UnverifiedCodeObject")
+                .as_deref(),
+            Some("bytecode::UnverifiedCodeObject<ConstantData>"),
+            "tombstoned-leaf layout bytecode::UnverifiedCodeObject intern TypeDecl id={} as the Instantiated class",
             td.def_id
         );
         let ref_ty = TyRef::Other(
@@ -39665,14 +39666,15 @@ fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
             .into(),
         );
         assert_eq!(
-            super::field_row_struct_identity(&ref_ty, llbc, "&CodeObject").as_deref(),
-            Some("&bytecode::CodeObject<ConstantData>"),
-            "closure-env capture layout &CodeObject intern the Instantiated class"
+            super::field_row_struct_identity(&ref_ty, llbc, "&UnverifiedCodeObject").as_deref(),
+            Some("&bytecode::UnverifiedCodeObject<ConstantData>"),
+            "closure-env capture layout &UnverifiedCodeObject intern the Instantiated class"
         );
         assert_eq!(
-            super::field_row_struct_identity(&ref_ty, llbc, "&bytecode::CodeObject").as_deref(),
-            Some("&bytecode::CodeObject<ConstantData>"),
-            "tombstoned-leaf capture layout &bytecode::CodeObject intern the Instantiated class"
+            super::field_row_struct_identity(&ref_ty, llbc, "&bytecode::UnverifiedCodeObject")
+                .as_deref(),
+            Some("&bytecode::UnverifiedCodeObject<ConstantData>"),
+            "tombstoned-leaf capture layout &bytecode::UnverifiedCodeObject intern the Instantiated class"
         );
         let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
         let raw = std::collections::HashSet::<String>::new();
@@ -39680,22 +39682,22 @@ fn interpreter_codeobject_omitted_args_class_root_is_suffixed() {
             super::tyref_to_field_layout_string_with(&ref_ty, llbc, &gc, &raw, tomb, None);
         assert_eq!(
             super::field_row_struct_identity(&ref_ty, llbc, &produced).as_deref(),
-            Some("&bytecode::CodeObject<ConstantData>"),
-            "harvest layout {produced:?} of &CodeObject intern the Instantiated class"
+            Some("&bytecode::UnverifiedCodeObject<ConstantData>"),
+            "harvest layout {produced:?} of &UnverifiedCodeObject intern the Instantiated class"
         );
         seen += 1;
     }
     assert!(
         seen > 0,
-        "expected rustpython_compiler_core::bytecode::CodeObject TypeDecl"
+        "expected rustpython_compiler_core::bytecode::UnverifiedCodeObject TypeDecl"
     );
     let fd = llbc
         .local_fn("class_scope_class_deref_is_name")
         .expect("class_scope_class_deref_is_name is extracted");
     assert_eq!(
         super::tyref_class_root_with(&fd.signature.inputs[0], llbc, tomb).as_deref(),
-        Some("bytecode::CodeObject<ConstantData>"),
-        "omitted-default &CodeObject argument must intern the Instantiated class"
+        Some("bytecode::UnverifiedCodeObject<ConstantData>"),
+        "omitted-default &UnverifiedCodeObject argument must intern the Instantiated class"
     );
 }
 

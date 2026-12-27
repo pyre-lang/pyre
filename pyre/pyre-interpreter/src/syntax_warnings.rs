@@ -833,12 +833,14 @@ pub fn compile_with_codegen_warnings_and_module(
                 opts,
                 &mut handler,
             )
-            .map(|mut code| {
+            .map(|code| {
+                let mut code = code.into_unverified();
                 crate::pycode::fixup_code_get_iter(&mut code);
                 code
             })
         }),
-        Ok(mut code) => {
+        Ok(code) => {
+            let mut code = code.into_unverified();
             crate::pycode::fixup_code_get_iter(&mut code);
             Ok(code)
         }
@@ -923,7 +925,8 @@ pub fn compile_ast_with_codegen_warnings_and_module(
         Some(error) => Err(SourceCompileError::Warning(error)),
         None => result
             .map_err(crate::compile::CompileError::from)
-            .map(|mut code| {
+            .map(|code| {
+                let mut code = code.into_unverified();
                 crate::pycode::fixup_code_get_iter(&mut code);
                 code
             })

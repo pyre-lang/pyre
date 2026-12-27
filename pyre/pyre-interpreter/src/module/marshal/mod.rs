@@ -8,7 +8,9 @@
 
 use num_complex::Complex64;
 use pyre_object::*;
-use rustpython_compiler_core::bytecode::{BasicBag, CodeObject, ConstantBag, ConstantData};
+use rustpython_compiler_core::bytecode::{BasicBag, ConstantBag, ConstantData};
+
+use crate::CodeObject;
 use rustpython_compiler_core::marshal::{self as wire, DumpableValue, Write};
 use rustpython_wtf8::Wtf8;
 
