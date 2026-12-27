@@ -392,10 +392,11 @@ fn find_exception_type(
     let mut ops = block.operations.iter().rev();
     loop {
         if let Hlvalue::Constant(value) = &currvar {
+            // A primitive has no class, and a null pointer normalizes to None.
             let ConstValue::LLPtr(ptr) = &value.value else {
                 return None;
             };
-            let normalized = normalizeptr(ptr, true).ok()??;
+            let normalized = normalizeptr(ptr, true).expect("normalizeptr")?;
             return Some((LowLevelType::Ptr(Box::new(normalized._TYPE.clone())), link));
         }
         let op = ops.next()?;
@@ -406,12 +407,12 @@ fn find_exception_type(
             "same_as" | "cast_pointer" => currvar = op.args[0].clone(),
             "malloc" => {
                 let Hlvalue::Constant(value) = &op.args[0] else {
-                    return None;
+                    panic!("malloc takes a constant type, got {:?}", op.args[0]);
                 };
                 let ConstValue::LowLevelType(container) = &value.value else {
-                    return None;
+                    panic!("malloc takes a low-level type, got {:?}", value.value);
                 };
-                let ptr = Ptr::from_container_type((**container).clone()).ok()?;
+                let ptr = Ptr::from_container_type((**container).clone()).expect("malloc type");
                 return Some((LowLevelType::Ptr(Box::new(ptr)), link));
             }
             _ => {}
@@ -1924,65 +1925,12 @@ impl<'t> BaseInliner<'t> {
             // self.rewire_exceptblock_no_guard(...)`.
             self.rewire_exceptblock_no_guard(afterblock, &copiedexceptblock);
         } else {
-            self.close_exception_exits(afterblock);
             // First try to match exceptions using a very simple heuristic.
             self.rewire_exceptblock_with_guard(afterblock);
             // Generate blocks that do generic matching for cases when the
             // heuristic did not work.
             self.generic_exception_matching(afterblock, &copiedexceptblock);
         }
-    }
-
-    /// End the exception exits of `afterblock` with the `Exception` link that
-    /// every guarded call has upstream (`flowcontext.py guessexception` and
-    /// `simplify.py simplify_exceptions`): the last exit of
-    /// [`Self::generic_exception_matching`] takes what is left without a test.
-    ///
-    /// A block here may leave that link out when it would only raise the
-    /// exception again.
-    fn close_exception_exits(&mut self, afterblock: &crate::flowspace::model::BlockRef) {
-        use crate::flowspace::model::{BlockRefExt, Constant, Link, Variable};
-        let exitcase = Hlvalue::Constant(Constant::new(ConstValue::builtin("Exception")));
-        let mut exits = afterblock.borrow().exits.to_vec();
-        if exits
-            .last()
-            .is_some_and(|link| link.borrow().exitcase.as_ref() == Some(&exitcase))
-        {
-            return;
-        }
-        let rtyper = self.rtyper();
-        let excdata = rtyper.exceptiondata().expect("rtyper.exceptiondata");
-        let typed = |name: &str, concretetype: &LowLevelType| {
-            let var = Variable::named(name);
-            var.set_concretetype(Some(concretetype.clone()));
-            var
-        };
-        let etype = typed("last_exception", &excdata.lltype_of_exception_type);
-        let evalue = typed("last_exc_value", &excdata.lltype_of_exception_value);
-        let host_exceptblock = self.graph.borrow().exceptblock.clone();
-        for (raised, input) in [&etype, &evalue]
-            .into_iter()
-            .zip(&host_exceptblock.borrow().inputargs)
-        {
-            if let Hlvalue::Variable(input) = input
-                && input.concretetype().is_none()
-            {
-                input.set_concretetype(raised.concretetype());
-            }
-        }
-        let mut link = Link::new(
-            vec![etype.clone().into(), evalue.clone().into()],
-            Some(host_exceptblock),
-            Some(exitcase),
-        );
-        link.last_exception = Some(etype.into());
-        link.last_exc_value = Some(evalue.into());
-        let link = link.into_ref();
-        rtyper
-            ._convert_link(afterblock, &link)
-            .expect("the Exception class has a vtable");
-        exits.push(link);
-        afterblock.recloseblock(exits);
     }
 
     fn rtyper(&self) -> Rc<crate::translator::rtyper::rtyper::RPythonTyper> {
@@ -3904,11 +3852,6 @@ mod tests {
             (
                 &["LookupError", "Exception"],
                 [Err("ValueError"), Ok(101), Ok(102), Ok(1003)],
-            ),
-            // No `Exception` link: what is not caught still leaves the host.
-            (
-                &["KeyError"],
-                [Err("ValueError"), Ok(101), Err("IndexError"), Ok(1003)],
             ),
         ] {
             let (_ann, translator) = exception_translator();

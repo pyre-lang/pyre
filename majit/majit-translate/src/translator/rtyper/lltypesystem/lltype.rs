@@ -6215,6 +6215,14 @@ impl ForwardReference {
                 "become() gives conflicting gckind, use the correct XxForwardReference".to_string(),
             );
         }
+        // A resolved forward reference is its real container. An unresolved one
+        // has no content to take over, which leaves this one unresolved too.
+        if let LowLevelType::ForwardReference(other) = &realcontainertype {
+            let Some(real) = other.resolved() else {
+                return Ok(());
+            };
+            realcontainertype = real;
+        }
         match &mut realcontainertype {
             LowLevelType::Func(t) => t._id = ContainerId::default(),
             LowLevelType::Struct(t) => t._id = ContainerId::default(),
@@ -6290,12 +6298,9 @@ const MAX_NESTED_HASH_LEVEL: u32 = 3;
 
 impl Hash for ForwardReference {
     /// `become()` turns a forward reference into the real container, so a
-    /// resolved one hashes as that container. A target below the nesting limit
-    /// is not read, resolved or not: its hash is 0 either way.
+    /// resolved one hashes as that container. `ForwardReference.__hash__`
+    /// raises for an unresolved one at every nesting level.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        if NESTED_HASH_LEVEL.get() >= MAX_NESTED_HASH_LEVEL {
-            return 0_u8.hash(state);
-        }
         self.resolved()
             .expect("ForwardReference object is not hashable")
             .hash(state);
@@ -6303,18 +6308,6 @@ impl Hash for ForwardReference {
 }
 
 impl LowLevelType {
-    /// Whether the layout is known: neither a container nor a container
-    /// inlined in it is an unresolved `ForwardReference`.
-    pub fn is_complete(&self) -> bool {
-        match self {
-            LowLevelType::ForwardReference(t) => t.resolved().is_some_and(|t| t.is_complete()),
-            LowLevelType::Struct(t) => t._flds.iter().all(|(_, field)| field.is_complete()),
-            LowLevelType::Array(t) => t.OF.is_complete(),
-            LowLevelType::FixedSizeArray(t) => t.OF.is_complete(),
-            _ => true,
-        }
-    }
-
     pub fn is_container_type(&self) -> bool {
         matches!(
             self,
@@ -10262,9 +10255,7 @@ mod tests {
         assert_eq!(left.finish(), right.finish());
     }
 
-    /// `test_lltype.py test_hash`, and a type whose fields point to a struct
-    /// that is not laid out yet: the hash does not reach that struct, and
-    /// `become()` does not change it.
+    /// `test_lltype.py test_hash`.
     #[test]
     fn hash_stops_at_the_third_nested_type() {
         let hash = |t: &LowLevelType| {
@@ -10287,19 +10278,45 @@ mod tests {
         let cyclic = LowLevelType::ForwardReference(Box::new(cyclic));
         assert_eq!(cyclic, unrolled);
         assert_eq!(hash(&cyclic), hash(&unrolled));
+    }
 
-        let pending = ForwardReference::gc();
+    /// `ForwardReference.become` takes over the content of its argument, so
+    /// an unresolved reference, itself included, does not resolve it.
+    #[test]
+    fn become_of_an_unresolved_forward_reference_does_not_resolve() {
+        let forward = ForwardReference::gc();
+        let as_type =
+            |forward: &ForwardReference| LowLevelType::ForwardReference(Box::new(forward.clone()));
+        forward.r#become(as_type(&forward)).unwrap();
+        assert!(forward.resolved().is_none());
+
+        let real = LowLevelType::Struct(Box::new(Struct::gc(
+            "S",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let resolved = ForwardReference::gc();
+        resolved.r#become(real.clone()).unwrap();
+        forward.r#become(as_type(&resolved)).unwrap();
+        assert!(matches!(forward.resolved(), Some(LowLevelType::Struct(_))));
+        assert_eq!(as_type(&forward), real);
+    }
+
+    #[test]
+    #[should_panic(expected = "ForwardReference object is not hashable")]
+    fn unresolved_forward_reference_below_the_nesting_limit_is_not_hashable() {
+        let ptr = |forward: &ForwardReference| {
+            LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::ForwardReference(forward.clone()),
+            }))
+        };
         let outer = ForwardReference::gc();
-        outer.r#become(holder("outer", &pending)).unwrap();
-        let outer = ptr(&outer);
-        let before = hash(&outer);
-        pending
+        outer
             .r#become(LowLevelType::Struct(Box::new(Struct::gc(
-                "late",
-                vec![("x".into(), LowLevelType::Signed)],
+                "outer",
+                vec![("p".into(), ptr(&ForwardReference::gc()))],
             ))))
             .unwrap();
-        assert_eq!(hash(&outer), before);
+        ptr(&outer).hash(&mut std::collections::hash_map::DefaultHasher::new());
     }
 
     #[test]
