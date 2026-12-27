@@ -2351,6 +2351,36 @@ fn ll_copy_items_newlist_becomes_new_array_clear() {
     );
 }
 
+/// [`ll_extend_int`] roots both lists across resize; the bracket is erased.
+#[test]
+fn ll_extend_int_leaves_no_residual_root_calls() {
+    assert_no_root_bracket(
+        &lower_named(object_llbc(), "ll_extend_int"),
+        "ll_extend_int",
+        &[],
+    );
+}
+
+/// [`ll_extend_float`] roots both lists across resize; the bracket is erased.
+#[test]
+fn ll_extend_float_leaves_no_residual_root_calls() {
+    assert_no_root_bracket(
+        &lower_named(object_llbc(), "ll_extend_float"),
+        "ll_extend_float",
+        &[],
+    );
+}
+
+/// [`ll_extend_items`] roots both lists across resize; the bracket is erased.
+#[test]
+fn ll_extend_items_leaves_no_residual_root_calls() {
+    assert_no_root_bracket(
+        &lower_named(object_llbc(), "ll_extend_items"),
+        "ll_extend_items",
+        &[],
+    );
+}
+
 /// [`ll_mul_int`] records `newlist(length)` of the Signed ARRAY.
 #[test]
 fn ll_mul_int_newlist_becomes_new_array() {

@@ -2771,53 +2771,15 @@ pub unsafe fn bytearray_repeat(s: PyObjectRef, count: usize) -> PyResult {
 }
 
 pub unsafe fn list_concat(mut a: PyObjectRef, mut b: PyObjectRef) -> PyResult {
-    let len_a = w_list_len(a);
-    let len_b = w_list_len(b);
-    // W_ListObject.descr_add: when the left operand is empty, clone the right
-    // operand. A SizeListStrategy clone retains that exact strategy instance.
-    if len_a == 0
-        && let Some(clone) = pyre_object::with_roots!(a, b => pyre_object::listobject::w_list_clone_if_shared_strategy(b))
-    {
-        return crate::runtime_ops::obj_or_memory_error(clone);
-    }
-    // `W_ListObject.descr_add`: same-strategy storage append, otherwise
-    // `getitems_copy` into an object list. Bytes/Ascii keep the loop below.
-    if let Some(sum) = pyre_object::with_roots!(
-        a,
-        b => pyre_object::listobject::w_list_add_unwrapped(a, b)
-    ) {
-        return crate::runtime_ops::obj_or_memory_error(sum);
-    }
-    // `w_list_getitem` boxes on the Range/Integer/Float strategies, and
-    // `w_list_new` itself allocates, so a copy already made would sit
-    // unrooted in a plain `Vec`. Pin both operands and each fetched item
-    // on one bracket, then hand the constructor the live slots.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let ab = pyre_object::gc_roots::pin_roots(&[a, b]);
-    let items_base = pyre_object::gc_roots::shadow_stack_len();
-    let mut fetched = 0usize;
-    for i in 0..len_a {
-        if let Some(item) = w_list_getitem(pyre_object::gc_roots::shadow_stack_get(ab), i as i64) {
-            let _ = pyre_object::gc_roots::pin_root(item);
-            fetched += 1;
+    // `W_ListObject.descr_add`.
+    let summed = pyre_object::with_roots!(a, b => {
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            pyre_object::listobject::w_list_add(a, b)
+        } else {
+            pyre_object::listobject::w_list_add_inner(a, b)
         }
-    }
-    for i in 0..len_b {
-        if let Some(item) =
-            w_list_getitem(pyre_object::gc_roots::shadow_stack_get(ab + 1), i as i64)
-        {
-            let _ = pyre_object::gc_roots::pin_root(item);
-            fetched += 1;
-        }
-    }
-    let mut items = Vec::new();
-    items
-        .try_reserve_exact(fetched)
-        .map_err(|_| crate::builtins::reservation_failed())?;
-    for i in 0..fetched {
-        items.push(pyre_object::gc_roots::shadow_stack_get(items_base + i));
-    }
-    crate::runtime_ops::obj_or_memory_error(w_list_new(items))
+    });
+    crate::runtime_ops::obj_or_memory_error(summed)
 }
 
 pub unsafe fn tuple_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {

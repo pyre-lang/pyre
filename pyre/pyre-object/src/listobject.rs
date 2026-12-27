@@ -2618,27 +2618,6 @@ pub fn w_list_new_range(start: i64, step: i64, length: i64) -> PyObjectRef {
     }
 }
 
-/// Strategy clone for storage PyPy shares by identity: Size retains the same
-/// mutable strategy instance, while both range strategies retain their
-/// immutable erased tuple.  The check and clone are one list-locked operation
-/// so a free-threaded mutation cannot switch the strategy between them.
-#[majit_macros::dont_look_inside]
-pub unsafe fn w_list_clone_if_shared_strategy(obj: PyObjectRef) -> Option<PyObjectRef> {
-    let _roots = crate::gc_roots::push_roots();
-    let root_base = crate::gc_roots::shadow_stack_len();
-    let obj = crate::gc_roots::pin_root(obj);
-    let _list_guard = w_list_lock(obj);
-    let obj = crate::gc_roots::shadow_stack_get(root_base);
-    let list = &*(obj as *const W_ListObject);
-    if !matches!(
-        list.strategy,
-        ListStrategy::Size | ListStrategy::SimpleRange | ListStrategy::Range
-    ) {
-        return None;
-    }
-    Some(w_list_share_lstorage(obj))
-}
-
 /// Build the backing storage a `strategy`-strategy list holding `items` needs,
 /// without installing it anywhere: the typed blocks (empty unless the matching
 /// strategy) first, then the Object-strategy items block.
@@ -3057,6 +3036,96 @@ pub unsafe fn w_list_clone_inner(obj: PyObjectRef) -> PyObjectRef {
     }
 }
 
+/// `W_ListObject.clone` with `sizehint`. `AbstractUnwrappedStrategy.clone` uses
+/// `newlist_hint(sizehint)` then `ll_extend` when `sizehint` is nonzero;
+/// Empty / Size / range ignore it (`EmptyListStrategy.clone`,
+/// `BaseRangeListStrategy.clone`). `sizehint == 0` is [`w_list_clone_inner`].
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`. The caller holds
+/// `w_list_lock(obj)`, or no other thread can run (`gil_ready` is 0).
+pub unsafe fn w_list_clone_hint_inner(obj: PyObjectRef, sizehint: i64) -> PyObjectRef {
+    if sizehint == 0 {
+        return w_list_clone_inner(obj);
+    }
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let strategy = (*(obj as *const W_ListObject)).strategy;
+    match strategy {
+        ListStrategy::Empty => w_list_make_empty(),
+        ListStrategy::Size | ListStrategy::SimpleRange | ListStrategy::Range => {
+            w_list_share_lstorage(obj)
+        }
+        ListStrategy::Integer | ListStrategy::IntOrFloat => {
+            let dest = int_ll_newlist(sizehint);
+            let dest_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(dest as PyObjectRef);
+            if sizehint > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+                return crate::PY_NULL;
+            }
+            let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut TypedItemsBlock;
+            let clone = w_list_adopt_int_items(dest_now, 0, strategy);
+            if clone.is_null() {
+                return clone;
+            }
+            let clone_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(clone);
+            let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+            let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+            ll_extend_int(clone, obj);
+            if crate::gc_hook::gc_alloc_failed_pending() {
+                return crate::PY_NULL;
+            }
+            crate::gc_roots::shadow_stack_get(clone_slot)
+        }
+        ListStrategy::Float => {
+            let dest = float_ll_newlist(sizehint);
+            let dest_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(dest as PyObjectRef);
+            if sizehint > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+                return crate::PY_NULL;
+            }
+            let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut FloatItemsBlock;
+            let clone = w_list_adopt_float_items(dest_now, 0);
+            if clone.is_null() {
+                return clone;
+            }
+            let clone_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(clone);
+            let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+            let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+            ll_extend_float(clone, obj);
+            if crate::gc_hook::gc_alloc_failed_pending() {
+                return crate::PY_NULL;
+            }
+            crate::gc_roots::shadow_stack_get(clone_slot)
+        }
+        ListStrategy::Object | ListStrategy::Bytes | ListStrategy::Ascii => {
+            let dest = ll_new_items_array(sizehint);
+            let dest_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(dest as PyObjectRef);
+            if sizehint > 0 && crate::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+                return crate::PY_NULL;
+            }
+            let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut ItemsBlock;
+            let clone = adopt_ref_items(dest_now, 0, strategy);
+            if clone.is_null() {
+                return clone;
+            }
+            let clone_slot = crate::gc_roots::shadow_stack_len();
+            let _ = crate::gc_roots::pin_root(clone);
+            let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+            let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+            ll_extend_items(clone, obj);
+            if crate::gc_hook::gc_alloc_failed_pending() {
+                return crate::PY_NULL;
+            }
+            crate::gc_roots::shadow_stack_get(clone_slot)
+        }
+    }
+}
+
 /// `W_ListObject.mul` / `AbstractUnwrappedStrategy.mul`. Opaque wrapper
 /// matching [`ll_listslice`]. `factor` is already an index-sized count;
 /// a negative factor becomes 0 inside [`w_list_mul_inner`].
@@ -3149,141 +3218,6 @@ pub unsafe fn w_list_share_lstorage(obj: PyObjectRef) -> PyObjectRef {
     clone
 }
 
-/// `W_ListObject.descr_add` for two lists whose storage can be copied without
-/// the getitem loop. Same unwrapped strategy appends storage (`l += other`).
-/// A different strategy is `_extend_from_list`: switch the clone to objects
-/// via `getitems_copy` (one wrapper per distinct run) and then copy the other
-/// side's pointers. `Bytes` / `Ascii` return `None` so the caller keeps the
-/// getitem loop.
-#[majit_macros::dont_look_inside]
-pub unsafe fn w_list_add_unwrapped(a: PyObjectRef, b: PyObjectRef) -> Option<PyObjectRef> {
-    let _roots = crate::gc_roots::push_roots();
-    let a_slot = publish_slot(a);
-    let b_slot = publish_slot(b);
-    let a = crate::gc_roots::shadow_stack_get(a_slot);
-    let b = crate::gc_roots::shadow_stack_get(b_slot);
-    if w_list_len(a) == 0 {
-        return Some(w_list_clone(crate::gc_roots::shadow_stack_get(b_slot)));
-    }
-    if w_list_len(b) == 0 {
-        return Some(w_list_clone(crate::gc_roots::shadow_stack_get(a_slot)));
-    }
-    let strategy_a = (*(crate::gc_roots::shadow_stack_get(a_slot) as *const W_ListObject)).strategy;
-    let strategy_b = (*(crate::gc_roots::shadow_stack_get(b_slot) as *const W_ListObject)).strategy;
-    if matches!(strategy_a, ListStrategy::Bytes | ListStrategy::Ascii)
-        || matches!(strategy_b, ListStrategy::Bytes | ListStrategy::Ascii)
-    {
-        return None;
-    }
-    if strategy_a == strategy_b
-        && matches!(
-            strategy_a,
-            ListStrategy::Integer
-                | ListStrategy::IntOrFloat
-                | ListStrategy::Float
-                | ListStrategy::SimpleRange
-                | ListStrategy::Range
-        )
-        && let Some(built) = concat_same_unwrapped(
-            crate::gc_roots::shadow_stack_get(a_slot),
-            crate::gc_roots::shadow_stack_get(b_slot),
-            strategy_a,
-        )
-    {
-        return Some(built);
-    }
-    concat_as_objects(
-        crate::gc_roots::shadow_stack_get(a_slot),
-        crate::gc_roots::shadow_stack_get(b_slot),
-    )
-}
-
-fn publish_slot(obj: PyObjectRef) -> usize {
-    let slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(obj);
-    slot
-}
-
-fn concat_copied<T: Copy>(left: &[T], right: &[T]) -> Option<Vec<T>> {
-    let len = left.len().checked_add(right.len())?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).ok()?;
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    Some(out)
-}
-
-unsafe fn finish_int_array(strategy: ListStrategy, int_items: IntArray) -> PyObjectRef {
-    w_list_from_storage_and_strategy(
-        strategy,
-        Vec::new(),
-        int_items,
-        FloatArray::empty(),
-        BytesArray::empty(),
-        UnicodeArray::empty(),
-    )
-}
-
-unsafe fn finish_int_list(strategy: ListStrategy, values: Vec<i64>) -> PyObjectRef {
-    let int_items = IntArray::from_vec(values);
-    if crate::gc_hook::gc_alloc_failed_pending() && int_items.block.is_null() {
-        return crate::PY_NULL;
-    }
-    finish_int_array(strategy, int_items)
-}
-
-unsafe fn finish_float_array(float_items: FloatArray) -> PyObjectRef {
-    w_list_from_storage_and_strategy(
-        ListStrategy::Float,
-        Vec::new(),
-        IntArray::empty(),
-        float_items,
-        BytesArray::empty(),
-        UnicodeArray::empty(),
-    )
-}
-
-unsafe fn finish_float_list(values: Vec<f64>) -> PyObjectRef {
-    let float_items = FloatArray::from_vec(values);
-    if crate::gc_hook::gc_alloc_failed_pending() && float_items.block.is_null() {
-        return crate::PY_NULL;
-    }
-    finish_float_array(float_items)
-}
-
-unsafe fn snapshot_int_storage(obj: PyObjectRef) -> Vec<i64> {
-    let _roots = crate::gc_roots::push_roots();
-    let slot = publish_slot(obj);
-    let obj = crate::gc_roots::shadow_stack_get(slot);
-    let _guard = w_list_lock(obj);
-    let obj = crate::gc_roots::shadow_stack_get(slot);
-    (*(obj as *const W_ListObject))
-        .int_items
-        .as_slice()
-        .to_vec()
-}
-
-unsafe fn snapshot_float_storage(obj: PyObjectRef) -> Vec<f64> {
-    let _roots = crate::gc_roots::push_roots();
-    let slot = publish_slot(obj);
-    let obj = crate::gc_roots::shadow_stack_get(slot);
-    let _guard = w_list_lock(obj);
-    let obj = crate::gc_roots::shadow_stack_get(slot);
-    (*(obj as *const W_ListObject))
-        .float_items
-        .as_slice()
-        .to_vec()
-}
-
-unsafe fn snapshot_range_storage(obj: PyObjectRef) -> Vec<i64> {
-    let _roots = crate::gc_roots::push_roots();
-    let slot = publish_slot(obj);
-    let obj = crate::gc_roots::shadow_stack_get(slot);
-    let _guard = w_list_lock(obj);
-    let obj = crate::gc_roots::shadow_stack_get(slot);
-    range_list_values(&*(obj as *const W_ListObject))
-}
-
 /// Lock two lists in stripe order; a shared stripe is acquired once.
 /// Keys are computed before the first wait because a wait can move either list or its class.
 unsafe fn lock_lists(a: PyObjectRef, b: PyObjectRef) -> (ListGuard, ListGuard) {
@@ -3311,217 +3245,315 @@ unsafe fn lock_lists(a: PyObjectRef, b: PyObjectRef) -> (ListGuard, ListGuard) {
     )
 }
 
-unsafe fn concat_same_unwrapped(
-    a: PyObjectRef,
-    b: PyObjectRef,
-    strategy: ListStrategy,
-) -> Option<PyObjectRef> {
+/// `W_ListObject.descr_add`. Opaque wrapper matching [`ll_listslice`].
+/// A clone is private: this locks only the source operands.
+///
+/// # Safety
+/// `a` and `b` must point to valid `W_ListObject`s.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_list_add(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
-    let a_slot = publish_slot(a);
-    let b_slot = publish_slot(b);
+    let a_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(a);
+    let b_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(b);
     let _guards = lock_lists(
         crate::gc_roots::shadow_stack_get(a_slot),
         crate::gc_roots::shadow_stack_get(b_slot),
     );
     let a = crate::gc_roots::shadow_stack_get(a_slot);
     let b = crate::gc_roots::shadow_stack_get(b_slot);
-    match strategy {
-        ListStrategy::Integer | ListStrategy::IntOrFloat => {
-            let left = (*(a as *const W_ListObject)).int_items.as_slice().to_vec();
-            let right = (*(b as *const W_ListObject)).int_items.as_slice().to_vec();
-            Some(finish_int_list(strategy, concat_copied(&left, &right)?))
-        }
-        ListStrategy::Float => {
-            let left = (*(a as *const W_ListObject))
-                .float_items
-                .as_slice()
-                .to_vec();
-            let right = (*(b as *const W_ListObject))
-                .float_items
-                .as_slice()
-                .to_vec();
-            Some(finish_float_list(concat_copied(&left, &right)?))
-        }
-        ListStrategy::SimpleRange | ListStrategy::Range => {
-            let left = range_list_values(&*(a as *const W_ListObject));
-            let right = range_list_values(&*(b as *const W_ListObject));
-            Some(finish_int_list(
-                ListStrategy::Integer,
-                concat_copied(&left, &right)?,
-            ))
-        }
-        _ => None,
-    }
+    w_list_add_inner(a, b)
 }
 
-unsafe fn object_list_with_capacity(n: usize) -> Option<PyObjectRef> {
-    if n == 0 || n > (isize::MAX as usize) / std::mem::size_of::<PyObjectRef>() {
-        return None;
-    }
-    let obj = w_list_new_object(Vec::new());
-    W_ListObject::try_object_resize_capacity(obj, n)
-}
-
-/// One `getitems_copy` run: `wrap` once, then store that wrapper `count` times.
+/// [`w_list_add`]'s body, run with both sources' guards already held, or
+/// with `gil_ready` still unpublished.
 ///
-/// `AbstractUnwrappedStrategy.getitems_copy` assigns `res[index] = w_item`
-/// for a `_quick_cmp` run, and each assignment is `setarrayitem_gc`.
-unsafe fn write_boxed_run(dest_slot: usize, dest_index: usize, count: usize, boxed: PyObjectRef) {
-    let _inner = crate::gc_roots::push_roots();
-    let item_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(boxed);
-    list_write_barrier(crate::gc_roots::shadow_stack_get(dest_slot));
-    for offset in 0..count {
-        let item = crate::gc_roots::shadow_stack_get(item_slot);
-        let dest = crate::gc_roots::shadow_stack_get(dest_slot);
-        items_block_set_ref(
-            (*(dest as *const W_ListObject)).items,
-            dest_index + offset,
-            item,
-        );
-    }
-    // A GC-managed items block is traced out to `capacity`. The stationary
-    // `std::alloc` block is traced only up to `length`
-    // (`list_object_custom_trace`), so publish the filled prefix before this
-    // wrapper pin drops. The next `w_int_new` would otherwise collect a box
-    // that lives solely in those slots.
-    let dest = crate::gc_roots::shadow_stack_get(dest_slot);
-    let list = &mut *(dest as *mut W_ListObject);
-    let filled = dest_index + count;
-    if list.length_relaxed() < filled {
-        list.set_length_relaxed(filled);
-    }
-}
-
-unsafe fn write_int_runs(dest_slot: usize, values: &[i64], dest_index: usize) {
-    let mut index = 0;
-    while index < values.len() {
-        let value = values[index];
-        let mut end = index + 1;
-        while end < values.len() && values[end] == value {
-            end += 1;
-        }
-        // `getitems_copy` reuses the wrapper when `_quick_cmp` matches and
-        // `we_are_jitted` is false. This residual is the interpreter answer,
-        // so a run of equal unwrapped values shares one box.
-        write_boxed_run(dest_slot, dest_index + index, end - index, w_int_new(value));
-        index = end;
-    }
-}
-
-unsafe fn write_float_runs(dest_slot: usize, values: &[f64], dest_index: usize) {
-    let mut index = 0;
-    while index < values.len() {
-        let value = values[index];
-        let bits = value.to_bits();
-        let mut end = index + 1;
-        while end < values.len() && values[end].to_bits() == bits {
-            end += 1;
-        }
-        write_boxed_run(
-            dest_slot,
-            dest_index + index,
-            end - index,
-            w_float_new(value),
-        );
-        index = end;
-    }
-}
-
-unsafe fn write_int_or_float_runs(dest_slot: usize, values: &[i64], dest_index: usize) {
-    let mut index = 0;
-    while index < values.len() {
-        let value = values[index];
-        let mut end = index + 1;
-        while end < values.len() && values[end] == value {
-            end += 1;
-        }
-        let boxed = if int_or_float_is_int(value) {
-            w_int_new(int_or_float_decode_int(value))
-        } else {
-            w_float_new(f64::from_bits(value as u64))
-        };
-        write_boxed_run(dest_slot, dest_index + index, end - index, boxed);
-        index = end;
-    }
-}
-
-unsafe fn write_object_pointers(dest_slot: usize, src_slot: usize, dest_index: usize) -> usize {
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    let _guard = w_list_lock(src);
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    let wrote = w_list_len(src);
-    if wrote == 0 {
-        return 0;
-    }
-    let src_items_slot = publish_slot((*(src as *const W_ListObject)).items as PyObjectRef);
-    let dest_items_slot = publish_slot(
-        (*(crate::gc_roots::shadow_stack_get(dest_slot) as *const W_ListObject)).items
-            as PyObjectRef,
-    );
-    crate::object_array::ll_arraycopy_items_block(
-        crate::gc_roots::shadow_stack_get(src_items_slot) as *mut ItemsBlock,
-        crate::gc_roots::shadow_stack_get(dest_items_slot) as *mut ItemsBlock,
-        0,
-        dest_index as i64,
-        wrote as i64,
-    );
-    // Same `length` publication as `write_boxed_run`: the next side may
-    // allocate, and a stationary items block is traced only up to `length`.
-    let dest = crate::gc_roots::shadow_stack_get(dest_slot);
-    let list = &mut *(dest as *mut W_ListObject);
-    let filled = dest_index + wrote;
-    if list.length_relaxed() < filled {
-        list.set_length_relaxed(filled);
-    }
-    wrote
-}
-
-unsafe fn write_side(dest_slot: usize, src_slot: usize, dest_index: usize) -> usize {
-    let src = crate::gc_roots::shadow_stack_get(src_slot);
-    match (*(src as *const W_ListObject)).strategy {
-        ListStrategy::Empty | ListStrategy::Size => 0,
-        ListStrategy::Object => write_object_pointers(dest_slot, src_slot, dest_index),
-        ListStrategy::Integer => {
-            let values = snapshot_int_storage(crate::gc_roots::shadow_stack_get(src_slot));
-            write_int_runs(dest_slot, &values, dest_index);
-            values.len()
-        }
-        ListStrategy::Float => {
-            let values = snapshot_float_storage(crate::gc_roots::shadow_stack_get(src_slot));
-            write_float_runs(dest_slot, &values, dest_index);
-            values.len()
-        }
-        ListStrategy::IntOrFloat => {
-            let values = snapshot_int_storage(crate::gc_roots::shadow_stack_get(src_slot));
-            write_int_or_float_runs(dest_slot, &values, dest_index);
-            values.len()
-        }
-        ListStrategy::SimpleRange | ListStrategy::Range => {
-            let values = snapshot_range_storage(crate::gc_roots::shadow_stack_get(src_slot));
-            write_int_runs(dest_slot, &values, dest_index);
-            values.len()
-        }
-        ListStrategy::Bytes | ListStrategy::Ascii => 0,
-    }
-}
-
-unsafe fn concat_as_objects(a: PyObjectRef, b: PyObjectRef) -> Option<PyObjectRef> {
+/// Empty left operand clones the right (`W_ListObject.descr_add`). Else the
+/// left is cloned with `sizehint = len1 + len2`, then the clone is extended.
+/// A sizehint overflow is MemoryError.
+///
+/// # Safety
+/// `a` and `b` must point to valid `W_ListObject`s. The caller holds
+/// `lock_lists(a, b)`, or no other thread can run (`gil_ready` is 0).
+pub unsafe fn w_list_add_inner(a: PyObjectRef, b: PyObjectRef) -> PyObjectRef {
     let _roots = crate::gc_roots::push_roots();
-    let a_slot = publish_slot(a);
-    let b_slot = publish_slot(b);
-    let len_a = w_list_len(crate::gc_roots::shadow_stack_get(a_slot));
-    let len_b = w_list_len(crate::gc_roots::shadow_stack_get(b_slot));
-    let total = len_a.checked_add(len_b)?;
-    let dest = object_list_with_capacity(total)?;
-    let dest_slot = publish_slot(dest);
-    let wrote_a = write_side(dest_slot, a_slot, 0);
-    let wrote_b = write_side(dest_slot, b_slot, wrote_a);
-    debug_assert_eq!(wrote_a + wrote_b, total);
-    let dest = crate::gc_roots::shadow_stack_get(dest_slot);
-    let list = &mut *(dest as *mut W_ListObject);
-    list.set_length_relaxed(total);
-    Some(dest)
+    let a_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(a);
+    let b_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(b);
+    let a = crate::gc_roots::shadow_stack_get(a_slot);
+    let len1 = w_list_len(a);
+    if len1 == 0 {
+        return w_list_clone_inner(crate::gc_roots::shadow_stack_get(b_slot));
+    }
+    let b = crate::gc_roots::shadow_stack_get(b_slot);
+    let len2 = w_list_len(b);
+    // [3.15-spec] `list_concat_lock_held` allocates `Py_SIZE(a) + Py_SIZE(b)`
+    // slots for every pair of operands, which `list.__sizeof__` reports.
+    // `descr_add` passes this sizehint only when both strategies match.
+    let Some(sizehint) = (len1 as i64).checked_add(len2 as i64) else {
+        majit_gc::raise_memory_error();
+        return crate::PY_NULL;
+    };
+    let a = crate::gc_roots::shadow_stack_get(a_slot);
+    let clone = w_list_clone_hint_inner(a, sizehint);
+    if clone.is_null() {
+        return clone;
+    }
+    let clone_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(clone);
+    let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+    let strategy = (*(clone as *const W_ListObject)).strategy;
+    if matches!(strategy, ListStrategy::SimpleRange | ListStrategy::Range) {
+        // `BaseRangeListStrategy.clone` ignores the sizehint; apply it to the
+        // storage `BaseRangeListStrategy.extend` switches to.
+        let clone = switch_range_to_integer_strategy(&mut *(clone as *mut W_ListObject));
+        if crate::gc_hook::gc_alloc_failed_pending() && clone.is_null() {
+            return clone;
+        }
+        crate::gc_roots::shadow_stack_set(clone_slot, clone);
+        ll_list_int_resize_hint_really(clone, sizehint, false);
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return crate::PY_NULL;
+        }
+    }
+    if len2 != 0 {
+        let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+        let b = crate::gc_roots::shadow_stack_get(b_slot);
+        extend_from_list_storage(clone, b);
+    }
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return crate::PY_NULL;
+    }
+    crate::gc_roots::shadow_stack_get(clone_slot)
+}
+
+/// `ListStrategy._extend_from_list`. Opaque wrapper matching [`ll_listslice`].
+///
+/// # Safety
+/// `list` and `other` must point to valid `W_ListObject`s.
+#[majit_macros::dont_look_inside]
+pub unsafe fn w_list_extend_from_list(list: PyObjectRef, other: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(list);
+    let other_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(other);
+    let _guards = lock_lists(
+        crate::gc_roots::shadow_stack_get(list_slot),
+        crate::gc_roots::shadow_stack_get(other_slot),
+    );
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    w_list_extend_from_list_inner(list, other)
+}
+
+/// [`w_list_extend_from_list`]'s body, run with both lists' guards already
+/// held, or with `gil_ready` still unpublished.
+///
+/// `BaseRangeListStrategy.extend` materialises the receiver first, including
+/// an empty donor. An empty donor is then a no-op. Empty / Size receivers
+/// take `w_other.copy_into(w_list)` (`EmptyListStrategy._extend_from_list`).
+/// Same ARRAY storage is `ll_extend`. Integer / Float / IntOrFloat mixes
+/// follow the strategy overrides. Anything else is
+/// `_temporarily_as_objects` on the donor then `switch_to_object_strategy`
+/// on the receiver then the Object `ll_extend`.
+///
+/// # Safety
+/// `list` and `other` must point to valid `W_ListObject`s. The caller holds
+/// `lock_lists(list, other)`, or no other thread can run (`gil_ready` is 0).
+pub unsafe fn w_list_extend_from_list_inner(list: PyObjectRef, other: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(list);
+    let other_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(other);
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let strategy = (*(list as *const W_ListObject)).strategy;
+    if matches!(strategy, ListStrategy::SimpleRange | ListStrategy::Range) {
+        let list = switch_range_to_integer_strategy(&mut *(list as *mut W_ListObject));
+        if crate::gc_hook::gc_alloc_failed_pending() && list.is_null() {
+            return;
+        }
+        crate::gc_roots::shadow_stack_set(list_slot, list);
+    }
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    let n = w_list_len(other);
+    // [3.15-spec] `list_extend_fast`: empty iterable is a no-op and does
+    // not go through `list_ass_slice_lock_held` / `list_clear`.
+    if n == 0 {
+        return;
+    }
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    w_list_reserve_for_extend(list, n);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    extend_from_list_storage(list, other)
+}
+
+/// The strategy's `_extend_from_list`, for a receiver that is not a range and
+/// a donor that is not empty.
+///
+/// # Safety
+/// As [`w_list_extend_from_list_inner`].
+unsafe fn extend_from_list_storage(list: PyObjectRef, other: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(list);
+    let other_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(other);
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    let list_strategy = (*(list as *const W_ListObject)).strategy;
+    let other_strategy = (*(other as *const W_ListObject)).strategy;
+    if matches!(list_strategy, ListStrategy::Empty | ListStrategy::Size) {
+        copy_into_empty(list, other);
+        return;
+    }
+    if list_strategy == other_strategy
+        && matches!(
+            list_strategy,
+            ListStrategy::Integer
+                | ListStrategy::IntOrFloat
+                | ListStrategy::Float
+                | ListStrategy::Object
+                | ListStrategy::Bytes
+                | ListStrategy::Ascii
+        )
+    {
+        match list_strategy {
+            ListStrategy::Integer | ListStrategy::IntOrFloat => ll_extend_int(list, other),
+            ListStrategy::Float => ll_extend_float(list, other),
+            _ => ll_extend_items(list, other),
+        }
+        return;
+    }
+    if list_strategy == ListStrategy::Integer
+        && matches!(
+            other_strategy,
+            ListStrategy::SimpleRange | ListStrategy::Range
+        )
+    {
+        let clone = w_list_clone_inner(other);
+        if clone.is_null() {
+            return;
+        }
+        let clone_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(clone);
+        let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+        let clone = switch_range_to_integer_strategy(&mut *(clone as *mut W_ListObject));
+        if crate::gc_hook::gc_alloc_failed_pending() && clone.is_null() {
+            return;
+        }
+        let list = crate::gc_roots::shadow_stack_get(list_slot);
+        ll_extend_int(list, clone);
+        return;
+    }
+    if list_strategy == ListStrategy::Integer
+        && matches!(
+            other_strategy,
+            ListStrategy::Float | ListStrategy::IntOrFloat
+        )
+    {
+        if integer_to_int_or_float(list) {
+            let list = crate::gc_roots::shadow_stack_get(list_slot);
+            let other = crate::gc_roots::shadow_stack_get(other_slot);
+            extend_from_list_storage(list, other);
+            return;
+        }
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return;
+        }
+    } else if list_strategy == ListStrategy::Float
+        && matches!(
+            other_strategy,
+            ListStrategy::Integer | ListStrategy::IntOrFloat
+        )
+    {
+        if float_to_int_or_float(list) {
+            let list = crate::gc_roots::shadow_stack_get(list_slot);
+            let other = crate::gc_roots::shadow_stack_get(other_slot);
+            extend_from_list_storage(list, other);
+            return;
+        }
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return;
+        }
+    } else if list_strategy == ListStrategy::IntOrFloat
+        && matches!(other_strategy, ListStrategy::Integer | ListStrategy::Float)
+    {
+        let clone = w_list_clone_inner(other);
+        if clone.is_null() {
+            return;
+        }
+        let clone_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(clone);
+        let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+        let converted = if other_strategy == ListStrategy::Integer {
+            integer_to_int_or_float(clone)
+        } else {
+            float_to_int_or_float(clone)
+        };
+        if converted {
+            let list = crate::gc_roots::shadow_stack_get(list_slot);
+            let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+            ll_extend_int(list, clone);
+            return;
+        }
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return;
+        }
+    }
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    let boxed = w_list_temporarily_as_objects(other);
+    if boxed.is_null() {
+        return;
+    }
+    let boxed_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(boxed);
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let list = switch_to_object_strategy(&mut *(list as *mut W_ListObject));
+    if crate::gc_hook::gc_alloc_failed_pending() && list.is_null() {
+        return;
+    }
+    let boxed = crate::gc_roots::shadow_stack_get(boxed_slot);
+    ll_extend_items(list, boxed);
+}
+
+/// `EmptyListStrategy._extend_from_list`: `w_other.copy_into(w_list)`. The
+/// receiver takes the donor's strategy with a copy of its storage; a range
+/// donor shares its immutable erased tuple.
+#[majit_macros::dont_look_inside]
+unsafe fn copy_into_empty(list: PyObjectRef, other: PyObjectRef) {
+    let copied = w_list_setslice_mode(list, 0, 0, other, majit_rlib::jit::we_are_jitted());
+    if copied.is_err() && !crate::gc_hook::gc_alloc_failed_pending() {
+        panic!("copy_into an empty list");
+    }
+}
+
+/// `W_ListObject._temporarily_as_objects`: a fresh Object-strategy list
+/// holding the donor's items. The donor itself keeps its strategy.
+unsafe fn w_list_temporarily_as_objects(obj: PyObjectRef) -> PyObjectRef {
+    let strategy = (*(obj as *const W_ListObject)).strategy;
+    if strategy == ListStrategy::Object {
+        return obj;
+    }
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+    let clone = w_list_clone_inner(obj);
+    if clone.is_null() {
+        return clone;
+    }
+    let clone_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(clone);
+    let clone = crate::gc_roots::shadow_stack_get(clone_slot);
+    switch_to_object_strategy(&mut *(clone as *mut W_ListObject))
 }
 
 /// `listobject.py W_ListObject.getslice` → `strategy.getslice`.
@@ -5453,6 +5485,98 @@ pub unsafe fn ll_copy_items(obj: PyObjectRef) -> PyObjectRef {
     crate::object_array::ll_arraycopy_items_block(src, dest_now as *mut ItemsBlock, 0, 0, n as i64);
     let dest_now = crate::gc_roots::shadow_stack_get(dest_slot) as *mut ItemsBlock;
     adopt_ref_items(dest_now, n, strategy)
+}
+
+/// `rlist.py ll_extend` for Integer / IntOrFloat storage.
+///
+/// # Safety
+/// Both arguments are live lists whose strategy stores a Signed items block.
+#[inline(never)]
+pub unsafe fn ll_extend_int(list: PyObjectRef, other: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let list = crate::gc_roots::pin_root(list);
+    let other_slot = crate::gc_roots::shadow_stack_len();
+    let other = crate::gc_roots::pin_root(other);
+    let len1 = w_list_len(list);
+    let len2 = w_list_len(other);
+    let Some(newlength) = (len1 as i64).checked_add(len2 as i64) else {
+        majit_gc::raise_memory_error();
+        return;
+    };
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    ll_list_int_resize_ge(list, newlength as usize);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    let dest = ll_list_int_items(&*(list as *const W_ListObject));
+    let src = ll_list_int_items(&*(other as *const W_ListObject));
+    crate::object_array::ll_arraycopy_int_items_block(src, dest, 0, len1 as i64, len2 as i64);
+}
+
+/// `rlist.py ll_extend` for Float storage.
+///
+/// # Safety
+/// Both arguments are live Float-strategy lists.
+#[inline(never)]
+pub unsafe fn ll_extend_float(list: PyObjectRef, other: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let list = crate::gc_roots::pin_root(list);
+    let other_slot = crate::gc_roots::shadow_stack_len();
+    let other = crate::gc_roots::pin_root(other);
+    let len1 = w_list_len(list);
+    let len2 = w_list_len(other);
+    let Some(newlength) = (len1 as i64).checked_add(len2 as i64) else {
+        majit_gc::raise_memory_error();
+        return;
+    };
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    ll_list_float_resize_ge(list, newlength as usize);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    let dest = ll_list_float_items(&*(list as *const W_ListObject)) as *mut FloatItemsBlock;
+    let src = ll_list_float_items(&*(other as *const W_ListObject)) as *mut FloatItemsBlock;
+    crate::object_array::ll_arraycopy_float_items_block(src, dest, 0, len1 as i64, len2 as i64);
+}
+
+/// `rlist.py ll_extend` for Object / Bytes / Ascii `ItemsBlock` storage.
+///
+/// # Safety
+/// Both arguments are live lists whose strategy stores an `ItemsBlock`.
+#[inline(never)]
+pub unsafe fn ll_extend_items(list: PyObjectRef, other: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let list_slot = crate::gc_roots::shadow_stack_len();
+    let list = crate::gc_roots::pin_root(list);
+    let other_slot = crate::gc_roots::shadow_stack_len();
+    let other = crate::gc_roots::pin_root(other);
+    let strategy = (*(list as *const W_ListObject)).strategy;
+    let len1 = w_list_len(list);
+    let len2 = w_list_len(other);
+    let Some(newlength) = (len1 as i64).checked_add(len2 as i64) else {
+        majit_gc::raise_memory_error();
+        return;
+    };
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    match strategy {
+        ListStrategy::Bytes => ll_list_bytes_resize_ge(list, newlength as usize),
+        ListStrategy::Ascii => ll_list_ascii_resize_ge(list, newlength as usize),
+        _ => ll_list_obj_resize_ge(list, newlength as usize),
+    }
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return;
+    }
+    let list = crate::gc_roots::shadow_stack_get(list_slot);
+    let other = crate::gc_roots::shadow_stack_get(other_slot);
+    let dest = list_ref_items_block(&*(list as *const W_ListObject), strategy);
+    let src = list_ref_items_block(&*(other as *const W_ListObject), strategy);
+    crate::object_array::ll_arraycopy_items_block(src, dest, 0, len1 as i64, len2 as i64);
 }
 
 fn ll_mul_loop_int_iff(
@@ -10105,7 +10229,7 @@ mod tests {
         let original = w_list_new_range(5, 3, 4);
         unsafe {
             let original_state = (*(original as *const W_ListObject)).items;
-            let clone = w_list_clone_if_shared_strategy(original).unwrap();
+            let clone = w_list_clone(original);
             assert_eq!((*(clone as *const W_ListObject)).items, original_state);
             assert_eq!(w_int_get_value(w_list_pop(clone, 0, true).unwrap()), 5);
             assert_eq!(
@@ -10654,7 +10778,8 @@ mod tests {
         let a = w_list_new(vec![w_int_new(1), w_int_new(2)]);
         let b = w_list_new(vec![w_int_new(3), w_int_new(4), w_int_new(5)]);
         unsafe {
-            let c = w_list_add_unwrapped(a, b).expect("int concat");
+            let c = w_list_add(a, b);
+            assert!(!c.is_null(), "int concat");
             assert_physical_eq_allocated(c, 5);
         }
     }
@@ -11594,7 +11719,7 @@ mod tests {
         // `self` rather than constructing a new strategy object.
         unsafe {
             let list = w_list_new_with_sizehint(5);
-            let clone = w_list_clone_if_shared_strategy(list).unwrap();
+            let clone = w_list_clone(list);
             assert!(w_list_resize_hint(list, 9));
             w_list_append(clone, w_int_new(7));
             assert_eq!(w_list_physical_size(clone), Some(9));
@@ -12254,6 +12379,249 @@ mod tests {
                 ListStrategy::Integer
             );
             assert_eq!(w_list_len(range_product), 8);
+        }
+    }
+
+    const ADD_EXTEND_STRATEGIES: [ListStrategy; 10] = [
+        ListStrategy::Empty,
+        ListStrategy::Size,
+        ListStrategy::SimpleRange,
+        ListStrategy::Range,
+        ListStrategy::Integer,
+        ListStrategy::IntOrFloat,
+        ListStrategy::Float,
+        ListStrategy::Object,
+        ListStrategy::Bytes,
+        ListStrategy::Ascii,
+    ];
+
+    unsafe fn list_of_strategy(strategy: ListStrategy) -> PyObjectRef {
+        match strategy {
+            ListStrategy::Empty => w_list_new(Vec::new()),
+            ListStrategy::Size => w_list_new_with_sizehint(4),
+            ListStrategy::SimpleRange => w_list_new_range(0, 1, 3),
+            ListStrategy::Range => w_list_new_range(5, 2, 3),
+            ListStrategy::Integer => w_list_new(vec![w_int_new(1), w_int_new(2)]),
+            ListStrategy::IntOrFloat => {
+                w_list_new(vec![w_int_new(1), crate::floatobject::w_float_new(2.0)])
+            }
+            ListStrategy::Float => w_list_new(vec![
+                crate::floatobject::w_float_new(1.5),
+                crate::floatobject::w_float_new(2.5),
+            ]),
+            ListStrategy::Object => w_list_new(vec![crate::w_none(), w_int_new(1)]),
+            ListStrategy::Bytes => w_list_new(vec![
+                crate::bytesobject::w_bytes_from_bytes(b"a"),
+                crate::bytesobject::w_bytes_from_bytes(b"b"),
+            ]),
+            ListStrategy::Ascii => w_list_new(vec![crate::w_str_new("a"), crate::w_str_new("b")]),
+        }
+    }
+
+    fn expected_extend_strategy(
+        recv: ListStrategy,
+        donor: ListStrategy,
+        donor_len: usize,
+    ) -> ListStrategy {
+        let recv = match recv {
+            ListStrategy::SimpleRange | ListStrategy::Range => ListStrategy::Integer,
+            other => other,
+        };
+        if donor_len == 0 {
+            return recv;
+        }
+        if matches!(recv, ListStrategy::Empty | ListStrategy::Size) {
+            return donor;
+        }
+        if recv == donor
+            && matches!(
+                recv,
+                ListStrategy::Integer
+                    | ListStrategy::IntOrFloat
+                    | ListStrategy::Float
+                    | ListStrategy::Object
+                    | ListStrategy::Bytes
+                    | ListStrategy::Ascii
+            )
+        {
+            return recv;
+        }
+        if recv == ListStrategy::Integer
+            && matches!(donor, ListStrategy::SimpleRange | ListStrategy::Range)
+        {
+            return ListStrategy::Integer;
+        }
+        if recv == ListStrategy::Integer
+            && matches!(donor, ListStrategy::Float | ListStrategy::IntOrFloat)
+        {
+            return ListStrategy::IntOrFloat;
+        }
+        if recv == ListStrategy::Float
+            && matches!(donor, ListStrategy::Integer | ListStrategy::IntOrFloat)
+        {
+            return ListStrategy::IntOrFloat;
+        }
+        if recv == ListStrategy::IntOrFloat
+            && matches!(donor, ListStrategy::Integer | ListStrategy::Float)
+        {
+            return ListStrategy::IntOrFloat;
+        }
+        ListStrategy::Object
+    }
+
+    fn expected_add_strategy(
+        left: ListStrategy,
+        left_len: usize,
+        right: ListStrategy,
+        right_len: usize,
+    ) -> ListStrategy {
+        if left_len == 0 {
+            return right;
+        }
+        expected_extend_strategy(left, right, right_len)
+    }
+
+    unsafe fn assert_object_item_eq(left: PyObjectRef, right: PyObjectRef) {
+        if crate::pyobject::is_int(left) {
+            assert!(crate::pyobject::is_int(right));
+            assert_eq!(w_int_get_value(left), w_int_get_value(right));
+        } else if crate::pyobject::is_float(left) {
+            assert!(crate::pyobject::is_float(right));
+            assert_eq!(
+                crate::floatobject::w_float_get_value(left).to_bits(),
+                crate::floatobject::w_float_get_value(right).to_bits()
+            );
+        } else if crate::bytesobject::is_bytes(left) {
+            assert_eq!(
+                crate::bytesobject::w_bytes_data(left),
+                crate::bytesobject::w_bytes_data(right)
+            );
+        } else if crate::unicodeobject::is_str(left) {
+            assert_eq!(crate::w_str_get_wtf8(left), crate::w_str_get_wtf8(right));
+        } else {
+            assert!(std::ptr::eq(left, right));
+        }
+    }
+
+    unsafe fn assert_concat_items(dst: PyObjectRef, left: PyObjectRef, right: PyObjectRef) {
+        let n1 = w_list_len(left) as i64;
+        let n2 = w_list_len(right) as i64;
+        assert_eq!(w_list_len(dst) as i64, n1 + n2);
+        let mut i = 0i64;
+        while i < n1 {
+            assert_object_item_eq(
+                w_list_getitem(dst, i).unwrap(),
+                w_list_getitem(left, i).unwrap(),
+            );
+            i += 1;
+        }
+        let mut j = 0i64;
+        while j < n2 {
+            assert_object_item_eq(
+                w_list_getitem(dst, n1 + j).unwrap(),
+                w_list_getitem(right, j).unwrap(),
+            );
+            j += 1;
+        }
+    }
+
+    unsafe fn assert_list_unchanged(now: PyObjectRef, snapshot: PyObjectRef) {
+        assert_eq!(
+            (*(now as *const W_ListObject)).strategy,
+            (*(snapshot as *const W_ListObject)).strategy
+        );
+        assert_eq!(w_list_len(now), w_list_len(snapshot));
+        let n = w_list_len(now) as i64;
+        let mut i = 0i64;
+        while i < n {
+            assert_item_eq(now, snapshot, i);
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn add_and_extend_every_strategy_pair() {
+        unsafe {
+            for &left_s in &ADD_EXTEND_STRATEGIES {
+                for &right_s in &ADD_EXTEND_STRATEGIES {
+                    let a = list_of_strategy(left_s);
+                    let b = list_of_strategy(right_s);
+                    assert_eq!((*(a as *const W_ListObject)).strategy, left_s);
+                    assert_eq!((*(b as *const W_ListObject)).strategy, right_s);
+                    let a_snap = w_list_clone(a);
+                    let b_snap = w_list_clone(b);
+                    let sum = w_list_add(a, b);
+                    assert!(!sum.is_null(), "add {left_s:?} + {right_s:?}");
+                    assert_eq!(
+                        (*(sum as *const W_ListObject)).strategy,
+                        expected_add_strategy(
+                            left_s,
+                            w_list_len(a_snap),
+                            right_s,
+                            w_list_len(b_snap)
+                        ),
+                        "add strategy {left_s:?} + {right_s:?}"
+                    );
+                    assert_concat_items(sum, a_snap, b_snap);
+                    assert_list_unchanged(a, a_snap);
+                    assert_list_unchanged(b, b_snap);
+
+                    let dest = list_of_strategy(left_s);
+                    let donor = list_of_strategy(right_s);
+                    let dest_snap = w_list_clone(dest);
+                    let donor_snap = w_list_clone(donor);
+                    w_list_extend_from_list(dest, donor);
+                    assert!(
+                        !crate::gc_hook::gc_alloc_failed_pending(),
+                        "extend {left_s:?} += {right_s:?}"
+                    );
+                    assert_eq!(
+                        (*(dest as *const W_ListObject)).strategy,
+                        expected_extend_strategy(left_s, right_s, w_list_len(donor_snap)),
+                        "extend strategy {left_s:?} += {right_s:?}"
+                    );
+                    assert_concat_items(dest, dest_snap, donor_snap);
+                    assert_list_unchanged(donor, donor_snap);
+                }
+            }
+        }
+    }
+
+    /// `list_concat_lock_held` allocates `Py_SIZE(a) + Py_SIZE(b)` slots.
+    #[test]
+    fn add_allocates_the_exact_length() {
+        unsafe {
+            for &left_s in &ADD_EXTEND_STRATEGIES {
+                for &right_s in &ADD_EXTEND_STRATEGIES {
+                    let sum = w_list_add(list_of_strategy(left_s), list_of_strategy(right_s));
+                    let list = &*(sum as *const W_ListObject);
+                    if let Some(capacity) = strategy_capacity(list) {
+                        assert_eq!(capacity, w_list_len(sum), "{left_s:?} + {right_s:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extend_self_for_each_storage() {
+        unsafe {
+            for &strategy in &ADD_EXTEND_STRATEGIES {
+                let list = list_of_strategy(strategy);
+                let snap = w_list_clone(list);
+                let n = w_list_len(list);
+                w_list_extend_from_list(list, list);
+                assert!(
+                    !crate::gc_hook::gc_alloc_failed_pending(),
+                    "self-extend {strategy:?}"
+                );
+                assert_eq!(
+                    (*(list as *const W_ListObject)).strategy,
+                    expected_extend_strategy(strategy, strategy, n),
+                    "self-extend strategy {strategy:?}"
+                );
+                assert_concat_items(list, snap, snap);
+            }
         }
     }
 }

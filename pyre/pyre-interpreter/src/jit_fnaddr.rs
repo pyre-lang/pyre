@@ -7115,6 +7115,73 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         list_word1!(ll_copy_items_word, pyre_object::listobject::ll_copy_items);
         list_word2!(ll_mul_int_word, pyre_object::listobject::ll_mul_int);
         list_word2!(ll_mul_items_word, pyre_object::listobject::ll_mul_items);
+        list_word2!(
+            w_list_clone_hint_inner_word,
+            pyre_object::listobject::w_list_clone_hint_inner
+        );
+        extern "C" fn w_list_add_word(a: i64, b: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_add_word");
+            unsafe {
+                pyre_object::listobject::w_list_add(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                ) as i64
+            }
+        }
+        extern "C" fn w_list_add_inner_word(a: i64, b: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_add_inner_word");
+            unsafe {
+                pyre_object::listobject::w_list_add_inner(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                ) as i64
+            }
+        }
+        extern "C" fn w_list_extend_from_list_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_extend_from_list_word");
+            unsafe {
+                pyre_object::listobject::w_list_extend_from_list(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn w_list_extend_from_list_inner_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::w_list_extend_from_list_inner_word");
+            unsafe {
+                pyre_object::listobject::w_list_extend_from_list_inner(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn ll_extend_int_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_extend_int_word");
+            unsafe {
+                pyre_object::listobject::ll_extend_int(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn ll_extend_float_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_extend_float_word");
+            unsafe {
+                pyre_object::listobject::ll_extend_float(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn ll_extend_items_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::ll_extend_items_word");
+            unsafe {
+                pyre_object::listobject::ll_extend_items(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
         extern "C" fn ll_alloc_and_set_int_word(count: i64, item: i64) -> i64 {
             majit_ir::icf_identity!("jit_fnaddr::ll_alloc_and_set_int_word");
             unsafe { pyre_object::listobject::ll_alloc_and_set_int(count, item) as i64 }
@@ -7202,6 +7269,54 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::listobject::ll_mul_items",
             "pyre_object::ll_mul_items",
             ll_mul_items_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_clone_hint_inner",
+            "pyre_object::w_list_clone_hint_inner",
+            w_list_clone_hint_inner_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_add",
+            "pyre_object::w_list_add",
+            w_list_add_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_add_inner",
+            "pyre_object::w_list_add_inner",
+            w_list_add_inner_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_extend_from_list",
+            "pyre_object::w_list_extend_from_list",
+            w_list_extend_from_list_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_extend_from_list_inner",
+            "pyre_object::w_list_extend_from_list_inner",
+            w_list_extend_from_list_inner_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_extend_int",
+            "pyre_object::ll_extend_int",
+            ll_extend_int_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_extend_float",
+            "pyre_object::ll_extend_float",
+            ll_extend_float_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_extend_items",
+            "pyre_object::ll_extend_items",
+            ll_extend_items_word,
         );
         cpa2!(
             &mut entries,

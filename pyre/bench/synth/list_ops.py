@@ -141,7 +141,12 @@ def list_copy_mul__main():
         f = strs * 2
         g = objs.copy()
         h = objs * 2
-        acc = acc + a[0] + b[5] + int(c[1]) + int(d[3]) + len(e) + len(f) + len(g) + len(h)
+        p = ints + ints
+        q = ints.copy()
+        q.extend(floats)
+        r = strs.copy()
+        r += strs
+        acc = acc + a[0] + b[5] + int(c[1]) + int(d[3]) + len(e) + len(f) + len(g) + len(h) + p[2] + int(q[3]) + len(r)
         i = i + 1
     print(acc)
 list_copy_mul__main()
