@@ -1811,42 +1811,84 @@ pub unsafe fn builtin_code_set_new_self(obj: PyObjectRef, w_type: PyObjectRef) {
 /// here, by `tp_new` instead of the layout: `which_new_to_call` has selected
 /// the `__new__` that an ordinary `T(...)` runs, so the test accepts it.
 ///
-/// `dont_look_inside` because the caller is descended into: the message
-/// formatting, the MRO walk and the layout reads all belong on the cold side
-/// of an opaque call rather than in each caller's JitCode.
+/// Looked inside like `check_user_subclass`: the answer folds on the trace,
+/// and only the refusal is an opaque call.
+fn tp_new_wrapper_check(new_self: PyObjectRef, cls: PyObjectRef) -> Result<(), crate::PyError> {
+    if !cls.is_null() && unsafe { pyre_object::is_type(cls) } && tp_new_accepts(new_self, cls) {
+        return Ok(());
+    }
+    tp_new_wrapper_refuse(new_self, cls)?;
+    Ok(())
+}
+
+/// Whether `new_self.__new__` may allocate `cls`. Both types are promoted, and
+/// a pair with version tags goes through [`pure_tp_new_accepts`] under the JIT,
+/// as in `W_TypeObject.issubtype`.
+fn tp_new_accepts(new_self: PyObjectRef, cls: PyObjectRef) -> bool {
+    let new_self = majit_metainterp::jit::promote(new_self);
+    let cls = majit_metainterp::jit::promote(cls);
+    if majit_metainterp::jit::we_are_jitted() {
+        let version_tag1 = unsafe { crate::baseobjspace::w_type_version_tag(new_self) };
+        let version_tag2 = unsafe { crate::baseobjspace::w_type_version_tag(cls) };
+        if version_tag1 != 0 && version_tag2 != 0 {
+            return pure_tp_new_accepts(new_self, cls, version_tag1, version_tag2);
+        }
+    }
+    tp_new_accepts_uncached(new_self, cls)
+}
+
+/// [`tp_new_accepts_uncached`], keyed on both version tags. Changes of
+/// `__bases__` anywhere on the MRO change the tag.
+#[inline(never)]
+#[majit_macros::elidable]
+fn pure_tp_new_accepts(
+    new_self: PyObjectRef,
+    cls: PyObjectRef,
+    _version_tag1: u64,
+    _version_tag2: u64,
+) -> bool {
+    tp_new_accepts_uncached(new_self, cls)
+}
+
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn tp_new_accepts_uncached(new_self: PyObjectRef, cls: PyObjectRef) -> bool {
+    use pyre_object::interp_exceptions as exc;
+    if exc::inherits_tp_new_directly(new_self, cls) {
+        return true;
+    }
+    if !unsafe { pyre_object::w_type_issubtype(cls, new_self) } {
+        return false;
+    }
+    let base_exception = exc::lookup_exc_class_for_kind(exc::ExcKind::BaseException);
+    !unsafe { pyre_object::w_type_issubtype(new_self, base_exception) }
+        || exc::exc_shares_tp_new(new_self, cls)
+}
+
+/// The error for a `cls` that [`tp_new_wrapper_check`] does not accept.
 #[cold]
 #[majit_macros::dont_look_inside]
-fn tp_new_wrapper_check(
+fn tp_new_wrapper_refuse(
     new_self: PyObjectRef,
     cls: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let self_slot = roots.pin_roots(&[new_self, cls]);
+    let cls_slot = self_slot + 1;
     if cls.is_null() {
-        let name = unsafe { pyre_object::w_type_get_name(new_self) };
+        let self_name = unsafe { pyre_object::w_type_get_name(roots.get(self_slot)) };
         return Err(crate::PyError::type_error(format!(
-            "{name}.__new__(): not enough arguments"
+            "{self_name}.__new__(): not enough arguments"
         )));
     }
-    if unsafe { pyre_object::is_type(cls) }
-        && pyre_object::interp_exceptions::inherits_tp_new_directly(new_self, cls)
-    {
-        return Ok(pyre_object::PY_NULL);
-    }
-    crate::typedef::check_new_subtype(new_self, cls)?;
-    let base_exception = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
-        pyre_object::interp_exceptions::ExcKind::BaseException,
-    );
-    if unsafe { crate::baseobjspace::type_issubtype(new_self, base_exception) }
-        && !pyre_object::interp_exceptions::exc_shares_tp_new(new_self, cls)
-    {
-        let self_name = unsafe { pyre_object::w_type_get_name(new_self) };
-        let name = unsafe { pyre_object::w_type_get_name(cls) };
-        let static_base = crate::call::static_new_base(cls);
-        let static_name = unsafe { pyre_object::w_type_get_name(static_base) };
-        return Err(crate::PyError::type_error(format!(
-            "{self_name}.__new__({name}) is not safe, use {static_name}.__new__()"
-        )));
-    }
-    Ok(pyre_object::PY_NULL)
+    crate::typedef::check_new_subtype(roots.get(self_slot), roots.get(cls_slot))?;
+    let static_base = crate::call::static_new_base(roots.get(cls_slot));
+    let static_name = unsafe { pyre_object::w_type_get_name(static_base) };
+    let self_name = unsafe { pyre_object::w_type_get_name(roots.get(self_slot)) };
+    let name = unsafe { pyre_object::w_type_get_name(roots.get(cls_slot)) };
+    Err(crate::PyError::type_error(format!(
+        "{self_name}.__new__({name}) is not safe, use {static_name}.__new__()"
+    )))
 }
 
 /// Receiver presence and `__new__` (`tp_new_wrapper`) half of

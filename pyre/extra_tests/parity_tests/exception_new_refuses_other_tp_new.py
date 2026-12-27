@@ -85,9 +85,64 @@ def hot_refusal():
     assert refused == 3000
 
 
+def bases_change_in_a_hot_loop():
+    class A(ValueError):
+        pass
+
+    class B(KeyError):
+        pass
+
+    class C(A):
+        pass
+
+    class P:
+        pass
+
+    class Q:
+        pass
+
+    class R(P):
+        pass
+
+    def accepted(new, cls, args, bases):
+        n = 0
+        for i in range(6000):
+            if i == 4000:
+                cls.__bases__ = bases
+            try:
+                new(cls, *args)
+                n += 1
+            except TypeError as exc:
+                assert "is not a subtype of" in str(exc), exc
+        return n
+
+    # Without a `__new__` of its own, `ValueError.__new__` is the one of
+    # `BaseException`, which accepts both bases.
+    expected = 4000 if "__new__" in ValueError.__dict__ else 6000
+    assert accepted(ValueError.__new__, C, (1,), (B,)) == expected
+    assert accepted(KeyError.__new__, C, (1,), (B,)) == 6000
+    # `object` stays on the MRO.
+    assert accepted(object.__new__, R, (), (Q,)) == 6000
+
+    def direct(cls):
+        n = 0
+        for i in range(6000):
+            if i == 4000:
+                cls.__bases__ = (A,)
+            try:
+                KeyError.__new__(cls, i)
+                n += 1
+            except TypeError:
+                pass
+        return n
+
+    assert direct(C) == expected
+
+
 builtin_classes()
 multiple_bases()
 user_new()
 hot()
 hot_refusal()
+bases_change_in_a_hot_loop()
 print("OK")
