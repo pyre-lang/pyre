@@ -1293,8 +1293,28 @@ impl PartialEq for LowLevelType {
 
 impl Eq for LowLevelType {}
 
+/// `LowLevelType.__hash__` (`lltype.py`): the fields of a type are hashed
+/// down to the third nested type, below which every type hashes to 0. That
+/// ends the walk of a cyclic type, and equal types hash alike wherever a
+/// `ForwardReference` stands in them.
 impl Hash for LowLevelType {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        /// The `finally` of `LowLevelType.__hash__`.
+        struct Nested(u32);
+        impl Drop for Nested {
+            fn drop(&mut self) {
+                NESTED_HASH_LEVEL.set(self.0);
+            }
+        }
+        if let LowLevelType::ForwardReference(t) = self {
+            return t.hash(state);
+        }
+        let hash_level = NESTED_HASH_LEVEL.get();
+        if hash_level >= MAX_NESTED_HASH_LEVEL {
+            return 0_u8.hash(state);
+        }
+        let _nested = Nested(hash_level);
+        NESTED_HASH_LEVEL.set(hash_level + 1);
         match self {
             LowLevelType::Void => 0_u8.hash(state),
             LowLevelType::Signed => 1_u8.hash(state),
@@ -1329,31 +1349,7 @@ impl Hash for LowLevelType {
                 17_u8.hash(state);
                 t.hash(state);
             }
-            LowLevelType::ForwardReference(t) => {
-                // Saferecursive cycle guard — when the resolved type
-                // contains a Ptr that loops back to this same
-                // ForwardReference (e.g. `OBJECT_VTABLE.instantiate
-                // → Ptr(FuncType([], OBJECTPTR)) → OBJECT.typeptr →
-                // CLASSTYPE → OBJECT_VTABLE`), hashing `real`
-                // unconditionally recurses forever. Mirrors RPython
-                // `saferecursive(get_hash, 0)` (lltype.py) — on
-                // re-entry hash a constant 0 so deterministic across
-                // runs and identity-independent.
-                let id = Arc::as_ptr(&t.target) as *const _ as usize;
-                let already = FORWARD_REF_HASH_GUARD.with(|g| g.borrow().contains(&id));
-                if already {
-                    0_u8.hash(state);
-                    return;
-                }
-                if let Some(real) = t.resolved() {
-                    FORWARD_REF_HASH_GUARD.with(|g| g.borrow_mut().insert(id));
-                    real.hash(state);
-                    FORWARD_REF_HASH_GUARD.with(|g| g.borrow_mut().remove(&id));
-                } else {
-                    18_u8.hash(state);
-                    t.hash(state);
-                }
-            }
+            LowLevelType::ForwardReference(_) => unreachable!("hashed as the real container"),
             LowLevelType::Ptr(t) => {
                 19_u8.hash(state);
                 t.hash(state);
@@ -6285,35 +6281,40 @@ thread_local! {
     /// recursing forever through a cyclic type graph.
     static FORWARD_REF_EQ_GUARD: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
-    static FORWARD_REF_HASH_GUARD: std::cell::RefCell<std::collections::HashSet<usize>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// `TLS.nested_hash_level` (`lltype.py`).
+    static NESTED_HASH_LEVEL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// The `nested_hash_level` from which `LowLevelType.__hash__` returns 0.
+const MAX_NESTED_HASH_LEVEL: u32 = 3;
+
 impl Hash for ForwardReference {
+    /// `become()` turns a forward reference into the real container, so a
+    /// resolved one hashes as that container. A target below the nesting limit
+    /// is not read, resolved or not: its hash is 0 either way.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let id = Arc::as_ptr(&self.target) as *const _ as usize;
-        let already = FORWARD_REF_HASH_GUARD.with(|g| g.borrow().contains(&id));
-        if already {
-            // Re-entry on the same fwd — hash a constant 0 per
-            // RPython `saferecursive(get_hash, 0)` (lltype.py).
-            // Identity hashing here would make hash values depend
-            // on Arc address, breaking deterministic equality
-            // contract for structurally-equal cyclic types.
-            0_u8.hash(state);
-            return;
+        if NESTED_HASH_LEVEL.get() >= MAX_NESTED_HASH_LEVEL {
+            return 0_u8.hash(state);
         }
-        match self.resolved() {
-            Some(real) => {
-                FORWARD_REF_HASH_GUARD.with(|g| g.borrow_mut().insert(id));
-                real.hash(state);
-                FORWARD_REF_HASH_GUARD.with(|g| g.borrow_mut().remove(&id));
-            }
-            None => panic!("ForwardReference object is not hashable"),
-        }
+        self.resolved()
+            .expect("ForwardReference object is not hashable")
+            .hash(state);
     }
 }
 
 impl LowLevelType {
+    /// Whether the layout is known: neither a container nor a container
+    /// inlined in it is an unresolved `ForwardReference`.
+    pub fn is_complete(&self) -> bool {
+        match self {
+            LowLevelType::ForwardReference(t) => t.resolved().is_some_and(|t| t.is_complete()),
+            LowLevelType::Struct(t) => t._flds.iter().all(|(_, field)| field.is_complete()),
+            LowLevelType::Array(t) => t.OF.is_complete(),
+            LowLevelType::FixedSizeArray(t) => t.OF.is_complete(),
+            _ => true,
+        }
+    }
+
     pub fn is_container_type(&self) -> bool {
         matches!(
             self,
@@ -7462,7 +7463,7 @@ impl _ptr_obj {
             let Some(LowLevelType::Struct(parent_struct)) = parentable.parent_type() else {
                 break;
             };
-            let Some((first_name, _)) = parent_struct._first_struct() else {
+            let Some((first_name, _)) = parent_struct._first_struct_owned() else {
                 break;
             };
             if parentable.parent_index() != Some(ParentIndex::Field(first_name)) {
@@ -9124,6 +9125,28 @@ mod tests {
         assert!(normalizeptr(&p, true).unwrap().is_none());
     }
 
+    /// `InstanceRepr._setup_repr` types the `super` field of an instance with
+    /// a resolved `ForwardReference`; the walk to the largest containing
+    /// structure goes through it as through the struct itself.
+    #[test]
+    fn normalizeptr_walks_through_a_forward_reference_header() {
+        let nested = |name: &str, header: LowLevelType| {
+            LowLevelType::Struct(Box::new(Struct::gc(name, vec![("super".into(), header)])))
+        };
+        let base = LowLevelType::Struct(Box::new(Struct::gc(
+            "base",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let forward = ForwardReference::gc();
+        forward.r#become(nested("middle", base.clone())).unwrap();
+        let derived = nested("derived", LowLevelType::ForwardReference(Box::new(forward)));
+        let p = malloc(derived.clone(), None, MallocFlavor::Gc, true).unwrap();
+        let header = cast_pointer(&Ptr::from_container_type(base).unwrap(), &p).unwrap();
+        let normalized = normalizeptr(&header, true).unwrap().unwrap();
+        assert_eq!(normalized, p);
+        assert_eq!(normalized._TYPE, Ptr::from_container_type(derived).unwrap());
+    }
+
     #[test]
     fn free_top_level_surface_marks_raw_container_freed() {
         let s = Struct::new("thing", vec![("x".into(), LowLevelType::Signed)]);
@@ -10237,6 +10260,46 @@ mod tests {
         let mut right = std::collections::hash_map::DefaultHasher::new();
         direct.hash(&mut right);
         assert_eq!(left.finish(), right.finish());
+    }
+
+    /// `test_lltype.py test_hash`, and a type whose fields point to a struct
+    /// that is not laid out yet: the hash does not reach that struct, and
+    /// `become()` does not change it.
+    #[test]
+    fn hash_stops_at_the_third_nested_type() {
+        let hash = |t: &LowLevelType| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            t.hash(&mut hasher);
+            hasher.finish()
+        };
+        let ptr = |forward: &ForwardReference| {
+            LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::ForwardReference(forward.clone()),
+            }))
+        };
+        let holder = |name: &str, forward: &ForwardReference| {
+            LowLevelType::Struct(Box::new(Struct::gc(name, vec![("p".into(), ptr(forward))])))
+        };
+
+        let cyclic = ForwardReference::gc();
+        cyclic.r#become(holder("S", &cyclic)).unwrap();
+        let unrolled = holder("S", &cyclic);
+        let cyclic = LowLevelType::ForwardReference(Box::new(cyclic));
+        assert_eq!(cyclic, unrolled);
+        assert_eq!(hash(&cyclic), hash(&unrolled));
+
+        let pending = ForwardReference::gc();
+        let outer = ForwardReference::gc();
+        outer.r#become(holder("outer", &pending)).unwrap();
+        let outer = ptr(&outer);
+        let before = hash(&outer);
+        pending
+            .r#become(LowLevelType::Struct(Box::new(Struct::gc(
+                "late",
+                vec![("x".into(), LowLevelType::Signed)],
+            ))))
+            .unwrap();
+        assert_eq!(hash(&outer), before);
     }
 
     #[test]

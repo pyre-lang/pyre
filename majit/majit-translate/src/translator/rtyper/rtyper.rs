@@ -670,14 +670,27 @@ impl RPythonTyper {
     pub fn lltype_to_classdef_mapping(
         &self,
     ) -> HashMap<LowLevelType, Option<Rc<RefCell<crate::annotator::classdesc::ClassDef>>>> {
+        // `result[repr.lowleveltype] = classdef`. Every repr is set up when
+        // `specialize` returns upstream. Here a repr may still be waiting for
+        // its setup, or have failed it; no value has its type then, and the
+        // incomplete type is not a key.
         let mut result = HashMap::new();
+        let mut map = |lowleveltype: &LowLevelType, classdef| {
+            let complete = match lowleveltype {
+                LowLevelType::Ptr(ptr) => LowLevelType::from(ptr.TO.clone()).is_complete(),
+                lowleveltype => lowleveltype.is_complete(),
+            };
+            if complete {
+                result.insert(lowleveltype.clone(), classdef);
+            }
+        };
         for repr in self.instance_reprs.borrow().values() {
-            result.insert(repr.lowleveltype().clone(), repr.classdef());
+            map(repr.lowleveltype(), repr.classdef());
         }
         // A ClassDef represented by `RecordRepr` has no entry in
         // `instance_reprs`; its layout maps back to it the same way.
         for repr in self.record_reprs.borrow().values().flatten() {
-            result.insert(repr.lowleveltype().clone(), Some(repr.classdef()));
+            map(repr.lowleveltype(), Some(repr.classdef()));
         }
         result
     }
@@ -1037,6 +1050,12 @@ impl RPythonTyper {
                 }
             }
         }
+        // `specialize_block` starts with `setup_block_entry`, which types the
+        // inputs of a reached exceptblock.
+        let exceptiondata_available = self.rootclass_repr.borrow().is_some();
+        if exceptiondata_available && blocks.iter().any(|block| Rc::ptr_eq(block, &exceptblock)) {
+            self.setup_block_entry(&exceptblock)?;
+        }
         if canraise_exits.is_empty() && exceptblock_host_links.is_empty() {
             return Ok(());
         }
@@ -1046,7 +1065,6 @@ impl RPythonTyper {
         // Helper graphs skip that prelude; `ClassRepr.convert_const` and
         // `inputconst` still need class reprs and inheritance ids to
         // materialise exception vtables.
-        let exceptiondata_available = self.rootclass_repr.borrow().is_some();
         if exceptiondata_available {
             let rtyper = self.self_rc()?;
             rtyper.finish_exceptiondata()?;
@@ -7264,6 +7282,30 @@ mod tests {
     }
 
     #[test]
+    fn lltype_to_classdef_mapping_leaves_out_a_repr_without_a_layout() {
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+
+        let (ann, rtyper) = initialized_rtyper();
+        rtyper.call_all_setups().unwrap();
+        let before = rtyper.lltype_to_classdef_mapping().len();
+        let host = crate::flowspace::model::HostObject::new_class("C", vec![]);
+        let entry = ann.bookkeeper.getdesc(&host).unwrap();
+        let crate::annotator::description::DescEntry::Class(desc) = &entry else {
+            unreachable!("a class has a ClassDesc")
+        };
+        let classdef = crate::annotator::classdesc::ClassDesc::getuniqueclassdef(desc).unwrap();
+        crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).unwrap();
+        assert_eq!(rtyper.lltype_to_classdef_mapping().len(), before);
+
+        rtyper.call_all_setups().unwrap();
+        let mapping = rtyper.lltype_to_classdef_mapping();
+        assert_eq!(mapping.len(), before + 1);
+        let mapped = mapping[repr.lowleveltype()].as_ref().unwrap();
+        assert!(Rc::ptr_eq(mapped, &classdef));
+    }
+
+    #[test]
     fn exceptiondata_without_initialize_returns_structured_typererror() {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = RPythonTyper::new(&ann);
@@ -8671,6 +8713,22 @@ mod tests {
             Some(ConstValue::LLPtr(_)) => {}
             other => panic!("expected ConstValue::LLPtr vtable llexitcase, got {other:?}"),
         }
+        // The handler raises, so `setup_block_entry` has typed the exceptblock.
+        let exceptblock = pygraph.graph.borrow().exceptblock.clone();
+        let exceptiondata = rtyper.exceptiondata().expect("exceptiondata");
+        let types: Vec<_> = (exceptblock.borrow().inputargs.iter())
+            .map(|arg| match arg {
+                Hlvalue::Variable(var) => var.concretetype(),
+                Hlvalue::Constant(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            types,
+            [
+                Some(exceptiondata.lltype_of_exception_type.clone()),
+                Some(exceptiondata.lltype_of_exception_value.clone()),
+            ]
+        );
     }
 
     #[test]
