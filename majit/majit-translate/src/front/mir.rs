@@ -13288,7 +13288,7 @@ pub(crate) use self::desugar::callee::{
 };
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
-    AggregateCtor, AggregateShape, emit_aggregate_value, f1_len_or_null,
+    AggregateCtor, AggregateShape, emit_aggregate_value, emit_enum_disc_read, f1_len_or_null,
     is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
     operand_is_null_word,
 };
@@ -14390,10 +14390,9 @@ fn lower_unstructured_body(
         // The checked-arith rewrite (`front::checked_arith`) runs on the
         // same simplified graph as the `next`-diamond rewrite: the Option
         // discriminant switch's default→Abort arm must be pruned first,
-        // identically.  It is fail-safe — a non-overflow-fallback `Option`
-        // match is left as the residual call — so it runs over every
-        // recorded site and reports how many it actually rewrote.  Only an
-        // actual rewrite detaches the discriminant switch's block, so the
+        // identically.  Match and paired `ok_or_else` run first; any other
+        // consumer gets the general `*_ovf` + Some/None join.  Only an
+        // actual rewrite detaches the producer block, so the
         // unreachable-block sweep is gated on that count.
         let checked_arith_rewritten = if lo.checked_arith_call_results.is_empty() {
             crate::front::checked_arith::CheckedArithRewriteCount::default()
@@ -14609,6 +14608,10 @@ fn lower_unstructured_body(
         // The Never callee is `RaiseImplicit` (`TermKind::Abort`);
         // `remove_assertion_errors` then prunes that arm. Carrier
         // `Result<T, PyError>` unwrap/expect stay on `result_exc`.
+        // Late combinators run after checked-arith so a general Some/None
+        // join is a live Option receiver: kept-back `ok_or_else` and
+        // `and_then` become ordinary discriminant diamonds
+        // (`DiscCombinator::OptionOkOrElse` / `OptionAndThen`).
         if !disc_combinator_sites.is_empty() {
             rewire_disc_combinator_sites_into(
                 &mut lo.graph,

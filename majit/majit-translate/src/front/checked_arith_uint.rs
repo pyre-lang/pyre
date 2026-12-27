@@ -51,6 +51,7 @@
 //! skipped).
 
 use crate::flowspace::model::Variable;
+use crate::front::checked_arith::CheckedArithOption;
 use crate::front::option_variant::emit_option_variant_dynamic;
 use crate::model::{FunctionGraph, OpKind, SpaceOperation, ValueType};
 
@@ -62,19 +63,9 @@ pub(crate) struct CheckedArithUintSite {
     /// The `checked_*` call result (the `Option<T>` value) — locates block A
     /// and is replaced on its outgoing edge by each arm's concrete instance.
     pub opt: Variable,
-    /// The `Option` enum root `name_path` — the `__discriminant` field owner
-    /// and the ctor owner.
-    pub option_owner: String,
-    /// The `Option::Some` variant `name_path` — the `__pos_0` payload owner.
-    pub some_owner: String,
-    /// The `Option` payload `T` — the `Some::__pos_0` field kind.
-    pub payload_ty: ValueType,
+    pub option: CheckedArithOption,
     /// Operand atom width; `< JIT_BANK_BITS` selects the narrow overflow test.
     pub bits: u32,
-    /// Instance STRUCT of the built `Some`.
-    pub some_vsid: Option<majit_ir::descr::StructId>,
-    /// Instance STRUCT of the built `None`.
-    pub none_vsid: Option<majit_ir::descr::StructId>,
 }
 
 /// Rewrite every recorded unsigned `checked_{add,sub,mul}` site into the native
@@ -554,10 +545,14 @@ fn rewire_one_checked_arith_uint_site(
         graph,
         a_id,
         opt.clone(),
-        &site.option_owner,
+        &site.option.option_owner,
         disc,
-        Some((&site.some_owner, value, site.payload_ty.clone())),
-        [site.none_vsid, site.some_vsid],
+        Some((
+            &site.option.some_owner,
+            value,
+            site.option.payload_ty.clone(),
+        )),
+        [site.option.none_vsid, site.option.some_vsid],
     );
     Ok(())
 }
@@ -1031,12 +1026,14 @@ mod tests {
     fn site_for(opt: &Variable) -> CheckedArithUintSite {
         CheckedArithUintSite {
             opt: opt.clone(),
-            option_owner: "core::option::Option<usize>".to_string(),
-            some_owner: "core::option::Option<usize>::Some".to_string(),
-            payload_ty: ValueType::Unsigned,
+            option: CheckedArithOption {
+                option_owner: "core::option::Option<usize>".to_string(),
+                some_owner: "core::option::Option<usize>::Some".to_string(),
+                payload_ty: ValueType::Unsigned,
+                some_vsid: None,
+                none_vsid: None,
+            },
             bits: 64,
-            some_vsid: None,
-            none_vsid: None,
         }
     }
 

@@ -322,6 +322,68 @@ CHARON_GCTYPE_IMPL_START = [
     "--start-from-if-exists",
     "{impl majit_gc::header::GcType for _}",
 ]
+# Constants of the C-library bindings the extension modules read. Upstream
+# these are `rffi_platform.DefinedConstantInteger` results (`rzlib.py`
+# `MAX_WBITS`), plain integers the flow space folds; here the initializer
+# stays `body: "Opaque"` unless the item is included. The constants are
+# named one by one where their module also holds functions, whose bodies
+# stay behind the library boundary. `xz_sys` and `xz_core` hold what the
+# `lzma` ones are initialized from.
+FOREIGN_CONSTANTS = [
+    "rustpython_common::binascii::BASE64_ALPHABET",
+    *(
+        f"rustpython_common::compression::lzma::{name}"
+        for name in (
+            "CHECK_CRC32 CHECK_CRC64 CHECK_ID_MAX CHECK_NONE CHECK_SHA256 CHECK_UNKNOWN "
+            "FILTER_ARM FILTER_ARMTHUMB FILTER_DELTA FILTER_IA64 FILTER_LZMA1 FILTER_LZMA2 "
+            "FILTER_POWERPC FILTER_SPARC FILTER_X86 "
+            "FORMAT_ALONE FORMAT_AUTO FORMAT_RAW FORMAT_XZ "
+            "MF_BT2 MF_BT3 MF_BT4 MF_HC3 MF_HC4 MODE_FAST MODE_NORMAL "
+            "PRESET_DEFAULT PRESET_EXTREME"
+        ).split()
+    ),
+    "xz_sys::LZMA_PRESET_EXTREME",
+    *(
+        f"xz_core::types::LZMA_{name}"
+        for name in (
+            "CHECK_CRC32 CHECK_CRC64 CHECK_NONE CHECK_SHA256 "
+            "MF_BT2 MF_BT3 MF_BT4 MF_HC3 MF_HC4 MODE_FAST MODE_NORMAL PRESET_EXTREME"
+        ).split()
+    ),
+    *(
+        f"rustpython_common::compression::zlib::{name}"
+        for name in "DEF_BUF_SIZE DEF_MEM_LEVEL MAX_WBITS".split()
+    ),
+    *(
+        f"zlib_rs::c_api::{name}"
+        for name in (
+            "Z_BEST_COMPRESSION Z_BEST_SPEED Z_BLOCK Z_DEFAULT_COMPRESSION Z_DEFAULT_STRATEGY "
+            "Z_DEFLATED Z_FILTERED Z_FINISH Z_FIXED Z_FULL_FLUSH Z_HUFFMAN_ONLY Z_NO_COMPRESSION "
+            "Z_NO_FLUSH Z_PARTIAL_FLUSH Z_RLE Z_SYNC_FLUSH Z_TREES"
+        ).split()
+    ),
+    *(
+        f"rustpython_common::hashlib::{name}"
+        for name in (
+            "HASH_STATE_STORAGE_ALIGN HASH_STATE_STORAGE_BYTES HASH_STATE_STORAGE_WORDS "
+            "HMAC_STATE_STORAGE_ALIGN HMAC_STATE_STORAGE_BYTES HMAC_STATE_STORAGE_WORDS"
+        ).split()
+    ),
+    "pyre_native::hash::STATE_STORAGE_ALIGN_SLACK_WORDS",
+    # `cffi_opcode.py`.
+    *(
+        f"pyre_native::cffi::{name}"
+        for name in (
+            "NUM_PRIM OP_ARRAY OP_BITFIELD OP_CONSTANT OP_CONSTANT_INT OP_CPYTHON_BLTN_N "
+            "OP_CPYTHON_BLTN_O OP_CPYTHON_BLTN_V OP_DLOPEN_CONST OP_DLOPEN_FUNC OP_ENUM "
+            "OP_EXTERN_PYTHON OP_FUNCTION OP_FUNCTION_END OP_GLOBAL_VAR OP_GLOBAL_VAR_F "
+            "OP_NOOP OP_OPEN_ARRAY OP_POINTER OP_PRIMITIVE OP_STRUCT_UNION OP_TYPENAME "
+            "PRIM_VOID"
+        ).split()
+    ),
+    # Constants and the enums they are discriminants of, nothing else.
+    "rustpython_host_env::ssl::constants::_",
+]
 CHARON_ARGS = [
     "--hide-marker-traits",
     *CHARON_BODY_SHAPE_ARGS,
@@ -432,6 +494,7 @@ CHARON_ARGS = [
     "--include",
     "bitflags::traits::_::value",
     *CHARON_CORE_INCLUDE,
+    *(arg for name in FOREIGN_CONSTANTS for arg in ("--include", name)),
     *CHARON_GCTYPE_IMPL_START,
 ]
 
@@ -723,7 +786,11 @@ def main() -> None:
 
 
 def _assert_runtime_library_items_opaque(path: Path) -> None:
-    """Refuse translated native or rustpython-common engine bodies."""
+    """Refuse translated native or rustpython-common engine bodies.
+
+    The initializer of a constant `FOREIGN_CONSTANTS` spells out in full is
+    the one body allowed; a glob entry allows nothing here.
+    """
     delimiter = b'{"def_id":'
     native_prefix = b',"item_meta":{"name":[{"Ident":["pyre_native",0]'
     common_prefix = b',"item_meta":{"name":[{"Ident":["rustpython_common",0]'
@@ -738,6 +805,13 @@ def _assert_runtime_library_items_opaque(path: Path) -> None:
         common_prefix + b'},{"Ident":["inet",0]',
         common_prefix + b'},{"Ident":["json",0]',
         common_prefix + b'},{"Ident":["encodings",0]},{"Ident":["cjk",0]',
+    )
+    included_constants = tuple(
+        b',"item_meta":{"name":['
+        + b",".join(b'{"Ident":["%s",0]}' % part.encode("ascii") for part in name.split("::"))
+        + b"]"
+        for name in FOREIGN_CONSTANTS
+        if "_" not in name.split("::")
     )
     opacity_key = b'"opacity":"'
     buffer = bytearray()
@@ -755,6 +829,8 @@ def _assert_runtime_library_items_opaque(path: Path) -> None:
         elif any(item.startswith(prefix) for prefix in common_engine_prefixes):
             boundary, allowed = "rustpython_common engine", {"Opaque", "Foreign"}
         else:
+            return
+        if item.startswith(included_constants):
             return
         start = record.find(opacity_key)
         if start < 0:

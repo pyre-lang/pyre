@@ -4052,7 +4052,7 @@ pub(in crate::front::mir) fn remap_diamond_goto_args(
         .collect()
 }
 
-pub(in crate::front::mir) fn emit_enum_disc_read(
+pub(crate) fn emit_enum_disc_read(
     graph: &mut FunctionGraph,
     block: BlockId,
     recv: Variable,

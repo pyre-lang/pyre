@@ -47,16 +47,57 @@
 //! leaves the residual call untouched, and the unregistered `checked_add`
 //! callee makes the rtyper census Skip the graph (no regression vs the
 //! legacy walker).
+//!
+//! When the match and paired `ok_or_else` rewrites both decline, a
+//! **general** join still lowers any consumer.  RPython spells that as
+//! ```text
+//!     try:    z = ovfcheck(x * y)
+//!     except OverflowError:  opt = None
+//!     else:   opt = Some(z)
+//! ```
+//! (`operation.py` `_add_except_ovf`; `simplify.py` `transform_ovfcheck`):
+//! block A ends in `*_ovf` with `LastException`, a fresh Some arm and a
+//! fresh None arm rejoin at the original continuation, and no residual
+//! `checked_*` call remains.
 
 use crate::flowspace::model::{ConstValue, Constant, Variable};
+use crate::front::option_variant::{emit_sum_variant_arms, validate_dynamic_option_exit};
 use crate::front::result_exc::{
     assert_block_pure_besides, assert_single_pred, back_substitute, collapse_pos0_read,
     collapse_trailing_recasts_onto, field_read_named_of_image, follow_single_exit,
     split_diamond_exits,
 };
 use crate::model::{
-    CallTarget, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, ValueType, overflowerror_exitcase,
+    CallTarget, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation, ValueType,
+    overflowerror_exitcase,
 };
+
+/// The `Option<T>` a `checked_*` call returns, resolved from the destination
+/// type. Shared by the signed and unsigned rewrites.
+#[derive(Clone)]
+pub(crate) struct CheckedArithOption {
+    /// The `Option` enum root `name_path` — the `__discriminant` field owner
+    /// and the ctor owner.
+    pub option_owner: String,
+    /// The `Option::Some` variant `name_path` — the `__pos_0` payload owner.
+    pub some_owner: String,
+    /// The `Option` payload `T` — the `Some::__pos_0` field kind.
+    pub payload_ty: ValueType,
+    /// Instance STRUCT of the built `Some`.
+    pub some_vsid: Option<majit_ir::descr::StructId>,
+    /// Instance STRUCT of the built `None`.
+    pub none_vsid: Option<majit_ir::descr::StructId>,
+}
+
+/// A recorded signed `checked_{add,sub,mul}` call.
+#[derive(Clone)]
+pub(crate) struct CheckedArithSite {
+    /// The call result (the `Option<T>` value).
+    pub opt: Variable,
+    /// `None` when the destination names no `Option` owners. The match and
+    /// paired `ok_or_else` rewrites build no `Option` and do not read it.
+    pub option: Option<CheckedArithOption>,
+}
 
 /// The `core::num::<Impl>::checked_{add,sub,mul}` leaf the rewrite
 /// recognises, paired with the `_ovf` BinOp opname it lowers to.
@@ -308,27 +349,32 @@ pub(crate) struct CheckedArithRewriteCount {
 
 pub(crate) fn rewire_checked_arith_call_sites(
     graph: &mut FunctionGraph,
-    sites: &[Variable],
+    sites: &[CheckedArithSite],
     ok_or_else_sites: &[CheckedArithOkOrElseSite],
 ) -> CheckedArithRewriteCount {
     let mut rewritten = CheckedArithRewriteCount::default();
-    for opt in sites {
-        match rewire_one_checked_arith_site(graph, opt, ok_or_else_sites) {
+    for site in sites {
+        match rewire_one_checked_arith_site(graph, &site.opt, ok_or_else_sites) {
             Ok(created_result_shell) => {
                 rewritten.total += 1;
                 rewritten.result_shells += usize::from(created_result_shell);
             }
-            Err(_decline) => {
-                if std::env::var_os("MAJIT_MIR_FRONTEND_DEBUG").is_some() {
-                    eprintln!(
-                        "[checked_arith] {} decline at {opt:?}: {_decline}",
-                        graph.name
-                    );
+            Err(_specific) => match rewire_one_checked_arith_general_site(graph, site) {
+                Ok(()) => {
+                    rewritten.total += 1;
                 }
-                // Leave the residual `checked_*` call; the unregistered
-                // callee makes the rtyper census Skip this graph (no
-                // regression).
-            }
+                Err(_decline) => {
+                    if std::env::var_os("MAJIT_MIR_FRONTEND_DEBUG").is_some() {
+                        eprintln!(
+                            "[checked_arith] {} decline at {:?}: specific {_specific}; general {_decline}",
+                            graph.name, site.opt
+                        );
+                    }
+                    // Leave the residual `checked_*` call; the unregistered
+                    // callee makes the rtyper census Skip this graph (no
+                    // regression).
+                }
+            },
         }
     }
     rewritten
@@ -524,16 +570,15 @@ fn rewire_one_checked_arith_site(
     }
 
     // All structural validation passed; mutate the graph.
-    collapse_dead_overflow_tail_forward_exception(graph, none_target);
-
-    // The Some target reads the payload via `opt.__pos_0`; with the `_ovf`
-    // result flowing directly, that read collapses to the carried value.
+    // Collapse the Some-arm payload first: `collapse_pos0_read` errs
+    // before writing, so a decline still leaves the graph unchanged.
     // The `checked_*()` residual is replaced below by an `Int`-stamped
     // `_ovf` BinOp, so the value flowing into the collapsed payload slot
     // already declares the payload's type.
     for pos in payload_positions {
         let _ = collapse_pos0_read(graph, some_target, pos, &name)?;
     }
+    collapse_dead_overflow_tail_forward_exception(graph, none_target);
 
     // Replace A's residual `checked_*()` call with the native `_ovf`
     // BinOp: the two operands, `opt` reused as the sum.  The
@@ -569,6 +614,113 @@ fn rewire_one_checked_arith_site(
         overflow_link,
     ];
     Ok(false)
+}
+
+/// Any-consumer join: `*_ovf` + `LastException`, Some/None arms rejoin at C.
+///
+/// Used only when the match and paired `ok_or_else` rewrites both declined.
+/// The residual `checked_*` is replaced with a fresh sum `z`; overflow
+/// does not carry `z` or `opt` (`simplify.py` graph invariant; the result
+/// of a raising op is undefined on its exception link).
+fn rewire_one_checked_arith_general_site(
+    graph: &mut FunctionGraph,
+    site: &CheckedArithSite,
+) -> Result<(), String> {
+    let name = graph.name.clone();
+    let opt = &site.opt;
+    let option = site
+        .option
+        .as_ref()
+        .ok_or_else(|| format!("{name}: no Option owners resolved for {opt:?}"))?;
+    let a = graph
+        .blocks
+        .iter()
+        .position(|b| {
+            b.operations
+                .iter()
+                .any(|op| op.result.as_ref() == Some(opt))
+        })
+        .ok_or_else(|| format!("{name}: checked_* result var has no producer block"))?;
+
+    collapse_trailing_recasts_onto(graph, a, opt);
+
+    let call_idx = graph.blocks[a]
+        .operations
+        .iter()
+        .position(|op| {
+            op.result.as_ref() == Some(opt)
+                && matches!(
+                    &op.kind,
+                    OpKind::Call { target, args, .. }
+                        if args.len() == 2 && is_checked_arith_target(target)
+                )
+        })
+        .ok_or_else(|| format!("{name}: no 2-arg checked_* callee producing {opt:?}"))?;
+    let (lhs, rhs, ovf_opname) = match &graph.blocks[a].operations[call_idx].kind {
+        OpKind::Call { target, args, .. } if args.len() == 2 => {
+            let leaf = checked_arith_callee_leaf(target)
+                .ok_or_else(|| format!("{name}: call is not a checked_* arith callee"))?;
+            let ovf = checked_arith_ovf_opname(leaf)
+                .ok_or_else(|| format!("{name}: call leaf {leaf} is not a checked_* arith op"))?;
+            (
+                args[0].clone().into_variable(),
+                args[1].clone().into_variable(),
+                ovf,
+            )
+        }
+        other => {
+            return Err(format!(
+                "{name}: checked_* producer op is not a 2-arg FunctionPath call: {other:?}"
+            ));
+        }
+    };
+    if call_idx + 1 != graph.blocks[a].operations.len() {
+        let a_id = graph.blocks[a].id;
+        crate::unsimplify::split_block(graph, a_id, call_idx + 1, None);
+        if call_idx + 1 != graph.blocks[a].operations.len() {
+            return Err(format!(
+                "{name}: block {a} last op is not the 2-arg checked_* call producing {opt:?}"
+            ));
+        }
+    }
+    validate_dynamic_option_exit(graph, graph.blocks[a].id)?;
+
+    let z = graph.alloc_value_var();
+    let [(none_arm, none_sources), (some_arm, some_sources)] = emit_sum_variant_arms(
+        graph,
+        graph.blocks[a].id,
+        opt,
+        &option.option_owner,
+        ["None", "Some"],
+        Some((&option.some_owner, z.clone(), option.payload_ty.clone())),
+        [option.none_vsid, option.some_vsid],
+    );
+    graph.blocks[a].operations.truncate(call_idx);
+    graph.blocks[a].operations.push(SpaceOperation {
+        result: Some(z),
+        kind: OpKind::BinOp {
+            op: ovf_opname.to_string(),
+            lhs,
+            rhs,
+            result_ty: ValueType::Int,
+        },
+    });
+
+    let catch_exitcase = overflowerror_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
+    let ovf_evalue = graph.alloc_value_var();
+    let overflow_args = none_sources.into_iter().map(LinkArg::Value).collect();
+    let mut overflow_link = Link::new_mixed(overflow_args, none_arm, Some(catch_exitcase));
+    overflow_link.last_exception = Some(last_exception);
+    overflow_link.last_exc_value = Some(LinkArg::Value(ovf_evalue));
+    let normal_args = some_sources.into_iter().map(LinkArg::Value).collect();
+    graph.set_control_flow_metadata(
+        graph.blocks[a].id,
+        Some(ExitSwitch::LastException),
+        vec![Link::new_mixed(normal_args, some_arm, None), overflow_link],
+    );
+    Ok(())
 }
 
 /// Locate the recorded `ok_or_else` Call in `block`.
@@ -927,11 +1079,108 @@ mod tests {
     /// = `__discriminant` switch; Some arm reads `opt.__pos_0`; None arm
     /// (overflow) dead-threads `opt`.
     fn checked_target() -> CallTarget {
+        checked_target_named("checked_add")
+    }
+
+    fn checked_target_named(leaf: &str) -> CallTarget {
         CallTarget::function_path(
-            ["core", "num", "<Impl>", "checked_add"]
+            ["core", "num", "<Impl>", leaf]
                 .iter()
                 .map(|s| s.to_string()),
         )
+    }
+
+    fn option_site(opt: &Variable) -> CheckedArithSite {
+        CheckedArithSite {
+            opt: opt.clone(),
+            option: None,
+        }
+    }
+
+    fn option_site_with_owners(opt: &Variable) -> CheckedArithSite {
+        CheckedArithSite {
+            opt: opt.clone(),
+            option: Some(CheckedArithOption {
+                option_owner: "core::option::Option<i64>".to_string(),
+                some_owner: "core::option::Option<i64>::Some".to_string(),
+                payload_ty: ValueType::Int,
+                some_vsid: None,
+                none_vsid: None,
+            }),
+        }
+    }
+
+    fn assert_block_local_defs(graph: &FunctionGraph) {
+        for (bi, block) in graph.blocks.iter().enumerate() {
+            let mut defined: Vec<Variable> = block.inputargs.clone();
+            for (oi, op) in block.operations.iter().enumerate() {
+                for var in crate::front::result_exc::op_operand_vars(&op.kind) {
+                    assert!(
+                        defined.iter().any(|d| d == &var),
+                        "block {bi} op {oi} reads a value that is not an input or its own result"
+                    );
+                }
+                if let Some(r) = &op.result {
+                    defined.push(r.clone());
+                }
+            }
+            if let Some(ExitSwitch::Value(v)) = &block.exitswitch {
+                assert!(
+                    defined.iter().any(|d| d == v),
+                    "block {bi} exitswitch is not an input or its own result"
+                );
+            }
+            for (li, link) in block.exits.iter().enumerate() {
+                for arg in &link.args {
+                    let LinkArg::Value(v) = arg else {
+                        continue;
+                    };
+                    assert!(
+                        defined.iter().any(|d| d == v),
+                        "block {bi} link {li} carries a value that is not an input or its own result"
+                    );
+                }
+            }
+        }
+    }
+
+    fn option_ctor_names(block: &crate::model::Block) -> Vec<&str> {
+        block
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pred_count(graph: &FunctionGraph, target: crate::model::BlockId) -> usize {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .filter(|exit| exit.target == target)
+            .count()
+    }
+
+    fn sorted_option_ctor_names(graph: &FunctionGraph, a: crate::model::BlockId) -> Vec<&str> {
+        let arm_targets: Vec<_> = graph.blocks[a.0]
+            .exits
+            .iter()
+            .map(|exit| exit.target)
+            .collect();
+        let mut variants = Vec::new();
+        for target in arm_targets {
+            let names = option_ctor_names(graph.block(target));
+            assert_eq!(names.len(), 1);
+            variants.push(names[0]);
+        }
+        variants.sort();
+        variants
     }
 
     /// The rewrite emits a machine-word `*_ovf`, so only the atoms whose
@@ -1061,7 +1310,7 @@ mod tests {
             .with_prevblock(c),
         ];
 
-        let rewritten = rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[]);
+        let rewritten = rewire_checked_arith_call_sites(&mut g, &[option_site(&opt)], &[]);
         assert_eq!(rewritten.total, 1, "the checked_add site must be rewritten");
         assert_eq!(rewritten.result_shells, 0);
 
@@ -1102,6 +1351,14 @@ mod tests {
             "overflow link must not carry the raising op result"
         );
         assert!(exits[1].last_exc_value.is_some());
+        assert!(
+            !g.blocks.iter().any(|block| {
+                option_ctor_names(block)
+                    .iter()
+                    .any(|name| *name == "Some" || *name == "None")
+            }),
+            "the direct match rewrite must not emit Some/None constructors"
+        );
         let last_exception = exits[1]
             .last_exception
             .as_ref()
@@ -1216,7 +1473,7 @@ mod tests {
             .with_prevblock(c),
         ];
 
-        let rewritten = rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[]);
+        let rewritten = rewire_checked_arith_call_sites(&mut g, &[option_site(&opt)], &[]);
         assert_eq!(rewritten.total, 1);
         assert_eq!(g.blocks[a.0].exits[1].target, none_t);
         assert!(
@@ -1298,7 +1555,7 @@ mod tests {
             .with_prevblock(c),
         ];
 
-        let rewritten = rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[]);
+        let rewritten = rewire_checked_arith_call_sites(&mut g, &[option_site(&opt)], &[]);
         assert_eq!(
             rewritten.total, 1,
             "the checked_add callee must rewrite through the dest recast"
@@ -1374,8 +1631,7 @@ mod tests {
             ok_vsid: None,
             err_vsid: None,
         };
-        let rewritten =
-            rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[paired]);
+        let rewritten = rewire_checked_arith_call_sites(&mut g, &[option_site(&opt)], &[paired]);
         assert_eq!(rewritten.total, 1);
         assert_eq!(rewritten.result_shells, 1);
         assert!(matches!(
@@ -1539,8 +1795,7 @@ mod tests {
             ok_vsid: None,
             err_vsid: None,
         };
-        let rewritten =
-            rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[paired]);
+        let rewritten = rewire_checked_arith_call_sites(&mut g, &[option_site(&opt)], &[paired]);
         assert_eq!(rewritten.total, 1);
         // Try-site declined before remint, so C is still a plain goto to
         // returnblock. `rewire_one_call_site` did not stamp
@@ -1675,8 +1930,7 @@ mod tests {
             ok_vsid: None,
             err_vsid: None,
         };
-        let rewritten =
-            rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[paired]);
+        let rewritten = rewire_checked_arith_call_sites(&mut g, &[option_site(&opt)], &[paired]);
         assert_eq!(rewritten.total, 1);
         assert_eq!(rewritten.result_shells, 0);
         assert!(matches!(
@@ -1817,8 +2071,9 @@ mod tests {
     #[test]
     fn rewrite_declines_when_none_arm_reads_option() {
         // A None arm that READS `opt` (not a dead thread) is a real
-        // consumer the rewrite cannot honour — it must decline, leaving the
-        // residual call.
+        // consumer the specific match rewrite cannot honour.  The general
+        // join still builds `Some`/`None` and rejoins at the discriminant
+        // switch, so the residual `checked_*` call is gone.
         let mut g = FunctionGraph::new("test_reads_opt");
         let a = g.startblock;
         let va = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
@@ -1852,11 +2107,11 @@ mod tests {
 
         let (some_t, _) = g.create_block_with_arg_vars(1);
         g.set_return(some_t, None);
-        // None target READS opt via a FieldRead — disqualifies the rewrite.
-        // Model framestate reuse: the target's inputarg IS `opt_c` (the
-        // same identity the None link forwards), as the production
-        // framestate threading produces, so `var_read_in_reachable` sees
-        // the read.
+        // None target READS opt via a FieldRead — disqualifies the specific
+        // match rewrite.  Model framestate reuse: the target's inputarg IS
+        // `opt_c` (the same identity the None link forwards), as the
+        // production framestate threading produces, so `var_read_in_reachable`
+        // sees the read.
         let none_t = g.create_block();
         g.push_inputarg_var(none_t, opt_c.clone());
         g.push_op_var(
@@ -1888,17 +2143,345 @@ mod tests {
             .with_prevblock(c),
         ];
 
-        let rewritten = rewire_checked_arith_call_sites(&mut g, std::slice::from_ref(&opt), &[]);
-        assert_eq!(rewritten.total, 0, "a None arm that reads opt must decline");
+        let rewritten =
+            rewire_checked_arith_call_sites(&mut g, &[option_site_with_owners(&opt)], &[]);
+        assert_eq!(
+            rewritten.total, 1,
+            "the general join rewrites this consumer"
+        );
         assert_eq!(rewritten.result_shells, 0);
-        // The residual call survives untouched.
         let last = g.blocks[a.0].operations.last().unwrap();
+        match &last.kind {
+            OpKind::BinOp { op, .. } => assert_eq!(op, "add_ovf"),
+            other => panic!("expected add_ovf BinOp, got {other:?}"),
+        }
+        assert_ne!(last.result.as_ref(), Some(&opt));
+        assert!(matches!(
+            g.blocks[a.0].exitswitch,
+            Some(ExitSwitch::LastException)
+        ));
+        assert_eq!(g.blocks[a.0].exits.len(), 2);
+        assert_eq!(pred_count(&g, c), 2);
+        assert_eq!(sorted_option_ctor_names(&g, a), vec!["None", "Some"]);
+        assert_block_local_defs(&g);
+    }
+
+    #[test]
+    fn general_rewrite_checked_mul_into_following_call() {
+        let mut g = FunctionGraph::new("test_checked_mul_call_consumer");
+        let a = g.startblock;
+        let va = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+        let vb = g.push_op_var(a, OpKind::ConstInt(2), true).unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: checked_target_named("checked_mul"),
+                    args: crate::model::call_args(vec![va.clone(), vb.clone()]),
+                    result_ty: ValueType::Ref(Some("core::option::Option<i64>".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (c, c_args) = g.create_block_with_arg_vars(1);
+        let recv = c_args[0].clone();
+        g.push_op_var(
+            c,
+            OpKind::Call {
+                target: CallTarget::method("and_then", Some("Option".into())),
+                args: crate::model::call_args(vec![recv.clone(), recv]),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+        g.set_return(c, None);
+        g.set_goto(a, c, vec![opt.clone()]);
+
+        let rewritten =
+            rewire_checked_arith_call_sites(&mut g, &[option_site_with_owners(&opt)], &[]);
+        assert_eq!(rewritten.total, 1);
+        assert_eq!(rewritten.result_shells, 0);
+        assert!(
+            !g.blocks[a.0].operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { .. },
+                    ..
+                }
+            )),
+            "the residual checked_mul call must be gone"
+        );
+        let last = g.blocks[a.0].operations.last().unwrap();
+        match &last.kind {
+            OpKind::BinOp { op, lhs, rhs, .. } => {
+                assert_eq!(op, "mul_ovf");
+                assert_eq!(lhs, &va);
+                assert_eq!(rhs, &vb);
+            }
+            other => panic!("expected mul_ovf BinOp, got {other:?}"),
+        }
+        let z = last.result.clone().expect("fresh sum");
+        assert_ne!(z, opt);
+        assert!(matches!(
+            g.blocks[a.0].exitswitch,
+            Some(ExitSwitch::LastException)
+        ));
+        assert_eq!(g.blocks[a.0].exits.len(), 2);
+        assert_eq!(pred_count(&g, c), 2);
+
+        let some_target = g.blocks[a.0].exits[0].target;
+        let none_target = g.blocks[a.0].exits[1].target;
+        assert!(g.blocks[a.0].exits[0].exitcase.is_none());
+        assert_eq!(
+            g.blocks[a.0].exits[1].exitcase,
+            Some(overflowerror_exitcase())
+        );
+        let some_names = option_ctor_names(g.block(some_target));
+        let none_names = option_ctor_names(g.block(none_target));
+        assert_eq!(some_names, vec!["Some"]);
+        assert_eq!(none_names, vec!["None"]);
+        let some_payloads: Vec<_> = g
+            .block(some_target)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, value, .. } if field.name == "__pos_0" => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(some_payloads.len(), 1);
+        assert_eq!(
+            some_payloads[0],
+            LinkArg::Value(g.block(some_target).inputargs[0].clone())
+        );
+        let none_payloads = g
+            .block(none_target)
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "__pos_0")
+            })
+            .count();
+        assert_eq!(none_payloads, 0);
+        assert_block_local_defs(&g);
+    }
+
+    #[test]
+    fn general_rewrite_checked_add_into_returnblock() {
+        let mut g = FunctionGraph::new("test_checked_add_return");
+        let a = g.startblock;
+        let va = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+        let vb = g.push_op_var(a, OpKind::ConstInt(2), true).unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: checked_target(),
+                    args: crate::model::call_args(vec![va, vb]),
+                    result_ty: ValueType::Ref(Some("core::option::Option<i64>".into())),
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(a, Some(opt.clone()));
+
+        let rewritten =
+            rewire_checked_arith_call_sites(&mut g, &[option_site_with_owners(&opt)], &[]);
+        assert_eq!(rewritten.total, 1);
+        assert_eq!(rewritten.result_shells, 0);
+        let last = g.blocks[a.0].operations.last().unwrap();
+        match &last.kind {
+            OpKind::BinOp { op, .. } => assert_eq!(op, "add_ovf"),
+            other => panic!("expected add_ovf BinOp, got {other:?}"),
+        }
+        assert!(matches!(
+            g.blocks[a.0].exitswitch,
+            Some(ExitSwitch::LastException)
+        ));
+        assert_eq!(g.blocks[a.0].exits.len(), 2);
+        assert_eq!(pred_count(&g, g.returnblock), 2);
+        assert_eq!(sorted_option_ctor_names(&g, a), vec!["None", "Some"]);
+        assert_block_local_defs(&g);
+    }
+
+    #[test]
+    fn general_rewrite_forwards_extra_live_value() {
+        let mut g = FunctionGraph::new("test_checked_add_extra_live");
+        let a = g.startblock;
+        let extra = g.push_op_var(a, OpKind::ConstInt(7), true).unwrap();
+        let va = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+        let vb = g.push_op_var(a, OpKind::ConstInt(2), true).unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: checked_target(),
+                    args: crate::model::call_args(vec![va, vb]),
+                    result_ty: ValueType::Ref(Some("core::option::Option<i64>".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (c, _) = g.create_block_with_arg_vars(2);
+        g.set_return(c, None);
+        g.set_goto(a, c, vec![opt.clone(), extra.clone()]);
+
+        let rewritten =
+            rewire_checked_arith_call_sites(&mut g, &[option_site_with_owners(&opt)], &[]);
+        assert_eq!(rewritten.total, 1);
+        let last = g.blocks[a.0].operations.last().unwrap();
+        let z = last.result.clone().expect("fresh sum");
         assert!(matches!(
             &last.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { .. },
-                ..
-            }
+            OpKind::BinOp { op, .. } if op == "add_ovf"
         ));
+        assert_eq!(g.blocks[a.0].exits.len(), 2);
+        assert!(g.blocks[a.0].exits[0].exitcase.is_none());
+        assert_eq!(
+            g.blocks[a.0].exits[1].exitcase,
+            Some(overflowerror_exitcase())
+        );
+        assert!(
+            g.blocks[a.0].exits[0]
+                .args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == extra)),
+            "the Some arm must forward the extra live value"
+        );
+        assert!(
+            g.blocks[a.0].exits[1]
+                .args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == extra)),
+            "the None arm must forward the extra live value"
+        );
+        assert!(
+            !g.blocks[a.0].exits[1]
+                .args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == z || *v == opt)),
+            "the overflow link must not carry the sum or opt"
+        );
+        let some_target = g.blocks[a.0].exits[0].target;
+        let none_target = g.blocks[a.0].exits[1].target;
+        let some_extra_pos = g.blocks[a.0].exits[0]
+            .args
+            .iter()
+            .position(|arg| matches!(arg, LinkArg::Value(v) if *v == extra))
+            .expect("extra on the Some link");
+        let none_extra_pos = g.blocks[a.0].exits[1]
+            .args
+            .iter()
+            .position(|arg| matches!(arg, LinkArg::Value(v) if *v == extra))
+            .expect("extra on the overflow link");
+        let some_extra = g.block(some_target).inputargs[some_extra_pos].clone();
+        let none_extra = g.block(none_target).inputargs[none_extra_pos].clone();
+        assert!(
+            g.block(some_target)
+                .exits
+                .iter()
+                .flat_map(|link| &link.args)
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == some_extra)),
+            "the Some arm must forward the extra live value to C"
+        );
+        assert!(
+            g.block(none_target)
+                .exits
+                .iter()
+                .flat_map(|link| &link.args)
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == none_extra)),
+            "the None arm must forward the extra live value to C"
+        );
+        assert_eq!(pred_count(&g, c), 2);
+        assert_block_local_defs(&g);
+    }
+
+    #[test]
+    fn direct_match_stays_on_the_specific_rewrite() {
+        let mut g = FunctionGraph::new("test_checked_add_match_specific");
+        let a = g.startblock;
+        let va = g.push_op_var(a, OpKind::ConstInt(1), true).unwrap();
+        let vb = g.push_op_var(a, OpKind::ConstInt(2), true).unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: checked_target(),
+                    args: crate::model::call_args(vec![va.clone(), vb.clone()]),
+                    result_ty: ValueType::Ref(Some("core::option::Option".into())),
+                },
+                true,
+            )
+            .unwrap();
+
+        let (c, c_args) = g.create_block_with_arg_vars(1);
+        let opt_c = c_args[0].clone();
+        let disc = g
+            .push_op_var(
+                c,
+                OpKind::FieldRead {
+                    base: opt_c.clone(),
+                    field: FieldDescriptor::new("__discriminant", None),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (some_t, some_args) = g.create_block_with_arg_vars(1);
+        let some_opt = some_args[0].clone();
+        g.push_op_var(
+            some_t,
+            OpKind::FieldRead {
+                base: some_opt,
+                field: FieldDescriptor::new("__pos_0", None),
+                ty: ValueType::Int,
+                pure: false,
+            },
+            true,
+        );
+        g.set_return(some_t, None);
+        let none_t = g.create_block();
+        g.set_return(none_t, None);
+        g.set_goto(a, c, vec![opt.clone()]);
+        g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
+        g.block_mut(c).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(opt_c.clone())],
+                none_t,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            )
+            .with_prevblock(c),
+            Link::new_mixed(
+                vec![LinkArg::Value(opt_c.clone())],
+                some_t,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            )
+            .with_prevblock(c),
+        ];
+
+        let rewritten =
+            rewire_checked_arith_call_sites(&mut g, &[option_site_with_owners(&opt)], &[]);
+        assert_eq!(rewritten.total, 1);
+        assert_eq!(rewritten.result_shells, 0);
+        let last = g.blocks[a.0].operations.last().unwrap();
+        match &last.kind {
+            OpKind::BinOp { op, .. } => assert_eq!(op, "add_ovf"),
+            other => panic!("expected add_ovf BinOp, got {other:?}"),
+        }
+        assert_eq!(last.result.as_ref(), Some(&opt));
+        assert_eq!(g.blocks[a.0].exits[0].target, some_t);
+        assert_eq!(g.blocks[a.0].exits[1].target, none_t);
+        assert!(
+            !g.blocks.iter().any(|block| {
+                option_ctor_names(block)
+                    .iter()
+                    .any(|name| *name == "Some" || *name == "None")
+            }),
+            "the direct match rewrite must not emit Some/None constructors"
+        );
+        assert_block_local_defs(&g);
     }
 }

@@ -415,6 +415,48 @@ fn harvest_named_const_folds_included_foreign_overflow_init() {
     );
 }
 
+/// `u64::BITS` and `u16::BITS` are both declared `u32` and share the
+/// rendered path `core::num::<Impl>::BITS`; the impl's `Self` type is what
+/// tells them apart.
+#[test]
+fn core_num_bits_folds_to_the_width_of_the_impl_self_type() {
+    let bits_global = |def_id: u64, width: &str| {
+        let mut global = named_const_global(
+            def_id,
+            &["core", "num", "BITS"],
+            "",
+            false,
+            "NamedConst",
+            def_id,
+        );
+        let owner = serde_json::json!({"Scalar": {"Integer": {"Unsigned": width}}});
+        global["item_meta"]["name"] = serde_json::json!([
+            {"Ident": ["core", 0]},
+            {"Ident": ["num", 0]},
+            {"Impl": {"Ty": {"params": empty_generics(), "skip_binder": owner, "kind": "InherentImplBlock"}}},
+            {"Ident": ["BITS", 0]},
+        ]);
+        global
+    };
+    let llbc = const_artifact(
+        "caller",
+        serde_json::json!([
+            null,
+            init_fun(1, &["core", "num", "BITS"], serde_json::json!("Opaque")),
+            init_fun(2, &["core", "num", "BITS"], serde_json::json!("Opaque")),
+        ]),
+        serde_json::json!([null, bits_global(1, "U64"), bits_global(2, "U16")]),
+    );
+    assert!(matches!(
+        super::eval_global_const_lit(&llbc, 1, 0),
+        Some(ConstLit::UInt(64))
+    ));
+    assert!(matches!(
+        super::eval_global_const_lit(&llbc, 2, 0),
+        Some(ConstLit::UInt(16))
+    ));
+}
+
 #[test]
 fn const_eval_binop_declines_width_and_sign_ambiguous_folds() {
     use super::{ConstLit, const_eval_binop};

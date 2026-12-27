@@ -850,6 +850,17 @@ impl<'a> Lowering<'a> {
         self.resolve_option_dest_owners(recv_ty)
     }
 
+    /// Whether `Iterator::find_map`'s dest Option can emit `None` and test
+    /// `Some` in one representation. An inline Vec header, a one-word
+    /// `Option<Vec<_>>`, `Option<NonZero*>`, and an `&[u8]` window each
+    /// use a different None / is-some shape, so the residual call stays.
+    pub(in crate::front::mir) fn find_map_dest_has_one_repr(&self, dest_ty: &TyRef) -> bool {
+        tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_none()
+            && option_nonzero_word_kind(dest_ty, self.llbc).is_none()
+            && !tyref_is_option_of_inline_vec(dest_ty, self.llbc)
+            && !tyref_is_option_of_shared_u8_slice(dest_ty, self.llbc)
+    }
+
     /// Resolve a recognized `<[T]>::first(slice)` call into a
     /// [`crate::front::slice_first::SliceFirstSite`] — the `Option` enum root +
     /// `Some` variant owners the length-checked diamond post-pass spells its
@@ -1151,21 +1162,24 @@ impl<'a> Lowering<'a> {
         ))
     }
 
-    /// Resolve an unsigned `checked_{add,sub,mul}` call whose result is an
-    /// `Option<T>` into a
-    /// [`crate::front::checked_arith_uint::CheckedArithUintSite`] — the
-    /// `Option` enum root + `Some` variant owners, the payload type, and the
-    /// operand atom width, keyed off the destination `Option<T>` type.
-    /// Mirrors [`Self::resolve_option_consumer_owners`] so the virtualized
-    /// `Option` this pass builds shares field descrs with downstream `?` /
-    /// match reads.
-    pub(in crate::front::mir) fn recognize_checked_arith_uint_site(
+    /// Resolve the `Option<T>` a signed or unsigned `checked_{add,sub,mul}`
+    /// call returns — the `Option` enum root + `Some` variant owners, the
+    /// payload type and the variant STRUCTs, keyed off the destination
+    /// `Option<T>` type. Mirrors [`Self::resolve_option_consumer_owners`] so
+    /// the `Option` the rewrites build shares field descrs with downstream
+    /// `?` / match reads.
+    ///
+    /// The dest place is often a bare `Option` type_id. The payload type (the
+    /// destination payload, or an operand: the methods are
+    /// `fn(self, rhs: Self) -> Option<Self>`) still names the instantiation
+    /// the `Some` constructor and the `?` getattr must share (`bookkeeper.py`
+    /// `getuniqueclassdef`).
+    pub(in crate::front::mir) fn resolve_checked_arith_option(
         &self,
         dest_ty: &TyRef,
-        result_var: &Variable,
-        payload_hint: Option<&TyRef>,
-        bits: u32,
-    ) -> Result<Option<crate::front::checked_arith_uint::CheckedArithUintSite>, LowerError> {
+        dest_payload: Option<&TyRef>,
+        operand_tys: [Option<&TyRef>; 2],
+    ) -> Result<Option<crate::front::checked_arith::CheckedArithOption>, LowerError> {
         if !crate::front::result_exc::tyref_is_option(dest_ty, self.llbc) {
             return Ok(None);
         }
@@ -1174,27 +1188,26 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(None);
         };
-        // The dest place is often a bare `Option` type_id. The payload
-        // type (FunDecl output, or a `usize` operand of `checked_add`)
-        // still names the instantiation the `Some` constructor and the
-        // `?` getattr must share (`bookkeeper.py` `getuniqueclassdef`).
+        let peeled = operand_tys.map(|ty| ty.and_then(|ty| self.tyref_peel_ref_to_pointee(ty)));
+        let payload_hint = dest_payload
+            .filter(|ty| !tyref_is_type_parameter(ty, self.llbc))
+            .or(peeled[0].as_ref())
+            .or(peeled[1].as_ref())
+            .or(operand_tys[0])
+            .or(operand_tys[1]);
         self.instantiate_option_owners_from_payload(
             dest_ty,
             payload_hint,
             &mut option_owner,
             &mut some_owner,
         );
-        Ok(Some(
-            crate::front::checked_arith_uint::CheckedArithUintSite {
-                opt: result_var.clone(),
-                option_owner,
-                some_owner,
-                payload_ty,
-                bits,
-                some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
-                none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
-            },
-        ))
+        Ok(Some(crate::front::checked_arith::CheckedArithOption {
+            option_owner,
+            some_owner,
+            payload_ty,
+            some_vsid: self.stamp_variant_vsid(dest_ty, "Some")?,
+            none_vsid: self.stamp_variant_vsid(dest_ty, "None")?,
+        }))
     }
 
     /// Resolve a `Result::ok()` call whose result is an `Option<Layout>` into a

@@ -769,11 +769,14 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `Iterator::any` (see [`crate::front::iter_adapter::IteratorPositionSite`]).
     pub(in crate::front::mir) iterator_position_sites:
         Vec<crate::front::iter_adapter::IteratorPositionSite>,
-    /// `i64::checked_{add,sub,mul}()` call results (`Option<i64>`-typed)
+    /// `i64::checked_{add,sub,mul}()` call sites (`Option<i64>`-typed)
     /// recorded for the checked-arith rewiring pass
     /// (`front::checked_arith`) that runs after the body lowering
     /// completes, rewriting each into an `*_ovf` op + OverflowError edge.
-    pub(in crate::front::mir) checked_arith_call_results: Vec<Variable>,
+    /// Owners travel with the result so the general Some/None join can
+    /// run when the match / paired `ok_or_else` rewrites decline.
+    pub(in crate::front::mir) checked_arith_call_results:
+        Vec<crate::front::checked_arith::CheckedArithSite>,
     /// List-family `Vec::pop()` call results (`Option<T>`-typed) recorded
     /// for the vec-pop rewiring pass (`front::vec_pop`) that runs after
     /// the body lowering completes, rewriting each residual into a raising
@@ -791,8 +794,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// (`front::checked_arith_uint`) that runs after `front::checked_arith`,
     /// replacing each residual with `uint_mul_high`/`uint_lt`-based overflow
     /// tests + a virtualized `Option`.  Kept separate from
-    /// `checked_arith_call_results` because it needs the `Option`/`Some`
-    /// owners + payload type resolved at the recording site.
+    /// `checked_arith_call_results` because the overflow test is the
+    /// unsigned wrap (`uint_mul_high` / `uint_lt` / `uint_gt`) rather
+    /// than `*_ovf`, and the site carries the operand atom width.
     pub(in crate::front::mir) checked_arith_uint_sites:
         Vec<crate::front::checked_arith_uint::CheckedArithUintSite>,
     pub(in crate::front::mir) tagged_pair_aggregate_sites: Vec<TaggedPairAggregateSite>,

@@ -48,9 +48,9 @@
 //! pass rewrites at the call site — where `it` and `f` are concrete —
 //! instead of letting `mergeinputargs` union unrelated iterator items.
 //! `Iterator::all` is that loop with the two booleans exchanged.
-//! `Iterator::find` / `Iterator::position` are the same loop with an
-//! `Option` result (`Some(x)` / `Some(i)` or `None`). `FilterMap::next`
-//! still stays residual.
+//! `Iterator::find` / `Iterator::find_map` / `Iterator::position` are the
+//! same loop with an `Option` result (`Some(x)` / the closure's `Option`
+//! / `Some(i)` or `None`). `FilterMap::next` still stays residual.
 
 use crate::flowspace::model::{ConstValue, Variable};
 use crate::front::iter_next::{
@@ -63,7 +63,7 @@ use crate::front::option_variant::{
 use crate::front::result_exc::{back_substitute, op_operand_vars};
 use crate::model::{
     BlockId, CallTarget, ExitCase, ExitSwitch, FieldDescriptor, FunctionGraph, Link, LinkArg,
-    OpKind, SpaceOperation, ValueType,
+    NicheIntNull, OpKind, SpaceOperation, ValueType,
 };
 
 /// Recognised `Enumerate::next` residual — FunctionPath of the foreign
@@ -656,16 +656,19 @@ pub(crate) struct IteratorAnySite {
     pub inner_item_ty: ValueType,
 }
 
-/// `Iterator::find` returns `Option<Item>`; `position` returns
-/// `Option<usize>` (`rpython/annotator/unaryop.py` `SomeIterator.next`).
+/// `Iterator::find` returns `Option<Item>`; `find_map` returns the
+/// closure's `Option<B>`; `position` returns `Option<usize>`
+/// (`rpython/annotator/unaryop.py` `SomeIterator.next`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IteratorFindKind {
     Find,
+    FindMap,
     Position,
 }
 
-/// A recognized `Iterator::find(it, f)` / `position(it, f)` construction
-/// site. Dest is `Option`, not `bool` — do not reuse [`IteratorAnySite`].
+/// A recognized `Iterator::find(it, f)` / `find_map(it, f)` /
+/// `position(it, f)` construction site. Dest is `Option`, not `bool` —
+/// do not reuse [`IteratorAnySite`].
 #[derive(Clone)]
 pub(crate) struct IteratorFindSite {
     pub result_var: Variable,
@@ -679,15 +682,21 @@ pub(crate) struct IteratorFindSite {
     pub option_owner: String,
     pub some_owner: String,
     pub dest_payload_ty: ValueType,
+    /// Destination `Option` as a [`ValueType`]. `find_map`'s `call_mut`
+    /// result is this type; `find` still calls with `Bool`.
+    pub call_result_ty: ValueType,
     pub niche: bool,
     pub niche_null_cast: Option<(String, ValueType)>,
+    /// Int-bank null of a niche dest (`option_niche_int_null`). The
+    /// `find_map` Some-test feeds this to `push_niche_is_some`.
+    pub int_null: Option<NicheIntNull>,
     pub payload_narrow_root: Option<String>,
 }
 
-/// Residual `Iterator::find` / `Iterator::position` whose callee identity
-/// is the core trait method or a `core::` Iterator impl
-/// (`trait_default_call_segments`). A same-named user function stays a
-/// call (`operation.py` `SimpleCall.eval` / `SPECIAL_CASES`).
+/// Residual `Iterator::find` / `Iterator::find_map` / `Iterator::position`
+/// whose callee identity is the core trait method or a `core::` Iterator
+/// impl (`trait_default_call_segments`). A same-named user function stays
+/// a call (`operation.py` `SimpleCall.eval` / `SPECIAL_CASES`).
 pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option<IteratorFindKind> {
     match target {
         CallTarget::Method {
@@ -704,11 +713,13 @@ pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option
             ..
         } => {
             let resolved = resolved_path.as_ref();
-            ["find", "position"].into_iter().find_map(|leaf| {
-                function_path_is_core_iterator_method(segments, resolved, leaf)
-                    .then_some(leaf)
-                    .and_then(iterator_find_kind)
-            })
+            ["find", "find_map", "position"]
+                .into_iter()
+                .find_map(|leaf| {
+                    function_path_is_core_iterator_method(segments, resolved, leaf)
+                        .then_some(leaf)
+                        .and_then(iterator_find_kind)
+                })
         }
         _ => None,
     }
@@ -860,6 +871,7 @@ fn peel_core_std_crate<'a, 'b>(segs: &'a [&'b str]) -> &'a [&'b str] {
 fn iterator_find_kind(name: &str) -> Option<IteratorFindKind> {
     match name {
         "find" => Some(IteratorFindKind::Find),
+        "find_map" => Some(IteratorFindKind::FindMap),
         "position" => Some(IteratorFindKind::Position),
         _ => None,
     }
@@ -2287,9 +2299,13 @@ fn rewire_one_iterator_any_site(
     Ok(opt)
 }
 
-/// Rewrite every recorded `find(it, f)` / `position(it, f)` into
-/// `loop { next(it) -> None => None; Some(x) => if f(x) { Some(x|i) } else continue }`.
-/// Fail-safe: a structural mismatch leaves the residual (census Skip).
+/// Rewrite every recorded `find(it, f)` / `find_map(it, f)` /
+/// `position(it, f)` into the loop they denote. `find` / `position` wrap
+/// the item or index: `if f(x) { Some(x|i) } else continue`. `find_map`
+/// is `loop { match it.next() { None => break None, Some(x) => { let r =
+/// f(x); if r is Some { break r } } } }` — the closure's `Option` is the
+/// dest value. Fail-safe: a structural mismatch leaves the residual
+/// (census Skip).
 pub(crate) fn rewire_iterator_find_sites(
     graph: &mut FunctionGraph,
     sites: &[IteratorFindSite],
@@ -2340,6 +2356,66 @@ fn emit_find_option_result(
     }
 }
 
+/// Branch on `f(x)` being `Some`: a tagged dest reads the `Option`'s own
+/// `__discriminant` (`next`'s read has no owner because `front::iter_next`
+/// folds it); a niche dest uses `push_niche_is_some` with that type's
+/// `int_null` / `cast`. `Some` takes
+/// the closure result itself to `done_some`; `None` jumps back to `header`.
+fn emit_find_map_result_branch(
+    graph: &mut FunctionGraph,
+    body_bb: BlockId,
+    call_result: Variable,
+    site: &IteratorFindSite,
+    done_some: BlockId,
+    some_args: Vec<Variable>,
+    header: BlockId,
+    continue_args: Vec<Variable>,
+) {
+    if site.niche {
+        let is_some = graph.alloc_value_var();
+        graph.push_niche_is_some(
+            body_bb,
+            call_result,
+            site.int_null.as_ref(),
+            site.niche_null_cast.as_ref(),
+            is_some.clone(),
+        );
+        graph.set_branch(
+            body_bb,
+            is_some,
+            done_some,
+            some_args,
+            header,
+            continue_args,
+        );
+        return;
+    }
+    let disc = crate::front::mir::emit_enum_disc_read(
+        graph,
+        body_bb,
+        call_result,
+        &site.option_owner,
+        None,
+    );
+    let none_link = Link::new_mixed(
+        continue_args.into_iter().map(LinkArg::Value).collect(),
+        header,
+        Some(ExitCase::Const(ConstValue::Int(0))),
+    )
+    .with_llexitcase_from_exitcase();
+    let some_link = Link::new_mixed(
+        some_args.into_iter().map(LinkArg::Value).collect(),
+        done_some,
+        Some(ExitCase::Const(ConstValue::Int(1))),
+    )
+    .with_llexitcase_from_exitcase();
+    graph.set_control_flow_metadata(
+        body_bb,
+        Some(ExitSwitch::Value(disc)),
+        vec![none_link, some_link],
+    );
+}
+
 fn rewire_one_iterator_find_site(
     graph: &mut FunctionGraph,
     site: &IteratorFindSite,
@@ -2347,6 +2423,7 @@ fn rewire_one_iterator_find_site(
     let name = graph.name.clone();
     let kind_label = match site.kind {
         IteratorFindKind::Find => "Iterator::find",
+        IteratorFindKind::FindMap => "Iterator::find_map",
         IteratorFindKind::Position => "Iterator::position",
     };
     let a = graph
@@ -2513,6 +2590,12 @@ fn rewire_one_iterator_find_site(
             pure: true,
         },
     });
+    let is_find_map = matches!(site.kind, IteratorFindKind::FindMap);
+    let call_ty = if is_find_map {
+        site.call_result_ty.clone()
+    } else {
+        ValueType::Bool
+    };
     let call_result = emit_call_mut(
         graph,
         body_bb,
@@ -2524,10 +2607,12 @@ fn rewire_one_iterator_find_site(
             gc_mut_ref_root: site.gc_mut_ref_root.clone(),
         }),
         &site.call_once_owner,
-        ValueType::Bool,
+        call_ty,
         &site.args_tuple_suffix,
     )?;
-    let some_payload = if is_position {
+    let some_payload = if is_find_map {
+        call_result.clone()
+    } else if is_position {
         body_inputs[3].clone()
     } else {
         payload
@@ -2563,14 +2648,27 @@ fn rewire_one_iterator_find_site(
     } else {
         false_args.extend(body_inputs.iter().skip(3).cloned());
     }
-    graph.set_branch(
-        body_bb,
-        call_result,
-        done_some,
-        true_args,
-        header,
-        false_args,
-    );
+    if is_find_map {
+        emit_find_map_result_branch(
+            graph,
+            body_bb,
+            call_result,
+            site,
+            done_some,
+            true_args,
+            header,
+            false_args,
+        );
+    } else {
+        graph.set_branch(
+            body_bb,
+            call_result,
+            done_some,
+            true_args,
+            header,
+            false_args,
+        );
+    }
 
     let none_val = emit_find_option_result(graph, done_none, site, None);
     let none_link_args = reproduce_exit_args(
@@ -2583,8 +2681,11 @@ fn rewire_one_iterator_find_site(
     )?;
     close_goto_mixed(graph, done_none, b_target, none_link_args);
 
-    let some_val =
-        emit_find_option_result(graph, done_some, site, Some(done_some_inputs[0].clone()));
+    let some_val = if is_find_map {
+        done_some_inputs[0].clone()
+    } else {
+        emit_find_option_result(graph, done_some, site, Some(done_some_inputs[0].clone()))
+    };
     let some_carried_inputs = &done_some_inputs[1..];
     let some_link_args = reproduce_exit_args(
         &saved_exit,
@@ -5446,6 +5547,10 @@ mod tests {
             is_iterator_find_or_position_target(&harvest_core_resolved_other_trait("position"))
                 .is_none()
         );
+        assert!(
+            is_iterator_find_or_position_target(&harvest_core_resolved_other_trait("find_map"))
+                .is_none()
+        );
     }
 
     fn slice_iter_fun_decl_ident_target(leaf: &str) -> CallTarget {
@@ -5481,6 +5586,10 @@ mod tests {
         assert_eq!(
             is_iterator_find_or_position_target(&slice_iter_fun_decl_ident_target("position")),
             Some(IteratorFindKind::Position)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&slice_iter_fun_decl_ident_target("find_map")),
+            Some(IteratorFindKind::FindMap)
         );
         assert!(is_iterator_skip_target(&iterator_skip_placeholder_target()));
     }
@@ -6483,8 +6592,10 @@ mod tests {
             option_owner: "core::option::Option".into(),
             some_owner: "core::option::Option::Some".into(),
             dest_payload_ty: ValueType::Int,
+            call_result_ty: ValueType::Ref(None),
             niche: false,
             niche_null_cast: None,
+            int_null: None,
             payload_narrow_root: None,
         }
     }
@@ -6554,6 +6665,12 @@ mod tests {
         );
         assert_eq!(
             is_iterator_find_or_position_target(&CallTarget::function_path([
+                "core", "iter", "traits", "iterator", "Iterator", "find_map",
+            ])),
+            Some(IteratorFindKind::FindMap)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&CallTarget::function_path([
                 "iter", "traits", "iterator", "Iterator", "position",
             ])),
             Some(IteratorFindKind::Position)
@@ -6563,6 +6680,12 @@ mod tests {
                 "core", "slice", "iter", "Iter", "find",
             ])),
             Some(IteratorFindKind::Find)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&CallTarget::function_path([
+                "slice", "iter", "Iter", "find_map",
+            ])),
+            Some(IteratorFindKind::FindMap)
         );
         assert_eq!(
             is_iterator_find_or_position_target(&CallTarget::method(
@@ -6628,6 +6751,305 @@ mod tests {
             ),
             1,
             "synthesized next on the inner iterator"
+        );
+    }
+
+    fn iterator_find_map_target() -> CallTarget {
+        CallTarget::function_path(
+            ["slice", "iter", "Iter", "find_map"]
+                .iter()
+                .map(|s| (*s).to_string()),
+        )
+    }
+
+    fn iterator_find_map_site(result_var: Variable, niche: bool) -> IteratorFindSite {
+        let dest_ty = if niche {
+            ValueType::Ref(Some("Pointee".into()))
+        } else {
+            ValueType::Ref(Some("core::option::Option".into()))
+        };
+        IteratorFindSite {
+            result_var,
+            kind: IteratorFindKind::FindMap,
+            call_once_owner: "test::closure".into(),
+            payload_ty: ValueType::Int,
+            payload_class_root: None,
+            args_tuple_suffix: "<i64>".into(),
+            gc_mut_ref_root: None,
+            inner_item_ty: ValueType::Int,
+            option_owner: "core::option::Option".into(),
+            some_owner: "core::option::Option::Some".into(),
+            dest_payload_ty: ValueType::Int,
+            call_result_ty: dest_ty.clone(),
+            niche,
+            niche_null_cast: niche.then(|| ("Pointee".into(), dest_ty)),
+            int_null: None,
+            payload_narrow_root: niche.then(|| "Pointee".into()),
+        }
+    }
+
+    fn build_iterator_find_map_two_blocks() -> (FunctionGraph, Variable) {
+        let mut g = FunctionGraph::new("test_iterator_find_map");
+        let n = g.startblock;
+        let container = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: CallTarget::function_path(["some", "container", "make"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let it = g
+            .push_op_var(
+                n,
+                OpKind::Call {
+                    target: iter_target(),
+                    args: crate::model::call_args(vec![container]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let env = g.push_op_var(n, OpKind::ConstInt(7), true).unwrap();
+        let (a, a_args) = g.create_block_with_arg_vars(2);
+        let it_a = a_args[0].clone();
+        let env_a = a_args[1].clone();
+        let found = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: iterator_find_map_target(),
+                    args: crate::model::call_args(vec![it_a, env_a]),
+                    result_ty: ValueType::Ref(Some("core::option::Option".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (b, _b_args) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(n, a, vec![it.clone(), env.clone()]);
+        g.set_goto(a, b, vec![found.clone()]);
+        (g, found)
+    }
+
+    fn option_ctor_count(g: &FunctionGraph, variant: &str) -> usize {
+        g.blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, .. },
+                        ..
+                    } if name == variant
+                )
+            })
+            .count()
+    }
+
+    fn discriminant_read_count(g: &FunctionGraph) -> usize {
+        g.blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+                )
+            })
+            .count()
+    }
+
+    fn call_mut_result(g: &FunctionGraph) -> Variable {
+        g.blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } if name == "call_mut" => op.result.clone(),
+                _ => None,
+            })
+            .expect("call_mut result")
+    }
+
+    fn value_feeds_block(g: &FunctionGraph, src: &Variable, dest: BlockId) -> bool {
+        let mut pending = vec![src.clone()];
+        let mut seen: Vec<Variable> = Vec::new();
+        while let Some(v) = pending.pop() {
+            if seen.iter().any(|s| s == &v) {
+                continue;
+            }
+            seen.push(v.clone());
+            for block in &g.blocks {
+                for exit in &block.exits {
+                    for (i, arg) in exit.args.iter().enumerate() {
+                        let LinkArg::Value(arg_v) = arg else {
+                            continue;
+                        };
+                        if arg_v != &v {
+                            continue;
+                        }
+                        if exit.target == dest {
+                            return true;
+                        }
+                        if let Some(input) = g.block(exit.target).inputargs.get(i) {
+                            pending.push(input.clone());
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Tagged `find_map` dest: residual gone, one `next`, one `call_mut`,
+    /// no `Option::Some` ctor, exactly one `Option::None` ctor, and the
+    /// closure result itself reaches the continuation.
+    #[test]
+    fn rewrite_lowers_iterator_find_map_tagged_to_next_call_mut() {
+        let (mut g, found) = build_iterator_find_map_two_blocks();
+        let cont = g
+            .blocks
+            .iter()
+            .find(|b| {
+                b.operations
+                    .iter()
+                    .any(|op| op.result.as_ref() == Some(&found))
+            })
+            .and_then(|b| b.exits.first().map(|e| e.target))
+            .expect("find_map call has a continuation");
+        let nexts = rewire_iterator_find_sites(&mut g, &[iterator_find_map_site(found, false)]);
+        assert_eq!(nexts.len(), 1, "the find_map chain must fold");
+        assert_eq!(
+            count_calls(&g, |t| is_iterator_find_or_position_target(t)
+                == Some(IteratorFindKind::FindMap)),
+            0,
+            "Iterator::find_map residual must be gone"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut")
+            ),
+            1,
+            "the Some arm calls the closure through call_mut"
+        );
+        assert_eq!(
+            count_calls(
+                &g,
+                |t| matches!(t, CallTarget::Method { name, .. } if name == "next")
+            ),
+            1,
+            "synthesized next on the inner iterator"
+        );
+        assert_eq!(
+            option_ctor_count(&g, "Some"),
+            0,
+            "find_map does not rebuild Option::Some around the closure result"
+        );
+        assert_eq!(
+            option_ctor_count(&g, "None"),
+            1,
+            "exhausted arm emits Option::None"
+        );
+        assert_eq!(
+            discriminant_read_count(&g),
+            2,
+            "tagged dest switches on next and on the closure Option"
+        );
+        assert!(
+            g.blocks
+                .iter()
+                .flat_map(|b| &b.operations)
+                .any(|op| matches!(
+                    &op.kind,
+                    OpKind::FieldRead { base, field, .. }
+                        if *base == call_mut_result(&g)
+                            && field.name == "__discriminant"
+                            && field.owner_root.as_deref() == Some("core::option::Option")
+                )),
+            "the closure Option's tag is read off its own class"
+        );
+        let call_tys = call_result_tys(
+            &g,
+            |t| matches!(t, CallTarget::Method { name, .. } if name == "call_mut"),
+        );
+        assert_eq!(
+            call_tys,
+            vec![ValueType::Ref(Some("core::option::Option".into()))],
+            "call_mut result is the dest Option"
+        );
+        let r = call_mut_result(&g);
+        assert!(
+            value_feeds_block(&g, &r, cont),
+            "the closure result reaches the continuation"
+        );
+    }
+
+    /// Niche dest: None and the Some-test both use the niche null.
+    #[test]
+    fn rewrite_lowers_iterator_find_map_niche_uses_niche_null() {
+        let (mut g, found) = build_iterator_find_map_two_blocks();
+        let nexts = rewire_iterator_find_sites(&mut g, &[iterator_find_map_site(found, true)]);
+        assert_eq!(nexts.len(), 1, "the find_map chain must fold");
+        assert_eq!(
+            count_calls(&g, |t| is_iterator_find_or_position_target(t)
+                == Some(IteratorFindKind::FindMap)),
+            0,
+            "Iterator::find_map residual must be gone"
+        );
+        assert_eq!(
+            option_ctor_count(&g, "Some"),
+            0,
+            "niche dest does not build Option::Some"
+        );
+        assert_eq!(
+            option_ctor_count(&g, "None"),
+            0,
+            "niche dest does not build Option::None"
+        );
+        assert_eq!(
+            count_calls(&g, |t| matches!(
+                t,
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.as_slice() == ["core", "ptr", "null_mut"]
+            )),
+            1,
+            "exhausted arm emits the niche null"
+        );
+        let has_is = g.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::BinOp { op, .. } if op == "is_"
+            )
+        });
+        assert!(has_is, "Some-test is push_niche_is_some (is_ against null)");
+        assert_eq!(
+            discriminant_read_count(&g),
+            1,
+            "only next's tagged Option reads __discriminant"
+        );
+        let has_const_none = g
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .any(|op| matches!(op.kind, OpKind::ConstNone));
+        assert!(has_const_none, "niche Some-test compares against ConstNone");
+    }
+
+    /// A user function named `find_map` stays a residual Call.
+    #[test]
+    fn user_fn_named_find_map_is_not_recognised() {
+        assert!(
+            is_iterator_find_or_position_target(&CallTarget::function_path(["my_mod", "find_map"]))
+                .is_none(),
+            "leaf name find_map is not Iterator::find_map"
         );
     }
 

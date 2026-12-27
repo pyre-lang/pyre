@@ -5163,9 +5163,10 @@ pub(in crate::front::mir) fn decode_const_lit(
 /// constants as live host values, so an expression such as pyre's
 /// `MASK: Signed = i64::MAX` must likewise become one literal Constant in the
 /// translated graph. Restrict this recovery to the exact `core::num::<Impl>`
-/// owner, the `MIN` / `MAX` leaves, and a primitive integer type.
-/// Target-width `isize` / `usize` fold to `sys.maxint` of the extraction
-/// target.
+/// owner, the `MIN` / `MAX` / `BITS` leaves, and a primitive integer type.
+/// Target-width `isize` / `usize` fold to `sys.maxint` (`BITS`:
+/// `rarithmetic.LONG_BIT`) of the extraction target. `BITS` is declared
+/// `u32` whatever its owner, so its width is the impl's `Self` type.
 pub(in crate::front::mir) fn const_eval_core_num_associated_const(
     llbc: &Llbc,
     def_id: u64,
@@ -5176,8 +5177,19 @@ pub(in crate::front::mir) fn const_eval_core_num_associated_const(
     }
     let path = global.item_meta.name_path_str();
     let leaf = path.rsplit("::").next()?;
-    if !path.starts_with("core::num::<Impl>::") || !matches!(leaf, "MIN" | "MAX") {
+    if !path.starts_with("core::num::<Impl>::") || !matches!(leaf, "MIN" | "MAX" | "BITS") {
         return None;
+    }
+    if leaf == "BITS" {
+        let owner = global
+            .item_meta
+            .name
+            .iter()
+            .find_map(|seg| seg.impl_ty_skip_binder())?;
+        tyexpr_body(llbc, owner)?.get("Scalar")?.get("Integer")?;
+        return Some(ConstLit::UInt(
+            8 * size_align_of_tyexpr(llbc, false, owner)?,
+        ));
     }
 
     match &global.ty {

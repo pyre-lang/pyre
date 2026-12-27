@@ -197,25 +197,27 @@ pub(crate) fn emit_option_variant_dynamic(
     );
 }
 
-/// Native two-variant enum construction. The array indexes are the source
-/// discriminants (Option: None/Some; Result: Ok/Err). Only the named payload
-/// variant receives a field, and the existing continuation performs the join.
-pub(crate) fn emit_sum_variant_dynamic(
+/// Build the two arms that construct each variant of a two-variant enum and
+/// rejoin at `block`'s existing continuation with `result` replaced by the
+/// constructed value. The array indexes are the source discriminants (Option:
+/// None/Some; Result: Ok/Err). Only the named payload variant receives a
+/// field. Each arm is returned with the values its inputargs take, in order;
+/// the caller closes `block` onto the arms.
+pub(crate) fn emit_sum_variant_arms(
     graph: &mut FunctionGraph,
     block: BlockId,
-    result: Variable,
+    result: &Variable,
     enum_owner: &str,
-    disc: Variable,
     variants: [&str; 2],
     payload: Option<(&str, Variable, ValueType)>,
     variant_ids: [Option<majit_ir::descr::StructId>; 2],
-) {
+) -> [(BlockId, Vec<Variable>); 2] {
     validate_dynamic_option_exit(graph, block).expect("validated before residual removal");
     let saved_exit = graph.block(block).exits[0].clone();
     let mut carried = Vec::new();
     for arg in &saved_exit.args {
         if let LinkArg::Value(value) = arg
-            && *value != result
+            && value != result
             && !carried.contains(value)
         {
             carried.push(value.clone());
@@ -267,14 +269,37 @@ pub(crate) fn emit_sum_variant_dynamic(
             kind: crate::model::cast_instance_call(enum_owner, value),
         });
         let value = recast;
-        let args =
-            reproduce_exit_args(&saved_exit, &result, &value, &sources, &inputs, &graph.name)
-                .expect("all continuation values threaded into each arm");
+        let args = reproduce_exit_args(&saved_exit, result, &value, &sources, &inputs, &graph.name)
+            .expect("all continuation values threaded into each arm");
         close_goto_mixed(graph, arm, saved_exit.target, args);
         arms.push((arm, sources));
     }
-    let (true_arm, true_sources) = arms.pop().unwrap();
-    let (false_arm, false_sources) = arms.pop().unwrap();
+    let second = arms.pop().unwrap();
+    let first = arms.pop().unwrap();
+    [first, second]
+}
+
+/// Native two-variant enum construction branching on the live discriminant
+/// `disc`; the arms are [`emit_sum_variant_arms`].
+pub(crate) fn emit_sum_variant_dynamic(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    result: Variable,
+    enum_owner: &str,
+    disc: Variable,
+    variants: [&str; 2],
+    payload: Option<(&str, Variable, ValueType)>,
+    variant_ids: [Option<majit_ir::descr::StructId>; 2],
+) {
+    let [(false_arm, false_sources), (true_arm, true_sources)] = emit_sum_variant_arms(
+        graph,
+        block,
+        &result,
+        enum_owner,
+        variants,
+        payload,
+        variant_ids,
+    );
     graph.set_branch(
         block,
         disc,
