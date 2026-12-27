@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::annotator::model::SomeValue;
 use crate::flowspace::model::{ConstValue, Constant, Hlvalue};
 use crate::translator::rtyper::error::TyperError;
-use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, nullptr};
+use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::rmodel::{RTypeResult, Repr};
 use crate::translator::rtyper::rtyper::{ConvertedTo, HighLevelOp, LowLevelFunction, RPythonTyper};
 
@@ -23,6 +23,7 @@ type LLFunctionResult = Result<LowLevelFunction, TyperError>;
 
 /// RPython `class AbstractStringBuilderRepr(Repr)`.
 pub trait AbstractStringBuilderRepr: Repr + Sized {
+    fn empty(&self) -> Constant;
     fn string_repr(&self) -> Arc<dyn Repr>;
     fn char_repr(&self) -> Arc<dyn Repr>;
     fn raw_ptr_repr(&self) -> Arc<dyn Repr>;
@@ -151,14 +152,7 @@ pub trait AbstractStringBuilderRepr: Repr + Sized {
                 self.class_name()
             )));
         }
-        let LowLevelType::Ptr(ptr) = self.lowleveltype() else {
-            return Err(TyperError::message("a builder repr is not a Ptr"));
-        };
-        let empty = nullptr(ptr.TO.clone().into()).map_err(TyperError::message)?;
-        Ok(Constant::with_concretetype(
-            ConstValue::LLPtr(Box::new(empty)),
-            self.lowleveltype().clone(),
-        ))
+        Ok(self.empty())
     }
 }
 

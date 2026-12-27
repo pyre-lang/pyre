@@ -27,7 +27,7 @@ use crate::translator::rtyper::lltypesystem::rstr::{
     copy_contents_helper, copy_raw_to_string_helper, jit_isconstant_intrinsic_funcptr,
     struct_lltype_from_strptr,
 };
-use crate::translator::rtyper::rbuilder::AbstractStringBuilderRepr;
+use crate::translator::rtyper::rbuilder;
 use crate::translator::rtyper::rmodel::{
     PtrRepr, RTypeResult, Repr, ReprState, gc_flavor_const, lowlevel_type_const,
 };
@@ -5961,7 +5961,7 @@ fn always_inline(func: &mut GraphFunc) {
 /// `STRINGBUILDER` or `UNICODEBUILDER` with the types its helpers read off
 /// it and its `adtmeths`. Each method is the module-level `ll_*` function of
 /// `lltypesystem/rbuilder.py` of that name, specialized for this builder.
-struct BuilderType {
+pub struct BuilderType {
     builder_struct: LowLevelType,
     builder_ptr: LowLevelType,
     piece_struct: LowLevelType,
@@ -5969,7 +5969,16 @@ struct BuilderType {
     buf_ptr: LowLevelType,
     char_type: LowLevelType,
     raw_ptr: LowLevelType,
+    raw_ptr_repr: Arc<PtrRepr>,
     mallocfn_name: &'static str,
+}
+
+/// `PtrRepr(raw_ptr)`.
+fn ptr_repr_of(raw_ptr: &LowLevelType) -> Arc<PtrRepr> {
+    let LowLevelType::Ptr(raw_ptr) = raw_ptr else {
+        unreachable!("raw_ptr is a Ptr");
+    };
+    Arc::new(PtrRepr::new((**raw_ptr).clone()))
 }
 
 static STRINGBUILDER_TYPE: LazyLock<BuilderType> = LazyLock::new(|| BuilderType {
@@ -5980,6 +5989,7 @@ static STRINGBUILDER_TYPE: LazyLock<BuilderType> = LazyLock::new(|| BuilderType 
     buf_ptr: STRPTR.clone(),
     char_type: LowLevelType::Char,
     raw_ptr: CCHARP.clone(),
+    raw_ptr_repr: ptr_repr_of(&CCHARP),
     mallocfn_name: "mallocstr",
 });
 
@@ -5991,6 +6001,7 @@ static UNICODEBUILDER_TYPE: LazyLock<BuilderType> = LazyLock::new(|| BuilderType
     buf_ptr: UNICODEPTR.clone(),
     char_type: LowLevelType::UniChar,
     raw_ptr: CWCHARP.clone(),
+    raw_ptr_repr: ptr_repr_of(&CWCHARP),
     mallocfn_name: "mallocunicode",
 });
 
@@ -6447,7 +6458,112 @@ impl BuilderType {
 }
 
 /// RPython `class BaseStringBuilderRepr(AbstractStringBuilderRepr)`: the
-/// `ll_*` static methods and the reprs come from [`BuilderType`].
+/// module-level `ll_*` functions as static methods, and `empty`. The other
+/// attributes are those of the concrete class.
+pub trait BaseStringBuilderRepr: Repr + Sized {
+    /// The builder type of `lowleveltype`.
+    fn builder_type(&self) -> &'static BuilderType;
+    fn string_repr(&self) -> Arc<dyn Repr>;
+    fn char_repr(&self) -> Arc<dyn Repr>;
+    fn raw_ptr_repr(&self) -> Arc<dyn Repr>;
+    fn ll_new(&self, rtyper: &RPythonTyper) -> LLFunctionResult;
+
+    /// `nullptr(self.lowleveltype.TO)`.
+    fn empty(&self) -> Constant {
+        match null_ptr_constant(self.lowleveltype().clone()) {
+            Hlvalue::Constant(null) => null,
+            Hlvalue::Variable(_) => unreachable!("a null pointer is a constant"),
+        }
+    }
+
+    fn ll_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_append(rtyper)
+    }
+
+    fn ll_append_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_append_char(rtyper)
+    }
+
+    fn ll_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_append_slice(rtyper)
+    }
+
+    fn ll_append_multiple_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_append_multiple_char(rtyper)
+    }
+
+    fn ll_append_charpsize(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_append_charpsize(rtyper)
+    }
+
+    fn ll_getlength(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_getlength(rtyper)
+    }
+
+    fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_build(rtyper)
+    }
+
+    fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        self.builder_type().ll_bool(rtyper)
+    }
+}
+
+impl<R: BaseStringBuilderRepr> rbuilder::AbstractStringBuilderRepr for R {
+    fn empty(&self) -> Constant {
+        BaseStringBuilderRepr::empty(self)
+    }
+
+    fn string_repr(&self) -> Arc<dyn Repr> {
+        BaseStringBuilderRepr::string_repr(self)
+    }
+
+    fn char_repr(&self) -> Arc<dyn Repr> {
+        BaseStringBuilderRepr::char_repr(self)
+    }
+
+    fn raw_ptr_repr(&self) -> Arc<dyn Repr> {
+        BaseStringBuilderRepr::raw_ptr_repr(self)
+    }
+
+    fn ll_new(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_new(self, rtyper)
+    }
+
+    fn ll_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_append(self, rtyper)
+    }
+
+    fn ll_append_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_append_char(self, rtyper)
+    }
+
+    fn ll_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_append_slice(self, rtyper)
+    }
+
+    fn ll_append_multiple_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_append_multiple_char(self, rtyper)
+    }
+
+    fn ll_append_charpsize(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_append_charpsize(self, rtyper)
+    }
+
+    fn ll_getlength(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_getlength(self, rtyper)
+    }
+
+    fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_build(self, rtyper)
+    }
+
+    fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
+        BaseStringBuilderRepr::ll_bool(self, rtyper)
+    }
+}
+
+/// The attributes that `StringBuilderRepr` and `UnicodeBuilderRepr` define.
 macro_rules! builder_repr {
     (
         $(#[$doc:meta])*
@@ -6479,7 +6595,11 @@ macro_rules! builder_repr {
             }
         }
 
-        impl AbstractStringBuilderRepr for $name {
+        impl BaseStringBuilderRepr for $name {
+            fn builder_type(&self) -> &'static BuilderType {
+                &$builder
+            }
+
             fn string_repr(&self) -> Arc<dyn Repr> {
                 crate::translator::rtyper::rstr::$string_repr()
             }
@@ -6489,46 +6609,11 @@ macro_rules! builder_repr {
             }
 
             fn raw_ptr_repr(&self) -> Arc<dyn Repr> {
-                let LowLevelType::Ptr(raw_ptr) = &$builder.raw_ptr else {
-                    unreachable!("raw_ptr is a Ptr");
-                };
-                Arc::new(PtrRepr::new((**raw_ptr).clone()))
+                $builder.raw_ptr_repr.clone()
             }
 
             fn ll_new(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
                 $builder.ll_new(rtyper)
-            }
-
-            fn ll_append(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_append(rtyper)
-            }
-
-            fn ll_append_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_append_char(rtyper)
-            }
-
-            fn ll_append_slice(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_append_slice(rtyper)
-            }
-
-            fn ll_append_multiple_char(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_append_multiple_char(rtyper)
-            }
-
-            fn ll_append_charpsize(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_append_charpsize(rtyper)
-            }
-
-            fn ll_getlength(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_getlength(rtyper)
-            }
-
-            fn ll_build(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_build(rtyper)
-            }
-
-            fn ll_bool(&self, rtyper: &RPythonTyper) -> LLFunctionResult {
-                $builder.ll_bool(rtyper)
             }
         }
 
@@ -6546,15 +6631,15 @@ macro_rules! builder_repr {
             }
 
             fn convert_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
-                self.convert_builder_const(value)
+                rbuilder::AbstractStringBuilderRepr::convert_builder_const(self, value)
             }
 
             fn rtype_bool(&self, hop: &HighLevelOp) -> RTypeResult {
-                self.rtype_builder_bool(hop)
+                rbuilder::AbstractStringBuilderRepr::rtype_builder_bool(self, hop)
             }
 
             fn rtype_method(&self, method_name: &str, hop: &HighLevelOp) -> RTypeResult {
-                self.rtype_builder_method(method_name, hop)
+                rbuilder::AbstractStringBuilderRepr::rtype_builder_method(self, method_name, hop)
             }
         }
     };
@@ -6598,10 +6683,10 @@ pub fn rtype_newstringbuilder(hop: &HighLevelOp) -> RTypeResult {
         .ok_or_else(|| TyperError::message("rtype_newstringbuilder: r_result missing"))?;
     let any_r: &dyn std::any::Any = r_result.as_ref();
     if let Some(r) = any_r.downcast_ref::<StringBuilderRepr>() {
-        return r.rtyper_new(hop);
+        return rbuilder::AbstractStringBuilderRepr::rtyper_new(r, hop);
     }
     if let Some(r) = any_r.downcast_ref::<UnicodeBuilderRepr>() {
-        return r.rtyper_new(hop);
+        return rbuilder::AbstractStringBuilderRepr::rtyper_new(r, hop);
     }
     Err(TyperError::message(
         "rtype_newstringbuilder: hop.r_result is not a builder repr",
@@ -8690,6 +8775,9 @@ mod tests {
         assert_eq!(c.concretetype.as_ref(), Some(&*super::STRINGBUILDERPTR));
         assert!(matches!(&c.value, super::ConstValue::LLPtr(p) if !p.nonzero()));
         assert!(repr.convert_const(&super::ConstValue::Int(1)).is_err());
+        // The class has one `raw_ptr_repr`.
+        let raw_ptr_repr = || super::BaseStringBuilderRepr::raw_ptr_repr(repr.as_ref());
+        assert!(std::sync::Arc::ptr_eq(&raw_ptr_repr(), &raw_ptr_repr()));
     }
 
     fn check_builder_append_slice(
