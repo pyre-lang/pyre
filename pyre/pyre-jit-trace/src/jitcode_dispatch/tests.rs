@@ -31666,6 +31666,79 @@ fn first_effect_without_a_trailing_live_is_admitted_when_it_cannot_raise() {
     }
 }
 
+/// `optimize_VIRTUAL_REF_FINISH` forces an inlined callee's frame without
+/// `_nonstandard_virtualizable`. The stores record no guard, so they need no
+/// resume pc, also after a residual call reset the heapcache flags that name
+/// the frame an allocation of this trace.
+#[test]
+fn forcing_a_folded_inline_frame_records_stores_and_no_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    let slot_count = info.num_static_extra_boxes + 1;
+    let portal = tc.const_ref(1);
+    let boxes = vec![tc.const_null(); slot_count];
+    let values = vec![Value::Ref(majit_ir::GcRef::NULL); slot_count];
+    tc.install_virtualizable_info(info.clone());
+    tc.init_virtualizable_boxes(
+        &info,
+        portal,
+        Value::Ref(majit_ir::GcRef(1)),
+        &boxes,
+        &values,
+        &[1],
+    );
+    let frame_box = tc.record_op(majit_ir::OpCode::NewWithVtable, &[]);
+    tc.heap_cache_mut().new_object(frame_box);
+    tc.heap_cache_mut().reset_keep_likely_virtuals();
+    assert!(
+        !tc.heap_cache()
+            .is_known_nonstandard_virtualizable(frame_box)
+    );
+    let local = tc.const_null();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut mode = test_fbw_mode();
+    mode.inline_subwalk = true;
+    mode.transparent_helper_subwalk = true;
+    let ancestor = WalkFrameState::new(WalkFrameStateData {
+        callee_shadow: Some(CalleeLocalsShadow {
+            fold_frame_reg: 0,
+            frame_box,
+            opref: [(0, local)].into_iter().collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let before = tc.num_recorded_ops();
+    let mut wc = WalkContext {
+        fbw_mode: mode,
+        ..test_walk_context(&mut tc, &session)
+    };
+    let emitted =
+        super::residual_call::emit_shadow_slot_stores(&mut wc, 5, &ancestor, frame_box, true);
+    assert!(matches!(emitted, Ok(true)), "got {emitted:?}");
+    assert_eq!(
+        ancestor
+            .borrow()
+            .callee_shadow
+            .as_ref()
+            .map(|shadow| shadow.fold_frame_reg),
+        Some(u16::MAX)
+    );
+    drop(wc);
+    let recorded: Vec<_> = tc.ops()[before..].iter().map(|op| op.opcode).collect();
+    assert!(
+        recorded.contains(&majit_ir::OpCode::SetarrayitemGc),
+        "{recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|opcode| opcode.is_guard() || *opcode == majit_ir::OpCode::PtrEq),
+        "{recorded:?}"
+    );
+}
+
 /// `helper_may_force_resumes_in_frame` admits a numbered chain only when
 /// every section a later plain guard would number is blocker-free
 /// (`numbered_helper_sections_blocker_free`). An ancestor whose remaining
