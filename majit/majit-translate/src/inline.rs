@@ -109,6 +109,13 @@ pub(crate) fn inline_marked_graph(
                     && (&callee.graph_key() == target || recursive(&callee, target, cc, seen))
             })
     }
+    /// `inlinable_static_callers` leaves out the calls to a graph outside
+    /// `ok_to_call`, the graphs of `find_all_graphs`. A function with an
+    /// `oopspec` is `builtin` there, so it stays a call that jtransform
+    /// lowers, and staying is no `CannotInline`.
+    fn ok_to_call(op: &SpaceOperation, cc: &CallControl) -> bool {
+        cc.guess_call_kind(op) == CallKind::Regular
+    }
     /// Why a call to the marked graph `callee` has to stay a call.
     fn refusal(
         graph: &FunctionGraph,
@@ -146,6 +153,7 @@ pub(crate) fn inline_marked_graph(
                     };
                     let (path, callee) = cc.target_to_path_and_graph(target)?;
                     if !marked_for_inlining(&callee)
+                        || !ok_to_call(op, cc)
                         || refusal(graph, block, op_index, &callee, cc, &mut analysis).is_some()
                     {
                         return None;
@@ -174,6 +182,7 @@ pub(crate) fn inline_marked_graph(
             };
             // `auto_inlining` skips `parentgraph == graph` instead of failing.
             if marked_for_inlining(&callee)
+                && ok_to_call(op, cc)
                 && callee.graph_key() != graph.graph_key()
                 && callee.hints.iter().any(|h| h == "always_inline")
                 && let Some(msg) = refusal(graph, block, op_index, &callee, cc, &mut analysis)
@@ -2498,6 +2507,7 @@ mod tests {
             ("guarded", "always_inline_try", false),
             ("dont_inline", "always_inline", false),
             ("compiled_body", "always_inline", false),
+            ("oopspec", "always_inline", false),
         ] {
             let mut callee = calling_graph(
                 "marked",
@@ -2524,6 +2534,12 @@ mod tests {
             }
             let mut cc = CallControl::new();
             cc.register_function_graph(CallPath::from_segments(["marked"]), callee);
+            if mode == "oopspec" {
+                cc.mark_oopspec(
+                    CallPath::from_segments(["marked"]),
+                    "stroruni.copy_contents(src, dst, srcstart, dststart, length)".into(),
+                );
+            }
             cc.find_all_graphs_for_tests();
             let mut caller = calling_graph("caller", "marked");
             if mode == "allocates" {

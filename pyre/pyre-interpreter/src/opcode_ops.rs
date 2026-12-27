@@ -1224,7 +1224,7 @@ fn _dict_merge_loop(
             return Err(majit_macros::split_valuefmt!(
                 crate::argument::type_error_oefmt_single_t(),
                 "Value after ** must be a mapping, not %T",
-                source(),
+                source() as pyre_object::gc_hook::GCREF,
             ));
         }
         Err(e) => return Err(e),

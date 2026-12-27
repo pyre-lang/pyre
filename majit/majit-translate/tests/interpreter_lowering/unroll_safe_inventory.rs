@@ -69,6 +69,9 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `baseobjspace.py call_function(self, w_func, *args_w)`: the same
     // per-call-site `*args_w`, copied by `list(args_w)`.
     ("call_function_impl_result", "baseobjspace.py call_function"),
+    // `argument.py Arguments.prepend`: `[w_firstarg] + self.arguments_w` is one
+    // list concatenation, and the length of `arguments_w` is fixed per call
+    // site. The item loop that spells it unrolls.
     // `call_function` specialised at `nargs == 1` (`len(args_w)`). RPython
     // specialises `*args_w` so that graph has no loop; pyre's two-word
     // `pin_roots` slice may inline as a two-iteration loop.

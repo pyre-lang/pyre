@@ -1579,8 +1579,7 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             // `space.call_function(w_type)` once and propagates that
             // failure (`pyopcode.py RAISE_VARARGS`). Materialising the
             // original carrier would run the constructor again. The Err
-            // carrier is the constructor's exception. `get(err_slot)` is
-            // the HEAD residual; the constructor's word is what
+            // carrier is the constructor's exception, and that word is what
             // materialise sees. Bootstrap (`w_type` null) never enters
             // this arm.
             let roots = pyre_object::gc_roots::push_roots();
@@ -1598,13 +1597,11 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             match pyerror_normalize_exception(err, pyre_object::PY_NULL) {
                 // `error.py OperationError.normalize_exception` leaves a wrapped `_w_value`.
                 Ok(w_value) => return materialized_w_value(w_value),
+                // Nothing collects between the constructor's return and the
+                // materialiser, which roots its own argument.
                 Err(error) => {
-                    // `shadowcolor.py _gc_save_root`: overwrite the existing
-                    // slot with the constructor's exception, then the HEAD
-                    // `get` residual materialises that word.
-                    roots.set(err_slot, error.as_gc_ref());
                     return pyerror_to_exc_object_materialize(
-                        roots.get(err_slot) as *mut PyErrorObject
+                        error.as_gc_ref() as *mut PyErrorObject
                     );
                 }
             }
@@ -7213,6 +7210,46 @@ fn type_name_storage(w_obj: PyObjectRef) -> *mut pyre_object::unicodeobject::Uni
             None => pyre_object::unicodeobject::prebuilt_str_storage((*(*w_obj).ob_type).name),
         }
     }
+}
+
+/// `tp_name` of `w_type` as an rstr `STR`: the text of
+/// [`crate::baseobjspace::type_repr_qualified_name`]. Null when the allocation
+/// was refused, with MemoryError pending.
+pub(crate) fn type_qualified_name_storage(
+    w_type: PyObjectRef,
+) -> *mut pyre_object::unicodeobject::UnicodeValueStorage {
+    use pyre_object::unicodeobject::w_str_storage;
+    let name = unsafe { (*(w_type as *const pyre_object::typeobject::W_TypeObject)).name };
+    if !unsafe { crate::baseobjspace::type_owner_is_in_dict(w_type) } {
+        return name;
+    }
+    let Some(w_module) =
+        (unsafe { crate::baseobjspace::lookup_in_type_where(w_type, "__module__") })
+    else {
+        return name;
+    };
+    if !unsafe { pyre_object::is_str(w_module) }
+        || unsafe { pyre_object::w_str_get_wtf8(w_module) } == "builtins"
+    {
+        return name;
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_type, w_module]);
+    // `__qualname__` wraps its text on the first read, which can collect.
+    let w_qualname = unsafe { pyre_object::w_type_get_qualname_obj(roots.get(base)) };
+    if w_qualname.is_null() {
+        return std::ptr::null_mut();
+    }
+    let qualname = unsafe { w_str_storage(w_qualname) };
+    if qualname.is_null() {
+        return std::ptr::null_mut();
+    }
+    let dot = pyre_object::unicodeobject::prebuilt_str_storage(".");
+    pyre_object::lowlevel_string::ll_join_strs(&[
+        unsafe { w_str_storage(roots.get(base + 1)) } as PyObjectRef,
+        dot as PyObjectRef,
+        qualname as PyObjectRef,
+    ])
 }
 
 /// Owned copy of [`type_name_str`] for callers that format into a `String`.

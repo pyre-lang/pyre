@@ -140,9 +140,10 @@ pub fn raise_type_error(
 }
 
 /// `oefmt(space.w_TypeError, "... %T ...", w_obj)`: the deferred `OpErrFmt`,
-/// called through `majit_macros::split_valuefmt!`.
+/// called through `majit_macros::split_valuefmt!`. The operand is an object
+/// for `%T` and a `STR` for `%s`, as in [`crate::error::oefmt_one`].
 pub(crate) fn type_error_oefmt_single_t(
-    w_obj: PyObjectRef,
+    fmt_x0: pyre_object::gc_hook::GCREF,
     fmt_code: u8,
     xstring0: &'static str,
     xstring1: &'static str,
@@ -150,7 +151,7 @@ pub(crate) fn type_error_oefmt_single_t(
     crate::error::oefmt_one(
         crate::PyErrorKind::TypeError,
         w_type_error(),
-        w_obj as pyre_object::gc_hook::GCREF,
+        fmt_x0,
         fmt_code,
         xstring0,
         xstring1,
@@ -492,7 +493,8 @@ pub fn combine_starargs_wrapped(
                 Err(majit_macros::split_valuefmt!(
                     type_error_oefmt_single_t(),
                     "Value after * must be an iterable, not %T",
-                    pyre_object::gc_roots::shadow_stack_get(star_slot),
+                    pyre_object::gc_roots::shadow_stack_get(star_slot)
+                        as pyre_object::gc_hook::GCREF,
                 ))
             } else {
                 e.reload(&_roots, err_slot);
@@ -701,7 +703,8 @@ pub fn combine_starstarargs_wrapped(
                 return Err(majit_macros::split_valuefmt!(
                     type_error_oefmt_single_t(),
                     "Value after ** must be a mapping, not %T",
-                    pyre_object::gc_roots::shadow_stack_get(root_base),
+                    pyre_object::gc_roots::shadow_stack_get(root_base)
+                        as pyre_object::gc_hook::GCREF,
                 ));
             }
             Err(e) => return Err(e),
@@ -712,7 +715,8 @@ pub fn combine_starstarargs_wrapped(
                 return Err(majit_macros::split_valuefmt!(
                     type_error_oefmt_single_t(),
                     "Value after ** must be a mapping, not %T",
-                    pyre_object::gc_roots::shadow_stack_get(root_base),
+                    pyre_object::gc_roots::shadow_stack_get(root_base)
+                        as pyre_object::gc_hook::GCREF,
                 ));
             }
             Err(e) => return Err(e),

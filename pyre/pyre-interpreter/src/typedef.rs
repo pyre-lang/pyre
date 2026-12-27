@@ -26232,7 +26232,6 @@ fn object_descr_new_from(
     positional: &[PyObjectRef],
     has_keywords: bool,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let w_object = w_object();
     let Some(&w_type_arg) = positional.first() else {
         return Err(crate::PyError::type_error(
             "object.__new__(): not enough arguments".to_string(),
@@ -26241,7 +26240,7 @@ fn object_descr_new_from(
     let mut cls = w_type_arg;
     // Bootstrap: before `object` is installed the slot lookups below cannot
     // run, and no excess-args call reaches here that early.
-    if w_object.is_null() {
+    if w_object().is_null() {
         return Ok(if unsafe { is_type(cls) } {
             w_instance_new(cls)
         } else {
@@ -26270,7 +26269,7 @@ fn object_descr_new_from(
             };
             let obj_new = unsafe {
                 crate::baseobjspace::lookup_in_type(
-                    w_object,
+                    w_object(),
                     "__new__",
                 )
             };
@@ -26288,7 +26287,7 @@ fn object_descr_new_from(
             };
             let obj_init = unsafe {
                 crate::baseobjspace::lookup_in_type(
-                    w_object,
+                    w_object(),
                     "__init__",
                 )
             };
@@ -26302,7 +26301,7 @@ fn object_descr_new_from(
         if unsafe { pyre_object::w_type_is_abstract(cls) } {
             return Err(abstract_instantiation_error(cls));
         }
-        check_user_subclass(w_object, cls)
+        check_user_subclass(w_object(), cls)
     })?;
     // `allocate_instance` → `user_setup` → `_mapdict_init_empty(w_subtype.terminator)`
     // (`mapdict.py`). The type already owns its terminator from

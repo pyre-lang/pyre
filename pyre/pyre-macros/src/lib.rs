@@ -2140,12 +2140,12 @@ fn type_is_int_array(ty: &Type) -> bool {
         .is_some_and(|s| s.ident == "IntArray")
 }
 
-/// Last path segment is `ItemsBlock` or `FixedObjectArray` under a `*mut`
-/// (`*mut ItemsBlock`, `*mut FixedObjectArray`, …). RPython treats
-/// `Ptr(GcArray(OBJECTPTR))` as a GC pointer field; the layout generator
+/// Last path segment is `ItemsBlock`, `FixedObjectArray` or `BytesBlock` under
+/// a `*mut` (`*mut ItemsBlock`, `*mut FixedObjectArray`, …). RPython treats
+/// `Ptr(GcArray(OBJECTPTR))` and `Ptr(STR)` as GC pointer fields; the layout generator
 /// emits `offset_of!(Struct, field)`. Skip the mapdict field `storage`
 /// (unboxed words must not be traced as refs).
-fn type_is_items_block_ptr(ty: &Type) -> bool {
+fn type_is_gc_block_ptr(ty: &Type) -> bool {
     let ty = unwrap_type_group(ty);
     let Type::Ptr(p) = ty else {
         return false;
@@ -2157,10 +2157,9 @@ fn type_is_items_block_ptr(ty: &Type) -> bool {
     let Type::Path(path) = elem else {
         return false;
     };
-    path.path
-        .segments
-        .last()
-        .is_some_and(|s| s.ident == "ItemsBlock" || s.ident == "FixedObjectArray")
+    path.path.segments.last().is_some_and(|s| {
+        s.ident == "ItemsBlock" || s.ident == "FixedObjectArray" || s.ident == "BytesBlock"
+    })
 }
 
 fn path_is_ident(p: &syn::Path, name: &str) -> bool {
@@ -2788,7 +2787,7 @@ fn expand_pyre_class(
         } else if type_is_int_array(&f.ty) {
             int_array_field_idents.push(ident.clone());
             ptr_offsets_inits.push(quote! { ::std::mem::offset_of!(#st_name, #ident.block) });
-        } else if ident != "storage" && type_is_items_block_ptr(&f.ty) {
+        } else if ident != "storage" && type_is_gc_block_ptr(&f.ty) {
             ptr_offsets_inits.push(quote! { ::std::mem::offset_of!(#st_name, #ident) });
         }
     }

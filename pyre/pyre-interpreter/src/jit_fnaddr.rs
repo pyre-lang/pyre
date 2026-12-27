@@ -4429,6 +4429,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::pin_roots",
         pyre_object::gc_roots::pin_roots_jit_abi,
     );
+    cpa2!(
+        &mut entries,
+        "pyre_object::gc_roots::roots_moved",
+        "pyre_object::roots_moved",
+        pyre_object::gc_roots::roots_moved_jit_abi,
+    );
     // `Vec<PyObjectRef>::deref` / `as_slice` produce `&[PyObjectRef]`. The
     // vec word is its header address; the slice word is one object array.
     cpa1!(
