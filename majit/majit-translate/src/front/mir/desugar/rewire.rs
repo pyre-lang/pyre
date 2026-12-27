@@ -742,6 +742,7 @@ fn ctor_plain_field_desc(
         owner_typeptr_hint: false,
         host_index: None,
         scalar_word: None,
+        declared_fn_ptr: false,
     }
 }
 
@@ -4075,6 +4076,7 @@ pub(in crate::front::mir) fn emit_enum_disc_read(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty: ValueType::Int,
             pure: true,
@@ -4109,6 +4111,7 @@ pub(in crate::front::mir) fn emit_payload_read(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty: ty.clone(),
             pure: true,
@@ -4150,6 +4153,7 @@ pub(in crate::front::mir) fn emit_payload_addr(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty,
             pure: true,
@@ -4346,6 +4350,7 @@ pub(in crate::front::mir) fn push_enum_field_read(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty: ty.clone(),
             pure: true,

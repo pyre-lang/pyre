@@ -3813,7 +3813,10 @@ mod tests {
         let gc_struct_ids = mir::harvest_declared_gc_facts(&llbc).gc_struct_ids();
         let declarations = FuncObjDeclarations::default();
         let mut provider = GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
+            crate::HostStaticAddrs {
+                error_carrier: crate::generated::INTERPRETER_ERROR_CARRIER,
+                ..Default::default()
+            },
             &[],
             HashMap::new(),
             declarations.clone(),

@@ -525,6 +525,17 @@ macro_rules! py_module {
         $(, extra_init: |$ns:ident| $body:block)?
         $(,)?
     ) => {
+        // inline_functions: `#[pyre_function]` typed defs whose name +
+        // arity are derived from the signature.  Replaces the
+        // separate `#[pyre_function] fn X` + `"X" / N = X` pair.
+        // Emitted at the invoking file's module scope — PyPy's interp2app
+        // functions are module-level globals, and the generated `__run_*`
+        // FunDecl must be nameable for the fnaddr census.
+        $($(
+            #[$crate::pyre_function]
+            fn $ifn_name ( $($ifn_args)* ) $(-> $ifn_ret)? $ifn_body
+        )*)?
+
         pub fn init(
             ns: ::pyre_object::PyObjectRef,
         ) -> ::std::result::Result<(), $crate::PyError> {
@@ -598,35 +609,28 @@ macro_rules! py_module {
                     ))?;
                 }
             )*)?
-            // inline_functions: `#[pyre_function]` typed defs whose name +
-            // arity are derived from the signature.  Replaces the
-            // separate `#[pyre_function] fn X` + `"X" / N = X` pair.
             $($(
-                {
-                    #[$crate::pyre_function]
-                    fn $ifn_name ( $($ifn_args)* ) $(-> $ifn_ret)? $ifn_body
-                    $crate::__pyre_put_new!(
-                        ns_slot,
-                        stringify!($ifn_name),
-                        $crate::gateway::with_module(
-                            $name,
-                            ::paste::paste! { [<$ifn_name _pyre_apply_kwonly_defaults>] }(
-                                $crate::gateway::function_set_null_positional_defaults(
-                                    $crate::gateway::function_set_text_signature(
-                                        $crate::make_module_builtin_function_with_arity_and_maybe_sig(
-                                            stringify!($ifn_name),
-                                            $ifn_name,
-                                            ::paste::paste! { [<$ifn_name _pyre_arity>]() },
-                                            ::paste::paste! { [<$ifn_name _pyre_sig>]() },
-                                        ),
-                                        ::paste::paste! { [<$ifn_name _pyre_text_sig>]() },
+                $crate::__pyre_put_new!(
+                    ns_slot,
+                    stringify!($ifn_name),
+                    $crate::gateway::with_module(
+                        $name,
+                        ::paste::paste! { [<$ifn_name _pyre_apply_kwonly_defaults>] }(
+                            $crate::gateway::function_set_null_positional_defaults(
+                                $crate::gateway::function_set_text_signature(
+                                    $crate::make_module_builtin_function_with_arity_and_maybe_sig(
+                                        stringify!($ifn_name),
+                                        $ifn_name,
+                                        ::paste::paste! { [<$ifn_name _pyre_arity>]() },
+                                        ::paste::paste! { [<$ifn_name _pyre_sig>]() },
                                     ),
-                                    ::paste::paste! { [<$ifn_name _pyre_ndef>]() },
+                                    ::paste::paste! { [<$ifn_name _pyre_text_sig>]() },
                                 ),
+                                ::paste::paste! { [<$ifn_name _pyre_ndef>]() },
                             ),
-                        )
-                    );
-                }
+                        ),
+                    )
+                );
             )*)?
             $($(
                 $crate::__pyre_put_new!(
