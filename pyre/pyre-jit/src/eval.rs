@@ -7020,44 +7020,6 @@ novable_portal_mainjitcode_loader!(
 
 fn build_jit_driver_pair() -> JitDriverPair {
     crate::call_jit::publish_pyre_host_hooks();
-    // Addresses of the current-exception accessors the portal interpret
-    // records as frame-state reads and writes.
-    {
-        majit_metainterp::register_exception_trace_residual(
-            majit_metainterp::ExceptionTraceResidual {
-                load_global_fnaddrs: Vec::new(),
-                emit_load_global_exc:
-                    pyre_jit_trace::helpers::portal_try_fold_load_global_exc_class,
-                get_current_exception_fnaddrs: {
-                    let mut addrs: Vec<i64> = pyre_interpreter::jit_trace_fnaddrs()
-                        .into_iter()
-                        .filter_map(|(name, addr)| {
-                            name.contains("get_current_exception").then_some(addr)
-                        })
-                        .collect();
-                    addrs.push(pyre_interpreter::eval::get_current_exception as *const () as i64);
-                    addrs.push(crate::call_jit::bh_get_current_exception as *const () as i64);
-                    addrs
-                },
-                set_current_exception_fnaddrs: {
-                    let mut addrs: Vec<i64> = pyre_interpreter::jit_trace_fnaddrs()
-                        .into_iter()
-                        .filter_map(|(name, addr)| {
-                            name.contains("set_current_exception").then_some(addr)
-                        })
-                        .collect();
-                    addrs.push(pyre_interpreter::eval::set_current_exception as *const () as i64);
-                    addrs.push(crate::call_jit::bh_set_current_exception as *const () as i64);
-                    addrs
-                },
-                emit_get_current_exception:
-                    pyre_jit_trace::helpers::portal_emit_get_current_exception,
-                emit_set_current_exception:
-                    pyre_jit_trace::helpers::portal_emit_set_current_exception,
-                current_ec_ptr: || pyre_interpreter::call::getexecutioncontext() as i64,
-            },
-        );
-    }
     // `warmspot.py` `WarmRunnerDesc.make_virtualizable_infos` builds this
     // before the entry function and `finish_setup`.
     let info = build_pyframe_virtualizable_info();
@@ -7449,10 +7411,9 @@ fn build_jit_driver_pair() -> JitDriverPair {
                 .ensure_oopspec_callinfo(oopspec, descr, func, name);
         }
     }
-    // Codewriter rows (`jtransform.py _handle_oopspec_call` →
-    // `callinfocollection.add`). The seeded `OS_STR_CONCAT` and `OS_STREQ_*`
-    // rows stay: `ensure_oopspec_callinfo` does not replace an existing row.
-    install_build_callinfo_rows(d.meta_interp_mut());
+    // The codewriter's own rows are added before the first trace
+    // (`install_build_time_liveness_before_trace`): their calldescrs need the
+    // decoded descr table, which a process that never traces does not pay for.
     // rlib/jit.py set_user_param — the translation-time `--jit STR`
     // option's analog. `PYRE_JIT="vec_all=1"` opts vectorization in the
     // PyPy way (parameter; the defaults stay off). `PYRE_JIT=0` keeps its
@@ -7496,38 +7457,6 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // SAFETY: `d` was built here and no reference to its attempt was kept.
     unsafe { d.release_thread_attempts() };
     (d, info)
-}
-
-fn install_build_callinfo_rows<M: Clone>(meta: &mut majit_metainterp::MetaInterp<M>) {
-    let bindings = pyre_interpreter::jit_trace_fnaddrs();
-    for row in pyre_jit_trace::jitcode_runtime::callinfo_rows() {
-        let mut owned_path = None;
-        if let Some(path) = pyre_jit_trace::runtime_fnaddr_patch::symbolic_fnaddr_path(row.func) {
-            owned_path = Some(vec![(row.func, path.to_string())]);
-        }
-        let paths: &[(i64, String)] = owned_path.as_deref().unwrap_or(&[]);
-        let symbolic = majit_metainterp::jitcode::EmbeddedJitCodeTable::rebound_symbolic_fnaddr(
-            row.func, paths, &bindings,
-        );
-        let func = if symbolic != row.func {
-            symbolic
-        } else {
-            pyre_jit_trace::jitcode_runtime::rebind_build_fnaddr(row.func)
-        };
-        let descr = pyre_jit_trace::jitcode_runtime::descr_ref_at(row.descr_index as usize)
-            .unwrap_or_else(|| {
-                panic!(
-                    "callinfo descr index {} is outside Assembler.descrs",
-                    row.descr_index
-                )
-            });
-        meta.ensure_oopspec_callinfo(
-            row.oopspecindex,
-            descr,
-            func as u64,
-            &format!("{:?}", row.oopspecindex),
-        );
-    }
 }
 
 /// After `write_from_resume_data_partial` copies every
@@ -11391,12 +11320,12 @@ fn tuple_hash_function_entry_jit(
 
 /// Root the GC references among the jump arguments. [`refresh_close_live`]
 /// reads them back in the same order.
-fn publish_close_live(
-    close_live: &Option<Vec<majit_ir::Value>>,
+pub(crate) fn publish_close_live(
+    close_live: &[majit_ir::Value],
     roots: &gc_roots::RootScope,
 ) -> usize {
     let live_base = gc_roots::shadow_stack_len();
-    for value in close_live.iter().flatten() {
+    for value in close_live {
         if let majit_ir::Value::Ref(r) = *value {
             if r != majit_ir::GcRef::NO_CONCRETE {
                 let _ = roots.publish(&[r.0 as pyre_object::PyObjectRef]);
@@ -11407,16 +11336,13 @@ fn publish_close_live(
     live_base
 }
 
-fn refresh_close_live(
-    close_live: &mut Option<Vec<majit_ir::Value>>,
+pub(crate) fn refresh_close_live(
+    close_live: &mut [majit_ir::Value],
     roots: &gc_roots::RootScope,
     live_base: usize,
 ) {
-    let Some(live) = close_live.as_mut() else {
-        return;
-    };
     let mut k = 0usize;
-    for value in live.iter_mut() {
+    for value in close_live {
         if let majit_ir::Value::Ref(r) = *value {
             if r != majit_ir::GcRef::NO_CONCRETE {
                 *value = majit_ir::Value::Ref(majit_ir::GcRef(roots.get(live_base + k) as usize));
@@ -11682,9 +11608,13 @@ fn drive_tuple_hash_trace(
             // Jump-arg concretes stay rooted across `compile_loop`, which
             // can collect; re-read after it (`pyjitpl.py compile_loop`
             // reads `live_arg_boxes` after the compile).
-            let live_base = publish_close_live(&close_live, &roots);
+            let live_base = publish_close_live(close_live.as_deref().unwrap_or_default(), &roots);
             let outcome = meta.compile_loop(&jump_boxes);
-            refresh_close_live(&mut close_live, &roots, live_base);
+            refresh_close_live(
+                close_live.as_deref_mut().unwrap_or_default(),
+                &roots,
+                live_base,
+            );
             if majit_metainterp::majit_log_enabled() {
                 eprintln!("[tuple.hash] compile_loop outcome={outcome:?}");
             }
@@ -14667,15 +14597,23 @@ fn drive_sortkey_trace(
             // Jump-arg concretes stay rooted across `compile_loop`, which
             // can collect; re-read after it (`pyjitpl.py compile_loop`
             // reads `live_arg_boxes` after the compile).
-            let live_base = publish_close_live(&close_live, &roots);
+            let live_base = publish_close_live(close_live.as_deref().unwrap_or_default(), &roots);
             let outcome = meta.compile_loop(&jump_boxes);
-            refresh_close_live(&mut close_live, &roots, live_base);
+            refresh_close_live(
+                close_live.as_deref_mut().unwrap_or_default(),
+                &roots,
+                live_base,
+            );
             match outcome {
                 majit_metainterp::CompileOutcome::Compiled { .. } => {
                     if close_live.is_some() {
                         drop(tracing_session);
                         drop(driver);
-                        refresh_close_live(&mut close_live, &roots, live_base);
+                        refresh_close_live(
+                            close_live.as_deref_mut().unwrap_or_default(),
+                            &roots,
+                            live_base,
+                        );
                         if let Some(live) = close_live {
                             return sortkey_after_compiled(green_key, live);
                         }
@@ -14716,13 +14654,21 @@ fn drive_sortkey_trace(
                     // `live_arg_boxes` are the next merge reds; returning
                     // `KeepGoing` would wrap that slot again.
                     meta.abort_trace(false);
-                    refresh_close_live(&mut close_live, &roots, live_base);
+                    refresh_close_live(
+                        close_live.as_deref_mut().unwrap_or_default(),
+                        &roots,
+                        live_base,
+                    );
                     return sortkey_continue_from_close_live(close_live);
                 }
                 majit_metainterp::CompileOutcome::SwitchToBlackhole { reason } => {
                     meta.stage_abort_reason(reason);
                     meta.abort_trace(false);
-                    refresh_close_live(&mut close_live, &roots, live_base);
+                    refresh_close_live(
+                        close_live.as_deref_mut().unwrap_or_default(),
+                        &roots,
+                        live_base,
+                    );
                     return sortkey_continue_from_close_live(close_live);
                 }
             }
@@ -15114,6 +15060,7 @@ fn install_build_time_liveness_before_trace(
         // `CallInfoCollection.add` overwrites, so a codewriter row replaces a
         // walker seed for the same oopspec.
         pyre_jit_trace::jitcode_runtime::add_codewriter_callinfo_rows(meta);
+        register_exception_trace_residuals();
         // `intern_liveness` publishes onto the process-global lock. Capture
         // reads the clone of `staticdata` taken at trace start, so that field
         // has to be the same lock. The baked bytes above are its prefix.
@@ -15125,6 +15072,38 @@ fn install_build_time_liveness_before_trace(
         meta.install_blackhole_builder_constructor(
             pyre_jit_trace::jitcode_runtime::build_pyre_production_bh_builder,
         );
+    });
+}
+
+/// Addresses of the current-exception accessors the portal interpret records
+/// as frame-state reads and writes. Only a trace reads them, and collecting
+/// them builds the whole function-address table.
+fn register_exception_trace_residuals() {
+    let published = |accessor: &str| {
+        pyre_interpreter::jit_trace_fnaddr_rows()
+            .iter()
+            .filter(|(name, _)| name.contains(accessor))
+            .map(|&(_, addr)| addr)
+            .collect::<Vec<i64>>()
+    };
+    let mut get_current_exception_fnaddrs = published("get_current_exception");
+    get_current_exception_fnaddrs.extend([
+        pyre_interpreter::eval::get_current_exception as *const () as i64,
+        crate::call_jit::bh_get_current_exception as *const () as i64,
+    ]);
+    let mut set_current_exception_fnaddrs = published("set_current_exception");
+    set_current_exception_fnaddrs.extend([
+        pyre_interpreter::eval::set_current_exception as *const () as i64,
+        crate::call_jit::bh_set_current_exception as *const () as i64,
+    ]);
+    majit_metainterp::register_exception_trace_residual(majit_metainterp::ExceptionTraceResidual {
+        load_global_fnaddrs: Vec::new(),
+        emit_load_global_exc: pyre_jit_trace::helpers::portal_try_fold_load_global_exc_class,
+        get_current_exception_fnaddrs,
+        set_current_exception_fnaddrs,
+        emit_get_current_exception: pyre_jit_trace::helpers::portal_emit_get_current_exception,
+        emit_set_current_exception: pyre_jit_trace::helpers::portal_emit_set_current_exception,
+        current_ec_ptr: || pyre_interpreter::call::getexecutioncontext() as i64,
     });
 }
 
@@ -16839,6 +16818,12 @@ fn unpack_into_w_portal_runner(
 /// the vable depth `write_boxes` published. ContinueRunningNormally
 /// keeps `bhimpl_setfield_vable_i`.
 fn recover_dispatch_vsd_for_interpreter(frame: &mut PyFrame) {
+    // The recovery only lowers, and no depth it can recover is below the
+    // stack base. A fresh call enters at the base; do not compute the code
+    // object's loop headers and liveness for it.
+    if frame.valuestackdepth <= frame.stack_base() {
+        return;
+    }
     let pc = frame.next_instr();
     let code = frame.pycode as pyre_object::PyObjectRef;
     // Compiled loop tokens live at a loop header (`jump_absolute`

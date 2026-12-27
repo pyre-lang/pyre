@@ -8398,6 +8398,9 @@ mod tests {
         assert!(!nested_code_yields_inside_try(
             "def items():\n    yield 1\n"
         ));
+        // A generator expression's wrapper unwinds to the iterator below the
+        // body, not to an empty stack.
+        assert!(!nested_code_yields_inside_try("(x for x in ())\n"));
     }
 
     #[test]
@@ -8409,6 +8412,9 @@ mod tests {
         assert!(nested_code_yields_inside_try(
             "def items(cm):\n    with cm:\n        yield 1\n"
         ));
+
+        // `async for` puts its own END_ASYNC_FOR handler around the yield.
+        assert!(nested_code_yields_inside_try("(x async for x in ())\n"));
     }
 
     #[test]

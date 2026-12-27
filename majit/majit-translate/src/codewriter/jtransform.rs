@@ -19018,8 +19018,11 @@ impl<'a> Transformer<'a> {
     /// for each Constant (`optimize_block` renames the result of a folded
     /// `cast_int_to_ptr(PTRTYPE, 0)` to its Constant).
     ///
-    /// `None` when no actual is a Constant, or when the callee has no graph
-    /// with one formal per actual: a Constant is then the type marker of an
+    /// `None` when no actual is a Constant. A callee whose graph has one
+    /// formal per actual takes every Constant. So does a function that is
+    /// declared but has no graph (an external one), except for the class root
+    /// `call_args_with_rawrefcount_type_root` appends, a `ByteStr` without a
+    /// concretetype. A Constant of any other callee is the type marker of an
     /// intrinsic, not an argument.
     fn materialize_const_actuals(
         &self,
@@ -19031,17 +19034,28 @@ impl<'a> Transformer<'a> {
         let OpKind::Call { args, .. } = &mut call.kind else {
             return None;
         };
-        if !args.iter().any(|arg| matches!(arg, LinkArg::Const(_)))
-            || self
-                .callcontrol
-                .as_deref()?
-                .declared_arity_for_target(target)?
-                != args.len()
+        let arity = self
+            .callcontrol
+            .as_deref()?
+            .declared_arity_for_target(target);
+        let is_actual = |arg: &LinkArg| {
+            let LinkArg::Const(c) = arg else {
+                return false;
+            };
+            arity.is_some()
+                || c.concretetype.is_some()
+                || !matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_))
+        };
+        if arity.map_or(target.fun_decl_id().is_none(), |arity| arity != args.len())
+            || !args.iter().any(is_actual)
         {
             return None;
         }
         let mut consts = Vec::new();
         for arg in args {
+            if !is_actual(arg) {
+                continue;
+            }
             let LinkArg::Const(c) = arg else {
                 continue;
             };
@@ -20514,10 +20528,18 @@ impl<'a> Transformer<'a> {
                 crate::residual_shim::residual_instance_callpath(path, target.generic_rust_args())
             })
         });
+        let cell_words: Vec<bool> = args
+            .iter()
+            .filter(|arg| self.get_value_kind_var(arg) != 'v')
+            .map(crate::codewriter::jtransform_opname::is_mut_ref_cell_var)
+            .collect();
+        // `__dyn_call` takes the function pointer as its first argument: it is
+        // the name of no function, and its calls have as many FUNCs as callees.
         if let Some(cc) = self.callcontrol.as_mut()
             && let Some(path) = instantiated_path.clone()
+            && !crate::model::is_unknown_indirect_call_target(target)
         {
-            cc.note_residual_call_descr(path, descriptor.clone());
+            cc.note_residual_call_descr(path, descriptor.clone(), cell_words, graph_name);
         }
         // A generic residual instance has its own shim address; only the
         // uninstantiated target can be the published `CallFuncPtr::Target`.
@@ -33337,6 +33359,57 @@ mod tests {
             crate::front::mir::interpolant_is_rust_heap_string(&graph, &dest),
             "stamped dest is the rust-heap String interpolant"
         );
+    }
+
+    /// `__dyn_call` names no function: its first argument is the function
+    /// pointer, so two calls may pass a different number of arguments
+    /// (`getcalldescr` reads FUNC from `op.args[0]` of each call).
+    #[test]
+    fn dyn_calls_with_different_arity_are_not_one_function() {
+        use crate::call::CallDescriptor;
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let target = CallTarget::function_path([crate::model::UNKNOWN_INDIRECT_CALL]);
+        let config = GraphTransformConfig::default();
+        let mut cc = crate::call::CallControl::new();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        for arity in [1, 2] {
+            let mut graph = FunctionGraph::new("caller");
+            let args: Vec<_> = (0..arity)
+                .map(|_| graph.alloc_value_var_with_type(ConcreteType::Signed))
+                .collect();
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(args.clone()),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+            let op = graph
+                .block(graph.startblock)
+                .operations
+                .last()
+                .cloned()
+                .expect("the Call op");
+            let descriptor = CallDescriptor::from_signature(
+                &vec![Type::Int; arity],
+                Type::Void,
+                EffectInfo::default(),
+            );
+            let _ = transformer.handle_residual_call(
+                &mut graph,
+                &op,
+                &target,
+                descriptor,
+                &args,
+                &ValueType::Void,
+                "caller",
+            );
+        }
+        assert!(cc.residual_shim_targets(&[]).is_empty());
     }
 
     /// Declared `&str` dest is `Ptr(STR)` (`rstr.py` `StringRepr`).

@@ -58,6 +58,11 @@ pub struct ResidualShimTarget {
     /// argument, filled from the TypeDecl at catalog time.
     #[serde(default)]
     pub(crate) nullable_str_enum_args: Vec<Option<crate::front::mir::NullableStrEnum>>,
+    /// Per argument word: the word is the `MutRef<T>` cell of an exclusive
+    /// borrow, not the reference in it. The callers' ABI, which the Rust
+    /// declaration does not state. Empty means no cell.
+    #[serde(default)]
+    pub cell_words: Vec<bool>,
 }
 
 /// Counts printed by the consuming build script.
@@ -627,6 +632,7 @@ pub(crate) fn collect_residual_shim_targets(
             generic_rust_args,
             impl_callable: entry.impl_callable,
             nullable_str_enum_args: entry.nullable_str_enum_args.clone(),
+            cell_words: Vec::new(),
         });
     }
     targets.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1719,6 +1725,7 @@ fn shim_ret_abi(result_type: char) -> &'static str {
 
 fn shim_body(target: &ResidualShimTarget) -> String {
     let mut lines = String::new();
+    let mut copy_outs = String::new();
     let mut args = Vec::new();
     let classes: Vec<char> = target.arg_classes.chars().filter(|c| *c != 'v').collect();
     let mut word_i = 0usize;
@@ -1743,8 +1750,25 @@ fn shim_body(target: &ResidualShimTarget) -> String {
             // Residual word is the instance GCREF (`error.py OperationError`
             // `self`). Rebuild a stack handle the same way
             // `emit_helper_call_target_fn` does, then pass a reference to it.
-            let word = format!("__a{word_i}");
+            let is_cell = target.cell_words.get(word_i) == Some(&true);
+            let mut word = format!("__a{word_i}");
             word_i += 1;
+            if is_cell {
+                // `MutRef<T>` is a GC cell whose only field is the reference.
+                // The callee may collect, so the cell is rooted and the
+                // reference is copied in here and copied out after the call.
+                // The field is one target word (`StructLayout::mut_ref_cell`).
+                lines.push_str(&format!(
+                    "    let __c{i} = ::majit_gc::shadow_stack::ShadowRoot::new(::majit_ir::GcRef({word} as usize));\n"
+                ));
+                word = format!("*({word} as usize as *const usize) as i64");
+                if mutable {
+                    copy_outs.push_str(&format!(
+                        "    ::majit_gc::gc_write_barrier(__c{i}.get());\n    \
+                         unsafe {{ *(__c{i}.get().0 as *mut usize) = ::majit_ir::helper_fnaddr::residual_value_to_word(__p{i}) as usize }};\n"
+                    ));
+                }
+            }
             let bind = if mutable { "let mut" } else { "let" };
             lines.push_str(&format!(
                 "    {bind} __p{i} = unsafe {{ ::majit_ir::helper_fnaddr::residual_word_to_value::<{elem}>({word}) }};\n"
@@ -1778,9 +1802,15 @@ fn shim_body(target: &ResidualShimTarget) -> String {
         format!("{}({call_args})", target.rust_path)
     };
     if target.result_type == 'v' && !target.result_is_exc {
-        lines.push_str(&format!("    {invoke};\n"));
+        lines.push_str(&format!("    {invoke};\n{copy_outs}"));
         return lines;
     }
+    let invoke = if copy_outs.is_empty() {
+        invoke
+    } else {
+        lines.push_str(&format!("    let __called = {invoke};\n{copy_outs}"));
+        "__called".to_string()
+    };
     if target.result_is_exc {
         let packed = flatten_option_pointer_result(&invoke, &target.ret_rust_type);
         match target.result_type {
@@ -2454,6 +2484,7 @@ mod tests {
             generic_rust_args: Vec::new(),
             impl_callable: true,
             nullable_str_enum_args: Vec::new(),
+            cell_words: Vec::new(),
         }
     }
 
@@ -2749,6 +2780,49 @@ mod tests {
         );
     }
 
+    /// The word is the `MutRef<PyError>` cell when the call passes the cell:
+    /// the shim reads the reference out of it and stores the final one back.
+    #[test]
+    fn generate_copies_an_error_handle_through_its_borrow_cell() {
+        let mut target = sample_target();
+        target.path = "owner::normalize".into();
+        target.rust_path = "owner::normalize".into();
+        target.arg_classes = "ir".into();
+        target.arg_rust_types = vec!["i64".into(), "&mut pyre_interpreter::error::PyError".into()];
+        target.ret_rust_type = "()".into();
+        target.result_type = 'v';
+        target.result_is_exc = true;
+        target.cell_words = vec![false, true];
+        let src = generate_residual_shim_source(&[&target]);
+        let find = |needle: &str| {
+            src.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {src}"))
+        };
+        let root = find(
+            "let __c1 = ::majit_gc::shadow_stack::ShadowRoot::new(::majit_ir::GcRef(__a1 as usize));",
+        );
+        let copy_in = find(
+            "let mut __p1 = unsafe { ::majit_ir::helper_fnaddr::residual_word_to_value::<pyre_interpreter::error::PyError>(*(__a1 as usize as *const usize) as i64) };",
+        );
+        let call = find("let __called = owner::normalize(__p0, &mut __p1);");
+        let barrier = find("::majit_gc::gc_write_barrier(__c1.get());");
+        let copy_out = find(
+            "*(__c1.get().0 as *mut usize) = ::majit_ir::helper_fnaddr::residual_value_to_word(__p1) as usize",
+        );
+        let publish = find("residual_result_void(__called)");
+        let order = [root, copy_in, call, barrier, copy_out, publish];
+        assert!(order.is_sorted(), "{order:?}: {src}");
+
+        // The reference itself when the call passes that.
+        target.cell_words = vec![false, false];
+        let src = generate_residual_shim_source(&[&target]);
+        assert!(!src.contains("ShadowRoot"), "{src}");
+        assert!(
+            src.contains("residual_word_to_value::<pyre_interpreter::error::PyError>(__a1)"),
+            "{src}"
+        );
+    }
+
     #[test]
     fn generate_emits_extern_c_shim_and_table() {
         let target = sample_target();
@@ -2930,6 +3004,7 @@ mod tests {
             generic_rust_args: Vec::new(),
             impl_callable: true,
             nullable_str_enum_args: Vec::new(),
+            cell_words: Vec::new(),
         };
         let src = generate_residual_shim_source(&[&target]);
         assert!(src.contains("from_raw_parts"));
@@ -3308,6 +3383,7 @@ mod tests {
             generic_rust_args: Vec::new(),
             impl_callable: true,
             nullable_str_enum_args: Vec::new(),
+            cell_words: Vec::new(),
         };
         let nameability = Nameability {
             reachable_crates: BTreeSet::from(["pyre_interpreter".into()]),
@@ -3380,6 +3456,7 @@ mod tests {
             generic_rust_args: Vec::new(),
             impl_callable: true,
             nullable_str_enum_args: Vec::new(),
+            cell_words: Vec::new(),
         };
         let src = generate_residual_shim_source(&[&target]);
         assert!(src.contains("object_gcarray_slice"));

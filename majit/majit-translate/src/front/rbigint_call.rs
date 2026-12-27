@@ -62,6 +62,20 @@ pub(crate) fn constructor_residual_path(
     Some(path)
 }
 
+/// `rbigint._fromfloat_finite` is `@jit.elidable` and takes one float. The
+/// caller proves the `f64` argument and the exact local `RBigInt` result.
+pub(crate) fn fromfloat_finite_residual_path(segments: &[String]) -> Option<Vec<String>> {
+    if !segments.ends_with(&["rbigint", "RBigInt", "_fromfloat_finite"].map(str::to_string)) {
+        return None;
+    }
+    let mut path: Vec<String> = RESIDUAL_MODULE
+        .iter()
+        .map(|part| part.to_string())
+        .collect();
+    path.push("jit_bigint_fromfloat_finite".to_string());
+    Some(path)
+}
+
 /// Translate Rust's shallow handle clone to a fresh one-GC-reference payload.
 ///
 /// The caller proves both the receiver and destination are the exact local
@@ -713,6 +727,25 @@ mod tests {
                 "jit_bigint_from_u64"
             ]))
         );
+    }
+
+    #[test]
+    fn maps_only_the_finite_float_constructor() {
+        assert_eq!(
+            fromfloat_finite_residual_path(&segs(&["rbigint", "RBigInt", "_fromfloat_finite"])),
+            Some(segs(&[
+                crate::runtime_names::crates::OBJECT,
+                "longobject",
+                "jit_bigint_fromfloat_finite"
+            ]))
+        );
+        // `fromfloat` raises OverflowError / ValueError; its `Result` stays.
+        for path in [
+            ["rbigint", "RBigInt", "fromfloat"],
+            ["other", "RBigInt", "_fromfloat_finite"],
+        ] {
+            assert!(fromfloat_finite_residual_path(&segs(&path)).is_none());
+        }
     }
 
     #[test]

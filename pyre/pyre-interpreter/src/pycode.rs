@@ -444,16 +444,28 @@ pub fn lookup_exceptiontable(table: &[u8], instr_offset: u32) -> Option<(u32, u3
     best
 }
 
+/// Whether the handler at byte offset `target` is the one `codegen.py`
+/// `wrap_in_stopiteration_handler` puts around every generator body.
+///
+/// The handler's first instruction names it. The entry's unwind depth does
+/// not: a function body is entered with an empty stack, while a generator
+/// expression keeps the iterator `GET_ITER` pushed below the whole body.
+pub fn handler_converts_stopiteration(code: &crate::CodeObject, target: u32) -> bool {
+    let Some(unit) = code.instructions.get(target as usize / 2) else {
+        return false;
+    };
+    matches!(unit.op, crate::bytecode::Instruction::CallIntrinsic1 { .. })
+        && u8::from(unit.arg) == crate::bytecode::IntrinsicFunction1::StopIterationError as u8
+}
+
 /// PyPy `astcompiler/codegen.py:2825-2826` / `generator.py:24-27`:
 /// compute the `CO_YIELD_INSIDE_TRY` property once while constructing the
 /// interpreter-level code object.
 ///
-/// Python 3.14 wraps every generator body in a depth-zero, `lasti` exception
-/// entry which only converts an escaping `StopIteration`; that synthetic
-/// entry must not make every generator finalizable. Entries emitted for an
-/// actual `try` around a yield either omit `lasti` at depth zero (`try`) or
-/// carry a non-zero unwind depth (`with`). `lookup_exceptiontable` selects the
-/// innermost entry, matching the compiler's `has_yield_inside_try` question.
+/// Python 3.14 wraps every generator body in an exception entry which only
+/// converts an escaping `StopIteration`; that synthetic entry must not make
+/// every generator finalizable. `lookup_exceptiontable` selects the innermost
+/// entry, matching the compiler's `has_yield_inside_try` question.
 fn code_yields_inside_try(code: &crate::CodeObject) -> bool {
     let mut index = 0;
     while index < code.instructions.len() {
@@ -462,9 +474,9 @@ fn code_yields_inside_try(code: &crate::CodeObject) -> bool {
             crate::bytecode::Instruction::YieldValue { .. }
         ) {
             let offset = (index * 2) as u32;
-            if let Some((_target, depth, lasti)) =
+            if let Some((target, _depth, _lasti)) =
                 lookup_exceptiontable(&code.exceptiontable, offset)
-                && (depth != 0 || !lasti)
+                && !handler_converts_stopiteration(code, target)
             {
                 return true;
             }
