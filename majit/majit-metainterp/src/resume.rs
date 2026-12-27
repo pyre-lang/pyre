@@ -1360,11 +1360,13 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             // FieldDescrInfo.index (stable_field_index of the same
             // offset/size/field_type); keying the vec by that hash makes
             // a later find return the first fieldnum for every duplicate.
-            let fields = fielddescrs
+            // resume.py AbstractVirtualStructInfo.debug_prints:
+            // assert len(self.fielddescrs) == len(self.fieldnums)
+            assert_eq!(fielddescrs.len(), fieldnums.len(), "VirtualInfo fieldnums");
+            let fields = fieldnums
                 .iter()
-                .zip(fieldnums.iter())
                 .enumerate()
-                .map(|(i, (_, &tagged))| (i as u32, rd_virtual_field_source(tagged)))
+                .map(|(i, &tagged)| (i as u32, rd_virtual_field_source(tagged)))
                 .collect();
             VirtualInfo::VirtualObj {
                 descr: descr.clone(),
@@ -1382,11 +1384,13 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             fieldnums,
             descr_size,
         } => {
-            let fields = fielddescrs
+            // resume.py AbstractVirtualStructInfo.debug_prints:
+            // assert len(self.fielddescrs) == len(self.fieldnums)
+            assert_eq!(fielddescrs.len(), fieldnums.len(), "VStructInfo fieldnums");
+            let fields = fieldnums
                 .iter()
-                .zip(fieldnums.iter())
                 .enumerate()
-                .map(|(i, (_, &tagged))| (i as u32, rd_virtual_field_source(tagged)))
+                .map(|(i, &tagged)| (i as u32, rd_virtual_field_source(tagged)))
                 .collect();
             VirtualInfo::VStruct {
                 typedescr: typedescr.clone(),
@@ -1434,21 +1438,24 @@ pub fn virtual_info_from_rd(rd: &majit_ir::RdVirtualInfo) -> VirtualInfo {
             ..
         } => {
             // resume.py: VArrayStructInfo(arraydescr, size, fielddescrs)
-            // fieldnums is flat: size * len(fielddescrs) entries
-            let num_fields = rd_fielddescrs.len().max(1);
-            let mut element_fields = Vec::with_capacity(*size);
-            for chunk in fieldnums.chunks(num_fields) {
-                // resume.py:754: for j in range(len(self.fielddescrs)):
-                let elem: Vec<(u32, VirtualFieldSource)> = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &tagged)| (j as u32, rd_virtual_field_source(tagged)))
-                    .collect();
-                element_fields.push(elem);
-            }
-            while element_fields.len() < *size {
-                element_fields.push(vec![]);
-            }
+            // VArrayStructInfo.allocate reads self.fieldnums[p] for p in
+            // range(self.size * len(self.fielddescrs)).
+            let num_fields = rd_fielddescrs.len();
+            assert_eq!(
+                fieldnums.len(),
+                *size * num_fields,
+                "VArrayStructInfo fieldnums"
+            );
+            let element_fields: Vec<Vec<(u32, VirtualFieldSource)>> = (0..*size)
+                .map(|i| {
+                    // for j in range(len(self.fielddescrs)):
+                    fieldnums[i * num_fields..(i + 1) * num_fields]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &tagged)| (j as u32, rd_virtual_field_source(tagged)))
+                        .collect()
+                })
+                .collect();
             VirtualInfo::VArrayStruct {
                 arraydescr: arraydescr.clone(),
                 fielddescrs: rd_fielddescrs.clone(),
@@ -7234,20 +7241,6 @@ fn resume_setfield_kind(
     }
 }
 
-/// `AbstractVirtualStructInfo.setfields` is
-/// `self.fieldnums[i]` with `self.fielddescrs[i]`. Encode
-/// (`get_virtual_fields` / `parent_list_slot_in`) already lined those
-/// two snapshot lists up; rematching by `FieldDescrInfo.index` or the
-/// live parent list would re-cross a 1:1 zip when two leaves share a
-/// hash. `VArrayStructInfo.allocate` already walks `fielddescrs[j]`
-/// with `element_fields[j]` the same way.
-fn virtual_struct_field_source(
-    fields: &[(u32, VirtualFieldSource)],
-    enumerate_i: usize,
-) -> Option<&VirtualFieldSource> {
-    fields.get(enumerate_i).map(|(_, src)| src)
-}
-
 /// `resume.py AbstractVirtualStructInfo.setfields(decoder, struct)`
 /// — iterate fielddescrs/fieldnums and call decoder.setfield per
 /// non-UNINITIALIZED entry.  pyre threads the spec-form `FieldDescrInfo`
@@ -7269,9 +7262,11 @@ fn abstract_virtual_struct_info_setfields(
     //     decoder.setfield(struct, self.fieldnums[i], self.fielddescrs[i])
     for (i, descr_info) in fielddescrs.iter().enumerate() {
         let live = live_field_descr_for_resume(parent, i, descr_info);
-        let Some(source) = virtual_struct_field_source(fields, i) else {
-            continue;
-        };
+        // `self.fieldnums[i]` with `self.fielddescrs[i]`: encode
+        // (`get_virtual_fields` / `parent_list_slot_in`) lined the two
+        // snapshot lists up; rematching by `FieldDescrInfo.index` would
+        // re-cross the 1:1 pairing when two leaves share a hash.
+        let (_, source) = &fields[i];
         // resume.py if not tagged_eq(num, UNINITIALIZED)
         if virtual_source_is_uninitialized(source) {
             continue;
@@ -7451,19 +7446,13 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 //               decoder.setinteriorfield(i, array, num, self.fielddescrs[j])
                 //           p += 1
                 for (i, fields) in element_fields.iter().enumerate() {
-                    debug_assert_eq!(
-                        fields.len(),
-                        fielddescrs.len(),
-                        "VArrayStruct element_fields[{i}] has {} fields but {} fielddescrs",
-                        fields.len(),
-                        fielddescrs.len()
-                    );
-                    for (j, (_, source)) in fields.iter().enumerate() {
+                    for (j, fielddescr) in fielddescrs.iter().enumerate() {
+                        let (_, source) = &fields[j];
                         if virtual_source_is_uninitialized(source) {
                             continue;
                         }
                         // resume.py: decoder.setinteriorfield(i, array, num, self.fielddescrs[j])
-                        decoder.setinteriorfield(i, index, source, &fielddescrs[j]);
+                        decoder.setinteriorfield(i, index, source, fielddescr);
                     }
                 }
                 decoder.virtuals_cache.get_ptr(index)
