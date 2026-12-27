@@ -148,6 +148,24 @@ pub fn mallocstr(length: usize) -> *mut crate::unicodeobject::Utf8Str {
     ptr as *mut crate::unicodeobject::Utf8Str
 }
 
+static PREBUILT_EMPTY_STR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// `rstr.py` `BaseLLStringRepr.convert_const("")`: the hash is precomputed.
+fn alloc_prebuilt_empty_str() -> usize {
+    let p = crate::unicodeobject::alloc_utf8_payload(b"", false);
+    ll_strhash(p);
+    p as usize
+}
+
+/// `rstr.py` `emptystrfun` (`@specialize.memo()`): the one prebuilt
+/// `string_repr.convert_const("")`. The body reads the static, which the
+/// translator resolves to the registered prebuilt address, so a traced call
+/// is that constant.
+#[inline]
+pub fn emptystrfun() -> *mut crate::unicodeobject::Utf8Str {
+    *PREBUILT_EMPTY_STR.get_or_init(alloc_prebuilt_empty_str) as *mut crate::unicodeobject::Utf8Str
+}
+
 /// `rstr.py _new_copy_contents_fun.copy_raw_to_string`: copy `length` bytes
 /// from the raw buffer `ptrsrc` (`rffi.CCHARP`) into the low-level string
 /// `dst` (`Ptr(STR)`) starting at char `dststart`. pyre-object has no typed
@@ -368,7 +386,7 @@ fn shrink_lowlevel_array(buf: i64, new_len: i64, base_size: usize, item_size: us
 /// Publish MemoryError and return a null STR, matching `mallocstr` /
 /// `ovfcheck` in `rstr.py LLHelpers.ll_strconcat` / `ll_str_mul` and
 /// `ll_str.py ll_int2dec`.
-fn raise_ll_memory_error() -> *mut crate::unicodeobject::Utf8Str {
+pub(crate) fn raise_ll_memory_error() -> *mut crate::unicodeobject::Utf8Str {
     crate::interp_exceptions::publish_memory_error();
     std::ptr::null_mut()
 }
@@ -445,10 +463,11 @@ pub fn ll_join_strs(
     if items.len() == 1 {
         return items[0];
     }
-    let mut itemslen: usize = 0;
+    let mut itemslen: isize = 0;
     for &item in items {
         let item_len = unsafe { crate::unicodeobject::utf8_payload_bytes(item) }.len();
-        let Some(total) = itemslen.checked_add(item_len) else {
+        // `ovfcheck(itemslen + len(item.chars))` on Signed words.
+        let Some(total) = itemslen.checked_add(item_len as isize) else {
             return raise_ll_memory_error();
         };
         itemslen = total;
@@ -461,7 +480,7 @@ pub fn ll_join_strs(
         roots.publish(&[item as crate::PyObjectRef]);
     }
     roots.normalize(base, items.len());
-    let result = mallocstr(itemslen);
+    let result = mallocstr(itemslen as usize);
     if result.is_null() {
         return raise_ll_memory_error();
     }
@@ -894,8 +913,8 @@ pub extern "C" fn jit_ll_str_mul(
 
 /// `rstr.py LLHelpers.ll_char_mul` — `@jit.elidable` on a `Char`.
 ///
-/// `times < 0` clamps to 0. A `mallocstr` the heap refuses answers null, and
-/// the caller raises MemoryError, as [`jit_ll_str_mul`] does.
+/// `times < 0` clamps to 0. A failed `mallocstr` raises MemoryError and
+/// returns null, as in [`jit_ll_str_mul`].
 #[majit_macros::elidable]
 pub extern "C" fn jit_ll_char_mul(ch: i64, mut times: i64) -> *mut crate::unicodeobject::Utf8Str {
     if times < 0 {
@@ -903,7 +922,7 @@ pub extern "C" fn jit_ll_char_mul(ch: i64, mut times: i64) -> *mut crate::unicod
     }
     let newstr = mallocstr(times as usize);
     if newstr.is_null() {
-        return std::ptr::null_mut();
+        return raise_ll_memory_error();
     }
     let mut j = 0;
     while j < times as usize {
@@ -935,18 +954,19 @@ pub fn _ll_stringslice(
     }
     let lgt = stop - start;
     debug_assert!(start >= 0);
+    // `start` can be greater than the length of the string. `<` rather than
+    // `<=` avoids another path for the JIT when `start == stop`.
+    if lgt < 0 {
+        return emptystrfun();
+    }
+    let lgt = lgt as usize;
     let roots = crate::gc_roots::push_roots();
     let s1_slot = roots.base();
     let _ = roots.pin_root(s1 as crate::PyObjectRef);
-    if lgt < 0 {
-        let empty = bh_alloc_lowlevel_string(0, LOWLEVEL_STR_BASE_SIZE, 1);
-        return empty as *mut crate::unicodeobject::Utf8Str;
-    }
-    let lgt = lgt as usize;
     // `s1.malloc(lgt)` is `mallocstr`; the copy below fills every char.
     let out = mallocstr(lgt);
     if out.is_null() {
-        return std::ptr::null_mut();
+        return raise_ll_memory_error();
     }
     let s1 = roots.get(s1_slot) as i64;
     unsafe {
@@ -1056,17 +1076,13 @@ pub extern "C" fn jit_ll_str_from_rust_string(
     s: *const String,
 ) -> *mut crate::unicodeobject::Utf8Str {
     if s.is_null() {
-        let out = bh_alloc_lowlevel_string(0, LOWLEVEL_STR_BASE_SIZE, 1);
-        if out == 0 {
-            return std::ptr::null_mut();
-        }
-        return out as *mut crate::unicodeobject::Utf8Str;
+        return emptystrfun();
     }
     let bytes = unsafe { (*s).as_bytes() };
     let n = bytes.len();
     let out = malloc_str_nofill(n);
     if out.is_null() {
-        return std::ptr::null_mut();
+        return raise_ll_memory_error();
     }
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -1104,9 +1120,6 @@ pub extern "C" fn jit_ll_str_from_owned_rust_string(
     unsafe {
         let _owned = std::ptr::read(s);
         majit_rlib::lltypesystem::rffi::raw_free(s as usize);
-    }
-    if out.is_null() {
-        return raise_ll_memory_error();
     }
     out
 }
@@ -1348,12 +1361,16 @@ mod tests {
         assert_ne!(cut, s1);
         assert_eq!(bh_lowlevel_string_len(cut as i64), 2);
         assert_eq!(bh_read_lowlevel_string(cut as i64, 1), vec![98, 99]);
+        // `start > stop` answers the one prebuilt empty string.
         let empty = _ll_stringslice(s1, 3, 1);
-        assert!(!empty.is_null());
+        assert_eq!(empty, emptystrfun());
+        assert_eq!(empty, _ll_stringslice(s1, 4, 0));
         assert_eq!(bh_lowlevel_string_len(empty as i64), 0);
+        // `convert_const` precomputes the hash.
+        assert_eq!(unsafe { (*empty).hash }, -1);
+        assert!(majit_gc::is_immortal_header_payload(empty as usize));
         bh_free_lowlevel_string(buf, LOWLEVEL_STR_BASE_SIZE, 1);
         bh_free_lowlevel_string(cut as i64, LOWLEVEL_STR_BASE_SIZE, 1);
-        bh_free_lowlevel_string(empty as i64, LOWLEVEL_STR_BASE_SIZE, 1);
     }
 
     #[test]
@@ -1523,6 +1540,27 @@ mod tests {
             "ll_str_mul overflow must not arm the eval-breaker MemoryError bit"
         );
         bh_free_lowlevel_string(three as i64, LOWLEVEL_STR_BASE_SIZE, 1);
+    }
+
+    /// `transform.py _ll_malloc_varsize_no_length`: a null allocation raises
+    /// MemoryError. `i64::MAX` chars has no valid layout, so nothing is
+    /// allocated.
+    #[test]
+    fn failed_mallocstr_raises_memory_error() {
+        let _hook_lock = crate::gc_hook::hook_test_guard();
+        crate::interp_exceptions::install_test_rpyexc();
+        let raised = |out: *mut crate::unicodeobject::Utf8Str| {
+            assert!(out.is_null());
+            assert_eq!(
+                crate::interp_exceptions::rpyexc_fetch(),
+                crate::interp_exceptions::memory_error_singleton()
+            );
+        };
+        let _ = crate::interp_exceptions::rpyexc_fetch();
+        raised(jit_ll_char_mul(b'a' as i64, i64::MAX));
+        let s1 = jit_ll_int2dec(100);
+        raised(_ll_stringslice(s1, 0, i64::MAX));
+        bh_free_lowlevel_string(s1 as i64, LOWLEVEL_STR_BASE_SIZE, 1);
     }
 
     #[test]

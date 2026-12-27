@@ -6996,7 +6996,7 @@ impl<'a> Lowering<'a> {
                     && !args[0]
                         .concretetype()
                         .as_ref()
-                        .is_some_and(lltype_is_ccharp)
+                        .is_some_and(lltype_is_raw_char_array_ptr)
                 {
                     if (first_arg_is_string_byte_view || self.var_is_str_repr(&args[0]))
                         && self.mir_target_is_const_eq_iter_position(target)

@@ -3286,6 +3286,10 @@ pub fn install_test_rpyexc() {
 /// its paired low-level carrier into `JIT_EXC_VALUE` / `BH_LAST_EXC_VALUE`.
 /// With no publisher, do nothing: the
 /// null return is the interpreter's carrier (`runtime_ops::obj_or_memory_error`).
+///
+/// `dont_look_inside`: the installed publisher has no extractable graph, as
+/// in [`rpyexc_raise`].
+#[majit_macros::dont_look_inside]
 pub fn publish_memory_error() {
     if let Some(publish) = RESIDUAL_EXC_PUBLISHER.get() {
         publish(memory_error_singleton() as i64);

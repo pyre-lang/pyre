@@ -67292,6 +67292,27 @@ fn window_fat_data_ccharp_is_stamped_without_a_cast() {
     });
 }
 
+/// `VOIDP` and `CONST_CCHARP` are not `CCHARP` (`rffi.py`): the coercion is
+/// one `rffi.cast` and the operand keeps its own type.
+#[test]
+fn other_raw_char_pointer_is_cast_to_ccharp() {
+    use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CONST_CCHARP, VOIDP};
+    for source in [&*VOIDP, &*CONST_CCHARP] {
+        with_mut_fixture_lowering(|lowering| {
+            let bb = lowering.graph.startblock;
+            let ptr = lowering
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            ptr.set_concretetype(Some(source.clone()));
+            let coerced = lowering.coerce_ccharp_in_block(bb, ptr.clone());
+            assert_ne!(coerced, ptr);
+            assert_eq!(ptr.concretetype().as_ref(), Some(source));
+            assert_eq!(coerced.concretetype().as_ref(), Some(&*CCHARP));
+            assert_eq!(ccharp_cast_leafs(&lowering.graph), ["cast"]);
+        });
+    }
+}
+
 /// GC-reference FatData (`fat_part_value_type` Ref unless
 /// `owner_declared_gc == Some(false)`). `coerce_ccharp_in_block` must
 /// not re-stamp; `var_is_gc_ref_value` emits one `rffi.cast` as

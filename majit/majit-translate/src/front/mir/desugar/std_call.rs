@@ -6614,7 +6614,11 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         list: Variable,
     ) -> Variable {
-        if list.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+        if list
+            .concretetype()
+            .as_ref()
+            .is_some_and(lltype_is_raw_char_array_ptr)
+        {
             // Already the items address (`rffi.py` `CCHARP`). A second
             // `nonmoving_raw_ptr_for_resizable_list` would annotate the
             // CCHARP as a list (`rgc.py` `_check_resizable_list_of_chars`).
@@ -6671,7 +6675,11 @@ impl<'a> Lowering<'a> {
         // `VEC_CAP_WORD`. A CCHARP items word is already that
         // window; pairing it again reads `{cap, ptr, len}` from the
         // payload.
-        if list.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+        if list
+            .concretetype()
+            .as_ref()
+            .is_some_and(lltype_is_raw_char_array_ptr)
+        {
             return Err(LowerError::Unsupported(
                 "emit_list_to_window: window data word without a length".to_string(),
             ));
@@ -7446,7 +7454,11 @@ impl<'a> Lowering<'a> {
         if let Some(len) = self.window_len_companion(&var) {
             return Ok((self.ensure_window_ccharp(mir_bb, var), len));
         }
-        if var.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+        if var
+            .concretetype()
+            .as_ref()
+            .is_some_and(lltype_is_raw_char_array_ptr)
+        {
             return Err(LowerError::Unsupported(
                 "owner_to_window: window data word without a length".to_string(),
             ));
