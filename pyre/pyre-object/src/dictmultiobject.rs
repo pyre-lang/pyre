@@ -6634,6 +6634,30 @@ pub unsafe fn w_dict_next_item(
     Some((slot, crate::gc_roots::shadow_stack_get(key_slot), value))
 }
 
+/// The key half of [`w_dict_next_item`], for a key iterator:
+/// `next_key_entry` (`dictmultiobject.py`) does not read the value.
+///
+/// # Safety
+/// `obj` must be a valid `W_DictObject` PyObjectRef.
+pub unsafe fn w_dict_next_key(obj: PyObjectRef, from: usize) -> Option<(usize, PyObjectRef)> {
+    lock_dict_refs!(_dict_guard, obj);
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
+    let strategy = w_dict_get_strategy(obj());
+    let slot = strategy.next_slot(obj(), from);
+    if slot < 0 {
+        return None;
+    }
+    let slot = slot as usize;
+    let key = w_dict_get_strategy(obj()).nth_key(obj(), slot);
+    if key.is_null() {
+        return None;
+    }
+    Some((slot, key))
+}
+
 /// The first live entry slot at or after `from`, for a walk that reads the
 /// entry through some other accessor — `_ll_dictnext`'s scan alone
 /// (`rordereddict.py`).
@@ -6675,6 +6699,29 @@ pub unsafe fn w_dict_prev_item(
     let _ = crate::gc_roots::pin_root(key);
     let value = w_dict_get_strategy(obj()).nth_value(obj(), slot);
     Some((slot, crate::gc_roots::shadow_stack_get(key_slot), value))
+}
+
+/// [`w_dict_next_key`] descending, for `reversed(d)`; `before` is exclusive.
+///
+/// # Safety
+/// `obj` must be a valid `W_DictObject` PyObjectRef.
+pub unsafe fn w_dict_prev_key(obj: PyObjectRef, before: usize) -> Option<(usize, PyObjectRef)> {
+    lock_dict_refs!(_dict_guard, obj);
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
+    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
+    let strategy = w_dict_get_strategy(obj());
+    let slot = strategy.prev_slot(obj(), before);
+    if slot < 0 {
+        return None;
+    }
+    let slot = slot as usize;
+    let key = w_dict_get_strategy(obj()).nth_key(obj(), slot);
+    if key.is_null() {
+        return None;
+    }
+    Some((slot, key))
 }
 
 /// Read only the value in slot `index`.

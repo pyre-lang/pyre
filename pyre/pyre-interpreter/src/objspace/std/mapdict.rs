@@ -6976,28 +6976,29 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
         // A value the read had to box is named by nothing the collector walks
         // until this `Vec` is handed on, and old-gen birth buys immobility rather
         // than survival, so the walk's own allocations can sweep one collected
-        // earlier. Pin each value at its read and copy the run back once the walk
-        // is over; the names are immortal interned constants.
-        let values_base = pyre_object::gc_roots::shadow_stack_len();
+        // earlier. Key and value are both pinned at their read, as one run of
+        // pairs, and the run is copied back once the walk is over.
+        let pairs_base = pyre_object::gc_roots::shadow_stack_len();
         let mut out: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
         let mut i: usize = 0;
         while i < node_count {
             let name = pinned_attr_name(name_base + i);
-            let w_key = pyre_object::unicodeobject::box_str_constant(name);
+            let _ = roots.pin_root(pyre_object::unicodeobject::box_str_constant(name));
             let name = pinned_attr_name(name_base + i);
             let mut inst = mapdict_carrier(roots.get(obj_slot));
             let map = inst._get_mapdict_map();
             match node_read_converting(map, &mut inst, name, DICT) {
                 Ok(Some(w_value)) => {
                     let w_value = roots.pin_root(w_value);
-                    out.push((w_key, w_value));
+                    out.push((roots.get(pairs_base + 2 * i), w_value));
                 }
                 Ok(None) | Err(_) => break,
             }
             i += 1;
         }
         for (i, entry) in out.iter_mut().enumerate() {
-            entry.1 = roots.get(values_base + i);
+            entry.0 = roots.get(pairs_base + 2 * i);
+            entry.1 = roots.get(pairs_base + 2 * i + 1);
         }
         out
     })
@@ -7527,12 +7528,12 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             let w_obj = roots.get(obj_slot);
             ensure_mapdict_initialized(w_obj);
             let inst = mapdict_carrier(w_obj);
-            // Newest-first names (`MapDictKeyIteratorReversed`). Each name is
-            // re-resolved on the current map because the conversion of one
-            // attribute replaces the instance's map. A value the read had to
-            // box is named by nothing the collector walks until the `Vec` is
-            // handed on, so pin each value at its read and copy the run back;
-            // the names are immortal interned constants.
+            // Same walk as `instance_node_dict_items`, so the same bracket: a value
+            // the read had to box is named by nothing the collector walks until the
+            // `Vec` is handed on, and old-gen birth buys immobility rather than
+            // survival, so the walk's own allocations can sweep one collected
+            // earlier.  Pin each value at its read and copy the run back once the
+            // walk is over; the names are immortal interned constants.
             let mut nodes: Vec<MapRef> = Vec::new();
             let mut curr = node_search(inst._get_mapdict_map(), DICT);
             while let Some(node) = curr {
@@ -7540,23 +7541,18 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
                 curr = node_search((*node).as_plain().back, DICT);
             }
             let node_count = nodes.len();
-            let name_base = pin_dict_attr_names(&nodes);
+            let node_base = pin_dict_node_snapshot(&nodes);
             let values_base = pyre_object::gc_roots::shadow_stack_len();
             let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
             let mut i: usize = 0;
             while i < node_count {
-                let name = pinned_attr_name(name_base + i);
-                let w_key = pyre_object::unicodeobject::box_str_constant(name);
-                let name = pinned_attr_name(name_base + i);
-                let mut inst = mapdict_carrier(roots.get(obj_slot));
-                let map = inst._get_mapdict_map();
-                match node_read_converting(map, &mut inst, name, DICT) {
-                    Ok(Some(w_value)) => {
-                        let w_value = roots.pin_root(w_value);
-                        items.push((w_key, w_value));
-                    }
-                    Ok(None) | Err(_) => break,
-                }
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let w_key = pyre_object::unicodeobject::box_str_constant((*node).as_plain().name_wtf8());
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let inst = mapdict_carrier(roots.get(obj_slot));
+                let w_value = prim_direct_read(node, &inst);
+                let w_value = roots.pin_root(w_value);
+                items.push((w_key, w_value));
                 i += 1;
             }
             for (i, entry) in items.iter_mut().enumerate() {
@@ -9547,6 +9543,65 @@ mod tests {
                 pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("y")).unwrap()),
                 6
             );
+        }
+    }
+
+    #[test]
+    fn dict_key_iteration_keeps_unboxed_storage_of_a_frozen_class() {
+        unsafe {
+            let term = new_dict_terminator(std::ptr::null_mut());
+            let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
+            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
+            obj._set_mapdict_map(term);
+            assert!(instance_node_setdictvalue(
+                obj_ref,
+                wn("x"),
+                pyre_object::w_int_new(5)
+            ));
+            assert!(instance_node_setdictvalue(
+                obj_ref,
+                wn("y"),
+                pyre_object::w_int_new(6)
+            ));
+            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+            assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+            (*term).as_terminator().set_allow_unboxing(false);
+
+            let w_dict = pyre_object::w_dict_new_with(
+                map_dict_strategy_ref(),
+                obj_ref as pyre_object::gc_hook::GCREF,
+            );
+
+            let it = pyre_object::dictmultiobject::w_dict_view_iterator_new(
+                w_dict,
+                pyre_object::dictmultiobject::DictViewKind::Keys,
+            );
+            let k1 = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
+            assert_eq!(pyre_object::w_str_get_wtf8(k1), "x");
+            let k2 = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
+            assert_eq!(pyre_object::w_str_get_wtf8(k2), "y");
+            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+            assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+
+            let it = pyre_object::dictmultiobject::w_dict_view_reverse_iterator_new(
+                w_dict,
+                pyre_object::dictmultiobject::DictViewKind::Keys,
+            );
+            let k1 = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
+            assert_eq!(pyre_object::w_str_get_wtf8(k1), "y");
+            let k2 = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
+            assert_eq!(pyre_object::w_str_get_wtf8(k2), "x");
+            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+            assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+
+            let it = pyre_object::dictmultiobject::w_dict_view_iterator_new(
+                w_dict,
+                pyre_object::dictmultiobject::DictViewKind::Values,
+            );
+            let v = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
+            assert_eq!(pyre_object::w_int_get_value(v), 5);
+            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+            assert!(!(*obj._get_mapdict_map()).is_unboxed_plain());
         }
     }
 

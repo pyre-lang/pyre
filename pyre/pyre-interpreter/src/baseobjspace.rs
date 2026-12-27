@@ -24422,13 +24422,33 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         // reload the live locals after that call; the cursor stores and
         // the strategy check read those words.
         let cursor = dv::w_dict_view_iterator_get_slot(obj);
+        let kind = dv::w_dict_view_iterator_get_kind(obj);
         let _roots = pyre_object::gc_roots::push_roots();
         let walk_base = pyre_object::gc_roots::pin_roots(&[obj, dict]);
+        // `next_key_entry` returns the key alone; reading the value of an instance dict can convert its storage.
         let found = if reverse {
-            pyre_object::dictmultiobject::w_dict_prev_item(
+            if matches!(kind, pyre_object::dictmultiobject::DictViewKind::Keys) {
+                match pyre_object::dictmultiobject::w_dict_prev_key(
+                    pyre_object::gc_roots::shadow_stack_get(walk_base + 1),
+                    cursor,
+                ) {
+                    Some((slot, key)) => Some((slot, key, pyre_object::PY_NULL)),
+                    None => None,
+                }
+            } else {
+                pyre_object::dictmultiobject::w_dict_prev_item(
+                    pyre_object::gc_roots::shadow_stack_get(walk_base + 1),
+                    cursor,
+                )
+            }
+        } else if matches!(kind, pyre_object::dictmultiobject::DictViewKind::Keys) {
+            match pyre_object::dictmultiobject::w_dict_next_key(
                 pyre_object::gc_roots::shadow_stack_get(walk_base + 1),
                 cursor,
-            )
+            ) {
+                Some((slot, key)) => Some((slot, key, pyre_object::PY_NULL)),
+                None => None,
+            }
         } else {
             pyre_object::dictmultiobject::w_dict_next_item(
                 pyre_object::gc_roots::shadow_stack_get(walk_base + 1),
@@ -24453,7 +24473,6 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
             ));
         }
         let start_strategy = dv::w_dict_view_iterator_get_strategy(obj);
-        let kind = dv::w_dict_view_iterator_get_kind(obj);
         dv::w_dict_view_iterator_set_index(obj, index + 1);
         dv::w_dict_view_iterator_set_slot(obj, if reverse { slot } else { slot + 1 });
         // `_new_next` strategy-transition handling.
