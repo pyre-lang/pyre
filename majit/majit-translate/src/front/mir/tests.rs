@@ -106780,7 +106780,7 @@ fn float_array_slice_len_reads_logical_len() {
 /// `FloatArray.len`, not the capacity of the items block.
 #[test]
 fn float_array_slice_to_vec_copies_logical_len_items() {
-    let graph = lower_object_fn("pyre_object::listobject::snapshot_float_storage");
+    let graph = lower_object_fn("pyre_object::listobject::temporarily_as_objects");
     let ops = graph_ops(&graph);
     let copy_args = ops
         .iter()

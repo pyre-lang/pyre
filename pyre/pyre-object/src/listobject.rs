@@ -9,10 +9,10 @@
 
 use crate::object_array::{
     FloatItemsBlock, ItemsBlock, TYPED_ITEMS_BLOCK_ITEMS_OFFSET, TypedItemsBlock,
-    alloc_list_items_block_gc, alloc_typed_items_block, alloc_typed_items_block_nursery,
-    dealloc_list_items_block, gc_float_array_gc_type_id, gc_int_array_gc_type_id,
-    items_block_capacity, items_block_items_base, items_block_set_ref, ll_new_int_items,
-    ll_new_items_array, typed_items_block_clear, typed_items_block_items_base,
+    alloc_list_items_block_gc, alloc_typed_items_block, dealloc_list_items_block,
+    gc_float_array_gc_type_id, gc_int_array_gc_type_id, items_block_capacity,
+    items_block_items_base, items_block_set_ref, ll_new_int_items, ll_new_items_array,
+    try_alloc_typed_items_block_nursery, typed_items_block_clear, typed_items_block_items_base,
 };
 use crate::pyobject::*;
 use crate::{
@@ -5328,7 +5328,7 @@ unsafe fn int_ll_newlist(length: i64) -> *mut TypedItemsBlock {
 
 /// The body shared by [`int_ll_newlist`] and [`float_ll_newlist`].
 ///
-/// With no collector installed, `alloc_typed_items_block_nursery` hands back
+/// With no collector installed, `try_alloc_typed_items_block_nursery` hands back
 /// a header-less `std::alloc` block, while every free of a typed block here
 /// (`dealloc_typed_items_block`) expects the header-prefixed block
 /// `alloc_typed_items_block` makes; such a block would reach `dealloc` at the
@@ -5336,7 +5336,9 @@ unsafe fn int_ll_newlist(length: i64) -> *mut TypedItemsBlock {
 #[inline]
 unsafe fn typed_ll_newlist(count: usize, tid: u32) -> *mut TypedItemsBlock {
     if majit_gc::gc_allocator_installed() {
-        alloc_typed_items_block_nursery(count, tid)
+        crate::object_array::typed_items_block_or_raise(try_alloc_typed_items_block_nursery(
+            count, tid,
+        ))
     } else {
         alloc_typed_items_block(count, tid)
     }
@@ -9995,6 +9997,7 @@ pub extern "C" fn jit_list_reverse(list: PyObjectRef) -> i64 {
 mod tests {
     use super::*;
     use crate::intobject::w_int_new;
+    use crate::object_array::alloc_typed_items_block_nursery;
 
     /// `typedef.py _getusercls(W_ListObject)`: a subclass instance is
     /// `W_ListObjectUser` carrying `LIST_USER_TYPE`.

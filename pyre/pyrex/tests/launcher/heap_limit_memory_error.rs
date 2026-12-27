@@ -105,6 +105,20 @@ const WORDS_LARGE: usize = 20_000;
 /// `ROUNDS_LARGE * WORDS_LARGE * 8` = 320 MiB, again well past the limit.
 const ROUNDS_LARGE: usize = 2_000;
 
+/// [`GROW`] with each object built by `EXPR` from an unboxed list.
+const COPY_STORAGE: &str = "\
+pair = [ITEM, ITEM]
+base = [ITEM] * WORDS
+def extended(items):
+    result = [ITEM]
+    result.extend(items)
+    return result
+data = []
+for _ in range(ROUNDS):
+    data.append(EXPR)
+print('completed')
+";
+
 /// Keeps every object reachable, so the live set really does grow — a dead one
 /// would be reclaimed and the limit never reached.
 ///
@@ -422,6 +436,36 @@ fn objects_over_the_large_object_threshold_are_bounded_too() {
             "large objects, plain loop"
         };
         assert_caught(what, &out);
+    }
+}
+
+/// Every list operation that copies an unboxed items array allocates it
+/// through `ll_newlist`, where a refusal is a `MemoryError`.
+#[test]
+fn copies_of_unboxed_list_storage_report_it_too() {
+    let limit = HEAP_LIMIT.to_string();
+    for (kind, item) in [("int", "0"), ("float", "1.5")] {
+        for (op, expr) in [
+            ("repeat", "pair * (WORDS // 2)"),
+            ("copy", "base.copy()"),
+            ("concat", "base + base"),
+            ("extend", "extended(base)"),
+            ("construct", "list(base)"),
+            ("slice", "base[1:]"),
+        ] {
+            let src = COPY_STORAGE
+                .replace("EXPR", expr)
+                .replace("ITEM", item)
+                .replace("ROUNDS", &ROUNDS_LARGE.to_string())
+                .replace("WORDS", &WORDS_LARGE.to_string());
+            let out = run_source(
+                &[],
+                &["--heapsize", &limit],
+                &src,
+                &format!("heap_limit_{op}_{kind}"),
+            );
+            assert_caught(&format!("{op} of {kind} storage"), &out);
+        }
     }
 }
 

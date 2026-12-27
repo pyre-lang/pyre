@@ -251,12 +251,6 @@ pub fn try_typed_items_block_layout(cap: usize) -> Option<Layout> {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn alloc_typed_items_block_nursery(cap: usize, tid: u32) -> *mut TypedItemsBlock {
-    // `framework.py` `malloc_varsize`: a length whose size overflows raises
-    // MemoryError.
-    if try_typed_items_block_layout(cap.max(1)).is_none() {
-        majit_gc::raise_memory_error();
-        return std::ptr::null_mut();
-    }
     match unsafe { try_alloc_typed_items_block_nursery(cap, tid) } {
         Some(block) => block,
         None if majit_gc::gc_alloc_failed_pending() => std::ptr::null_mut(),

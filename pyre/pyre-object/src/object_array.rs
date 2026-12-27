@@ -1666,16 +1666,22 @@ const _: () = assert!(
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn alloc_typed_items_block(cap: usize, tid: u32) -> *mut TypedItemsBlock {
-    // `framework.py` `malloc_varsize`: a length whose size overflows raises
-    // MemoryError.
-    if try_typed_items_block_layout(cap.max(1)).is_none() {
-        majit_gc::raise_memory_error();
-        return std::ptr::null_mut();
-    }
-    match unsafe { try_alloc_typed_items_block(cap, tid) } {
+    typed_items_block_or_raise(unsafe { try_alloc_typed_items_block(cap, tid) })
+}
+
+/// The null a refused items array leaves, with MemoryError stored:
+/// `incminimark.py` `external_malloc` raises it for a size that overflows and
+/// for a heap at its limit. The caller tests `gc_alloc_failed_pending`.
+#[inline]
+pub(crate) fn typed_items_block_or_raise(
+    block: Option<*mut TypedItemsBlock>,
+) -> *mut TypedItemsBlock {
+    match block {
         Some(block) => block,
-        None if crate::gc_hook::gc_alloc_failed_pending() => std::ptr::null_mut(),
-        None => std::alloc::handle_alloc_error(Layout::new::<TypedItemsBlock>()),
+        None => {
+            majit_gc::raise_memory_error();
+            std::ptr::null_mut()
+        }
     }
 }
 
