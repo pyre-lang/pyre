@@ -14666,7 +14666,16 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `pyjitpl.py _create_segmented_trace_and_blackhole` loop arm:
     /// `compile.compile_simple_loop` then `warmstate.attach_procedure_to_interp`.
+    ///
+    /// `aborted_tracing` reads `current_merge_points` and the history of this
+    /// trace after the segment is compiled. `compile_simple_loop` consumes
+    /// both, so what `on_abort` receives is staged first.
     pub fn compile_and_attach_segmented_loop(&mut self) {
+        if let Some(mut ctx) = self.tracing.take() {
+            let green_key = ctx.green_key;
+            self.stage_pending_abort_from_ctx(&mut ctx, green_key, false);
+            self.tracing = Some(ctx);
+        }
         let Some((green_key, install_token)) = self.compile_simple_loop() else {
             return;
         };
@@ -18514,6 +18523,7 @@ impl<M: Clone> MetaInterp<M> {
             // allocates nothing; the in-place arms never read this value.
             #[allow(unused_assignments)]
             let mut copied_fail_args = Vec::new();
+            let _copied_roots;
             let fail_values =
                 match majit_backend::fail_arg_source_from_frame(&deadframe, descr, n_fail_args) {
                     Some(src) => src,
@@ -18531,6 +18541,15 @@ impl<M: Clone> MetaInterp<M> {
                                 Type::Void => 0,
                             })
                             .collect::<Vec<_>>();
+                        // `self.deadframe` is a GCREF: TAGBOX reads a forwarded
+                        // word after materializing a virtual collects. The copy
+                        // needs the same from its Ref slots.
+                        _copied_roots = unsafe {
+                            crate::resume::DeadFrameRefRoots::enter(
+                                &mut copied_fail_args,
+                                |index| descr.fail_arg_types()[index] == Type::Ref,
+                            )
+                        };
                         FailArgSource::Slice(&copied_fail_args)
                     }
                 };
@@ -37445,6 +37464,85 @@ mod tests {
             "{outcome:?}"
         );
         assert!(!meta.has_live_metainterp_attempt());
+    }
+
+    /// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` calls
+    /// `aborted_tracing` after `_create_segmented_trace_and_blackhole` compiled
+    /// the loop. `current_merge_points` is still the list of the walk, so
+    /// `on_abort` receives the loop's greenkey and operations.
+    #[test]
+    fn a_segmented_loop_reports_its_abort_to_the_hook() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::{JitArgKind, JitCodeBuilder};
+        type Abort = (i32, Option<majit_ir::GreenKey>, usize);
+        struct AbortHook(Arc<Mutex<Vec<Abort>>>);
+        impl JitHookInterface for AbortHook {
+            fn are_hooks_enabled(&self) -> bool {
+                true
+            }
+            fn on_abort(
+                &self,
+                reason: i32,
+                _jd_name: &str,
+                greenkey: Option<&majit_ir::GreenKey>,
+                _greenkey_repr: &str,
+                ops: Vec<JitHookOp>,
+            ) {
+                self.0.lock().push((reason, greenkey.cloned(), ops.len()));
+            }
+        }
+        let aborts = Arc::new(Mutex::new(Vec::new()));
+        let mut meta = MetaInterp::<()>::new(1);
+        meta.finish_setup_descrs_for_jitdrivers();
+        meta.set_jit_hook_interface(Arc::new(AbortHook(aborts.clone())));
+        let green_key = gk(0x5ec);
+        start_hash_trace(&mut meta, &green_key, &[40]);
+        meta.begin_trace_session(());
+        {
+            let ctx = meta.trace_ctx().expect("should be tracing");
+            ctx.add_merge_point_with_key(green_key.get_uhash(), green_key.clone(), Vec::new(), 0);
+            let i0 = OpRef::input_arg_int(0);
+            let c1 = ctx.const_int(1);
+            let sum = ctx.record_op(OpCode::IntAdd, &[i0, c1]);
+            let g = ctx.record_guard(OpCode::GuardAlwaysFails, &[]);
+            ctx.capture_snapshot_for_last_guard(&[sum], 0, 0);
+            ctx.set_fail_args(g, &[sum]);
+            ctx.finish(
+                &[OpRef::const_int(1)],
+                crate::make_finish_fail_descr_typed(vec![Type::Int], true),
+            );
+        }
+        let mut portal = JitCodeBuilder::new();
+        portal.record_binop_i(1, OpCode::IntAdd, 0, 0);
+        portal.int_return(1);
+        let portal = portal.finish();
+        portal.set_index(0);
+        portal.set_jitdriver_sd(0);
+        meta.seed_root_portal_frame(
+            Arc::new(portal),
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 40)],
+        );
+
+        let stb = meta.compile_segment_for_blackhole();
+        assert_eq!(stb.reason, counters::ABORT_SEGMENTED_TRACE);
+        assert_eq!(meta.get_stats().loops_compiled, 1);
+        let mut builder = crate::blackhole::build_inline_call_only_bh_builder(&[]);
+        let outcome =
+            meta.run_blackhole_interp_to_cancel_tracing(stb, &mut builder, None, None, None);
+        assert!(
+            matches!(
+                outcome,
+                crate::jitexc::JitException::DoneWithThisFrameInt(80)
+            ),
+            "{outcome:?}"
+        );
+        let aborts = aborts.lock();
+        assert_eq!(aborts.len(), 1);
+        let (reason, key, ops) = &aborts[0];
+        assert_eq!(*reason, counters::ABORT_SEGMENTED_TRACE);
+        assert_eq!(key.as_ref(), Some(&green_key));
+        // int_add, guard_always_fails, finish
+        assert_eq!(*ops, 3);
     }
 
     /// `opencoder.py tracing_done` raises `SwitchToBlackhole(ABORT_TOO_LONG)`

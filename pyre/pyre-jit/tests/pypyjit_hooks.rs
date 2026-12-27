@@ -249,6 +249,54 @@ try:
     tl_jd, tl_gk = too_long[0]
     assert tl_jd == "pypyjit", tl_jd
     assert isinstance(tl_gk, tuple) and len(tl_gk) == 3, tl_gk
+
+    # A loop that is too long without an inlined callee to blame is cut into
+    # segments. Every compiled segment also ends in an abort.
+    def long_loop(n):
+        s = 0
+        for k in range(n):
+            s = s + k
+            s = (s ^ 3) + (s & 4) - (k | 3)
+            s = (s ^ 4) + (s & 5) - (k | 4)
+            s = (s ^ 5) + (s & 6) - (k | 5)
+            s = (s ^ 6) + (s & 7) - (k | 6)
+            s = (s ^ 7) + (s & 8) - (k | 7)
+            s = (s ^ 8) + (s & 9) - (k | 8)
+            s = (s ^ 9) + (s & 10) - (k | 9)
+            s = (s ^ 10) + (s & 11) - (k | 10)
+            s = (s ^ 11) + (s & 12) - (k | 11)
+            s = (s ^ 12) + (s & 13) - (k | 12)
+            s = (s ^ 13) + (s & 14) - (k | 13)
+            s = (s ^ 14) + (s & 15) - (k | 14)
+            s = (s ^ 15) + (s & 16) - (k | 15)
+            s = (s ^ 16) + (s & 17) - (k | 16)
+            s = (s ^ 17) + (s & 18) - (k | 17)
+            s = (s ^ 18) + (s & 19) - (k | 18)
+            s = (s ^ 19) + (s & 20) - (k | 19)
+            s = (s ^ 20) + (s & 21) - (k | 20)
+            s = (s ^ 21) + (s & 22) - (k | 21)
+            s = (s ^ 22) + (s & 23) - (k | 22)
+            s = (s ^ 23) + (s & 24) - (k | 23)
+            s = (s ^ 24) + (s & 25) - (k | 24)
+            s = (s ^ 25) + (s & 26) - (k | 25)
+            s = (s ^ 26) + (s & 27) - (k | 26)
+            s = (s ^ 27) + (s & 28) - (k | 27)
+            s = (s ^ 28) + (s & 29) - (k | 28)
+            s = (s ^ 29) + (s & 30) - (k | 29)
+            s = (s ^ 30) + (s & 31) - (k | 30)
+            s = (s ^ 31) + (s & 32) - (k | 31)
+            s = (s ^ 32) + (s & 33) - (k | 32)
+        return s
+
+    del aborts[:]
+    long_loop(60)
+    segmented = [a for a in aborts if a[2] == "ABORT_SEGMENTED_TRACE"]
+    assert segmented, (
+        f"expected on_abort for a segmented loop, aborts={[(a[1], a[2], len(a[3])) for a in aborts]!r}, "
+        f"counters={pypyjit.get_stats_snapshot().counters!r}"
+    )
+    assert isinstance(segmented[0][1], tuple) and len(segmented[0][1]) == 3, segmented[0][1]
+    assert len(segmented[0][3]) > 0
 finally:
     pypyjit.set_abort_hook(None)
     pypyjit.set_trace_too_long_hook(None)

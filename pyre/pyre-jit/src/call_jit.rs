@@ -10986,12 +10986,18 @@ mod tests_bh_normalize_raise {
             "len",
             pyre_interpreter::builtins::__majit_wrap_builtin_len,
         );
+        // Compiling and allocating the frame below can both collect.
+        let roots = pyre_object::gc_roots::push_roots();
+        let callable_slot = roots.pin_roots(&[callable]);
         let code = compile_exec("").expect("empty module should compile");
         let frame = pyre_interpreter::PyFrame::new(code).expect("frame allocation");
 
         let frame_ptr = &*frame as *const pyre_interpreter::PyFrame;
-        let result =
-            bh_normalize_raise_varargs_with_frame(frame_ptr, callable, pyre_object::PY_NULL);
+        let result = bh_normalize_raise_varargs_with_frame(
+            frame_ptr,
+            roots.get(callable_slot),
+            pyre_object::PY_NULL,
+        );
         let err = unsafe { pyre_interpreter::PyError::from_exc_object(result) };
         assert_eq!(err.kind, PyErrorKind::TypeError);
         assert_eq!(
