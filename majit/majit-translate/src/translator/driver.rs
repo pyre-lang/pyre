@@ -1035,7 +1035,7 @@ impl TranslationDriver {
             // a `SomeList`; wrap it in `AnnotationSpec::Already` so
             // the build_types pipeline at `annrpython.rs`
             // (`typeannotation` short-circuit) accepts it.
-            vec![AnnotationSpec::Already(Box::new(SomeValue::List(
+            vec![AnnotationSpec::Already(Rc::new(SomeValue::List(
                 crate::annotator::listdef::s_list_of_strings(),
             )))]
         });
