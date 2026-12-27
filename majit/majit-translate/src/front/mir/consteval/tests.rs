@@ -9787,6 +9787,18 @@ fn linked_transparent_field_keeps_a_repr_c_struct_raw() {
         serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false}),
         serde_json::json!([0, 8]),
     );
+    // An enum by value is its tag or its payload. A pointer to it is an
+    // address word in every artefact.
+    let slot = type_decl(
+        4,
+        ["dependent", "Slot"],
+        serde_json::json!({"Enum": [
+            {"name": "Empty", "fields": []},
+            {"name": "Word", "fields": [field(serde_json::Value::Null, word_ty.clone())]}
+        ]}),
+        serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false}),
+        serde_json::json!([]),
+    );
     // rstr `STR` has scalar words only, but it is a `GcStruct`.
     let string = type_decl(
         3,
@@ -9800,7 +9812,13 @@ fn linked_transparent_field_keeps_a_repr_c_struct_raw() {
     );
     let dependent = artifact(
         "dependent",
-        serde_json::json!([null, flags(serde_json::json!("Opaque")), block, string]),
+        serde_json::json!([
+            null,
+            flags(serde_json::json!("Opaque")),
+            block,
+            string,
+            slot
+        ]),
     );
     let llbcs = [defining, dependent];
     let unlinked = super::discover_raw_struct_paths(
@@ -9813,4 +9831,11 @@ fn linked_transparent_field_keeps_a_repr_c_struct_raw() {
     super::link_transparent_scalar_types(&llbcs);
     assert!(llbcs[1].is_raw_struct_path("dependent::Block"));
     assert!(!llbcs[1].is_raw_struct_path("unicodeobject::Utf8Str"));
+    assert!(!llbcs[0].is_raw_struct_path("dependent::Slot"));
+    for llbc in &llbcs {
+        assert!(llbc.is_raw_pointee_path("dependent::Block"));
+        assert!(llbc.is_raw_pointee_path("dependent::Slot"));
+        assert!(!llbc.is_raw_pointee_path("unicodeobject::Utf8Str"));
+        assert!(!llbc.is_raw_pointee_path("shared::Flags"));
+    }
 }

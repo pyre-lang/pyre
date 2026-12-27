@@ -24800,7 +24800,7 @@ fn alias_subst_transparent_inner_layout_sees_i64() {
     assert!(!spelling.contains("TypeVar"), "{spelling}");
 }
 
-fn holder_type_var() -> serde_json::Value {
+pub(in crate::front::mir) fn holder_type_var() -> serde_json::Value {
     serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
 }
 
@@ -45506,7 +45506,7 @@ pub(in crate::front::mir) fn type_decl_alias(
 /// `type Alias<T, const N: usize> = …`. Parameter counts live on
 /// `generics` so the alias peel can match a use site
 /// (`Bookkeeper.getdesc`).
-fn type_decl_generic_alias(
+pub(in crate::front::mir) fn type_decl_generic_alias(
     id: u64,
     path: &[&str],
     type_params: &[&str],
@@ -49851,7 +49851,7 @@ fn intern_result_from_unwrap_call_llbc(
     )
 }
 
-fn fieldless_enum_decl(def_id: u64, path: &[&str]) -> serde_json::Value {
+pub(in crate::front::mir) fn fieldless_enum_decl(def_id: u64, path: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "def_id": def_id,
         "item_meta": interior_meta(path, true),

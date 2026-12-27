@@ -9176,35 +9176,21 @@ fn note_raw_word_owner(
     immutable_fields: &ImmutableFieldsTable,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) {
-    let name = td.item_meta.name_path();
-    let mut stack = Vec::new();
-    // `RootScope` is the `save_point` address word (`history.py` `getkind`
-    // of a raw `Ptr` / `llmemory.Address`). A depending crate sees an
-    // Opaque copy, and PhantomData can look like a second field, so the
-    // storage walk may miss it; the name is the residual ABI.
-    if !gc_root_scope_type_path(&name)
-        && !adt_def_is_raw_storage(
-            td.def_id,
-            llbc,
-            gc_struct_ids,
-            immutable_fields,
-            raw_alloc_flavor_structs,
-            &mut stack,
-        )
-    {
+    if !type_decl_is_raw_word_owner(
+        td,
+        llbc,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+    ) {
         return;
     }
+    let name = td.item_meta.name_path();
     let leaf = name
         .rsplit("::")
         .next()
         .unwrap_or(name.as_str())
         .to_string();
-    // Closure envs that only capture Copy words are raw storage, but they
-    // are not C structs. `raw_struct_ptr_annotation` must not mint SomePtr
-    // for them (`tyref_input_class_root`; RPython forbids closures).
-    if type_decl_is_closure_env(td) {
-        return;
-    }
     // A transparent scalar is the inner word, not a C struct.
     // `raw_struct_ptr_annotation` must not mint SomePtr for it
     // (`derive_subject_inputcells` seeds that word).
@@ -9216,6 +9202,40 @@ fn note_raw_word_owner(
         .insert(strip_crate_prefix(&name));
     struct_fields.raw_word_owners.insert(leaf);
     struct_fields.raw_word_owners.insert(name);
+}
+
+/// `TO._gckind == 'raw'` of the struct or enum `td` declares, the fact
+/// `history.py` `getkind` and `descr.py` `get_type_flag` read off a `Ptr`.
+///
+/// `StructFieldRegistry.raw_word_owners` and `Llbc::is_raw_pointee_path`
+/// both hold this answer, so the annotation of a pointer and its spelling in
+/// a graph have one register kind.
+pub(in crate::front::mir) fn type_decl_is_raw_word_owner(
+    td: &TypeDecl,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    // Closure envs that only capture Copy words are raw storage, but they
+    // are not C structs. `raw_struct_ptr_annotation` must not mint SomePtr
+    // for them (`tyref_input_class_root`; RPython forbids closures).
+    if type_decl_is_closure_env(td) {
+        return false;
+    }
+    // `RootScope` is the `save_point` address word (`history.py` `getkind`
+    // of a raw `Ptr` / `llmemory.Address`). A depending crate sees an
+    // Opaque copy, and PhantomData can look like a second field, so the
+    // storage walk may miss it; the name is the residual ABI.
+    gc_root_scope_type_path(td.item_meta.name_path_str())
+        || adt_def_is_raw_storage(
+            td.def_id,
+            llbc,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            &mut Vec::new(),
+        )
 }
 
 /// Record every spelling of a declared-`Gc` ADT so annotation lookup
@@ -10232,6 +10252,7 @@ pub(in crate::front::mir) fn derive_program_metadata(
                     .map(|(_, inner)| inner)
                     .unwrap_or(fields.as_slice());
                 let layout_td = inner_fields.map(|(inner, _)| inner).unwrap_or(td);
+                let declared_ranks = type_decl_immutable_fields(td, immutable_fields);
                 // A pair-slice field is its pointer word under the field's
                 // own name and its length word under `pair_len_field_name`.
                 let rows: Vec<crate::front::semantic::FieldRow> = row_fields
@@ -10285,6 +10306,14 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 layout,
                             );
                         vec![field_row_from_decl(i, f, field_ty, llbc)]
+                    })
+                    .map(|row| {
+                        let rank = declared_ranks
+                            .into_iter()
+                            .flatten()
+                            .find(|(field, _)| *field == row.name)
+                            .map(|(_, rank)| *rank);
+                        row.with_immutable(rank)
                     })
                     .collect();
                 let canonical_name = strip_crate_prefix(&name);
@@ -12089,6 +12118,8 @@ fn promote_cross_crate_stripped_keys(
             struct_field_attrs.entry(name.clone()).or_insert(rows);
         }
         struct_fields.remove_field(&stripped);
+        // The other crate's struct of this path need not be raw.
+        struct_fields.raw_word_owners.remove(&stripped);
         known_struct_names.remove(&stripped);
         struct_ids.insert(name.clone(), Some(new_sid));
         struct_ids.remove(&stripped);
@@ -12630,6 +12661,12 @@ impl<'a> LowerContext<'a> {
         // Flavor is a program-wide class property; a dependency's raw classes count here too.
         raw_alloc_flavor_structs.extend(dependency_raw_alloc_flavor_structs.iter().cloned());
         llbc.register_raw_struct_paths(discover_raw_struct_paths(
+            llbc,
+            &gc_struct_ids,
+            &immutable_fields,
+            &raw_alloc_flavor_structs,
+        ));
+        llbc.register_raw_pointee_paths(discover_raw_pointee_paths(
             llbc,
             &gc_struct_ids,
             &immutable_fields,
@@ -13374,10 +13411,11 @@ pub use self::consteval::link_transparent_scalar_types;
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::consteval::register_ambiguous_impl_foldable_const_lits;
 pub(crate) use self::consteval::{
-    attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_struct_paths,
-    discover_transparent_scalar_kinds, harvest_named_const_folds, link_raw_struct_paths,
-    push_named_const_folds, register_foldable_const_lits, transparent_scalar_inner_value_for_path,
-    type_decl_stores_interior_mut_cell, type_flag_for_external_transparent_scalar,
+    attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_pointee_paths,
+    discover_raw_struct_paths, discover_transparent_scalar_kinds, harvest_named_const_folds,
+    link_raw_struct_paths, push_named_const_folds, register_foldable_const_lits,
+    transparent_scalar_inner_value_for_path, type_decl_stores_interior_mut_cell,
+    type_flag_for_external_transparent_scalar,
 };
 pub use self::desugar::callee::discover_fnptr_field_families;
 pub(crate) use self::desugar::callee::{

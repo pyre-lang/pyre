@@ -6859,12 +6859,45 @@ pub struct StructLayout {
     >,
 }
 
+/// `spelling` with every path token in it replaced by `rename`. The variant
+/// tail of an instantiation (`Holder<T>::Some`) is not a path of its own.
+pub(crate) fn map_type_paths(spelling: &str, rename: impl Fn(&str) -> String) -> String {
+    let is_path = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+    let mut mapped = String::new();
+    let mut rest = spelling;
+    while let Some(c) = rest.chars().next() {
+        let path = is_path(c);
+        let end = rest.find(|c| is_path(c) != path).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(end);
+        if path && !token.starts_with("::") {
+            mapped.push_str(&rename(token));
+        } else {
+            mapped.push_str(token);
+        }
+        rest = tail;
+    }
+    mapped
+}
+
 impl StructLayout {
     /// Key of `ll_struct_by_args`: the argument list and any variant tail of
-    /// `name`. The head only spells the owner of this layout, and two
-    /// spellings of one owner are one Struct.
-    fn instantiation_key(name: &str) -> &str {
-        name.find('<').map_or("", |start| &name[start..])
+    /// `name`, with each struct named by its [`majit_ir::descr::StructId`].
+    ///
+    /// The head only spells the owner of this layout. `Node` and
+    /// `gc::Node` are one argument when the leaf is unique, and `a::Node` and
+    /// `b::Node` are two: spellings of one type share one Struct
+    /// (`lltype.py` `LowLevelType.__eq__`).
+    fn instantiation_key(name: &str) -> String {
+        let Some(start) = name.find('<') else {
+            return String::new();
+        };
+        map_type_paths(
+            &name[start..],
+            |path| match majit_ir::descr::struct_id_for_name(path) {
+                Some(id) => format!("#{:x}", id.as_u64()),
+                None => path.to_string(),
+            },
+        )
     }
 
     /// The Struct built for the instantiation `name` spells.
@@ -6874,7 +6907,7 @@ impl StructLayout {
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
         self.ll_struct_by_args
             .borrow()
-            .get(Self::instantiation_key(name))
+            .get(&Self::instantiation_key(name))
             .cloned()
     }
 
@@ -6885,7 +6918,7 @@ impl StructLayout {
     ) {
         self.ll_struct_by_args
             .borrow_mut()
-            .insert(Self::instantiation_key(name).to_string(), st);
+            .insert(Self::instantiation_key(name), st);
     }
 }
 

@@ -2230,13 +2230,19 @@ fn stamp_rust_vec_header_replaces_kind_collapsed_signed() {
 /// The item of a `Vec<*mut T>` header is the registered `Ptr` of `T`
 /// (`rlist.py` `ListRepr` keeps `item_repr.lowleveltype`). Two declarations
 /// that share the path below the crate, and two instantiations of one
-/// declaration, are different items.
+/// declaration, are different items, whether the arguments differ in a type
+/// that shares its leaf or in a constant. A payload enum is raw storage like
+/// a struct; raw storage without declared fields is an opaque pointer.
 #[test]
 fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
-    use crate::annotator::bookkeeper::raw_struct_ptr_lltype_from_layout;
+    use crate::annotator::bookkeeper::raw_pointer_lltype;
     use crate::flowspace::model::Variable;
     use crate::front::mir::tests::{
-        i64_ty, named_adt, type_decl_struct, usize_ty, vec_decl_json, vec_of,
+        holder_type_var, i64_ty, named_adt, type_decl_generic_alias, type_decl_struct, usize_ty,
+        vec_decl_json, vec_of,
+    };
+    use crate::translator::rtyper::lltypesystem::lltype::{
+        LowLevelType, OpaqueType, Ptr, PtrTarget,
     };
     use crate::translator::rtyper::rrustvec::rust_vec_lltype;
 
@@ -2247,11 +2253,26 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
             vec_decl_json(),
             type_decl_struct(1, &["a", "ffi", "S"], vec![]),
             type_decl_struct(2, &["b", "ffi", "S"], vec![]),
+            type_decl_struct(3, &["a", "ffi", "Slot"], vec![]),
+            type_decl_struct(4, &["a", "ffi", "Tag"], vec![]),
+            type_decl_struct(5, &["a", "Node"], vec![]),
+            type_decl_struct(6, &["b", "Node"], vec![]),
+            type_decl_struct(7, &["alloc", "alloc", "Global"], vec![]),
+            type_decl_struct(8, &["a", "Global"], vec![]),
+            type_decl_generic_alias(
+                9,
+                &["a", "Alias"],
+                &["T"],
+                0,
+                named_adt(1, vec![holder_type_var()]),
+            ),
         ]}),
     );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    llbc.register_raw_struct_paths(paths.map(String::from));
-    let (layouts, _ids) = crate::test_support::raw_layout_table_for(&paths);
+    let slot = "a::ffi::Slot";
+    let tag = "a::ffi::Tag";
+    llbc.register_raw_pointee_paths(paths.into_iter().chain([slot, tag]).map(String::from));
+    let (layouts, _ids) = crate::test_support::raw_layout_table_for(&[paths[0], paths[1], slot]);
     let mut registry = crate::front::StructFieldRegistry::default();
     for path in paths {
         registry
@@ -2259,6 +2280,17 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
             .insert(path.to_string(), vec![("word".into(), "isize".into())]);
         registry.raw_word_owners.insert(path.to_string());
     }
+    let discriminant = || vec![("__discriminant".into(), "u8".into())];
+    for path in [slot, tag] {
+        registry.fields.insert(path.to_string(), discriminant());
+        registry.raw_word_owners.insert(path.to_string());
+    }
+    registry.fields.insert(
+        format!("{slot}::Word"),
+        vec![crate::front::semantic::FieldRow::positional(
+            "__pos_0", "usize",
+        )],
+    );
 
     let mut headers = Vec::new();
     for (def_id, args, spelling) in [
@@ -2266,15 +2298,55 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
         (2, vec![], "b::ffi::S"),
         (1, vec![i64_ty()], "a::ffi::S<i64>"),
         (1, vec![usize_ty()], "a::ffi::S<usize>"),
+        (3, vec![], slot),
+        (1, vec![named_adt(5, vec![])], "a::ffi::S<a::Node>"),
+        (1, vec![named_adt(6, vec![])], "a::ffi::S<b::Node>"),
+        (1, vec![named_adt(8, vec![])], "a::ffi::S<a::Global>"),
+        // The allocator is a default only in its slot of a std container.
+        (
+            1,
+            vec![named_adt(7, vec![]), usize_ty()],
+            "a::ffi::S<alloc::alloc::Global,usize>",
+        ),
+        (
+            1,
+            vec![usize_ty(), named_adt(7, vec![])],
+            "a::ffi::S<usize,alloc::alloc::Global>",
+        ),
+        (
+            1,
+            vec![named_adt(0, vec![i64_ty(), named_adt(7, vec![])])],
+            "a::ffi::S<alloc::vec::Vec<i64>>",
+        ),
+        (
+            1,
+            vec![named_adt(
+                0,
+                vec![named_adt(7, vec![]), named_adt(7, vec![])],
+            )],
+            "a::ffi::S<alloc::vec::Vec<alloc::alloc::Global>>",
+        ),
+        (1, vec![], "a::ffi::S<2>"),
+        (1, vec![], "a::ffi::S<4>"),
     ] {
-        let item = serde_json::json!({"RawPtr": [named_adt(def_id, args), "Mut"]});
+        let mut pointee = named_adt(def_id, args);
+        if let Some(len) = ["2", "4"]
+            .into_iter()
+            .find(|len| spelling.ends_with(&format!("<{len}>")))
+        {
+            pointee["Adt"]["generics"]["const_generics"] = serde_json::json!([[
+                {"Integer": {"Unsigned": ["Usize", len]}},
+                usize_ty()
+            ]]);
+        }
+        let item = serde_json::json!({"RawPtr": [pointee, "Mut"]});
         let ty = TyRef::Other(vec_of(item).into());
         assert_eq!(
             super::tyref_rust_vec_projection(&ty, &llbc).map(|proj| proj.annotation_item),
             Some(format!("*mut {spelling}"))
         );
-        let registered = raw_struct_ptr_lltype_from_layout(Some(&registry), &layouts, spelling)
-            .expect("a raw struct with a layout has a registered Ptr");
+        let registered = raw_pointer_lltype(Some(&registry), &layouts, &format!("*mut {spelling}"))
+            .expect("a raw struct has a registered Ptr");
         let var = Variable::new();
         super::stamp_rust_vec_header(&var, &ty, &llbc, Some(&registry), &layouts);
         let header = var.concretetype().expect("RustVec header");
@@ -2285,6 +2357,46 @@ fn raw_struct_pointer_vec_item_keeps_the_pointee_identity() {
         );
         headers.push(header);
     }
+
+    // An alias application is the instantiation it denotes.
+    let aliased = serde_json::json!({"RawPtr": [named_adt(9, vec![i64_ty()]), "Mut"]});
+    assert_eq!(
+        super::tyref_rust_vec_projection(&TyRef::Other(vec_of(aliased).into()), &llbc)
+            .map(|proj| proj.annotation_item),
+        Some("*mut a::ffi::S<i64>".to_string())
+    );
+
+    // Without a layout the declared fields still name the struct. Without
+    // fields the pointer is opaque.
+    let header_of = |registry: &crate::front::StructFieldRegistry| {
+        let item = serde_json::json!({"RawPtr": [named_adt(4, vec![]), "Mut"]});
+        let ty = TyRef::Other(vec_of(item).into());
+        let var = Variable::new();
+        super::stamp_rust_vec_header(&var, &ty, &llbc, Some(registry), &layouts);
+        var.concretetype()
+    };
+    let declared =
+        raw_pointer_lltype(Some(&registry), &layouts, &format!("*mut {tag}")).expect("raw storage");
+    // Every spelling of an argument is one type.
+    registry
+        .fields
+        .insert("a::Node".to_string(), vec![("word".into(), "isize".into())]);
+    let of_arg = |arg: &str| {
+        raw_pointer_lltype(Some(&registry), &layouts, &format!("*mut {tag}<{arg}>"))
+            .expect("raw storage")
+    };
+    assert_eq!(of_arg("Node"), of_arg("a::Node"));
+    assert_ne!(of_arg("a::Node"), of_arg("b::Node"));
+    let LowLevelType::Ptr(ptr) = &declared else {
+        panic!("a pointer to raw storage is a Ptr, got {declared:?}");
+    };
+    assert!(matches!(ptr.TO, PtrTarget::Struct(_)), "{:?}", ptr.TO);
+    assert_eq!(header_of(&registry), Some(rust_vec_lltype(&declared)));
+    registry.fields.remove(tag);
+    let opaque = LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Opaque(OpaqueType::new(tag)),
+    }));
+    assert_eq!(header_of(&registry), Some(rust_vec_lltype(&opaque)));
 
     let layout = layouts
         .borrow()

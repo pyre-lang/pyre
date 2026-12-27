@@ -10821,9 +10821,9 @@ impl<'a> Lowering<'a> {
     /// `ann_cast_int_to_ptr`). Shared by dest overlay (`*const MapNode`)
     /// and a pointer-niche Option whose payload is `&RawStruct`.
     ///
-    /// `owner` spells the pointee with its arguments. A raw struct with a
-    /// layout is the registered Struct. The declared fields stand for a
-    /// struct that has none, and for a pointer the caller keeps `'gc'`.
+    /// `owner` spells the pointee with its arguments. A raw struct the
+    /// registry holds is the registered Struct. The declared fields stand
+    /// for any other struct, and for a pointer the caller keeps `'gc'`.
     pub(in crate::front::mir) fn raw_struct_ptr_lltype(
         &self,
         owner: &str,
@@ -10832,12 +10832,11 @@ impl<'a> Lowering<'a> {
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, Struct};
         if gckind == GcKind::Raw
-            && let Some(registered) =
-                crate::annotator::bookkeeper::raw_struct_ptr_lltype_from_layout(
-                    self.struct_fields,
-                    &self.struct_layouts,
-                    owner,
-                )
+            && let Some(registered) = crate::annotator::bookkeeper::raw_pointer_lltype(
+                self.struct_fields,
+                &self.struct_layouts,
+                &format!("*mut {owner}"),
+            )
         {
             return Some(registered);
         }
@@ -10875,7 +10874,7 @@ impl<'a> Lowering<'a> {
     /// `Ptr(Struct)` (`tyref_niche_option_payload_paint`) and Discriminant
     /// stamps the null to that PTRTYPE. A fn-ptr
     /// niche has no ADT pointee and yields `None`. Enum PTRTYPE is
-    /// `raw_enum_base_ptr_lltype` of the harvest enum-base row, gated by
+    /// `raw_pointer_lltype` of the harvest enum-base row, gated by
     /// `ty_is_raw_address`. Struct PTRTYPE is the overlay `Ptr(Struct)` of
     /// a pointee whose declared `_gckind` is Raw (`declared_raw_adt_node` /
     /// `history.getkind` of `Ptr(TO)` from `TO._gckind`). A GcType seed
@@ -10896,14 +10895,11 @@ impl<'a> Lowering<'a> {
                 ) {
                     return None;
                 }
-                let name = raw_address_owner_root(
-                    &payload,
-                    self.llbc,
-                    self.tombstoned_leaves,
-                    self.gc_struct_ids,
-                    &self.raw_alloc_flavor_structs,
-                )?;
-                crate::annotator::bookkeeper::raw_enum_base_ptr_lltype(self.struct_fields?, &name)
+                crate::annotator::bookkeeper::raw_pointer_lltype(
+                    self.struct_fields,
+                    &self.struct_layouts,
+                    &format!("*mut {owner}"),
+                )
             }
             TypeDeclKind::Struct(_) => self.raw_struct_ptr_lltype(
                 &owner,

@@ -2318,6 +2318,35 @@ pub(crate) fn discover_raw_struct_paths(
     paths
 }
 
+/// Structs and enums of this artefact that are raw storage, the pointees of
+/// an address word (`history.py` `getkind` of a raw `Ptr`).
+///
+/// Wider than [`discover_raw_struct_paths`]: an enum by value is its
+/// discriminant or its payload, but a pointer to it is one address either way.
+pub(crate) fn discover_raw_pointee_paths(
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    llbc.iter_type_decls()
+        .filter(|decl| {
+            matches!(decl.kind, TypeDeclKind::Struct(_) | TypeDeclKind::Enum(_))
+                && llbc
+                    .transparent_scalar_kind(decl.item_meta.name_path_str())
+                    .is_none()
+                && type_decl_is_raw_word_owner(
+                    decl,
+                    llbc,
+                    gc_struct_ids,
+                    immutable_fields,
+                    raw_alloc_flavor_structs,
+                )
+        })
+        .map(|decl| decl.item_meta.name_path())
+        .collect()
+}
+
 /// Path, register-bank kind, and inner width of a transparent scalar whose
 /// defining crate is outside the extraction set.
 ///
@@ -2473,7 +2502,7 @@ fn transparent_scalar_kind_type_flag(
     }
 }
 
-/// Publish the transparent scalars and the raw struct paths of the linked
+/// Publish the transparent scalars and the raw struct and pointee paths of the linked
 /// input on every artefact.
 ///
 /// The scalars go first. A raw struct may hold a transparent word another
@@ -2489,21 +2518,27 @@ pub(crate) fn link_raw_struct_paths(
     for llbc in llbcs {
         llbc.register_transparent_scalar_kinds(transparent_scalars.iter().cloned());
     }
-    let mut raw_structs: Vec<String> = llbcs
-        .iter()
-        .flat_map(|llbc| {
-            discover_raw_struct_paths(
-                llbc,
-                gc_struct_ids,
-                immutable_fields,
-                raw_alloc_flavor_structs,
-            )
-        })
-        .collect();
-    raw_structs.sort();
-    raw_structs.dedup();
+    let linked = |discover: fn(&Llbc, &_, &_, &_) -> Vec<String>| {
+        let mut paths: Vec<String> = llbcs
+            .iter()
+            .flat_map(|llbc| {
+                discover(
+                    llbc,
+                    gc_struct_ids,
+                    immutable_fields,
+                    raw_alloc_flavor_structs,
+                )
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    let raw_structs = linked(discover_raw_struct_paths);
+    let raw_pointees = linked(discover_raw_pointee_paths);
     for llbc in llbcs {
         llbc.register_raw_struct_paths(raw_structs.iter().cloned());
+        llbc.register_raw_pointee_paths(raw_pointees.iter().cloned());
     }
 }
 

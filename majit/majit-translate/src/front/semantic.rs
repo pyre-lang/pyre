@@ -246,6 +246,10 @@ pub struct FieldRow {
     /// spelling may be a header pointer, but the field contains three words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_vec: Option<bool>,
+    /// Rank the owner's `_immutable_fields_` declares for this field
+    /// (`lltype.py` `Struct._immutable_field`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable: Option<crate::model::ImmutableRank>,
 }
 
 impl FieldRow {
@@ -259,6 +263,7 @@ impl FieldRow {
             is_fieldless_enum: false,
             is_rustc_pointer_niche: false,
             native_vec: None,
+            immutable: None,
         }
     }
 
@@ -272,11 +277,17 @@ impl FieldRow {
             is_fieldless_enum: false,
             is_rustc_pointer_niche: false,
             native_vec: None,
+            immutable: None,
         }
     }
 
     pub fn with_native_vec(mut self, optional: Option<bool>) -> Self {
         self.native_vec = optional;
+        self
+    }
+
+    pub fn with_immutable(mut self, rank: Option<crate::model::ImmutableRank>) -> Self {
+        self.immutable = rank;
         self
     }
 
@@ -352,6 +363,8 @@ impl<'de> Deserialize<'de> for FieldRow {
                 is_rustc_pointer_niche: bool,
                 #[serde(default)]
                 native_vec: Option<bool>,
+                #[serde(default)]
+                immutable: Option<crate::model::ImmutableRank>,
             },
         }
         match De::deserialize(deserializer)? {
@@ -365,6 +378,7 @@ impl<'de> Deserialize<'de> for FieldRow {
                 is_fieldless_enum,
                 is_rustc_pointer_niche,
                 native_vec,
+                immutable,
             } => Ok(Self {
                 name,
                 ty,
@@ -374,6 +388,7 @@ impl<'de> Deserialize<'de> for FieldRow {
                 is_fieldless_enum,
                 is_rustc_pointer_niche,
                 native_vec,
+                immutable,
             }),
         }
     }
@@ -1410,17 +1425,28 @@ impl StructFieldRegistry {
             .strip_prefix("*mut ")
             .or_else(|| spelling.strip_prefix("*const "));
         match pointee {
-            Some(pointee) if self.names_raw_struct(pointee.trim()) => "*const u8",
+            Some(pointee) if self.names_raw_word_owner(pointee) => "*const u8",
             _ => type_str,
         }
     }
 
-    /// True when `name` is one owner and that owner is a raw struct. A bare
-    /// leaf two modules share has no `StructId`: the other may be a GC struct.
-    fn names_raw_struct(&self, name: &str) -> bool {
-        let names_one_struct =
-            name.contains("::") || majit_ir::descr::struct_id_for_name(name).is_some();
-        names_one_struct && self.is_raw_word_struct_owner(name)
+    /// True when `name` is one owner and that owner is raw storage.
+    ///
+    /// `class_identity` records a bare leaf two modules share as `None`: the
+    /// other may be a GC struct. A leaf with one identity is that
+    /// declaration. A leaf without a record is a declaration that has no
+    /// class, a fieldless enum for one.
+    pub(crate) fn names_raw_word_owner(&self, name: &str) -> bool {
+        // A path inside an argument (`S<a::Arg>`) does not qualify the owner.
+        let owner = majit_ir::descr::strip_generic_args(name.trim());
+        if !self.is_raw_word_struct_owner(&owner) {
+            return false;
+        }
+        match self.class_identity.get(owner.as_ref()) {
+            Some(None) => owner.contains("::"),
+            Some(Some(identity)) => self.is_raw_word_struct_owner(&identity.spelling),
+            None => true,
+        }
     }
 
     /// `rlist.py` `ListRepr.items`: `_items` is an object-ref `GcArray`.

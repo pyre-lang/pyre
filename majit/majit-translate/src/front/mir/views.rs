@@ -9558,8 +9558,12 @@ pub(crate) fn rust_vec_header_lltype(
     let item = match kind {
         majit_ir::rvec::VecItemKind::Int => match item_spelling {
             Some("usize" | "u64") => LowLevelType::Unsigned,
-            Some(spelling) => raw_struct_item_ptr_lltype(spelling, struct_fields, struct_layouts)
-                .unwrap_or(LowLevelType::Signed),
+            Some(spelling) => crate::annotator::bookkeeper::raw_pointer_lltype(
+                struct_fields,
+                struct_layouts,
+                spelling,
+            )
+            .unwrap_or(LowLevelType::Signed),
             None => LowLevelType::Signed,
         },
         majit_ir::rvec::VecItemKind::Float => LowLevelType::Float,
@@ -9568,23 +9572,6 @@ pub(crate) fn rust_vec_header_lltype(
         }
     };
     rust_vec_lltype(&item)
-}
-
-/// `Ptr` of the registered raw struct a `*mut T` / `*const T` item points
-/// to. A pointer to a primitive stays the address word.
-fn raw_struct_item_ptr_lltype(
-    item: &str,
-    struct_fields: Option<&crate::front::StructFieldRegistry>,
-    struct_layouts: &crate::codewriter::call::StructLayoutTable,
-) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    let pointee = item
-        .strip_prefix("*mut ")
-        .or_else(|| item.strip_prefix("*const "))?;
-    crate::annotator::bookkeeper::raw_struct_ptr_lltype_from_layout(
-        struct_fields,
-        struct_layouts,
-        pointee.trim(),
-    )
 }
 
 /// Stamp `rust_vec_lltype` on `var` when `ty` is a one-word `Vec`.
@@ -9872,20 +9859,27 @@ fn rust_vec_one_word_copy_struct_physical(ty: &TyRef, llbc: &Llbc) -> Option<Str
 }
 
 /// `*mut T` spelling of a `Vec` item that points to a raw
-/// struct (`Llbc::is_raw_struct_path`), with the declaring crate and the
+/// struct or enum (`Llbc::is_raw_pointee_path`) or is `void *`, with the declaring crate and the
 /// type arguments of `T`. `history.py` `getkind` of a `Ptr`
 /// whose `TO._gckind` is `'raw'` is `'int'`; the pointee's declaration
 /// answers that, the item spelling does not.
+///
+/// `*const T` and `*mut T` are one spelling. A Rust `*mut T` coerces to
+/// `*const T` without a cast, and `rffi.py` `CONST_VOIDP` differs from
+/// `VOIDP` only in how C renders it.
 fn rust_vec_raw_struct_ptr_item(ty: &TyRef, llbc: &Llbc) -> Option<String> {
     let item = rust_vec_item_tyref(ty, llbc)?;
     let item = tyref_node(&item, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
     let pointee = strip_ty_indirections(item.get("RawPtr")?.as_array()?.first()?, llbc)
-        .and_then(|node| type_node_peel_aliases(node, llbc))?;
+        .and_then(|node| type_node_peel_aliases_subst(node, llbc))?;
+    let pointee = pointee.as_ref();
     let path = llbc
         .type_by_id(adt_node_def_id(pointee)?)?
         .item_meta
         .name_path_str();
-    if !llbc.is_raw_struct_path(path) {
+    if !llbc.is_raw_pointee_path(path)
+        && !crate::annotator::bookkeeper::is_c_void_leaf_spelling(path)
+    {
         return None;
     }
     Some(format!(

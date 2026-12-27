@@ -5137,6 +5137,16 @@ mod tests {
             )],
         );
         reg.raw_word_owners.insert(inner.to_string());
+        reg.fields.insert(
+            "mmap::Tag".to_string(),
+            vec![("__discriminant".into(), "u8".into())],
+        );
+        reg.raw_word_owners.insert("mmap::Tag".to_string());
+        reg.fields.insert(
+            "mmap::Empty".to_string(),
+            Vec::<crate::front::semantic::FieldRow>::new(),
+        );
+        reg.raw_word_owners.insert("mmap::Empty".to_string());
         bk.set_struct_fields(Rc::new(reg));
         let mut cc = crate::call::CallControl::new();
         cc.set_struct_layout(
@@ -5214,7 +5224,8 @@ mod tests {
     }
 
     /// The items of a `Vec<*mut T>` of a raw struct are `SomePtr` of the
-    /// registered struct, an int-kinded word.
+    /// registered struct, an int-kinded word that does not merge with an
+    /// integer. The kind does not depend on the layout table.
     #[test]
     fn raw_struct_pointer_vec_item_is_the_registered_ptrtype() {
         let (bk, _ids) = raw_mapped_obj_bk();
@@ -5227,6 +5238,59 @@ mod tests {
         };
         assert_eq!(*s_vec.s_item, s_ptr);
         assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Int));
+
+        assert!(bk.raw_struct_ptr_annotation("mmap::Tag").is_none());
+        let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*const mmap::Tag>") else {
+            panic!("Vec<*const T> must be SomeRustVec");
+        };
+        assert_eq!(s_vec.item_kind(), Some(majit_ir::rvec::VecItemKind::Int));
+        assert!(matches!(&*s_vec.s_item, SomeValue::Ptr(_)));
+        let s_int = SomeValue::Integer(crate::annotator::model::SomeInteger::new(false, false));
+        assert!(crate::annotator::model::unionof([&*s_vec.s_item, &s_int]).is_err());
+
+        // A field of the item's spelling has the item's annotation, so the
+        // field can be appended.
+        for item in [
+            "*mut mmap::MappedObj",
+            "*mut mmap::Tag",
+            "*const mmap::Tag",
+            "*mut mmap::Empty",
+            "*mut core::ffi::c_void",
+        ] {
+            let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec(&format!("Vec<{item}>"))
+            else {
+                panic!("Vec<{item}> must be SomeRustVec");
+            };
+            assert_eq!(bk.project_struct_field_type(item), *s_vec.s_item, "{item}");
+        }
+        // A declared struct without fields is a Struct, not an opaque type.
+        let Some(SomeValue::Ptr(s_empty)) = bk.raw_struct_ptr_annotation("mmap::Empty") else {
+            panic!("a pointer to an empty raw struct is SomePtr");
+        };
+        assert!(matches!(
+            s_empty.ll_ptrtype.TO,
+            crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(_)
+        ));
+
+        let without_layouts = super::super::bookkeeper::Bookkeeper::new();
+        without_layouts.set_struct_fields(Rc::new(
+            bk.struct_fields
+                .borrow()
+                .as_deref()
+                .cloned()
+                .expect("registry"),
+        ));
+        for vec in ["Vec<*mut mmap::Tag>", "Vec<*mut core::ffi::c_void>"] {
+            let Some(SomeValue::RustVec(s_vec)) = without_layouts.project_rust_vec(vec) else {
+                panic!("{vec} must be SomeRustVec");
+            };
+            assert_eq!(
+                s_vec.item_kind(),
+                Some(majit_ir::rvec::VecItemKind::Int),
+                "{vec}"
+            );
+            assert!(matches!(&*s_vec.s_item, SomeValue::Ptr(_)), "{vec}");
+        }
 
         let Some(SomeValue::RustVec(s_vec)) = bk.project_rust_vec("Vec<*mut pyobject::PyObject>")
         else {

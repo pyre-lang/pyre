@@ -8142,18 +8142,6 @@ fn ensure_enum_variant_instance_layout_raw_struct_pointer_is_a_raw_word() {
     for owner in ["engine::raw_cell::Cell", "raw_cell::Cell", "Cell"] {
         registry.raw_word_owners.insert(owner.to_string());
     }
-    // The program's id table holds a bare leaf only when one module declares
-    // it; that is what lets `*mut Cell` name `raw_cell::Cell`.
-    let _ids = crate::test_support::register_struct_registries_serialized(
-        ["Cell", "Node"]
-            .map(|leaf| {
-                let owner = format!("raw_cell::{leaf}");
-                let id = majit_ir::descr::StructId::from_canonical(&owner);
-                (leaf.to_string(), Some(id))
-            })
-            .into(),
-        std::collections::HashMap::new(),
-    );
     let tombstoned = std::collections::HashSet::new();
     let layouts = crate::codewriter::call::StructLayoutTable::default();
     let vsid = majit_ir::descr::StructId::from_canonical("e::E::V");
