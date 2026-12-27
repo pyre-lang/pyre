@@ -355,13 +355,22 @@ impl PackSet {
         graph: &mut DependencyGraph,
         state: &mut VecScheduleState,
         ops: &[OpRc],
-    ) {
+    ) -> Result<(), NotAVectorizeableLoop> {
+        let orig_len = self.packs.len();
         let mut newpacks = Vec::new();
-        let mut kept = Vec::with_capacity(self.packs.len());
-        for mut pack in self.packs.drain(..) {
+        let mut kept = Vec::with_capacity(orig_len);
+        for (orig_idx, mut pack) in self.packs.drain(..).enumerate() {
             let load = pack.pack_load(vec_reg_size, graph, state, ops);
             if load > Pack::FULL {
-                pack.split(&mut newpacks, vec_reg_size, graph, state, ops);
+                pack.split(
+                    orig_idx,
+                    &mut newpacks,
+                    orig_len,
+                    vec_reg_size,
+                    graph,
+                    state,
+                    ops,
+                )?;
                 kept.push(pack);
                 continue;
             }
@@ -379,6 +388,7 @@ impl PackSet {
             pack.update_pack_of_nodes(pi, graph);
         }
         self.packs = kept;
+        Ok(())
     }
 
     /// vector.py: combine_packset()
@@ -1299,7 +1309,12 @@ impl VectorizingOptimizerState {
         loop_.unroll_loop_iterations(self.unroll_count, align_unroll, arena);
 
         // vector.py:250-253: vectorize — build graph, find adjacent memory refs
-        let mut graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
+        let mut graph = DependencyGraph::build_for_loop(loop_, &constant_of);
+        let mut graph_ops: Vec<OpRc> = graph
+            .nodes
+            .iter()
+            .filter_map(|n| n.op_rc().cloned())
+            .collect();
         // VecScheduleState is created before find_adjacent_memory_refs/
         // extend_packset because PackSet::can_be_packed now consults it via
         // isomorphic (vector.py: packset.can_be_packed reaches
@@ -1308,7 +1323,9 @@ impl VectorizingOptimizerState {
         let start_pos = loop_
             .operations
             .iter()
-            .map(|op| op.pos().get().raw())
+            .map(|op| op.pos().get())
+            .filter(|r| !r.is_none())
+            .map(|r| r.raw())
             .max()
             .unwrap_or(0)
             + 1;
@@ -1331,7 +1348,7 @@ impl VectorizingOptimizerState {
         // vector.py: extend and combine — combine_packset raises
         // NotAVectorizeableLoop on an empty packset (vector.py).
         self.extend_packset(&graph, &mut sched_state);
-        self.combine_packset(&mut graph, &mut sched_state, &loop_.operations)?;
+        self.combine_packset(&mut graph, &mut sched_state, &graph_ops)?;
 
         // vector.py: schedule with cost model
         let packset = self.packset.take().unwrap_or_default();
@@ -1352,7 +1369,7 @@ impl VectorizingOptimizerState {
             if !pack.is_accumulating {
                 continue;
             }
-            let first_op = &loop_.operations[pack.members[0]];
+            let first_op = &graph_ops[pack.members[0]];
             if first_op.opcode.is_guard() {
                 continue;
             }
@@ -1364,7 +1381,7 @@ impl VectorizingOptimizerState {
             };
             let operator = pack.operator.unwrap_or('+');
             for &member_idx in &pack.members {
-                let op = &loop_.operations[member_idx];
+                let op = &graph_ops[member_idx];
                 if op.opcode.is_guard() {
                     continue;
                 }
@@ -1386,7 +1403,7 @@ impl VectorizingOptimizerState {
             // seed's forwarded VectorizationInfo from the same cache that
             // VectorizationInfo(op) populated, not a separate inline slot.
             let bytesize: i32 = sched_state
-                .forwarded_vecinfo_for_ref(seed, &loop_.operations)
+                .forwarded_vecinfo_for_ref(seed, &graph_ops)
                 .getbytesize() as i32;
             let vec_reg_size: i32 = self.vec_size as i32;
             let count = (vec_reg_size / bytesize) as usize;
@@ -1465,7 +1482,7 @@ impl VectorizingOptimizerState {
                 if all_ready && !pack_emitted[pack_idx] {
                     pack_emitted[pack_idx] = true;
                     for &member_idx in &pack.members {
-                        let mut member_op = (*loop_.operations[member_idx]).clone();
+                        let mut member_op = (*graph_ops[member_idx]).clone();
                         pre_emit_guard_accum(&sched_state, &mut member_op, arena);
                         sched_state.renamer.rename(&mut member_op);
                         // Bind the renamed args (e.g. accumulation-renamed vec
@@ -1482,14 +1499,14 @@ impl VectorizingOptimizerState {
                         let member_op = OpRc::new_in(arena, member_op);
                         // schedule.py keeps the original member box alive through the
                         // operands that still name it; the arena owns both.
-                        arena.adopt_op(&loop_.operations[member_idx]);
+                        arena.adopt_op(&graph_ops[member_idx]);
                         arena.adopt_op(&member_op);
-                        loop_.operations[member_idx] = member_op;
+                        graph_ops[member_idx] = member_op;
                     }
-                    turn_into_vector(&mut sched_state, pack, &loop_.operations, arena);
+                    turn_into_vector(&mut sched_state, pack, &graph_ops, arena)?;
                 }
             } else {
-                let mut scalar_op = (*loop_.operations[node_idx]).clone();
+                let mut scalar_op = (*graph_ops[node_idx]).clone();
                 pre_emit_guard_accum(&sched_state, &mut scalar_op, arena);
                 sched_state.renamer.rename(&mut scalar_op);
                 ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen, arena);
@@ -1556,7 +1573,7 @@ impl VectorizingOptimizerState {
         // vector.py: re-schedule the trace to drop pure operations left
         // dead by guard strengthening (graph = DependencyGraph(loop);
         // state = SchedulerState(cpu, graph); state.schedule()).
-        let cleanup_graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
+        let cleanup_graph = DependencyGraph::build_for_loop(loop_, &constant_of);
         let cleanup_start_pos = loop_
             .operations
             .iter()
@@ -1844,7 +1861,7 @@ impl VectorizingOptimizerState {
         }
 
         // `vector.py` `PackSet.split_overloaded_packs`.
-        packset.split_overloaded_packs(self.vec_size as i32, graph, state, ops);
+        packset.split_overloaded_packs(self.vec_size as i32, graph, state, ops)?;
         Ok(())
     }
 
@@ -1864,8 +1881,8 @@ impl VectorizingOptimizerState {
         loop_: &VectorLoop,
         constant_of: &dyn Fn(&Operand) -> Option<i64>,
     ) -> Option<DependencyGraph> {
-        // vector.py:529: graph = DependencyGraph(loop)
-        let mut graph = DependencyGraph::build(&loop_.operations_as_ops(), constant_of);
+        // vector.py: graph = DependencyGraph(loop)
+        let mut graph = DependencyGraph::build_for_loop(loop_, constant_of);
         // vector.py:530-533: zero_deps = every node with no backward deps.
         // Keyed by node position (like `guards`, `Path`, and the final loop),
         // not `Node.idx` — an imaginary node's idx is a synthetic sentinel.
@@ -1919,7 +1936,7 @@ impl VectorizingOptimizerState {
                 for node in &modify_later {
                     graph.remove_edge_to(*node, guard_idx);
                 }
-                // vector.py:568-573: the early exit inherits every edge starting
+                // vector.py: the early exit inherits every edge starting
                 // at the guard; the guard then only provides to the early exit.
                 let provides: Vec<usize> = graph.nodes[guard_idx]
                     .provides()
@@ -1931,12 +1948,10 @@ impl VectorizingOptimizerState {
                     graph.edge_to(earlyexit, target, None, true);
                     graph.remove_edge_to(guard_idx, target);
                 }
-                // vector.py:574-577
+                // vector.py: mark the shared `OpRc` owned by the graph so
+                // `SchedulerState::schedule` retains its descriptor and failargs.
                 graph.edge_to(guard_idx, earlyexit, None, false);
-                let guard_op = loop_
-                    .operations
-                    .get(guard_idx)
-                    .expect("dependency guard index must refer to a loop operation");
+                let guard_op = graph.nodes[guard_idx].op();
                 self.mark_guard(guard_op, loop_);
             }
         }
@@ -2011,20 +2026,29 @@ impl VectorizingOptimizerState {
         loop_.setup_vectorization(&mut sched_state, &constant_of);
 
         // First schedule operations for ILP before packing.
-        let dep_graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
+        let dep_graph = DependencyGraph::build_for_loop(loop_, &constant_of);
         let schedule = schedule_operations(&dep_graph);
-        if schedule.len() == loop_.operations.len() {
-            // Reorder by cheaply cloning the `OpRc`s (identity preserved).
+        let graph_ops_initial: Vec<OpRc> = dep_graph
+            .nodes
+            .iter()
+            .filter_map(|n| n.op_rc().cloned())
+            .collect();
+        if schedule.len() == graph_ops_initial.len() {
             let scheduled: Vec<OpRc> = schedule
                 .iter()
-                .map(|&i| loop_.operations[i].clone())
+                .map(|&i| graph_ops_initial[i].clone())
                 .collect();
             loop_.operations = scheduled;
             loop_.setup_vectorization(&mut sched_state, &constant_of);
         }
 
         // Then rebuild the dependency graph and find packs.
-        let dep_graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
+        let mut dep_graph = DependencyGraph::build_for_loop(loop_, &constant_of);
+        let mut graph_ops: Vec<OpRc> = dep_graph
+            .nodes
+            .iter()
+            .filter_map(|n| n.op_rc().cloned())
+            .collect();
         let seed_packs = dep_graph.find_packable_groups();
         if seed_packs.is_empty() {
             return None;
@@ -2035,6 +2059,14 @@ impl VectorizingOptimizerState {
         }
         Self::extend_packset_static(&mut pack_set, &dep_graph, &mut sched_state);
         Self::combine_packset_static(&mut pack_set);
+        pack_set
+            .split_overloaded_packs(
+                self.vec_size as i32,
+                &mut dep_graph,
+                &mut sched_state,
+                &graph_ops,
+            )
+            .ok()?;
         let profitable = pack_set.packs;
         if profitable.is_empty() {
             return None;
@@ -2051,7 +2083,7 @@ impl VectorizingOptimizerState {
             if !pack.is_accumulating {
                 continue;
             }
-            let first_op = &loop_.operations[pack.members[0]];
+            let first_op = &graph_ops[pack.members[0]];
             if first_op.opcode.is_guard() {
                 continue;
             }
@@ -2063,7 +2095,7 @@ impl VectorizingOptimizerState {
             };
             let operator = pack.operator.unwrap_or('+');
             for &member_idx in &pack.members {
-                let op = &loop_.operations[member_idx];
+                let op = &graph_ops[member_idx];
                 if op.opcode.is_guard() {
                     continue;
                 }
@@ -2085,7 +2117,7 @@ impl VectorizingOptimizerState {
             // seed's forwarded VectorizationInfo from the same cache that
             // VectorizationInfo(op) populated, not a separate inline slot.
             let bytesize: i32 = sched_state
-                .forwarded_vecinfo_for_ref(seed, &loop_.operations)
+                .forwarded_vecinfo_for_ref(seed, &graph_ops)
                 .getbytesize() as i32;
             let vec_reg_size: i32 = self.vec_size as i32;
             let count = (vec_reg_size / bytesize) as usize;
@@ -2171,7 +2203,7 @@ impl VectorizingOptimizerState {
                 if all_ready && !pack_emitted[pack_idx] {
                     pack_emitted[pack_idx] = true;
                     for &member_idx in &pack.members {
-                        let mut member_op = (*loop_.operations[member_idx]).clone();
+                        let mut member_op = (*graph_ops[member_idx]).clone();
                         pre_emit_guard_accum(&sched_state, &mut member_op, &ctx.arena);
                         sched_state.renamer.rename(&mut member_op);
                         // Bind the renamed args (e.g. accumulation-renamed vec
@@ -2188,14 +2220,14 @@ impl VectorizingOptimizerState {
                         let member_op = OpRc::new_in(&ctx.arena, member_op);
                         // schedule.py keeps the original member box alive through the
                         // operands that still name it; the arena owns both.
-                        ctx.arena.adopt_op(&loop_.operations[member_idx]);
+                        ctx.arena.adopt_op(&graph_ops[member_idx]);
                         ctx.arena.adopt_op(&member_op);
-                        loop_.operations[member_idx] = member_op;
+                        graph_ops[member_idx] = member_op;
                     }
-                    turn_into_vector(&mut sched_state, pack, &loop_.operations, &ctx.arena);
+                    turn_into_vector(&mut sched_state, pack, &graph_ops, &ctx.arena).ok()?;
                 }
             } else {
-                let mut scalar_op = (*loop_.operations[node_idx]).clone();
+                let mut scalar_op = (*graph_ops[node_idx]).clone();
                 pre_emit_guard_accum(&sched_state, &mut scalar_op, &ctx.arena);
                 sched_state.renamer.rename(&mut scalar_op);
                 ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen, &ctx.arena);
@@ -3107,7 +3139,13 @@ mod tests {
                     bx(OpRef::input_arg_int(107), &arena),
                 ],
             ),
-            Op::new(OpCode::Jump, &[bx(OpRef::input_arg_int(100), &arena)]),
+            Op::new(
+                OpCode::Jump,
+                &[
+                    bx(OpRef::input_arg_int(100), &arena),
+                    bx(OpRef::input_arg_int(101), &arena),
+                ],
+            ),
         ];
         assign_positions(&mut ops, 0);
 
@@ -4234,7 +4272,8 @@ mod tests {
             position: -1,
             operator: None,
         });
-        ps.split_overloaded_packs(16, &mut graph, &mut state, &ops);
+        ps.split_overloaded_packs(16, &mut graph, &mut state, &ops)
+            .unwrap();
         assert_eq!(ps.packs.len(), 2);
         assert_eq!(ps.packs[0].members, vec![0, 1]);
         assert_eq!(ps.packs[1].members, vec![2, 3]);
@@ -4252,7 +4291,8 @@ mod tests {
             position: -1,
             operator: None,
         });
-        ps3.split_overloaded_packs(16, &mut graph3, &mut state, &ops[..3]);
+        ps3.split_overloaded_packs(16, &mut graph3, &mut state, &ops[..3])
+            .unwrap();
         assert_eq!(ps3.packs.len(), 1);
         assert_eq!(ps3.packs[0].members, vec![0, 1]);
         assert_eq!(graph3.nodes[2].pack, None);
@@ -4268,7 +4308,9 @@ mod tests {
             position: -1,
             operator: None,
         });
-        ps_small.split_overloaded_packs(16, &mut graph_small, &mut state, &ops[..1]);
+        ps_small
+            .split_overloaded_packs(16, &mut graph_small, &mut state, &ops[..1])
+            .unwrap();
         assert!(ps_small.packs.is_empty());
         assert_eq!(graph_small.nodes[0].pack, None);
         assert_eq!(graph_small.nodes[0].priority, -100);
@@ -4605,5 +4647,48 @@ mod tests {
         assert_eq!(VectorizingOptimizer::get_unroll_count(8, 16), 1);
         // 0 byte smallest → 0
         assert_eq!(VectorizingOptimizer::get_unroll_count(0, 16), 0);
+    }
+
+    #[test]
+    fn test_analyse_index_calculations_reschedule_preserves_mark_guard_updates() {
+        let arena = CompileArena::new();
+        let i0 = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 0);
+        let i1 = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 1);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let i1_opnd = Operand::from_bound_inputarg(&i1);
+        let c10 = arena.mint_const(majit_ir::Value::Int(10));
+
+        let label = Op::new(OpCode::Label, &[i0_opnd, i1_opnd]);
+        label.pos().set(OpRef::void_op(0));
+        let cmp = OpRc::new_in(&arena, Op::new(OpCode::IntLt, &[i0_opnd, c10]));
+        cmp.pos().set(OpRef::int_op(1));
+        let guard = OpRc::new_in(
+            &arena,
+            Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&cmp)]),
+        );
+        guard.pos().set(OpRef::void_op(2));
+        let jump = Op::new(OpCode::Jump, &[i0_opnd, i1_opnd]);
+        jump.pos().set(OpRef::void_op(3));
+
+        let mut vloop = VectorLoop::new_rc(label, vec![cmp, guard.clone()], jump);
+        let opt = VectorizingOptimizerState::new();
+        let graph = opt
+            .analyse_index_calculations(&vloop, &|b| b.const_int())
+            .expect("guard should hoist");
+        let mut sched = SchedulerState::new(graph, 100);
+        sched.schedule(&mut vloop, &arena);
+
+        let emitted_guard = vloop
+            .operations
+            .iter()
+            .find(|op| op.opcode == OpCode::GuardTrue)
+            .expect("guard must remain emitted");
+        assert!(std::ptr::eq(&**emitted_guard, &*guard));
+        let exits_early = unsafe { emitted_guard.with_fail_descr(|fd| fd.exits_early()) };
+        assert_eq!(exits_early, Some(true));
+        let failargs = emitted_guard.getfailargs().expect("label failargs");
+        assert_eq!(failargs.len(), 2);
+        assert_eq!(failargs[0].to_opref(), i0_opnd.to_opref());
+        assert_eq!(failargs[1].to_opref(), i1_opnd.to_opref());
     }
 }

@@ -3929,7 +3929,13 @@ impl Op {
     /// `VecGuardFalse` inherit from `VectorGuardOp`, not `VectorOp`.
     pub fn is_vector(&self) -> bool {
         if matches!(self.opcode, OpCode::VecUnpackI | OpCode::VecUnpackF) {
-            return self.num_args() > 2 && self.arg(2).const_int().is_some_and(|v| v > 1);
+            assert!(
+                self.num_args() > 2,
+                "VEC_UNPACK_* requires count arg 2 (resoperation.py VectorOp.is_vector)"
+            );
+            return self.arg(2).const_int().expect(
+                "VEC_UNPACK_* arg 2 must be ConstInt (resoperation.py VectorOp.is_vector)",
+            ) > 1;
         }
         self.opcode.is_vector_op()
     }
@@ -8118,6 +8124,17 @@ mod tests {
         assert!(OpCode::VecLoadF.is_primitive_load());
         assert!(OpCode::SetarrayitemGc.is_primitive_store());
         assert!(OpCode::VecStore.is_primitive_store());
+    }
+
+    #[test]
+    #[should_panic(expected = "VEC_UNPACK_*")]
+    fn test_vec_unpack_missing_count_panics() {
+        let vec_op = OpRc::new(Op::new(OpCode::VecIntAdd, &[]));
+        let unpack = OpRc::new(Op::new(
+            OpCode::VecUnpackI,
+            &[Operand::from_bound_op(&vec_op)],
+        ));
+        let _ = unpack.is_vector();
     }
 
     // ── Consistency invariants ──

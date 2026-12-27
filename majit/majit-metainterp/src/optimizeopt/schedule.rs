@@ -56,6 +56,54 @@ pub struct Pack {
     pub operator: Option<char>,
 }
 
+/// `vector_ext.py` restriction dispatch categories for `Pack::opcount_filling_vector_register`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpRestrictKind {
+    Default,
+    Guard,
+    Load,
+    Store,
+}
+
+/// `rpython/jit/backend/llsupport/vector_ext.py` `VectorExt`.
+pub struct VectorExt;
+
+impl VectorExt {
+    /// `vector_ext.py` `VectorExt.get_operation_restriction` / `TR_MAPPING`.
+    pub fn get_operation_restriction(op: &Op) -> Result<OpRestrictKind, NotAVectorizeableLoop> {
+        match op.opcode.to_vector() {
+            Some(OpCode::VecLoadI | OpCode::VecLoadF) => Ok(OpRestrictKind::Load),
+            Some(OpCode::VecStore) => Ok(OpRestrictKind::Store),
+            Some(OpCode::VecGuardTrue | OpCode::VecGuardFalse) => Ok(OpRestrictKind::Guard),
+            Some(
+                OpCode::VecIntAdd
+                | OpCode::VecIntSub
+                | OpCode::VecIntMul
+                | OpCode::VecIntAnd
+                | OpCode::VecIntOr
+                | OpCode::VecIntXor
+                | OpCode::VecIntEq
+                | OpCode::VecIntNe
+                | OpCode::VecFloatAdd
+                | OpCode::VecFloatSub
+                | OpCode::VecFloatMul
+                | OpCode::VecFloatTrueDiv
+                | OpCode::VecFloatAbs
+                | OpCode::VecFloatNeg
+                | OpCode::VecIntSignext
+                | OpCode::VecCastFloatToSinglefloat
+                | OpCode::VecCastSinglefloatToFloat
+                | OpCode::VecCastFloatToInt
+                | OpCode::VecCastIntToFloat
+                | OpCode::VecFloatEq
+                | OpCode::VecFloatNe
+                | OpCode::VecIntIsTrue,
+            ) => Ok(OpRestrictKind::Default),
+            _ => Err(NotAVectorizeableLoop),
+        }
+    }
+}
+
 impl Pack {
     /// `schedule.py` `Pack.FULL`.
     pub const FULL: i32 = 0;
@@ -82,12 +130,13 @@ impl Pack {
             let from_bytesize = state
                 .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
                 .getbytesize() as i32;
-            let to_bytesize = if left.num_args() > 1 {
-                left.arg(1).const_int().map(|v| v as i32)
-            } else {
-                None
-            }
-            .unwrap_or_else(|| state.forwarded_vecinfo(left).getbytesize() as i32);
+            assert!(
+                left.num_args() > 1,
+                "INT_SIGNEXT/VEC_INT_SIGNEXT requires arg 1 (resoperation.py SignExtOp.cast_to_bytesize)"
+            );
+            let to_bytesize = left.arg(1).const_int().expect(
+                "INT_SIGNEXT/VEC_INT_SIGNEXT arg 1 must be ConstInt (resoperation.py SignExtOp.cast_to_bytesize)",
+            ) as i32;
             // `resoperation.py` `SignExtOp.cast_input_bytesize`.
             (from_bytesize, to_bytesize, vec_reg_size)
         } else {
@@ -114,25 +163,23 @@ impl Pack {
         let left = graph.nodes[self.members[0]].op();
         if left.opcode.result_type() == Type::Void {
             if left.opcode.is_primitive_store() {
-                let bytesize = left
+                let arr = left
                     .getdescr()
                     .and_then(majit_ir::descr::descr_arc_as_array_descr)
-                    .map(|arr| arr.item_size() as i32)
-                    .unwrap_or_else(|| {
-                        state
-                            .forwarded_vecinfo_for_ref(left.arg(2).to_opref(), ops)
-                            .getbytesize() as i32
-                    });
-                return bytesize * numops - vec_reg_size;
-            } else if left.opcode.is_guard()
-                && matches!(left.opcode, OpCode::GuardTrue | OpCode::GuardFalse)
-            {
-                let bytesize = state
-                    .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
-                    .getbytesize() as i32;
+                    .expect("primitive store requires ArrayDescr (schedule.py Pack.pack_load)");
+                let bytesize = arr.item_size() as i32;
                 return bytesize * numops - vec_reg_size;
             }
-            return 0;
+            assert!(
+                left.opcode.is_guard()
+                    && matches!(left.opcode, OpCode::GuardTrue | OpCode::GuardFalse),
+                "unsupported void op {:?} in Pack::pack_load (schedule.py Pack.pack_load)",
+                left.opcode
+            );
+            let bytesize = state
+                .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
+                .getbytesize() as i32;
+            return bytesize * numops - vec_reg_size;
         }
         if left.opcode.is_typecast() {
             let (from_bytesize, to_bytesize, input_bytesize) =
@@ -173,52 +220,60 @@ impl Pack {
         }
     }
 
-    /// `schedule.py` `Pack.opcount_filling_vector_register` dispatching to
-    /// `vector_ext.py` `{OpRestrict,GuardRestrict,LoadRestrict,StoreRestrict}`.
+    /// `schedule.py` `Pack.opcount_filling_vector_register` dispatching through
+    /// `vector_ext.py` `VectorExt.get_operation_restriction`.
     pub fn opcount_filling_vector_register(
         &self,
         vec_reg_size: i32,
         graph: &DependencyGraph,
         state: &mut VecScheduleState,
         ops: &[OpRc],
-    ) -> usize {
+    ) -> Result<usize, NotAVectorizeableLoop> {
         let left = graph.nodes[self.members[0]].op();
-        if left.opcode.is_primitive_load() {
-            let bytesize = left
-                .getdescr()
-                .and_then(majit_ir::descr::descr_arc_as_array_descr)
-                .map(|arr| arr.item_size() as i32)
-                .unwrap_or_else(|| state.forwarded_vecinfo(left).getbytesize() as i32);
-            return (vec_reg_size / bytesize.max(1)) as usize;
-        }
-        if left.opcode.is_primitive_store() {
-            let bytesize = left
-                .getdescr()
-                .and_then(majit_ir::descr::descr_arc_as_array_descr)
-                .map(|arr| arr.item_size() as i32)
-                .unwrap_or_else(|| {
-                    state
-                        .forwarded_vecinfo_for_ref(left.arg(2).to_opref(), ops)
-                        .getbytesize() as i32
-                });
-            return (vec_reg_size / bytesize.max(1)) as usize;
-        }
-        if left.opcode.is_guard() && matches!(left.opcode, OpCode::GuardTrue | OpCode::GuardFalse) {
-            let bytesize = state
-                .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
-                .getbytesize() as i32;
-            return (vec_reg_size / bytesize.max(1)) as usize;
-        }
-        if left.opcode.is_typecast() {
-            let (from_bytesize, to_bytesize, input_bytesize) =
-                Self::typecast_bytesizes(left, vec_reg_size, state, ops);
-            if to_bytesize <= from_bytesize {
-                return (input_bytesize / from_bytesize.max(1)) as usize;
+        match VectorExt::get_operation_restriction(left)? {
+            OpRestrictKind::Load => {
+                assert!(left.opcode.is_primitive_load());
+                let arr = left
+                    .getdescr()
+                    .and_then(majit_ir::descr::descr_arc_as_array_descr)
+                    .expect("LoadRestrict requires ArrayDescr (vector_ext.py LoadRestrict)");
+                let bytesize = arr.item_size() as i32;
+                assert!(bytesize > 0, "array item size must be positive");
+                Ok((vec_reg_size / bytesize) as usize)
             }
-            return (vec_reg_size / to_bytesize.max(1)) as usize;
+            OpRestrictKind::Store => {
+                assert!(left.opcode.is_primitive_store());
+                let arr = left
+                    .getdescr()
+                    .and_then(majit_ir::descr::descr_arc_as_array_descr)
+                    .expect("StoreRestrict requires ArrayDescr (vector_ext.py StoreRestrict)");
+                let bytesize = arr.item_size() as i32;
+                assert!(bytesize > 0, "array item size must be positive");
+                Ok((vec_reg_size / bytesize) as usize)
+            }
+            OpRestrictKind::Guard => {
+                let bytesize = state
+                    .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
+                    .getbytesize() as i32;
+                assert!(bytesize > 0, "guard arg bytesize must be positive");
+                Ok((vec_reg_size / bytesize) as usize)
+            }
+            OpRestrictKind::Default => {
+                if left.opcode.is_typecast() {
+                    let (from_bytesize, to_bytesize, input_bytesize) =
+                        Self::typecast_bytesizes(left, vec_reg_size, state, ops);
+                    if to_bytesize <= from_bytesize {
+                        assert!(from_bytesize > 0, "cast_from_bytesize must be positive");
+                        return Ok((input_bytesize / from_bytesize) as usize);
+                    }
+                    assert!(to_bytesize > 0, "cast_to_bytesize must be positive");
+                    return Ok((vec_reg_size / to_bytesize) as usize);
+                }
+                let bytesize = state.forwarded_vecinfo(left).getbytesize() as i32;
+                assert!(bytesize > 0, "vecinfo bytesize must be positive");
+                Ok((vec_reg_size / bytesize) as usize)
+            }
         }
-        let bytesize = state.forwarded_vecinfo(left).getbytesize() as i32;
-        (vec_reg_size / bytesize.max(1)) as usize
     }
 
     /// `schedule.py` `Pack.slice_operations`.
@@ -228,25 +283,31 @@ impl Pack {
         graph: &DependencyGraph,
         state: &mut VecScheduleState,
         ops: &[OpRc],
-    ) -> (Vec<usize>, Vec<usize>) {
-        let count = self.opcount_filling_vector_register(vec_reg_size, graph, state, ops);
+    ) -> Result<(Vec<usize>, Vec<usize>), NotAVectorizeableLoop> {
+        let count = self.opcount_filling_vector_register(vec_reg_size, graph, state, ops)?;
         assert!(count > 0);
         let oplist = self.members[..count].to_vec();
         let newoplist = self.members[count..].to_vec();
         assert_eq!(newoplist.len() + oplist.len(), self.members.len());
         assert!(!newoplist.is_empty());
-        (oplist, newoplist)
+        Ok((oplist, newoplist))
     }
 
     /// `schedule.py` `Pack.split`.
+    /// `self_pack_idx` is this pack's index in the caller's pack table; newly
+    /// split packs appended to `packlist` are stamped with
+    /// `newpack_base_idx + packlist_index`.
+    #[allow(clippy::too_many_arguments)]
     pub fn split(
         &mut self,
+        self_pack_idx: usize,
         packlist: &mut Vec<Pack>,
+        newpack_base_idx: usize,
         vec_reg_size: i32,
         graph: &mut DependencyGraph,
         state: &mut VecScheduleState,
         ops: &[OpRc],
-    ) {
+    ) -> Result<(), NotAVectorizeableLoop> {
         let mut current_idx: Option<usize> = None;
         loop {
             let load = match current_idx {
@@ -261,10 +322,14 @@ impl Pack {
                     None => &mut *self,
                     Some(idx) => &mut packlist[idx],
                 };
+                let stamp_idx = match current_idx {
+                    None => self_pack_idx,
+                    Some(idx) => newpack_base_idx + idx,
+                };
                 pack.clear(graph);
-                let (oplist, newoplist) = pack.slice_operations(vec_reg_size, graph, state, ops);
+                let (oplist, newoplist) = pack.slice_operations(vec_reg_size, graph, state, ops)?;
                 pack.members = oplist;
-                pack.update_pack_of_nodes(current_idx.unwrap_or(0), graph);
+                pack.update_pack_of_nodes(stamp_idx, graph);
                 let left_is_typecast = graph.nodes[pack.members[0]].op().opcode.is_typecast();
                 if !left_is_typecast {
                     assert!(pack.is_full(vec_reg_size, graph, state, ops));
@@ -280,11 +345,16 @@ impl Pack {
                 break;
             }
         }
+        let stamp_idx = match current_idx {
+            None => self_pack_idx,
+            Some(idx) => newpack_base_idx + idx,
+        };
         let pack = match current_idx {
             None => &*self,
             Some(idx) => &packlist[idx],
         };
-        pack.update_pack_of_nodes(current_idx.unwrap_or(0), graph);
+        pack.update_pack_of_nodes(stamp_idx, graph);
+        Ok(())
     }
 }
 
@@ -1537,23 +1607,22 @@ pub fn turn_into_vector(
     pack: &Pack,
     ops: &[OpRc],
     arena: &CompileArena,
-) {
+) -> Result<(), VectorizeError> {
     if pack.members.is_empty() {
-        return;
+        return Ok(());
     }
-    // schedule.py: check_if_pack_supported
-    if check_if_pack_supported(state, pack, ops).is_err() {
-        return;
-    }
+    // schedule.py: check_if_pack_supported -> NotAProfitableLoop / failnbail_transformation
+    check_if_pack_supported(state, pack, ops)?;
     let count = pack.members.len();
     let first_op = &ops[pack.members[0]];
 
     // schedule.py: costmodel.record_pack_savings
     state.costmodel.record_pack_savings(pack, count);
 
-    let Some(vec_opcode) = first_op.opcode.to_vector() else {
-        return; // not vectorizable
-    };
+    let vec_opcode = first_op
+        .opcode
+        .to_vector()
+        .ok_or(VectorizeError::NotVectorizeable)?;
 
     // schedule.py: build args list + prepare_arguments
     let mut args: Vec<OpRef> = first_op.getarglist().iter().map(|a| a.to_opref()).collect();
@@ -1615,6 +1684,7 @@ pub fn turn_into_vector(
 
     state.append_to_oplist(vecop, arena);
     assert!(count >= 1); // schedule.py
+    Ok(())
 }
 
 /// `schedule.py` `SchedulerState` — base dependency-graph scheduler that
@@ -1679,14 +1749,14 @@ impl SchedulerState {
         while i >= 0 {
             let idx = i as usize;
             let node_idx = delayed[idx];
-            let Some(node_op) = self.graph.nodes[node_idx].getoperation().cloned() else {
+            let Some(node_rc) = self.graph.nodes[node_idx].op_rc().cloned() else {
                 i -= 1;
                 if delayed.len() as isize <= i {
                     i = delayed.len() as isize - 1;
                 }
                 continue;
             };
-            let op_pos = node_op.pos().get();
+            let op_pos = node_rc.pos().get();
             if needs_resolving.contains(&op_pos) {
                 needs_resolving.swap_remove(&op_pos);
                 if !self.seen.contains(&op_pos) {
@@ -1699,9 +1769,9 @@ impl SchedulerState {
                             .map(|(var, _)| *var);
                         if let Some(var) = reuse {
                             self.renamer.start_renaming(op_pos, var, arena);
-                        } else if opindexvar.calculated_by(&node_op) {
+                        } else if opindexvar.calculated_by(&node_rc) {
                             self.seen.insert(op_pos);
-                            self.append_to_oplist(node_op, arena);
+                            self.append_rc_to_oplist(node_rc, arena);
                         } else {
                             let mut last = op_pos;
                             let mut next_pos = self.next_pos;
@@ -1725,8 +1795,8 @@ impl SchedulerState {
                             self.seen.insert(last);
                         }
                     } else {
-                        self.resolve_delayed(needs_resolving, delayed, &node_op, arena);
-                        self.append_to_oplist(node_op, arena);
+                        self.resolve_delayed(needs_resolving, delayed, &node_rc, arena);
+                        self.append_rc_to_oplist(node_rc, arena);
                         self.seen.insert(op_pos);
                     }
                 }
@@ -1746,6 +1816,15 @@ impl SchedulerState {
         self.renamer.rename(&mut op);
         VecScheduleState::rebind_op_args_in(&op, &[&self.oplist, &self.invariant_oplist]);
         let rc = OpRc::new_in(arena, op);
+        arena.adopt_op(&rc);
+        self.oplist.push(rc);
+    }
+
+    /// Append a shared `OpRc` from the dependency graph without cloning away
+    /// updates such as `mark_guard`'s descriptor or failargs.
+    pub fn append_rc_to_oplist(&mut self, rc: OpRc, arena: &CompileArena) {
+        self.renamer.rename_shared(&rc);
+        VecScheduleState::rebind_op_args_in(&rc, &[&self.oplist, &self.invariant_oplist]);
         arena.adopt_op(&rc);
         self.oplist.push(rc);
     }
@@ -1795,9 +1874,9 @@ impl SchedulerState {
         self.pre_emit(node_idx, true, arena);
         self.mark_emitted(node_idx);
         if !is_imaginary {
-            let op = self.graph.nodes[node_idx].op().clone();
-            self.seen.insert(op.pos().get());
-            self.append_to_oplist(op, arena);
+            let rc = self.graph.nodes[node_idx].op_rc().unwrap().clone();
+            self.seen.insert(rc.pos().get());
+            self.append_rc_to_oplist(rc, arena);
         }
     }
 
@@ -1875,8 +1954,8 @@ impl SchedulerState {
         }
         self.graph.clear_dependencies(node_idx);
         self.graph.nodes[node_idx].emitted = true;
-        if let Some(op) = self.graph.nodes[node_idx].op.as_mut() {
-            self.renamer.rename(op);
+        if let Some(op) = self.graph.nodes[node_idx].op_rc() {
+            self.renamer.rename_shared(op);
         }
     }
 
@@ -2361,5 +2440,86 @@ mod tests {
                 assert!(vadd_idx < i, "VecIntAdd must precede VecUnpackI");
             }
         }
+    }
+
+    #[test]
+    fn test_vector_ext_rejects_unsupported_op() {
+        let call = Op::new(OpCode::CallI, &[]);
+        let jump = Op::new(OpCode::Jump, &[]);
+        assert!(VectorExt::get_operation_restriction(&call).is_err());
+        assert!(VectorExt::get_operation_restriction(&jump).is_err());
+    }
+
+    #[test]
+    fn test_pack_split_uses_caller_index_space() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c1 = arena.mint_const(Value::Int(1));
+        let ops = vec![
+            make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(1), &arena),
+            make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(2), &arena),
+            make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(3), &arena),
+            make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(4), &arena),
+        ];
+        let mut graph = DependencyGraph::build_rc(&ops, &|b| b.const_int());
+        let mut state = VecScheduleState::new(100);
+        for op in &ops {
+            state.set_op_forwarded_vecinfo(op, &|b| b.const_int());
+        }
+        let mut pack = Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![0, 1, 2, 3],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        let mut newpacks = Vec::new();
+        pack.split(7, &mut newpacks, 10, 16, &mut graph, &mut state, &ops)
+            .unwrap();
+        assert_eq!(pack.members, vec![0, 1]);
+        assert_eq!(newpacks.len(), 1);
+        assert_eq!(newpacks[0].members, vec![2, 3]);
+        assert_eq!(graph.nodes[0].pack, Some(7));
+        assert_eq!(graph.nodes[1].pack, Some(7));
+        assert_eq!(graph.nodes[2].pack, Some(10));
+        assert_eq!(graph.nodes[3].pack, Some(10));
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported void op")]
+    fn test_pack_load_panics_on_unsupported_void_op() {
+        let arena = CompileArena::new();
+        let store = make_op_rc(OpCode::SetfieldGc, &[], OpRef::void_op(1), &arena);
+        let ops = vec![store];
+        let graph = DependencyGraph::build_rc(&ops, &|b| b.const_int());
+        let mut state = VecScheduleState::new(100);
+        let pack = Pack {
+            scalar_opcode: OpCode::SetfieldGc,
+            vector_opcode: OpCode::SetfieldGc,
+            members: vec![0],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        let _ = pack.pack_load(16, &graph, &mut state, &ops);
+    }
+
+    #[test]
+    fn test_turn_into_vector_returns_err_for_unsupported_pack() {
+        let arena = CompileArena::new();
+        let call = make_op_rc(OpCode::CallI, &[], OpRef::int_op(1), &arena);
+        let ops = vec![call];
+        let mut state = VecScheduleState::new(100);
+        let pack = Pack {
+            scalar_opcode: OpCode::CallI,
+            vector_opcode: OpCode::CallI,
+            members: vec![0],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        assert!(turn_into_vector(&mut state, &pack, &ops, &arena).is_err());
     }
 }

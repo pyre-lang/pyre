@@ -137,6 +137,33 @@ impl Renamer {
         true
     }
 
+    /// Rename args and guard failargs on a shared `Op` without requiring `&mut Op`.
+    pub fn rename_shared(&self, op: &Op) -> bool {
+        for i in 0..op.num_args() {
+            let arg = op.arg(i);
+            if let Some(renamed) = self.rename_map.get(&arg.to_opref()) {
+                op.setarg(i, renamed.clone());
+            }
+        }
+
+        if op.opcode.is_guard()
+            && let Some(mut fail_args) = op.getfailargs()
+        {
+            let mut changed = false;
+            for arg in fail_args.iter_mut() {
+                if let Some(renamed) = self.lookup(arg.to_opref()) {
+                    *arg = renamed;
+                    changed = true;
+                }
+            }
+            if changed {
+                op.setfailargs(fail_args);
+            }
+        }
+
+        true
+    }
+
     /// renamer.py: rename_failargs — rename a slice of fail_args.
     pub fn rename_failargs(&self, fail_args: &[OpRef]) -> Vec<OpRef> {
         fail_args.iter().map(|arg| self.rename_box(*arg)).collect()

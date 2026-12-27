@@ -11,7 +11,7 @@ use indexmap::IndexSet;
 
 use crate::optimizeopt::schedule::Pack;
 use majit_ir::operand::Operand;
-use majit_ir::{CompileArena, Op, OpCode, OpRef};
+use majit_ir::{CompileArena, Op, OpCode, OpRc, OpRef};
 
 // ── dependency.py: LOAD/MODIFY_COMPLEX_OBJ tables ─────────
 
@@ -65,11 +65,7 @@ fn modify_complex_obj_args(opcode: OpCode) -> Option<(usize, i32)> {
 
 /// dependency.py: side_effect_arguments — determine which args are
 /// destroyed (modified) by the operation. Returns Vec<(arg, argcell, destroyed)>.
-/// `arg_type_of` resolves an OpRef to its result type for the float check.
-fn side_effect_arguments(
-    op: &Op,
-    arg_type_of: &dyn Fn(OpRef) -> majit_ir::Type,
-) -> Vec<(OpRef, Option<OpRef>, bool)> {
+fn side_effect_arguments(op: &Op) -> Vec<(OpRef, Option<OpRef>, bool)> {
     let mut result = Vec::new();
     if op.opcode.is_complex_modify() {
         // dependency.py:218-230: known complex modification patterns
@@ -95,8 +91,8 @@ fn side_effect_arguments(
     } else {
         // dependency.py:232-240: generic side effect
         for arg in op.getarglist().iter() {
-            // dependency.py:237: arg.is_constant() or arg.type == 'f' → not destroyed
-            if arg.is_constant() || arg_type_of(arg.to_opref()) == majit_ir::Type::Float {
+            // dependency.py: arg.is_constant() or arg.type == 'f' → not destroyed
+            if arg.is_constant() || arg.type_() == majit_ir::Type::Float {
                 result.push((arg.to_opref(), None, false));
             } else {
                 result.push((arg.to_opref(), None, true));
@@ -247,9 +243,10 @@ static IMAGINARY_NODE_INDEX: AtomicI32 = AtomicI32::new(987_654_321);
 pub struct Node {
     /// Index in the ops list (dependency.py:134: opidx).
     pub idx: usize,
-    /// The operation (dependency.py:133: op). `None` for an imaginary node —
-    /// `ImaginaryNode.__init__` passes `op=None` (dependency.py).
-    pub op: Option<Op>,
+    /// The operation (`dependency.py` `Node.op`). `None` for an imaginary node.
+    /// Shared via `OpRc` so updates such as `mark_guard` are seen directly by
+    /// the scheduler without dropping descriptors or fail arguments.
+    pub op: Option<OpRc>,
     /// dependency.py:400 `dotlabel` — debug label carried only by imaginary
     /// nodes; `None` for real nodes.
     pub dotlabel: Option<String>,
@@ -279,6 +276,11 @@ pub struct Node {
 
 impl Node {
     pub fn new(op: Op, opidx: usize) -> Self {
+        Self::new_rc(OpRc::new(op), opidx)
+    }
+
+    /// Construct a node sharing the live `OpRc` (`dependency.py` `Node.__init__`).
+    pub fn new_rc(op: OpRc, opidx: usize) -> Self {
         Node {
             idx: opidx,
             op: Some(op),
@@ -333,6 +335,11 @@ impl Node {
 
     /// dependency.py `getoperation` — `self.op`, `None` when imaginary.
     pub fn getoperation(&self) -> Option<&Op> {
+        self.op.as_deref()
+    }
+
+    /// Return the shared `OpRc` handle when this node is not imaginary.
+    pub fn op_rc(&self) -> Option<&OpRc> {
         self.op.as_ref()
     }
 
@@ -340,7 +347,7 @@ impl Node {
     /// upstream where `node.op.<attr>` on an `ImaginaryNode` (op=None) raises.
     pub fn op(&self) -> &Op {
         self.op
-            .as_ref()
+            .as_deref()
             .expect("Node::op called on an imaginary node (op=None)")
     }
 
@@ -446,8 +453,72 @@ impl DependencyGraph {
             invariant_vars: indexmap::IndexMap::new(),
         };
 
-        graph.build_dependencies(ops, constant_of);
+        graph.build_dependencies(constant_of);
         graph
+    }
+
+    /// Build a dependency graph sharing live `OpRc` handles from a slice.
+    pub fn build_rc(ops: &[OpRc], constant_of: &dyn Fn(&Operand) -> Option<i64>) -> Self {
+        let nodes: Vec<Node> = ops
+            .iter()
+            .enumerate()
+            .map(|(idx, op)| Node::new_rc(op.clone(), idx))
+            .collect();
+
+        let mut graph = DependencyGraph {
+            nodes,
+            memory_refs: indexmap::IndexMap::new(),
+            index_vars: indexmap::IndexMap::new(),
+            guards: Vec::new(),
+            invariant_vars: indexmap::IndexMap::new(),
+        };
+
+        graph.build_dependencies(constant_of);
+        graph
+    }
+
+    /// `dependency.py` `DependencyGraph.__init__`: share live `OpRc`s from
+    /// `loop_.operations`, skip `is_jit_debug` ops, and populate `invariant_vars`
+    /// from the active label (`prefix_label` or `label`) vs `jump`.
+    pub fn build_for_loop(
+        loop_: &crate::optimizeopt::vector::VectorLoop,
+        constant_of: &dyn Fn(&Operand) -> Option<i64>,
+    ) -> Self {
+        let mut nodes = Vec::with_capacity(loop_.operations.len());
+        for op in &loop_.operations {
+            if op.opcode.is_jit_debug() {
+                continue;
+            }
+            let idx = nodes.len();
+            nodes.push(Node::new_rc(op.clone(), idx));
+        }
+        let mut graph = DependencyGraph {
+            nodes,
+            memory_refs: indexmap::IndexMap::new(),
+            index_vars: indexmap::IndexMap::new(),
+            guards: Vec::new(),
+            invariant_vars: indexmap::IndexMap::new(),
+        };
+        let active_label = loop_.prefix_label.as_ref().unwrap_or(&loop_.label);
+        graph.update_invariant_vars(active_label, &loop_.jump);
+        graph.build_dependencies(constant_of);
+        graph
+    }
+
+    /// `dependency.py` `DependencyGraph.update_invariant_vars`.
+    pub fn update_invariant_vars(&mut self, label_op: &Op, jump_op: &Op) {
+        assert_eq!(
+            label_op.num_args(),
+            jump_op.num_args(),
+            "label and jump arg counts must match (dependency.py update_invariant_vars)"
+        );
+        for i in 0..label_op.num_args() {
+            let label_box = label_op.arg(i).to_opref();
+            let jump_box = jump_op.arg(i).to_opref();
+            if label_box == jump_box {
+                self.invariant_vars.insert(label_box, ());
+            }
+        }
     }
 
     /// dependency.py — append an imaginary node (`op=None`) and return its
@@ -577,7 +648,7 @@ impl DependencyGraph {
 
     /// dependency.py: build_dependencies — construct def-use chains
     /// with DefTracker and IntegralForwardModification.
-    fn build_dependencies(&mut self, ops: &[Op], constant_of: &dyn Fn(&Operand) -> Option<i64>) {
+    fn build_dependencies(&mut self, constant_of: &dyn Fn(&Operand) -> Option<i64>) {
         let mut tracker = DefTracker::new(self);
         let mut intformod = IntegralForwardModification::new(constant_of);
 
@@ -629,10 +700,10 @@ impl DependencyGraph {
                 }
                 self.guards.push(i);
                 // dependency.py: build_guard_dependencies
-                self.build_guard_dependencies(i, &mut tracker, ops);
+                self.build_guard_dependencies(i, &mut tracker);
             } else {
                 // dependency.py:644: non-pure (memory side effects)
-                self.build_non_pure_dependencies(i, &mut tracker, ops);
+                self.build_non_pure_dependencies(i, &mut tracker);
             }
         }
 
@@ -641,12 +712,7 @@ impl DependencyGraph {
     }
 
     /// dependency.py: build_guard_dependencies
-    fn build_guard_dependencies(
-        &mut self,
-        guard_idx: usize,
-        tracker: &mut DefTracker,
-        _ops: &[Op],
-    ) {
+    fn build_guard_dependencies(&mut self, guard_idx: usize, tracker: &mut DefTracker) {
         let op = self.nodes[guard_idx].op().clone();
         // dependency.py:710-712: ignore invalidated & future condition & early exit guards
         if matches!(
@@ -695,17 +761,13 @@ impl DependencyGraph {
     /// dependency.py: guard_argument_protection
     fn guard_argument_protection(&mut self, guard_idx: usize, tracker: &mut DefTracker) {
         let op = self.nodes[guard_idx].op().clone();
-        // dependency.py:657-664: redefine non-constant, non-int, non-float args (pointers)
+        // dependency.py: redefine non-constant, non-int, non-float args (pointers)
         for arg in op.getarglist().iter() {
             if arg.is_constant() || arg.is_none() {
                 continue;
             }
-            // dependency.py:658: arg.type not in ('i','f')
-            // Look up the defining op's result type to determine arg type.
-            let arg_type = tracker
-                .definition(arg.to_opref())
-                .map(|def_idx| self.nodes[def_idx].op().opcode.result_type())
-                .unwrap_or(majit_ir::Type::Ref); // unknown → assume ref (conservative)
+            // dependency.py: arg.type not in ('i','f')
+            let arg_type = arg.type_();
             if arg_type != majit_ir::Type::Int && arg_type != majit_ir::Type::Float {
                 tracker.define(arg.to_opref(), guard_idx);
             }
@@ -745,12 +807,7 @@ impl DependencyGraph {
     }
 
     /// dependency.py: build_non_pure_dependencies
-    fn build_non_pure_dependencies(
-        &mut self,
-        node_idx: usize,
-        tracker: &mut DefTracker,
-        _ops: &[Op],
-    ) {
+    fn build_non_pure_dependencies(&mut self, node_idx: usize, tracker: &mut DefTracker) {
         let op = self.nodes[node_idx].op().clone();
 
         if self.nodes[node_idx].loads_from_complex_object() {
@@ -765,23 +822,13 @@ impl DependencyGraph {
                     Self::depends_on_arg_static(tracker, cobj, node_idx, &mut self.nodes);
                     Self::depends_on_arg_static(tracker, index_var, node_idx, &mut self.nodes);
                 } else {
-                    // dependency.py:750: no index arg
+                    // dependency.py: no index arg
                     Self::depends_on_arg_static(tracker, cobj, node_idx, &mut self.nodes);
                 }
             }
         } else {
             // dependency.py: side_effect_arguments processing
-            let nodes_ref = &self.nodes;
-            let arg_type_of = |opref: OpRef| -> majit_ir::Type {
-                // Look up the defining op's result type
-                nodes_ref
-                    .iter()
-                    .filter_map(|n| n.getoperation())
-                    .find(|op| op.pos().get() == opref)
-                    .map(|op| op.opcode.result_type())
-                    .unwrap_or(majit_ir::Type::Int)
-            };
-            let side_effects = side_effect_arguments(&op, &arg_type_of);
+            let side_effects = side_effect_arguments(&op);
             for (arg, argcell, destroyed) in &side_effects {
                 if let Some(cell) = argcell {
                     // dependency.py:754-757: exact cell tracking
@@ -2005,5 +2052,66 @@ mod tests {
         assert!(!schedule.contains(&earlyexit));
         assert_eq!(schedule.last(), Some(&2));
         assert!(schedule.contains(&0) && schedule.contains(&1));
+    }
+
+    #[test]
+    fn build_for_loop_skips_jit_debug_and_tracks_invariants() {
+        let arena = CompileArena::new();
+        let i0 = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 0);
+        let i1 = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 1);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let i1_opnd = Operand::from_bound_inputarg(&i1);
+        let c1 = arena.mint_const(majit_ir::Value::Int(1));
+
+        let label = Op::new(OpCode::Label, &[i0_opnd, i1_opnd]);
+        label.pos().set(OpRef::void_op(0));
+        let dmp = OpRc::new_in(&arena, Op::new(OpCode::DebugMergePoint, &[]));
+        dmp.pos().set(OpRef::void_op(1));
+        let jd = OpRc::new_in(&arena, Op::new(OpCode::JitDebug, &[]));
+        jd.pos().set(OpRef::void_op(2));
+        let add = OpRc::new_in(&arena, Op::new(OpCode::IntAdd, &[i0_opnd, c1]));
+        add.pos().set(OpRef::int_op(3));
+        let jump = Op::new(OpCode::Jump, &[Operand::from_bound_op(&add), i1_opnd]);
+        jump.pos().set(OpRef::void_op(4));
+
+        let vloop =
+            crate::optimizeopt::vector::VectorLoop::new_rc(label, vec![dmp, add.clone(), jd], jump);
+        let graph = DependencyGraph::build_for_loop(&vloop, &|b| b.const_int());
+        assert_eq!(graph.nodes.len(), 1);
+        assert!(std::ptr::eq(&**graph.nodes[0].op_rc().unwrap(), &*add));
+        assert!(!graph.invariant_vars.contains_key(&i0_opnd.to_opref()));
+        assert!(graph.invariant_vars.contains_key(&i1_opnd.to_opref()));
+
+        // prefix_label takes precedence over label when present.
+        let mut vloop_prefix = vloop;
+        let prefix_label = Op::new(OpCode::Label, &[i0_opnd, i1_opnd]);
+        prefix_label.pos().set(OpRef::void_op(5));
+        vloop_prefix.prefix_label = Some(prefix_label);
+        let graph_prefix = DependencyGraph::build_for_loop(&vloop_prefix, &|b| b.const_int());
+        assert!(
+            graph_prefix
+                .invariant_vars
+                .contains_key(&i1_opnd.to_opref())
+        );
+    }
+
+    #[test]
+    fn guard_argument_protection_reads_operand_type() {
+        let i_in = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 0);
+        let f_in = majit_ir::InputArg::from_type_rc(majit_ir::Type::Float, 1);
+        let r_in = majit_ir::InputArg::from_type_rc(majit_ir::Type::Ref, 2);
+        let i_opnd = Operand::from_bound_inputarg(&i_in);
+        let f_opnd = Operand::from_bound_inputarg(&f_in);
+        let r_opnd = Operand::from_bound_inputarg(&r_in);
+
+        let guard = Op::new(OpCode::GuardTrue, &[i_opnd, f_opnd, r_opnd]);
+        guard.pos().set(OpRef::void_op(1));
+        let mut graph = DependencyGraph::build(&[guard], &|b| b.const_int());
+        let mut tracker = DefTracker::new(&graph);
+        graph.guard_argument_protection(0, &mut tracker);
+
+        assert!(!tracker.is_defined(i_opnd.to_opref()));
+        assert!(!tracker.is_defined(f_opnd.to_opref()));
+        assert_eq!(tracker.definition(r_opnd.to_opref()), Some(0));
     }
 }
