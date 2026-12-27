@@ -8692,7 +8692,8 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                             if res >= 0 {
                                 return Ok(pyre_object::with_roots!(w_pid => {
                                     let mut items = pyre_object::gc_roots::RootedItems::new();
-                                    for (i, word) in mask.iter().copied().enumerate() {
+                                    for i in 0..nwords {
+                                        let word = mask[i];
                                         if word == 0 {
                                             continue;
                                         }

@@ -7881,7 +7881,7 @@ pub unsafe fn w_module_dict_values_inner(obj: PyObjectRef) -> Vec<PyObjectRef> {
         value_slots
             .push(roots.pin_roots(&[crate::celldict::unwrap_cell(roots.get(cells_base + i))]));
     }
-    value_slots.iter().map(|&slot| roots.get(slot)).collect()
+    crate::gc_roots::shadow_stack_get_slots(&value_slots)
 }
 
 /// Iterate over (key_str, value) pairs. Keys must be str objects.

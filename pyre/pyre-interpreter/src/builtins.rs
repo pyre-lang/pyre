@@ -13446,14 +13446,20 @@ fn exception_group_split_inner(
     let yes = if matching_at.is_empty() {
         pyre_object::w_none()
     } else {
-        let items: Vec<PyObjectRef> = matching_at.iter().map(|&i| kept.get(i)).collect();
+        let mut items = Vec::with_capacity(matching_at.len());
+        for &i in &matching_at {
+            items.push(kept.get(i));
+        }
         exception_group_derive_and_copy_attrs(w_self(), items)?
     };
     derived.push(yes);
     let no = if nonmatching_at.is_empty() {
         pyre_object::w_none()
     } else {
-        let items: Vec<PyObjectRef> = nonmatching_at.iter().map(|&i| kept.get(i)).collect();
+        let mut items = Vec::with_capacity(nonmatching_at.len());
+        for &i in &nonmatching_at {
+            items.push(kept.get(i));
+        }
         exception_group_derive_and_copy_attrs(w_self(), items)?
     };
     derived.push(no);
@@ -13714,11 +13720,7 @@ pub fn exception_group_prep_reraise_star(
             }
         }
     }
-    let reraised: Vec<PyObjectRef> = reraised_slots
-        .iter()
-        .copied()
-        .map(pyre_object::gc_roots::shadow_stack_get)
-        .collect();
+    let reraised = pyre_object::gc_roots::shadow_stack_get_slots(&reraised_slots);
     let reraised_group = exception_group_projection(
         pyre_object::gc_roots::shadow_stack_get(orig_slot),
         &reraised,
@@ -13726,11 +13728,7 @@ pub fn exception_group_prep_reraise_star(
     if raised_slots.is_empty() {
         return Ok(reraised_group);
     }
-    let mut raised: Vec<PyObjectRef> = raised_slots
-        .iter()
-        .copied()
-        .map(pyre_object::gc_roots::shadow_stack_get)
-        .collect();
+    let mut raised = pyre_object::gc_roots::shadow_stack_get_slots(&raised_slots);
     if !unsafe { pyre_object::is_none(reraised_group) } {
         raised.push(reraised_group);
     }

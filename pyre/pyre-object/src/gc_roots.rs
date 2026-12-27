@@ -1344,6 +1344,19 @@ pub fn shadow_stack_copy_range(base: usize, dst: &mut [PyObjectRef]) {
     });
 }
 
+/// Reload the roots at `slots` into a fresh `Vec`, in order.
+///
+/// The [`shadow_stack_copy_range`] counterpart for roots that are not
+/// adjacent. Nothing here allocates on the GC heap, so the values stay
+/// current until the caller's next collecting call.
+pub fn shadow_stack_get_slots(slots: &[usize]) -> Vec<PyObjectRef> {
+    let mut roots = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        roots.push(shadow_stack_get(slot));
+    }
+    roots
+}
+
 /// [`shadow_stack_copy_range`] into a `Vec<PyObjectRef>`.
 ///
 /// `&mut vec[..]` is that vec. The traced call passes the header address,

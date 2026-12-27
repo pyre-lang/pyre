@@ -6428,8 +6428,8 @@ fn filter_descr_new_from(
     // Pin whatever operands the call supplied — the argument-count check
     // itself comes after the keyword inspection, which may collect.
     let mut arg_slots = [usize::MAX; 2];
-    for (slot, &arg) in arg_slots.iter_mut().zip(args_w) {
-        *slot = pyre_object::gc_roots::publish_roots(&[arg]);
+    for i in 0..args_w.len().min(arg_slots.len()) {
+        arg_slots[i] = pyre_object::gc_roots::publish_roots(&[args_w[i]]);
     }
     pyre_object::gc_roots::normalize_roots(cls_slot, 1 + args_w.len());
     let cls = unsafe { pyre_object::gc_roots::shadow_stack_get(cls_slot) };

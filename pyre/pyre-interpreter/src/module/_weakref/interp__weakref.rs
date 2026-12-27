@@ -1322,7 +1322,7 @@ pub fn finalize_weakrefs(w_obj: PyObjectRef) {
     // then activate surviving weakrefs in reverse creation order. The GC's
     // rweakref pass has already invalidated each dead referent.
     unsafe { pyre_object::weakref::w_weakref_lifeline_set_other_refs(w_obj, pyre_object::PY_NULL) };
-    for &slot in ref_slots.iter().rev() {
+    while let Some(slot) = ref_slots.pop() {
         let w_ref = pyre_object::gc_roots::shadow_stack_get(slot);
         let w_callable = weakref_callable(w_ref);
         if w_callable.is_null() {

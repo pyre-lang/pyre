@@ -1801,10 +1801,13 @@ fn sre_pattern_findall(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
         } else if num_groups == 1 {
             RootedObject::pin(slice_subject(subject_now(), snap.span(1), w_empty.get()))
         } else {
-            let grps: Vec<RootedObject> = (1..=num_groups)
-                .map(|g| RootedObject::pin(slice_subject(subject_now(), snap.span(g), w_empty.get())))
-                .collect();
-            RootedObject::pin(w_tuple_new(grps.iter().map(|grp| grp.get()).collect()))
+            let mut grps = Vec::with_capacity(num_groups);
+            for g in 1..=num_groups {
+                let grp =
+                    RootedObject::pin(slice_subject(subject_now(), snap.span(g), w_empty.get()));
+                grps.push(grp.0);
+            }
+            RootedObject::pin(w_tuple_new(pyre_object::gc_roots::shadow_stack_get_slots(&grps)))
         };
         unsafe { w_list_append(results.get(), w_item.get()) };
     }
@@ -2508,18 +2511,12 @@ fn sre_template(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         index_slots.push(index_slot);
     }
     let indexes = w_tuple_new(
-        index_slots
-            .iter()
-            .map(|&slot| pyre_object::gc_roots::shadow_stack_get(slot))
-            .collect(),
+        pyre_object::gc_roots::shadow_stack_get_slots(&index_slots),
     );
     let indexes_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(indexes);
     let literals = w_tuple_new(
-        literal_slots
-            .iter()
-            .map(|&slot| pyre_object::gc_roots::shadow_stack_get(slot))
-            .collect(),
+        pyre_object::gc_roots::shadow_stack_get_slots(&literal_slots),
     );
     let literals_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(literals);

@@ -123,7 +123,7 @@ use crate::front::mir::{
 };
 use crate::front::option_variant::emit_narrow;
 use crate::model::{
-    BlockId, CallFuncPtr, CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor,
+    Block, BlockId, CallFuncPtr, CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor,
     FunctionGraph, Link, LinkArg, OpKind, SpaceOperation, ValueType, VecFieldPart,
 };
 
@@ -963,9 +963,10 @@ fn raise_merged_err_ctor(
     let finally_cleanups = finally_cleanups_to_returnblock(graph, block, shell).map_err(|e| {
         format!("{name}: merged continue Err in block {block} cannot replay closes ({e})")
     })?;
+    take_producer_tail_cleanups(graph, block, shell);
     let block_id = BlockId(block);
     for close in finally_cleanups {
-        push_bracket_close(graph, block_id, close);
+        push_tail_close(graph, block_id, close);
     }
     // The merged-continue payload's class is not known at this site.
     // A marked instance converts unless its own ops already name the class.
@@ -4103,7 +4104,7 @@ fn lower_result_exc_returns_inner(
         // Payload-substituting the ctor would drop those ops' view of the
         // aggregate; leave it materialised and split the return.
         let mut memory_result = false;
-        let (forward_err, finally_cleanups): (Option<String>, Vec<OpKind>) = if is_err {
+        let (forward_err, finally_cleanups): (Option<String>, Vec<TailClose>) = if is_err {
             match finally_cleanups_to_returnblock(graph, bi, &ctor_var) {
                 Ok(closes) => (None, closes),
                 Err(e) => (Some(format!("Err shell: {e}")), Vec::new()),
@@ -4198,6 +4199,11 @@ fn lower_result_exc_returns_inner(
             continue;
         }
 
+        // Behind the shell stores, so the ctor indices stay valid.
+        if is_err {
+            take_producer_tail_cleanups(graph, bi, &ctor_var);
+        }
+
         // An exception sum's `Err(S::Variant(e))` raises `e`. The sum
         // shell is not a value. Shift Result indices when the shell was
         // built in this block, then delete it before the Result shell.
@@ -4267,7 +4273,7 @@ fn lower_result_exc_returns_inner(
             //
             // Before the raise: the order the guard's destructor runs in.
             for close in finally_cleanups {
-                push_bracket_close(graph, block_id, close);
+                push_tail_close(graph, block_id, close);
             }
             if let Some(class_name) = raised_class.as_deref() {
                 raised = carry_raised_exception_class(graph, block_id, raised, class_name);
@@ -5167,7 +5173,11 @@ fn split_result_shell_into_join(
         return Err(mix_err);
     };
     let closes = match finally_cleanups_to_returnblock(graph, pred, &shell_var) {
-        Ok(closes) => closes,
+        // `pred` keeps its own cleanups and runs them before the split.
+        Ok(mut closes) => {
+            closes.drain(..producer_tail_cleanups(&graph.blocks[pred], &shell_var).len());
+            closes
+        }
         Err(_) => {
             // A Mix phi whose join is not a cleanup/empty forward (a
             // loop header) has no close to replay. Decline only when
@@ -5239,11 +5249,8 @@ fn split_result_shell_into_join(
         err_ty.clone(),
     );
     for close in closes {
-        push_bracket_close(
-            graph,
-            err_bb,
-            remap_close_through_exit_args(close, &from_args, &err_inputs),
-        );
+        let close = close.map_op(|op| remap_close_through_exit_args(op, &from_args, &err_inputs));
+        push_tail_close(graph, err_bb, close);
     }
     crate::front::exc_from_raise::set_raise_from_instance(graph, err_bb, err_payload);
     Ok(())
@@ -9289,6 +9296,7 @@ fn raise_returned_from_residual(
         .iter()
         .position(|op| op.result.as_ref() == Some(r))
         .ok_or_else(|| format!("{name}: from_residual producer vanished"))?;
+    take_producer_tail_cleanups(graph, block, r);
     let residual = match &graph.blocks[block].operations[op_idx].kind {
         OpKind::Call { args, .. } if args.len() == 1 => match &args[0] {
             LinkArg::Value(arg) => arg.clone(),
@@ -9349,7 +9357,7 @@ fn raise_returned_from_residual(
         };
         let block_id = crate::model::BlockId(block);
         for close in finally_cleanups {
-            graph.push_op_var(block_id, close, true);
+            push_tail_close(graph, block_id, close);
         }
         let raised = if let Some(class_name) = class_name.as_deref() {
             carry_raised_exception_class(graph, block_id, raised, class_name)
@@ -9397,7 +9405,7 @@ fn raise_returned_from_residual(
     // the raised carrier (`codewriter::error_carrier_edges`). Closes on
     // the tail run at the raise, the same way an `Err` shell does.
     for close in finally_cleanups {
-        push_bracket_close(graph, block_id, close);
+        push_tail_close(graph, block_id, close);
     }
     crate::front::exc_from_raise::set_raise_from_instance(graph, block_id, carrier);
     Ok(())
@@ -13076,7 +13084,7 @@ fn break_arm_closes(
     path: &[usize],
     break_link: &Link,
     name: &str,
-) -> Result<Vec<OpKind>, String> {
+) -> Result<Vec<TailClose>, String> {
     let e_block = break_link.target.0;
     let Some(residual_result) =
         graph.blocks[e_block]
@@ -13109,7 +13117,7 @@ fn break_arm_closes(
         let hops = [(e_block, break_link), (b, a_to_b)];
         return closes
             .iter()
-            .map(|close| remap_root_scope_close_through_links(graph, close, &hops, name))
+            .map(|close| remap_tail_close_through_links(graph, close, &hops, name))
             .collect();
     }
     let mut owned: Vec<(usize, Link)> = Vec::new();
@@ -13129,7 +13137,7 @@ fn break_arm_closes(
     // the raise edge; the enclosing rewrite declines.
     closes
         .iter()
-        .map(|close| remap_root_scope_close_through_links(graph, close, &hops, name))
+        .map(|close| remap_tail_close_through_links(graph, close, &hops, name))
         .collect()
 }
 
@@ -13171,9 +13179,9 @@ fn materialize_call_arg_constant(graph: &mut FunctionGraph, bb: BlockId, c: &Con
 /// Close-chain acceptance for [`raise_link_through_closes`]: every close
 /// is a Call or `RawFree`. Callers run this before remint so a decline
 /// leaves the call result in place.
-fn accept_bracket_closes(closes: &[OpKind], name: &str) -> Result<(), String> {
+fn accept_bracket_closes(closes: &[TailClose], name: &str) -> Result<(), String> {
     for close in closes {
-        close_value_vars(close, name)?;
+        close_value_vars(&close.op, name)?;
     }
     Ok(())
 }
@@ -13240,7 +13248,7 @@ fn remap_close_onto_raise(
 /// to a block that re-emits them in order and then raises the caught value.
 fn raise_link_through_closes(
     graph: &mut FunctionGraph,
-    closes: Vec<OpKind>,
+    closes: Vec<TailClose>,
     name: &str,
 ) -> Result<Link, String> {
     accept_bracket_closes(&closes, name)?;
@@ -13258,7 +13266,7 @@ fn raise_link_through_closes(
     } else {
         let mut close_vars: Vec<Variable> = Vec::new();
         for close in &closes {
-            for var in close_value_vars(close, name)? {
+            for var in close_value_vars(&close.op, name)? {
                 if !close_vars.contains(&var) {
                     close_vars.push(var);
                 }
@@ -13272,9 +13280,9 @@ fn raise_link_through_closes(
             copy_concretetype(src, input);
         }
         for close in closes {
-            let remapped =
-                remap_close_onto_raise(graph, close, &close_vars, &r_inputs, r_id, name)?;
-            push_bracket_close(graph, r_id, remapped);
+            let op = remap_close_onto_raise(graph, close.op, &close_vars, &r_inputs, r_id, name)?;
+            let guard = close.guard;
+            push_tail_close(graph, r_id, TailClose { op, guard });
         }
         // `r_inputs[n + 1]` is the caught value, a block input. It may be
         // the carrier. This planner does not know a minted class, so the
@@ -17954,7 +17962,7 @@ fn verify_drain_reraise_returns_err_payload(
     reraise_target: usize,
     e_payload: &Variable,
     name: &str,
-) -> Result<Vec<OpKind>, String> {
+) -> Result<Vec<TailClose>, String> {
     let ops = &graph.blocks[reraise_target].operations;
     // `outer = Result::Err()` shell ctor.
     let ctor = ops.iter().enumerate().find_map(|(i, op)| match &op.kind {
@@ -18004,7 +18012,11 @@ fn verify_drain_reraise_returns_err_payload(
     for (i, op) in ops.iter().enumerate() {
         if crate::front::mir::is_root_scope_drop_glue_call(&op.kind) {
             recognized.push(i);
-            closes.push(op.kind.clone());
+            // `finally_cleanups_to_returnblock` collects the closes behind
+            // the shell. `FinallyBlock.handle` runs each cleanup once.
+            if i < ctor_idx {
+                closes.push(TailClose::at(&graph.blocks[reraise_target], i));
+            }
         }
     }
     // Only these ops may carry an effect; any other side-effecting op
@@ -18771,10 +18783,10 @@ fn try_fuse_drain_match(
         .iter()
         .map(|(block, link)| (*block, link))
         .collect();
-    let reraise_closes_a: Vec<OpKind> = reraise_closes
+    let reraise_closes_a: Vec<TailClose> = reraise_closes
         .iter()
         .map(|close| {
-            remap_root_scope_close_through_links(graph, close, &close_hops, "drain reraise close")
+            remap_tail_close_through_links(graph, close, &close_hops, "drain reraise close")
         })
         .collect::<Result<_, _>>()?;
 
@@ -19072,7 +19084,7 @@ fn try_fuse_drain_match(
     }
     let mut close_vars_a = Vec::new();
     for close in &reraise_closes_a {
-        let OpKind::Call { args, .. } = close else {
+        let OpKind::Call { args, .. } = &close.op else {
             unreachable!("validated RootScope close is a call")
         };
         for arg in args {
@@ -19193,11 +19205,12 @@ fn try_fuse_drain_match(
     // The rewind the substituted tail would have run, re-emitted before the
     // raise: the order the guard's destructor ran in.
     for close in reraise_closes_a {
+        let guard = close.guard;
         let OpKind::Call {
             target,
             args,
             result_ty,
-        } = close
+        } = close.op
         else {
             unreachable!("validated RootScope close is a call")
         };
@@ -19212,15 +19225,12 @@ fn try_fuse_drain_match(
                 LinkArg::Const(c) => Ok(materialize_call_arg_constant(graph, r_id, c)),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        graph.push_op_var(
-            r_id,
-            OpKind::Call {
-                target,
-                args: crate::model::call_args(args),
-                result_ty,
-            },
-            true,
-        );
+        let op = OpKind::Call {
+            target,
+            args: crate::model::call_args(args),
+            result_ty,
+        };
+        push_tail_close(graph, r_id, TailClose { op, guard });
     }
     crate::front::exc_from_raise::set_raise_from_instance(graph, r_id, r_vb);
 
@@ -19565,6 +19575,130 @@ fn push_bracket_close(graph: &mut FunctionGraph, block: BlockId, close: OpKind) 
     graph.push_op_var(block, close, has_result);
 }
 
+/// A finally-cleanup [`finally_cleanups_to_returnblock`] collected.
+///
+/// The drop of a struct that holds a `RootScope` is a read of the guard
+/// field and the close of that word (`FsEncodedPath::_roots`). `guard` is
+/// that read. The first argument of `op` then names the struct, which is the
+/// value the links forward, and [`push_tail_close`] emits the read again.
+#[derive(Clone, Debug)]
+pub(crate) struct TailClose {
+    op: OpKind,
+    guard: Option<GuardFieldRead>,
+}
+
+/// The `FieldRead` of [`TailClose::guard`] without its base.
+#[derive(Clone, Debug)]
+struct GuardFieldRead {
+    field: FieldDescriptor,
+    ty: ValueType,
+    pure: bool,
+}
+
+impl From<OpKind> for TailClose {
+    fn from(op: OpKind) -> Self {
+        TailClose { op, guard: None }
+    }
+}
+
+impl TailClose {
+    fn map_op(self, map: impl FnOnce(OpKind) -> OpKind) -> Self {
+        TailClose {
+            op: map(self.op),
+            guard: self.guard,
+        }
+    }
+
+    /// The close at `idx`, with the guard-field read in front of it.
+    fn at(block: &Block, idx: usize) -> Self {
+        let mut op = block.operations[idx].kind.clone();
+        let Some(read) = idx
+            .checked_sub(1)
+            .filter(|&read| is_guard_field_read(block, read))
+        else {
+            return op.into();
+        };
+        let (
+            OpKind::FieldRead {
+                base,
+                field,
+                ty,
+                pure,
+            },
+            OpKind::Call { args, .. },
+        ) = (block.operations[read].kind.clone(), &mut op)
+        else {
+            return op.into();
+        };
+        args[0] = LinkArg::Value(base);
+        TailClose {
+            guard: Some(GuardFieldRead { field, ty, pure }),
+            op,
+        }
+    }
+}
+
+/// Whether the op at `idx` reads the `RootScope` word that the next op
+/// closes, and nothing else uses that word.
+fn is_guard_field_read(block: &Block, idx: usize) -> bool {
+    let read = &block.operations[idx];
+    let (OpKind::FieldRead { .. }, Some(word)) = (&read.kind, &read.result) else {
+        return false;
+    };
+    let Some(close) = block.operations.get(idx + 1) else {
+        return false;
+    };
+    let OpKind::Call { args, .. } = &close.kind else {
+        return false;
+    };
+    crate::front::mir::is_root_scope_drop_glue_call(&close.kind)
+        && matches!(args.as_slice(), [LinkArg::Value(arg)] if arg == word)
+        && !block.operations[idx + 2..]
+            .iter()
+            .any(|op| op_operand_vars(&op.kind).contains(word))
+        && !block
+            .exits
+            .iter()
+            .flat_map(|link| &link.args)
+            .any(|arg| arg.as_variable() == Some(word))
+}
+
+/// Re-emit a collected cleanup at the end of `block`.
+fn push_tail_close(graph: &mut FunctionGraph, block: BlockId, close: TailClose) {
+    let TailClose { mut op, guard } = close;
+    if let Some(GuardFieldRead { field, ty, pure }) = guard
+        && let OpKind::Call { args, .. } = &mut op
+        && let Some(LinkArg::Value(base)) = args.first().cloned()
+    {
+        let word = graph
+            .push_op_var(
+                block,
+                OpKind::FieldRead {
+                    base,
+                    field,
+                    ty,
+                    pure,
+                },
+                true,
+            )
+            .expect("a FieldRead has a result");
+        args[0] = LinkArg::Value(word);
+    }
+    push_bracket_close(graph, block, op);
+}
+
+fn remap_tail_close_through_links(
+    graph: &FunctionGraph,
+    close: &TailClose,
+    hops: &[(usize, &Link)],
+    name: &str,
+) -> Result<TailClose, String> {
+    Ok(TailClose {
+        op: remap_root_scope_close_through_links(graph, &close.op, hops, name)?,
+        guard: close.guard.clone(),
+    })
+}
+
 fn remap_root_scope_close_through_links(
     graph: &FunctionGraph,
     close: &OpKind,
@@ -19660,7 +19794,7 @@ pub(crate) fn finally_cleanups_to_returnblock(
     graph: &FunctionGraph,
     block: usize,
     var: &Variable,
-) -> Result<Vec<OpKind>, String> {
+) -> Result<Vec<TailClose>, String> {
     forwards_to_returnblock_inner(graph, block, var, true)
 }
 
@@ -19722,12 +19856,62 @@ fn is_result_shell_ctor_rest(ops: &[SpaceOperation], idx: usize, tracked: &Varia
     }
 }
 
+/// The index behind the producer of the Result `var` in `block`.
+///
+/// The Result ctor's result is the shell; `__pos_0` / `__discriminant`
+/// FieldWrites against that shell, and the discriminant Constant those
+/// writes read (`rclass.py` `getinstancerepr`), are the rest of the
+/// producer. A trailing finally starts after those stores.
+fn result_producer_end(block: &Block, var: &Variable) -> Option<usize> {
+    let producer = block
+        .operations
+        .iter()
+        .rposition(|op| op.result.as_ref() == Some(var))?;
+    let mut end = producer + 1;
+    while end < block.operations.len() && is_result_shell_ctor_rest(&block.operations, end, var) {
+        end += 1;
+    }
+    Some(end)
+}
+
+/// The finally-cleanups behind the producer of `var` in the same block.
+/// [`finally_cleanups_to_returnblock`] returns these first.
+fn producer_tail_cleanups(block: &Block, var: &Variable) -> Vec<usize> {
+    let Some(end) = result_producer_end(block, var) else {
+        return Vec::new();
+    };
+    (end..block.operations.len())
+        .filter(|&idx| {
+            let kind = &block.operations[idx].kind;
+            !(matches!(kind, OpKind::ConstNone)
+                || is_mem_forget(kind)
+                || is_recast_narrow(kind)
+                || is_gc_root_reload(kind)
+                || op_is_keepalive_until_here(kind)
+                || is_guard_field_read(block, idx))
+        })
+        .collect()
+}
+
+/// Delete the cleanups [`producer_tail_cleanups`] names, with their
+/// guard-field reads. A block that becomes the raise block itself replays
+/// them at its end; `FinallyBlock.handle` runs each cleanup once.
+fn take_producer_tail_cleanups(graph: &mut FunctionGraph, block: usize, var: &Variable) {
+    let block = &mut graph.blocks[block];
+    for idx in producer_tail_cleanups(block, var).into_iter().rev() {
+        let guarded = idx
+            .checked_sub(1)
+            .is_some_and(|read| is_guard_field_read(block, read));
+        block.operations.drain(idx - usize::from(guarded)..=idx);
+    }
+}
+
 fn forwards_to_returnblock_inner(
     graph: &FunctionGraph,
     block: usize,
     var: &Variable,
     past_bracket_closes: bool,
-) -> Result<Vec<OpKind>, String> {
+) -> Result<Vec<TailClose>, String> {
     let mut current = block;
     let mut tracked = var.clone();
     let mut closes = Vec::new();
@@ -19751,25 +19935,11 @@ fn forwards_to_returnblock_inner(
         // `create_exception_handling`).
         if current == block && past_bracket_closes {
             let b = &graph.blocks[current];
-            if let Some(prod_idx) = b
-                .operations
-                .iter()
-                .rposition(|op| op.result.as_ref() == Some(&tracked))
-            {
-                // The Result ctor's result is the shell; `__pos_0` /
-                // `__discriminant` FieldWrites against that shell, and the
-                // discriminant Constant those writes read (`rclass.py`
-                // `getinstancerepr`), are the rest of the producer.
-                // Trailing finally starts after those stores.
-                let mut producer_end = prod_idx + 1;
-                while producer_end < b.operations.len()
-                    && is_result_shell_ctor_rest(&b.operations, producer_end, &tracked)
-                {
-                    producer_end += 1;
-                }
+            if let Some(producer_end) = result_producer_end(b, &tracked) {
                 let trailing = &b.operations[producer_end..];
-                if !trailing.iter().all(|op| {
+                if !trailing.iter().enumerate().all(|(i, op)| {
                     is_exception_tail_cleanup(&op.kind)
+                        || is_guard_field_read(b, producer_end + i)
                         || is_recast_narrow(&op.kind)
                         || is_gc_root_reload(&op.kind)
                         || is_keepalive_or_nop(op)
@@ -19781,19 +19951,10 @@ fn forwards_to_returnblock_inner(
                         truncated_kind(&trailing[0].kind),
                     ));
                 }
-                for op in trailing {
-                    if matches!(op.kind, OpKind::ConstNone) || is_mem_forget(&op.kind) {
-                        continue;
-                    }
-                    if is_recast_narrow(&op.kind)
-                        || is_gc_root_reload(&op.kind)
-                        || op_is_keepalive_until_here(&op.kind)
-                    {
-                        continue;
-                    }
-                    closes.push(remap_root_scope_close_through_links(
+                for idx in producer_tail_cleanups(b, &tracked) {
+                    closes.push(remap_tail_close_through_links(
                         graph,
-                        &op.kind,
+                        &TailClose::at(b, idx),
                         &[],
                         "return close",
                     )?);
@@ -19808,8 +19969,9 @@ fn forwards_to_returnblock_inner(
             // (`FinallyBlock.handle`), and the finally-cleanups.
 
             let carries_work = if past_bracket_closes {
-                !b.operations.iter().all(|op| {
+                !b.operations.iter().enumerate().all(|(i, op)| {
                     is_exception_tail_cleanup(&op.kind)
+                        || is_guard_field_read(b, i)
                         || is_recast_narrow(&op.kind)
                         || is_gc_root_reload(&op.kind)
                         || is_keepalive_or_nop(op)
@@ -19834,19 +19996,20 @@ fn forwards_to_returnblock_inner(
                     .rev()
                     .map(|(target, link)| (*target, link))
                     .collect();
-                for op in &b.operations {
+                for (i, op) in b.operations.iter().enumerate() {
                     if matches!(op.kind, OpKind::ConstNone) || is_mem_forget(&op.kind) {
                         continue;
                     }
                     if is_recast_narrow(&op.kind)
                         || is_gc_root_reload(&op.kind)
                         || op_is_keepalive_until_here(&op.kind)
+                        || is_guard_field_read(b, i)
                     {
                         continue;
                     }
-                    closes.push(remap_root_scope_close_through_links(
+                    closes.push(remap_tail_close_through_links(
                         graph,
-                        &op.kind,
+                        &TailClose::at(b, i),
                         &reverse_hops,
                         "return close",
                     )?);
@@ -27642,6 +27805,257 @@ mod exception_tail_cleanup_tests {
                 .all(|op| !is_release_recursive_frame(&op.kind)),
             "Ok arm does not replay the release"
         );
+    }
+
+    /// `Ok` and `Err` arms that join on the drop of a struct holding a
+    /// `RootScope`: `word = read(owner._roots)`, `close(word)`. With
+    /// `keep_word` the join also hands the word to another call.
+    fn returns_through_guard_field_drop(
+        keep_word: bool,
+    ) -> (FunctionGraph, BlockId, BlockId, BlockId) {
+        let mut graph = FunctionGraph::new("err_through_guard_field_drop");
+        let start = graph.startblock;
+        let owner = graph.alloc_value_var();
+        graph.block_mut(start).inputargs = vec![owner.clone()];
+        let cond = graph
+            .push_op_var(start, OpKind::ConstBool(true), true)
+            .expect("cond");
+        let (ok_arm, ok_ins) = graph.create_block_with_arg_vars(1);
+        let (err_arm, err_ins) = graph.create_block_with_arg_vars(1);
+        let (join, join_ins) = graph.create_block_with_arg_vars(2);
+        graph.set_branch(
+            start,
+            cond,
+            ok_arm,
+            vec![owner.clone()],
+            err_arm,
+            vec![owner],
+        );
+
+        let ok_payload = graph
+            .push_op_var(ok_arm, OpKind::ConstInt(41), true)
+            .expect("ok payload");
+        let ok_shell = push_result_shell(&mut graph, ok_arm, "Ok", ok_payload);
+        graph.set_goto(ok_arm, join, vec![ok_shell, ok_ins[0].clone()]);
+        let err_payload = graph.alloc_value_var();
+        let err_shell = push_result_shell(&mut graph, err_arm, "Err", err_payload);
+        graph.set_goto(err_arm, join, vec![err_shell, err_ins[0].clone()]);
+
+        let word = graph
+            .push_op_var(
+                join,
+                OpKind::FieldRead {
+                    base: join_ins[1].clone(),
+                    field: FieldDescriptor::new("_roots", Some("gateway::FsEncodedPath".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("guard word");
+        for leaf in ["root_scope_close_word", "restore_recursive_frame"]
+            .into_iter()
+            .take(1 + usize::from(keep_word))
+        {
+            graph.push_op_var(
+                join,
+                OpKind::Call {
+                    target: CallTarget::function_path(["gc_roots", leaf]),
+                    args: crate::model::call_args(vec![word.clone()]),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        }
+        graph.set_return(join, Some(join_ins[0].clone()));
+        (graph, ok_arm, err_arm, join)
+    }
+
+    fn lower_pyerror_returns(graph: &mut FunctionGraph) -> Result<usize, String> {
+        lower_result_exc_returns_for_sum(
+            graph,
+            0,
+            crate::ErrorCarrierSpec {
+                carrier_path: "pyre_interpreter::error::PyError",
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    /// Nested guards dropped behind the `Err` shell in the shell's own block:
+    /// the raise block runs each close once, inner first.
+    #[test]
+    fn return_err_with_same_block_closes_runs_each_once() {
+        let mut graph = FunctionGraph::new("err_same_block_closes");
+        let start = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let owner = graph.alloc_value_var();
+        let outer = graph.alloc_value_var();
+        graph.block_mut(start).inputargs = vec![payload.clone(), owner.clone(), outer.clone()];
+        let shell = push_result_shell(&mut graph, start, "Err", payload);
+        let word = graph
+            .push_op_var(
+                start,
+                OpKind::FieldRead {
+                    base: owner.clone(),
+                    field: FieldDescriptor::new("_roots", Some("gateway::FsEncodedPath".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("guard word");
+        for word in [word, outer.clone()] {
+            graph.push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["gc_roots", "root_scope_close_word"]),
+                    args: crate::model::call_args(vec![word]),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        }
+        graph.set_return(start, Some(shell));
+
+        assert_eq!(lower_pyerror_returns(&mut graph), Ok(1));
+        let block = graph.block(start);
+        assert!(
+            block
+                .exits
+                .iter()
+                .all(|link| link.target == graph.exceptblock)
+        );
+        let closed: Vec<Variable> = block
+            .operations
+            .iter()
+            .filter(|op| crate::front::mir::is_root_scope_drop_glue_call(&op.kind))
+            .map(|op| close_value_vars(&op.kind, "test").unwrap()[0].clone())
+            .collect();
+        let reads: Vec<Variable> = block
+            .operations
+            .iter()
+            .filter(|op| matches!(&op.kind, OpKind::FieldRead { base, .. } if *base == owner))
+            .filter_map(|op| op.result.clone())
+            .collect();
+        assert_eq!(reads.len(), 1, "one guard word read");
+        assert_eq!(closed, [reads[0].clone(), outer]);
+    }
+
+    /// `FinallyBlock.handle` runs each cleanup once: a reraise arm that closes
+    /// one guard before its `Err` shell and two behind it hands back three.
+    #[test]
+    fn drain_reraise_collects_each_same_block_close_once() {
+        let mut graph = FunctionGraph::new("drain_reraise_same_block_closes");
+        let start = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let owner = graph.alloc_value_var();
+        let words = [graph.alloc_value_var(), graph.alloc_value_var()];
+        graph.block_mut(start).inputargs = vec![
+            payload.clone(),
+            owner.clone(),
+            words[0].clone(),
+            words[1].clone(),
+        ];
+        let close = |graph: &mut FunctionGraph, word: Variable| {
+            graph.push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["gc_roots", "root_scope_close_word"]),
+                    args: crate::model::call_args(vec![word]),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        };
+        close(&mut graph, words[0].clone());
+        let shell = push_result_shell(&mut graph, start, "Err", payload.clone());
+        let word = graph
+            .push_op_var(
+                start,
+                OpKind::FieldRead {
+                    base: owner.clone(),
+                    field: FieldDescriptor::new("_roots", Some("gateway::FsEncodedPath".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("guard word");
+        close(&mut graph, word);
+        close(&mut graph, words[1].clone());
+        graph.set_return(start, Some(shell));
+
+        let closes =
+            verify_drain_reraise_returns_err_payload(&graph, start.0, &payload, "test").unwrap();
+        let closed: Vec<(Variable, bool)> = closes
+            .iter()
+            .map(|close| {
+                let vars = close_value_vars(&close.op, "test").unwrap();
+                (vars[0].clone(), close.guard.is_some())
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            [
+                (words[0].clone(), false),
+                (owner, true),
+                (words[1].clone(), false)
+            ]
+        );
+    }
+
+    /// `FinallyBlock.handle`: the raise runs the drop too. The guard word is
+    /// read again from the struct, because the block that read it is bypassed.
+    #[test]
+    fn return_err_through_guard_field_drop_reads_and_closes_before_the_raise() {
+        let (mut graph, ok_arm, err_arm, join) = returns_through_guard_field_drop(false);
+        assert_eq!(lower_pyerror_returns(&mut graph), Ok(2));
+
+        let closes = |block: BlockId| -> Vec<usize> {
+            let ops = &graph.blocks[block.0].operations;
+            (0..ops.len())
+                .filter(|&i| crate::front::mir::is_root_scope_drop_glue_call(&ops[i].kind))
+                .collect()
+        };
+        assert_eq!(closes(join).len(), 1, "normal path keeps its close");
+        assert!(
+            closes(ok_arm).is_empty(),
+            "Ok arm does not replay the close"
+        );
+        let err_block = &graph.blocks[err_arm.0];
+        let [close] = closes(err_arm)[..] else {
+            panic!("the raise closes once; {}", graph.dump());
+        };
+        let read = &err_block.operations[close - 1];
+        assert!(
+            matches!(&read.kind, OpKind::FieldRead { base, field, .. }
+                if *base == err_block.inputargs[0] && field.name == "_roots"),
+            "the word is read from the struct of this arm; {}",
+            graph.dump()
+        );
+        assert!(
+            matches!(&err_block.operations[close].kind, OpKind::Call { args, .. }
+                if args[0].as_variable() == read.result.as_ref()),
+            "the close takes the word that was read; {}",
+            graph.dump()
+        );
+        let raise = err_block
+            .operations
+            .iter()
+            .position(|op| is_type_of_call(&op.kind))
+            .expect("raise uses type(e)");
+        assert!(close < raise, "the close runs before the raise");
+        assert_eq!(err_block.exits[0].target, graph.exceptblock);
+    }
+
+    /// A word that something else uses cannot move with the close.
+    #[test]
+    fn return_err_through_a_shared_guard_word_declines() {
+        let (mut graph, ..) = returns_through_guard_field_drop(true);
+        let err = lower_pyerror_returns(&mut graph).expect_err("the word has a second use");
+        assert!(err.contains("forwarding block"), "{err}");
     }
 }
 

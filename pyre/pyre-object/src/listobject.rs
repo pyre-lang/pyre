@@ -1504,6 +1504,24 @@ fn int_or_float_encode_float(value: f64) -> Option<i64> {
     (((bits >> 32) as u32) != INT_OR_FLOAT_INT_HIGH_WORD).then_some(bits as i64)
 }
 
+/// `None` when any item has no `IntOrFloatListStrategy` encoding.
+fn int_or_float_encode_ints(values: &[i64]) -> Option<Vec<i64>> {
+    let mut encoded = Vec::with_capacity(values.len());
+    for &value in values {
+        encoded.push(int_or_float_encode_int(value)?);
+    }
+    Some(encoded)
+}
+
+/// `None` when any item has no `IntOrFloatListStrategy` encoding.
+fn int_or_float_encode_floats(values: &[f64]) -> Option<Vec<i64>> {
+    let mut encoded = Vec::with_capacity(values.len());
+    for &value in values {
+        encoded.push(int_or_float_encode_float(value)?);
+    }
+    Some(encoded)
+}
+
 #[inline]
 fn int_or_float_decode_int(value: i64) -> i64 {
     // `longlong2float.py` `decode_int32_from_longlong_nan`:
@@ -8870,18 +8888,8 @@ unsafe fn w_list_setslice_inner(
             && matches!(other.strategy, ListStrategy::Integer | ListStrategy::Float)
         {
             let converted: Option<Vec<i64>> = match other.strategy {
-                ListStrategy::Integer => other
-                    .int_items
-                    .as_slice()
-                    .iter()
-                    .map(|&value| int_or_float_encode_int(value))
-                    .collect(),
-                ListStrategy::Float => other
-                    .float_items
-                    .as_slice()
-                    .iter()
-                    .map(|&value| int_or_float_encode_float(value))
-                    .collect(),
+                ListStrategy::Integer => int_or_float_encode_ints(other.int_items.as_slice()),
+                ListStrategy::Float => int_or_float_encode_floats(other.float_items.as_slice()),
                 _ => unreachable!(),
             };
             if let Some(converted) = converted {
@@ -8911,20 +8919,12 @@ unsafe fn w_list_setslice_inner(
                     };
                     let s = start.min(list.int_items.len());
                     let e = end.min(list.int_items.len());
-                    if obj == w_other {
-                        let mut v = list.int_items.to_vec();
-                        v.splice(s..e, new_items.iter().copied());
-                        let fresh = IntArray::from_vec(v);
-                        if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
-                            return Err("MemoryError");
-                        }
-                        install_rooted_int_items(root_base, fresh);
-                    } else {
-                        // RPython AbstractUnwrappedStrategy.setslice mutates
-                        // the unerased typed storage directly.
-                        if !splice_rooted_int_items(root_base, s, e - s, new_items) {
-                            return Err("MemoryError");
-                        }
+                    // RPython AbstractUnwrappedStrategy.setslice mutates the
+                    // unerased typed storage directly. It copies backwards
+                    // when the donor is the receiver;
+                    // `splice_rooted_int_items` snapshots the donor instead.
+                    if !splice_rooted_int_items(root_base, s, e - s, new_items) {
+                        return Err("MemoryError");
                     }
                     return Ok(());
                 }
@@ -8936,18 +8936,12 @@ unsafe fn w_list_setslice_inner(
                     };
                     let s = start.min(list.int_items.len());
                     let e = end.min(list.int_items.len());
-                    if obj == w_other {
-                        let mut v = list.int_items.to_vec();
-                        v.splice(s..e, new_items.iter().copied());
-                        let fresh = IntArray::from_vec(v);
-                        if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
-                            return Err("MemoryError");
-                        }
-                        install_rooted_int_items(root_base, fresh);
-                    } else {
-                        if !splice_rooted_int_items(root_base, s, e - s, new_items) {
-                            return Err("MemoryError");
-                        }
+                    // RPython AbstractUnwrappedStrategy.setslice mutates the
+                    // unerased typed storage directly. It copies backwards
+                    // when the donor is the receiver;
+                    // `splice_rooted_int_items` snapshots the donor instead.
+                    if !splice_rooted_int_items(root_base, s, e - s, new_items) {
+                        return Err("MemoryError");
                     }
                     return Ok(());
                 }
@@ -8959,20 +8953,12 @@ unsafe fn w_list_setslice_inner(
                     };
                     let s = start.min(list.float_items.len());
                     let e = end.min(list.float_items.len());
-                    if obj == w_other {
-                        let mut v = list.float_items.to_vec();
-                        v.splice(s..e, new_items.iter().copied());
-                        let fresh = FloatArray::from_vec(v);
-                        if crate::gc_hook::gc_alloc_failed_pending() && fresh.block.is_null() {
-                            return Err("MemoryError");
-                        }
-                        install_rooted_float_items(root_base, fresh);
-                    } else {
-                        // RPython AbstractUnwrappedStrategy.setslice mutates
-                        // the unerased typed storage directly.
-                        if !splice_rooted_float_items(root_base, s, e - s, new_items) {
-                            return Err("MemoryError");
-                        }
+                    // RPython AbstractUnwrappedStrategy.setslice mutates the
+                    // unerased typed storage directly. It copies backwards
+                    // when the donor is the receiver;
+                    // `splice_rooted_float_items` snapshots the donor instead.
+                    if !splice_rooted_float_items(root_base, s, e - s, new_items) {
+                        return Err("MemoryError");
                     }
                     return Ok(());
                 }
@@ -8987,7 +8973,7 @@ unsafe fn w_list_setslice_inner(
                     if obj == w_other {
                         let mut values = list.bytes_items.to_vec();
                         let donated = values.clone();
-                        values.splice(s..e, donated.into_iter());
+                        values.splice(s..e, donated);
                         let fresh = BytesArray::from_vec(values);
                         if crate::gc_hook::gc_alloc_failed_pending() {
                             return Err("MemoryError");
@@ -11070,6 +11056,38 @@ mod tests {
             w_list_setslice(list, 0, 3, empty).unwrap();
             assert!(w_list_uses_int_storage(list));
             assert_eq!(w_list_len(list), 0);
+        }
+    }
+
+    /// `list[1:2] = list` on each unwrapped strategy: the donor is read before
+    /// the receiver's storage changes.
+    #[test]
+    fn test_setslice_of_itself_keeps_typed_strategy() {
+        let ints = || vec![w_int_new(1), w_int_new(2), w_int_new(3)];
+        let floats = || vec![w_float_new(1.0), w_float_new(2.0), w_float_new(3.0)];
+        let mixed = || vec![w_int_new(1), w_float_new(2.0), w_int_new(3)];
+        for (items, strategy) in [
+            (ints(), ListStrategy::Integer),
+            (floats(), ListStrategy::Float),
+            (mixed(), ListStrategy::IntOrFloat),
+        ] {
+            let list = w_list_new(items);
+            unsafe {
+                assert_eq!((*(list as *const W_ListObject)).strategy, strategy);
+                w_list_setslice(list, 1, 2, list).unwrap();
+                assert_eq!((*(list as *const W_ListObject)).strategy, strategy);
+                let values: Vec<f64> = (0..w_list_len(list))
+                    .map(|i| {
+                        let item = w_list_getitem(list, i as i64).unwrap();
+                        if crate::is_float(item) {
+                            w_float_get_value(item)
+                        } else {
+                            crate::w_int_get_value(item) as f64
+                        }
+                    })
+                    .collect();
+                assert_eq!(values, [1.0, 1.0, 2.0, 3.0, 3.0]);
+            }
         }
     }
 
