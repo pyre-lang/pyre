@@ -716,7 +716,7 @@ pub fn new_resume_storage(
 }
 
 /// Summary of `rd_pendingfields` as exit-slot sources. The consume path
-/// (`eval.rs` `replay_pending_fields`, `ResumeDataDirectReader.prepare_guard_pendingfields`)
+/// (`eval.rs` `replay_pending_fields`, `ResumeDataDirectReader._prepare_pendingfields`)
 /// iterates the tagged `GuardPendingFieldEntry` list and calls
 /// `ResumeDataDirectReader.decode_ref` at use; this helper must not be
 /// the source of Ref bits at resume.
@@ -5965,7 +5965,7 @@ mod tests {
         assert_eq!(reader.virtuals_cache.get_ptr(0), 0x1234);
         assert_eq!(reader.virtuals_cache.get_int(0), 7);
 
-        reader.prepare(Some(&virtuals), None);
+        reader._prepare(Some(&virtuals), None);
         assert_eq!(reader.virtuals_cache.get_ptr(0), 0);
         assert_eq!(reader.virtuals_cache.get_int(0), 0);
     }
@@ -5983,7 +5983,7 @@ mod tests {
             None,
             &NullAllocator,
         );
-        let _ = reader.next_value_of_type(majit_ir::Type::Void);
+        let _ = reader.load_next_value_of_type(majit_ir::Type::Void);
     }
 
     #[test]
@@ -7082,12 +7082,7 @@ pub trait VirtualInfoBlackholeExt {
         index: usize,
         allocator: &dyn BlackholeAllocator,
     ) -> i64;
-    fn allocate_int(
-        &self,
-        decoder: &mut ResumeDataDirectReader,
-        index: usize,
-        allocator: &dyn BlackholeAllocator,
-    ) -> i64;
+    fn allocate_int(&self, decoder: &mut ResumeDataDirectReader, index: usize) -> i64;
 }
 
 #[inline]
@@ -7419,6 +7414,10 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                     .is_some_and(|ad| ad.is_array_of_floats());
                 if let Some(ad) = arraydescr.as_ref() {
                     for (i, source) in items.iter().enumerate() {
+                        // resume.py: if not tagged_eq(num, UNINITIALIZED)
+                        if virtual_source_is_uninitialized(source) {
+                            continue;
+                        }
                         // decode_field_source may materialize a nested virtual
                         // and relocate this array; re-read the forwarded
                         // pointer from the rooted cache slot before the write
@@ -7523,20 +7522,16 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 string
             }
             VirtualInfo::Empty => panic!("resume.py: null rd_virtuals[index]"),
-            _ => {
-                decoder.virtuals_cache.set_ptr(index, 0);
-                0
+            // resume.py VAbstractRawInfo has no `allocate`; a raw virtual is
+            // built only by `getvirtual_int` -> `allocate_int`.
+            VirtualInfo::VRawBuffer { .. } | VirtualInfo::VRawSlice { .. } => {
+                panic!("resume.py getvirtual_ptr: a raw virtual has no allocate")
             }
         }
     }
 
     /// resume.py VRawBufferInfo.allocate_int / VRawSliceInfo.allocate_int
-    fn allocate_int(
-        &self,
-        decoder: &mut ResumeDataDirectReader,
-        index: usize,
-        allocator: &dyn BlackholeAllocator,
-    ) -> i64 {
+    fn allocate_int(&self, decoder: &mut ResumeDataDirectReader, index: usize) -> i64 {
         match self {
             VirtualInfo::VRawBuffer {
                 func,
@@ -7545,54 +7540,30 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
                 descrs,
                 values,
             } => {
-                assert_eq!(offsets.len(), descrs.len());
-                assert_eq!(offsets.len(), values.len());
                 // resume.py: buffer = decoder.allocate_raw_buffer(self.func, self.size)
                 let buffer = decoder.allocate_raw_buffer(*func, *size);
-                // resume.py:704
+                // resume.py: decoder.virtuals_cache.set_int(index, buffer)
                 decoder.virtuals_cache.set_int(index, buffer);
-                // resume.py:705-708: for i in range(len(self.offsets)):
+                // resume.py: for i in range(len(self.offsets)):
                 //     offset = self.offsets[i]; descr = self.descrs[i]
-                //     decoder.setrawbuffer_item(buffer, fieldnums[i], offset, descr)
-                //
-                // Pyre stores fieldnums[i] as a tagged
-                // VirtualFieldSource (the value lives on the virtual
-                // layout rather than in the resume tape), so we encode
-                // it back into the i16 charnum the dispatcher accepts
-                // via decode_field_source_{float,int} → tag.
+                //     decoder.setrawbuffer_item(buffer, self.fieldnums[i], offset, descr)
+                // `values` is pyre's `fieldnums`. There is no UNINITIALIZED
+                // skip: the encoder writes every raw-buffer entry.
                 for i in 0..offsets.len() {
+                    let offset = offsets[i];
                     let descr = &descrs[i];
-                    let source = &values[i];
-                    if virtual_source_is_uninitialized(source) {
-                        continue;
-                    }
-                    // pyre extracts the per-entry value from the virtual
-                    // layout instead of the tagged fieldnum, then writes
-                    // through bh_raw_store_{i,f} per descr kind — same
-                    // dispatch as resume.py setrawbuffer_item.
-                    let ad = descr
-                        .as_array_descr()
-                        .unwrap_or_else(|| panic!("resume.py VRawBufferInfo.allocate"));
-                    assert!(
-                        !ad.is_array_of_pointers(),
-                        "raw buffer entry must not be pointer type"
-                    );
-                    if ad.is_array_of_floats() {
-                        let value = decoder.decode_field_source_float(source);
-                        allocator.bh_raw_store_f(buffer, offsets[i], value, descr);
-                    } else {
-                        let value = decoder.decode_field_source_int(source);
-                        allocator.bh_raw_store_i(buffer, offsets[i], value, descr);
-                    }
+                    decoder.setrawbuffer_item(buffer, &values[i], offset, descr);
                 }
                 buffer
             }
             VirtualInfo::VRawSlice { offset, parent } => {
-                // resume.py allocate_int — parent is an INT virtual (raw buffer)
-                let parent_val = decoder.decode_field_source_int(parent);
-                let result = parent_val + *offset;
-                decoder.virtuals_cache.set_int(index, result);
-                result
+                // resume.py VRawSliceInfo.allocate_int:
+                // base_buffer = decoder.decode_int(self.fieldnums[0])
+                let base_buffer = decoder.decode_field_source_int(parent);
+                // resume.py: buffer = decoder.int_add_const(base_buffer, self.offset)
+                let buffer = decoder.int_add_const(base_buffer, *offset);
+                decoder.virtuals_cache.set_int(index, buffer);
+                buffer
             }
             _ => panic!("allocate_int called on non-raw virtual"),
         }
@@ -7792,16 +7763,16 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py _prepare — init virtuals and pending fields.
-    pub fn prepare(
+    pub fn _prepare(
         &mut self,
         rd_virtuals: Option<&'a [VirtualInfo]>,
         rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
     ) {
         // resume.py:925
-        self.prepare_virtuals(rd_virtuals);
+        self._prepare_virtuals(rd_virtuals);
         // resume.py:926
         if let Some(guard_pf) = rd_guard_pendingfields {
-            self.prepare_guard_pendingfields(guard_pf);
+            self._prepare_pendingfields(guard_pf);
         }
     }
 
@@ -7832,7 +7803,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// soundness bug, so this method panics matching RPython's
     /// implicit invariant (`resume.py` indexes the tagged
     /// number with `decode_ref`).
-    fn prepare_guard_pendingfields(&mut self, pendingfields: &[majit_ir::GuardPendingFieldEntry]) {
+    fn _prepare_pendingfields(&mut self, pendingfields: &[majit_ir::GuardPendingFieldEntry]) {
         for pf in pendingfields {
             // resume.py PENDINGFIELDSTRUCT.lldescr parity:
             // derive (offset, size, type) from the descr (FieldDescr or
@@ -7858,7 +7829,7 @@ impl<'a> ResumeDataDirectReader<'a> {
             // `_gettagged` tags before restore time.
             assert!(
                 pf.target_tagged != UNASSIGNED && pf.value_tagged != UNASSIGNED,
-                "GuardPendingFieldEntry reached prepare_guard_pendingfields with \
+                "GuardPendingFieldEntry reached _prepare_pendingfields with \
                  UNASSIGNED tag (target_tagged={}, value_tagged={}, descr={:?}); \
                  _add_pending_fields must have run before restore time",
                 pf.target_tagged,
@@ -8104,11 +8075,12 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// resume.py setrawbuffer_item(buffer, fieldnum, offset,
     /// descr) dispatcher: `assert not descr.is_array_of_pointers()`,
     /// then dispatch to `bh_raw_store_f` (float) or `bh_raw_store_i`
-    /// (default).
+    /// (default). `fieldnum` is the virtual's `VirtualFieldSource`, the
+    /// form pyre keeps `VRawBufferInfo.fieldnums[i]` in.
     pub fn setrawbuffer_item(
         &mut self,
         buffer: i64,
-        fieldnum: i16,
+        fieldnum: &VirtualFieldSource,
         offset: i64,
         descr: &majit_ir::DescrRef,
     ) {
@@ -8123,12 +8095,12 @@ impl<'a> ResumeDataDirectReader<'a> {
         if ad.is_array_of_floats() {
             // resume.py newvalue = self.decode_float(fieldnum)
             //                    self.cpu.bh_raw_store_f(...)
-            let value = self.decode_float(fieldnum);
+            let value = self.decode_field_source_float(fieldnum);
             self.allocator.bh_raw_store_f(buffer, offset, value, descr);
         } else {
             // resume.py newvalue = self.decode_int(fieldnum)
             //                    self.cpu.bh_raw_store_i(...)
-            let value = self.decode_int(fieldnum);
+            let value = self.decode_field_source_int(fieldnum);
             self.allocator.bh_raw_store_i(buffer, offset, value, descr);
         }
     }
@@ -8236,7 +8208,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py load_next_value_of_type
-    pub fn next_value_of_type(&mut self, tp: majit_ir::Type) -> i64 {
+    pub fn load_next_value_of_type(&mut self, tp: majit_ir::Type) -> i64 {
         match tp {
             majit_ir::Type::Int => self.next_int(),
             majit_ir::Type::Ref => self.next_ref(),
@@ -8311,8 +8283,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         let rd_virtuals_ptr = self.rd_virtuals.unwrap().as_ptr();
         let vinfo = unsafe { &*rd_virtuals_ptr.add(index) };
         assert!(vinfo.is_about_raw(), "getvirtual_int: not a raw virtual");
-        let allocator = self.allocator as *const dyn BlackholeAllocator;
-        let v = vinfo.allocate_int(self, index, unsafe { &*allocator });
+        let v = vinfo.allocate_int(self, index);
         debug_assert_eq!(
             v,
             self.virtuals_cache.get_int(index),
@@ -8359,7 +8330,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py _prepare_virtuals
-    fn prepare_virtuals(&mut self, virtuals: Option<&'a [VirtualInfo]>) {
+    fn _prepare_virtuals(&mut self, virtuals: Option<&'a [VirtualInfo]>) {
         if let Some(v) = virtuals {
             if v.is_empty() {
                 return;
@@ -8652,7 +8623,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// `op_live` byte that `BlackholeInterpreter::get_current_position_info`
     /// uses to index `all_liveness`.
     ///
-    /// Caller is expected to drive `prepare(rd_virtuals,
+    /// Caller is expected to drive `_prepare(rd_virtuals,
     /// rd_guard_pendingfields)` + `consume_vref_and_vable` first per
     /// `resume.py blackhole_from_resumedata`.
     pub fn consume_all_sections_into_vec(
@@ -9691,7 +9662,7 @@ mod pendingfields_tests {
             None,
             &alloc,
         );
-        reader.prepare_virtuals(Some(&virtuals));
+        reader._prepare_virtuals(Some(&virtuals));
         reader.virtuals_cache.set_ptr(0, FROM_SPACE);
         let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
         unsafe {
@@ -9699,7 +9670,7 @@ mod pendingfields_tests {
                 &mut reader.virtuals_cache.virtuals_ptr_cache,
             );
         }
-        reader.prepare_guard_pendingfields(&pending);
+        reader._prepare_pendingfields(&pending);
         majit_gc::shadow_stack::pop_resume_ref_roots_to(roots_depth);
 
         let live_target = reader.virtuals_cache.get_ptr(0);
@@ -9737,14 +9708,14 @@ mod pendingfields_tests {
             None,
             &alloc,
         );
-        reader.prepare_virtuals(Some(&virtuals));
+        reader._prepare_virtuals(Some(&virtuals));
         let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
         unsafe {
             majit_gc::shadow_stack::push_resume_ref_roots(
                 &mut reader.virtuals_cache.virtuals_ptr_cache,
             );
         }
-        reader.prepare_guard_pendingfields(&pending);
+        reader._prepare_pendingfields(&pending);
         majit_gc::shadow_stack::pop_resume_ref_roots_to(roots_depth);
 
         assert_eq!(deadframe[0], TO_SPACE);
@@ -9802,7 +9773,7 @@ mod pendingfields_tests {
             None,
             &alloc,
         );
-        reader.prepare_virtuals(Some(&virtuals));
+        reader._prepare_virtuals(Some(&virtuals));
         let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
         unsafe {
             majit_gc::shadow_stack::push_resume_ref_roots(
@@ -9893,7 +9864,7 @@ mod pendingfields_tests {
             None,
             &alloc,
         );
-        reader.prepare_virtuals(Some(&virtuals));
+        reader._prepare_virtuals(Some(&virtuals));
         let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
         unsafe {
             majit_gc::shadow_stack::push_resume_ref_roots(
@@ -9930,7 +9901,7 @@ mod pendingfields_tests {
             None,
             &alloc,
         );
-        reader.prepare_guard_pendingfields(&pending);
+        reader._prepare_pendingfields(&pending);
         assert_eq!(
             reader.decode_calls.first().copied(),
             Some(ResumeDecodeCall::Ref(target_tagged)),
@@ -10442,7 +10413,7 @@ pub fn prepare_resume_heap_with_roots<'a>(
     // happens while applying pending fields.
     let resume_roots = ResumeRefRootsScope::enter();
     // resume.py _prepare_virtuals
-    resumereader.prepare_virtuals(rd_virtuals);
+    resumereader._prepare_virtuals(rd_virtuals);
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(
             &mut resumereader.virtuals_cache.virtuals_ptr_cache,
@@ -10450,7 +10421,7 @@ pub fn prepare_resume_heap_with_roots<'a>(
     }
     // resume.py _prepare_pendingfields
     if let Some(guard_pf) = rd_guard_pendingfields {
-        resumereader.prepare_guard_pendingfields(guard_pf);
+        resumereader._prepare_pendingfields(guard_pf);
     }
     resume_roots
 }
