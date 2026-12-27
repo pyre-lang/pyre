@@ -1626,6 +1626,17 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
     if let Some((tail, caller, answer)) = scope.operator_tail_after_call {
         return walker_capture_operator_tail_after_call_guard(ctx, op_pc, tail, caller, answer);
     }
+    let call_entry_tail = ctx.session.borrow().call_entry_tail.clone();
+    if let Some(entry) = call_entry_tail {
+        return walker_capture_operator_tail_result_guard(
+            ctx,
+            op_pc,
+            entry.tail,
+            entry.caller,
+            entry.result,
+            Some(entry.receiver),
+        );
+    }
     let ops_at_guard = ctx.trace_ctx.num_recorded_ops();
     // Snapshot semantics for walker-emitted guards
     // (`pyjitpl.py generate_guard` + `capture_resumedata`):
@@ -7295,7 +7306,19 @@ pub(crate) fn walker_emit_operator_tail_result_guard<Sym: WalkSym>(
             tail.name()
         );
     }
-    let mut caller = caller.clone();
+    walker_capture_operator_tail_result_guard(ctx, op_pc, tail, caller.clone(), result, receiver)
+}
+
+/// Snapshot the last guard at `tail`'s resume `-live-`, with the first call's
+/// result as the pending return, below `caller` paused past its opcode.
+fn walker_capture_operator_tail_result_guard<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    tail: crate::operator_continuation::OperatorTail,
+    mut caller: InlineParentFrame,
+    result: OpRef,
+    receiver: Option<OpRef>,
+) -> Result<(), DispatchError> {
     refresh_paused_parent_blackhole(&mut caller);
     let mut tail_frame = super::operator_continuation_parent_frame(tail, receiver.as_slice())
         .ok_or(DispatchError::callee_inline_abort(op_pc, true))?;
