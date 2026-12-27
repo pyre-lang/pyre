@@ -5357,9 +5357,9 @@ impl<'a> Transformer<'a> {
     /// allocated through a pointer, as `pyframe.py PyFrame.__init__` does, so
     /// only the hint can say that the frame is fresh. The structural sibling
     /// below, `FieldDescriptor::base_is_local_aggregate`, answers for the
-    /// constructors that still build a `PyFrame` by value
-    /// (`try_new_for_call_with_closure_and_globals_obj`): the access reaches a container
-    /// that was never dereferenced.
+    /// functions that take a `PyFrame` by value (`FrameBox::new_placed`,
+    /// `FrameBox::new_malloc_typed`): the access reaches a container that was
+    /// never dereferenced.
     fn is_fresh_virtualizable(&self, base: &crate::flowspace::model::Variable) -> bool {
         // `flags = self.vable_flags[op.args[0]]` — KeyError if the hook
         // did not file this access. Missing is not "empty flags".

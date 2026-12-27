@@ -2927,7 +2927,7 @@ assert raised
 
 /// `pycode.py PyCode.funcrun` writes `_match_signature` into
 /// `fresh_frame.locals_cells_stack_w`. That array is a nursery GcArray
-/// (`createframe_obj` `NurseryGc`); a one-byte nursery either moves it
+/// (`PyFrame::__init__`); a one-byte nursery either moves it
 /// during `_match_signature`'s `space.newdict(kwargs=True)` or spills it
 /// old while the dict is still young. Stores go through `set_ref`
 /// (`setarrayitem_gc` write-barrier).

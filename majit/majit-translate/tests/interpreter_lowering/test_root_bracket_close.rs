@@ -947,8 +947,8 @@ fn a_constant_offset_bracket_is_scalar_replaced() {
         // Batch-publishes the operands and calls `eval_slice_index`, which is
         // stack-sensitive.
         "binary_slice_values_inner",
-        // Pins a 4-element array.
-        "try_new_for_call_with_closure_and_globals_obj",
+        // Pins its arguments one by one, then allocates.
+        "createframe_obj",
         "get_and_call_function",
         "get_and_call_function_slow",
     ] {
@@ -1462,9 +1462,8 @@ fn object_vec_rangefrom_index_is_getslice_not_residual() {
                 let Some(body) = fd.unstructured() else {
                     continue;
                 };
-                let path = fd.item_meta.name_path();
-                let known = path.contains("new_for_call_with_closure_and_globals_obj")
-                    || path.contains("try_new_for_call_with_closure_and_globals_obj");
+                // `args.get(1..)` slices an object array from a start index.
+                let known = fd.item_meta.name_path().ends_with("::struct_descr_new");
                 if known || body_calls_vec_rangefrom_index(llbc, &body) {
                     work.push((context, fd));
                 }
@@ -1519,26 +1518,32 @@ fn object_vec_rangefrom_index_is_getslice_not_residual() {
 #[test]
 fn object_vec_rangefrom_jtransform_rewrites_getslice_marker() {
     let llbc = interpreter_llbc();
-    let graph = lower_named(llbc, "try_new_for_call_with_closure_and_globals_obj");
-    let markers: Vec<Vec<String>> = graph
+    // `args.get(1..)` over `&[PyObjectRef]`.
+    let lowered = lower_named(llbc, "struct_descr_new");
+    let markers: Vec<_> = lowered
         .blocks
         .iter()
         .flat_map(|block| &block.operations)
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.first().map(String::as_str) == Some("__getslice_rangefrom") => {
-                Some(segments.clone())
-            }
-            _ => None,
+        .filter(|op| {
+            matches!(&op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.first().map(String::as_str) == Some("__getslice_rangefrom")
+                        && segments.len() == 2)
         })
+        .cloned()
         .collect();
-    // A marker is checked only when the body plants one.
-    assert!(
-        markers.iter().all(|s| s.len() == 2),
-        "getslice marker must carry the object-array suffix, got {markers:?}"
-    );
+    let [marker] = markers.as_slice() else {
+        panic!("expected one getslice marker with the object-array suffix, got {markers:?}");
+    };
+    // The marker alone: the body also calls two instances of
+    // `Option::unwrap_or`, which one symbolic path cannot name.
+    let mut graph = FunctionGraph::new("getslice_marker");
+    let start = graph.startblock;
+    for var in majit_translate::inline::op_variable_refs(&marker.kind) {
+        graph.push_inputarg_var(start, var);
+    }
+    graph.block_mut(start).operations.push(marker.clone());
+    graph.set_return(start, marker.result.clone());
     let mut cc = CallControl::new();
     let config = GraphTransformConfig::default();
     let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
@@ -2633,23 +2638,23 @@ fn calls_to_frame_locals_root_new(graph: &FunctionGraph, ids: &[u64]) -> usize {
         .count()
 }
 
-/// `try_new_for_call_with_closure_and_globals_obj` roots `addr_of_mut!(frame.locals_cells_stack_w)`
-/// through a RAII guard over a by-value local aggregate. The slot is already
-/// an SSA Ref in this graph, so the opener is not a jitcode op
-/// (`shadowstack.py` `push_roots` / `pop_roots` run after `make_jitcodes`).
+/// `call_user_function_resolved` keeps the callee's locals rooted through a
+/// RAII guard over its local `FrameBox`. The frame is already an SSA Ref in
+/// this graph, so the opener is not a jitcode op (`shadowstack.py`
+/// `push_roots` / `pop_roots` run after `make_jitcodes`).
 #[test]
-fn the_rebuilt_call_frame_erases_its_locals_root_registration() {
+fn a_call_erases_the_locals_root_registration_of_its_frame() {
     let llbc = interpreter_llbc();
     let ids = frame_locals_root_new_ids(llbc);
     assert!(
         !ids.is_empty(),
         "interpreter LLBC must contain FrameLocalsRoot::new"
     );
-    let graph = lower_named(llbc, "try_new_for_call_with_closure_and_globals_obj");
+    let graph = lower_named(llbc, "call_user_function_resolved");
     assert_eq!(
         calls_to_frame_locals_root_new(&graph, &ids),
         0,
-        "the constructor still calls FrameLocalsRoot::new"
+        "the call still calls FrameLocalsRoot::new"
     );
     for leaf in [
         "register_frame_locals_slot",
@@ -2660,7 +2665,7 @@ fn the_rebuilt_call_frame_erases_its_locals_root_registration() {
         assert_eq!(
             calls_to(&graph, leaf),
             0,
-            "the constructor still calls {leaf} after the local-aggregate root erase"
+            "the call still calls {leaf} after the root erase"
         );
     }
 }

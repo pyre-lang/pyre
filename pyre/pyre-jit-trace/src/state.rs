@@ -14902,17 +14902,6 @@ pub(crate) fn ensure_trace_test_driver() -> &'static crate::driver::JitDriverPai
     }
     INIT.call_once(|| {
         let cb = Box::leak(Box::new(crate::callbacks::CallJitCallbacks {
-            callee_frame_helper: |_| None,
-            recursive_force_cache_safe: |_| false,
-            jit_drop_callee_frame: std::ptr::null(),
-            jit_force_callee_frame: std::ptr::null(),
-            jit_force_recursive_call_1: std::ptr::null(),
-            jit_force_recursive_call_argraw_boxed_1: std::ptr::null(),
-            jit_force_self_recursive_call_argraw_boxed_1: std::ptr::null(),
-            jit_create_callee_frame_1: std::ptr::null(),
-            jit_create_callee_frame_1_raw_int: std::ptr::null(),
-            jit_create_self_recursive_callee_frame_1: std::ptr::null(),
-            jit_create_self_recursive_callee_frame_1_raw_int: std::ptr::null(),
             driver_pair: || TEST_JIT_DRIVER.with(|pair| std::ptr::from_ref(pair).cast()),
             ensure_majit_jitcode: |_, _| false,
             drain_backend_jit_exc: || {},
@@ -21000,10 +20989,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
         // Root the code, globals, optional original frame, the locals/cells
         // prefix, and one slot per operand position before any allocation.
         // Operand k lives at the fixed index `slot_root+k` (the Ref value or
-        // PY_NULL). The cell list is allocated after those pins and sits at
-        // `slot_root+valuestackdepth`, so a freevar callee with a FOR_ITER
-        // iterator on the stack does not hand the iterator to the frame as
-        // its closure.
+        // PY_NULL).
         // `resume.py rebuild_from_resumedata` / `consume_boxes` fill the
         // rebuilt frame from the current box values; the shadow-stack slot
         // is the box value that survives a collection. The resulting
@@ -21079,43 +21065,9 @@ pub(crate) fn setup_reconstructed_callee_frame(
             let value = reconstructed_stack_slot_value(captured, orig_value)?;
             let _ = pyre_object::gc_roots::pin_root(value);
         }
-        // `initialize_frame_scopes` reads the closure as the freevar cells
-        // alone and allocates each pure cellvar itself; the rebuilt cells of
-        // both bands are stored over the array by
-        // `store_reconstructed_callee_array_image` below.
-        let freevar_base = nlocals + pyre_interpreter::pyframe::npure_cellvars(code_ref);
-        let closure = if stack_base == freevar_base {
-            pyre_object::PY_NULL
-        } else {
-            let cells: Vec<_> = (freevar_base..stack_base)
-                .map(|i| pyre_object::gc_roots::shadow_stack_get(slot_root + i))
-                .collect();
-            let arr = unsafe { pyre_object::alloc_mro_block_young_gc(&cells) };
-            if arr.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
-                return None;
-            }
-            pyre_object::gc_roots::pin_root(arr as pyre_object::PyObjectRef)
-        };
-        let closure_root = (stack_base != freevar_base).then_some(slot_root + valuestackdepth);
-        let current_code = pyre_object::gc_roots::shadow_stack_get(root_base) as *const ();
-        let current_globals = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
-        let current_closure = closure_root
-            .map(pyre_object::gc_roots::shadow_stack_get)
-            .unwrap_or(closure);
-        let mut concrete_frame = match pyre_interpreter::pyframe::FrameBox::new(
-            match pyre_interpreter::pyframe::PyFrame::try_new_for_call_with_closure_and_globals_obj(
-                current_code,
-                current_globals,
-                execution_context,
-                current_closure,
-                pyre_interpreter::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-            ) {
-                Ok(frame) => frame,
-                Err(err) => {
-                    crate::trace::set_walk_end_propagated_exception(err);
-                    return None;
-                }
-            },
+        let mut concrete_frame = match pyre_interpreter::PyFrame::allocate_for_resume(
+            pyre_object::gc_roots::shadow_stack_get(root_base) as *const (),
+            pyre_object::gc_roots::shadow_stack_get(root_base + 1),
         ) {
             Ok(frame) => frame,
             Err(err) => {
@@ -21123,9 +21075,9 @@ pub(crate) fn setup_reconstructed_callee_frame(
                 return None;
             }
         };
-        // `function.py` writes locals after `createframe`. The prefix
-        // already sits on the shadow stack (`slot_root`).
-        for i in 0..nlocals {
+        // `resume.py` `setfields`: every local and cell, from the shadow stack
+        // (`slot_root`).
+        for i in 0..stack_base {
             concrete_frame.set_locals_w(i, pyre_object::gc_roots::shadow_stack_get(slot_root + i));
         }
         // The `drop(concrete_frame)` below relinquishes only the host handle for a
@@ -21138,7 +21090,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
         if !concrete_frame.is_gc_owned() {
             return None;
         }
-        // FrameBox::new (and w_tuple_new) may have moved young objects; the
+        // The frame allocation may have moved young objects; the
         // pinned slots hold the forwarded addresses, recipe.concrete_r does not.
         let live_prefix: Vec<majit_ir::Value> = (0..stack_base)
             .map(|k| {
@@ -21162,7 +21114,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
                 }
             };
         }
-        // `PyFrame::try_new_for_call_with_closure_and_globals_obj` leaves `valuestackdepth` at the locals/cells
+        // `PyFrame::allocate_for_resume` leaves `valuestackdepth` at the locals/cells
         // prefix. Write the operand stack from the shadow-stack slots (`consume_boxes`
         // fills the rebuilt frame from the current box values) and bump the depth
         // so a residual `FOR_ITER` peek on this recording-time frame sees
@@ -21177,7 +21129,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
             frame_vable,
             majit_ir::Value::Ref(majit_ir::GcRef(concrete_frame_ptr as usize)),
         );
-        // Pins sit at `slot_root+k` (before the closure tuple). Later
+        // Pins sit at `slot_root+k`. Later
         // `stack_slot_root + (k - stack_base)` therefore equals `slot_root+k`
         // for every live register, locals included.
         stack_slot_root = slot_root + stack_base;

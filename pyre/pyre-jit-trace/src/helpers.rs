@@ -1612,13 +1612,9 @@ pub fn emit_box_float_inline(
 /// Emit a fresh callee `PyFrame` directly into the trace IR for the
 /// self-recursive single-int-argument fast path.
 ///
-/// Replaces the opaque `jit_create_self_recursive_callee_frame_1_raw_int`
-/// CallR, which wraps the frame allocation, locals fill and raw_int
-/// boxing in an opaque helper. The
-/// helper is `#[dont_look_inside]` so the optimizer cannot virtualize
-/// the new frame nor fold the boxing — every fib(35) iteration pays
-/// the full helper trampoline (~336k calls/run, observed in
-/// `phase2_3_self_recursive_call_perf_plan_2026_04_28.md`). PyPy emits
+/// The frame allocation, the locals fill and the boxing are trace
+/// operations, so the optimizer can virtualize the frame and fold the box.
+/// PyPy emits
 /// `direct_assembler_call` with `NewWithVtable(jitframe) + SetfieldGc(...)`
 /// in trace IR (`backend/aarch64/opassembler.py:1080-1200`); this helper
 /// is the closest pyre analogue given that pyre's `PyFrame` plays the
