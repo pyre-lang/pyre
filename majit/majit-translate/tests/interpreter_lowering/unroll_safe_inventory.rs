@@ -424,6 +424,15 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "_orig_int_pow_nomod",
         "rlib/jit.py look_inside_iff unroll_safe(_pow_nomod)",
     ),
+    // Same `func = unroll_safe(func)`, for `setobject.py
+    // W_SetObject._descr_update`, which is `@jit.look_inside_iff(...
+    // loop_unrolling_heuristic(others_w, len(others_w), UNROLL_CUTOFF))`.
+    // Evidence: `*set_*` synth fixtures kept `fbw_rolled_back_with_effects=0`
+    // and recorded jitstats unchanged.
+    (
+        "_orig__descr_update",
+        "rlib/jit.py look_inside_iff unroll_safe(_descr_update)",
+    ),
     // `error.py OperationError.normalize_exception` is `@jit.unroll_safe`.
     // Both pyre bodies of it (the throw-surface table and the `PyError`
     // materialiser `pyerror_normalize_exception`) are loop-free, so `look_inside_graph`

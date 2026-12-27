@@ -167,4 +167,19 @@ assert ef.issubset(ef) is True
 assert ef.issuperset(ef) is True
 assert ef.issubset(e1) is True
 assert ef.issuperset(e1) is True
+
+# 8. W_SetObject._descr_update with 0, 1, 5, and 6 operands (both sides of
+# UNROLL_CUTOFF = 5 for loop_unrolling_heuristic).
+multi_total = 0
+for i in range(1000):
+    m0 = {i}
+    m0.update()
+    m1 = {i}
+    m1.update({i + 1})
+    m5 = {i}
+    m5.update({i + 1}, [i + 2], (i + 3,), {i + 4}, [i + 5])
+    m6 = {i}
+    m6.update({i + 1}, [i + 2], (i + 3,), {i + 4}, [i + 5], (i + 6,))
+    multi_total += len(m0) + len(m1) + len(m5) + len(m6)
+assert multi_total == 1000 * (1 + 2 + 6 + 7), multi_total
 print("OK")
