@@ -9,7 +9,7 @@
 //! folding must not corrupt the `(next_offset, Instruction, oparg)`
 //! triple.
 //!
-//! This covers the "new `tests/test_bytecode_py315.rs` asserting every
+//! This covers the "new `tests/interpreter_lowering/test_bytecode_py315.rs` asserting every
 //! 3.15 opcode decodes" bullet from the roadmap.
 //!
 //! A port of `test_objspace.py` bytecode-shape tests is also planned,
@@ -17,9 +17,7 @@
 //! they require `FlowContext`. A separate `tests/test_objspace.rs`
 //! will be added alongside the flowcontext port.
 
-mod common;
-
-use common::compile_first_code;
+use crate::common::compile_first_code;
 use majit_translate::flowspace::bytecode::{HostCode, Instruction};
 
 /// Walk the entire bytecode via `HostCode::read` and return every

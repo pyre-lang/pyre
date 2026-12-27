@@ -26,7 +26,7 @@
 //! ## Scope — production coverage
 //!
 //! The driver lowers the entire 4-function corpus end-to-end (see
-//! `tests/test_mir_frontend.rs`) and achieves ≥ 99.9% coverage on the
+//! `tests/interpreter_lowering/test_mir_frontend.rs`) and achieves ≥ 99.9% coverage on the
 //! real `pyre-interpreter.ullbc` (5434 / 5435 functions) and
 //! `pyre-object.ullbc` (1717 / 1718) snapshots.
 //! Surfaces handled:
@@ -12674,23 +12674,6 @@ impl<'a> LowerContext<'a> {
         };
         apply_artefact_body_crate_notes(llbc, &mut fields);
         self.foreign_callables = fields.foreign_callables;
-    }
-
-    /// `FORCE_ATTRIBUTES_INTO_CLASSES` from this artefact's field tables
-    /// (`classdesc.py`, `analyze_pipeline` Tier-3). Dual-gate tests that
-    /// look inside a lowered body need the same seed as the production
-    /// annotator so `getattr` of a struct field is not blocked.
-    pub fn seed_force_attributes(&self) {
-        let mut entries: Vec<_> = self.struct_field_attrs.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (qualified, fields) in entries {
-            let layout_pairs = self.struct_fields.get(qualified).cloned();
-            crate::annotator::classdesc::register_struct_fields_with_layout(
-                qualified,
-                fields,
-                layout_pairs.as_deref(),
-            );
-        }
     }
 
     /// Harvested enum `discriminant → variant` table for this artefact.

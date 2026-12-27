@@ -64,7 +64,7 @@ python3 inspect_llbc.py corpus.ullbc desugar_mix      # detailed BB dump
 
 # 3. run the reader/frontend regression tests that consume corpus.ullbc
 cargo test -p majit-charon-reader
-cargo test -p majit-translate --test test_mir_frontend
+cargo test -p majit-translate --test interpreter_lowering
 ```
 
 ## Corpus
@@ -83,7 +83,7 @@ out in issue #97:
 The corpus also includes a header-first object model. These functions pin
 lowering decisions that otherwise fail by leaving a residual call or an
 untyped field access rather than raising an error, so each is pinned by an
-assertion in `majit-translate/tests/test_mir_frontend.rs`:
+assertion in `majit-translate/tests/interpreter_lowering/test_mir_frontend.rs`:
 
 | Function              | Premise it pins                                       |
 |-----------------------|-------------------------------------------------------|

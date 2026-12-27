@@ -69,8 +69,9 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, build_semantic_program_from_llbc, load_llbc,
-    lower_named, rlib_llbc, with_shared_lowering,
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, build_semantic_program_from_llbc,
+    build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc, lower_named,
+    rlib_llbc, with_shared_lowering,
 };
 use majit_charon_reader::{FunDecl, Llbc, TypeDeclSrc};
 use majit_translate::{
@@ -1110,7 +1111,13 @@ fn copy_string_to_raw_residual_keeps_gc_src_and_ccharp_dst() {
 #[test]
 fn int_array_as_slice_does_not_stamp_pair_slice_token() {
     let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbc(llbc).expect("build object SemanticProgram");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        HostStaticAddrs::default(),
+        &[],
+        &["as_slice"],
+    )
+    .expect("build object SemanticProgram");
     let func = program
         .functions
         .iter()

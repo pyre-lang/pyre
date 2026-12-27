@@ -26,7 +26,7 @@
 //! graph, and `find_all_graphs` only enqueues callees that have one.  In pyre
 //! that covers every body outside the lowered crate set (Rust stdlib,
 //! unextracted crates).  The contract is pinned by
-//! `tests/test_phase_d_find_all_graphs_parity.rs::
+//! `tests/interpreter_lowering/test_phase_d_find_all_graphs_parity.rs::
 //! find_all_graphs_leaves_unregistered_targets_as_residual`.
 
 use std::collections::HashSet;

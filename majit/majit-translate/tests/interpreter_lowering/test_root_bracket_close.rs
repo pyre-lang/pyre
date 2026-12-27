@@ -30,9 +30,7 @@
 //! is stated over the brackets that survive that pass, which is why the
 //! fixtures below are bodies whose brackets it keeps.
 
-mod common;
-
-use common::{
+use crate::common::{
     INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, artifacts_present, interpreter_llbc,
     load_llbc, module_llbc, object_llbc, object_root_stack_touching_paths, own_context,
     shared_context, with_llbc_link_read, with_llbc_link_state, with_llbc_link_state_many,
@@ -429,7 +427,7 @@ fn published_wrapper_on_jit_artefact_keeps_scalar_word_field() {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_root_bracket_close`"
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test interpreter_lowering`"
 )]
 fn bracket_closes_when_the_drop_is_not_adjacent_to_the_binding() {
     let llbc = object_llbc();
@@ -506,7 +504,7 @@ fn opener_blocks(llbc: &Llbc, body: &Unstructured) -> std::collections::HashMap<
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_root_bracket_close`"
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test interpreter_lowering`"
 )]
 fn only_a_moved_out_or_erased_guard_keeps_its_bracket_open() {
     let llbc = object_llbc();
@@ -614,7 +612,7 @@ fn ty_is_root_scope(llbc: &Llbc, ty: &TyRef) -> bool {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_root_bracket_close`"
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test interpreter_lowering`"
 )]
 fn nearly_every_dropped_bracket_closes() {
     let object = object_llbc();

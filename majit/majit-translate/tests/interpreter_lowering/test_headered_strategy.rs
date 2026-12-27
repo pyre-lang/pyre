@@ -12,7 +12,7 @@ use majit_translate::{CallPath, GraphTransformConfig};
 
 #[test]
 fn headered_strategy_retains_both_typed_method_targets() {
-    let llbc = Llbc::from_slice(include_bytes!("fixtures/headered_strategy.ullbc"))
+    let llbc = Llbc::from_slice(include_bytes!("../fixtures/headered_strategy.ullbc"))
         .expect("extracted headered strategy fixture");
     let members = discover_fnptr_field_families(&llbc);
     let methods: Vec<_> = members

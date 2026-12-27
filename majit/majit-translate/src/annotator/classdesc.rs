@@ -480,6 +480,60 @@ pub(crate) fn register_struct_fields(qualname: &str, fields: &[(String, crate::m
     register_struct_fields_with_layout(qualname, fields, None);
 }
 
+/// Rows [`register_struct_fields_until_drop`] replaced, put back on drop.
+#[cfg(test)]
+#[must_use = "dropping the guard restores the table"]
+pub(crate) struct ForceAttributesTestGuard {
+    /// Class qualname, its previous row, and whether it was a struct key.
+    previous: Vec<(String, Option<IndexMap<String, ForceAnnotation>>, bool)>,
+}
+
+#[cfg(test)]
+impl Drop for ForceAttributesTestGuard {
+    fn drop(&mut self) {
+        let mut tables = FORCE_ATTRIBUTES_INTO_CLASSES.write();
+        for (qualname, row, was_struct_key) in self.previous.drain(..) {
+            match row {
+                Some(row) => {
+                    tables.attributes.insert(qualname.clone(), row);
+                }
+                None => {
+                    tables.attributes.shift_remove(&qualname);
+                }
+            }
+            if !was_struct_key {
+                tables.struct_keys.remove(&qualname);
+            }
+        }
+    }
+}
+
+/// [`register_struct_fields`] of every row of `struct_field_attrs`, undone
+/// when the guard drops. A test that seeds the table from a whole program
+/// must not leave its rows to the tests that run after it.
+#[cfg(test)]
+pub(crate) fn register_struct_fields_until_drop(
+    struct_field_attrs: &HashMap<String, Vec<(String, crate::model::ValueType)>>,
+) -> ForceAttributesTestGuard {
+    let previous = {
+        let tables = FORCE_ATTRIBUTES_INTO_CLASSES.read();
+        struct_field_attrs
+            .keys()
+            .map(|qualname| {
+                (
+                    qualname.clone(),
+                    tables.attributes.get(qualname).cloned(),
+                    tables.struct_keys.contains(qualname),
+                )
+            })
+            .collect()
+    };
+    for (qualname, fields) in struct_field_attrs {
+        register_struct_fields(qualname, fields);
+    }
+    ForceAttributesTestGuard { previous }
+}
+
 fn someshell_from_primitive_layout(ty: &str) -> Option<SomeValue> {
     match ty.trim() {
         "i8" | "i16" | "i32" | "i64" | "isize" => Some(super::model::s_int()),

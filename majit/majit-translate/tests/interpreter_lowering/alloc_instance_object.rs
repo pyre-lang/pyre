@@ -209,7 +209,7 @@ fn object_alloc_callcontrol() -> CallControl {
     cc
 }
 
-fn transform_named(leaf: &str) -> (FunctionGraph, FunctionGraph) {
+fn transform_named(leaf: &str, cc: &mut CallControl) -> (FunctionGraph, FunctionGraph) {
     let llbc = load_llbc(OBJECT_LLBC);
     let pytypes = object_alloc_pytypes();
     let graph = lower_named_with_static_addrs(
@@ -221,15 +221,14 @@ fn transform_named(leaf: &str) -> (FunctionGraph, FunctionGraph) {
         },
     )
     .unwrap_or_else(|e| panic!("lower {leaf}: {e:?}"));
-    let mut cc = object_alloc_callcontrol();
     let transformed = Transformer::new(&GraphTransformConfig::default())
-        .with_callcontrol(&mut cc)
+        .with_callcontrol(cc)
         .transform(&graph);
     (graph, transformed.graph)
 }
 
-fn assert_new_with_vtable_and_no_typeptr_store(leaf: &str) {
-    let (lowered, transformed) = transform_named(leaf);
+fn assert_new_with_vtable_and_no_typeptr_store(leaf: &str, cc: &mut CallControl) {
+    let (lowered, transformed) = transform_named(leaf, cc);
     let dump = format!(
         "{}\n{}",
         summarize("lowered", &lowered),
@@ -254,16 +253,9 @@ fn assert_new_with_vtable_and_no_typeptr_store(leaf: &str) {
 }
 
 #[test]
-fn alloc_exact_object_instance_is_new_with_vtable() {
-    assert_new_with_vtable_and_no_typeptr_store("alloc_exact_object_instance");
-}
-
-#[test]
-fn alloc_user_object_instance_is_new_with_vtable() {
-    assert_new_with_vtable_and_no_typeptr_store("alloc_user_object_instance");
-}
-
-#[test]
-fn w_int_subclass_new_is_new_with_vtable() {
-    assert_new_with_vtable_and_no_typeptr_store("w_int_subclass_new");
+fn instance_allocators_are_new_with_vtable() {
+    let mut cc = object_alloc_callcontrol();
+    assert_new_with_vtable_and_no_typeptr_store("alloc_exact_object_instance", &mut cc);
+    assert_new_with_vtable_and_no_typeptr_store("alloc_user_object_instance", &mut cc);
+    assert_new_with_vtable_and_no_typeptr_store("w_int_subclass_new", &mut cc);
 }

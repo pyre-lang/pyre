@@ -10610,9 +10610,11 @@ pub(crate) mod tests {
                 .any(|owner| owner == "bytecode::CodeObject<ConstantData>"),
             "{owners:?}"
         );
-        for (qualified, fields) in &program.struct_field_attrs {
-            crate::annotator::classdesc::register_struct_fields(qualified, fields);
-        }
+        // Declared after `_registry`, so the rows are gone before the
+        // registry lock lets another record test run.
+        let _force_attributes = crate::annotator::classdesc::register_struct_fields_until_drop(
+            &program.struct_field_attrs,
+        );
 
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         let rtyper = Rc::new(RPythonTyper::new(&ann));

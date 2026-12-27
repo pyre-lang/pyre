@@ -19971,16 +19971,11 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
     );
 }
 
-/// Five-crate two-phase annotate of `NumberStringParser::new`: a Wtf8
-/// view of the `s: &str` formal must not wall as
-/// `wtf8-strlen-unknown-receiver`. `__strlen` of that word is `len`
-/// (`rstr.py` `LLHelpers.ll_strlen`).
+/// The number-parser graphs of `rbigint`, lowered once from the five
+/// production artefacts and checked by the helpers below.
 #[test]
-fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
-    use crate::model::OpKind;
+fn five_crate_number_parser_graphs() {
     use crate::runtime_names::artifacts;
-    use crate::translator::rtyper::call_registry::CallRegistry;
-    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
 
     let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
         return;
@@ -19999,13 +19994,41 @@ fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
     let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
         return;
     };
+    // Production `jit_static_ref_addrs` `rbigint::HOLDER` (`bookkeeper.py`
+    // `immutablevalue`). Without the row the Global is a nullary Call.
+    let refs = [("rbigint::HOLDER", 0x1234_5678_i64)];
     let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[rlib, object, interpreter, module, jit],
-        crate::HostStaticAddrs::default(),
+        crate::HostStaticAddrs {
+            refs: &refs,
+            ..Default::default()
+        },
         &["rbigint"],
-        &["new"],
+        &[
+            "parse_digit_string",
+            "_from_numberstring_parser",
+            "new",
+            "parse_string_from_binary_base",
+        ],
     )
-    .expect("build five-crate rbigint new graphs");
+    .expect("build five-crate rbigint graphs");
+    check_number_string_parser_five_crate_strlen_is_not_unknown_receiver(&program);
+    check_parse_digit_string_five_crate_holder_fields_are_getfield(&program);
+    check_parse_string_from_binary_base_checked_arith_is_ovf_op(&program);
+    check_parse_string_from_binary_base_fieldless_err_payload_is_not_recast(&program);
+}
+
+/// Five-crate two-phase annotate of `NumberStringParser::new`: a Wtf8
+/// view of the `s: &str` formal must not wall as
+/// `wtf8-strlen-unknown-receiver`. `__strlen` of that word is `len`
+/// (`rstr.py` `LLHelpers.ll_strlen`).
+fn check_number_string_parser_five_crate_strlen_is_not_unknown_receiver(
+    program: &crate::front::semantic::SemanticProgram,
+) {
+    use crate::model::OpKind;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
     let function = program
         .functions
         .iter()
@@ -20073,43 +20096,12 @@ fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
 /// getfield of the static (`rbigint.py` `LimitHolder` /
 /// `HOLDER = LimitHolder()`; `rclass.py` `InstanceRepr.getfield`).
 /// `holder_limit` has no upstream counterpart.
-#[test]
-fn parse_digit_string_five_crate_holder_fields_are_getfield() {
+fn check_parse_digit_string_five_crate_holder_fields_are_getfield(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{CallTarget, OpKind, ValueType};
-    use crate::runtime_names::artifacts;
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
-
-    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
-        return;
-    };
-    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
-        return;
-    };
-    let Some(interpreter) =
-        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
-    else {
-        return;
-    };
-    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
-        return;
-    };
-    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
-        return;
-    };
-    // Production `jit_static_ref_addrs` `rbigint::HOLDER` (`bookkeeper.py`
-    // `immutablevalue`). Without the row the Global is a nullary Call.
-    let refs = [("rbigint::HOLDER", 0x1234_5678_i64)];
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter, module, jit],
-        crate::HostStaticAddrs {
-            refs: &refs,
-            ..Default::default()
-        },
-        &["rbigint"],
-        &["parse_digit_string", "_from_numberstring_parser"],
-    )
-    .expect("build five-crate parse_digit_string graphs");
 
     fn named<'a>(
         program: &'a crate::front::semantic::SemanticProgram,
@@ -20145,7 +20137,7 @@ fn parse_digit_string_five_crate_holder_fields_are_getfield() {
                 && segments.iter().any(|segment| segment.contains("AtomicI64")))
     }
 
-    let parse = named(&program, "parse_digit_string");
+    let parse = named(program, "parse_digit_string");
     let graph = parse.graph();
     let mut minsize = false;
     let mut str2int = false;
@@ -20190,7 +20182,7 @@ fn parse_digit_string_five_crate_holder_fields_are_getfield() {
     let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
     bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
     let registry = CallRegistry::new(bk);
-    let from_parser = named(&program, "_from_numberstring_parser");
+    let from_parser = named(program, "_from_numberstring_parser");
     for (label, function) in [
         ("parse_digit_string", parse),
         ("_from_numberstring_parser", from_parser),
@@ -20211,35 +20203,11 @@ fn parse_digit_string_five_crate_holder_fields_are_getfield() {
 /// port matches each `checked_mul` / `checked_add` on the spot, so both
 /// must lift to `*_ovf` with an OverflowError edge and leave no residual
 /// `checked_add` / `checked_mul`.
-#[test]
-fn parse_string_from_binary_base_checked_arith_is_ovf_op() {
+fn check_parse_string_from_binary_base_checked_arith_is_ovf_op(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{CallTarget, ExitSwitch, OpKind};
-    use crate::runtime_names::artifacts;
 
-    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
-        return;
-    };
-    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
-        return;
-    };
-    let Some(interpreter) =
-        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
-    else {
-        return;
-    };
-    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
-        return;
-    };
-    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter, module, jit],
-        crate::HostStaticAddrs::default(),
-        &["rbigint"],
-        &["parse_string_from_binary_base"],
-    )
-    .expect("build five-crate parse_string_from_binary_base graph");
     let function = program
         .functions
         .iter()
@@ -20310,34 +20278,9 @@ fn parse_string_from_binary_base_checked_arith_is_ovf_op() {
 /// Fieldless `RBigIntError` is a discriminant integer with no ClassDef.
 /// `parse_string_from_binary_base` must not recast the Err payload onto
 /// `rbigint::RBigIntError` via `__cast_instance_intrinsic`.
-#[test]
-fn parse_string_from_binary_base_fieldless_err_payload_is_not_recast() {
-    use crate::runtime_names::artifacts;
-
-    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
-        return;
-    };
-    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
-        return;
-    };
-    let Some(interpreter) =
-        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
-    else {
-        return;
-    };
-    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
-        return;
-    };
-    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter, module, jit],
-        crate::HostStaticAddrs::default(),
-        &["rbigint"],
-        &["parse_string_from_binary_base"],
-    )
-    .expect("build five-crate parse_string_from_binary_base graph");
+fn check_parse_string_from_binary_base_fieldless_err_payload_is_not_recast(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let function = program
         .functions
         .iter()
@@ -53859,52 +53802,55 @@ fn empty_dict_get_empty_storage_production_recasts_gcref() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-object.ullbc"
     ));
-    let ctx = crate::front::mir::LowerContext::new(llbc);
-    let mut seen = 0usize;
-    let mut recast = 0usize;
-    let mut null_mut_recast = 0usize;
-    let mut misses = Vec::new();
-    for fd in llbc.iter_local_fns() {
-        let n = fd.item_meta.name_path_str();
-        if !n.contains("get_empty_storage") {
-            continue;
-        }
-        let Ok(graph) = crate::front::mir::lower_fun_decl_with_static_addrs(
-            &ctx,
-            fd,
-            crate::HostStaticAddrs::default(),
-        ) else {
-            continue;
-        };
-        seen += 1;
-        let has_gcref = graph.blocks.iter().any(|block| {
-            block.operations.iter().any(|op| {
-                crate::model::cast_instance_root(&op.kind)
-                    .is_some_and(crate::annotator::bookkeeper::is_gcref_type_spelling)
-                    || is_rffi_cast_to_gcref(&op.kind)
-            })
-        });
-        let has_null_mut = graph.blocks.iter().any(|block| {
-            block.operations.iter().any(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::Call {
-                        target: CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } if segments.as_slice() == ["core", "ptr", "null_mut"]
-                        || segments.as_slice() == ["std", "ptr", "null_mut"]
-                )
-            })
-        });
-        if has_gcref {
-            recast += 1;
-            if has_null_mut {
-                null_mut_recast += 1;
+    let (seen, recast, null_mut_recast, misses) =
+        crate::test_support::with_shared_lowering(llbc, |ctx| {
+            let mut seen = 0usize;
+            let mut recast = 0usize;
+            let mut null_mut_recast = 0usize;
+            let mut misses = Vec::new();
+            for fd in llbc.iter_local_fns() {
+                let n = fd.item_meta.name_path_str();
+                if !n.contains("get_empty_storage") {
+                    continue;
+                }
+                let Ok(graph) = crate::front::mir::lower_fun_decl_with_static_addrs(
+                    ctx,
+                    fd,
+                    crate::HostStaticAddrs::default(),
+                ) else {
+                    continue;
+                };
+                seen += 1;
+                let has_gcref = graph.blocks.iter().any(|block| {
+                    block.operations.iter().any(|op| {
+                        crate::model::cast_instance_root(&op.kind)
+                            .is_some_and(crate::annotator::bookkeeper::is_gcref_type_spelling)
+                            || is_rffi_cast_to_gcref(&op.kind)
+                    })
+                });
+                let has_null_mut = graph.blocks.iter().any(|block| {
+                    block.operations.iter().any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                target: CallTarget::FunctionPath { segments, .. },
+                                ..
+                            } if segments.as_slice() == ["core", "ptr", "null_mut"]
+                                || segments.as_slice() == ["std", "ptr", "null_mut"]
+                        )
+                    })
+                });
+                if has_gcref {
+                    recast += 1;
+                    if has_null_mut {
+                        null_mut_recast += 1;
+                    }
+                } else {
+                    misses.push(format!("id={} name={n}", fd.def_id));
+                }
             }
-        } else {
-            misses.push(format!("id={} name={n}", fd.def_id));
-        }
-    }
+            (seen, recast, null_mut_recast, misses)
+        });
     assert!(
         seen > 0,
         "pyre-object.ullbc has no get_empty_storage graphs"
@@ -57689,8 +57635,13 @@ fn raw_pointer_eq_lowers_to_is() {
 fn string_residual_result_token_is_str() {
     use crate::translator::rtyper::cutover::{STR_RETURN_TYPE, residual_return_shell};
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let program = crate::test_support::build_semantic_program_from_llbc(llbc)
-        .expect("build semantic pyre-object program");
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        crate::HostStaticAddrs::default(),
+        &[],
+        &["jit_ll_int2dec"],
+    )
+    .expect("build semantic pyre-object program");
     let int2dec = program
         .functions
         .iter()
@@ -70796,20 +70747,26 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     let _lock = specialize_test_lock();
     let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
     let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-    let field_ctx = crate::front::mir::LowerContext::new(llbc);
+    let (mut struct_fields, enum_variant, raw_alloc_flavor_structs) =
+        crate::test_support::with_shared_lowering(llbc, |field_ctx| {
+            (
+                field_ctx.struct_field_registry(),
+                field_ctx.enum_variant_by_discriminant().clone(),
+                field_ctx.raw_alloc_flavor_structs.clone(),
+            )
+        });
     // Production `CrateLoweringState::new` (no function filter) walks
     // `ObjSpace.fromcache` and `register_ref_enum_instantiation_rows`
     // of that crate's instantiations. `LowerContext::new` does not;
     // leftover MixLevel of `InternalSpaceCache.getorbuild` getattr's
     // the memo `getorbuild` Result dest.
-    let mut struct_fields = field_ctx.struct_field_registry();
     let tombstones = super::tombstoned_leaves_of(llbc);
     let ref_enum_insts = super::collect_ref_enum_instantiations(llbc, &gc, None, None, tombstones);
     let mut struct_ids = std::collections::HashMap::new();
     super::register_ref_enum_instantiation_rows(
         llbc,
         &ref_enum_insts,
-        field_ctx.enum_variant_by_discriminant(),
+        &enum_variant,
         &mut struct_fields,
         &mut struct_ids,
         &gc,
@@ -70817,17 +70774,17 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         &mut std::collections::HashMap::new(),
         &mut Vec::new(),
         tombstones,
-        &field_ctx.raw_alloc_flavor_structs,
+        &raw_alloc_flavor_structs,
     );
     let struct_fields = std::rc::Rc::new(struct_fields);
     ann.bookkeeper.set_struct_fields(struct_fields.clone());
     ann.bookkeeper
-        .set_raw_alloc_flavor_structs(field_ctx.raw_alloc_flavor_structs.clone());
+        .set_raw_alloc_flavor_structs(raw_alloc_flavor_structs);
     ann.bookkeeper
         .set_freeze_classes(crate::front::mir::harvest_freeze_classes_from_llbcs(&[
             llbc, rlib,
         ]));
-    let enum_map = std::rc::Rc::new(field_ctx.enum_variant_by_discriminant().clone());
+    let enum_map = std::rc::Rc::new(enum_variant);
     ann.bookkeeper
         .set_enum_variant_by_discriminant(enum_map.clone());
     registry.set_struct_fields(struct_fields);
@@ -108150,13 +108107,14 @@ fn oparg_arg_get_lowers_without_try_get_unwrap() {
         .iter_fun_decls()
         .find(|fd| super::fun_decl_is_oparg_arg_get(&llbc, fd))
         .expect("Arg::get FunDecl");
-    let ctx = crate::front::mir::LowerContext::new(llbc);
-    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
-        &ctx,
-        fd,
-        crate::HostStaticAddrs::default(),
-    )
-    .expect("lower Arg::get identity");
+    let graph = crate::test_support::with_shared_lowering(llbc, |ctx| {
+        crate::front::mir::lower_fun_decl_with_static_addrs(
+            ctx,
+            fd,
+            crate::HostStaticAddrs::default(),
+        )
+        .expect("lower Arg::get identity")
+    });
     let residual: Vec<_> = graph
         .blocks
         .iter()
@@ -108226,13 +108184,14 @@ fn option_rust_vec_tag_through_a_borrow_tuple_reads_the_word() {
                 && fd.signature.inputs.len() == 7
         })
         .expect("Arguments::new");
-    let ctx = crate::front::mir::LowerContext::new(llbc);
-    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
-        &ctx,
-        fd,
-        crate::HostStaticAddrs::default(),
-    )
-    .expect("Arguments::new lowers");
+    let graph = crate::test_support::with_shared_lowering(llbc, |ctx| {
+        crate::front::mir::lower_fun_decl_with_static_addrs(
+            ctx,
+            fd,
+            crate::HostStaticAddrs::default(),
+        )
+        .expect("Arguments::new lowers")
+    });
     let tags: Vec<_> = graph_ops(&graph)
         .into_iter()
         .filter_map(|op| match &op.kind {
@@ -108264,20 +108223,21 @@ fn gil_ready_word_stays_int_banked_after_promote() {
         harvested.iter().any(|s| s.contains("GilReadyState")),
         "harvested flavor set must include GilReadyState, got {harvested:?}"
     );
-    let ctx = crate::front::mir::LowerContext::new(llbc);
     let fd = llbc
         .iter_local_fns()
         .find(|fd| fd.item_meta.name_path_str().ends_with("gil_ready_word"))
         .expect("gil_ready_word");
-    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
-        &ctx,
-        fd,
-        crate::HostStaticAddrs {
-            refs: &[("gil_ready::GIL_READY_STATE", 0x1111)],
-            ..Default::default()
-        },
-    )
-    .expect("lower gil_ready_word");
+    let graph = crate::test_support::with_shared_lowering(llbc, |ctx| {
+        crate::front::mir::lower_fun_decl_with_static_addrs(
+            ctx,
+            fd,
+            crate::HostStaticAddrs {
+                refs: &[("gil_ready::GIL_READY_STATE", 0x1111)],
+                ..Default::default()
+            },
+        )
+        .expect("lower gil_ready_word")
+    });
 
     let mut field_owners = Vec::new();
     for op in graph.blocks.iter().flat_map(|b| &b.operations) {

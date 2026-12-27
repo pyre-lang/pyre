@@ -47,22 +47,41 @@ const ERROR_CARRIER: ErrorCarrierSpec<'static> = ErrorCarrierSpec {
     from_exc_object: Some(("PyError", "from_exc_object")),
 };
 
-/// `dunder_import_absolute_head` is the empty-fromlist arm that holds
-/// `modulename.find('.')` and `modulename[:dotindex]` on a `Ptr(STR)`
-/// (`rstr.py` `LLHelpers.ll_find_char` / `ll_stringslice_startstop`);
-/// `dunder_import` itself delegates to it and carries neither call.
+/// Interpreter graphs lowered once with the default static addresses
+/// and checked by the helpers it calls.
 #[test]
-fn dunder_import_lowers_str_find_and_slice_to_rpython_ops() {
+fn default_address_graphs() {
     let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    // The tuple decl is owned by pyre-object.
     let object_llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[interpreter_llbc, object_llbc],
         HostStaticAddrs::default(),
-        &["importing"],
-        &["dunder_import_absolute_head"],
+        &["importing", "descroperation", "pycode", "baseobjspace"],
+        &[
+            "dunder_import_absolute_head",
+            "pin_free_builtin_ord",
+            "compare_slot_rest",
+            "w_code_get_ptr",
+            "w_code_addr2line",
+            "w_code_firstlineno_raw",
+            "w_code_filename_obj",
+            "code_filename_bytes",
+            "is_coroutine",
+            "dunder_import_inner",
+        ],
     )
-    .expect("lower importing::dunder_import_absolute_head");
+    .expect("lower the default-address graphs");
+    check_dunder_import_lowers_str_find_and_slice_to_rpython_ops(&program);
+    check_bytes_ordering_leaves_ll_strcmp_to_w_bytes_object_methods(&program);
+    check_dunder_import_inner_erases_pin_roots(&program);
+    check_pycode_code_ptr_is_raw_int_kind(&program);
+}
+
+/// `dunder_import_absolute_head` is the empty-fromlist arm that holds
+/// `modulename.find('.')` and `modulename[:dotindex]` on a `Ptr(STR)`
+/// (`rstr.py` `LLHelpers.ll_find_char` / `ll_stringslice_startstop`);
+/// `dunder_import` itself delegates to it and carries neither call.
+fn check_dunder_import_lowers_str_find_and_slice_to_rpython_ops(program: &SemanticProgram) {
     let function = program
         .functions
         .iter()
@@ -223,17 +242,7 @@ fn tuple_getitem_reads_the_fixed_list_not_the_items_block() {
 /// type object, which leaves a `stroruni.cmp` operand without `Ptr(STR)`.
 /// So the arms call the `W_BytesObject.descr_*` methods, which own the
 /// `ll_strcmp` / `ll_streq` call, and never a slice helper.
-#[test]
-fn bytes_ordering_leaves_ll_strcmp_to_w_bytes_object_methods() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        HostStaticAddrs::default(),
-        &["descroperation"],
-        &["pin_free_builtin_ord", "compare_slot_rest"],
-    )
-    .expect("lower descroperation bytes-ordering arms");
+fn check_bytes_ordering_leaves_ll_strcmp_to_w_bytes_object_methods(program: &SemanticProgram) {
     for name in ["pin_free_builtin_ord", "compare_slot_rest"] {
         let function = program
             .functions
@@ -306,26 +315,7 @@ fn list_items_capacity_stays_on_the_items_block() {
 /// `PyCode.code_ptr` is a leaked `CodeObject` address. `history.getkind` of
 /// a `Ptr` whose `TO._gckind == 'raw'` is `"int"`; a generic `*const ()`
 /// rule would also bank `Function.code` / `PyFrame.pycode`.
-#[test]
-fn pycode_code_ptr_is_raw_int_kind() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        HostStaticAddrs::default(),
-        &["pycode", "baseobjspace"],
-        &[
-            "w_code_get_ptr",
-            "w_code_addr2line",
-            "w_code_firstlineno_raw",
-            "w_code_filename_obj",
-            "code_filename_bytes",
-            "is_coroutine",
-        ],
-    )
-    .expect(
-        "lower pycode::w_code_get_ptr, w_code_addr2line, w_code_firstlineno_raw, w_code_filename_obj, code_filename_bytes, and baseobjspace::is_coroutine",
-    );
+fn check_pycode_code_ptr_is_raw_int_kind(program: &SemanticProgram) {
     let spelling = program
         .struct_fields
         .field_type("PyCode", "code_ptr")
@@ -563,7 +553,6 @@ fn production_addrs() -> HostStaticAddrs<'static> {
 #[test]
 fn utf8_error_handler_and_do_warn_explicit_lower_question_sites() {
     let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
     let addrs = production_addrs();
     for name in [
         "pyre_interpreter::typedef::utf8_error_handler",
@@ -584,13 +573,9 @@ fn utf8_error_handler_and_do_warn_explicit_lower_question_sites() {
             }
         }
     }
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        addrs,
-        &["typedef", "module::_warnings"],
-        &["utf8_error_handler", "do_warn_explicit"],
-    )
-    .expect("lower utf8_error_handler and do_warn_explicit");
+}
+
+fn check_utf8_error_handler_and_do_warn_explicit_have_graphs(program: &SemanticProgram) {
     for name in ["utf8_error_handler", "do_warn_explicit"] {
         let function = program
             .functions
@@ -616,25 +601,52 @@ fn residual_function_paths(graph: &FunctionGraph) -> Vec<&[String]> {
         .collect()
 }
 
+/// Interpreter graphs lowered once with the production static addresses
+/// and checked by the helpers it calls.
+#[test]
+fn production_address_graphs() {
+    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
+    let object_llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[interpreter_llbc, object_llbc],
+        production_addrs(),
+        &[
+            "display",
+            "module::_sre::interp_sre",
+            "type_methods",
+            "error",
+            "eval",
+            "typedef",
+            "module::_warnings",
+        ],
+        &[
+            "sre_pattern_flag_tail",
+            "unknown_code_point_display",
+            "unicode_decode_error_str",
+            "oefmt",
+            "write_unraisable_first_line",
+            "dict_merge",
+            "utf8_error_handler",
+            "do_warn_explicit",
+        ],
+    )
+    .expect("lower the production-address graphs");
+    check_default_spec_lower_hex_collapses_to_mod_pct_x(&program);
+    check_oefmt_has_no_residual_vec_index(&program);
+    check_oefmt_expected_fmt_arg_args_come_from_unichr_or_char_const(&program);
+    check_raising_op_result_does_not_flow_into_exception_link(&program);
+    check_utf8_error_handler_and_do_warn_explicit_have_graphs(&program);
+}
+
 /// Default-spec `{:x}` (`sre_pattern_flag_tail`, `unknown_code_point_display`)
 /// collapses to `'%x' % r_uint`; proven-u8 `{:02x}` (`unicode_decode_error_str`)
 /// stays the nibble lookup. No `alloc::fmt::format` and no 16-nibble unroll.
-#[test]
-fn default_spec_lower_hex_collapses_to_mod_pct_x() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
+fn check_default_spec_lower_hex_collapses_to_mod_pct_x(program: &SemanticProgram) {
     let names = [
         "sre_pattern_flag_tail",
         "unknown_code_point_display",
         "unicode_decode_error_str",
     ];
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        production_addrs(),
-        &["display", "module::_sre::interp_sre", "type_methods"],
-        &names,
-    )
-    .expect("lower hex-format production graphs");
     let mut found = Vec::new();
     let mut leftover_fmt = Vec::new();
     let mut leftover_spill = Vec::new();
@@ -801,17 +813,7 @@ fn default_spec_lower_hex_collapses_to_mod_pct_x() {
 /// rewritten by `front::slice_index` (`rtype_getitem` / `rtype_getslice`).
 /// After #2470 the residual spelling is the trait-impl identity path
 /// (`trait_impl_identity_path`), and the recognizer must still intercept it.
-#[test]
-fn oefmt_has_no_residual_vec_index() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        production_addrs(),
-        &["error"],
-        &["oefmt"],
-    )
-    .expect("lower pyre_interpreter::error::oefmt");
+fn check_oefmt_has_no_residual_vec_index(program: &SemanticProgram) {
     let function = program
         .functions
         .iter()
@@ -889,17 +891,7 @@ fn oefmt_has_no_residual_vec_index() {
 /// operation's result. That result is undefined on the exception edge;
 /// the exception values travel in `last_exception` / `last_exc_value`
 /// (`flowcontext.py` `guessexception`).
-#[test]
-fn raising_op_result_does_not_flow_into_exception_link() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        production_addrs(),
-        &["error", "eval"],
-        &["write_unraisable_first_line", "dict_merge"],
-    )
-    .expect("lower write_unraisable_first_line and dict_merge");
+fn check_raising_op_result_does_not_flow_into_exception_link(program: &SemanticProgram) {
     let mut found = Vec::new();
     let mut violations = Vec::new();
     for function in &program.functions {
@@ -961,17 +953,7 @@ fn raising_op_result_does_not_flow_into_exception_link() {
 /// helper's Int result is already a UniChar; the None arm is implicit
 /// AssertionError pruned by `remove_assertion_errors`),
 /// or mergeinputargs unions Integer with UnicodeCodePoint.
-#[test]
-fn oefmt_expected_fmt_arg_args_come_from_unichr_or_char_const() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        production_addrs(),
-        &["error"],
-        &["oefmt"],
-    )
-    .expect("lower pyre_interpreter::error::oefmt");
+fn check_oefmt_expected_fmt_arg_args_come_from_unichr_or_char_const(program: &SemanticProgram) {
     let function = program
         .functions
         .iter()
@@ -1204,17 +1186,7 @@ fn count_gc_leaves(graph: &FunctionGraph) -> (usize, usize) {
     (pin_roots, get)
 }
 
-#[test]
-fn dunder_import_inner_erases_pin_roots() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        HostStaticAddrs::default(),
-        &["importing"],
-        &["dunder_import_inner"],
-    )
-    .expect("lower importing::dunder_import_inner");
+fn check_dunder_import_inner_erases_pin_roots(program: &SemanticProgram) {
     let function = program
         .functions
         .iter()
@@ -1226,7 +1198,10 @@ fn dunder_import_inner_erases_pin_roots() {
         (0, 0),
         "dunder_import_inner residual pin_roots={pin_roots} shadow_stack_get={get}"
     );
+}
 
+#[test]
+fn dunder_import_inner_erases_pin_roots() {
     // Production prepass publishes object effects before interpreter
     // bodies (`lib.rs` `set_root_stack_effects`). That is the graph the
     // crashing bridge looks inside.
@@ -1302,12 +1277,10 @@ fn lower_native_raw_malloc(llbc: &'static Llbc) -> FunctionGraph {
     graph
 }
 
-/// Production `getcalldescr` panics in `w_code_qualname_obj` calling
-/// residual `w_code_get_ptr`: FUNC.RESULT Int, caller cell GCREF.
-/// A flavor-raw `*const CodeObject` result is `rclass.py getgcflavor`
-/// raw `Ptr`, `history.getkind` int. Publish that cell.
+/// Interpreter graphs lowered once with the error-carrier static addresses
+/// and checked by the helpers it calls.
 #[test]
-fn w_code_qualname_obj_get_ptr_call_result_is_raw_int() {
+fn error_carrier_graphs() {
     let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
     let object_llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
@@ -1316,8 +1289,20 @@ fn w_code_qualname_obj_get_ptr_call_result_is_raw_int() {
             error_carrier: ERROR_CARRIER,
             ..Default::default()
         },
-        &["pycode", "gc_roots", "unicodeobject"],
         &[
+            "pyopcode",
+            "eval",
+            "pyframe",
+            "pycode",
+            "gc_roots",
+            "unicodeobject",
+        ],
+        &[
+            "load_name_from_code",
+            "w_code_const",
+            "code_constants",
+            "pyobject_from_constant",
+            "realize_code_constant",
             "w_code_qualname_obj",
             "w_code_get_ptr",
             "publish_code_slot_store_rooting",
@@ -1330,8 +1315,17 @@ fn w_code_qualname_obj_get_ptr_call_result_is_raw_int() {
             "owner",
         ],
     )
-    .expect("lower w_code_qualname_obj and residual get_ptr callees");
+    .expect("lower the error-carrier graphs");
+    check_execute_store_name_names_index_is_raw_item_address(&program);
+    check_w_code_const_constants_index_is_raw_item_address(&program);
+    check_w_code_qualname_obj_get_ptr_call_result_is_raw_int(&program);
+}
 
+/// Production `getcalldescr` panics in `w_code_qualname_obj` calling
+/// residual `w_code_get_ptr`: FUNC.RESULT Int, caller cell GCREF.
+/// A flavor-raw `*const CodeObject` result is `rclass.py getgcflavor`
+/// raw `Ptr`, `history.getkind` int. Publish that cell.
+fn check_w_code_qualname_obj_get_ptr_call_result_is_raw_int(program: &SemanticProgram) {
     {
         let mut entries: Vec<_> = program.struct_field_attrs.iter().collect();
         entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -1511,20 +1505,7 @@ fn install_semantic_layouts(callcontrol: &mut CallControl, program: &SemanticPro
 /// (`jtransform.py rewrite_op_getarraysubstruct` returns
 /// `rewrite_op_direct_ptradd`) is `int_mul` by that size plus
 /// `int_add`, kind `'i'`.
-#[test]
-fn execute_store_name_names_index_is_raw_item_address() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        HostStaticAddrs {
-            error_carrier: ERROR_CARRIER,
-            ..Default::default()
-        },
-        &["pyopcode", "eval", "pyframe", "pycode"],
-        &["load_name_from_code"],
-    )
-    .expect("lower load_name_from_code");
+fn check_execute_store_name_names_index_is_raw_item_address(program: &SemanticProgram) {
     let function = program
         .functions
         .iter()
@@ -1956,25 +1937,7 @@ fn execute_store_name_names_index_is_raw_item_address() {
 /// `co_consts_w` is a `FixedObjectArray`; `load_atomic` is
 /// `ll_getitem_fast` (`rlist.py`) of that length-prefixed list and stays
 /// `getarrayitem_gc` after rewrite.
-#[test]
-fn w_code_const_constants_index_is_raw_item_address() {
-    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
-    let object_llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter_llbc, object_llbc],
-        HostStaticAddrs {
-            error_carrier: ERROR_CARRIER,
-            ..Default::default()
-        },
-        &["pycode", "pyframe"],
-        &[
-            "w_code_const",
-            "code_constants",
-            "pyobject_from_constant",
-            "realize_code_constant",
-        ],
-    )
-    .expect("lower w_code_const");
+fn check_w_code_const_constants_index_is_raw_item_address(program: &SemanticProgram) {
     let function = program
         .functions
         .iter()

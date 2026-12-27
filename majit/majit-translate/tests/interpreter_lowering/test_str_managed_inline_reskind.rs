@@ -2,9 +2,7 @@
 //! The caller's `inline_call_*` reskind must match the callee terminator
 //! (`jtransform.py rewrite_call` / `call.py` `RESULT == FUNC.RESULT`).
 
-mod common;
-
-use common::{OBJECT_LLBC, load_llbc, lower_function};
+use crate::common::{OBJECT_LLBC, load_llbc, lower_function};
 use majit_charon_reader::Llbc;
 use majit_translate::codewriter::call::CallControl;
 use majit_translate::codewriter::codewriter::CodeWriter;
