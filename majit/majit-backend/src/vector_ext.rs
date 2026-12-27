@@ -4,7 +4,7 @@
 //! `OpRestrict` (and its `GuardRestrict`, `LoadRestrict`, `StoreRestrict`,
 //! `OpMatchSizeTypeFirst` specializations), and `VectorExt`.
 
-use majit_ir::operand::Operand;
+pub use majit_gc::rewrite::{SimplifiedScale, cpu_simplify_scale};
 use majit_ir::{Op, OpCode, OpRef, VectorizationInfo};
 
 /// `rpython/jit/backend/llsupport/vector_ext.py` `TypeRestrict`.
@@ -75,6 +75,10 @@ impl TypeRestrict {
         if self.count != Self::ANY_COUNT && (vecinfo.count as i32) < self.count {
             return Err(format!("count mismatch {} < {}", self.count, vecinfo.count));
         }
+        // Upstream `vector_ext.py` `TypeRestrict.check` has a dormant typo
+        // (`bool(self.sign) == vecinfo.sign`, where `VectorizationInfo._attrs_`
+        // declares `signed` and all `TR_*` constants pass `ANY_SIGN`). Check
+        // the semantically intended mismatch against `vecinfo.signed`.
         if self.sign != Self::ANY_SIGN && vecinfo.signed != (self.sign != 0) {
             return Err(format!("sign mismatch {} != {}", self.sign, vecinfo.signed));
         }
@@ -136,47 +140,6 @@ where
         let input_bytesize = from_bytesize * op.opcode.cast_count_static();
         (from_bytesize, to_bytesize, input_bytesize)
     }
-}
-
-/// Action returned by [`cpu_simplify_scale`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimplifiedScale {
-    Unchanged,
-    PreScale {
-        opcode: OpCode,
-        lhs: OpRef,
-        rhs_const: i64,
-    },
-}
-
-/// `rpython/jit/backend/llsupport/rewrite.py` `cpu_simplify_scale`.
-pub fn cpu_simplify_scale(
-    load_supported_factors: &[i64],
-    index_box: &Operand,
-    factor: i64,
-    offset: i64,
-) -> (i64, i64, SimplifiedScale) {
-    if let Some(index_val) = index_box.const_int() {
-        return (1, index_val * factor + offset, SimplifiedScale::Unchanged);
-    }
-    if factor != 1 && !load_supported_factors.contains(&factor) {
-        assert!(factor > 0, "cpu_simplify_scale: factor must be positive");
-        let prescale = if (factor & (factor - 1)) == 0 {
-            SimplifiedScale::PreScale {
-                opcode: OpCode::IntLshift,
-                lhs: index_box.to_opref(),
-                rhs_const: (factor as u64).trailing_zeros() as i64,
-            }
-        } else {
-            SimplifiedScale::PreScale {
-                opcode: OpCode::IntMul,
-                lhs: index_box.to_opref(),
-                rhs_const: factor,
-            }
-        };
-        return (1, offset, prescale);
-    }
-    (factor, offset, SimplifiedScale::Unchanged)
 }
 
 /// Dispatch tag for `OpRestrict` subclasses in `vector_ext.py`.
@@ -387,8 +350,13 @@ impl OpRestrict {
                     )
                 {
                     let index_box = op.arg(1);
-                    let (scale, offset, simplified) =
-                        cpu_simplify_scale(load_supported_factors, &index_box, itemsize, ofs);
+                    let (scale, offset, simplified) = cpu_simplify_scale(
+                        load_supported_factors,
+                        &index_box,
+                        index_box.const_int(),
+                        itemsize,
+                        ofs,
+                    );
                     args[2] = OpRef::const_int(scale);
                     args[3] = OpRef::const_int(offset);
                     if let SimplifiedScale::PreScale {
@@ -420,8 +388,13 @@ impl OpRestrict {
                 ];
                 if op.opcode.is_setarrayitem() {
                     let index_box = op.arg(1);
-                    let (scale, offset, simplified) =
-                        cpu_simplify_scale(load_supported_factors, &index_box, itemsize, ofs);
+                    let (scale, offset, simplified) = cpu_simplify_scale(
+                        load_supported_factors,
+                        &index_box,
+                        index_box.const_int(),
+                        itemsize,
+                        ofs,
+                    );
                     args[3] = OpRef::const_int(scale);
                     args[4] = OpRef::const_int(offset);
                     if let SimplifiedScale::PreScale {
@@ -444,9 +417,10 @@ impl OpRestrict {
                         break;
                     }
                 }
-                let Some(arg0) = first else {
-                    return Ok(None);
-                };
+                let arg0 = first.expect(
+                    "OpMatchSizeTypeFirst requires at least one non-constant argument \
+                     (vector_ext.py OpMatchSizeTypeFirst.check_operation)",
+                );
                 let vecinfo = get_vecinfo(arg0);
                 let bytesize = vecinfo.bytesize;
                 let datatype = vecinfo.datatype;
@@ -573,6 +547,7 @@ impl VectorExt {
 mod tests {
     use super::*;
     use majit_ir::descr::{ArrayDescr, Descr};
+    use majit_ir::operand::Operand;
     use majit_ir::{CompileArena, InputArg, Type, Value};
     use std::sync::Arc;
 
@@ -850,5 +825,22 @@ mod tests {
         let jump = Op::new(OpCode::Jump, &[]);
         assert!(vext.get_operation_restriction(&call).is_err());
         assert!(vext.get_operation_restriction(&jump).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "OpMatchSizeTypeFirst requires at least one non-constant argument")]
+    fn op_match_size_type_first_rejects_all_constant_op() {
+        let arena = CompileArena::new();
+        let c1 = arena.mint_const(Value::Int(1));
+        let c2 = arena.mint_const(Value::Int(2));
+        let op = Op::new(OpCode::IntAdd, &[c1, c2]);
+        let vext = VectorExt::with_size(16, false);
+        let restrict = vext.get_operation_restriction(&op).unwrap();
+        let _ = restrict.check_operation(
+            &op,
+            &[1],
+            |_| make_vecinfo('i', 8, true, 2),
+            |_, _, _| OpRef::NONE,
+        );
     }
 }

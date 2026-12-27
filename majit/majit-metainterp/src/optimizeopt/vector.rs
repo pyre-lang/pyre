@@ -26,8 +26,8 @@ use crate::optimizeopt::{OptContext, Optimization, OptimizationResult};
 pub use crate::jitexc::{NotAProfitableLoop, NotAVectorizeableLoop};
 pub use crate::optimizeopt::dependency::Node;
 pub use crate::optimizeopt::schedule::{
-    AccumEntry, AccumPack, GuardAnalysis, Pack, Scheduler, SchedulerState, VecScheduleState,
-    VectorizeError, turn_into_vector, unpack_from_vector,
+    AccumEntry, AccumPack, GuardAnalysis, Pack, ScheduleDriver, Scheduler, SchedulerState,
+    VecScheduleState, VectorExt, VectorizeError, turn_into_vector, unpack_from_vector,
 };
 
 /// Cost model for deciding whether vectorization is profitable.
@@ -939,6 +939,28 @@ pub fn optimize_vector(
     user_code: bool,
     arena: &CompileArena,
 ) -> Result<(Vec<Op>, indexmap::IndexMap<OpRef, i64>), VectorizeError> {
+    optimize_vector_with_ext(
+        loop_,
+        cost_threshold,
+        VectorExt::with_size(vec_size, false),
+        &[1],
+        info,
+        user_code,
+        arena,
+    )
+}
+
+/// `vector.py` `optimize_vector` accepting the backend's `VectorExt` and
+/// `load_supported_factors`.
+pub fn optimize_vector_with_ext(
+    loop_: &mut VectorLoop,
+    cost_threshold: i32,
+    vector_ext: VectorExt,
+    load_supported_factors: &'static [i64],
+    info: &mut crate::optimizeopt::version::LoopVersionInfo,
+    user_code: bool,
+    arena: &CompileArena,
+) -> Result<(Vec<Op>, indexmap::IndexMap<OpRef, i64>), VectorizeError> {
     // vector.py:126-128
     if loop_.operations.is_empty() {
         return Err(VectorizeError::NotVectorizeable);
@@ -961,12 +983,8 @@ pub fn optimize_vector(
     let version = loop_.clone_loop(arena);
 
     let result = {
-        // vector.py. `run_optimization` owns the scheduler state, so
-        // it calls vector.py `loop.setup_vectorization()` (and the
-        // vector.py `teardown_vectorization()`) against that state
-        // internally, stamping each op's VectorizationInfo into the
-        // `_forwarded` equivalent that `forwarded_vecinfo` reads.
-        let opt = VectorizingOptimizer::new_with_params(cost_threshold, vec_size);
+        let opt =
+            VectorizingOptimizer::new_with_ext(cost_threshold, vector_ext, load_supported_factors);
         opt.run_optimization(loop_, info, user_code, arena)
     };
 
@@ -1002,9 +1020,28 @@ pub fn optimize_vector(
 /// `OpRef::const_int` (minted in `guard.rs`'s `eliminate_guards`) carrying
 /// their value on the OpRef, so
 /// nothing needs registering in the constant pool.
+#[cfg(test)]
 pub(crate) fn apply_loop_vectorization(
     optimized_ops: Vec<Op>,
     vec_size: usize,
+    cost_threshold: i32,
+    user_code: bool,
+    arena: &CompileArena,
+) -> Vec<Op> {
+    apply_loop_vectorization_with_ext(
+        optimized_ops,
+        VectorExt::with_size(vec_size, false),
+        &[1],
+        cost_threshold,
+        user_code,
+        arena,
+    )
+}
+
+pub(crate) fn apply_loop_vectorization_with_ext(
+    optimized_ops: Vec<Op>,
+    vector_ext: VectorExt,
+    load_supported_factors: &'static [i64],
     cost_threshold: i32,
     user_code: bool,
     arena: &CompileArena,
@@ -1041,10 +1078,11 @@ pub(crate) fn apply_loop_vectorization(
     let mut vloop = VectorLoop::new(label, body, jump);
     let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
 
-    match optimize_vector(
+    match optimize_vector_with_ext(
         &mut vloop,
         cost_threshold,
-        vec_size,
+        vector_ext,
+        load_supported_factors,
         &mut info,
         user_code,
         arena,
@@ -1139,12 +1177,10 @@ pub struct VectorizingOptimizerState {
     orig_label_args: Option<Vec<OpRef>>,
     /// vector.py:213: self.cost_threshold = cost_threshold
     cost_threshold: i32,
-    /// vector.py:214: self.vector_ext.vec_size()
-    vec_size: usize,
-    /// vector.py:244: self.vector_ext.should_align_unroll
-    /// True on x86 SSE (default); a future backend abstraction can set
-    /// false for platforms where alignment unrolling is not beneficial.
-    should_align_unroll: bool,
+    /// Backend-owned `vector_ext` (`vector.py` `self.vector_ext`).
+    pub vector_ext: VectorExt,
+    /// Backend `load_supported_factors` (`llmodel.py` `load_supported_factors`).
+    pub load_supported_factors: &'static [i64],
 
     // ── Rust Optimization trait fields (TODO) ──
     // These support the sub-pass integration path where VectorizingOptimizer
@@ -1179,10 +1215,19 @@ impl VectorizingOptimizer {
     }
 
     pub fn new_with_params(cost_threshold: i32, vec_size: usize) -> Self {
+        Self::new_with_ext(cost_threshold, VectorExt::with_size(vec_size, false), &[1])
+    }
+
+    pub fn new_with_ext(
+        cost_threshold: i32,
+        vector_ext: VectorExt,
+        load_supported_factors: &'static [i64],
+    ) -> Self {
         Self {
-            state: RefCell::new(VectorizingOptimizerState::new_with_params(
+            state: RefCell::new(VectorizingOptimizerState::new_with_ext(
                 cost_threshold,
-                vec_size,
+                vector_ext,
+                load_supported_factors,
             )),
         }
     }
@@ -1213,8 +1258,8 @@ impl VectorizingOptimizerState {
             smallest_type_bytes: 0,
             orig_label_args: None,
             cost_threshold: 0,
-            vec_size: 16, // SSE default
-            should_align_unroll: true,
+            vector_ext: VectorExt::with_size(16, false),
+            load_supported_factors: &[1],
             body_ops: Vec::new(),
             in_loop: false,
             label_args: Vec::new(),
@@ -1226,9 +1271,20 @@ impl VectorizingOptimizerState {
 
     /// Constructor with explicit parameters (for standalone optimize_vector).
     pub fn new_with_params(cost_threshold: i32, vec_size: usize) -> Self {
+        Self::new_with_ext(cost_threshold, VectorExt::with_size(vec_size, false), &[1])
+    }
+
+    /// Constructor accepting the backend's `VectorExt` and
+    /// `load_supported_factors`.
+    pub fn new_with_ext(
+        cost_threshold: i32,
+        vector_ext: VectorExt,
+        load_supported_factors: &'static [i64],
+    ) -> Self {
         let mut opt = Self::new();
         opt.cost_threshold = cost_threshold;
-        opt.vec_size = vec_size;
+        opt.vector_ext = vector_ext;
+        opt.load_supported_factors = load_supported_factors;
         opt
     }
 
@@ -1264,7 +1320,7 @@ impl VectorizingOptimizerState {
         let byte_count = self.smallest_type_bytes;
 
         // vector.py:224
-        let vsize = self.vec_size;
+        let vsize = self.vector_ext.vec_size();
 
         // vector.py:227-235: bail checks
         if vsize == 0 {
@@ -1305,12 +1361,12 @@ impl VectorizingOptimizerState {
         // supported; the flag is stored on self so a future backend
         // abstraction can override it.
         self.unroll_count = Self::get_unroll_count(byte_count, vsize);
-        let align_unroll = self.unroll_count == 1 && self.should_align_unroll;
+        let align_unroll = self.unroll_count == 1 && self.vector_ext.should_align_unroll;
         loop_.unroll_loop_iterations(self.unroll_count, align_unroll, arena);
 
         // vector.py:250-253: vectorize — build graph, find adjacent memory refs
         let mut graph = DependencyGraph::build_for_loop(loop_, &constant_of);
-        let mut graph_ops: Vec<OpRc> = graph
+        let graph_ops: Vec<OpRc> = graph
             .nodes
             .iter()
             .filter_map(|n| n.op_rc().cloned())
@@ -1329,7 +1385,11 @@ impl VectorizingOptimizerState {
             .max()
             .unwrap_or(0)
             + 1;
-        let mut sched_state = VecScheduleState::new(start_pos);
+        let mut sched_state = VecScheduleState::new_with_backend(
+            start_pos,
+            self.vector_ext,
+            self.load_supported_factors,
+        );
         // vector.py loop.setup_vectorization()
         loop_.setup_vectorization(&mut sched_state, &constant_of);
         // vector.py CostModel.__init__: savings = 0, threshold stored
@@ -1350,187 +1410,10 @@ impl VectorizingOptimizerState {
         self.extend_packset(&graph, &mut sched_state);
         self.combine_packset(&mut graph, &mut sched_state, &graph_ops)?;
 
-        // vector.py: schedule with cost model
+        // `schedule.py` `VecScheduleState.schedule` driven by
+        // `Scheduler::walk_and_emit_result`.
         let packset = self.packset.take().unwrap_or_default();
-
-        // Populate inputargs/seen from label args
-        for arg in loop_.label.getarglist().iter() {
-            sched_state.inputargs.insert(arg.to_opref(), ());
-        }
-        let mut seen: IndexSet<OpRef> = loop_
-            .label
-            .getarglist()
-            .iter()
-            .map(|a| a.to_opref())
-            .collect();
-
-        // accumulate_prepare for accumulation packs
-        for pack in &packset.packs {
-            if !pack.is_accumulating {
-                continue;
-            }
-            let first_op = &graph_ops[pack.members[0]];
-            if first_op.opcode.is_guard() {
-                continue;
-            }
-            let pos = pack.position.max(0) as usize;
-            let seed = if pos < first_op.num_args() {
-                first_op.arg(pos).to_opref()
-            } else {
-                OpRef::NONE
-            };
-            let operator = pack.operator.unwrap_or('+');
-            for &member_idx in &pack.members {
-                let op = &graph_ops[member_idx];
-                if op.opcode.is_guard() {
-                    continue;
-                }
-                sched_state.accumulation.insert(
-                    op.pos().get(),
-                    AccumEntry {
-                        seed,
-                        operator,
-                        accum_opcode: pack.scalar_opcode,
-                    },
-                );
-            }
-            let is_float = first_op.opcode.result_type() == majit_ir::Type::Float;
-            if is_float {
-                return Err(VectorizeError::NotVectorizeable);
-            }
-            let datatype = 'i';
-            // schedule.py: bytesize = pack.getbytesize() — read the
-            // seed's forwarded VectorizationInfo from the same cache that
-            // VectorizationInfo(op) populated, not a separate inline slot.
-            let bytesize: i32 = sched_state
-                .forwarded_vecinfo_for_ref(seed, &graph_ops)
-                .getbytesize() as i32;
-            let vec_reg_size: i32 = self.vec_size as i32;
-            let count = (vec_reg_size / bytesize) as usize;
-            let signed = true;
-
-            let vec_create = sched_state.create_vec_op(
-                OpCode::VecI,
-                &[],
-                datatype,
-                bytesize,
-                signed,
-                count,
-                arena,
-            );
-            let zero_vec = vec_create.pos().get();
-            sched_state.invariant_oplist.push(OpRc::new(vec_create));
-
-            let xor_op = sched_state.create_vec_op(
-                OpCode::VecIntXor,
-                &[zero_vec, zero_vec],
-                datatype,
-                bytesize,
-                signed,
-                count,
-                arena,
-            );
-            let zeroed_vec = xor_op.pos().get();
-            sched_state.invariant_oplist.push(OpRc::new(xor_op));
-
-            // VEC_PACK_I args are [vector, scalar, index, count]; index/count
-            // are inline ConstInt (history.py), not pool indices.
-            let zero_const = OpRef::const_int(0);
-            let one_const = OpRef::const_int(1);
-            let pack_op = sched_state.create_vec_op(
-                OpCode::VecPackI,
-                &[zeroed_vec, seed, zero_const, one_const],
-                datatype,
-                bytesize,
-                signed,
-                count,
-                arena,
-            );
-            let seed_vec = pack_op.pos().get();
-            sched_state.invariant_oplist.push(OpRc::new(pack_op));
-
-            sched_state.accumulation.insert(
-                seed,
-                AccumEntry {
-                    seed,
-                    operator,
-                    accum_opcode: pack.scalar_opcode,
-                },
-            );
-            sched_state.setvector_of_box(seed, 0, seed_vec);
-            sched_state.renamer.start_renaming(seed, seed_vec, arena);
-        }
-
-        // Build node→pack mapping
-        let mut node_to_pack: indexmap::IndexMap<usize, usize> = indexmap::IndexMap::new();
-        for (pi, group) in packset.packs.iter().enumerate() {
-            for &idx in &group.members {
-                node_to_pack.insert(idx, pi);
-            }
-        }
-
-        let mut pack_emitted = vec![false; packset.packs.len()];
-        let mut pack_visited_count = vec![0usize; packset.packs.len()];
-
-        let scheduled_order = schedule_operations(&graph);
-        for &node_idx in &scheduled_order {
-            if let Some(&pack_idx) = node_to_pack.get(&node_idx) {
-                pack_visited_count[pack_idx] += 1;
-                let pack = &packset.packs[pack_idx];
-                let all_ready = pack_visited_count[pack_idx] == pack.members.len();
-
-                if all_ready && !pack_emitted[pack_idx] {
-                    pack_emitted[pack_idx] = true;
-                    for &member_idx in &pack.members {
-                        let mut member_op = (*graph_ops[member_idx]).clone();
-                        pre_emit_guard_accum(&sched_state, &mut member_op, arena);
-                        sched_state.renamer.rename(&mut member_op);
-                        // Bind the renamed args (e.g. accumulation-renamed vec
-                        // ops) to their producers already in `oplist`.
-                        sched_state.rebind_op_args(&member_op);
-                        // schedule.py: packed members are emitted via
-                        // mark_emitted(node, unpack=False) — renamed but NOT
-                        // recorded in `seen`. They live only in box_to_vbox
-                        // (turn_into_vector → setvector_of_box) so a later
-                        // ensure_args_unpacked materializes a VecUnpack when the
-                        // result is used as a scalar (e.g. carried by the jump).
-                        // The renamed op becomes the new canonical producer box
-                        // at this slot, so later consumers bind to this `Rc`.
-                        let member_op = OpRc::new_in(arena, member_op);
-                        // schedule.py keeps the original member box alive through the
-                        // operands that still name it; the arena owns both.
-                        arena.adopt_op(&graph_ops[member_idx]);
-                        arena.adopt_op(&member_op);
-                        graph_ops[member_idx] = member_op;
-                    }
-                    turn_into_vector(&mut sched_state, pack, &graph_ops, arena)?;
-                }
-            } else {
-                let mut scalar_op = (*graph_ops[node_idx]).clone();
-                pre_emit_guard_accum(&sched_state, &mut scalar_op, arena);
-                sched_state.renamer.rename(&mut scalar_op);
-                ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen, arena);
-                // Bind the renamed / unpacked args to their producer boxes in
-                // the already-emitted oplist (no position-only mint).
-                sched_state.rebind_op_args(&scalar_op);
-                seen.insert(scalar_op.pos().get());
-                sched_state.append_to_oplist(scalar_op, arena);
-            }
-        }
-
-        // vector.py schedule(): `walk_and_emit` then, only when the
-        // cost model is profitable, `post_schedule()`. An unprofitable loop
-        // returns *before* post_schedule, so loop_ is never mutated by it.
-        // vector.py then raises NotAProfitableLoop on the same check;
-        // run_optimization collapses both into this single early Err.
-        if !sched_state.costmodel.profitable() {
-            return Err(VectorizeError::NotProfitable);
-        }
-
-        // schedule.py: VecScheduleState.post_schedule — moves
-        // invariant_oplist into loop.prefix and routes invariant_vector_vars
-        // through prefix_label/jump.
-        sched_state.post_schedule(loop_, &mut seen, arena);
+        let graph = sched_state.schedule(graph, packset, loop_, arena)?;
 
         // vector.py:259-260: gso = GuardStrengthenOpt(graph.index_vars);
         //                    gso.propagate_all_forward(info, loop, user_code).
@@ -1680,7 +1563,7 @@ impl VectorizingOptimizerState {
         _loop: &VectorLoop,
         state: &mut VecScheduleState,
     ) {
-        let _vec_size = self.vec_size;
+        let _vec_size = self.vector_ext.vec_size();
         let mut packset = PackSet::new();
 
         // vector.py:391-402: for each pair of memory refs, check adjacency
@@ -1861,7 +1744,7 @@ impl VectorizingOptimizerState {
         }
 
         // `vector.py` `PackSet.split_overloaded_packs`.
-        packset.split_overloaded_packs(self.vec_size as i32, graph, state, ops)?;
+        packset.split_overloaded_packs(self.vector_ext.vec_size() as i32, graph, state, ops)?;
         Ok(())
     }
 
@@ -2017,7 +1900,11 @@ impl VectorizingOptimizerState {
             .max()
             .unwrap_or(0)
             + 1;
-        let mut sched_state = VecScheduleState::new(start_pos);
+        let mut sched_state = VecScheduleState::new_with_backend(
+            start_pos,
+            self.vector_ext,
+            self.load_supported_factors,
+        );
         // vector.py loop.setup_vectorization() — stamps
         // VectorizationInfo on each op. INT_SIGNEXT reads arg1's const
         // value for bytesize (`resoperation.py VectorizationInfo.__init__`);
@@ -2044,7 +1931,7 @@ impl VectorizingOptimizerState {
 
         // Then rebuild the dependency graph and find packs.
         let mut dep_graph = DependencyGraph::build_for_loop(loop_, &constant_of);
-        let mut graph_ops: Vec<OpRc> = dep_graph
+        let graph_ops: Vec<OpRc> = dep_graph
             .nodes
             .iter()
             .filter_map(|n| n.op_rc().cloned())
@@ -2061,198 +1948,21 @@ impl VectorizingOptimizerState {
         Self::combine_packset_static(&mut pack_set);
         pack_set
             .split_overloaded_packs(
-                self.vec_size as i32,
+                self.vector_ext.vec_size() as i32,
                 &mut dep_graph,
                 &mut sched_state,
                 &graph_ops,
             )
             .ok()?;
-        let profitable = pack_set.packs;
-        if profitable.is_empty() {
+        if pack_set.packs.is_empty() {
             return None;
         }
 
-        // schedule.py: prepare() — populate inputargs and seen
-        for &arg in &self.label_args {
-            sched_state.inputargs.insert(arg, ());
-        }
-        let mut seen: IndexSet<OpRef> = self.label_args.iter().copied().collect();
-
-        // accumulate_prepare
-        for pack in &profitable {
-            if !pack.is_accumulating {
-                continue;
-            }
-            let first_op = &graph_ops[pack.members[0]];
-            if first_op.opcode.is_guard() {
-                continue;
-            }
-            let pos = pack.position.max(0) as usize;
-            let seed = if pos < first_op.num_args() {
-                first_op.arg(pos).to_opref()
-            } else {
-                OpRef::NONE
-            };
-            let operator = pack.operator.unwrap_or('+');
-            for &member_idx in &pack.members {
-                let op = &graph_ops[member_idx];
-                if op.opcode.is_guard() {
-                    continue;
-                }
-                sched_state.accumulation.insert(
-                    op.pos().get(),
-                    AccumEntry {
-                        seed,
-                        operator,
-                        accum_opcode: pack.scalar_opcode,
-                    },
-                );
-            }
-            let is_float = first_op.opcode.result_type() == majit_ir::Type::Float;
-            if is_float {
-                return None;
-            }
-            let datatype = 'i';
-            // schedule.py: bytesize = pack.getbytesize() — read the
-            // seed's forwarded VectorizationInfo from the same cache that
-            // VectorizationInfo(op) populated, not a separate inline slot.
-            let bytesize: i32 = sched_state
-                .forwarded_vecinfo_for_ref(seed, &graph_ops)
-                .getbytesize() as i32;
-            let vec_reg_size: i32 = self.vec_size as i32;
-            let count = (vec_reg_size / bytesize) as usize;
-            let signed = true;
-
-            let vec_create = sched_state.create_vec_op(
-                OpCode::VecI,
-                &[],
-                datatype,
-                bytesize,
-                signed,
-                count,
-                &ctx.arena,
-            );
-            let zero_vec = vec_create.pos().get();
-            let vec_create = OpRc::new_in(&ctx.arena, vec_create);
-            ctx.arena.adopt_op(&vec_create);
-            sched_state.invariant_oplist.push(vec_create);
-
-            let xor_op = sched_state.create_vec_op(
-                OpCode::VecIntXor,
-                &[zero_vec, zero_vec],
-                datatype,
-                bytesize,
-                signed,
-                count,
-                &ctx.arena,
-            );
-            let zeroed_vec = xor_op.pos().get();
-            let xor_op = OpRc::new_in(&ctx.arena, xor_op);
-            ctx.arena.adopt_op(&xor_op);
-            sched_state.invariant_oplist.push(xor_op);
-
-            // vector.py:866-869: pack the seed scalar into position 0
-            let zero_const = OpRef::const_int(0);
-            let one_const = OpRef::const_int(1);
-            let pack_op = sched_state.create_vec_op(
-                OpCode::VecPackI,
-                &[zeroed_vec, seed, zero_const, one_const],
-                datatype,
-                bytesize,
-                signed,
-                count,
-                &ctx.arena,
-            );
-            let seed_vec = pack_op.pos().get();
-            let pack_op = OpRc::new_in(&ctx.arena, pack_op);
-            ctx.arena.adopt_op(&pack_op);
-            sched_state.invariant_oplist.push(pack_op);
-
-            sched_state.accumulation.insert(
-                seed,
-                AccumEntry {
-                    seed,
-                    operator,
-                    accum_opcode: pack.scalar_opcode,
-                },
-            );
-            sched_state.setvector_of_box(seed, 0, seed_vec);
-            sched_state
-                .renamer
-                .start_renaming(seed, seed_vec, &ctx.arena);
-        }
-
-        // Build node→pack mapping
-        let mut node_to_pack: indexmap::IndexMap<usize, usize> = indexmap::IndexMap::new();
-        for (pi, group) in profitable.iter().enumerate() {
-            for &idx in &group.members {
-                node_to_pack.insert(idx, pi);
-            }
-        }
-
-        let mut pack_emitted = vec![false; profitable.len()];
-        let mut pack_visited_count = vec![0usize; profitable.len()];
-
-        let scheduled_order = schedule_operations(&dep_graph);
-        for &node_idx in &scheduled_order {
-            if let Some(&pack_idx) = node_to_pack.get(&node_idx) {
-                pack_visited_count[pack_idx] += 1;
-                let pack = &profitable[pack_idx];
-                let all_ready = pack_visited_count[pack_idx] == pack.members.len();
-
-                if all_ready && !pack_emitted[pack_idx] {
-                    pack_emitted[pack_idx] = true;
-                    for &member_idx in &pack.members {
-                        let mut member_op = (*graph_ops[member_idx]).clone();
-                        pre_emit_guard_accum(&sched_state, &mut member_op, &ctx.arena);
-                        sched_state.renamer.rename(&mut member_op);
-                        // Bind the renamed args (e.g. accumulation-renamed vec
-                        // ops) to their producers already in `oplist`.
-                        sched_state.rebind_op_args(&member_op);
-                        // schedule.py: packed members are emitted via
-                        // mark_emitted(node, unpack=False) — renamed but NOT
-                        // recorded in `seen`. They live only in box_to_vbox
-                        // (turn_into_vector → setvector_of_box) so a later
-                        // ensure_args_unpacked materializes a VecUnpack when the
-                        // result is used as a scalar (e.g. carried by the jump).
-                        // The renamed op becomes the new canonical producer box
-                        // at this slot, so later consumers bind to this `Rc`.
-                        let member_op = OpRc::new_in(&ctx.arena, member_op);
-                        // schedule.py keeps the original member box alive through the
-                        // operands that still name it; the arena owns both.
-                        ctx.arena.adopt_op(&graph_ops[member_idx]);
-                        ctx.arena.adopt_op(&member_op);
-                        graph_ops[member_idx] = member_op;
-                    }
-                    turn_into_vector(&mut sched_state, pack, &graph_ops, &ctx.arena).ok()?;
-                }
-            } else {
-                let mut scalar_op = (*graph_ops[node_idx]).clone();
-                pre_emit_guard_accum(&sched_state, &mut scalar_op, &ctx.arena);
-                sched_state.renamer.rename(&mut scalar_op);
-                ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen, &ctx.arena);
-                // Bind the renamed / unpacked args to their producer boxes in
-                // the already-emitted oplist (no position-only mint).
-                sched_state.rebind_op_args(&scalar_op);
-                seen.insert(scalar_op.pos().get());
-                sched_state.append_to_oplist(scalar_op, &ctx.arena);
-            }
-        }
-
-        // vector.py schedule(): post_schedule runs only when the cost
-        // model is profitable; an unprofitable loop returns before post_schedule
-        // mutates loop_ (matches the run_optimization path and PyPy).
-        if !sched_state.costmodel.profitable() {
-            return None;
-        }
-
-        // schedule.py: VecScheduleState.post_schedule. Moves
-        // invariant_oplist into loop_.prefix and routes invariant_vector_vars
-        // through prefix_label/jump renaming. Reachable in the streaming path
-        // because propagate_forward holds the LABEL (self.pending_label) until
-        // the JUMP, builds this VectorLoop, and emits the finaloplist result —
-        // so prefix ops land BEFORE the loop entry, not inside the body.
-        sched_state.post_schedule(loop_, &mut seen, &ctx.arena);
+        // `schedule.py` `VecScheduleState.schedule` driven by
+        // `Scheduler::walk_and_emit_result`.
+        sched_state
+            .schedule(dep_graph, pack_set, loop_, &ctx.arena)
+            .ok()?;
 
         // Emit the original loop label only when post_schedule did NOT mint a
         // prefix_label (which replaces the label as the vectorized loop entry):
@@ -2497,115 +2207,6 @@ impl VectorLoop {
 // These functions are from schedule.py in RPython, not vector.py.
 // They are placed here because they are called from the vectorizer's
 // scheduling logic in try_vectorize / run_optimization.
-
-/// schedule.py: pre_emit_guard_accum — guard accumulation stitching.
-/// For guard ops, scan failargs for accumulation variables. When found:
-///   - attach AccumInfo to the guard descriptor (schedule.py)
-///   - replace the failarg with the renamed seed (schedule.py)
-fn pre_emit_guard_accum(state: &VecScheduleState, op: &mut Op, arena: &CompileArena) {
-    if !op.opcode.is_guard() {
-        return;
-    }
-    if let Some(mut new_fa) = op.getfailargs() {
-        for (fi, arg) in new_fa.iter_mut().enumerate() {
-            if arg.is_none() {
-                continue;
-            }
-            if let Some(entry) = state.accumulation.get(&arg.to_opref()) {
-                let location = state
-                    .getvector_of_box(arg.to_opref())
-                    .map(|(_, vec_ref)| vec_ref)
-                    .unwrap_or(arg.to_opref());
-                if let Some(descr) = op.getdescr()
-                    && let Some(fail_descr) = descr.as_fail_descr()
-                {
-                    fail_descr.attach_vector_info(majit_ir::AccumInfo {
-                        prev: None,
-                        failargs_pos: fi,
-                        variable: arg.to_opref(),
-                        location,
-                        accum_operation: entry.operator,
-                        scalar: OpRef::NONE,
-                    });
-                }
-                // schedule.py: failargs[i] = renamer.rename_map.get(seed,
-                // seed) — a rename hit installs the bound renamed producer, a miss
-                // keeps the seed box. lookup_box returns the bound renamed Operand
-                // (Some) or None; on a miss bind the seed to a producer-carrying
-                // Operand (to_opref() == seed) instead of fabricating a
-                // position-only operand that would panic on a live producer.
-                // #175: the hit arm is faithful (lookup_box yields the bound
-                // renamed Operand the renamer stored). The miss arm mints a
-                // synthetic because `AccumEntry.seed` is narrowed to `OpRef`
-                // (schedule.rs); the real producer is reachable at the seed
-                // capture site, so carrying it (seed: OpRef -> Operand) is
-                // deferred to #175.
-                *arg = state
-                    .renamer
-                    .lookup_box(entry.seed)
-                    .unwrap_or_else(|| Operand::bound_from_opref_in(entry.seed, arena));
-            }
-        }
-        op.setfailargs(new_fa);
-    }
-}
-
-/// schedule.py: ensure_args_unpacked — unpack vector-boxed args
-/// for a scalar op, respecting seen/invariant/accumulation state.
-// TODO(parity): schedule.py ensure_args_unpacked is a method on
-// VecScheduleState. Kept as a free `pub(crate)` fn so both the inline
-// scheduling loops here and VecScheduleState::post_schedule (schedule.rs)
-// can call it; promote to a method when the call sites are unified.
-pub(crate) fn ensure_args_unpacked(
-    state: &mut VecScheduleState,
-    op: &mut Op,
-    seen: &mut IndexSet<OpRef>,
-    arena: &CompileArena,
-) {
-    // schedule.py: unpack immediate-use args
-    for j in 0..op.num_args() {
-        let arg = op.arg(j).to_opref();
-        if arg.is_constant() || seen.contains(&arg) {
-            continue;
-        }
-        if let Some((pos, vec_ref)) = state.getvector_of_box(arg) {
-            if state.invariant_vector_vars.contains(&vec_ref) {
-                continue;
-            }
-            if state.accumulation.contains_key(&arg) {
-                continue;
-            }
-            let unpacked = unpack_from_vector(state, vec_ref, pos, 1, arena);
-            state.renamer.start_renaming(arg, unpacked, arena);
-            seen.insert(unpacked);
-            // The VecUnpack producer was just appended to `oplist`; bind the
-            // arg to it (no position-only mint).
-            op.setarg(j, state.bound_arg_boxref(unpacked, arena));
-        }
-    }
-    // schedule.py: unpack guard failargs
-    if op.opcode.is_guard()
-        && let Some(mut fail_args) = op.getfailargs()
-    {
-        for arg in fail_args.iter_mut() {
-            if arg.is_constant() || seen.contains(&arg.to_opref()) {
-                continue;
-            }
-            if let Some((pos, vec_ref)) = state.getvector_of_box(arg.to_opref()) {
-                if state.accumulation.contains_key(&arg.to_opref()) {
-                    continue;
-                }
-                let unpacked = unpack_from_vector(state, vec_ref, pos, 1, arena);
-                state
-                    .renamer
-                    .start_renaming(arg.to_opref(), unpacked, arena);
-                seen.insert(unpacked);
-                *arg = state.bound_arg_boxref(unpacked, arena);
-            }
-        }
-        op.setfailargs(fail_args);
-    }
-}
 
 // In RPython, VectorizingOptimizer extends Optimizer and is called via
 // optimize_vector(). In Rust, it participates in the Optimizer pipeline
@@ -3529,15 +3130,17 @@ mod tests {
             assert_eq!(op.arg(3).const_int(), Some(0));
         }
 
-        // gso materialized the index-var constant it strength-reduced and the
-        // wiring surfaced it for the caller to register in the constant pool.
-        // `IndexMap` is insertion-ordered, so this is a sequence, not a set.
+        // With `VecScheduleState::schedule` delaying pure ops (`schedule.py`
+        // `VecScheduleState.try_emit_or_delay`), the unused scalar `IntAdd(i, 8)`
+        // is dropped before `GuardStrengthenOpt` runs, so GSO no longer needs
+        // to materialize `ConstInt(8)` while still running its full
+        // `propagate_all_forward` / single-version check.
         assert_eq!(
             gso_consts
                 .iter()
                 .map(|(k, v)| (format!("{k:?}"), *v))
                 .collect::<Vec<_>>(),
-            [(String::from("ConstInt(8)"), 8)]
+            Vec::<(String, i64)>::new()
         );
     }
 

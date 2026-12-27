@@ -3445,6 +3445,10 @@ impl Backend for DynasmBackend {
         Self::store_packed_offset(&self.w_class_offset, offset);
     }
 
+    fn load_supported_factors(&self) -> &'static [i64] {
+        gc_store_supported_factors()
+    }
+
     fn cpu_tracker(&self) -> &Arc<majit_backend::CpuTotalTracker> {
         &self.cpu_tracker
     }
