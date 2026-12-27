@@ -46,7 +46,9 @@ configuration declares it with one or more
 
 lines, which are added to the environment of every runner for that script
 only. Without this a script can keep passing after the shape it exercises
-stops being reachable, i.e. cover nothing while still looking green.
+stops being reachable, i.e. cover nothing while still looking green. PyPy
+does not get the `PYPY_GC_*` ones: they size pyre's collector, and PyPy's own
+collector reads the same names.
 
 A fix that ships ON, with a switch that restores the defect, has an arm
 nothing runs: the corpus covers the fix, and the switch is exercised once by
@@ -166,6 +168,11 @@ def _script_env(script: Path) -> dict[str, str]:
     """Environment a script pins for itself with `# parity-env: NAME=VALUE`."""
     text = script.read_text(encoding="utf-8", errors="replace")
     return {m.group(1): m.group(2) for m in _ENV_DIRECTIVE.finditer(text)}
+
+
+def _pypy_env(pinned: dict[str, str]) -> dict[str, str]:
+    """What a script pins for PyPy: everything but the collector's settings."""
+    return {name: value for name, value in pinned.items() if not name.startswith("PYPY_GC_")}
 
 
 REGRESSES_UNDER_PREFIX = "# pyre-check: regresses-under"
@@ -414,7 +421,7 @@ def _run_script(
             reasons.append(f"      {runner.name} [{spelled}]: {stale}")
     if pypy is not None:
         declared = _pypy_divergence(script)
-        outcome = common.invoke([pypy], script, timeout, pinned or None)
+        outcome = common.invoke([pypy], script, timeout, _pypy_env(pinned) or None)
         ok, reason, err = _verdict(outcome, timeout)
         if declared is None:
             row.append(f"pypy={'OK' if ok else 'FAIL'}")
