@@ -28728,10 +28728,10 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     }
 }
 
-struct InlineFnaddrCall {
-    fnaddr: i64,
-    allboxes: Vec<OpRef>,
-    descr: majit_ir::DescrRef,
+pub(crate) struct InlineFnaddrCall {
+    pub(crate) fnaddr: i64,
+    pub(crate) allboxes: Vec<OpRef>,
+    pub(crate) descr: majit_ir::DescrRef,
 }
 
 fn inline_fnaddr_call_setup<Sym: WalkSym>(
@@ -28920,7 +28920,7 @@ fn inline_fnaddr_call_setup_from_fnaddr_descr<Sym: WalkSym>(
 
 /// A helper CALL's outcome. Residual CanRaise CALLs record
 /// `GUARD_NO_EXCEPTION` inside `handle_possible_exception`.
-struct InlineCallOutcome {
+pub(crate) struct InlineCallOutcome {
     outcome: DispatchOutcome,
     /// `run_sub_jitcode_walk` completed (`finishframe`). Fnaddr residualize
     /// stays inside the same `run_one_step`.
@@ -29016,7 +29016,7 @@ fn residualize_inline_call_via_fnaddr<Sym: WalkSym>(
     residualize_inline_call_setup(ctx, code, pc, setup)
 }
 
-fn residualize_inline_call_setup<Sym: WalkSym>(
+pub(crate) fn residualize_inline_call_setup<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
     pc: usize,
@@ -29082,6 +29082,12 @@ fn residualize_inline_call_setup<Sym: WalkSym>(
         ctx.trace_ctx
             .profiler()
             .count_ops(call_opcode, majit_metainterp::counters::OPS);
+    }
+    // `_get_opimpl_method` has already advanced `MIFrame.pc` past dest, which
+    // may be the register of an operand. An abort after the dest write resumes
+    // there; at the CALL it would run the callee again over its own result.
+    if let Some((_, _, next_pc)) = call_opcode_result_dst(code, pc) {
+        residual_call::note_residual_pc_advanced(ctx, pc, next_pc);
     }
     // `MIFrame.execute_varargs` takes `patch_pos` before the call so
     // `record_result_of_call_pure` can cut it back out.

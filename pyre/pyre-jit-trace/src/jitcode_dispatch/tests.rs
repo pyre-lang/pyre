@@ -6158,6 +6158,62 @@ fn abort_latch_does_not_rerun_object_new_after_dest_write() {
     );
 }
 
+extern "C" fn ref_to_none_for_walker_test(_arg: i64) -> i64 {
+    pyre_object::w_none() as i64
+}
+
+/// An `inline_call_*` that calls its callee's `fnaddr` has run it. Its dest may
+/// be the register of an operand, so an abort of the same step resumes after
+/// the CALL (`pyjitpl.py` `_get_opimpl_method` already advanced `MIFrame.pc`);
+/// at the CALL it would run the callee again over its own result.
+#[test]
+fn residualized_inline_call_resumes_after_the_call_it_ran() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_r/dIR>r")
+        .expect("`inline_call_ir_r/dIR>r` must be in the insns table");
+    // descr 0, empty I-list, R-list [r0], dst r0.
+    let code = [inline_byte, 0, 0, 0, 1, 0, 0];
+    let next_pc = decode_op_at(&code, 0).expect("the CALL decodes").next_pc;
+    assert_eq!(next_pc, code.len());
+    let mut tc = fresh_trace_ctx();
+    let operand = tc.const_ref(pyre_object::w_str_new("ab") as i64);
+    let funcptr = tc.const_int(ref_to_none_for_walker_test as *const () as i64);
+    let descr = make_call_descr(
+        83,
+        vec![Type::Ref],
+        Type::Ref,
+        majit_ir::ExtraEffect::CannotRaise,
+    );
+    let regs_r = [operand];
+    let regs_i: [OpRef; 0] = [];
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            concrete_registers_r: vec![ConcreteValue::Null],
+            ..Default::default()
+        }),
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        is_authoritative_executor: true,
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        ..test_walk_context(&mut tc, &session)
+    };
+    let setup = super::inline_call::InlineFnaddrCall {
+        fnaddr: ref_to_none_for_walker_test as *const () as i64,
+        allboxes: vec![funcptr, operand],
+        descr,
+    };
+    assert!(super::inline_call::residualize_inline_call_setup(&mut wc, &code, 0, setup).is_ok());
+    assert_ne!(
+        wc.registers_r.get(0),
+        Some(operand),
+        "the dest is the operand's register"
+    );
+    assert_eq!(residual_call::abort_latch_resume_pc(&wc, 0), next_pc);
+}
+
 /// The step of a residual CALL that returned `Continue` leaves the CALL behind
 /// (`pyjitpl.py` `make_result_of_lastop`), whichever route wrote dest: an abort
 /// at a later opcode resumes there. A dest whose value is unknown cannot be
