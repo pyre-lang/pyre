@@ -85,6 +85,44 @@ pub(in crate::front::mir) enum SpillAddressSource {
     Unknown,
 }
 
+/// Construct an empty one-field `MutRef` cell of class `root` (`rclass.py` `InstanceRepr.new_instance`).
+pub(in crate::front::mir) fn emit_mut_ref_cell_ctor(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    root: &str,
+) -> Variable {
+    let cell = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    let root_owned = root.to_string();
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: Some(cell.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_struct_ctor(Vec::new(), root_owned.clone()),
+            args: Vec::new(),
+            result_ty: ValueType::Ref(Some(root_owned)),
+        },
+    });
+    cell
+}
+
+/// Store `value` into the `value` field of a `MutRef` cell (`rclass.py` `InstanceRepr.setfield`).
+pub(in crate::front::mir) fn emit_mut_ref_cell_store(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    cell: Variable,
+    root: &str,
+    value: Variable,
+) {
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base: cell,
+            field: FieldDescriptor::new("value", Some(root.to_string())),
+            value: LinkArg::Value(value),
+            ty: ValueType::Ref(None),
+        },
+    });
+}
+
 /// `raw_malloc_varsize_char(itemsize)` as `OpKind::RawMalloc` with TYPE
 /// `CArray(Char)`, the shape `_rewrite_raw_malloc` rewrites to
 /// `OS_RAW_MALLOC_VARSIZE_CHAR`.
@@ -274,8 +312,68 @@ pub(in crate::front::mir) fn emit_raw_cell_free(
 /// scope (`scoped_alloc`).
 pub(in crate::front::mir) struct CellScalarPlan {
     pub(in crate::front::mir) locals: bit_set::BitSet,
-    pub(in crate::front::mir) descr: Vec<Option<(ValueType, usize, bool)>>,
+    pub(in crate::front::mir) descr: Vec<Option<CellDescr>>,
     pub(in crate::front::mir) has_storage_live: bit_set::BitSet,
+}
+
+/// Storage of a [`CellScalarPlan`] local. The pointer is the value
+/// (`rpython/rtyper/llannotation.py` `SomePtr.union`).
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::front::mir) enum CellDescr {
+    /// Char-varsize raw word cell (`lltype.py` `ScopedAlloc`).
+    Raw {
+        item_ty: ValueType,
+        itemsize: usize,
+        is_item_signed: bool,
+    },
+    /// One-field GC cell holding a reference; `root` is the `MutRef<..>` class root.
+    GcRef { root: String },
+}
+
+/// What one assignment of a `&mut` GC local borrows, shared by
+/// [`Lowering::seed_conflicting_borrow_referents`] and
+/// [`compute_gc_cell_locals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::front::mir) enum GcMutRefAssignSource {
+    Word,
+    Cell,
+    Whole(usize),
+    Alias(usize),
+    Other,
+}
+
+/// Classify `dest = rvalue` for a `&mut` GC local. `is_cell_reborrow` is
+/// [`Lowering::reborrow_cell_param`] at seed, and Deref-of-param at
+/// promotion.
+pub(in crate::front::mir) fn classify_gc_mut_ref_assign_source(
+    rvalue: &Rvalue,
+    gc_mut_ref_locals: &bit_set::BitSet,
+    gc_mut_ref_params: &std::collections::HashSet<usize>,
+    is_cell_reborrow: impl Fn(&Place) -> bool,
+    niche_payload_owner: impl Fn(&Place) -> Option<usize>,
+) -> GcMutRefAssignSource {
+    let alias = whole_local_copy_source(rvalue)
+        .or_else(|| atomic_pure_reborrow_source(rvalue))
+        .filter(|source| gc_mut_ref_locals.contains(*source));
+    match (alias, borrowed_place_referent(rvalue)) {
+        (Some(alias), _) => GcMutRefAssignSource::Alias(alias),
+        (None, None) => GcMutRefAssignSource::Word,
+        (None, Some(place))
+            if matches!(
+                rvalue,
+                Rvalue::Ref { kind, .. } if borrow_kind_is_exclusive(kind)
+            ) && is_cell_reborrow(&place) =>
+        {
+            GcMutRefAssignSource::Cell
+        }
+        (None, Some(place)) => match (niche_payload_owner(&place), &place.kind) {
+            (Some(owner), _) => GcMutRefAssignSource::Whole(owner),
+            (None, PlaceKind::Local(local)) if !gc_mut_ref_params.contains(&(*local as usize)) => {
+                GcMutRefAssignSource::Whole(*local as usize)
+            }
+            _ => GcMutRefAssignSource::Other,
+        },
+    }
 }
 
 /// Residual `&T` of a parameter or field: one Char-varsize cell for the
@@ -895,7 +993,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
 
 fn bind_function_local_primitive_cell(
     locals: &mut bit_set::BitSet,
-    descr: &mut [Option<(ValueType, usize, bool)>],
+    descr: &mut [Option<CellDescr>],
     body: &Unstructured,
     arg_count: usize,
     id: usize,
@@ -923,7 +1021,7 @@ fn bind_function_local_primitive_cell(
 /// `&mut *const T` (`rffi.py` `CCHARPP` cell of one pointer word).
 fn bind_function_local_raw_pointer_cell(
     locals: &mut bit_set::BitSet,
-    descr: &mut [Option<(ValueType, usize, bool)>],
+    descr: &mut [Option<CellDescr>],
     body: &Unstructured,
     arg_count: usize,
     id: usize,
@@ -949,7 +1047,7 @@ fn bind_function_local_raw_pointer_cell(
 /// `end_ptr`). Local 0 is the return slot.
 fn bind_closure_captured_cell_local(
     locals: &mut bit_set::BitSet,
-    descr: &mut [Option<(ValueType, usize, bool)>],
+    descr: &mut [Option<CellDescr>],
     body: &Unstructured,
     id: usize,
     llbc: &Llbc,
@@ -971,7 +1069,7 @@ fn bind_closure_captured_cell_local(
 
 fn bind_cell_scalar_local(
     locals: &mut bit_set::BitSet,
-    descr: &mut [Option<(ValueType, usize, bool)>],
+    descr: &mut [Option<CellDescr>],
     body: &Unstructured,
     id: usize,
     llbc: &Llbc,
@@ -988,11 +1086,16 @@ fn bind_cell_scalar_local(
     let Some(decl) = body.locals.locals.get(id) else {
         return;
     };
-    let Some(cell_descr) = cell_descr_of(&decl.ty, llbc, gc_struct_ids) else {
+    let Some((item_ty, itemsize, is_item_signed)) = cell_descr_of(&decl.ty, llbc, gc_struct_ids)
+    else {
         return;
     };
     locals.insert(id);
-    descr[id] = Some(cell_descr);
+    descr[id] = Some(CellDescr::Raw {
+        item_ty,
+        itemsize,
+        is_item_signed,
+    });
 }
 
 pub(in crate::front::mir) fn primitive_scalar_cell_descr(
@@ -1251,12 +1354,21 @@ pub(in crate::front::mir) fn cell_scope_extra_live(
 ) -> Vec<Vec<usize>> {
     let n_blocks = body.body().len();
     let mut extra = vec![Vec::new(); n_blocks];
+    let is_raw = |local: usize| {
+        matches!(
+            plan.descr.get(local).and_then(Option::as_ref),
+            Some(CellDescr::Raw { .. })
+        )
+    };
     let need_dom = plan
         .locals
         .iter()
-        .any(|local| plan.has_storage_live.contains(local));
+        .any(|local| is_raw(local) && plan.has_storage_live.contains(local));
     let dom = need_dom.then(|| block_dominators(llbc, body));
     for local in &plan.locals {
+        if !is_raw(local) {
+            continue;
+        }
         if plan.has_storage_live.contains(local) {
             let dom = dom
                 .as_deref()
@@ -1676,6 +1788,17 @@ impl<'a> Lowering<'a> {
         self.cell_locals.contains(local)
     }
 
+    pub(in crate::front::mir) fn is_raw_cell_local(&self, local: usize) -> bool {
+        matches!(self.cell_descr(local), Some(CellDescr::Raw { .. }))
+    }
+
+    pub(in crate::front::mir) fn gc_cell_root(&self, local: usize) -> Option<&str> {
+        match self.cell_descr(local)? {
+            CellDescr::GcRef { root } => Some(root.as_str()),
+            CellDescr::Raw { .. } => None,
+        }
+    }
+
     fn tyref_is_ref_banked(&self, ty: &TyRef) -> bool {
         matches!(
             tyref_to_value_type_with(
@@ -1810,15 +1933,8 @@ impl<'a> Lowering<'a> {
         word
     }
 
-    pub(in crate::front::mir) fn cell_descr(
-        &self,
-        local: usize,
-    ) -> Option<&(ValueType, usize, bool)> {
+    pub(in crate::front::mir) fn cell_descr(&self, local: usize) -> Option<&CellDescr> {
         self.cell_descr.get(local).and_then(Option::as_ref)
-    }
-
-    pub(in crate::front::mir) fn place_is_cell_local(&self, place: &Place) -> bool {
-        matches!(place.kind, PlaceKind::Local(id) if self.is_cell_local(id as usize))
     }
 
     /// `x`, or `&raw mut *_r` / `&mut *_r` whose recorded referent is `x`.
@@ -1828,7 +1944,7 @@ impl<'a> Lowering<'a> {
     ) -> Option<usize> {
         let peeled = self.concrete_borrow_place(place.clone());
         match peeled.kind {
-            PlaceKind::Local(id) if self.is_cell_local(id as usize) => Some(id as usize),
+            PlaceKind::Local(id) if self.is_raw_cell_local(id as usize) => Some(id as usize),
             _ => None,
         }
     }
@@ -1839,11 +1955,13 @@ impl<'a> Lowering<'a> {
 
     pub(in crate::front::mir) fn cell_local_of_ptr(&self, var: &Variable) -> Option<usize> {
         self.cell_locals.iter().find(|&local| {
-            self.local_var
-                .get(local)
-                .and_then(|slot| slot.as_ref())
-                .and_then(|value| value.one().ok())
-                .is_some_and(|ptr| ptr == *var)
+            self.is_raw_cell_local(local)
+                && self
+                    .local_var
+                    .get(local)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|value| value.one().ok())
+                    .is_some_and(|ptr| ptr == *var)
         })
     }
 
@@ -1970,11 +2088,14 @@ impl<'a> Lowering<'a> {
         match &place.kind {
             PlaceKind::Local(i) => {
                 let i = *i as usize;
-                if self.is_cell_local(i) {
+                if self.is_raw_cell_local(i) {
                     return false;
                 }
                 if let Some(recorded) = self.atomic_ref_place.get(&i)
-                    && self.place_is_cell_local(recorded)
+                    && matches!(
+                        recorded.kind,
+                        PlaceKind::Local(id) if self.is_raw_cell_local(id as usize)
+                    )
                 {
                     return true;
                 }
@@ -2025,7 +2146,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         local: usize,
     ) -> Result<(), LowerError> {
-        let Some((_, itemsize, _)) = self.cell_descr(local).cloned() else {
+        let Some(CellDescr::Raw { itemsize, .. }) = self.cell_descr(local).cloned() else {
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: cell local {local} has no scalar descr"
             )));
@@ -2036,39 +2157,66 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    /// Bind `value` to `local` (`flowcontext.py` `STORE_FAST`). A cell local keeps its cell pointer; the cell
+    /// takes the value.
+    pub(in crate::front::mir) fn bind_local_word(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        value: Variable,
+    ) -> Result<(), LowerError> {
+        if self.is_cell_local(local) {
+            return self.emit_cell_store(mir_bb, local, value);
+        }
+        self.local_var[local] = Some(LocalValue::One(value));
+        Ok(())
+    }
+
     pub(in crate::front::mir) fn emit_cell_store(
         &mut self,
         mir_bb: usize,
         local: usize,
         value: Variable,
     ) -> Result<(), LowerError> {
-        let Some((item_ty, itemsize, is_item_signed)) = self.cell_descr(local).cloned() else {
-            return Err(LowerError::Unsupported(format!(
+        match self.cell_descr(local).cloned() {
+            Some(CellDescr::GcRef { root }) => {
+                let cell = self.defined_local(mir_bb, local)?;
+                let bb = self.emit_bb(mir_bb);
+                emit_mut_ref_cell_store(&mut self.graph, bb, cell, &root, value);
+                Ok(())
+            }
+            Some(CellDescr::Raw {
+                item_ty,
+                itemsize,
+                is_item_signed,
+            }) => {
+                let ptr = self.defined_local(mir_bb, local)?;
+                let place_ty = self.mir_local_ty(local);
+                let bb = self.emit_bb(mir_bb);
+                let value = if let Some(ty) = place_ty.as_ref()
+                    && self.thin_raw_pointer_place_lltype(ty).is_some()
+                {
+                    self.raw_pointer_word_store_operand(bb, value, ty)
+                } else if self.local_is_ref_banked(local) {
+                    self.cast_gc_ref_word_to_int(bb, value)
+                } else {
+                    value
+                };
+                emit_raw_cell_store(
+                    &mut self.graph,
+                    bb,
+                    ptr,
+                    value,
+                    item_ty,
+                    itemsize,
+                    is_item_signed,
+                );
+                Ok(())
+            }
+            None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: cell local {local} has no scalar descr"
-            )));
-        };
-        let ptr = self.defined_local(mir_bb, local)?;
-        let place_ty = self.mir_local_ty(local);
-        let bb = self.emit_bb(mir_bb);
-        let value = if let Some(ty) = place_ty.as_ref()
-            && self.thin_raw_pointer_place_lltype(ty).is_some()
-        {
-            self.raw_pointer_word_store_operand(bb, value, ty)
-        } else if self.local_is_ref_banked(local) {
-            self.cast_gc_ref_word_to_int(bb, value)
-        } else {
-            value
-        };
-        emit_raw_cell_store(
-            &mut self.graph,
-            bb,
-            ptr,
-            value,
-            item_ty,
-            itemsize,
-            is_item_signed,
-        );
-        Ok(())
+            ))),
+        }
     }
 
     pub(in crate::front::mir) fn emit_cell_load(
@@ -2076,24 +2224,34 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         local: usize,
     ) -> Result<Variable, LowerError> {
-        let Some((item_ty, itemsize, is_item_signed)) = self.cell_descr(local).cloned() else {
-            return Err(LowerError::Unsupported(format!(
+        match self.cell_descr(local).cloned() {
+            Some(CellDescr::GcRef { root }) => {
+                let cell = self.defined_local(mir_bb, local)?;
+                Ok(self.emit_gc_mut_ref_field_read(mir_bb, cell, &root))
+            }
+            Some(CellDescr::Raw {
+                item_ty,
+                itemsize,
+                is_item_signed,
+            }) => {
+                let ptr = self.defined_local(mir_bb, local)?;
+                let place_ty = self.mir_local_ty(local);
+                let bb = self.emit_bb(mir_bb);
+                let loaded =
+                    emit_raw_cell_load(&mut self.graph, bb, ptr, item_ty, itemsize, is_item_signed);
+                if let Some(ty) = place_ty.as_ref()
+                    && self.thin_raw_pointer_place_lltype(ty).is_some()
+                {
+                    Ok(self.recast_raw_pointer_word_to_place(bb, loaded, ty))
+                } else if self.local_is_ref_banked(local) {
+                    Ok(push_cast_int_to_ptr(&mut self.graph, bb, loaded))
+                } else {
+                    Ok(loaded)
+                }
+            }
+            None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: cell local {local} has no scalar descr"
-            )));
-        };
-        let ptr = self.defined_local(mir_bb, local)?;
-        let place_ty = self.mir_local_ty(local);
-        let bb = self.emit_bb(mir_bb);
-        let loaded =
-            emit_raw_cell_load(&mut self.graph, bb, ptr, item_ty, itemsize, is_item_signed);
-        if let Some(ty) = place_ty.as_ref()
-            && self.thin_raw_pointer_place_lltype(ty).is_some()
-        {
-            Ok(self.recast_raw_pointer_word_to_place(bb, loaded, ty))
-        } else if self.local_is_ref_banked(local) {
-            Ok(push_cast_int_to_ptr(&mut self.graph, bb, loaded))
-        } else {
-            Ok(loaded)
+            ))),
         }
     }
 
@@ -2120,7 +2278,11 @@ impl<'a> Lowering<'a> {
         &mut self,
         mir_bb: usize,
     ) -> Result<(), LowerError> {
-        let locals: Vec<usize> = self.cell_locals.iter().collect();
+        let locals: Vec<usize> = self
+            .cell_locals
+            .iter()
+            .filter(|&local| self.is_raw_cell_local(local))
+            .collect();
         for local in locals {
             self.emit_cell_free(mir_bb, local)?;
         }
@@ -2212,30 +2374,8 @@ impl<'a> Lowering<'a> {
         value: Variable,
     ) -> Variable {
         let bb_id = self.emit_bb(mir_bb);
-        let cell = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        let root_owned = root.to_string();
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(cell.clone()),
-            kind: OpKind::Call {
-                target: CallTarget::synthetic_transparent_struct_ctor(
-                    Vec::new(),
-                    root_owned.clone(),
-                ),
-                args: Vec::new(),
-                result_ty: ValueType::Ref(Some(root_owned.clone())),
-            },
-        });
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: None,
-            kind: OpKind::FieldWrite {
-                base: cell.clone(),
-                field: FieldDescriptor::new("value", Some(root_owned)),
-                value: LinkArg::Value(value),
-                ty: ValueType::Ref(None),
-            },
-        });
+        let cell = emit_mut_ref_cell_ctor(&mut self.graph, bb_id, root);
+        emit_mut_ref_cell_store(&mut self.graph, bb_id, cell.clone(), root, value);
         cell
     }
 
@@ -2402,6 +2542,9 @@ impl<'a> Lowering<'a> {
         operand: Option<&Operand>,
     ) -> Result<GcMutRefArg, LowerError> {
         if let Some(local) = arg_local {
+            if self.gc_cell_root(local).is_some() || self.gc_mut_ref_cell_root(local).is_some() {
+                return Ok(GcMutRefArg::CellParam(local));
+            }
             if self.gc_mut_ref_params.contains(&local)
                 || self.gc_mut_ref_option_params.contains(&local)
                 || self.local_option_gc_mut_ref_cell(local)
@@ -2500,6 +2643,13 @@ impl<'a> Lowering<'a> {
         if let Rvalue::Ref { kind, .. } = rvalue
             && borrow_kind_is_exclusive(kind)
             && self.reborrow_cell_param(&borrowed).is_some()
+        {
+            return BorrowReferent::Cell;
+        }
+        if let Rvalue::Ref { kind, .. } = rvalue
+            && borrow_kind_is_exclusive(kind)
+            && let PlaceKind::Local(local) = borrowed.kind
+            && self.gc_cell_root(local as usize).is_some()
         {
             return BorrowReferent::Cell;
         }
@@ -2611,14 +2761,6 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn seed_conflicting_borrow_referents(
         &mut self,
     ) -> Result<(), LowerError> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Source {
-            Word,
-            Cell,
-            Whole(usize),
-            Alias(usize),
-            Other,
-        }
         let n_locals = self.borrow_referents.len();
         let ambiguous: Vec<usize> = self
             .gc_mut_ref_locals
@@ -2628,13 +2770,13 @@ impl<'a> Lowering<'a> {
         if ambiguous.is_empty() {
             return Ok(());
         }
-        let mut sources: Vec<Vec<Source>> = vec![Vec::new(); n_locals];
+        let mut sources: Vec<Vec<GcMutRefAssignSource>> = vec![Vec::new(); n_locals];
         for param in 1..=(self.body.locals.arg_count as usize) {
             if self.gc_mut_ref_locals.contains(param) {
                 sources[param].push(if self.gc_mut_ref_params.contains(&param) {
-                    Source::Cell
+                    GcMutRefAssignSource::Cell
                 } else {
-                    Source::Word
+                    GcMutRefAssignSource::Word
                 });
             }
         }
@@ -2652,59 +2794,47 @@ impl<'a> Lowering<'a> {
                 if !self.gc_mut_ref_locals.contains(dest) {
                     continue;
                 }
-                let alias = whole_local_copy_source(rvalue)
-                    .or_else(|| atomic_pure_reborrow_source(rvalue))
-                    .filter(|source| self.gc_mut_ref_locals.contains(*source));
-                sources[dest].push(match (alias, borrowed_place_referent(rvalue)) {
-                    (Some(alias), _) => Source::Alias(alias),
-                    (None, None) => Source::Word,
-                    (None, Some(place))
-                        if matches!(
-                            rvalue,
-                            Rvalue::Ref { kind, .. } if borrow_kind_is_exclusive(kind)
-                        ) && self.reborrow_cell_param(&place).is_some() =>
-                    {
-                        Source::Cell
-                    }
-                    (None, Some(place)) => {
-                        match (self.niche_option_some_payload_owner(&place), &place.kind) {
-                            (Some(owner), _) => Source::Whole(owner),
-                            (None, PlaceKind::Local(local))
-                                if !self.gc_mut_ref_params.contains(&(*local as usize)) =>
-                            {
-                                Source::Whole(*local as usize)
-                            }
-                            _ => Source::Other,
-                        }
-                    }
-                });
+                sources[dest].push(classify_gc_mut_ref_assign_source(
+                    rvalue,
+                    &self.gc_mut_ref_locals,
+                    &self.gc_mut_ref_params,
+                    |place| self.reborrow_cell_param(place).is_some(),
+                    |place| self.niche_option_some_payload_owner(place),
+                ));
             }
             if let Ok(TermKind::Call { call, .. }) = block.term_ref(self.llbc)
                 && let PlaceKind::Local(dest) = call.dest.kind
                 && self.gc_mut_ref_locals.contains(dest as usize)
             {
-                sources[dest as usize].push(Source::Word);
+                sources[dest as usize].push(GcMutRefAssignSource::Word);
             }
         }
         // Follow single-definition aliases to what they borrow. A chain
         // longer than the locals is a cycle.
-        let resolve = |mut source: Source| {
+        let resolve = |mut source: GcMutRefAssignSource| {
             for _ in 0..n_locals {
-                let Source::Alias(local) = source else {
-                    return source;
+                let GcMutRefAssignSource::Alias(local) = source else {
+                    return match source {
+                        GcMutRefAssignSource::Whole(local)
+                            if self.gc_cell_root(local).is_some() =>
+                        {
+                            GcMutRefAssignSource::Cell
+                        }
+                        other => other,
+                    };
                 };
                 let [only] = sources[local].as_slice() else {
-                    return Source::Other;
+                    return GcMutRefAssignSource::Other;
                 };
                 source = *only;
             }
-            Source::Other
+            GcMutRefAssignSource::Other
         };
         let mut seeds = Vec::new();
         for local in ambiguous {
-            let found: Vec<Source> = sources[local]
+            let found: Vec<GcMutRefAssignSource> = sources[local]
                 .iter()
-                .filter(|source| **source != Source::Alias(local))
+                .filter(|source| **source != GcMutRefAssignSource::Alias(local))
                 .map(|source| resolve(*source))
                 .collect();
             let Some(first) = found.first() else {
@@ -2712,13 +2842,13 @@ impl<'a> Lowering<'a> {
             };
             if found.iter().all(|source| source == first) {
                 match first {
-                    Source::Other => seeds.push((local, BorrowReferent::Conflict)),
-                    Source::Cell => seeds.push((local, BorrowReferent::Cell)),
+                    GcMutRefAssignSource::Other => seeds.push((local, BorrowReferent::Conflict)),
+                    GcMutRefAssignSource::Cell => seeds.push((local, BorrowReferent::Cell)),
                     _ => {}
                 }
                 continue;
             }
-            if found.contains(&Source::Cell) {
+            if found.contains(&GcMutRefAssignSource::Cell) {
                 return Err(LowerError::Unsupported(format!(
                     "local {local} merges a MutRef cell with another borrow"
                 )));
@@ -3009,16 +3139,25 @@ impl<'a> Lowering<'a> {
         for (index, root, class) in plan {
             match class {
                 GcMutRefArg::WholeLocal(local) => {
-                    let Some(current) = self.local_var.get(local).and_then(Clone::clone) else {
-                        return Err(gc_mut_ref_not_whole_local());
-                    };
-                    let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current.one()?);
-                    copies.push(GcMutRefCopy::Local {
-                        cell: cell.clone(),
-                        root,
-                        local,
-                    });
-                    replacements.push((index, cell));
+                    if self.gc_cell_root(local).is_some() {
+                        let Some(current) = self.local_var.get(local).and_then(Clone::clone) else {
+                            return Err(LowerError::Unsupported(format!(
+                                "bb{mir_bb}: GC reference cell {local} before its definition"
+                            )));
+                        };
+                        replacements.push((index, current.one()?));
+                    } else {
+                        let Some(current) = self.local_var.get(local).and_then(Clone::clone) else {
+                            return Err(gc_mut_ref_not_whole_local());
+                        };
+                        let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current.one()?);
+                        copies.push(GcMutRefCopy::Local {
+                            cell: cell.clone(),
+                            root,
+                            local,
+                        });
+                        replacements.push((index, cell));
+                    }
                 }
                 GcMutRefArg::CellParam(local) => {
                     let Some(current) = self.local_var.get(local).and_then(Clone::clone) else {
@@ -3236,7 +3375,7 @@ impl<'a> Lowering<'a> {
         // shell; on the payload word it names a field of the
         // payload object.
         if let Some(owner) = self.niche_option_some_payload_owner(place) {
-            self.local_var[owner] = Some(LocalValue::One(loaded));
+            self.bind_local_word(mir_bb, owner, loaded)?;
             return Ok(());
         }
         let PlaceKind::Projection(inner, elem) = &place.kind else {
@@ -3270,8 +3409,12 @@ impl<'a> Lowering<'a> {
             match copy {
                 GcMutRefCopy::Local { cell, root, local } => {
                     let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
-                    self.local_var[*local] = Some(LocalValue::One(loaded.clone()));
-                    self.refresh_borrow_words(&self.whole_local_referent(*local), &loaded);
+                    if self.gc_cell_root(*local).is_some() {
+                        self.emit_cell_store(mir_bb, *local, loaded)?;
+                    } else {
+                        self.local_var[*local] = Some(LocalValue::One(loaded.clone()));
+                        self.refresh_borrow_words(&self.whole_local_referent(*local), &loaded);
+                    }
                 }
                 GcMutRefCopy::Place {
                     cell,

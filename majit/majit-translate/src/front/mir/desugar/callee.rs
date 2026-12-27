@@ -3159,6 +3159,572 @@ pub(in crate::front::mir) fn compute_mutably_borrowed_locals(
     out
 }
 
+fn tyref_is_gc_mut_ref_handle(
+    ty: &TyRef,
+    llbc: &Llbc,
+    root_of: impl Fn(&TyRef) -> Option<String>,
+) -> bool {
+    let mut current = ty.clone();
+    for _ in 0..8 {
+        let Some(pointee) = tyref_mut_ref_pointee(&current, llbc) else {
+            break;
+        };
+        if root_of(&pointee).is_some() {
+            return true;
+        }
+        current = pointee;
+    }
+    tyref_gcref_slot_cell_root(ty, llbc).is_some()
+}
+
+fn tuple_local_field(place: &Place, llbc: &Llbc) -> Option<(usize, usize)> {
+    let PlaceKind::Projection(inner, elem) = &place.kind else {
+        return None;
+    };
+    if !tyref_is_tuple(&inner.ty, llbc) {
+        return None;
+    }
+    let (variant, idx) = elem.field_payload().and_then(indexed_field_parts)?;
+    if variant.is_some() {
+        return None;
+    }
+    match inner.kind {
+        PlaceKind::Local(tuple) => Some((tuple as usize, idx)),
+        _ => None,
+    }
+}
+
+/// Whether `dest = …` at `stmt` in `bb` is read later: live-out of `bb`, or
+/// a use in the remaining statements / terminator. Uses the same readers as
+/// [`compute_mir_liveness`].
+fn gc_mut_ref_dest_used_after(
+    llbc: &Llbc,
+    body: &Unstructured,
+    live_in: &[LocalSet],
+    bb: usize,
+    stmt: usize,
+    dest: usize,
+    n_locals: usize,
+) -> bool {
+    let Some(block) = body.body().get(bb) else {
+        return false;
+    };
+    let mut uses = LocalSet::new();
+    let mut defs = LocalSet::new();
+    let empty_cells = bit_set::BitSet::new();
+    for later in block.statements.iter().skip(stmt.saturating_add(1)) {
+        let Ok(kind) = later.stmt_kind_ref() else {
+            continue;
+        };
+        match kind {
+            StmtKind::Assign(place, rvalue) => {
+                mark_rvalue_uses(rvalue, &mut uses, &defs, n_locals);
+                mark_cell_or_place_write(place, &mut uses, &mut defs, n_locals, &empty_cells);
+            }
+            StmtKind::PlaceMention(place) => mark_place_use(place, &mut uses, &defs, n_locals),
+            StmtKind::Assert(assert) => mark_operand_use(&assert.cond, &mut uses, &defs, n_locals),
+            StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::Borrowck(_)
+            | StmtKind::Unknown => {}
+        }
+    }
+    // The terminator is after every statement. A Call assignment is the
+    // terminator itself (`stmt == statements.len()`), so its dest write
+    // is this assignment, not a later def.
+    if stmt < block.statements.len()
+        && let Ok(term) = block.term_ref(llbc)
+    {
+        match term {
+            TermKind::Return => mark_local_use(0, &mut uses, &defs, n_locals),
+            TermKind::Switch { discr, .. } => mark_operand_use(discr, &mut uses, &defs, n_locals),
+            TermKind::Call { call, .. } => {
+                mark_call_uses(call, &mut uses, &defs, n_locals);
+                mark_cell_or_place_write(&call.dest, &mut uses, &mut defs, n_locals, &empty_cells);
+            }
+            TermKind::Assert { assert, .. } => {
+                mark_operand_use(&assert.cond, &mut uses, &defs, n_locals)
+            }
+            TermKind::Drop { .. }
+            | TermKind::Goto { .. }
+            | TermKind::UnwindResume
+            | TermKind::UnwindTerminate
+            | TermKind::Abort(_)
+            | TermKind::Panic { .. }
+            | TermKind::UndefinedBehavior
+            | TermKind::Unknown => {}
+        }
+    }
+    let live_out = !defs.contains(dest)
+        && successor_blocks(llbc, body, bb, false)
+            .into_iter()
+            .any(|succ| live_in.get(succ).is_some_and(|set| set.contains(dest)));
+    uses.contains(dest) || live_out
+}
+
+/// Locals of a GC handle whose `&mut` is merged with another Whole or Cell
+/// source. Each one gets a `MutRef` cell at entry (`llannotation.py`
+/// `SomePtr.union`: the pointer is the value). A local that a refused class
+/// also borrows is not promoted, because that borrow must keep holding the
+/// value.
+pub(in crate::front::mir) fn compute_gc_cell_locals(
+    llbc: &Llbc,
+    body: &Unstructured,
+    gc_mut_ref_locals: &bit_set::BitSet,
+    gc_mut_ref_params: &std::collections::HashSet<usize>,
+    root_of: impl Fn(&TyRef) -> Option<String>,
+) -> Vec<(usize, String)> {
+    if gc_mut_ref_locals.is_empty() {
+        return Vec::new();
+    }
+    let n_locals = body.locals.locals.len();
+    if n_locals == 0 {
+        return Vec::new();
+    }
+    struct UnionFind {
+        parent: Vec<usize>,
+    }
+    impl UnionFind {
+        fn new(n: usize) -> Self {
+            Self {
+                parent: (0..n).collect(),
+            }
+        }
+        fn add(&mut self) -> usize {
+            let id = self.parent.len();
+            self.parent.push(id);
+            id
+        }
+        fn find(&mut self, mut x: usize) -> usize {
+            while self.parent[x] != x {
+                let p = self.parent[x];
+                self.parent[x] = self.parent[p];
+                x = p;
+            }
+            x
+        }
+        fn union(&mut self, a: usize, b: usize) {
+            let a = self.find(a);
+            let b = self.find(b);
+            if a != b {
+                self.parent[b] = a;
+            }
+        }
+    }
+    let mut uf = UnionFind::new(n_locals);
+    let mut tuple_fields: Vec<Option<Vec<Option<usize>>>> = vec![None; n_locals];
+    let tuple_field_node = |uf: &mut UnionFind,
+                            tuple_fields: &mut [Option<Vec<Option<usize>>>],
+                            tuple: usize,
+                            field: usize|
+     -> Option<usize> {
+        let decl = body.locals.locals.get(tuple)?;
+        if !tyref_is_tuple(&decl.ty, llbc) {
+            return None;
+        }
+        let arity = tyref_tuple_arity(&decl.ty, llbc).max(field + 1);
+        if tuple_fields[tuple].is_none() {
+            tuple_fields[tuple] = Some(vec![None; arity]);
+        }
+        let slots = tuple_fields[tuple].as_mut()?;
+        if field >= slots.len() {
+            slots.resize(field + 1, None);
+        }
+        if let Some(id) = slots[field] {
+            return Some(id);
+        }
+        let id = uf.add();
+        slots[field] = Some(id);
+        Some(id)
+    };
+    let niche_payload_owner = |place: &Place| -> Option<usize> {
+        let base = option_some_payload_base_place(place)?;
+        match &base.kind {
+            PlaceKind::Local(local) if tyref_is_niche_option(&base.ty, llbc) => {
+                Some(*local as usize)
+            }
+            _ => None,
+        }
+    };
+    let is_cell_reborrow = |place: &Place| {
+        deref_of_local(place).is_some_and(|local| gc_mut_ref_params.contains(&local))
+    };
+    let raw_ptr_whole_local = |place: &Place| -> Option<usize> {
+        let mut current = place;
+        loop {
+            match &current.kind {
+                PlaceKind::Projection(_, ProjectionElem::Atom(name)) if name == "Deref" => {
+                    return None;
+                }
+                PlaceKind::Projection(inner, _) => current = inner,
+                PlaceKind::Local(i) => return Some(*i as usize),
+                PlaceKind::Global { .. } | PlaceKind::Unknown => return None,
+            }
+        }
+    };
+    struct GcMutRefSourceAssign {
+        dest: usize,
+        bb: usize,
+        stmt: usize,
+        source: GcMutRefAssignSource,
+    }
+    let mut assigns: Vec<GcMutRefSourceAssign> = Vec::new();
+    let mut poisoned: Vec<bool> = vec![false; n_locals];
+    let mut live_poison_dests: Vec<(usize, usize, usize)> = Vec::new();
+    let mut raw_addressed = bit_set::BitSet::new();
+    let mut tuple_unknown_origin = bit_set::BitSet::new();
+    let mut poison_tuple_fields: Vec<(usize, usize)> = Vec::new();
+    let grow_poisoned = |poisoned: &mut Vec<bool>, n: usize| {
+        if n > poisoned.len() {
+            poisoned.resize(n, false);
+        }
+    };
+    let mut param_sources: Vec<(usize, GcMutRefAssignSource)> = Vec::new();
+    for local in 1..=(body.locals.arg_count as usize) {
+        if let Some(decl) = body.locals.locals.get(local)
+            && tyref_is_tuple(&decl.ty, llbc)
+        {
+            tuple_unknown_origin.insert(local);
+        }
+        if gc_mut_ref_locals.contains(local) {
+            param_sources.push((
+                local,
+                if gc_mut_ref_params.contains(&local) {
+                    GcMutRefAssignSource::Cell
+                } else {
+                    GcMutRefAssignSource::Word
+                },
+            ));
+        }
+    }
+    let forward = forward_reachable_mask(llbc, body);
+    for (bb_idx, block) in body.body().iter().enumerate() {
+        if !forward.get(bb_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+            let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            if let Rvalue::RawPtr { place, .. } = rvalue
+                && let Some(local) = raw_ptr_whole_local(place)
+            {
+                raw_addressed.insert(local);
+            }
+            if let PlaceKind::Projection(_, _) = &dest.kind {
+                if let Rvalue::Use(op, _) = rvalue
+                    && let Some(src) = operand_local(Some(op))
+                    && gc_mut_ref_locals.contains(src)
+                {
+                    grow_poisoned(&mut poisoned, src + 1);
+                    poisoned[src] = true;
+                }
+                if let Some((tuple, field)) = tuple_local_field(dest, llbc)
+                    && let Some(node) = tuple_field_node(&mut uf, &mut tuple_fields, tuple, field)
+                {
+                    grow_poisoned(&mut poisoned, uf.parent.len());
+                    poisoned[node] = true;
+                }
+                continue;
+            }
+            let PlaceKind::Local(dest_id) = dest.kind else {
+                continue;
+            };
+            let dest_id = dest_id as usize;
+            if let Rvalue::Aggregate(kind, operands) = rvalue {
+                if aggregate_kind_is_tuple(kind) {
+                    for (i, op) in operands.iter().enumerate() {
+                        if let Some(src) = operand_local(Some(op))
+                            && gc_mut_ref_locals.contains(src)
+                            && let Some(node) =
+                                tuple_field_node(&mut uf, &mut tuple_fields, dest_id, i)
+                        {
+                            grow_poisoned(&mut poisoned, uf.parent.len());
+                            uf.union(node, src);
+                        } else {
+                            let poison_field = match operand_tyref(op) {
+                                Some(ty) => tyref_is_gc_mut_ref_handle(ty, llbc, &root_of),
+                                None => true,
+                            };
+                            if poison_field {
+                                poison_tuple_fields.push((dest_id, i));
+                            }
+                        }
+                    }
+                } else {
+                    for op in operands {
+                        if let Some(src) = operand_local(Some(op))
+                            && gc_mut_ref_locals.contains(src)
+                        {
+                            grow_poisoned(&mut poisoned, src + 1);
+                            poisoned[src] = true;
+                        }
+                    }
+                }
+            } else if tyref_is_tuple(&dest.ty, llbc)
+                && let Some(src) = whole_local_copy_source(rvalue)
+                && src < n_locals
+                && tyref_is_tuple(&body.locals.locals[src].ty, llbc)
+            {
+                let arity = tyref_tuple_arity(&dest.ty, llbc)
+                    .max(tyref_tuple_arity(&body.locals.locals[src].ty, llbc));
+                for i in 0..arity {
+                    let a = tuple_field_node(&mut uf, &mut tuple_fields, dest_id, i);
+                    let b = tuple_field_node(&mut uf, &mut tuple_fields, src, i);
+                    if let (Some(a), Some(b)) = (a, b) {
+                        grow_poisoned(&mut poisoned, uf.parent.len());
+                        uf.union(a, b);
+                    }
+                }
+            } else if tyref_is_tuple(&dest.ty, llbc) {
+                tuple_unknown_origin.insert(dest_id);
+            }
+            if !gc_mut_ref_locals.contains(dest_id) {
+                continue;
+            }
+            let source = classify_gc_mut_ref_assign_source(
+                rvalue,
+                gc_mut_ref_locals,
+                gc_mut_ref_params,
+                |place| is_cell_reborrow(place),
+                |place| niche_payload_owner(place),
+            );
+            if borrowed_place_referent(rvalue)
+                .as_ref()
+                .and_then(niche_payload_owner)
+                .is_some()
+            {
+                live_poison_dests.push((dest_id, bb_idx, stmt_idx));
+            }
+            match source {
+                GcMutRefAssignSource::Alias(src) => {
+                    uf.union(dest_id, src);
+                }
+                other => {
+                    let mut linked_tuple_field = false;
+                    if let Rvalue::Use(op, _) = rvalue
+                        && let Some((tuple, idx)) =
+                            operand_place(op).and_then(|place| tuple_local_field(place, llbc))
+                        && let Some(node) = tuple_field_node(&mut uf, &mut tuple_fields, tuple, idx)
+                    {
+                        grow_poisoned(&mut poisoned, uf.parent.len());
+                        uf.union(dest_id, node);
+                        linked_tuple_field = true;
+                    }
+                    if !linked_tuple_field {
+                        assigns.push(GcMutRefSourceAssign {
+                            dest: dest_id,
+                            bb: bb_idx,
+                            stmt: stmt_idx,
+                            source: other,
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let PlaceKind::Local(dest) = call.dest.kind
+        {
+            let dest = dest as usize;
+            if dest < n_locals
+                && (tyref_is_tuple(&call.dest.ty, llbc)
+                    || body
+                        .locals
+                        .locals
+                        .get(dest)
+                        .is_some_and(|decl| tyref_is_tuple(&decl.ty, llbc)))
+            {
+                tuple_unknown_origin.insert(dest);
+            }
+            if gc_mut_ref_locals.contains(dest) {
+                assigns.push(GcMutRefSourceAssign {
+                    dest,
+                    bb: bb_idx,
+                    stmt: block.statements.len(),
+                    source: GcMutRefAssignSource::Word,
+                });
+            }
+        }
+    }
+    grow_poisoned(&mut poisoned, uf.parent.len());
+    for tuple in tuple_unknown_origin.iter() {
+        let Some(slots) = tuple_fields.get(tuple).and_then(|slots| slots.as_ref()) else {
+            continue;
+        };
+        for node in slots.iter().flatten().copied() {
+            grow_poisoned(&mut poisoned, node + 1);
+            poisoned[node] = true;
+        }
+    }
+    for (tuple, field) in poison_tuple_fields {
+        let Some(node) = tuple_fields
+            .get(tuple)
+            .and_then(|slots| slots.as_ref())
+            .and_then(|slots| slots.get(field))
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        grow_poisoned(&mut poisoned, node + 1);
+        poisoned[node] = true;
+    }
+
+    let collect_class_sources =
+        |uf: &mut UnionFind,
+         assigns: &[GcMutRefSourceAssign],
+         param_sources: &[(usize, GcMutRefAssignSource)]| {
+            let mut class_sources: Vec<Vec<GcMutRefAssignSource>> =
+                vec![Vec::new(); uf.parent.len()];
+            for (dest, source) in assigns
+                .iter()
+                .map(|assign| (assign.dest, assign.source))
+                .chain(param_sources.iter().copied())
+            {
+                let root = uf.find(dest);
+                if !class_sources[root].contains(&source) {
+                    class_sources[root].push(source);
+                }
+            }
+            class_sources
+        };
+    let class_sources = collect_class_sources(&mut uf, &assigns, &param_sources);
+    if !class_sources.iter().any(|found| found.len() >= 2) {
+        return Vec::new();
+    }
+
+    let empty = bit_set::BitSet::new();
+    let live_in = compute_mir_liveness(llbc, body, &[], &empty, &empty, &empty);
+    param_sources.retain(|(local, _)| live_in.first().is_some_and(|live| live.contains(*local)));
+    assigns.retain(|assign| {
+        gc_mut_ref_dest_used_after(
+            llbc,
+            body,
+            &live_in,
+            assign.bb,
+            assign.stmt,
+            assign.dest,
+            n_locals,
+        )
+    });
+    for (dest, bb, stmt) in live_poison_dests {
+        if gc_mut_ref_dest_used_after(llbc, body, &live_in, bb, stmt, dest, n_locals) {
+            grow_poisoned(&mut poisoned, dest + 1);
+            poisoned[dest] = true;
+        }
+    }
+
+    let n_nodes = uf.parent.len();
+    let mut class_poisoned = vec![false; n_nodes];
+    for (i, is_poisoned) in poisoned.iter().enumerate() {
+        if *is_poisoned {
+            class_poisoned[uf.find(i)] = true;
+        }
+    }
+    let class_sources = collect_class_sources(&mut uf, &assigns, &param_sources);
+
+    let mut refused = class_poisoned.clone();
+    for (root, found) in class_sources.iter().enumerate() {
+        if refused[root] || found.len() < 2 {
+            continue;
+        }
+        if !found.iter().all(|source| {
+            matches!(
+                source,
+                GcMutRefAssignSource::Whole(_) | GcMutRefAssignSource::Cell
+            )
+        }) {
+            refused[root] = true;
+            continue;
+        }
+        if found.iter().any(|source| {
+            matches!(
+                source,
+                GcMutRefAssignSource::Whole(local)
+                    if gc_mut_ref_locals.contains(*local)
+                        || raw_addressed.contains(*local)
+                        || body
+                            .locals
+                            .locals
+                            .get(*local)
+                            .and_then(|decl| root_of(&decl.ty))
+                            .is_none()
+            )
+        }) {
+            refused[root] = true;
+        }
+    }
+    loop {
+        let mut blocked = bit_set::BitSet::new();
+        for (root, found) in class_sources.iter().enumerate() {
+            if !refused[root] {
+                continue;
+            }
+            for source in found {
+                if let GcMutRefAssignSource::Whole(local) = source {
+                    blocked.insert(*local);
+                }
+            }
+        }
+        let mut changed = false;
+        for (root, found) in class_sources.iter().enumerate() {
+            if refused[root] {
+                continue;
+            }
+            if found.len() <= 1 && !class_poisoned[root] {
+                continue;
+            }
+            if found.iter().any(|source| {
+                matches!(
+                    source,
+                    GcMutRefAssignSource::Whole(local) if blocked.contains(*local)
+                )
+            }) {
+                refused[root] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_class = vec![false; n_nodes];
+    for local in gc_mut_ref_locals.iter() {
+        if local >= n_locals {
+            continue;
+        }
+        let root = uf.find(local);
+        if seen_class[root] {
+            continue;
+        }
+        seen_class[root] = true;
+        if refused[root] {
+            continue;
+        }
+        let found = &class_sources[root];
+        if found.len() < 2 {
+            continue;
+        }
+        for source in found {
+            let GcMutRefAssignSource::Whole(whole) = *source else {
+                continue;
+            };
+            let Some(decl) = body.locals.locals.get(whole) else {
+                continue;
+            };
+            let Some(root_name) = root_of(&decl.ty) else {
+                continue;
+            };
+            out.push((whole, root_name));
+        }
+    }
+    out.sort_by_key(|(local, _)| *local);
+    out.dedup_by_key(|(local, _)| *local);
+    out
+}
+
 /// Parameter locals `1..=arg_count` have an incoming definition
 /// (`FlowContext.STORE_FAST`). A later body assign does not replace that
 /// incoming value for earlier uses.

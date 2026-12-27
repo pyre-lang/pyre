@@ -120,6 +120,23 @@ impl BorrowReferent {
     }
 }
 
+/// A loop-header slot whose borrow a back edge disagreed with. It is seeded
+/// [`BorrowReferent::Conflict`] when the body is lowered again
+/// (`flowcontext.py` `FlowContext.mergeblock` records the generalized block).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(in crate::front::mir) struct WidenedHeaderSlot {
+    pub(in crate::front::mir) header: usize,
+    pub(in crate::front::mir) slot: usize,
+}
+
+/// Why [`PackedFrameState::merge_borrow_referents_from`] refused a lowered
+/// header: a cell against a reference word, or a place the body did not see.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::front::mir) enum HeaderBorrowMismatch {
+    CellAndWord(usize),
+    Changed(usize),
+}
+
 /// The same place, whose reassigned locals held the same values.
 pub(in crate::front::mir) fn same_captured_place(
     place: &Place,
@@ -1138,12 +1155,14 @@ impl PackedFrameState {
 
     /// Merge `incoming` into a loop-header seed. `lowered` says the header's
     /// body was already lowered against the current column, so a predecessor
-    /// that disagrees with it is `Err(slot)`.
+    /// that disagrees with it is `Err`. A cell against a reference word is
+    /// [`HeaderBorrowMismatch::CellAndWord`]; a place the body did not see
+    /// is [`HeaderBorrowMismatch::Changed`].
     pub(in crate::front::mir) fn merge_borrow_referents_from(
         &mut self,
         incoming: &Self,
         lowered: bool,
-    ) -> Result<(), usize> {
+    ) -> Result<(), HeaderBorrowMismatch> {
         let mut out = Vec::new();
         for slot in self.borrow_referent_slots(incoming) {
             if self
@@ -1158,13 +1177,16 @@ impl PackedFrameState {
                 .unwrap_or(BorrowReferent::SelfWord);
             let merged = match self.borrow_referent_merge(slot) {
                 Some(current) => {
-                    let merged = current.clone().union(referent).map_err(|()| slot)?;
+                    let merged = current
+                        .clone()
+                        .union(referent)
+                        .map_err(|()| HeaderBorrowMismatch::CellAndWord(slot))?;
                     if lowered && !merged.same(&current) {
-                        return Err(slot);
+                        return Err(HeaderBorrowMismatch::Changed(slot));
                     }
                     merged
                 }
-                None if lowered => return Err(slot),
+                None if lowered => return Err(HeaderBorrowMismatch::Changed(slot)),
                 None => referent,
             };
             if !matches!(merged, BorrowReferent::SelfWord) {
@@ -1549,6 +1571,7 @@ pub(in crate::front::mir) fn compute_mir_liveness(
     extra_live: &[Vec<usize>],
     glue_call_drops: &bit_set::BitSet,
     cell_locals: &bit_set::BitSet,
+    gc_cell_locals: &bit_set::BitSet,
 ) -> Vec<LocalSet> {
     let n_blocks = body.body().len();
     let n_locals = body.locals.locals.len();
@@ -1587,13 +1610,13 @@ pub(in crate::front::mir) fn compute_mir_liveness(
                 }
                 StmtKind::StorageLive(local) => {
                     let local = *local as usize;
-                    if cell_locals.contains(local) {
+                    if cell_locals.contains(local) && !gc_cell_locals.contains(local) {
                         mark_local_def(local, &mut defs[bb_idx], n_locals);
                     }
                 }
                 StmtKind::StorageDead(local) => {
                     let local = *local as usize;
-                    if cell_locals.contains(local) {
+                    if cell_locals.contains(local) && !gc_cell_locals.contains(local) {
                         mark_local_use(local, &mut uses[bb_idx], &defs[bb_idx], n_locals);
                     }
                 }
@@ -1715,7 +1738,12 @@ pub(in crate::front::mir) fn push_successor(
     }
 }
 
-fn mark_call_uses(call: &CallPayload, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_call_uses(
+    call: &CallPayload,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     if let CallFunc::Dynamic(op, _) = &call.func {
         mark_operand_use(op, uses, defs, n_locals);
     }
@@ -1724,7 +1752,12 @@ fn mark_call_uses(call: &CallPayload, uses: &mut LocalSet, defs: &LocalSet, n_lo
     }
 }
 
-fn mark_rvalue_uses(rvalue: &Rvalue, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_rvalue_uses(
+    rvalue: &Rvalue,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     match rvalue {
         Rvalue::Use(op, _)
         | Rvalue::UnaryOp(_, op)
@@ -1748,14 +1781,24 @@ fn mark_rvalue_uses(rvalue: &Rvalue, uses: &mut LocalSet, defs: &LocalSet, n_loc
     }
 }
 
-fn mark_operand_use(op: &Operand, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_operand_use(
+    op: &Operand,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     match op {
         Operand::Copy(place) | Operand::Move(place) => mark_place_use(place, uses, defs, n_locals),
         Operand::Const(_) => {}
     }
 }
 
-fn mark_place_use(place: &Place, uses: &mut LocalSet, defs: &LocalSet, n_locals: usize) {
+pub(in crate::front::mir) fn mark_place_use(
+    place: &Place,
+    uses: &mut LocalSet,
+    defs: &LocalSet,
+    n_locals: usize,
+) {
     match &place.kind {
         PlaceKind::Local(i) => mark_local_use(*i as usize, uses, defs, n_locals),
         PlaceKind::Projection(inner, elem) => {
@@ -1766,7 +1809,7 @@ fn mark_place_use(place: &Place, uses: &mut LocalSet, defs: &LocalSet, n_locals:
     }
 }
 
-fn mark_cell_or_place_write(
+pub(in crate::front::mir) fn mark_cell_or_place_write(
     place: &Place,
     uses: &mut LocalSet,
     defs: &mut LocalSet,

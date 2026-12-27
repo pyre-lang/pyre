@@ -132,6 +132,7 @@ fn liveness_marks_loop_carried_index_local_as_live_in() {
         &[],
         &bit_set::BitSet::new(),
         &no_cells,
+        &bit_set::BitSet::new(),
     );
     assert!(
         live[1].contains(2),
@@ -214,6 +215,7 @@ fn liveness_marks_offset_bytes_local_as_live_in() {
         &[],
         &bit_set::BitSet::new(),
         &no_cells,
+        &bit_set::BitSet::new(),
     );
     assert!(
         live[1].contains(2),
@@ -593,7 +595,7 @@ fn borrow_referent_loop_header_takes_forward_edges_and_refuses_a_late_latch() {
     assert_eq!(borrow_name(&header), "place");
     assert_eq!(
         header.merge_borrow_referents_from(&borrow_exit(one(2)), true),
-        Err(0),
+        Err(super::HeaderBorrowMismatch::Changed(0)),
         "the body was lowered against the first place"
     );
 
@@ -615,7 +617,48 @@ fn borrow_referent_loop_header_takes_forward_edges_and_refuses_a_late_latch() {
     assert_eq!(borrow_name(&header), "word");
     assert_eq!(
         header.merge_borrow_referents_from(&borrow_exit(one(1)), true),
-        Err(0)
+        Err(super::HeaderBorrowMismatch::Changed(0))
+    );
+}
+
+/// A lowered header names the two mismatches; a `Conflict` seed absorbs any
+/// place and still refuses a cell.
+#[test]
+fn merge_borrow_referents_from_on_a_lowered_header_names_the_mismatch() {
+    use super::HeaderBorrowMismatch::{CellAndWord, Changed};
+    let one = |local| borrow_of(local, None);
+
+    let mut header = borrow_seed();
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(1)), false)
+        .expect("the first forward edge fills an unseen slot");
+    assert_eq!(
+        header.merge_borrow_referents_from(&borrow_exit(one(2)), true),
+        Err(Changed(0))
+    );
+
+    let mut header = borrow_seed();
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(1)), false)
+        .expect("the first forward edge fills an unseen slot");
+    assert_eq!(
+        header.merge_borrow_referents_from(&borrow_exit(Some(super::BorrowReferent::Cell)), true),
+        Err(CellAndWord(0))
+    );
+
+    let mut header = borrow_seed();
+    header.borrow_referents = vec![(0, super::BorrowReferent::Conflict)];
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(1)), true)
+        .expect("a Conflict seed absorbs any place");
+    assert_eq!(borrow_name(&header), "conflict");
+    header
+        .merge_borrow_referents_from(&borrow_exit(one(2)), true)
+        .expect("a later place is still a Conflict");
+    assert_eq!(
+        header.merge_borrow_referents_from(&borrow_exit(Some(super::BorrowReferent::Cell)), true),
+        Err(CellAndWord(0)),
+        "Conflict against a cell is still two kinds of word"
     );
 }
 

@@ -11516,12 +11516,13 @@ struct QuestionSite {
     fused: bool,
 }
 
-struct HopSnap {
-    input_pos: usize,
-    exit_pos: usize,
-    inputargs: Vec<Variable>,
-    ops: Vec<SpaceOperation>,
-    exit_args: Vec<LinkArg>,
+#[derive(Clone)]
+pub(crate) struct HopSnap {
+    pub(crate) input_pos: usize,
+    pub(crate) exit_pos: usize,
+    pub(crate) inputargs: Vec<Variable>,
+    pub(crate) ops: Vec<SpaceOperation>,
+    pub(crate) exit_args: Vec<LinkArg>,
 }
 
 fn linear_remap(map: &[(Variable, Variable)], var: &Variable) -> Variable {
@@ -11915,7 +11916,11 @@ fn is_transparent_result_hop(graph: &FunctionGraph, block: usize, tracked: &Vari
 /// has two predecessors until [`collapse_rebuilt_shell_match`] splits it.
 /// `exceptiontransform.py` `ExceptionTransformer.transform_completely`
 /// keeps those post-call restores on both the normal and except edges.
-fn block_forwards_result_unread(graph: &FunctionGraph, block: usize, tracked: &Variable) -> bool {
+pub(crate) fn block_forwards_result_unread(
+    graph: &FunctionGraph,
+    block: usize,
+    tracked: &Variable,
+) -> bool {
     let body = &graph.blocks[block];
     if body.exits.len() != 1 || body.exitswitch.is_some() {
         return false;
@@ -12063,7 +12068,11 @@ fn follow_hops_to_result_match(
     Err("no Result discriminant match reachable through restore hops".to_string())
 }
 
-fn snap_result_hop(graph: &FunctionGraph, block: usize, tracked: &Variable) -> Option<HopSnap> {
+pub(crate) fn snap_result_hop(
+    graph: &FunctionGraph,
+    block: usize,
+    tracked: &Variable,
+) -> Option<HopSnap> {
     let body = &graph.blocks[block];
     let [exit] = body.exits.as_slice() else {
         return None;
@@ -12100,7 +12109,7 @@ fn clone_result_hops(
 /// Like [`clone_result_hops`], also the cloned block ids in order so the
 /// last hop can be stamped onto an arm (`exceptiontransform.py`
 /// `ExceptionTransformer.transform_completely`).
-fn clone_result_hops_chain(
+pub(crate) fn clone_result_hops_chain(
     graph: &mut FunctionGraph,
     hops: &[HopSnap],
     final_target: crate::model::BlockId,

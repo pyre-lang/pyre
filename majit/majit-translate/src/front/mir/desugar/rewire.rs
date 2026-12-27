@@ -4914,6 +4914,7 @@ pub(in crate::front::mir) fn rewire_one_result_try_site(
 }
 
 /// One arm of a literal-Result `?`: the block that builds the shell.
+#[derive(Clone)]
 struct LiteralResultArm {
     block: usize,
     shell: Variable,
@@ -4922,6 +4923,483 @@ struct LiteralResultArm {
     payload: Option<LinkArg>,
     /// The ctor and its field writes.
     build_ops: Vec<usize>,
+}
+
+/// Ctor / field-write template of the first arm of one Result kind.
+struct KindTemplate {
+    build_ops: Vec<crate::model::SpaceOperation>,
+    disc_const: Option<crate::model::SpaceOperation>,
+    old_shell: Variable,
+    old_payload: Option<LinkArg>,
+}
+
+fn remap_tracked_var(map: &[(Variable, Variable)], var: &Variable) -> Variable {
+    map.iter()
+        .rev()
+        .find(|(from, _)| from == var)
+        .map(|(_, to)| to.clone())
+        .unwrap_or_else(|| var.clone())
+}
+
+fn hop_snap_without_slot(
+    snap: &crate::front::result_exc::HopSnap,
+) -> crate::front::result_exc::HopSnap {
+    let mut inputargs = snap.inputargs.clone();
+    inputargs.remove(snap.input_pos);
+    let mut exit_args = snap.exit_args.clone();
+    exit_args.remove(snap.exit_pos);
+    crate::front::result_exc::HopSnap {
+        input_pos: 0,
+        exit_pos: 0,
+        inputargs,
+        ops: snap.ops.clone(),
+        exit_args,
+    }
+}
+
+fn block_head_forwards_result_unread(
+    graph: &FunctionGraph,
+    block: usize,
+    branch_idx: usize,
+    tracked: &Variable,
+) -> bool {
+    let body = &graph.blocks[block];
+    if branch_idx > body.operations.len() {
+        return false;
+    }
+    let mut defined = body.inputargs.clone();
+    if !defined.iter().any(|var| var == tracked) {
+        return false;
+    }
+    for op in &body.operations[..branch_idx] {
+        let operands = crate::front::result_exc::op_operand_vars(&op.kind);
+        if operands.iter().any(|var| var == tracked) {
+            return false;
+        }
+        if operands
+            .iter()
+            .any(|var| !defined.iter().any(|known| known == var))
+        {
+            return false;
+        }
+        if let Some(result) = &op.result {
+            defined.push(result.clone());
+        }
+    }
+    true
+}
+
+fn collect_join_hops(
+    graph: &FunctionGraph,
+    b: usize,
+    joined: &Variable,
+    pos: usize,
+    work_before: bool,
+) -> Option<Vec<(usize, Variable)>> {
+    let start = graph.startblock.0;
+    let mut hops_rev: Vec<(usize, Variable)> = Vec::new();
+    if work_before {
+        hops_rev.push((b, joined.clone()));
+    } else if crate::front::result_exc::reachable_predecessor_exits(graph, b).len() >= 2 {
+        return None;
+    }
+
+    let mut current = b;
+    let mut tracked_pos = pos;
+    let mut visited = vec![b];
+    loop {
+        if current == start {
+            return None;
+        }
+        let preds = crate::front::result_exc::reachable_predecessor_exits(graph, current);
+        match preds.len() {
+            0 => return None,
+            n if n >= 2 => break,
+            _ => {}
+        }
+        let (pred, exit_i) = preds[0];
+        if pred == start || visited.iter().any(|&seen| seen == pred) {
+            return None;
+        }
+        let tracked_in_pred = graph
+            .blocks
+            .get(pred)?
+            .exits
+            .get(exit_i)?
+            .args
+            .get(tracked_pos)?
+            .as_variable()?
+            .clone();
+        if !crate::front::result_exc::block_forwards_result_unread(graph, pred, &tracked_in_pred) {
+            return None;
+        }
+        let forwarded = graph.blocks[pred].exits[0]
+            .args
+            .iter()
+            .filter(|arg| matches!(arg, LinkArg::Value(v) if v == &tracked_in_pred))
+            .count();
+        if forwarded != 1 {
+            return None;
+        }
+        let new_pos = graph.blocks[pred]
+            .inputargs
+            .iter()
+            .position(|var| var == &tracked_in_pred)?;
+        hops_rev.push((pred, tracked_in_pred));
+        visited.push(pred);
+        current = pred;
+        tracked_pos = new_pos;
+    }
+    if hops_rev.is_empty() {
+        return None;
+    }
+    hops_rev.reverse();
+    Some(hops_rev)
+}
+
+fn kind_template(graph: &FunctionGraph, arm: &LiteralResultArm) -> Option<KindTemplate> {
+    let ops = &graph.blocks[arm.block].operations;
+    let mut disc_const = None;
+    for &idx in &arm.build_ops {
+        let Some(op) = ops.get(idx) else {
+            return None;
+        };
+        let OpKind::FieldWrite { field, value, .. } = &op.kind else {
+            continue;
+        };
+        if field.name != "__discriminant" {
+            continue;
+        }
+        match value {
+            LinkArg::Const(_) => {}
+            LinkArg::Value(var) => {
+                let def = ops.iter().find(|op| op.result.as_ref() == Some(var))?;
+                match &def.kind {
+                    OpKind::ConstInt(_) | OpKind::ConstUInt(_) => {
+                        disc_const = Some(def.clone());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(KindTemplate {
+        build_ops: arm
+            .build_ops
+            .iter()
+            .map(|&i| ops.get(i).cloned())
+            .collect::<Option<Vec<_>>>()?,
+        disc_const,
+        old_shell: arm.shell.clone(),
+        old_payload: arm.payload.clone(),
+    })
+}
+
+fn first_variable_payload(arms: &[LiteralResultArm]) -> Option<Variable> {
+    arms.iter()
+        .find_map(|arm| arm.payload.as_ref().and_then(LinkArg::as_variable).cloned())
+}
+
+fn overlay_payload_types(
+    graph: &FunctionGraph,
+    ids: &[usize],
+    snaps: &[crate::front::result_exc::HopSnap],
+    tail: crate::model::BlockId,
+    last_exit_pos: usize,
+    src: Option<&Variable>,
+) {
+    for (id, snap) in ids.iter().zip(snaps.iter()) {
+        let Some(slot) = graph.blocks[*id].inputargs.get(snap.input_pos) else {
+            continue;
+        };
+        slot.set_concretetype(None);
+        if let Some(src) = src {
+            crate::front::result_exc::copy_concretetype(src, slot);
+        }
+    }
+    if let Some(slot) = graph.blocks[tail.0].inputargs.get(last_exit_pos) {
+        slot.set_concretetype(None);
+        if let Some(src) = src {
+            crate::front::result_exc::copy_concretetype(src, slot);
+        }
+    }
+}
+
+fn emit_kind_tail(
+    graph: &mut FunctionGraph,
+    tail: crate::model::BlockId,
+    template: &KindTemplate,
+    payload_input: Option<&Variable>,
+    drop_pos0: bool,
+) -> Variable {
+    let new_shell = graph.alloc_value_var();
+    crate::front::result_exc::copy_concretetype(&template.old_shell, &new_shell);
+    let mut map = vec![(template.old_shell.clone(), new_shell.clone())];
+    if let Some(disc) = &template.disc_const {
+        let fresh = graph.alloc_value_var();
+        if let Some(old) = &disc.result {
+            crate::front::result_exc::copy_concretetype(old, &fresh);
+            map.push((old.clone(), fresh.clone()));
+        }
+        graph.blocks[tail.0]
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(fresh),
+                kind: disc.kind.clone(),
+            });
+    }
+    if let (Some(received), Some(LinkArg::Value(old))) = (payload_input, &template.old_payload) {
+        map.push((old.clone(), received.clone()));
+    }
+    for op in &template.build_ops {
+        if drop_pos0
+            && let OpKind::FieldWrite { field, .. } = &op.kind
+            && field.name == "__pos_0"
+        {
+            continue;
+        }
+        let mut kind = {
+            let remap = |var: &Variable| remap_tracked_var(&map, var);
+            crate::inline::remap_op_kind(&op.kind, &remap)
+        };
+        if let Some(received) = payload_input
+            && let OpKind::FieldWrite { field, value, .. } = &mut kind
+            && field.name == "__pos_0"
+        {
+            *value = LinkArg::Value(received.clone());
+        }
+        let result = if op.result.as_ref() == Some(&template.old_shell) {
+            Some(new_shell.clone())
+        } else if let Some(old) = &op.result {
+            let fresh = graph.alloc_value_var();
+            crate::front::result_exc::copy_concretetype(old, &fresh);
+            map.push((old.clone(), fresh.clone()));
+            Some(fresh)
+        } else {
+            None
+        };
+        graph.blocks[tail.0]
+            .operations
+            .push(crate::model::SpaceOperation { result, kind });
+    }
+    new_shell
+}
+
+fn tail_exit_args(
+    tail_inputs: &[Variable],
+    drop_slot: Option<usize>,
+    replace_pos: usize,
+    shell: Variable,
+) -> Vec<LinkArg> {
+    if let Some(pos) = drop_slot {
+        let mut args: Vec<LinkArg> = tail_inputs.iter().cloned().map(LinkArg::Value).collect();
+        args.insert(pos, LinkArg::Value(shell));
+        args
+    } else {
+        tail_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, var)| {
+                if i == replace_pos {
+                    LinkArg::Value(shell.clone())
+                } else {
+                    LinkArg::Value(var.clone())
+                }
+            })
+            .collect()
+    }
+}
+
+fn split_one_literal_result_join(
+    graph: &mut FunctionGraph,
+    b: usize,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> bool {
+    let branch_idx = graph.blocks.get(b).and_then(|block| {
+        block.operations.iter().position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::Method { name, .. }, .. } if name == "branch"
+            )
+        })
+    });
+    let Some(branch_idx) = branch_idx else {
+        return false;
+    };
+    let joined = match &graph.blocks[b].operations[branch_idx].kind {
+        OpKind::Call { args, .. } => match args.as_slice() {
+            [LinkArg::Value(joined)] => joined.clone(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(pos) = graph.blocks[b]
+        .inputargs
+        .iter()
+        .position(|input| input == &joined)
+    else {
+        return false;
+    };
+    let work_before = branch_idx > 0;
+    if work_before && !block_head_forwards_result_unread(graph, b, branch_idx, &joined) {
+        return false;
+    }
+    let Some(hops) = collect_join_hops(graph, b, &joined, pos, work_before) else {
+        return false;
+    };
+    let join = hops[0].0;
+    let join_tracked = hops[0].1.clone();
+    let Some(join_pos) = graph.blocks[join]
+        .inputargs
+        .iter()
+        .position(|input| input == &join_tracked)
+    else {
+        return false;
+    };
+    let Some(arms) = literal_result_arms_at(graph, join, join_pos, spec) else {
+        return false;
+    };
+    if !arms.iter().any(|arm| arm.is_err) || !arms.iter().any(|arm| !arm.is_err) {
+        return false;
+    }
+    for arm in &arms {
+        let uses = crate::front::result_exc::count_var_uses(graph, &arm.shell);
+        if uses.link_uses != 1 || uses.op_uses + 1 != arm.build_ops.len() {
+            return false;
+        }
+    }
+    let ok_arms: Vec<LiteralResultArm> = arms.iter().filter(|arm| !arm.is_err).cloned().collect();
+    let err_arms: Vec<LiteralResultArm> = arms.iter().filter(|arm| arm.is_err).cloned().collect();
+    let Some(ok_template) = kind_template(graph, &ok_arms[0]) else {
+        return false;
+    };
+    let Some(err_template) = kind_template(graph, &err_arms[0]) else {
+        return false;
+    };
+    let drop_ok_payload = ok_arms.iter().all(|arm| arm.payload.is_none());
+    let ok_payload_ty = first_variable_payload(&ok_arms);
+    let err_payload_ty = first_variable_payload(&err_arms);
+
+    let branch_target = if work_before {
+        crate::unsimplify::split_block(graph, crate::model::BlockId(b), branch_idx, None)
+    } else {
+        crate::model::BlockId(b)
+    };
+    let snaps: Vec<crate::front::result_exc::HopSnap> = hops
+        .iter()
+        .map(|(block, tracked)| {
+            crate::front::result_exc::snap_result_hop(graph, *block, tracked)
+                .expect("join hop forwards the unread Result")
+        })
+        .collect();
+    let last_exit_pos = snaps.last().expect("join hops are non-empty").exit_pos;
+
+    let mut first_of: [Option<crate::model::BlockId>; 2] = [None, None];
+    for is_err in [false, true] {
+        let drop = !is_err && drop_ok_payload;
+        let kind_snaps: Vec<crate::front::result_exc::HopSnap> = if drop {
+            snaps.iter().map(hop_snap_without_slot).collect()
+        } else {
+            snaps.clone()
+        };
+        let n_tail = kind_snaps
+            .last()
+            .expect("join hops are non-empty")
+            .exit_args
+            .len();
+        let (tail, tail_inputs) = graph.create_block_with_arg_vars(n_tail);
+        let (first, ids) =
+            crate::front::result_exc::clone_result_hops_chain(graph, &kind_snaps, tail);
+        if !drop {
+            overlay_payload_types(
+                graph,
+                &ids,
+                &snaps,
+                tail,
+                last_exit_pos,
+                if is_err {
+                    err_payload_ty.as_ref()
+                } else {
+                    ok_payload_ty.as_ref()
+                },
+            );
+        }
+        let payload_input = if drop {
+            None
+        } else {
+            tail_inputs.get(last_exit_pos).cloned()
+        };
+        let template = if is_err { &err_template } else { &ok_template };
+        let shell = emit_kind_tail(graph, tail, template, payload_input.as_ref(), drop);
+        let args = tail_exit_args(
+            &tail_inputs,
+            drop.then_some(last_exit_pos),
+            last_exit_pos,
+            shell,
+        );
+        graph.set_goto_mixed(tail, branch_target, args);
+        first_of[usize::from(is_err)] = Some(first);
+    }
+
+    let ok_first = first_of[0].expect("Ok hop chain");
+    let err_first = first_of[1].expect("Err hop chain");
+    let mut payloads: Vec<Option<LinkArg>> = Vec::with_capacity(arms.len());
+    for arm in &arms {
+        if !arm.is_err && drop_ok_payload {
+            payloads.push(None);
+            continue;
+        }
+        match &arm.payload {
+            Some(value) => payloads.push(Some(value.clone())),
+            None => {
+                let none = graph
+                    .push_op_var(crate::model::BlockId(arm.block), OpKind::ConstNone, true)
+                    .expect("ConstNone has a result");
+                payloads.push(Some(LinkArg::Value(none)));
+            }
+        }
+    }
+    for (arm, payload) in arms.iter().zip(payloads) {
+        let mut args = graph.blocks[arm.block].exits[0].args.clone();
+        if !arm.is_err && drop_ok_payload {
+            if join_pos < args.len() {
+                args.remove(join_pos);
+            }
+        } else if let Some(payload) = payload
+            && let Some(slot) = args.get_mut(join_pos)
+        {
+            *slot = payload;
+        }
+        let target = if arm.is_err { err_first } else { ok_first };
+        graph.set_goto_mixed(crate::model::BlockId(arm.block), target, args);
+        crate::front::result_exc::delete_ops(graph, arm.block, arm.build_ops.clone());
+    }
+    true
+}
+
+/// Give the blocks between a join of literal `Result` shells and its `?`
+/// one copy per kind.
+///
+/// `flowcontext.py` `FinallyBlock.handle` runs the body once on the normal
+/// path and once for the pending exception, then re-raises. The normal copy
+/// carries the `Ok` payload and the other copy the exception value; each
+/// rebuilds its shell just before `branch`, where
+/// [`rewire_one_literal_result_question`] threads it.
+fn split_literal_result_join_hops(
+    graph: &mut FunctionGraph,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> usize {
+    let n_blocks = graph.blocks.len();
+    let mut split = 0usize;
+    for b in 0..n_blocks {
+        if split_one_literal_result_join(graph, b, spec) {
+            split += 1;
+        }
+    }
+    if split > 0 {
+        crate::model::clear_unreachable_blocks(graph);
+    }
+    split
 }
 
 /// `(if p { Err(e) } else { Ok(v) })?` with both shells built in this graph.
@@ -4939,6 +5417,7 @@ pub(in crate::front::mir) fn rewire_literal_result_questions(
     graph: &mut FunctionGraph,
     spec: crate::ErrorCarrierSpec<'_>,
 ) -> usize {
+    split_literal_result_join_hops(graph, spec);
     let mut rewritten = 0;
     for block in 0..graph.blocks.len() {
         let Some(branch_idx) = graph.blocks[block].operations.iter().position(|op| {
@@ -4983,7 +5462,16 @@ fn literal_result_arms(
         .inputargs
         .iter()
         .position(|input| input == joined)?;
-    let incoming = crate::front::result_exc::reachable_predecessor_exits(graph, block);
+    literal_result_arms_at(graph, block, pos, spec)
+}
+
+fn literal_result_arms_at(
+    graph: &FunctionGraph,
+    join: usize,
+    pos: usize,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> Option<Vec<LiteralResultArm>> {
+    let incoming = crate::front::result_exc::reachable_predecessor_exits(graph, join);
     if incoming.len() < 2 {
         return None;
     }

@@ -338,6 +338,7 @@ impl<'a> Lowering<'a> {
             GcArrayItemPtrProducer::Call(&call),
         )?;
         self.clear_atomic_slots(dest_local);
+        self.open_assigned_cell(dest_local);
         // `FromResidual::from_residual` of remaining-pointer
         // `Option<&mut V>` is `None` (`option.rs` `from_residual`).
         // None is `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`
@@ -13247,6 +13248,10 @@ impl<'a> Lowering<'a> {
             }
         }
         let dest_is_cell = self.is_cell_local(dest_local);
+        if dest_is_cell {
+            // This path stores the call result itself.
+            self.assigned_cell = None;
+        }
         // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
         // for every BindingKey, all-One included. A declared return with
         // no reference or pointer is `One` by type (`SomeInteger` is
