@@ -248,7 +248,9 @@ fn prejit_inline_helpers(
                     .borrow()
                     .func
                     .as_ref()
-                    .is_some_and(|f| f._dont_inline_)
+                    // `ok_to_call` is the graphs of `find_all_graphs`; a
+                    // function with an `oopspec` is `builtin` there.
+                    .is_some_and(|f| f._dont_inline_ || f.oopspec.is_some())
             {
                 continue;
             }
@@ -367,9 +369,6 @@ fn prejit_marked_call_reaches(
 fn is_inlinable_leaf_helper(callee: &crate::flowspace::model::GraphRef) -> bool {
     {
         let g = callee.borrow();
-        if g.func.as_ref().is_some_and(|f| f.oopspec.is_some()) {
-            return false;
-        }
         let start = g.startblock.borrow();
         if start.exitswitch.is_some() || start.exits.len() != 1 {
             return false;
@@ -5130,36 +5129,35 @@ mod opname_spine_prejit_tests {
     }
 
     #[test]
-    fn prejit_dont_inline_takes_precedence_and_unmarked_tiny_graph_stays_a_call() {
+    fn prejit_dont_inline_oopspec_and_unmarked_graphs_stay_calls() {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rt = RPythonTyper::new(&ann);
         let blocked = marked_int_graph("blocked", true);
         blocked.borrow_mut().func.as_mut().unwrap()._dont_inline_ = true;
+        let builtin = marked_int_graph("builtin", true);
+        builtin.borrow_mut().func.as_mut().unwrap().oopspec = Some("int.py_div(x, y)".into());
         let tiny = marked_int_graph("tiny", false);
         let marked = marked_int_graph("marked", true);
         let caller = marked_int_graph("caller", false);
-        replace_int_body_with_calls(&caller, &[blocked.clone(), tiny.clone(), marked.clone()]);
-        ann.translator
-            .graphs
-            .borrow_mut()
-            .extend([blocked.clone(), tiny.clone(), marked]);
+        let kept = [blocked, builtin, tiny];
+        let mut callees = kept.to_vec();
+        callees.push(marked);
+        replace_int_body_with_calls(&caller, &callees);
+        ann.translator.graphs.borrow_mut().extend(callees);
         prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt, &|_| false).unwrap();
         let calls = crate::translator::backendopt::inline::iter_callsites(
             &caller,
             crate::translator::backendopt::inline::CalleeMatcher::Any,
             &ann.translator,
         );
-        assert_eq!(calls.len(), 2);
-        assert!(
-            calls
-                .iter()
-                .any(|s| Rc::ptr_eq(s.graph.as_ref().unwrap(), &blocked))
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|s| Rc::ptr_eq(s.graph.as_ref().unwrap(), &tiny))
-        );
+        assert_eq!(calls.len(), kept.len());
+        for callee in &kept {
+            assert!(
+                calls
+                    .iter()
+                    .any(|s| Rc::ptr_eq(s.graph.as_ref().unwrap(), callee))
+            );
+        }
     }
 
     #[test]

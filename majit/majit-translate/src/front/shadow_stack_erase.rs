@@ -90,6 +90,10 @@ enum Leaf {
     Publish,
     Normalize,
     NormalizeMoved,
+    /// `roots_moved(base, published)`: compares the slots with the caller's
+    /// slice. `false` once erased, provided `published` is the list the run
+    /// at `base` was published from.
+    RootsMoved,
     Get,
     Set,
     ReloadTop,
@@ -332,6 +336,7 @@ fn classify_call(
         "pin_roots" | "publish_roots" => Leaf::Publish,
         "normalize_roots" => Leaf::Normalize,
         "normalize_roots_moved" => Leaf::NormalizeMoved,
+        "roots_moved" => Leaf::RootsMoved,
         "shadow_stack_len" => Leaf::Len,
         "shadow_stack_get" => Leaf::Get,
         "shadow_stack_set" => Leaf::Set,
@@ -3779,7 +3784,9 @@ struct EraseWalk<'a> {
     /// Edges after which a slice has been published.
     published_slice_sites: &'a mut Vec<PublishedSliceSite>,
     /// `CopyRange` restores dropped by this rewrite.
-    copy_range_sites: &'a mut Vec<CopyRangeSite>,
+    copy_range_sites: &'a mut Vec<SliceRestoreSite>,
+    /// Every accepted [`Leaf::RootsMoved`]: its true arm is the restore.
+    roots_moved_sites: &'a mut Vec<SliceRestoreSite>,
     /// Locals that hold a nested owned guard this body drops. A leftover
     /// from constructing or reading that dest is not this body's slots
     /// (`_fix_graph_after_inlining`).
@@ -5251,8 +5258,22 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         }
                     }
                     Leaf::Normalize | Leaf::ItemsNop | Leaf::PinIfOwned => {}
-                    Leaf::NormalizeMoved => {
+                    Leaf::NormalizeMoved | Leaf::RootsMoved => {
                         if cx.emit() {
+                            // An erased slot of a published list is that
+                            // list's own item, so the two sides of the
+                            // comparison are one value. Any other pair is a
+                            // real comparison and keeps the bracket.
+                            if leaf == Leaf::RootsMoved {
+                                let slice = list_compared_with_its_own_slots(
+                                    body,
+                                    cx.llbc,
+                                    cx.forward_blocks,
+                                    cx.specials,
+                                    &call.args,
+                                )?;
+                                cx.roots_moved_sites.push(SliceRestoreSite { slice, bb });
+                            }
                             let ty = dest_json["ty"].clone();
                             stmts.push(assign_json(
                                 dest_json.clone(),
@@ -5531,7 +5552,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             return Err("copy-range-dest-not-published-slice".into());
                         }
                         if cx.emit() {
-                            cx.copy_range_sites.push(CopyRangeSite {
+                            cx.copy_range_sites.push(SliceRestoreSite {
                                 slice: src.slice,
                                 bb,
                             });
@@ -5867,7 +5888,8 @@ fn analyze_in(
     let index_assign_counts = local_assign_or_call_dest_counts(body, llbc, &forward_blocks);
     let mut slice_set_sites: Vec<SliceSetSite> = Vec::new();
     let mut published_slice_sites: Vec<PublishedSliceSite> = Vec::new();
-    let mut copy_range_sites: Vec<CopyRangeSite> = Vec::new();
+    let mut copy_range_sites: Vec<SliceRestoreSite> = Vec::new();
+    let mut roots_moved_sites: Vec<SliceRestoreSite> = Vec::new();
     let mut stmt_assigned: HashMap<usize, usize> = HashMap::new();
     let mut call_dests = bit_set::BitSet::new();
     for (bb, block) in body.body().iter().enumerate() {
@@ -5965,6 +5987,7 @@ fn analyze_in(
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            roots_moved_sites: &mut roots_moved_sites,
             owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
@@ -6045,6 +6068,7 @@ fn analyze_in(
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            roots_moved_sites: &mut roots_moved_sites,
             owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
@@ -6136,7 +6160,22 @@ fn analyze_in(
     // every element store that can run between publication and restore is
     // the mirror of a `shadow_stack_set`: any other such store is undone by
     // the restore. A store before publication is already in both copies.
-    if !copy_range_sites.is_empty() {
+    //
+    // `roots_moved` answers true after such a store with nothing moved, so its
+    // erased `false` needs the same proof. The compared list is a shared
+    // reference that is live from its publication to the comparison
+    // ([`list_compared_with_its_own_slots`]), so no callee writes it. A store
+    // of this body is not matched to a list: any of them refuses the body.
+    if !copy_range_sites.is_empty() || !roots_moved_sites.is_empty() {
+        let def_counts = local_def_counts(body, llbc, &forward_blocks);
+        let origin = |local| list_origin(body, local, &def_counts, &forward_blocks);
+        let runs_between = |published: &dyn Fn(usize) -> bool, store_bb: usize, restore_bb| {
+            published_slice_sites.iter().any(|publish| {
+                published(publish.slice)
+                    && reachable_avoiding(&succs, n_blocks, publish.succ, store_bb, n_blocks)
+                    && reachable_avoiding(&succs, n_blocks, store_bb, restore_bb, n_blocks)
+            })
+        };
         let (copy_src, const_of) = unique_use_origins(body, llbc, &forward_blocks);
         let mirrors: HashSet<(usize, usize)> = slice_set_sites
             .iter()
@@ -6169,14 +6208,21 @@ fn analyze_in(
                     if copy.slice != slice && Some(copy.slice) != root {
                         return false;
                     }
-                    published_slice_sites.iter().any(|publish| {
-                        (publish.slice == copy.slice || Some(publish.slice) == root)
-                            && reachable_avoiding(&succs, n_blocks, publish.succ, bb, n_blocks)
-                            && reachable_avoiding(&succs, n_blocks, bb, copy.bb, n_blocks)
-                    })
+                    let published = |s| s == copy.slice || Some(s) == root;
+                    runs_between(&published, bb, copy.bb)
                 });
-                if restored_after_store && !mirrors.contains(&(bb, si)) {
+                if mirrors.contains(&(bb, si)) {
+                    continue;
+                }
+                if restored_after_store {
                     return Err("copy-range-after-unmirrored-store".into());
+                }
+                let compared_after_store = roots_moved_sites.iter().any(|site| {
+                    let list = origin(site.slice);
+                    runs_between(&|s| origin(s) == list, bb, site.bb)
+                });
+                if compared_after_store {
+                    return Err("roots-moved-after-unmirrored-store".into());
                 }
             }
         }
@@ -6873,6 +6919,95 @@ fn resolve_published_slice_local(
     Some(want)
 }
 
+/// The local that first held the list `local` names, through copies,
+/// reborrows and unsizing casts. `None` where a local on the way has a second
+/// definition or is borrowed mutably: it may name different lists in turn.
+fn list_origin(
+    body: &Unstructured,
+    mut local: usize,
+    def_counts: &[u32],
+    forward_blocks: &[bool],
+) -> Option<usize> {
+    let arg_count = body.locals.arg_count as usize;
+    let mut seen = HashSet::new();
+    while seen.insert(local) {
+        match def_counts.get(local)? {
+            0 => return is_incoming_arg(local, arg_count).then_some(local),
+            1 if !is_incoming_arg(local, arg_count) => {}
+            _ => return None,
+        }
+        let definition = body
+            .body()
+            .iter()
+            .enumerate()
+            .filter(|(bb, _)| forward_blocks.get(*bb).copied().unwrap_or(false))
+            .flat_map(|(_, block)| &block.statements)
+            .find_map(|stmt| match stmt.stmt_kind_ref() {
+                Ok(StmtKind::Assign(place, rvalue)) if place_local(place) == Some(local) => {
+                    Some(rvalue)
+                }
+                _ => None,
+            });
+        let source = match definition {
+            Some(Rvalue::Use(op, _) | Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _)) => {
+                operand_local(op)
+            }
+            Some(Rvalue::Ref { place: src, .. } | Rvalue::RawPtr { place: src, .. }) => {
+                place_local(src).or_else(|| deref_of_local(src))
+            }
+            _ => None,
+        };
+        match source {
+            Some(source) => local = source,
+            None => return Some(local),
+        }
+    }
+    None
+}
+
+/// The published slice of `roots_moved(base, published)` when it compares the
+/// run [`Leaf::Publish`] stored at `base` with the list it was published from.
+/// `expand_one_pop_roots` restores what the slots hold, so the answer is known
+/// only for that pair: a base that belongs to a caller, or another list, can
+/// differ with nothing moved.
+///
+/// The list has to be a shared reference. Both the publish and the comparison
+/// read through that one reference, so its referent is not written while it is
+/// live, by a callee or through another view. A `&mut` or raw list gives no
+/// such guarantee.
+fn list_compared_with_its_own_slots(
+    body: &Unstructured,
+    llbc: &Llbc,
+    forward_blocks: &[bool],
+    specials: &HashMap<usize, Special>,
+    args: &[Operand],
+) -> Result<usize, &'static str> {
+    const OTHER_RUN: &str = "roots-moved-other-run";
+    let [base, published] = args else {
+        return Err(OTHER_RUN);
+    };
+    let Some(Special::SliceBase { slice_local }) =
+        operand_local(base).and_then(|l| specials.get(&l).copied())
+    else {
+        return Err(OTHER_RUN);
+    };
+    let def_counts = local_def_counts(body, llbc, forward_blocks);
+    let origin = |local| list_origin(body, local, &def_counts, forward_blocks);
+    let list = operand_local(published)
+        .and_then(origin)
+        .filter(|list| origin(slice_local) == Some(*list))
+        .ok_or(OTHER_RUN)?;
+    let is_shared_ref = body
+        .locals
+        .locals
+        .get(list)
+        .is_some_and(|decl| super::tyref_ref_pointee_node(&decl.ty, llbc, false).is_some());
+    if !is_shared_ref {
+        return Err("roots-moved-writable-list");
+    }
+    Ok(slice_local)
+}
+
 struct SliceSrc {
     slice: usize,
     offset: SliceOff,
@@ -6990,8 +7125,9 @@ struct PublishedSliceSite {
     succ: usize,
 }
 
-/// One `CopyRange` restore of a published slice.
-struct CopyRangeSite {
+/// One restore of a published slice from its slots: a `CopyRange`, or a
+/// `roots_moved` test whose true arm rebuilds the slice.
+struct SliceRestoreSite {
     slice: usize,
     bb: usize,
 }
@@ -7427,6 +7563,7 @@ fn independent_leaf_plan(
             | Leaf::Publish
             | Leaf::Normalize
             | Leaf::NormalizeMoved
+            | Leaf::RootsMoved
             | Leaf::Get
             | Leaf::Set
             | Leaf::CopyRange
@@ -7461,6 +7598,74 @@ fn independent_leaf_plan(
     } else {
         Some(plan)
     }
+}
+
+/// Take the else edge of every branch on a [`Leaf::NormalizeMoved`] or
+/// [`Leaf::RootsMoved`] answer.
+///
+/// The rewrite answers that call `false`: a jitcode holds the published list
+/// itself, and the collector updates its items in place. The arm that rebuilds
+/// a native copy from the slots is then unreachable, the way
+/// `constfold.py` `constant_fold_graph` drops the links of a constant
+/// exitswitch, so the walk must not have to model it. `None`: nothing folded.
+///
+/// Only the erased body may carry this. A body that keeps its bracket still
+/// calls the leaf, and its rebuild arm runs. The walk over the folded body
+/// proves the `false` of a [`Leaf::RootsMoved`]
+/// ([`list_compared_with_its_own_slots`]) and refuses the body otherwise.
+fn fold_moved_branches(
+    body: &Unstructured,
+    llbc: &Llbc,
+    root_stack: &super::RootStackState,
+    in_flight: &[u64],
+) -> Option<Unstructured> {
+    let forward_blocks = super::forward_reachable_mask(llbc, body);
+    let mut answers: HashSet<usize> = HashSet::new();
+    for (bb, block) in body.body().iter().enumerate() {
+        if forward_blocks[bb]
+            && let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let Some((Leaf::NormalizeMoved | Leaf::RootsMoved, _)) =
+                classify_or_look_through_with_root_stack(call, llbc, root_stack, in_flight, true)
+            && let Some(dest) = place_local(&call.dest)
+        {
+            answers.insert(dest);
+        }
+    }
+    if answers.is_empty() {
+        return None;
+    }
+    let def_counts = local_def_counts(body, llbc, &forward_blocks);
+    let (copy_src, _) = unique_use_origins(body, llbc, &forward_blocks);
+    // `local_def_counts` counts a mutable borrow too, so a count of one on
+    // every local from the tested one back to the call leaves no other write.
+    let is_the_answer = |mut local: usize| {
+        let mut seen = HashSet::new();
+        while seen.insert(local) && def_counts.get(local) == Some(&1) {
+            match copy_src.get(local).copied().flatten() {
+                Some(src) => local = src,
+                None => return answers.contains(&local),
+            }
+        }
+        false
+    };
+    let mut out: Option<Unstructured> = None;
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward_blocks[bb] {
+            continue;
+        }
+        let Ok(TermKind::Switch {
+            discr,
+            targets: SwitchTargets::If(_, otherwise),
+        }) = block.term_ref(llbc)
+        else {
+            continue;
+        };
+        if operand_local(discr).is_some_and(is_the_answer) {
+            out.get_or_insert_with(|| body.clone()).body_mut()[bb]
+                .set_terminator_kind(json!({ "Goto": { "target": otherwise } }));
+        }
+    }
+    out
 }
 
 /// Rewrite `fd`'s body with its root brackets scalar-replaced.
@@ -7503,11 +7708,14 @@ pub(super) fn erase_shadow_stack_with_root_stack(
     // The JSON rebuild parses every terminator kind. A body with no bracket
     // never reads that tree (`analyze` returns `None`), so build it only
     // once a plan exists.
-    let plan = match analyze_in(body, llbc, root_stack, &[fd.def_id], true) {
-        Ok(Some(plan)) => plan,
+    let folded = fold_moved_branches(body, llbc, root_stack, &[fd.def_id]);
+    let erasable = folded.as_ref().unwrap_or(body);
+    let (body, plan) = match analyze_in(erasable, llbc, root_stack, &[fd.def_id], true) {
+        Ok(Some(plan)) => (erasable, plan),
         Ok(None) => return Ok(None),
+        // The bracket stays, so the rebuild arms stay reachable too.
         Err(reason) => match independent_leaf_plan(body, llbc, root_stack, &[fd.def_id]) {
-            Some(plan) => plan,
+            Some(plan) => (body, plan),
             None => return Err(reason),
         },
     };
@@ -9322,6 +9530,7 @@ fn stack_walk_with_getters(
                             }
                             Leaf::Normalize
                             | Leaf::NormalizeMoved
+                            | Leaf::RootsMoved
                             | Leaf::ItemsNop
                             | Leaf::PinIfOwned
                             | Leaf::ItemsLen
@@ -9481,7 +9690,11 @@ fn stack_walk_with_getters(
                                     .get(p as usize)
                                     .and_then(operand_local)
                                     .is_some_and(|l| {
-                                        accept_index(l, &indices, &params, &mut param_slots)
+                                        // The base of a slice this body
+                                        // published is its own run, the way
+                                        // `Leaf::Get` reads it above.
+                                        slice_bases.contains(&l)
+                                            || accept_index(l, &indices, &params, &mut param_slots)
                                     })
                                 {
                                     reads_below = true;
@@ -10529,7 +10742,8 @@ mod tests {
                     opaque_fun(8, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
                     opaque_fun(9, &["pyre_object", "gc_roots", "RootScope", "base"], json!("Opaque")),
                     opaque_fun(10, &["pyre_object", "gc_roots", "reload_top_root"], json!("Opaque")),
-                    opaque_fun(11, &["pyre_object", "gc_roots", "shadow_stack_set"], json!("Opaque"))
+                    opaque_fun(11, &["pyre_object", "gc_roots", "shadow_stack_set"], json!("Opaque")),
+                    opaque_fun(12, &["pyre_object", "gc_roots", "roots_moved"], json!("Opaque"))
                 ]
             }
         });
@@ -13707,6 +13921,147 @@ mod tests {
             ]})],
             "absolute get below the join floor copies slot 0"
         );
+    }
+
+    /// Declare `local` as `&T` (`kind` `"Shared"`) or `&mut T` (`"Mut"`).
+    fn with_ref_local(mut body: Unstructured, local: usize, kind: &str) -> Unstructured {
+        body.locals.locals[local].ty =
+            serde_json::from_value(json!({"Ref": ["Erased", ty(), kind]})).expect("reference type");
+        body
+    }
+
+    /// `if roots_moved(base, args) { <rebuild from the slots> }`: the answer is
+    /// `false` in a jitcode, so the rebuild arm (a runtime-index read the walk
+    /// cannot model) does not refuse the body. That holds for the list the run
+    /// was published from only.
+    #[test]
+    fn erase_drops_the_rebuild_arm_of_roots_moved() {
+        let llbc = stack_ops_llbc();
+        let read = |i: u64| json!({"Read": place(i)});
+        let body_of = |kind: &str, discr: u64, copy_is_borrowed: bool, base: u64, list: u64| {
+            let mut before_test = vec![assign_local(6, json!({"Use": [read(5), "Yes"]}))];
+            if copy_is_borrowed {
+                before_test.push(assign_local(
+                    8,
+                    json!({"Ref": {"place": place(6), "kind": "Mut", "ptr_metadata": {"Const": {"kind": {"Adt": []}, "ty": ty()}}}}),
+                ));
+            }
+            let body = body_of_args(
+                2,
+                9,
+                vec![
+                    bb(call_fun(1, vec![], 3, 1)),
+                    bb(call_fun(8, vec![read(2)], 4, 2)),
+                    bb(call_fun(9, vec![copy_scope(3)], 7, 3)),
+                    bb(call_fun(12, vec![read(base), read(list)], 5, 4)),
+                    bb_stmts(
+                        before_test,
+                        json!({"Switch": {"discr": read(discr), "targets": {"If": [5, 6]}}}),
+                    ),
+                    bb(call_fun(2, vec![read(1)], 8, 6)),
+                    bb(drop_local(3, 7)),
+                    bb(json!("Return")),
+                ],
+            );
+            with_ref_local(body, 2, kind)
+        };
+        let body = |discr, copy_is_borrowed, base, list| {
+            body_of("Shared", discr, copy_is_borrowed, base, list)
+        };
+        let fd: FunDecl =
+            serde_json::from_value(opaque_fun(9, &["other", "subject"], json!("Opaque")))
+                .expect("subject FunDecl");
+        let erased = match erase_shadow_stack(&fd, &body(6, false, 4, 2), &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        };
+        assert!(
+            matches!(
+                erased.body()[4].term_ref(&llbc),
+                Ok(TermKind::Goto { target: 6 })
+            ),
+            "the branch on the answer must take its else edge"
+        );
+        assert!(
+            erase_shadow_stack(&fd, &body(1, false, 4, 2), &llbc).is_err(),
+            "a branch on any other local keeps the unmodeled read reachable"
+        );
+        assert!(
+            erase_shadow_stack(&fd, &body(6, true, 4, 2), &llbc).is_err(),
+            "a copy that is borrowed mutably may no longer hold the answer"
+        );
+        for (base, list, what) in [
+            (1, 2, "a base the body did not publish"),
+            (4, 1, "a list other than the published one"),
+        ] {
+            match erase_shadow_stack(&fd, &body(6, false, base, list), &llbc) {
+                Err(Cow::Borrowed("roots-moved-other-run")) => {}
+                other => panic!("{what}: expected roots-moved-other-run, got {other:?}"),
+            }
+        }
+        // A callee may write the items of a `&mut` list.
+        match erase_shadow_stack(&fd, &body_of("Mut", 6, false, 4, 2), &llbc) {
+            Err(Cow::Borrowed("roots-moved-writable-list")) => {}
+            other => panic!("expected roots-moved-writable-list, got {other:?}"),
+        }
+    }
+
+    /// An element store between the publish and `roots_moved` makes the native
+    /// answer true with nothing moved, so the erased `false` would keep the
+    /// stored item where the slots hold the published one. A store before the
+    /// publish is in both copies, and one after the test is not compared.
+    #[test]
+    fn erase_refuses_roots_moved_after_an_unmirrored_store() {
+        let llbc = stack_ops_llbc();
+        let read = |i: u64| json!({"Read": place(i)});
+        let body = |store_at: usize, through: u64| {
+            let stmts = |at: usize| {
+                if at != store_at {
+                    return Vec::new();
+                }
+                vec![
+                    assign_local(6, json!({"Use": [copy_local(2), "Yes"]})),
+                    assign_place(
+                        index_place(through, usize_lit(0)),
+                        json!({"Use": [copy_local(1), "Yes"]}),
+                    ),
+                ]
+            };
+            let body = body_of_args(
+                2,
+                9,
+                vec![
+                    bb(call_fun(1, vec![], 3, 1)),
+                    bb_stmts(stmts(1), call_fun(8, vec![read(2)], 4, 2)),
+                    bb_stmts(stmts(2), call_fun(12, vec![read(4), read(2)], 5, 3)),
+                    bb_stmts(
+                        stmts(3),
+                        json!({"Switch": {"discr": read(5), "targets": {"If": [4, 5]}}}),
+                    ),
+                    bb(call_fun(2, vec![read(1)], 7, 5)),
+                    bb(drop_local(3, 6)),
+                    bb(json!("Return")),
+                ],
+            );
+            with_ref_local(body, 2, "Shared")
+        };
+        let fd: FunDecl =
+            serde_json::from_value(opaque_fun(9, &["other", "subject"], json!("Opaque")))
+                .expect("subject FunDecl");
+        // Local 1 is another list: it can be a view of the same items.
+        for through in [1, 2, 6] {
+            for store_at in [1, 3] {
+                match erase_shadow_stack(&fd, &body(store_at, through), &llbc) {
+                    Ok(Some(_)) => {}
+                    other => panic!("store in bb{store_at} through {through}: {other:?}"),
+                }
+            }
+            match erase_shadow_stack(&fd, &body(2, through), &llbc) {
+                Err(Cow::Borrowed("roots-moved-after-unmirrored-store")) => {}
+                other => panic!("store through {through}: {other:?}"),
+            }
+        }
     }
 
     /// Two SwitchInt on the same unmodified local: pin count per arm of

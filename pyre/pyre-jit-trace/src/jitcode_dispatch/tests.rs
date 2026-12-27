@@ -14954,7 +14954,7 @@ fn walk_deref_outcome(
     let (installed, call_pc, live_pc) = install_call_result_root("deref_root_call");
     // The body branches on the fields it reads, so the walk loads them, and an
     // allocation it records is stored into.
-    let storage: Vec<Box<[usize; 32]>> = (0..4).map(|_| Box::new([0; 32])).collect();
+    let storage: Vec<Box<[usize; 64]>> = (0..16).map(|_| Box::new([0; 64])).collect();
     let cpu = AllocTestCpu::new(storage.iter().map(|block| block.as_ptr() as i64));
     tc.set_cpu(Some(&cpu));
 
@@ -15182,16 +15182,32 @@ fn load_deref_unbound_cell_records_the_raise() {
     }
     let _test_gil = crate::TestGilGuard::acquire();
     // `pyopcode.py raise_exc_unbound` is looked inside: the names come from the
-    // constant code object's immutable arrays and `oefmt` records as malloc
-    // and setfield. The builder of the exception instance is looked inside
-    // too, down to the allocation of the instance.
+    // constant code object's immutable arrays, `oefmt` records as malloc and
+    // setfield, and `OpErrFmt._compute_value` joins the message. Two calls are
+    // left. `rutf8.codepoints_in_utf8` is `@jit.elidable`.
+    // `OperationError.normalize_exception` is `@jit.unroll_safe` and belongs in
+    // the trace. The walk enters it and goes down to
+    // `call_function_impl_result`, which `numbered_helper_callee_must_residualize`
+    // refuses, so the whole call is recorded as residual.
     let _hook_guard = WalkerQmutHookGuard::install();
     pyre_interpreter::typedef::init_typeobjects();
+    // The raise reads its class from the exception class table.
+    pyre_interpreter::builtins::new_builtin_module_dict();
     // The recorded allocations need the type ids a collector gives their
     // STRUCTs.
     majit_gc::gc_sync::store_singleton(Box::new(majit_gc::collector::MiniMarkGC::new()));
     majit_gc::gc_sync::gc_op(|gc| {
         majit_metainterp::opencoder::register_trace_ops_gc_type(gc);
+        // `OpErrFmt._compute_value` joins the message with `newstr`.
+        let str_tid = gc.register_type(majit_gc::trace::TypeInfo::varsize(
+            pyre_object::lowlevel_string::LOWLEVEL_STR_BASE_SIZE,
+            1,
+            pyre_object::lowlevel_string::LOWLEVEL_STRING_LEN_OFFSET,
+            false,
+            Vec::new(),
+        ));
+        pyre_object::lowlevel_string::LOWLEVEL_STR_GC_TYPE_ID_CELL.set(str_tid);
+        pyre_object::lowlevel_string::set_lowlevel_str_gc_type_id(str_tid);
     });
     crate::jitcode_runtime::materialize_gccache_owned_descrs();
     // Creating a `JitDriver` registers the STR layout; this test has none.
@@ -15238,6 +15254,14 @@ fn load_deref_unbound_cell_records_the_raise() {
         opcodes.contains(&majit_ir::OpCode::NewWithVtable),
         "the error carrier is allocated in the trace: {opcodes:?}"
     );
+    assert_eq!(
+        opcodes
+            .iter()
+            .filter(|&&opcode| opcode == majit_ir::OpCode::Copystrcontent)
+            .count(),
+        3,
+        "the message is joined from the format's two parts and the name: {opcodes:?}"
+    );
     let targets: Vec<OpRef> = ops
         .iter()
         .filter(|op| op.opcode.is_call())
@@ -15254,19 +15278,23 @@ fn load_deref_unbound_cell_records_the_raise() {
             other => panic!("a call target is a constant address, got {other:?}"),
         })
         .collect();
-    let count = |name: &str| {
-        let addr = bindings[name];
-        calls.iter().filter(|call| **call == addr).count()
-    };
+    let names: Vec<Vec<&str>> = calls
+        .iter()
+        .map(|addr| {
+            bindings
+                .iter()
+                .filter(|(_, bound)| *bound == addr)
+                .map(|(name, _)| *name)
+                .collect()
+        })
+        .collect();
     assert_eq!(
-        count("error::PyError::to_exc_object_materialize"),
-        0,
-        "the builder of the exception instance is looked inside: {opcodes:?}"
-    );
-    assert_eq!(
-        count("pyre_object::interp_exceptions::w_exception_new_empty_impl"),
-        1,
-        "the raise allocates one exception instance: {opcodes:?}"
+        calls,
+        [
+            bindings["rutf8::codepoints_in_utf8"],
+            bindings["error::ExceptionNormalization::normalize_exception"],
+        ],
+        "the raise counts the message's code points and normalizes, not {names:?}: {opcodes:?}"
     );
 }
 
@@ -31182,6 +31210,74 @@ fn pyerror_to_exc_object_jitcode_is_looked_inside() {
             || n.contains("setup_empty"))
             || nops.iter().any(|op| op.contains("new_with_vtable")),
         "pyerror_normalize_exception must call the class or record new_with_vtable; ops={nops:?} calls={ncalls:?}"
+    );
+    // `error.py OperationError.get_w_value` calls `_compute_value`, which has
+    // no `@jit.dont_look_inside`: both are jitcodes, and the join of the
+    // `xstrings` and the operand is reached from the last one.
+    let method = |name: &str| {
+        let jc = named_jitcode(name).unwrap_or_else(|| panic!("{name} must be a jitcode"));
+        let calls = jitcode_named_calls(&jc.code);
+        calls.into_iter().map(|(_, n)| n).collect::<Vec<String>>()
+    };
+    // `typeobject.py W_TypeObject.descr_call` and what it forwards `__args__`
+    // to: `gctransform` runs after `make_jitcodes`, so no jitcode on the way
+    // to `__new__` / `__init__` publishes a root or reloads one.
+    for name in [
+        "call_function_impl_result",
+        "type_descr_call_impl",
+        "descr_call_call_obj_args",
+        "descr_call_get_and_call_args",
+        "descr_call_invoke",
+    ] {
+        let bracket: Vec<String> = method(name)
+            .into_iter()
+            .filter(|n| {
+                [
+                    "push_roots",
+                    "publish_roots",
+                    "roots_moved",
+                    "shadow_stack_get",
+                ]
+                .iter()
+                .any(|leaf| n.contains(leaf))
+            })
+            .collect();
+        assert!(
+            bracket.is_empty(),
+            "{name} keeps a root bracket: {bracket:?}"
+        );
+    }
+    let calls = method("compute_w_value");
+    assert!(
+        calls.iter().any(|n| n.contains("ensure_deferred_computed")),
+        "compute_w_value must reach the message computation; calls={calls:?}"
+    );
+    let calls = method("ensure_deferred_computed");
+    assert!(
+        calls.iter().any(|n| n.contains("ll_join_strs")),
+        "ensure_deferred_computed must join the parts; calls={calls:?}"
+    );
+    // The parts are a GC array. In a raw item buffer each `STR` is the
+    // integer of `cast_ptr_to_int`, which a loop carries across a collection.
+    assert!(
+        !calls.iter().any(|n| n.contains("ll_slice_buffer")),
+        "the parts must not go through a raw item buffer; calls={calls:?}"
+    );
+    // `mallocstr` answers a `Ptr(STR)` and `copy_string_contents` is
+    // `COPYSTRCONTENT`: recording can collect between any two operations, so
+    // the body holds no `STR` as an integer.
+    let join = named_jitcode("_orig_ll_join_strs").expect("ll_join_strs must be a jitcode");
+    let ops: Vec<String> = crate::jitcode_runtime::decoded_ops(&join.code)
+        .map(|op| op.key.to_string())
+        .collect();
+    assert!(
+        ops.iter().any(|op| op.starts_with("copystrcontent/")),
+        "ll_join_strs must copy with copystrcontent; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| op.contains("cast_int_to_ptr") || op.contains("cast_ptr_to_int")),
+        "ll_join_strs must not hold a STR as an integer; ops={ops:?}"
     );
 }
 

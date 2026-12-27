@@ -576,6 +576,11 @@ fn install_default_typers(map: &mut HashMap<HostObject, BuiltinTyperFn>) {
             "malloc_varsize_clear",
             rtype_malloc_varsize_clear,
         ),
+        (
+            crate::runtime_names::modules::OBJECT_LLTYPE,
+            "malloc_varsize_str",
+            rtype_malloc_varsize_str,
+        ),
         // The GC siblings `fuse_boxing_alloc` left as calls.
         (
             crate::runtime_names::modules::OBJECT_LLTYPE,
@@ -2713,21 +2718,9 @@ pub fn rtype_malloc_varsize_clear(
     hop: &HighLevelOp,
     _kwds_i: &HashMap<String, usize>,
 ) -> RTypeResult {
-    use crate::flowspace::model::Hlvalue;
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
-    use crate::translator::rtyper::rmodel::lowlevel_type_const;
-    use crate::translator::rtyper::rtyper::GenopResult;
 
-    let result_lltype = {
-        let r_result_borrow = hop.r_result.borrow();
-        r_result_borrow
-            .as_ref()
-            .ok_or_else(|| {
-                TyperError::message("rtype_malloc_varsize_clear: r_result missing".to_string())
-            })?
-            .lowleveltype()
-            .clone()
-    };
+    let result_lltype = varsize_malloc_result_lltype(hop, "rtype_malloc_varsize_clear")?;
     let array_type = match &result_lltype {
         LowLevelType::Ptr(ptr) => match &ptr.TO {
             PtrTarget::Array(arr) if arr._gckind == GcKind::Gc => {
@@ -2742,17 +2735,55 @@ pub fn rtype_malloc_varsize_clear(
             "rtype_malloc_varsize_clear: r_result.lowleveltype must be Ptr(GcArray), got {result_lltype:?}"
         ))
     })?;
+    genop_gc_malloc_varsize(hop, array_type, true, result_lltype)
+}
 
-    // `rbuiltin.py` `rtype_malloc`: flags = {'flavor': 'gc'}; flags['zero'] = True
+/// `@typer_for(pyre_object.lltype.malloc_varsize_str)` — `rbuiltin.py`
+/// `rtype_malloc` varsize arm (`lltype.malloc(STR, n)`, `rstr.py`
+/// `mallocstr`). Flags are `{flavor: gc}`.
+fn rtype_malloc_varsize_str(hop: &HighLevelOp, _kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::rstr::{STR, STRPTR};
+
+    let result_lltype = varsize_malloc_result_lltype(hop, "rtype_malloc_varsize_str")?;
+    if result_lltype != *STRPTR {
+        return Err(TyperError::message(format!(
+            "rtype_malloc_varsize_str: r_result.lowleveltype must be Ptr(STR), got {result_lltype:?}"
+        )));
+    }
+    genop_gc_malloc_varsize(hop, STR.clone(), false, result_lltype)
+}
+
+fn varsize_malloc_result_lltype(hop: &HighLevelOp, name: &str) -> Result<LowLevelType, TyperError> {
+    let r_result = hop.r_result.borrow();
+    let r_result = r_result
+        .as_ref()
+        .ok_or_else(|| TyperError::message(format!("{name}: r_result missing")))?;
+    Ok(r_result.lowleveltype().clone())
+}
+
+/// `rbuiltin.py` `rtype_malloc`: `flags = {'flavor': 'gc'}`, plus
+/// `flags['zero'] = True`, and the `malloc_varsize` llop over them.
+fn genop_gc_malloc_varsize(
+    hop: &HighLevelOp,
+    malloc_type: LowLevelType,
+    zero: bool,
+    result_lltype: LowLevelType,
+) -> RTypeResult {
+    use crate::flowspace::model::Hlvalue;
+    use crate::translator::rtyper::rmodel::lowlevel_type_const;
+    use crate::translator::rtyper::rtyper::GenopResult;
+
     let mut flags_map = IndexMap::new();
     flags_map.insert(
         ConstValue::ByteStr(b"flavor".to_vec()),
         ConstValue::ByteStr(b"gc".to_vec()),
     );
-    flags_map.insert(
-        ConstValue::ByteStr(b"zero".to_vec()),
-        ConstValue::Bool(true),
-    );
+    if zero {
+        flags_map.insert(
+            ConstValue::ByteStr(b"zero".to_vec()),
+            ConstValue::Bool(true),
+        );
+    }
     let cflags = HighLevelOp::inputconst(
         &LowLevelType::Void,
         &ConstValue::Dict(std::sync::Arc::new(flags_map)),
@@ -2760,7 +2791,7 @@ pub fn rtype_malloc_varsize_clear(
 
     let v_n = hop.inputarg(ConvertedTo::LowLevelType(&LowLevelType::Signed), 0)?;
     let vlist = vec![
-        lowlevel_type_const(array_type),
+        lowlevel_type_const(malloc_type),
         Hlvalue::Constant(cflags),
         v_n,
     ];
