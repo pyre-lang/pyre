@@ -51322,7 +51322,93 @@ fn residual_inst_call_site_uses_identity_spelling_and_fundecl_placement() {
     assert_eq!(identity.owner_artifact, "fixture");
 }
 
+/// A generic `dont_look_inside` function used as a value names the graph a
+/// direct call of the same instantiation names (`getfunctionptr(graph)`,
+/// `rpbc.py` `FunctionReprBase.call`): the callee a `conditional_call`
+/// receives is `lookup__inst_i64`, not the unspecialized `lookup`.
+#[test]
+fn residual_inst_fn_item_value_names_the_directly_called_graph() {
+    let i64_ty = interior_i64();
+    let mut generics = empty_generics();
+    generics["types"] = serde_json::json!([i64_ty]);
+    let fn_def = serde_json::json!({"FnDef": {"kind": {"Fun": 0}, "generics": generics}});
+    let from_const = interior_caller(
+        "from_const",
+        0,
+        vec![],
+        fn_def.clone(),
+        vec![interior_local(0, None, &fn_def)],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_def),
+                serde_json::json!({"Use": [{"Const": [fn_def.clone(), fn_def.clone()]}, "No"]}),
+            )],
+            interior_return(),
+        )],
+    );
+    let from_move = interior_caller(
+        "from_move",
+        0,
+        vec![],
+        fn_def.clone(),
+        vec![
+            interior_local(0, None, &fn_def),
+            interior_local(1, Some("item"), &fn_def),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_def),
+                serde_json::json!({"Use": [{"Move": interior_place(1, &fn_def)}, "No"]}),
+            )],
+            interior_return(),
+        )],
+    );
+    let mut values = vec![from_const, from_move];
+    for (value, def_id) in values.iter_mut().zip(2u64..) {
+        value["def_id"] = serde_json::json!(def_id);
+    }
+    let llbc = residual_inst_mod_a_lookup_llbc_with(values);
+    let program = super::build_semantic_program_from_llbc(&llbc)
+        .expect("build residual inst fn-item value fixture");
+    let graph_of = |leaf: &str| {
+        program
+            .functions
+            .iter()
+            .find(|f| f.name.rsplit("::").next() == Some(leaf))
+            .unwrap_or_else(|| panic!("{leaf} is a subject"))
+            .graph()
+    };
+    let called: Vec<_> = graph_ops(graph_of("call_lookup"))
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(segments.to_vec()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(called, [["fixture", "mod_a", "lookup__inst_i64"]]);
+    for leaf in ["from_const", "from_move"] {
+        let graph = graph_of(leaf);
+        let named: Vec<_> = graph_ops(graph)
+            .into_iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => {
+                    crate::model::fn_const_segments(target).map(|segments| segments.to_vec())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, called, "{leaf}; graph={}", graph.dump());
+    }
+}
+
 fn residual_inst_mod_a_lookup_llbc() -> Llbc {
+    residual_inst_mod_a_lookup_llbc_with(vec![])
+}
+
+fn residual_inst_mod_a_lookup_llbc_with(more: Vec<serde_json::Value>) -> Llbc {
     let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
     let i64_ty = interior_i64();
     let look_inside_false = serde_json::json!({
@@ -51377,11 +51463,13 @@ fn residual_inst_mod_a_lookup_llbc() -> Llbc {
             ]),
         ),
     });
+    let mut fun_decls = vec![lookup, caller];
+    fun_decls.extend(more);
     let file = mir_json::krate(
         "fixture",
         serde_json::json!({
             "files": [{"id": 0, "name": {"Local": "src/mod_a.rs"}}],
-            "fun_decls": [lookup, caller],
+            "fun_decls": fun_decls,
             "global_decls": [look_inside_false],
         }),
     );

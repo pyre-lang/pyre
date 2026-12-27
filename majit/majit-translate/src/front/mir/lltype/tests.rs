@@ -30458,7 +30458,7 @@ fn tyref_fn_item_segments_declines_generic_without_spec() {
         }))
         .unwrap();
         assert_eq!(
-            lo.tyref_fn_item_segments(&generic_ty),
+            lo.tyref_fn_item_segments(&generic_ty).unwrap(),
             None,
             "a generic FnDef type must not harvest the unspecialized path"
         );
@@ -30468,6 +30468,7 @@ fn tyref_fn_item_segments_declines_generic_without_spec() {
         .unwrap();
         let segs = lo
             .tyref_fn_item_segments(&pin_ty)
+            .unwrap()
             .expect("non-generic FnDef harvests");
         assert_eq!(segs.last().map(String::as_str), Some("pin"));
     });

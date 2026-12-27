@@ -1159,15 +1159,15 @@ impl<'a> Lowering<'a> {
         // (`bookkeeper.py` `immutablevalue`); `operand_fn_item_decoded` /
         // `operand_fn_item_call` accept a `FnDef` constant, a Const whose
         // type is a function item, or a Copy/Move of a `FnDef`-typed local.
-        let second_arg_fn_item =
-            call.args
-                .get(1)
-                .and_then(|op| match self.operand_fn_item_decoded(op) {
-                    Some(DecodedConst::FnPath { segments, .. }) if !segments.is_empty() => {
-                        Some(segments)
-                    }
-                    _ => None,
-                });
+        let second_arg_fn_item = match call.args.get(1) {
+            Some(op) => match self.operand_fn_item_decoded(op)? {
+                Some(DecodedConst::FnPath { segments, .. }) if !segments.is_empty() => {
+                    Some(segments)
+                }
+                _ => None,
+            },
+            None => None,
+        };
         let second_arg_fn_decl =
             operand_fn_item_call(self.llbc, call.args.get(1)).and_then(|reg| match reg.kind {
                 CallKind::Fun(FunId::Regular { id }) => self.llbc.fn_by_id(id),
@@ -12041,11 +12041,13 @@ impl<'a> Lowering<'a> {
                 None => None,
             };
             let fn_item_segments = if call_once_owner.is_empty() {
-                self.tyref_fn_item_segments(&f_ty).or_else(|| {
-                    self.tyref_peel_ref_to_pointee(&f_ty)
-                        .as_ref()
-                        .and_then(|ty| self.tyref_fn_item_segments(ty))
-                })
+                match self.tyref_fn_item_segments(&f_ty)? {
+                    Some(segments) => Some(segments),
+                    None => match self.tyref_peel_ref_to_pointee(&f_ty) {
+                        Some(ty) => self.tyref_fn_item_segments(&ty)?,
+                        None => None,
+                    },
+                }
             } else {
                 None
             };
