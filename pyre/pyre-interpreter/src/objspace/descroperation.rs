@@ -2851,58 +2851,15 @@ pub unsafe fn tuple_concat(a: PyObjectRef, b: PyObjectRef) -> PyResult {
 /// listobject.py descr_mul
 pub unsafe fn list_repeat(mut list: PyObjectRef, n: PyObjectRef) -> PyResult {
     let count = repeat_count(n)?;
-    if let Some(clone) =
-        pyre_object::with_roots!(list => pyre_object::listobject::w_list_clone_if_size(list))
-    {
-        return crate::runtime_ops::obj_or_memory_error(clone);
-    }
-    let len = w_list_len(list);
-    let cap = len
-        .checked_mul(count)
-        .ok_or_else(|| PyError::new(PyErrorKind::OverflowError, "list is too large"))?;
-    // CPython 3.14 `list_resize`: the element count may fit Py_ssize_t while
-    // `new_allocated * sizeof(PyObject*)` does not (gh-97616).
-    if cap > (isize::MAX as usize) / std::mem::size_of::<PyObjectRef>() {
-        return Err(PyError::new(PyErrorKind::MemoryError, ""));
-    }
-    // `AbstractUnwrappedStrategy.mul` repeats unwrapped storage. Bytes/Ascii
-    // and a failed reservation fall through to the getitem loop below.
-    if let Some(repeated) = pyre_object::with_roots!(
-        list => pyre_object::listobject::w_list_repeat_unwrapped(list, count)
-    ) {
-        return crate::runtime_ops::obj_or_memory_error(repeated);
-    }
-    // RPython `ll_mul` allocates the result through `ll_newlist(resultlen)`;
-    // the fallible Rust helper is translated as `newlist_hint(cap)`, keeping
-    // both the preallocation and its MemoryError edge without exposing
-    // `Vec::try_reserve_exact` to source translation.
-    let mut items: Vec<PyObjectRef> = crate::builtins::try_pyobject_vec_with_capacity(cap)?;
-    // `w_list_getitem` boxes on the Range/Integer/Float strategies, so a copy
-    // already made would sit unrooted in a plain `Vec` across the next box.
-    // The preallocation above stays for its MemoryError edge; the pins are
-    // what `build_list_storage` requires of the elements.
-    let list_roots = pyre_object::gc_roots::push_roots();
-    let list_slot = list_roots.publish(&[list]);
-    list_roots.normalize(list_slot, 1);
-    let mut rooted = pyre_object::gc_roots::RootedItems::new();
-    // `list_repeat` answers `input_size == 0` before it copies, so an empty
-    // receiver never walks the count as a trip count.
-    if len != 0 {
-        for _ in 0..count {
-            for i in 0..len {
-                if let Some(item) = w_list_getitem(list_roots.get(list_slot), i as i64) {
-                    rooted.push(item);
-                }
-            }
+    let factor = count as i64;
+    let repeated = pyre_object::with_roots!(list => {
+        if pyre_object::gil_ready::gil_ready_word() != 0 {
+            pyre_object::listobject::w_list_mul(list, factor)
+        } else {
+            pyre_object::listobject::w_list_mul_inner(list, factor)
         }
-    }
-    // Keep the rtyper-visible `args[i]`/ArrayRead shape used throughout the
-    // port; `Vec::extend` has no source-lifted CallRegistry entry.
-    let pinned = rooted.take();
-    for i in 0..pinned.len() {
-        items.push(pinned[i]);
-    }
-    crate::runtime_ops::obj_or_memory_error(w_list_new(items))
+    });
+    crate::runtime_ops::obj_or_memory_error(repeated)
 }
 
 /// listobject.py descr_inplace_mul — repeat the list in place; the

@@ -121,3 +121,27 @@ def build_tuple_large__main():
         i = i + 1
     print(acc)
 build_tuple_large__main()
+
+# ── list_copy_mul ──
+list_copy_mul__N = 4000
+
+def list_copy_mul__main():
+    ints = [1, 2, 3]
+    floats = [1.5, 2.5]
+    strs = ['a', 'b']
+    objs = [None, 'x']
+    i = 0
+    acc = 0
+    while i < list_copy_mul__N:
+        a = ints.copy()
+        b = ints * 3
+        c = floats.copy()
+        d = floats * 2
+        e = strs.copy()
+        f = strs * 2
+        g = objs.copy()
+        h = objs * 2
+        acc = acc + a[0] + b[5] + int(c[1]) + int(d[3]) + len(e) + len(f) + len(g) + len(h)
+        i = i + 1
+    print(acc)
+list_copy_mul__main()

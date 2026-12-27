@@ -1163,32 +1163,14 @@ pub fn descr_copy(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     arity_no_args(args, "copy")?;
     let mut list = args[0];
     unsafe {
-        if let Some(clone) = pyre_object::with_roots!(list =>
-            pyre_object::listobject::w_list_clone_if_shared_strategy(list)
-        ) {
-            return crate::runtime_ops::obj_or_memory_error(clone);
-        }
-        let n = w_list_len(list);
-        let _roots = pyre_object::gc_roots::push_roots();
-        let list_slot = pyre_object::gc_roots::pin_roots(&[list]);
-        let items_base = pyre_object::gc_roots::shadow_stack_len();
-        let mut fetched = 0usize;
-        for i in 0..n {
-            if let Some(item) =
-                w_list_getitem(pyre_object::gc_roots::shadow_stack_get(list_slot), i as i64)
-            {
-                let _ = pyre_object::gc_roots::pin_root(item);
-                fetched += 1;
+        let cloned = pyre_object::with_roots!(list => {
+            if pyre_object::gil_ready::gil_ready_word() != 0 {
+                pyre_object::listobject::w_list_clone(list)
+            } else {
+                pyre_object::listobject::w_list_clone_inner(list)
             }
-        }
-        let mut items = Vec::new();
-        items
-            .try_reserve_exact(fetched)
-            .map_err(|_| crate::builtins::reservation_failed())?;
-        for i in 0..fetched {
-            items.push(pyre_object::gc_roots::shadow_stack_get(items_base + i));
-        }
-        crate::runtime_ops::obj_or_memory_error(w_list_new(items))
+        });
+        crate::runtime_ops::obj_or_memory_error(cloned)
     }
 }
 

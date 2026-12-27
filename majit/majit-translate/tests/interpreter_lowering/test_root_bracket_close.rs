@@ -2227,6 +2227,209 @@ fn w_list_adopt_int_items_fuses_to_new_with_vtable() {
     );
 }
 
+fn assert_newlist_oopspec_becomes_array(fn_leaf: &str, newlist_leaf: &str, oopspec: &str) {
+    let llbc = object_llbc();
+    let graph = lower_named(llbc, fn_leaf);
+    let mut cc = CallControl::new();
+    for op in graph.blocks.iter().flat_map(|b| &b.operations) {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if segments.last().is_some_and(|s| s == newlist_leaf) {
+            cc.mark_oopspec(
+                CallPath::from_segments(segments.iter().map(String::as_str)),
+                oopspec.to_string(),
+            );
+        }
+    }
+    let config = GraphTransformConfig::default();
+    let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+    let out = transformer.transform(&graph);
+    let kinds: Vec<String> = out
+        .graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::NewArray { .. } => Some("NewArray".to_string()),
+            OpKind::NewArrayClear { .. } => Some("NewArrayClear".to_string()),
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(format!(
+                "Call:{}",
+                segments.last().cloned().unwrap_or_default()
+            )),
+            OpKind::CallResidual { .. } => Some("CallResidual".to_string()),
+            _ => None,
+        })
+        .collect();
+    let want = if oopspec.starts_with("newlist_clear") {
+        "NewArrayClear"
+    } else {
+        "NewArray"
+    };
+    let hits = kinds.iter().filter(|k| *k == want).count();
+    assert!(
+        hits > 0,
+        "{newlist_leaf} oopspec must become {want} in {fn_leaf}, ops={kinds:?} notes={:?}",
+        out.notes
+    );
+    assert_eq!(
+        calls_to(&out.graph, newlist_leaf),
+        0,
+        "{newlist_leaf} must not remain a residual call after {oopspec} rewrite"
+    );
+}
+
+fn assert_adopt_fuses_to_new_with_vtable(leaf: &str, set_items: &str, set_len: &str) {
+    let llbc = object_llbc();
+    const LIST_TYPE_ADDR: i64 = 0x00C0_FFEE;
+    let graph = lower_named_with_pytypes(llbc, leaf, &[("pyobject::LIST_TYPE", LIST_TYPE_ADDR)]);
+    let kinds: Vec<String> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .map(|op| match &op.kind {
+            OpKind::NewWithVtable { owner, .. } => format!("NewWithVtable:{owner}"),
+            OpKind::New { owner, .. } => format!("New:{owner}"),
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => format!("Call:{}", segments.last().cloned().unwrap_or_default()),
+            OpKind::FieldWrite { field, .. } => format!("FieldWrite:{}", field.name),
+            other => format!("{other:?}")
+                .split('(')
+                .next()
+                .unwrap_or("op")
+                .to_string(),
+        })
+        .collect();
+    let nwv = kinds
+        .iter()
+        .filter(|k| k.starts_with("NewWithVtable:") && k.contains("W_ListObject"))
+        .count();
+    assert_eq!(
+        nwv, 1,
+        "adopt must record new_with_vtable of W_ListObject in {leaf}, ops={kinds:?}"
+    );
+    assert_eq!(
+        calls_to(&graph, "malloc_typed_managed"),
+        0,
+        "malloc_typed_managed must fuse rather than stay residual in {leaf}"
+    );
+    assert_eq!(
+        calls_to(&graph, set_items) + calls_to(&graph, set_len),
+        2,
+        "live storage is the oopspec set_items / set_len pair in {leaf}"
+    );
+}
+
+/// [`ll_copy_int`] records `newlist(length)` of the Signed ARRAY.
+#[test]
+fn ll_copy_int_newlist_becomes_new_array() {
+    assert_newlist_oopspec_becomes_array("ll_copy_int", "int_ll_newlist", "newlist(length)");
+}
+
+/// [`ll_copy_float`] records `newlist(length)` of the Float ARRAY.
+#[test]
+fn ll_copy_float_newlist_becomes_new_array() {
+    assert_newlist_oopspec_becomes_array("ll_copy_float", "float_ll_newlist", "newlist(length)");
+}
+
+/// [`ll_copy_items`] records `newlist_clear(count)` of the object ARRAY.
+#[test]
+fn ll_copy_items_newlist_becomes_new_array_clear() {
+    assert_newlist_oopspec_becomes_array(
+        "ll_copy_items",
+        "ll_new_items_array",
+        "newlist_clear(count)",
+    );
+}
+
+/// [`ll_mul_int`] records `newlist(length)` of the Signed ARRAY.
+#[test]
+fn ll_mul_int_newlist_becomes_new_array() {
+    assert_newlist_oopspec_becomes_array("ll_mul_int", "int_ll_newlist", "newlist(length)");
+}
+
+#[test]
+fn w_list_adopt_float_items_fuses_to_new_with_vtable() {
+    assert_adopt_fuses_to_new_with_vtable(
+        "w_list_adopt_float_items",
+        "ll_list_float_set_items",
+        "ll_list_float_set_len",
+    );
+}
+
+#[test]
+fn w_list_adopt_object_items_fuses_to_new_with_vtable() {
+    let llbc = object_llbc();
+    const LIST_TYPE_ADDR: i64 = 0x00C0_FFEE;
+    let graph = lower_named_with_pytypes(
+        llbc,
+        "w_list_adopt_object_items",
+        &[("pyobject::LIST_TYPE", LIST_TYPE_ADDR)],
+    );
+    let kinds: Vec<String> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .map(|op| match &op.kind {
+            OpKind::NewWithVtable { owner, .. } => format!("NewWithVtable:{owner}"),
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => format!("Call:{}", segments.last().cloned().unwrap_or_default()),
+            other => format!("{other:?}")
+                .split('(')
+                .next()
+                .unwrap_or("op")
+                .to_string(),
+        })
+        .collect();
+    let nwv = kinds
+        .iter()
+        .filter(|k| k.starts_with("NewWithVtable:") && k.contains("W_ListObject"))
+        .count();
+    assert_eq!(
+        nwv, 1,
+        "adopt must record new_with_vtable of W_ListObject, ops={kinds:?}"
+    );
+    assert_eq!(
+        calls_to(&graph, "malloc_typed_managed"),
+        0,
+        "malloc_typed_managed must fuse rather than stay residual"
+    );
+    assert_eq!(
+        calls_to(&graph, "ll_list_obj_set_len"),
+        1,
+        "Object storage stores length through ll_list_obj_set_len"
+    );
+}
+
+#[test]
+fn w_list_adopt_bytes_items_fuses_to_new_with_vtable() {
+    assert_adopt_fuses_to_new_with_vtable(
+        "w_list_adopt_bytes_items",
+        "ll_list_bytes_set_items",
+        "ll_list_bytes_set_len",
+    );
+}
+
+#[test]
+fn w_list_adopt_ascii_items_fuses_to_new_with_vtable() {
+    assert_adopt_fuses_to_new_with_vtable(
+        "w_list_adopt_ascii_items",
+        "ll_list_ascii_set_items",
+        "ll_list_ascii_set_len",
+    );
+}
+
 /// Upstream `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots` run
 /// after `make_jitcodes`, so the codewriter never sees these brackets once
 /// pyre-object's root-stack effects are known.

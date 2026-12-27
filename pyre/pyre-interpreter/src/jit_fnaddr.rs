@@ -7075,6 +7075,189 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             ll_listslice_new_object_list_word,
         );
     }
+    // `W_ListObject.clone` / `.mul` wrappers, inners, and per-ARRAY
+    // `ll_copy` / `ll_mul` bodies. Word ABI so a declined helper walk
+    // residualizes through `jitcode.fnaddr`, matching `listslice_word`.
+    {
+        macro_rules! list_word1 {
+            ($name:ident, $target:path) => {
+                extern "C" fn $name(obj: i64) -> i64 {
+                    majit_ir::icf_identity!(concat!("jit_fnaddr::", stringify!($name)));
+                    unsafe { $target(obj as pyre_object::PyObjectRef) as i64 }
+                }
+            };
+        }
+        macro_rules! list_word2 {
+            ($name:ident, $target:path) => {
+                extern "C" fn $name(obj: i64, factor: i64) -> i64 {
+                    majit_ir::icf_identity!(concat!("jit_fnaddr::", stringify!($name)));
+                    unsafe { $target(obj as pyre_object::PyObjectRef, factor) as i64 }
+                }
+            };
+        }
+        list_word1!(w_list_clone_word, pyre_object::listobject::w_list_clone);
+        list_word1!(
+            w_list_clone_inner_word,
+            pyre_object::listobject::w_list_clone_inner
+        );
+        list_word1!(
+            w_list_share_lstorage_word,
+            pyre_object::listobject::w_list_share_lstorage
+        );
+        list_word1!(ll_copy_float_word, pyre_object::listobject::ll_copy_float);
+        list_word2!(w_list_mul_word, pyre_object::listobject::w_list_mul);
+        list_word2!(
+            w_list_mul_inner_word,
+            pyre_object::listobject::w_list_mul_inner
+        );
+        list_word2!(ll_mul_float_word, pyre_object::listobject::ll_mul_float);
+        list_word1!(ll_copy_int_word, pyre_object::listobject::ll_copy_int);
+        list_word1!(ll_copy_items_word, pyre_object::listobject::ll_copy_items);
+        list_word2!(ll_mul_int_word, pyre_object::listobject::ll_mul_int);
+        list_word2!(ll_mul_items_word, pyre_object::listobject::ll_mul_items);
+        extern "C" fn ll_alloc_and_set_int_word(count: i64, item: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::ll_alloc_and_set_int_word");
+            unsafe { pyre_object::listobject::ll_alloc_and_set_int(count, item) as i64 }
+        }
+        // An `'f'` argument arrives in a float register.
+        extern "C" fn ll_alloc_and_set_float_word(count: i64, item: f64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::ll_alloc_and_set_float_word");
+            unsafe { pyre_object::listobject::ll_alloc_and_set_float(count, item) as i64 }
+        }
+        extern "C" fn ll_alloc_and_set_nonnull_float_word(count: i64, item: f64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::ll_alloc_and_set_nonnull_float_word");
+            unsafe { pyre_object::listobject::ll_alloc_and_set_nonnull_float(count, item) as i64 }
+        }
+        extern "C" fn ll_alloc_and_set_items_word(count: i64, item: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::ll_alloc_and_set_items_word");
+            unsafe {
+                pyre_object::listobject::ll_alloc_and_set_items(
+                    count,
+                    item as pyre_object::PyObjectRef,
+                ) as i64
+            }
+        }
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::w_list_clone",
+            "pyre_object::w_list_clone",
+            w_list_clone_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::w_list_clone_inner",
+            "pyre_object::w_list_clone_inner",
+            w_list_clone_inner_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::w_list_share_lstorage",
+            "pyre_object::w_list_share_lstorage",
+            w_list_share_lstorage_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::ll_copy_float",
+            "pyre_object::ll_copy_float",
+            ll_copy_float_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_mul",
+            "pyre_object::w_list_mul",
+            w_list_mul_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::w_list_mul_inner",
+            "pyre_object::w_list_mul_inner",
+            w_list_mul_inner_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_mul_float",
+            "pyre_object::ll_mul_float",
+            ll_mul_float_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::ll_copy_int",
+            "pyre_object::ll_copy_int",
+            ll_copy_int_word,
+        );
+        cpa1!(
+            &mut entries,
+            "pyre_object::listobject::ll_copy_items",
+            "pyre_object::ll_copy_items",
+            ll_copy_items_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_mul_int",
+            "pyre_object::ll_mul_int",
+            ll_mul_int_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_mul_items",
+            "pyre_object::ll_mul_items",
+            ll_mul_items_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_alloc_and_set_int",
+            "pyre_object::ll_alloc_and_set_int",
+            ll_alloc_and_set_int_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_alloc_and_set_float",
+            "pyre_object::ll_alloc_and_set_float",
+            ll_alloc_and_set_float_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_alloc_and_set_items",
+            "pyre_object::ll_alloc_and_set_items",
+            ll_alloc_and_set_items_word,
+        );
+        cpa5!(
+            &mut entries,
+            "pyre_object::listobject::ll_mul_loop_int",
+            "pyre_object::ll_mul_loop_int",
+            pyre_object::listobject::__majit_call_target_ll_mul_loop_int,
+        );
+        cpa5!(
+            &mut entries,
+            "pyre_object::listobject::ll_mul_loop_float",
+            "pyre_object::ll_mul_loop_float",
+            pyre_object::listobject::__majit_call_target_ll_mul_loop_float,
+        );
+        cpa5!(
+            &mut entries,
+            "pyre_object::listobject::ll_mul_loop_items",
+            "pyre_object::ll_mul_loop_items",
+            pyre_object::listobject::__majit_call_target_ll_mul_loop_items,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_alloc_and_set_nonnull_int",
+            "pyre_object::ll_alloc_and_set_nonnull_int",
+            pyre_object::listobject::__majit_call_target_ll_alloc_and_set_nonnull_int,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_alloc_and_set_nonnull_float",
+            "pyre_object::ll_alloc_and_set_nonnull_float",
+            ll_alloc_and_set_nonnull_float_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::ll_alloc_and_set_nonnull_items",
+            "pyre_object::ll_alloc_and_set_nonnull_items",
+            pyre_object::listobject::__majit_call_target_ll_alloc_and_set_nonnull_items,
+        );
+    }
     // `ll_math.py` C llexternals, under the `ll_math::math_*` / crate-root
     // alias paths the front retargets the Opaque `f64` methods to. Float
     // `**` and `%` reach them without the `math` module.

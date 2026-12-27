@@ -17863,24 +17863,14 @@ impl<'a> Transformer<'a> {
                     newlist_clear_shape(op.result.as_ref(), self.callcontrol.as_deref());
                 // `do_fixed_newlist_clear`: `ARRAY = op.result.concretetype.TO`
                 // then `cpu.arraydescrof(ARRAY)`. A rust helper returning
+                // `*mut TypedItemsBlock` / `*mut FloatItemsBlock` /
                 // `*mut FixedObjectArray` may kind-collapse the Variable to
                 // OBJECTPTR while the Call's result_ty still names that
-                // GcArray. Recover the ARRAY identity from the return type,
-                // never the callee name.
+                // ARRAY. Recover the ARRAY identity from the return type.
                 if matches!(shape, NewlistClearShape::Fallback)
-                    && let OpKind::Call {
-                        result_ty: ValueType::Ref(Some(owner)),
-                        ..
-                    } = &op.kind
-                    && crate::front::mir::type_spelling_is_fixed_object_array(owner)
+                    && let Some(recovered) = newlist_typed_items_block_from_call(op)
                 {
-                    shape = NewlistClearShape::Fixed {
-                        item_ty: ValueType::Ref(None),
-                        array_type_id: Some(
-                            crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID.to_string(),
-                        ),
-                        array: None,
-                    };
+                    shape = recovered;
                 }
                 let (detail, kind) = match shape {
                     NewlistClearShape::Resized {
@@ -24790,26 +24780,29 @@ enum NewlistClearShape {
     Fallback,
 }
 
-/// `newlist(length)` whose Variable kind-collapsed to OBJECTPTR. The Call
-/// still names `TypedItemsBlock`; that block is `GcArray(Signed)` unless
-/// the callee is FloatListStrategy's `ll_newlist`.
+/// The ARRAY of a `newlist` / `newlist_clear` whose Variable kind-collapsed to
+/// OBJECTPTR, taken from the Call's result type: `TypedItemsBlock` is
+/// `GcArray(Signed)`, `FloatItemsBlock` is `GcArray(Float)`, and
+/// `FixedObjectArray` is `GcArray(OBJECTPTR)`.
 fn newlist_typed_items_block_from_call(op: &SpaceOperation) -> Option<NewlistClearShape> {
     let OpKind::Call {
         result_ty: ValueType::Ref(Some(owner)),
-        target,
         ..
     } = &op.kind
     else {
         return None;
     };
-    let float = owner == LIST_FLOAT_ITEMS_ARRAY
-        || matches!(
-            target,
-            CallTarget::FunctionPath { segments, .. }
-                if segments.last().map(String::as_str) == Some("float_ll_newlist")
-        );
-    if owner != LIST_INT_ITEMS_ARRAY
-        && owner != LIST_FLOAT_ITEMS_ARRAY
+    let leaf = owner.rsplit("::").next().unwrap_or(owner.as_str());
+    if crate::front::mir::type_spelling_is_fixed_object_array(owner) {
+        return Some(NewlistClearShape::Fixed {
+            item_ty: ValueType::Ref(None),
+            array_type_id: Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
+            array: None,
+        });
+    }
+    let float = owner == LIST_FLOAT_ITEMS_ARRAY || leaf == "FloatItemsBlock";
+    if !float
+        && owner != LIST_INT_ITEMS_ARRAY
         && !crate::front::mir::type_spelling_is_typed_items_block(owner)
     {
         return None;
@@ -61550,8 +61543,8 @@ mod tests {
         assert_eq!(ops[0].result, Some(result));
     }
 
-    /// FloatListStrategy's `ll_newlist` specialization shares the physical
-    /// `TypedItemsBlock` owner; the callee is the Signed-vs-Float LIST.
+    /// FloatListStrategy's `ll_newlist` specialization returns
+    /// `FloatItemsBlock`; the result type names the Float ARRAY.
     #[test]
     fn handle_list_call_newlist_float_typed_items_block_from_result_ty() {
         let config = GraphTransformConfig::default();
@@ -61567,7 +61560,7 @@ mod tests {
                     "float_ll_newlist",
                 ]),
                 args: crate::model::call_args(std::iter::once(count.clone())),
-                result_ty: ValueType::Ref(Some("lltypesystem::rlist::TypedItemsBlock".into())),
+                result_ty: ValueType::Ref(Some("object_array::FloatItemsBlock".into())),
             },
         };
         let mut transformer = Transformer::new(&config);
@@ -61579,7 +61572,7 @@ mod tests {
                 &mut graph,
                 "newlist_float_typed_items_collapsed",
             )
-            .expect("float TypedItemsBlock result_ty must lower");
+            .expect("FloatItemsBlock result_ty must lower");
         let RewriteResult::Replace(ops) = rewrite else {
             panic!("expected Replace");
         };
