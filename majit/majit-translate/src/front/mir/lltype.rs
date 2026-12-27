@@ -9973,7 +9973,8 @@ pub(crate) fn is_str_family_class_root(root: &str) -> bool {
         || is_rust_heap_string_root(root)
         || root == "str"
         || is_os_path_family_root(root)
-        || is_os_path_family_root(&majit_ir::descr::canonical_struct_name(root))
+        || (matches!(root, "PathBuf" | "Path" | "OsString" | "OsStr")
+            && is_os_path_family_root(majit_ir::descr::canonical_struct_name_cow(root).as_ref()))
 }
 
 /// Class-root / TypeDecl spelling of std `Path` / `PathBuf` / `OsStr` /
@@ -9992,11 +9993,11 @@ pub(crate) fn is_str_family_class_root(root: &str) -> bool {
 /// that so `valuetype_to_someshell` of `Ref(Some("PathBuf"))` is
 /// `s_Str0`.
 pub(crate) fn is_os_path_family_root(root: &str) -> bool {
-    let leaf = root.rsplit("::").next().unwrap_or(root);
-    if !matches!(leaf, "PathBuf" | "Path" | "OsString" | "OsStr") {
-        return false;
-    }
-    if !root.contains("::") {
+    if !(root.ends_with("::PathBuf")
+        || root.ends_with("::Path")
+        || root.ends_with("::OsString")
+        || root.ends_with("::OsStr"))
+    {
         return false;
     }
     let stripped = root
@@ -10031,13 +10032,13 @@ pub(crate) fn is_cow_str_family_class_root(root: &str) -> bool {
 /// Inner `B` of a `Cow<B>` / `Cow<'a, B>` class-root spelling, or `None`
 /// when `root` is not a Cow leaf.
 pub(crate) fn cow_class_root_generic_inner(root: &str) -> Option<&str> {
-    let rest = if let Some(rest) = root.strip_prefix("Cow<") {
-        rest
+    let without_gt = root.strip_suffix('>')?;
+    if let Some(rest) = without_gt.strip_prefix("Cow<") {
+        Some(rest)
     } else {
-        let i = root.find("::Cow<")?;
-        &root[i + "::Cow<".len()..]
-    };
-    rest.strip_suffix('>')
+        let i = without_gt.find("::Cow<")?;
+        Some(&without_gt[i + "::Cow<".len()..])
+    }
 }
 
 fn cow_class_root_payload(root: &str) -> Option<&str> {
@@ -10586,6 +10587,20 @@ pub(crate) fn is_str_length_field_class_root(root: &str) -> bool {
 
 pub(crate) fn is_str_oopspec_class_root(root: &str) -> bool {
     STR_OOPSPEC_CLASS_ROOTS.contains(&root)
+}
+
+pub(crate) fn is_str_oopspec_class_root_or_canonical(root: &str) -> bool {
+    if is_str_oopspec_class_root(root) {
+        return true;
+    }
+    if root.contains("::") || root.contains('<') {
+        return false;
+    }
+    let maybe_leaf = STR_OOPSPEC_CLASS_ROOTS
+        .iter()
+        .any(|path| path.rsplit("::").next() == Some(root));
+    maybe_leaf
+        && is_str_oopspec_class_root(majit_ir::descr::canonical_struct_name_cow(root).as_ref())
 }
 
 /// Crate-root `class_identity_spelling` of `rustpython_wtf8::Wtf8`, plus

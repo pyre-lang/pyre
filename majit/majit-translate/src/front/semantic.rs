@@ -585,8 +585,8 @@ pub struct StructFieldRegistry {
     /// that fills `SemanticProgram.struct_ids` (`record_struct_id`).
     /// `Some` is one declaration; `None` is a spelling two ids share.
     /// Empty on a hand-built fixture that never published identities.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub class_identity: HashMap<String, Option<ClassIdentity>>,
+    #[serde(default, skip_serializing_if = "TrackedMap::is_empty")]
+    pub class_identity: TrackedMap<Option<ClassIdentity>>,
     /// Declaration identities for which Charon supplied an exact layout.
     /// Sorted once at harvest completion; representation selection uses
     /// binary search and never keys policy by a type name.
@@ -605,9 +605,10 @@ pub struct StructFieldRegistry {
     pub(crate) field_path_index: std::cell::RefCell<Option<FieldPathIndex>>,
     /// Intern keys of non-GC `GcArray` ITEM structs (`rordereddict.py`
     /// `DICTENTRY`). Derived from `fields` + `gc_struct_ids` +
-    /// `class_identity` the same way [`Self::field_path_index`] is
-    /// derived from `fields`. Rebuilt when the key-set fingerprint, the
-    /// declared-GC set length, or `class_identity.len()` changes.
+    /// Derived from `fields` + `gc_struct_ids` + `class_identity` the same way
+    /// [`Self::field_path_index`] is derived from `fields`. Rebuilt when the
+    /// key-set fingerprint, the declared-GC set length, or
+    /// `class_identity.generation()` changes.
     #[serde(skip)]
     pub(crate) gcarray_item_index: std::cell::RefCell<Option<GcArrayItemIndex>>,
     /// Owners that are lltype raw storage (`rffi.py` `CStruct` /
@@ -630,8 +631,17 @@ pub struct StructFieldRegistry {
     /// (`eval::FrameAnchor`). Bare leaves stay off the map: they collide
     /// across crates (`InternalBitFlags`). The value is that inner word;
     /// the wrapper is not a C struct.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(crate) transparent_scalar_kinds: HashMap<String, crate::model::ValueType>,
+    #[serde(default, skip_serializing_if = "TrackedMap::is_empty")]
+    pub(crate) transparent_scalar_kinds: TrackedMap<crate::model::ValueType>,
+    /// Leaf-bucketed index over `transparent_scalar_kinds`, invalidated
+    /// whenever `transparent_scalar_kinds.generation()` changes.
+    #[serde(skip)]
+    pub(crate) transparent_scalar_kinds_by_leaf: std::cell::RefCell<
+        Option<(
+            u64,
+            rustc_hash::FxHashMap<String, Vec<(String, crate::model::ValueType)>>,
+        )>,
+    >,
     /// Inner field-row layout of a by-value `#[repr(transparent)]` ADT
     /// (`transparent_nonzst_field`). Keyed like
     /// [`Self::transparent_scalar_kinds`]: full path and crate-stripped
@@ -639,19 +649,22 @@ pub struct StructFieldRegistry {
     /// this spelling before the nested inline Struct arm
     /// (`rordereddict.py` `get_ll_dict`; `lltype.py`
     /// `_interior_ptr._expose` of a Ptr field).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(crate) transparent_inners: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "TrackedMap::is_empty")]
+    pub(crate) transparent_inners: TrackedMap<String>,
     /// Leaf-bucketed index over `transparent_inners`, invalidated whenever
-    /// `note_transparent_inner` inserts or `transparent_inners.len()` changes.
+    /// `transparent_inners.generation()` changes.
     #[serde(skip)]
     pub(crate) transparent_inners_by_leaf:
-        std::cell::RefCell<Option<(usize, rustc_hash::FxHashMap<String, Vec<String>>)>>,
+        std::cell::RefCell<Option<(u64, rustc_hash::FxHashMap<String, Vec<(String, String)>>)>>,
     /// Crate roots of FunDecls that lowered a body and are not local
     /// alias roots. Intern and field lookup strip these prefixes
     /// (`bookkeeper.py` `getuniqueclassdef`). Owned by this harvested
     /// registry, not TLS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) foreign_body_roots: Vec<String>,
+    /// Derived O(1) lookup index for [`Self::owner_in_foreign_body_crate`].
+    #[serde(skip)]
+    pub(crate) foreign_body_owner_index: std::cell::RefCell<Option<ForeignBodyOwnerIndex>>,
     /// Harvested foreign FunDecls that lowered a body:
     /// `(crate_root, crate-stripped name_path)`. Lookup strips the crate
     /// prefix only for these callables (`bookkeeper.py` `Bookkeeper.getdesc`).
@@ -839,6 +852,104 @@ impl<'a> FieldRowsEntry<'a> {
     }
 }
 
+/// `HashMap<String, V>` paired with a monotonic mutation generation so
+/// derived leaf/alias caches invalidate on in-place replacements and
+/// same-length remove+insert sequences, not only on length changes.
+/// Reads deref to the inner map; mutating methods bump `generation`.
+/// Deliberately omits `DerefMut` so mutations cannot bypass tracking.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "HashMap<String, V>")]
+pub struct TrackedMap<V> {
+    map: HashMap<String, V>,
+    generation: u64,
+}
+
+impl<V> Default for TrackedMap<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl<V> From<HashMap<String, V>> for TrackedMap<V> {
+    fn from(map: HashMap<String, V>) -> Self {
+        Self { map, generation: 0 }
+    }
+}
+
+impl<V> From<TrackedMap<V>> for HashMap<String, V> {
+    fn from(tracked: TrackedMap<V>) -> Self {
+        tracked.map
+    }
+}
+
+impl<V: Serialize> Serialize for TrackedMap<V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
+}
+
+impl<V> std::ops::Deref for TrackedMap<V> {
+    type Target = HashMap<String, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<V> IntoIterator for TrackedMap<V> {
+    type Item = (String, V);
+    type IntoIter = std::collections::hash_map::IntoIter<String, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.into_iter()
+    }
+}
+
+impl<'a, V> IntoIterator for &'a TrackedMap<V> {
+    type Item = (&'a String, &'a V);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl<V> TrackedMap<V> {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn insert(&mut self, key: String, value: V) -> Option<V> {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.insert(key, value)
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key);
+        if removed.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub fn entry(&mut self, key: String) -> std::collections::hash_map::Entry<'_, String, V> {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.entry(key)
+    }
+
+    pub fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, String, V> {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.values_mut()
+    }
+}
+
 /// `get_ll_dict`'s `DICTENTRY` / `DICTENTRYARRAY` path, including the
 /// crate-stripped spelling that drops the leading crate segment.
 fn entry_family_path_spelling(path: &str) -> bool {
@@ -901,6 +1012,10 @@ impl StructFieldRegistry {
         &self,
         class_root: &str,
     ) -> Option<crate::model::ValueType> {
+        if self.transparent_scalar_kinds.is_empty() {
+            return None;
+        }
+        let generation = self.transparent_scalar_kinds.generation();
         let stripped = class_root
             .trim()
             .trim_start_matches("&mut ")
@@ -911,24 +1026,19 @@ impl StructFieldRegistry {
             .split_once('<')
             .map(|(bare, _)| bare)
             .unwrap_or(stripped);
-        if let Some(kind) = self
-            .transparent_scalar_kinds
-            .get(stripped)
-            .or_else(|| self.transparent_scalar_kinds.get(lookup))
-            .cloned()
+        let leaf = lookup.rsplit("::").next().unwrap_or(lookup);
+        let mut cache = self.transparent_scalar_kinds_by_leaf.borrow_mut();
+        if cache
+            .as_ref()
+            .is_none_or(|(cached_gen, _)| *cached_gen != generation)
         {
-            return Some(kind);
+            *cache = Some((
+                generation,
+                build_transparent_leaf_index(&self.transparent_scalar_kinds),
+            ));
         }
-        let canonical = majit_ir::descr::canonical_struct_name(lookup);
-        if canonical.as_str() != lookup
-            && let Some(kind) = self
-                .transparent_scalar_kinds
-                .get(canonical.as_str())
-                .cloned()
-        {
-            return Some(kind);
-        }
-        unique_path_suffix_value(&self.transparent_scalar_kinds, lookup)
+        let bucket = cache.as_ref()?.1.get(leaf)?;
+        lookup_transparent_in_bucket(bucket, stripped, lookup, leaf)
     }
 
     /// Inner field-row layout of a harvested by-value
@@ -940,6 +1050,10 @@ impl StructFieldRegistry {
     /// wrapper is that inner's lltype (`rordereddict.py` `get_ll_dict`;
     /// `lltype.py` `_interior_ptr._expose` of a Ptr field).
     pub(crate) fn transparent_inner_field(&self, class_root: &str) -> Option<String> {
+        if self.transparent_inners.is_empty() {
+            return None;
+        }
+        let generation = self.transparent_inners.generation();
         let stripped = class_root
             .trim()
             .trim_start_matches("&mut ")
@@ -950,60 +1064,19 @@ impl StructFieldRegistry {
             .split_once('<')
             .map(|(bare, _)| bare)
             .unwrap_or(stripped);
-        if let Some(inner) = self
-            .transparent_inners
-            .get(stripped)
-            .or_else(|| self.transparent_inners.get(lookup))
-            .cloned()
-        {
-            return Some(inner);
-        }
-        let canonical = majit_ir::descr::canonical_struct_name(lookup);
-        if canonical.as_str() != lookup
-            && let Some(inner) = self.transparent_inners.get(canonical.as_str()).cloned()
-        {
-            return Some(inner);
-        }
         let leaf = lookup.rsplit("::").next().unwrap_or(lookup);
-        let len = self.transparent_inners.len();
-        if len == 0 {
-            return None;
-        }
         let mut cache = self.transparent_inners_by_leaf.borrow_mut();
         if cache
             .as_ref()
-            .is_none_or(|(cached_len, _)| *cached_len != len)
+            .is_none_or(|(cached_gen, _)| *cached_gen != generation)
         {
-            let mut by_leaf: rustc_hash::FxHashMap<String, Vec<String>> =
-                rustc_hash::FxHashMap::default();
-            for key in self.transparent_inners.keys() {
-                let key_leaf = key.rsplit("::").next().unwrap_or(key);
-                by_leaf
-                    .entry(key_leaf.to_string())
-                    .or_default()
-                    .push(key.clone());
-            }
-            *cache = Some((len, by_leaf));
+            *cache = Some((
+                generation,
+                build_transparent_leaf_index(&self.transparent_inners),
+            ));
         }
         let bucket = cache.as_ref()?.1.get(leaf)?;
-        let matches_bare_leaf = !lookup.contains("::");
-        let mut found: Option<&String> = None;
-        for key in bucket {
-            let matches_lookup = key == lookup || is_path_suffix(key, lookup);
-            let matches_leaf = matches_bare_leaf && is_path_suffix(key, leaf);
-            if !matches_lookup && !matches_leaf {
-                continue;
-            }
-            let Some(value) = self.transparent_inners.get(key) else {
-                continue;
-            };
-            match found {
-                None => found = Some(value),
-                Some(prev) if prev != value => return None,
-                Some(_) => {}
-            }
-        }
-        found.cloned()
+        lookup_transparent_in_bucket(bucket, stripped, lookup, leaf)
     }
 
     /// Record the unique non-ZST field layout of a
@@ -1272,12 +1345,15 @@ impl StructFieldRegistry {
     /// Instantiation suffix is a class-root paint, not a TypeDecl.
     /// `Request<Utf8Drive>` shares the `Request` harvest key.
     fn owner_set_contains(set: &std::collections::HashSet<String>, root: &str) -> bool {
+        if set.is_empty() {
+            return false;
+        }
         fn hit(set: &std::collections::HashSet<String>, key: &str) -> bool {
             if set.contains(key) {
                 return true;
             }
-            let canonical = majit_ir::descr::canonical_struct_name(key);
-            canonical != key && set.contains(&canonical)
+            let canonical = majit_ir::descr::canonical_struct_name_cow(key);
+            canonical.as_ref() != key && set.contains(canonical.as_ref())
         }
         if hit(set, root) {
             return true;
@@ -1324,14 +1400,14 @@ impl StructFieldRegistry {
             return Some(owner.to_string());
         }
         let receiver_leaf = owner.rsplit("::").next().unwrap_or(owner);
-        let canonical = majit_ir::descr::canonical_struct_name(receiver_leaf);
-        if canonical != receiver_leaf
+        let canonical = majit_ir::descr::canonical_struct_name_cow(receiver_leaf);
+        if canonical.as_ref() != receiver_leaf
             && self
                 .fields
-                .get(&canonical)
+                .get(canonical.as_ref())
                 .is_some_and(|rows| is_disc(rows))
         {
-            return Some(canonical);
+            return Some(canonical.into_owned());
         }
         let key = self.unique_suffix_owner_key(owner)?.to_string();
         self.fields
@@ -1347,18 +1423,19 @@ impl StructFieldRegistry {
         if !self.is_enum_base(owner) {
             return false;
         }
-        let canonical_owner = majit_ir::descr::canonical_struct_name(owner);
+        let canonical_owner = majit_ir::descr::canonical_struct_name_cow(owner);
         let parent_leaf = canonical_owner
             .rsplit("::")
             .next()
-            .unwrap_or(canonical_owner.as_str());
+            .unwrap_or(canonical_owner.as_ref());
         self.ensure_field_path_index();
         let index = self.field_path_index.borrow();
         let index = index.as_ref().expect("path index built");
         index.by_parent_last.get(parent_leaf).is_some_and(|bucket| {
             bucket.iter().any(|key| {
                 key.rsplit_once("::").is_some_and(|(parent, _variant)| {
-                    majit_ir::descr::canonical_struct_name(parent) == canonical_owner
+                    majit_ir::descr::canonical_struct_name_cow(parent).as_ref()
+                        == canonical_owner.as_ref()
                         && self
                             .fields
                             .get(&**key)
@@ -1387,11 +1464,11 @@ impl StructFieldRegistry {
         if !self.is_enum_base(owner) {
             return None;
         }
-        let canonical_owner = majit_ir::descr::canonical_struct_name(owner);
+        let canonical_owner = majit_ir::descr::canonical_struct_name_cow(owner);
         let parent_leaf = canonical_owner
             .rsplit("::")
             .next()
-            .unwrap_or(canonical_owner.as_str());
+            .unwrap_or(canonical_owner.as_ref());
         self.ensure_field_path_index();
         let index = self.field_path_index.borrow();
         let index = index.as_ref().expect("path index built");
@@ -1400,7 +1477,9 @@ impl StructFieldRegistry {
             let Some((parent, _variant)) = key.rsplit_once("::") else {
                 continue;
             };
-            if majit_ir::descr::canonical_struct_name(parent) != canonical_owner {
+            if majit_ir::descr::canonical_struct_name_cow(parent).as_ref()
+                != canonical_owner.as_ref()
+            {
                 continue;
             }
             if let Some(ty) = self.fields.get(&**key).and_then(|rows| {
@@ -1427,6 +1506,7 @@ impl StructFieldRegistry {
     pub(crate) fn invalidate_field_path_index(&self) {
         self.field_path_index.borrow_mut().take();
         self.gcarray_item_index.borrow_mut().take();
+        self.foreign_body_owner_index.borrow_mut().take();
     }
 
     /// Remove one registered key and drop the suffix buckets.
@@ -1457,14 +1537,14 @@ impl StructFieldRegistry {
         // miss on the exact owner falls through canonical-leaf lookup
         // before the suffix-match shim below.
         let receiver_leaf = owner.rsplit("::").next().unwrap_or(owner);
-        let canonical = majit_ir::descr::canonical_struct_name(receiver_leaf);
-        if canonical != receiver_leaf
+        let canonical = majit_ir::descr::canonical_struct_name_cow(receiver_leaf);
+        if canonical.as_ref() != receiver_leaf
             // A qualified miss must not bind a different module's class
             // merely because its leaf has a registered canonical origin.
             && (!owner.contains("::")
-                || is_path_suffix(owner, &canonical)
-                || is_path_suffix(&canonical, owner))
-            && let Some(fields) = self.fields.get(&canonical)
+                || is_path_suffix(owner, canonical.as_ref())
+                || is_path_suffix(canonical.as_ref(), owner))
+            && let Some(fields) = self.fields.get(canonical.as_ref())
         {
             return Some(fields.as_slice());
         }
@@ -1479,9 +1559,9 @@ impl StructFieldRegistry {
             return Some(owner.to_string());
         }
         let receiver_leaf = owner.rsplit("::").next().unwrap_or(owner);
-        let canonical = majit_ir::descr::canonical_struct_name(receiver_leaf);
-        if canonical != receiver_leaf && self.fields.contains_key(&canonical) {
-            return Some(canonical);
+        let canonical = majit_ir::descr::canonical_struct_name_cow(receiver_leaf);
+        if canonical.as_ref() != receiver_leaf && self.fields.contains_key(canonical.as_ref()) {
+            return Some(canonical.into_owned());
         }
         self.unique_suffix_owner_key(owner).map(str::to_string)
     }
@@ -1578,6 +1658,7 @@ impl StructFieldRegistry {
         }
         if !self.foreign_body_roots.iter().any(|r| r == root) {
             self.foreign_body_roots.push(root.to_string());
+            self.foreign_body_owner_index.borrow_mut().take();
         }
     }
 
@@ -1619,41 +1700,35 @@ impl StructFieldRegistry {
             return true;
         }
         let leaf = stripped.rsplit("::").next().unwrap_or(stripped.as_ref());
-        if leaf == crate_root {
-            self.ensure_field_path_index();
-            let index = self.field_path_index.borrow();
-            let Some(index) = index.as_ref() else {
-                return false;
-            };
-            let Some(bucket) = index.by_last.get(leaf) else {
-                return false;
-            };
-            return bucket.iter().any(|key| {
-                let crate_root = key.split("::").next().unwrap_or(&**key);
-                self.foreign_body_roots.iter().any(|r| r == crate_root)
-            });
-        }
-        let tail = crate_relative_struct_path(stripped.as_ref(), &self.foreign_body_roots);
-        self.ensure_field_path_index();
-        let index = self.field_path_index.borrow();
+        self.ensure_foreign_body_owner_index();
+        let index = self.foreign_body_owner_index.borrow();
         let Some(index) = index.as_ref() else {
             return false;
         };
-        let Some(bucket) = index.by_stripped_last.get(leaf) else {
-            return false;
-        };
-        bucket.iter().any(|k| {
-            if !k.starts_with('<') {
-                let root = k.split("::").next().unwrap_or(&**k);
-                if !self.foreign_body_roots.iter().any(|r| r == root) {
-                    return false;
-                }
-            }
-            let ks = majit_ir::descr::strip_generic_args(&**k);
-            let root = ks.split("::").next().unwrap_or(ks.as_ref());
-            self.foreign_body_roots.iter().any(|r| r == root)
-                && crate_relative_struct_path(ks.as_ref(), &self.foreign_body_roots) == tail
-        })
+        if leaf == crate_root {
+            return index.foreign_raw_leaves.contains(leaf);
+        }
+        let tail = crate_relative_struct_path(stripped.as_ref(), &self.foreign_body_roots);
+        index.foreign_relative_tails.contains(tail)
+    }
+
+    fn ensure_foreign_body_owner_index(&self) {
+        let len = self.fields.len();
+        let key_fp = self.fields.key_fp();
+        if self
+            .foreign_body_owner_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|index| {
+                index.fields_len == len
+                    && index.fields_key_fp == key_fp
+                    && index.foreign_roots == self.foreign_body_roots
+            })
+        {
+            return;
+        }
+        let built = ForeignBodyOwnerIndex::build(&self.fields, &self.foreign_body_roots);
+        *self.foreign_body_owner_index.borrow_mut() = Some(built);
     }
 
     /// Registry key that is a strict path-prefix of `owner` (crate-prefixed
@@ -1713,10 +1788,10 @@ impl StructFieldRegistry {
                         continue;
                     }
                     if owner.contains("::") && !key.contains("::") {
-                        let canonical = majit_ir::descr::canonical_struct_name(key);
+                        let canonical = majit_ir::descr::canonical_struct_name_cow(key);
                         if !canonical.contains("::")
-                            || !(is_path_suffix(owner, &canonical)
-                                || is_path_suffix(&canonical, owner))
+                            || !(is_path_suffix(owner, canonical.as_ref())
+                                || is_path_suffix(canonical.as_ref(), owner))
                         {
                             continue;
                         }
@@ -1776,11 +1851,53 @@ pub(crate) struct GcArrayItemIndex {
     pub(crate) len: usize,
     pub(crate) key_fp: u64,
     pub(crate) gc_len: usize,
-    pub(crate) identity_len: usize,
-    pub(crate) keys: HashSet<String>,
+    pub(crate) identity_gen: u64,
+    pub(crate) keys: rustc_hash::FxHashSet<String>,
+    pub(crate) candidate_leaves: rustc_hash::FxHashSet<String>,
 }
 
-/// Each key is allocated once and shared by the three bucket maps.
+/// Precomputed lookup sets for [`StructFieldRegistry::owner_in_foreign_body_crate`].
+#[derive(Clone, Debug)]
+pub(crate) struct ForeignBodyOwnerIndex {
+    fields_len: usize,
+    fields_key_fp: u64,
+    foreign_roots: Vec<String>,
+    foreign_raw_leaves: rustc_hash::FxHashSet<String>,
+    foreign_relative_tails: rustc_hash::FxHashSet<String>,
+}
+
+impl ForeignBodyOwnerIndex {
+    fn build(fields: &FieldRows, foreign_roots: &[String]) -> Self {
+        let mut foreign_raw_leaves = rustc_hash::FxHashSet::default();
+        let mut foreign_relative_tails = rustc_hash::FxHashSet::default();
+        for key in fields.keys() {
+            let raw_root = key.split("::").next().unwrap_or(key.as_str());
+            let raw_is_foreign = foreign_roots.iter().any(|r| r == raw_root);
+            if raw_is_foreign {
+                let raw_leaf = key.rsplit("::").next().unwrap_or(key.as_str());
+                foreign_raw_leaves.insert(raw_leaf.to_string());
+            }
+            if !key.starts_with('<') && !raw_is_foreign {
+                continue;
+            }
+            let ks = majit_ir::descr::strip_generic_args(key);
+            let ks_root = ks.split("::").next().unwrap_or(ks.as_ref());
+            if foreign_roots.iter().any(|r| r == ks_root) {
+                let rel = crate_relative_struct_path(ks.as_ref(), foreign_roots);
+                foreign_relative_tails.insert(rel.to_string());
+            }
+        }
+        Self {
+            fields_len: fields.len(),
+            fields_key_fp: fields.key_fp(),
+            foreign_roots: foreign_roots.to_vec(),
+            foreign_raw_leaves,
+            foreign_relative_tails,
+        }
+    }
+}
+
+/// Each key is allocated once and shared by the two bucket maps.
 #[derive(Clone, Debug)]
 pub(crate) struct FieldPathIndex {
     len: usize,
@@ -1790,8 +1907,6 @@ pub(crate) struct FieldPathIndex {
     by_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>>,
     /// Last segment of the parent path → keys with that parent leaf.
     by_parent_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>>,
-    /// Last `::` segment of [`majit_ir::descr::strip_generic_args`] of the key → keys.
-    by_stripped_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>>,
 }
 
 impl FieldPathIndex {
@@ -1799,8 +1914,6 @@ impl FieldPathIndex {
         let mut by_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>> =
             rustc_hash::FxHashMap::default();
         let mut by_parent_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>> =
-            rustc_hash::FxHashMap::default();
-        let mut by_stripped_last: rustc_hash::FxHashMap<String, Vec<std::sync::Arc<str>>> =
             rustc_hash::FxHashMap::default();
         for key in fields.keys() {
             let shared: std::sync::Arc<str> = std::sync::Arc::from(key.as_str());
@@ -1816,19 +1929,12 @@ impl FieldPathIndex {
                     .or_default()
                     .push(shared.clone());
             }
-            let stripped = majit_ir::descr::strip_generic_args(key);
-            let stripped_leaf = stripped.rsplit("::").next().unwrap_or(stripped.as_ref());
-            by_stripped_last
-                .entry(stripped_leaf.to_string())
-                .or_default()
-                .push(shared.clone());
         }
         Self {
             len: fields.len(),
             key_fp,
             by_last,
             by_parent_last,
-            by_stripped_last,
         }
     }
 }
@@ -1841,26 +1947,64 @@ pub(crate) fn is_path_suffix(longer: &str, shorter: &str) -> bool {
     longer[..prefix_len].ends_with("::")
 }
 
-/// Kind of `lookup` when every harvested transparent-scalar key whose
-/// leaf matches agrees. Two crates' `InternalBitFlags` disagree and
-/// stay `None`; `FrameAnchor` / `&FrameAnchor` share one unsigned word.
-fn unique_path_suffix_value<T: Clone + PartialEq>(
-    values: &HashMap<String, T>,
-    lookup: &str,
-) -> Option<T> {
-    let leaf = lookup.rsplit("::").next().unwrap_or(lookup);
-    let mut found: Option<&T> = None;
-    for (key, value) in values {
-        if !key.ends_with(leaf) {
-            continue;
+fn build_transparent_leaf_index<T: Clone>(
+    map: &HashMap<String, T>,
+) -> rustc_hash::FxHashMap<String, Vec<(String, T)>> {
+    let mut by_leaf: rustc_hash::FxHashMap<String, Vec<(String, T)>> =
+        rustc_hash::FxHashMap::default();
+    for (key, value) in map {
+        let raw_leaf = key.rsplit("::").next().unwrap_or(key.as_str());
+        by_leaf
+            .entry(raw_leaf.to_string())
+            .or_default()
+            .push((key.clone(), value.clone()));
+        if key.contains('<') {
+            let bare = majit_ir::descr::strip_instantiation_suffix(key);
+            let bare_leaf = bare.rsplit("::").next().unwrap_or(bare);
+            if bare_leaf != raw_leaf {
+                by_leaf
+                    .entry(bare_leaf.to_string())
+                    .or_default()
+                    .push((key.clone(), value.clone()));
+            }
         }
-        let key_leaf = key.rsplit("::").next().unwrap_or(key);
+    }
+    by_leaf
+}
+
+/// Exact, canonical, or unique path-suffix lookup within a single leaf bucket
+/// of a `#[repr(transparent)]` registry table. Two crates' `InternalBitFlags`
+/// disagree and stay `None`; `FrameAnchor` / `&FrameAnchor` agree on one value.
+fn lookup_transparent_in_bucket<T: Clone + PartialEq>(
+    bucket: &[(String, T)],
+    stripped: &str,
+    lookup: &str,
+    leaf: &str,
+) -> Option<T> {
+    if let Some((_, value)) = bucket.iter().find(|(key, _)| key == stripped) {
+        return Some(value.clone());
+    }
+    if lookup != stripped
+        && let Some((_, value)) = bucket.iter().find(|(key, _)| key == lookup)
+    {
+        return Some(value.clone());
+    }
+    let canonical = majit_ir::descr::canonical_struct_name_cow(lookup);
+    if canonical.as_ref() != lookup
+        && let Some((_, value)) = bucket.iter().find(|(key, _)| key == canonical.as_ref())
+    {
+        return Some(value.clone());
+    }
+    let matches_bare_leaf = !lookup.contains("::");
+    let mut found: Option<&T> = None;
+    for (key, value) in bucket {
+        let key_leaf = key.rsplit("::").next().unwrap_or(key.as_str());
         if key_leaf != leaf {
             continue;
         }
         let matches_lookup = key == lookup || is_path_suffix(key, lookup);
-        let matches_bare_leaf = !lookup.contains("::") && is_path_suffix(key, leaf);
-        if !matches_lookup && !matches_bare_leaf {
+        let matches_leaf = matches_bare_leaf && is_path_suffix(key, leaf);
+        if !matches_lookup && !matches_leaf {
             continue;
         }
         match found {
@@ -2359,6 +2503,89 @@ mod tests {
         assert!(reg.owner_in_foreign_body_crate("foreign_crate::sub::Widget"));
         assert!(reg.owner_in_foreign_body_crate("sub::Widget"));
         assert!(!reg.owner_in_foreign_body_crate("sub::LocalOnly"));
+
+        // Index invalidates when foreign_body_roots or fields changes after a warm lookup.
+        assert!(!reg.owner_in_foreign_body_crate("sub::AddedLater"));
+        reg.fields.insert(
+            "foreign_crate::sub::AddedLater<u8>".to_string(),
+            vec![("z".to_string(), "u8".to_string())],
+        );
+        assert!(reg.owner_in_foreign_body_crate("sub::AddedLater"));
+        reg.note_foreign_body_crate_root("local_crate");
+        assert!(reg.owner_in_foreign_body_crate("sub::LocalOnly"));
+    }
+
+    #[test]
+    fn transparent_lookup_handles_generic_keys_and_misses() {
+        let mut reg = StructFieldRegistry::default();
+        assert_eq!(reg.transparent_inner_field("Missing"), None);
+        assert_eq!(reg.transparent_scalar_kind("Missing"), None);
+        reg.note_transparent_inner("mod_a::GenWrap<i64>".to_string(), "*mut u8".to_string());
+        reg.transparent_scalar_kinds.insert(
+            "mod_a::ScalarGen<i64>".to_string(),
+            crate::model::ValueType::Unsigned,
+        );
+        assert_eq!(
+            reg.transparent_inner_field("mod_a::GenWrap<i64>")
+                .as_deref(),
+            Some("*mut u8")
+        );
+        assert_eq!(
+            reg.transparent_scalar_kind("mod_a::ScalarGen<i64>"),
+            Some(crate::model::ValueType::Unsigned)
+        );
+        assert_eq!(reg.transparent_inner_field("mod_a::Unrelated"), None);
+        assert_eq!(reg.transparent_scalar_kind("mod_a::Unrelated"), None);
+    }
+
+    #[test]
+    fn transparent_lookup_invalidates_on_same_len_mutations() {
+        let mut reg = StructFieldRegistry::default();
+        // Scalar: in-place replacement (same len).
+        reg.transparent_scalar_kinds
+            .insert("m::Word".to_string(), crate::model::ValueType::Unsigned);
+        assert_eq!(
+            reg.transparent_scalar_kind("m::Word"),
+            Some(crate::model::ValueType::Unsigned)
+        );
+        reg.transparent_scalar_kinds
+            .insert("m::Word".to_string(), crate::model::ValueType::Int);
+        assert_eq!(
+            reg.transparent_scalar_kind("m::Word"),
+            Some(crate::model::ValueType::Int)
+        );
+        // Scalar: remove + insert restoring len.
+        reg.transparent_scalar_kinds.remove("m::Word");
+        reg.transparent_scalar_kinds
+            .insert("m::Other".to_string(), crate::model::ValueType::Unsigned);
+        assert_eq!(reg.transparent_scalar_kind("m::Word"), None);
+        assert_eq!(
+            reg.transparent_scalar_kind("m::Other"),
+            Some(crate::model::ValueType::Unsigned)
+        );
+
+        // Inner: in-place replacement (same len).
+        reg.transparent_inners
+            .insert("m::Wrap".to_string(), "*mut u8".to_string());
+        assert_eq!(
+            reg.transparent_inner_field("m::Wrap").as_deref(),
+            Some("*mut u8")
+        );
+        reg.transparent_inners
+            .insert("m::Wrap".to_string(), "i64".to_string());
+        assert_eq!(
+            reg.transparent_inner_field("m::Wrap").as_deref(),
+            Some("i64")
+        );
+        // Inner: remove + insert restoring len.
+        reg.transparent_inners.remove("m::Wrap");
+        reg.transparent_inners
+            .insert("m::OtherWrap".to_string(), "*mut u8".to_string());
+        assert_eq!(reg.transparent_inner_field("m::Wrap"), None);
+        assert_eq!(
+            reg.transparent_inner_field("m::OtherWrap").as_deref(),
+            Some("*mut u8")
+        );
     }
 
     /// `remove` then `insert` of a different key restores `len`. The suffix

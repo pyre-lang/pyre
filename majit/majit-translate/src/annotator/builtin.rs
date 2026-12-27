@@ -153,12 +153,13 @@ pub(crate) fn arg_at<'a>(
 /// Process-wide `BUILTIN_ANALYZERS` table, lazily populated on first
 /// access by [`register_builtins`]. Mirrors upstream's module-level
 /// `BUILTIN_ANALYZERS = {}` dict (bookkeeper.py).
-static BUILTIN_ANALYZERS: OnceLock<HashMap<String, BuiltinAnalyzer>> = OnceLock::new();
+static BUILTIN_ANALYZERS: OnceLock<rustc_hash::FxHashMap<String, BuiltinAnalyzer>> =
+    OnceLock::new();
 
 /// Lazy accessor for the analyser table. Calls [`register_builtins`]
 /// the first time it is hit.
-fn analyzers() -> &'static HashMap<String, BuiltinAnalyzer> {
-    BUILTIN_ANALYZERS.get_or_init(register_builtins)
+fn analyzers() -> &'static rustc_hash::FxHashMap<String, BuiltinAnalyzer> {
+    BUILTIN_ANALYZERS.get_or_init(|| register_builtins().into_iter().collect())
 }
 
 /// `True` iff the given qualname has a registered analyser.

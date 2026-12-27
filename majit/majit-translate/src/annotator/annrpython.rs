@@ -472,14 +472,14 @@ pub(crate) struct AddedBlocksGuard<'a> {
     saved_listitem_journal: Option<Option<ListItemJournal>>,
     saved_class_attr_journal: Option<Option<ClassAttrJournal>>,
     saved_immutable_cache_journal: Option<Option<Vec<ImmutableCacheKey>>>,
-    annotated_at_entry: std::collections::HashSet<BlockKey>,
-    /// `links_followed` at scope entry. `flowin` records a link only
-    /// after the block's ops bind (`annrpython.py` `flowin`: a
-    /// `BlockedInference` on `simple_call` returns before
-    /// `follow_link`). A failed subject's reflow can follow the link
-    /// and then restore the unbound `simple_call` result; without
-    /// restoring this map, Phase B `bindingrepr`s that result.
-    links_followed_at_entry: IndexMap<LinkKey, LinkRef>,
+    annotated_at_entry: rustc_hash::FxHashSet<BlockKey>,
+    /// Length of the append-only `links_followed` `IndexMap` at scope entry.
+    /// `flowin` records a link only after the block's ops bind
+    /// (`annrpython.py` `flowin`: a `BlockedInference` on `simple_call`
+    /// returns before `follow_link`). A failed subject's reflow can follow
+    /// the link and then restore the unbound `simple_call` result; without
+    /// truncating back to this length, Phase B `bindingrepr`s that result.
+    links_followed_len_at_entry: usize,
     committed: std::cell::Cell<bool>,
     /// Session `genpendingblocks` parked by [`RPythonAnnotator::enter_subject_scope`].
     /// `None` for [`RPythonAnnotator::enter_added_blocks_scope`].
@@ -579,8 +579,9 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             // have recorded the link, then the snapshot below puts the
             // result annotation back to unbound. Drop the link record
             // with the annotation or `specialize_block` bindingreprs it.
-            *self.ann.links_followed.borrow_mut() =
-                std::mem::take(&mut self.links_followed_at_entry);
+            if let Ok(mut links_followed) = self.ann.links_followed.try_borrow_mut() {
+                links_followed.truncate(self.links_followed_len_at_entry);
+            }
             // Restore only previously-seen blocks that this subject actually
             // touched. `snapshot_block_if_tracking` records the cells before
             // mergeinputargs/reflow mutates them.
@@ -631,23 +632,30 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     // `specialize_block` later validates against those
                     // annotations). `unpoison_failed_subject_callees`
                     // is the single unfix.
-                    let still_fixed: std::collections::HashSet<BlockKey> =
+                    let still_fixed: rustc_hash::FxHashSet<BlockKey> =
                         match self.ann.fixed_graphs.try_borrow() {
                             Ok(fixed) => annotated
                                 .iter()
                                 .filter_map(|(k, g)| {
+                                    if self.annotated_at_entry.contains(k) {
+                                        return None;
+                                    }
                                     g.as_ref().and_then(|gr| {
                                         fixed.contains_key(&GraphKey::of(gr)).then(|| k.clone())
                                     })
                                 })
                                 .collect(),
-                            Err(_) => annotated.keys().cloned().collect(),
+                            Err(_) => annotated
+                                .keys()
+                                .filter(|k| !self.annotated_at_entry.contains(*k))
+                                .cloned()
+                                .collect(),
                         };
                     all_blocks.retain(|k, block| {
                         if self.annotated_at_entry.contains(k) || !annotated.contains_key(k) {
                             return true;
                         }
-                        if still_fixed.contains(k) {
+                        if !still_fixed.is_empty() && still_fixed.contains(k) {
                             return true;
                         }
                         clear_block_bindings(block);
@@ -656,10 +664,11 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     blocked_blocks.retain(|k, _| {
                         self.annotated_at_entry.contains(k)
                             || !annotated.contains_key(k)
-                            || still_fixed.contains(k)
+                            || (!still_fixed.is_empty() && still_fixed.contains(k))
                     });
                     annotated.retain(|k, _| {
-                        self.annotated_at_entry.contains(k) || still_fixed.contains(k)
+                        self.annotated_at_entry.contains(k)
+                            || (!still_fixed.is_empty() && still_fixed.contains(k))
                     });
                     // Subject scopes restore the parked queue exactly
                     // below; this retain is only for helper scopes.
@@ -1236,8 +1245,8 @@ impl RPythonAnnotator {
             saved_listitem_journal: Some(saved_listitem_journal),
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
-            annotated_at_entry: std::collections::HashSet::new(),
-            links_followed_at_entry: self.links_followed.borrow().clone(),
+            annotated_at_entry: rustc_hash::FxHashSet::default(),
+            links_followed_len_at_entry: 0,
             committed: std::cell::Cell::new(true),
             parked_pending: None,
             parked_emulated_pbc_calls: None,
@@ -1852,9 +1861,16 @@ impl RPythonAnnotator {
             .immutable_cache_journal
             .borrow_mut()
             .replace(Vec::new());
-        let annotated_at_entry: std::collections::HashSet<BlockKey> =
-            self.annotated.borrow().keys().cloned().collect();
-        let links_followed_at_entry = self.links_followed.borrow().clone();
+        let annotated_at_entry: rustc_hash::FxHashSet<BlockKey> = {
+            let annotated = self.annotated.borrow();
+            let mut set = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                annotated.len(),
+                Default::default(),
+            );
+            set.extend(annotated.keys().cloned());
+            set
+        };
+        let links_followed_len_at_entry = self.links_followed.borrow().len();
         AddedBlocksGuard {
             ann: self,
             saved: Some(saved),
@@ -1863,7 +1879,7 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry,
-            links_followed_at_entry,
+            links_followed_len_at_entry,
             committed: std::cell::Cell::new(false),
             parked_pending: None,
             parked_emulated_pbc_calls: None,
@@ -4831,6 +4847,55 @@ mod tests {
                 .contains_key(&LinkKey::of(&link)),
             "uncommitted reflow must not leave links_followed set"
         );
+    }
+
+    #[test]
+    fn nested_added_blocks_guard_truncates_links_followed_on_rollback_and_commit() {
+        use super::super::super::flowspace::model::{Block, Link};
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph = mk_graph("nested_links_followed", 1);
+        let source = graph.borrow().startblock.clone();
+        {
+            let mut src = source.borrow_mut();
+            if let Hlvalue::Variable(v) = &mut src.inputargs[0] {
+                ann.setbinding(v, SomeValue::Integer(SomeInteger::default()));
+            }
+        }
+        let a0 = source.borrow().inputargs[0].clone();
+        let mk_link = |name| {
+            let target = Block::shared(vec![Hlvalue::Variable(Variable::named(name))]);
+            Rc::new(RefCell::new(Link::new(
+                vec![a0.clone()],
+                Some(target),
+                None,
+            )))
+        };
+        let l0 = mk_link("u0");
+        let l1 = mk_link("u1");
+        let l2 = mk_link("u2");
+        ann.follow_link(&graph, &l0, &HashMap::new());
+        let outer = ann.enter_added_blocks_scope();
+        ann.follow_link(&graph, &l1, &HashMap::new());
+        {
+            let inner = ann.enter_added_blocks_scope();
+            ann.follow_link(&graph, &l2, &HashMap::new());
+            assert_eq!(ann.links_followed.borrow().len(), 3);
+            drop(inner);
+        }
+        assert!(ann.links_followed.borrow().contains_key(&LinkKey::of(&l0)));
+        assert!(ann.links_followed.borrow().contains_key(&LinkKey::of(&l1)));
+        assert!(!ann.links_followed.borrow().contains_key(&LinkKey::of(&l2)));
+        {
+            let inner = ann.enter_added_blocks_scope();
+            ann.follow_link(&graph, &l2, &HashMap::new());
+            inner.commit();
+        }
+        assert_eq!(ann.links_followed.borrow().len(), 3);
+        drop(outer);
+        assert_eq!(ann.links_followed.borrow().len(), 1);
+        assert!(ann.links_followed.borrow().contains_key(&LinkKey::of(&l0)));
+        assert!(!ann.links_followed.borrow().contains_key(&LinkKey::of(&l1)));
+        assert!(!ann.links_followed.borrow().contains_key(&LinkKey::of(&l2)));
     }
 
     #[test]

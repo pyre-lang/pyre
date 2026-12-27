@@ -2041,20 +2041,16 @@ pub(crate) fn is_string_field_spelling(spelling: &str) -> bool {
         return true;
     }
     let root = string_field_class_root(spelling);
-    string_field_root_is_strptr(root)
+    root != spelling && string_field_root_is_strptr(root)
 }
 
 fn string_field_root_is_strptr(root: &str) -> bool {
     if is_string_field_leaf_name(root) {
         return true;
     }
-    let resolved = majit_ir::descr::canonical_struct_name(root);
     crate::front::mir::is_str_family_class_root(root)
-        || crate::front::mir::is_str_family_class_root(&resolved)
         || crate::front::mir::is_rstr_str_layout_declaration(root)
-        || crate::front::mir::is_rstr_str_layout_declaration(&resolved)
         || crate::front::mir::is_cow_str_family_class_root(root)
-        || crate::front::mir::is_cow_str_family_class_root(&resolved)
 }
 
 fn is_string_field_leaf_name(spelling: &str) -> bool {
@@ -3686,17 +3682,19 @@ impl Bookkeeper {
         if crate::profilefunc_family::spelling_is_profilefunc(spelling) {
             return true;
         }
-        let inner = strip_generic_leaf(spelling.trim(), "Option")
+        let spellings = self.profilefunc_spellings.borrow();
+        if spellings.is_empty() {
+            return false;
+        }
+        let trimmed = spelling.trim();
+        let inner = strip_generic_leaf(trimmed, "Option")
             .map(str::trim)
-            .unwrap_or(spelling.trim());
-        self.profilefunc_spellings.borrow().iter().any(|known| {
+            .unwrap_or(trimmed);
+        spellings.iter().any(|known| {
             let known_inner = strip_generic_leaf(known.trim(), "Option")
                 .map(str::trim)
                 .unwrap_or(known.trim());
-            known == spelling
-                || known == inner
-                || known_inner == inner
-                || known_inner == spelling.trim()
+            known == spelling || known == inner || known_inner == inner || known_inner == trimmed
         })
     }
 
@@ -10194,28 +10192,28 @@ fn unique_path_suffix_identity(
     reg: &crate::front::StructFieldRegistry,
     lookup: &str,
 ) -> Option<String> {
-    let suffix = format!("::{lookup}");
     let leaf = lookup.rsplit("::").next().unwrap_or(lookup);
     // A key ending in `::{lookup}` shares `lookup`'s last `::` segment.
     reg.with_keys_by_last_segment(leaf, |keys| {
-        let mut distinct: HashSet<String> = HashSet::new();
-        let mut only: Option<String> = None;
+        if keys.is_empty() {
+            return None;
+        }
+        let mut only: Option<&str> = None;
         for key in keys {
-            if !key.ends_with(&suffix) {
+            if !crate::front::semantic::is_path_suffix(key, lookup) {
                 continue;
             }
             let mapped = match reg.class_identity.get(&**key) {
-                Some(Some(ci)) => ci.spelling.clone(),
-                _ => key.to_string(),
+                Some(Some(ci)) => ci.spelling.as_str(),
+                _ => &**key,
             };
-            if distinct.insert(mapped.clone()) {
-                if only.is_some() {
-                    return None;
-                }
-                only = Some(mapped);
+            match only {
+                None => only = Some(mapped),
+                Some(prev) if prev == mapped => {}
+                Some(_) => return None,
             }
         }
-        only.filter(|_| distinct.len() == 1)
+        only.map(str::to_string)
     })
 }
 
@@ -10301,14 +10299,8 @@ pub(crate) fn gcref_ptr_annotation() -> super::model::SomeValue {
 /// and `jtransform.py Transformer._handle_stroruni_call` reject the
 /// receiver (`SoU.TO` must be `rstr.STR` or `UNICODE`).
 pub(crate) fn struct_root_is_string_family(root: &str) -> bool {
-    if is_string_field_spelling(root) {
-        return true;
-    }
-    if crate::front::mir::is_str_oopspec_class_root(root) {
-        return true;
-    }
-    let canonical = majit_ir::descr::canonical_struct_name(root);
-    crate::front::mir::is_str_oopspec_class_root(&canonical)
+    is_string_field_spelling(root)
+        || crate::front::mir::is_str_oopspec_class_root_or_canonical(root)
 }
 
 /// `spelling` is `declared` or a crate prefix of that path, or the intern
@@ -10317,13 +10309,20 @@ fn spelling_is_declared_path(spelling: &str, declared: &str) -> bool {
     if spelling == declared {
         return true;
     }
+    if !declared.ends_with(':') && spelling.as_bytes().last() != declared.as_bytes().last() {
+        return false;
+    }
+    let leaf = declared.rsplit_once("::").map_or(declared, |(_, l)| l);
+    if spelling == leaf {
+        return true;
+    }
+    if !spelling.ends_with(leaf) {
+        return false;
+    }
     if spelling
         .strip_suffix(declared)
         .is_some_and(|prefix| prefix.ends_with("::"))
     {
-        return true;
-    }
-    if spelling == declared.rsplit("::").next().unwrap_or(declared) {
         return true;
     }
     declared.split_once("::").is_some_and(|(_, rest)| {
@@ -10600,11 +10599,16 @@ pub(crate) fn struct_root_is_gcarray_item(
     if let Some(pointee) = crate::front::typestr::peel_pointer_prefix(spelling) {
         spelling = pointee.trim().trim_start_matches("mut ");
     }
+    let stripped = majit_ir::descr::strip_generic_args(spelling);
+    let leaf = stripped.rsplit("::").next().unwrap_or(stripped.as_ref());
+    if !leaf.contains('<') && !gcarray_item_index_maybe_leaf(reg, leaf) {
+        return false;
+    }
     let interned = intern_class_key_from_registry(reg, spelling, true);
     if interned.contains('<') {
         return false;
     }
-    let Some(item_key) = gcarray_item_identity_key(reg, root) else {
+    let Some(item_key) = gcarray_item_identity_key_from_interned(reg, spelling, interned) else {
         return false;
     };
     gcarray_item_keys_contain(reg, &item_key)
@@ -10625,6 +10629,14 @@ pub(crate) fn struct_root_template_is_gcarray_item(
     root: &str,
 ) -> bool {
     let template = majit_ir::descr::strip_generic_args(root);
+    let mut peeled = template.trim();
+    if let Some(pointee) = crate::front::typestr::peel_pointer_prefix(peeled) {
+        peeled = pointee.trim().trim_start_matches("mut ");
+    }
+    let leaf = peeled.rsplit("::").next().unwrap_or(peeled);
+    if !leaf.contains('<') && !gcarray_item_index_maybe_leaf(reg, leaf) {
+        return false;
+    }
     let Some(item_key) = gcarray_item_identity_key(reg, template.as_ref()) else {
         return false;
     };
@@ -10643,8 +10655,19 @@ fn gcarray_item_identity_key(
     if spelling.is_empty() || spelling.starts_with("??") || spelling.starts_with('[') {
         return None;
     }
-    let key = intern_class_key_from_registry(reg, spelling, true);
-    let key = majit_ir::descr::strip_generic_args(&key).into_owned();
+    let interned = intern_class_key_from_registry(reg, spelling, true);
+    gcarray_item_identity_key_from_interned(reg, spelling, interned)
+}
+
+fn gcarray_item_identity_key_from_interned(
+    reg: &crate::front::StructFieldRegistry,
+    spelling: &str,
+    interned: String,
+) -> Option<String> {
+    if spelling.is_empty() || spelling.starts_with("??") || spelling.starts_with('[') {
+        return None;
+    }
+    let key = majit_ir::descr::strip_generic_args(&interned).into_owned();
     if key.starts_with("??") || key.starts_with('[') {
         return None;
     }
@@ -10678,37 +10701,49 @@ fn intern_key_is_declared_gc(reg: &crate::front::StructFieldRegistry, key: &str)
     }
 }
 
-fn gcarray_item_keys_contain(reg: &crate::front::StructFieldRegistry, item_key: &str) -> bool {
+fn ensure_gcarray_item_index(reg: &crate::front::StructFieldRegistry) {
     let len = reg.fields.len();
     let key_fp = reg.fields.key_fp();
     let gc_len = reg.gc_struct_ids.len();
-    let identity_len = reg.class_identity.len();
-    {
-        let guard = reg.gcarray_item_index.borrow();
-        if let Some(idx) = guard.as_ref()
-            && idx.len == len
+    let identity_gen = reg.class_identity.generation();
+    if reg.gcarray_item_index.borrow().as_ref().is_some_and(|idx| {
+        idx.len == len
             && idx.key_fp == key_fp
             && idx.gc_len == gc_len
-            && idx.identity_len == identity_len
-        {
-            return idx.keys.contains(item_key);
-        }
+            && idx.identity_gen == identity_gen
+    }) {
+        return;
     }
-    let keys = collect_gcarray_item_keys(reg);
-    let hit = keys.contains(item_key);
+    let (keys, candidate_leaves) = collect_gcarray_item_keys(reg);
     *reg.gcarray_item_index.borrow_mut() = Some(crate::front::semantic::GcArrayItemIndex {
         len,
         key_fp,
         gc_len,
-        identity_len,
+        identity_gen,
         keys,
+        candidate_leaves,
     });
-    hit
+}
+
+fn gcarray_item_index_maybe_leaf(reg: &crate::front::StructFieldRegistry, leaf: &str) -> bool {
+    ensure_gcarray_item_index(reg);
+    reg.gcarray_item_index
+        .borrow()
+        .as_ref()
+        .is_some_and(|idx| !idx.keys.is_empty() && idx.candidate_leaves.contains(leaf))
+}
+
+fn gcarray_item_keys_contain(reg: &crate::front::StructFieldRegistry, item_key: &str) -> bool {
+    ensure_gcarray_item_index(reg);
+    reg.gcarray_item_index
+        .borrow()
+        .as_ref()
+        .is_some_and(|idx| idx.keys.contains(item_key))
 }
 
 fn collect_gcarray_item_keys(
     reg: &crate::front::StructFieldRegistry,
-) -> std::collections::HashSet<String> {
+) -> (rustc_hash::FxHashSet<String>, rustc_hash::FxHashSet<String>) {
     let mut item_tys = Vec::new();
     for (owner, rows) in reg.fields.iter() {
         let Some((_, items_ty)) = flexible_gcarray_wrapper_items_field(rows) else {
@@ -10720,7 +10755,7 @@ fn collect_gcarray_item_keys(
         }
         item_tys.push(items_ty);
     }
-    let mut keys = std::collections::HashSet::new();
+    let mut keys = rustc_hash::FxHashSet::default();
     for items_ty in item_tys {
         let Some((elem, 0)) = crate::front::mir::shaped_array_parts(&items_ty) else {
             continue;
@@ -10732,7 +10767,27 @@ fn collect_gcarray_item_keys(
             keys.insert(key);
         }
     }
-    keys
+    let mut candidate_leaves = rustc_hash::FxHashSet::default();
+    if !keys.is_empty() {
+        for key in &keys {
+            let leaf = key.rsplit("::").next().unwrap_or(key.as_str());
+            candidate_leaves.insert(leaf.to_string());
+        }
+        for (alias, slot) in &reg.class_identity {
+            let Some(ci) = slot else {
+                continue;
+            };
+            let target = majit_ir::descr::strip_generic_args(&ci.spelling);
+            if keys.contains(target.as_ref()) {
+                let raw_leaf = alias.rsplit("::").next().unwrap_or(alias.as_str());
+                candidate_leaves.insert(raw_leaf.to_string());
+                let stripped = majit_ir::descr::strip_generic_args(alias);
+                let stripped_leaf = stripped.rsplit("::").next().unwrap_or(stripped.as_ref());
+                candidate_leaves.insert(stripped_leaf.to_string());
+            }
+        }
+    }
+    (keys, candidate_leaves)
 }
 
 /// Raw-word C struct with a layout (`ffi_cif`, `sem_t`). A ZST strategy
@@ -28556,5 +28611,126 @@ mod tests {
         let bk = bk();
         bk.set_profilefunc_family(vec![], vec![], vec!["Option<fn(i64) -> i64>".into()]);
         assert!(bk.is_profilefunc_type_spelling("option::Option<fn(i64) -> i64>"));
+    }
+
+    #[test]
+    fn spelling_is_declared_path_handles_exact_leaf_prefix_and_mismatch() {
+        assert!(spelling_is_declared_path(
+            "majit_gc::header::GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(spelling_is_declared_path(
+            "GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(spelling_is_declared_path(
+            "header::GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(spelling_is_declared_path(
+            "alt_crate::header::GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(spelling_is_declared_path(
+            "outer::majit_gc::header::GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(!spelling_is_declared_path(
+            "other::GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(!spelling_is_declared_path(
+            "myheader::GCREF",
+            "majit_gc::header::GCREF"
+        ));
+        assert!(!spelling_is_declared_path(
+            "GCREFX",
+            "majit_gc::header::GCREF"
+        ));
+    }
+
+    #[test]
+    fn gcarray_item_leaf_filter_recognizes_class_identity_aliases() {
+        let mut reg = crate::front::StructFieldRegistry::default();
+        reg.fields.insert(
+            "dict::EntryArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                ("items".to_string(), "[dict::Entry; 0]".to_string()),
+            ],
+        );
+        reg.fields.insert(
+            "dict::Entry".to_string(),
+            vec![("hash".to_string(), "i64".to_string())],
+        );
+        reg.note_declared_gc_name("dict::EntryArray");
+        reg.class_identity.insert(
+            "alias::EntryAlias".to_string(),
+            Some(crate::front::semantic::ClassIdentity {
+                id: majit_ir::descr::StructId::from_canonical("dict::Entry"),
+                spelling: "dict::Entry".to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::Record,
+            }),
+        );
+        assert!(struct_root_is_gcarray_item(&reg, "dict::Entry"));
+        assert!(struct_root_is_gcarray_item(&reg, "alias::EntryAlias"));
+        assert!(struct_root_template_is_gcarray_item(
+            &reg,
+            "alias::EntryAlias<i64>"
+        ));
+        assert!(!struct_root_is_gcarray_item(&reg, "dict::Unrelated"));
+        assert!(!struct_root_template_is_gcarray_item(
+            &reg,
+            "dict::Unrelated<i64>"
+        ));
+    }
+
+    #[test]
+    fn gcarray_item_leaf_filter_invalidates_on_same_len_class_identity_replace() {
+        let mut reg = crate::front::StructFieldRegistry::default();
+        reg.fields.insert(
+            "dict::EntryArray".to_string(),
+            vec![
+                ("len".to_string(), "usize".to_string()),
+                ("items".to_string(), "[dict::Entry; 0]".to_string()),
+            ],
+        );
+        reg.fields.insert(
+            "dict::Entry".to_string(),
+            vec![("hash".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            "other::Thing".to_string(),
+            vec![("x".to_string(), "i64".to_string())],
+        );
+        reg.note_declared_gc_name("dict::EntryArray");
+        reg.class_identity.insert(
+            "alias::EntryAlias".to_string(),
+            Some(crate::front::semantic::ClassIdentity {
+                id: majit_ir::descr::StructId::from_canonical("other::Thing"),
+                spelling: "other::Thing".to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::Record,
+            }),
+        );
+        // Warm index while alias points elsewhere.
+        assert!(!struct_root_is_gcarray_item(&reg, "alias::EntryAlias"));
+        assert!(!struct_root_template_is_gcarray_item(
+            &reg,
+            "alias::EntryAlias<i64>"
+        ));
+        // Overwrite existing entry in place (same map length) to point at dict::Entry.
+        reg.class_identity.insert(
+            "alias::EntryAlias".to_string(),
+            Some(crate::front::semantic::ClassIdentity {
+                id: majit_ir::descr::StructId::from_canonical("dict::Entry"),
+                spelling: "dict::Entry".to_string(),
+                layout_kind: crate::front::semantic::LayoutKind::Record,
+            }),
+        );
+        assert!(struct_root_is_gcarray_item(&reg, "alias::EntryAlias"));
+        assert!(struct_root_template_is_gcarray_item(
+            &reg,
+            "alias::EntryAlias<i64>"
+        ));
     }
 }

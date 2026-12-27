@@ -8502,8 +8502,7 @@ fn record_layout_struct_id(
 
 fn record_struct_id(
     table: &mut std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
-    class_identity: &mut std::collections::HashMap<
-        String,
+    class_identity: &mut crate::front::semantic::TrackedMap<
         Option<crate::front::semantic::ClassIdentity>,
     >,
     name: String,
@@ -12440,7 +12439,7 @@ pub struct LowerContext<'a> {
     /// and `struct_root_template_is_gcarray_item` read it (`lltype.py`
     /// `GcArray` ITEM, `rclass.OBJECTPTR`).
     class_identity:
-        std::collections::HashMap<String, Option<crate::front::semantic::ClassIdentity>>,
+        crate::front::semantic::TrackedMap<Option<crate::front::semantic::ClassIdentity>>,
     /// Declared-GC spellings after `note_declared_gc_owner` (harvest
     /// seeds plus each declaration path). Same registry copy as
     /// [`Self::class_identity`].
@@ -13331,16 +13330,16 @@ pub(crate) use self::lltype::{
     is_refcount_header_or_thin_handle_path, is_rstr_str_family_spelling,
     is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
     is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
-    items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
-    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
-    refcount_header_struct_ptr_annotation, resolve_trait_assoc_type, same_nominal_adt,
-    seed_program_exception_class_hints, seed_program_immutable_fields, stamp_fn_ptr_spelling,
-    strip_crate_prefix, strip_ty_indirections, struct_item_flexible_gcarray_block_annotation,
-    trait_impl_assoc_value, trait_payload_node, trait_type_projection_args, traitref_impl_id,
-    transparent_nonzst_field, type_arg_is_concrete, type_decl_adt_tyref,
-    type_decl_is_fieldless_enum, type_decl_ref_adt_id, type_decl_ref_builtin,
-    type_decl_ref_generics, tyref_is_fat_dyn, tyref_node, tyref_to_value_type, unichr_call,
-    unsized_pointee_field_memo,
+    is_str_oopspec_class_root_or_canonical, items_block_accessor_returns_its_block,
+    llbc_exception_class_hints, nonzero_option_zero, output_type_is_objectptr, push_unichr,
+    raw_ptr_pointee_is_non_adt_spelling, refcount_header_struct_ptr_annotation,
+    resolve_trait_assoc_type, same_nominal_adt, seed_program_exception_class_hints,
+    seed_program_immutable_fields, stamp_fn_ptr_spelling, strip_crate_prefix,
+    strip_ty_indirections, struct_item_flexible_gcarray_block_annotation, trait_impl_assoc_value,
+    trait_payload_node, trait_type_projection_args, traitref_impl_id, transparent_nonzst_field,
+    type_arg_is_concrete, type_decl_adt_tyref, type_decl_is_fieldless_enum, type_decl_ref_adt_id,
+    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, tyref_node,
+    tyref_to_value_type, unichr_call, unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{

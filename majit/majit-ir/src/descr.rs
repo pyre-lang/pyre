@@ -1126,7 +1126,10 @@ pub fn register_struct_origins(origins: std::collections::HashMap<String, String
 /// — they are presumed canonical (typically produced by upstream
 /// `use foo::bar::Baz` path expansion that yields `foo::bar::Baz`
 /// in the AST).
-pub fn canonical_struct_name(name: &str) -> String {
+/// Canonicalise a struct name into its `defining_module_path::Bare`
+/// form when the resolver has recorded an origin, returning a borrowed
+/// slice when no rewrite is needed.
+pub fn canonical_struct_name_cow(name: &str) -> std::borrow::Cow<'_, str> {
     // A per-instantiation name carries a `<…>` argument suffix
     // (`Result<Tuple>`).  Canonicalize the bare base and reattach the
     // suffix verbatim so a leaf (`Result<Tuple>`) and a qualified
@@ -1135,18 +1138,27 @@ pub fn canonical_struct_name(name: &str) -> String {
     // `<`, so the recursion bottoms out in the ungeneric path below.
     if let Some(lt) = name.find('<') {
         let (base, suffix) = name.split_at(lt);
-        return format!("{}{}", canonical_struct_name(base), suffix);
+        return match canonical_struct_name_cow(base) {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(name),
+            std::borrow::Cow::Owned(canon_base) => {
+                std::borrow::Cow::Owned(format!("{canon_base}{suffix}"))
+            }
+        };
     }
     if name.contains("::") {
-        return name.to_string();
+        return std::borrow::Cow::Borrowed(name);
     }
     let guard = STRUCT_ORIGIN_REGISTRY.lock();
     match guard.get(name) {
         Some(module_path) if !module_path.is_empty() => {
-            format!("{}::{}", module_path, name)
+            std::borrow::Cow::Owned(format!("{module_path}::{name}"))
         }
-        _ => name.to_string(),
+        _ => std::borrow::Cow::Borrowed(name),
     }
+}
+
+pub fn canonical_struct_name(name: &str) -> String {
+    canonical_struct_name_cow(name).into_owned()
 }
 
 /// Attach a `<…>` instantiation suffix to an ADT name that does not
@@ -1453,6 +1465,7 @@ pub fn strip_generic_args(name: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     match end {
+        Some(e) if e + 1 == name.len() => std::borrow::Cow::Borrowed(&name[..start]),
         Some(e) => {
             let mut out = String::with_capacity(name.len() - (e + 1 - start));
             out.push_str(&name[..start]);
@@ -13618,6 +13631,16 @@ mod tests {
             strip_generic_args("Result::Ok"),
             std::borrow::Cow::Borrowed(_)
         ));
+        // Trailing `<…>` with no variant tail → borrowed prefix without allocation.
+        assert!(matches!(
+            strip_generic_args("core::option::Option<i32>"),
+            std::borrow::Cow::Borrowed("core::option::Option")
+        ));
+        // Variant tail after `<…>` → owned joined string.
+        assert!(matches!(
+            strip_generic_args("Result<Tuple>::Ok"),
+            std::borrow::Cow::Owned(ref s) if s == "Result::Ok"
+        ));
         // `->` in a fn type argument is not a generic closer.
         assert_eq!(
             strip_generic_args(
@@ -13699,6 +13722,34 @@ mod tests {
             "Option<i64>"
         );
         assert_eq!(with_instantiation_suffix("Option", ""), "Option");
+        // Qualified names and unregistered bare leaves borrow without allocation.
+        assert!(matches!(
+            canonical_struct_name_cow("core::option::Option"),
+            std::borrow::Cow::Borrowed("core::option::Option")
+        ));
+        assert!(matches!(
+            canonical_struct_name_cow("core::option::Option<i32>"),
+            std::borrow::Cow::Borrowed("core::option::Option<i32>")
+        ));
+        assert!(matches!(
+            canonical_struct_name_cow("UnregisteredBareLeafForCowTest"),
+            std::borrow::Cow::Borrowed("UnregisteredBareLeafForCowTest")
+        ));
+        let prev = replace_struct_origins(std::collections::HashMap::from([(
+            "CowOriginProbe".to_string(),
+            "probe_mod".to_string(),
+        )]));
+        let owned = canonical_struct_name_cow("CowOriginProbe");
+        let owned_generic = canonical_struct_name_cow("CowOriginProbe<i64>");
+        replace_struct_origins(prev);
+        assert!(matches!(
+            owned,
+            std::borrow::Cow::Owned(ref s) if s == "probe_mod::CowOriginProbe"
+        ));
+        assert!(matches!(
+            owned_generic,
+            std::borrow::Cow::Owned(ref s) if s == "probe_mod::CowOriginProbe<i64>"
+        ));
     }
 
     #[test]
