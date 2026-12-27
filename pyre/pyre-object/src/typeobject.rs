@@ -1962,6 +1962,12 @@ unsafe fn find_best_base(w_type: PyObjectRef) -> PyObjectRef {
     // `w_tuple_items_copy_as_vec` so those layouts are dispatched. The
     // null-MRO caller `_issubtype_slow_and_wrong` is `dont_look_inside`,
     // so this Vec walk is not inlined into `_issubtype`.
+    if crate::tupleobject::w_tuple_len(bases) == 1 {
+        return match crate::tupleobject::w_tuple_getitem(bases, 0) {
+            Some(w_cand) if is_type(w_cand) => w_cand,
+            _ => PY_NULL,
+        };
+    }
     let mut w_bestbase = PY_NULL;
     let mut best_layout: *const Layout = std::ptr::null();
     for w_cand in crate::tupleobject::w_tuple_items_copy_as_vec(bases) {

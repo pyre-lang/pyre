@@ -1614,46 +1614,104 @@ pub fn exception_layout_kind_for_class(kind: ExcKind, cls: PyObjectRef) -> ExcKi
     kind
 }
 
-/// The class whose `__new__` allocates instances of `cls`, when the `__new__`
-/// of the canonical class of `kind` does not.
-///
-/// `_new_exception` classes define no `__new__` (`interp_exceptions.py`), so
-/// the lookup on `class VS(ValueError, StopIteration)` reaches
-/// `W_StopIteration`'s, and `check_user_subclass` compares
-/// `self.layout.typedef` with `w_subtype.layout.typedef`. Each class carries
-/// a `__new__` of its own here, so the constructor of `kind` can be handed a
-/// `cls` with the instance fields of another base. The answer is the class
-/// that introduced the layout TypeDef of `cls`, or null when `kind` shares it.
+fn layout_typedef(w_type: PyObjectRef) -> *const crate::typedef::TypeDef {
+    if w_type.is_null() {
+        return std::ptr::null();
+    }
+    let layout = unsafe { crate::typeobject::w_type_get_layout_ptr(w_type) };
+    if layout.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { (*layout).typedef }
+    }
+}
+
+/// Whether instances of `cls` take the layout of the canonical class of
+/// `kind`: `self.layout.typedef is w_subtype.layout.typedef`
+/// (`typeobject.py check_user_subclass`).
 ///
 /// Elidable: `__bases__` assignment keeps the layout, so neither TypeDef
 /// changes during the life of the two classes.
 #[inline(never)]
 #[majit_macros::elidable]
-pub fn exc_layout_owner(kind: ExcKind, cls: PyObjectRef) -> PyObjectRef {
-    let own = lookup_exc_class_for_kind(kind);
-    if own.is_null() || cls.is_null() || !unsafe { crate::typeobject::is_type(cls) } {
-        return PY_NULL;
-    }
-    let typedef_of = |w_type: PyObjectRef| {
-        let layout = unsafe { crate::typeobject::w_type_get_layout_ptr(w_type) };
-        if layout.is_null() {
-            std::ptr::null()
-        } else {
-            unsafe { (*layout).typedef }
+pub fn exc_shares_layout(kind: ExcKind, cls: PyObjectRef) -> bool {
+    std::ptr::eq(
+        layout_typedef(cls),
+        layout_typedef(lookup_exc_class_for_kind(kind)),
+    )
+}
+
+/// The `tp_new` functions of the builtin exceptions. Every class that is not
+/// listed takes `BaseException_new`, also when it adds instance fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExcTpNew {
+    BaseException,
+    MemoryError,
+    OSError,
+    BaseExceptionGroup,
+}
+
+/// The `tp_new` that `cls` inherits along `__base__`.
+///
+/// `OSError` and `BaseExceptionGroup` own a layout, which names them for
+/// every subclass. `MemoryError` has the layout of `Exception`, so it is
+/// searched for along the best bases.
+fn exc_tp_new(cls: PyObjectRef) -> ExcTpNew {
+    let typedef = layout_typedef(cls);
+    if !typedef.is_null() {
+        let instance_type = unsafe { (*typedef).instance_type };
+        if std::ptr::eq(instance_type, &EXC_OS_ERROR_TYPE) {
+            return ExcTpNew::OSError;
         }
-    };
-    let typedef = typedef_of(cls);
-    if typedef.is_null() || std::ptr::eq(typedef, typedef_of(own)) {
-        return PY_NULL;
-    }
-    let mut owner = cls;
-    loop {
-        let base = unsafe { crate::typeobject::w_type_get_best_base(owner) };
-        if base.is_null() || !std::ptr::eq(typedef_of(base), typedef) {
-            return owner;
+        if std::ptr::eq(instance_type, &EXC_BASE_EXCEPTION_GROUP_LAYOUT_TYPE) {
+            return ExcTpNew::BaseExceptionGroup;
         }
-        owner = base;
     }
+    let memory_error = lookup_exc_class_for_kind(ExcKind::MemoryError);
+    let mut cur = cls;
+    while !cur.is_null() {
+        if std::ptr::eq(cur, memory_error) {
+            return ExcTpNew::MemoryError;
+        }
+        cur = unsafe { crate::typeobject::w_type_get_best_base(cur) };
+    }
+    ExcTpNew::BaseException
+}
+
+/// Whether the exception classes `w_self` and `cls` inherit the same `tp_new`,
+/// which is what lets `w_self.__new__` allocate `cls`.
+///
+/// `typeobject.py check_user_subclass` compares the layout TypeDef instead.
+/// That refuses `ValueError.__new__(VS)` for
+/// `class VS(ValueError, StopIteration)` and accepts
+/// `Exception.__new__(MemoryError)`; `tp_new_wrapper` answers the opposite for
+/// both.
+pub fn exc_shares_tp_new(w_self: PyObjectRef, cls: PyObjectRef) -> bool {
+    exc_tp_new(w_self) == exc_tp_new(cls)
+}
+
+/// Whether `cls` reaches `w_self` along the best bases with the same layout
+/// and without passing `MemoryError`. `w_self.__new__` may then allocate `cls`:
+/// it is a subtype, and no class between the two brings another `tp_new`.
+///
+/// This answers the ordinary subclass in as many steps as it is levels away.
+/// False is not a refusal; [`exc_shares_tp_new`] decides the rest.
+pub fn inherits_tp_new_directly(w_self: PyObjectRef, cls: PyObjectRef) -> bool {
+    if !std::ptr::eq(layout_typedef(w_self), layout_typedef(cls)) {
+        return false;
+    }
+    let memory_error = lookup_exc_class_for_kind(ExcKind::MemoryError);
+    let mut cur = cls;
+    while !cur.is_null() {
+        if std::ptr::eq(cur, w_self) {
+            return true;
+        }
+        if std::ptr::eq(cur, memory_error) {
+            return false;
+        }
+        cur = unsafe { crate::typeobject::w_type_get_best_base(cur) };
+    }
+    false
 }
 
 /// Allocate for `cls(...)`, where `cls` may be a heap subclass whose best

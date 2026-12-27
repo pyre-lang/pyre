@@ -5709,6 +5709,7 @@ fn type_descr_call_impl(
     else {
         return Err(cannot_create_instances_error(_roots.get(type_slot)));
     };
+    let new_descr = unsafe { which_new_to_call(_roots.get(type_slot), new_descr) };
 
     // typeobject.py: `w_newfunc = space.get(w_newdescr, space.w_None, w_type=self)`.
     let new_descr_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -5763,6 +5764,151 @@ fn type_descr_call_impl(
     }
 
     Ok(pyre_object::gc_roots::shadow_stack_get(instance_slot))
+}
+
+/// typeobject.py `W_TypeObject.hack_which_new_to_call`.
+///
+/// `type_call` runs `type->tp_new`, which a class takes from `__base__`. A
+/// builtin `__new__` found on the MRO can be the one of another base:
+/// `class V(ValueError, OSError)` finds `ValueError.__new__` and has to run
+/// `OSError.__new__`.
+///
+/// PyPy applies this to cpyext types only, because its `_new_exception`
+/// classes have no `__new__` that could hide the one of the other base. Here
+/// `ValueError.__dict__` contains `__new__`, as `exceptions.c` defines it.
+///
+/// # Safety
+/// `w_type` must be a valid type and `w_newdescr` the result of its
+/// `__new__` lookup.
+pub unsafe fn which_new_to_call(w_type: PyObjectRef, w_newdescr: PyObjectRef) -> PyObjectRef {
+    let w_newtype = tp_new_wrapper_type(w_newdescr);
+    // `object` is on every `__base__` chain.
+    if w_newtype.is_null()
+        || std::ptr::eq(w_newtype, w_type)
+        || std::ptr::eq(w_newtype, crate::typedef::w_object())
+    {
+        return w_newdescr;
+    }
+    find_which_tp_new_to_call(w_type, w_newdescr)
+}
+
+/// Whether [`which_new_to_call`] may have read a `MutableCell` of a best base.
+/// `write_cell` replaces the payload without a new version tag, so the answer
+/// must not be baked under the tag of `w_type`.
+///
+/// # Safety
+/// Same as [`which_new_to_call`].
+pub unsafe fn which_new_to_call_reads_cell(w_type: PyObjectRef, w_newdescr: PyObjectRef) -> bool {
+    let w_newtype = tp_new_wrapper_type(w_newdescr);
+    if w_newtype.is_null() || inherits_by_best_base(w_type, w_newtype) {
+        return false;
+    }
+    let roots = pyre_object::gc_roots::push_roots();
+    let cur_slot = roots.pin_roots(&[w_type]);
+    loop {
+        let w_bestbase = unsafe { pyre_object::w_type_get_best_base(roots.get(cur_slot)) };
+        if w_bestbase.is_null() {
+            return false;
+        }
+        roots.set(cur_slot, w_bestbase);
+        let cell = unsafe {
+            crate::baseobjspace::type_attr_object_cell(
+                roots.get(cur_slot),
+                rustpython_wtf8::Wtf8::new("__new__"),
+            )
+        };
+        if !cell.is_null() {
+            return true;
+        }
+    }
+}
+
+/// The type a builtin `__new__` belongs to (`is_tp_new_wrapper`), or null for
+/// any other descriptor. `ensure_static_new` wraps a builtin that a class body
+/// assigned to `__new__`, so a `staticmethod` is unwrapped first.
+fn tp_new_wrapper_type(w_newdescr: PyObjectRef) -> PyObjectRef {
+    let mut w_func = w_newdescr;
+    if !w_func.is_null() && unsafe { pyre_object::function::is_exact_staticmethod(w_func) } {
+        w_func = unsafe { pyre_object::function::w_staticmethod_get_func(w_func) };
+    }
+    if w_func.is_null() || !unsafe { crate::is_function(w_func) } {
+        return pyre_object::PY_NULL;
+    }
+    function_new_self(w_func)
+}
+
+/// Elidable: `w_new_self` is stamped once, when the defining type is built.
+#[inline(never)]
+#[majit_macros::elidable]
+fn function_new_self(w_func: PyObjectRef) -> PyObjectRef {
+    unsafe { (*(w_func as *const crate::function::Function)).w_new_self }
+}
+
+/// The nearest class on the `__base__` chain of `w_type` whose `tp_new` is not
+/// `slot_tp_new`. A class inherits `slot_tp_new` from every base that has a
+/// Python `__new__`.
+pub(crate) fn static_new_base(w_type: PyObjectRef) -> PyObjectRef {
+    let roots = pyre_object::gc_roots::push_roots();
+    let static_slot = roots.pin_roots(&[w_type, w_type]);
+    let cur_slot = static_slot + 1;
+    loop {
+        let found = unsafe { crate::baseobjspace::lookup_in_type(roots.get(cur_slot), "__new__") };
+        let python_new = found.is_some_and(|w_new| tp_new_wrapper_type(w_new).is_null());
+        let w_best = unsafe { pyre_object::w_type_get_best_base(roots.get(cur_slot)) };
+        if w_best.is_null() {
+            break;
+        }
+        roots.set(cur_slot, w_best);
+        if python_new {
+            roots.set(static_slot, w_best);
+        }
+    }
+    roots.get(static_slot)
+}
+
+/// Whether `w_base` is on the `__base__` chain of `w_type`.
+fn inherits_by_best_base(w_type: PyObjectRef, w_base: PyObjectRef) -> bool {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base_slot = roots.pin_roots(&[w_base, w_type]);
+    let mut cur = roots.get(base_slot + 1);
+    while !cur.is_null() {
+        if std::ptr::eq(cur, roots.get(base_slot)) {
+            return true;
+        }
+        cur = unsafe { pyre_object::w_type_get_best_base(cur) };
+    }
+    false
+}
+
+/// typeobject.py `W_TypeObject._find_which_tp_new_to_call`.
+///
+/// A best base with a Python `__new__` keeps `w_newdescr`: `slot_tp_new` looks
+/// `__new__` up on the called class again and finds the same descriptor.
+#[majit_macros::dont_look_inside]
+fn find_which_tp_new_to_call(w_type: PyObjectRef, w_newdescr: PyObjectRef) -> PyObjectRef {
+    let roots = pyre_object::gc_roots::push_roots();
+    let type_slot = roots.pin_roots(&[w_type, w_newdescr]);
+    let descr_slot = type_slot + 1;
+    loop {
+        let w_newtype = tp_new_wrapper_type(roots.get(descr_slot));
+        if inherits_by_best_base(roots.get(type_slot), w_newtype) {
+            break;
+        }
+        let w_bestbase = unsafe { pyre_object::w_type_get_best_base(roots.get(type_slot)) };
+        if w_bestbase.is_null() {
+            break;
+        }
+        roots.set(type_slot, w_bestbase);
+        let found = unsafe { crate::baseobjspace::lookup_in_type(roots.get(type_slot), "__new__") };
+        let Some(w_new) = found else { break };
+        let w_newtype = tp_new_wrapper_type(w_new);
+        // Do not follow if the best base only has `object.__new__`.
+        if w_newtype.is_null() || std::ptr::eq(w_newtype, crate::typedef::w_object()) {
+            break;
+        }
+        roots.set(descr_slot, w_new);
+    }
+    roots.get(descr_slot)
 }
 
 /// typeobject.py `cannot create '%N' instances`. `format!` stays out of
