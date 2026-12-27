@@ -152,4 +152,19 @@ for sample in (
 ):
     assert sample.issubset(sample) is True
     assert sample.issuperset(sample) is True
+e1 = frozenset(x for x in ())
+e2 = frozenset(x for x in ())
+assert e1.issubset(e2) is True
+assert e1.issuperset(e2) is True
+
+
+class EmptyFS(frozenset):
+    pass
+
+
+ef = EmptyFS()
+assert ef.issubset(ef) is True
+assert ef.issuperset(ef) is True
+assert ef.issubset(e1) is True
+assert ef.issuperset(e1) is True
 print("OK")

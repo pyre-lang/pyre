@@ -34072,9 +34072,9 @@ fn set_method_le(
         "set.issubset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    // `setobject.py W_BaseSetObject.descr_issubset` — identity short-circuits
-    // to True.
-    if std::ptr::eq(args[0], args[1]) {
+    // `setobject.py W_BaseSetObject.descr_issubset` — `space.is_w`
+    // short-circuits to True.
+    if crate::baseobjspace::is_w(args[0], args[1]) {
         return Ok(pyre_object::w_bool_from(true));
     }
     let is_subset = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
@@ -34150,9 +34150,9 @@ fn set_method_ge(
         "set.issuperset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    // `setobject.py W_BaseSetObject.descr_issuperset` — identity
+    // `setobject.py W_BaseSetObject.descr_issuperset` — `space.is_w`
     // short-circuits to True.
-    if std::ptr::eq(args[0], args[1]) {
+    if crate::baseobjspace::is_w(args[0], args[1]) {
         return Ok(pyre_object::w_bool_from(true));
     }
     let contains_all = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
