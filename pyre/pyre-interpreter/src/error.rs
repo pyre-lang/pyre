@@ -24,35 +24,10 @@ pub struct ExceptionNormalization {
     pub note_failure: bool,
 }
 
-/// Test whether a live exception object is an instance of StopIteration.
+/// Test whether a live exception object is an instance of StopAsyncIteration.
 /// The class cache is populated only after registry lookup succeeds, so a
 /// call before exception-class initialisation returns false without caching
 /// absence forever.
-#[majit_macros::dont_look_inside]
-pub fn exception_object_matches_stop_iteration(exc_object: PyObjectRef) -> bool {
-    if is_pyerror_object(exc_object) {
-        return PyError::from_raw(exc_object).matches_stop_iteration();
-    }
-    static STOP_ITERATION_CLASS: pyre_object::gc_roots::RootedOnceRef =
-        pyre_object::gc_roots::RootedOnceRef::new();
-    let stop_iteration = match STOP_ITERATION_CLASS.get() {
-        Some(class) => class,
-        None => {
-            let Some(class) = crate::builtins::lookup_exc_class("StopIteration") else {
-                return false;
-            };
-            STOP_ITERATION_CLASS.set(class);
-            class
-        }
-    };
-    crate::eval::check_exc_match_against(exc_object, stop_iteration)
-}
-
-/// Test whether a live exception object is an instance of StopAsyncIteration.
-/// Deliberately a separate function rather than a shared parameterised lookup:
-/// `exception_object_matches_stop_iteration` is recognised by its body shape in
-/// `majit-translate front::result_exc` and addressed by its symbol path in
-/// `jit_fnaddr`, both of which a refactor would break silently.
 #[majit_macros::dont_look_inside]
 pub fn exception_object_matches_stop_async_iteration(exc_object: PyObjectRef) -> bool {
     static STOP_ASYNC_ITERATION_CLASS: pyre_object::gc_roots::RootedOnceRef =
@@ -2267,12 +2242,8 @@ impl PyError {
     /// `pypy/interpreter/pyopcode.py FOR_ITER` tests iterator exhaustion with
     /// a Python-level MRO match. A flat `PyErrorKind` tag cannot express
     /// multiple inheritance, so only exact-tagged errors use the free fast
-    /// path. An internally built error has no cached exception object and can
-    /// only name a builtin, making its tag authoritative without materialising
-    /// an object. The slow-path class cache is populated only after registry
-    /// lookup succeeds, so a call before exception-class initialisation
-    /// returns false without caching absence forever. A caller that keeps the
-    /// handle uses [`Self::matches_stop_iteration_keep`]: `framework.py
+    /// path; any other error matches its `w_type` (`error.py
+    /// OperationError.match`). A caller that keeps the handle uses [`Self::matches_stop_iteration_keep`]: `framework.py
     /// pop_roots` reloads every live variable, and this bool-only entry does
     /// not.
     pub fn matches_stop_iteration(&self) -> bool {
@@ -2287,22 +2258,16 @@ impl PyError {
         PyError(self.0).matches_stop_async_kind()
     }
 
+    /// Tag fast path, then the class match. The match can collect; it reads
+    /// `w_type` first and the handle is not live again afterwards.
+    fn matches_stop_kind(self) -> bool {
+        self.kind == PyErrorKind::StopIteration
+            || crate::baseobjspace::operation_error_match_stop_iteration_mro(self.as_raw())
+    }
+
     /// Tag fast path, then a pinned slow path. The class match can collect,
     /// so the handle is on the shadow stack for that call and is not live
     /// again afterwards.
-    fn matches_stop_kind(self) -> bool {
-        if self.kind == PyErrorKind::StopIteration {
-            return true;
-        }
-        let _roots = pyre_object::gc_roots::push_roots();
-        let handle = pyre_object::gc_roots::pin_root(self.0.as_ptr());
-        let exc = unsafe { (*(handle as *mut PyErrorObject)).exc_object };
-        if exc.is_null() || unsafe { !pyre_object::is_exception(exc) } {
-            return false;
-        }
-        exception_object_matches_stop_iteration(exc)
-    }
-
     fn matches_stop_async_kind(self) -> bool {
         if self.kind == PyErrorKind::StopAsyncIteration {
             return true;
@@ -2321,17 +2286,9 @@ impl PyError {
     pub fn matches_stop_iteration_keep(self) -> (bool, Self) {
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = pyre_object::gc_roots::shadow_stack_len();
-        let handle = pyre_object::gc_roots::pin_root(self.0.as_ptr());
-        let tagged =
-            unsafe { (*(handle as *mut PyErrorObject)).kind } == PyErrorKind::StopIteration;
-        let exc = unsafe { (*(handle as *mut PyErrorObject)).exc_object };
-        let stop = if tagged {
-            true
-        } else if exc.is_null() || unsafe { !pyre_object::is_exception(exc) } {
-            false
-        } else {
-            exception_object_matches_stop_iteration(exc)
-        };
+        let handle = pyre_object::gc_roots::pin_root(self.0.as_ptr()) as *mut PyErrorObject;
+        let stop = unsafe { (*handle).kind } == PyErrorKind::StopIteration
+            || crate::baseobjspace::operation_error_match_stop_iteration_mro(handle);
         (
             stop,
             PyError(unsafe {

@@ -21750,7 +21750,9 @@ unsafe fn tuple_exact_cursor_exhausted(it: PyObjectRef) -> bool {
 /// and reload their `PyError` handle across this call (`shadowstack.py`
 /// `push_roots` / `expand_pop_roots`).
 #[inline(never)]
-fn operation_error_match_stop_iteration_mro(err: *mut crate::error::PyErrorObject) -> bool {
+pub(crate) fn operation_error_match_stop_iteration_mro(
+    err: *mut crate::error::PyErrorObject,
+) -> bool {
     let w_type = unsafe { (*err).w_type };
     if w_type.is_null() {
         return false;
