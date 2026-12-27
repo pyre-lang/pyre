@@ -17989,7 +17989,11 @@ fn verify_drain_reraise_returns_err_payload(
     for (i, op) in ops.iter().enumerate() {
         if crate::front::mir::is_root_scope_drop_glue_call(&op.kind) {
             recognized.push(i);
-            closes.push(TailClose::at(&graph.blocks[reraise_target], i));
+            // `finally_cleanups_to_returnblock` collects the closes behind
+            // the shell. `FinallyBlock.handle` runs each cleanup once.
+            if i < ctor_idx {
+                closes.push(TailClose::at(&graph.blocks[reraise_target], i));
+            }
         }
     }
     // Only these ops may carry an effect; any other side-effecting op
@@ -27668,6 +27672,69 @@ mod exception_tail_cleanup_tests {
             },
             None,
         )
+    }
+
+    /// `FinallyBlock.handle` runs each cleanup once: a reraise arm that closes
+    /// one guard before its `Err` shell and two behind it hands back three.
+    #[test]
+    fn drain_reraise_collects_each_same_block_close_once() {
+        let mut graph = FunctionGraph::new("drain_reraise_same_block_closes");
+        let start = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let owner = graph.alloc_value_var();
+        let words = [graph.alloc_value_var(), graph.alloc_value_var()];
+        graph.block_mut(start).inputargs = vec![
+            payload.clone(),
+            owner.clone(),
+            words[0].clone(),
+            words[1].clone(),
+        ];
+        let close = |graph: &mut FunctionGraph, word: Variable| {
+            graph.push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["gc_roots", "root_scope_close_word"]),
+                    args: crate::model::call_args(vec![word]),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        };
+        close(&mut graph, words[0].clone());
+        let shell = push_result_shell(&mut graph, start, "Err", payload.clone());
+        let word = graph
+            .push_op_var(
+                start,
+                OpKind::FieldRead {
+                    base: owner.clone(),
+                    field: FieldDescriptor::new("_roots", Some("gateway::FsEncodedPath".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("guard word");
+        close(&mut graph, word);
+        close(&mut graph, words[1].clone());
+        graph.set_return(start, Some(shell));
+
+        let closes =
+            verify_drain_reraise_returns_err_payload(&graph, start.0, &payload, "test").unwrap();
+        let closed: Vec<(Variable, bool)> = closes
+            .iter()
+            .map(|close| {
+                let vars = close_value_vars(&close.op, "test").unwrap();
+                (vars[0].clone(), close.guard.is_some())
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            [
+                (words[0].clone(), false),
+                (owner, true),
+                (words[1].clone(), false)
+            ]
+        );
     }
 
     /// `FinallyBlock.handle`: the raise runs the drop too. The guard word is

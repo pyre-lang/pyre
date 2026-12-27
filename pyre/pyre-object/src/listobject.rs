@@ -8974,9 +8974,9 @@ unsafe fn w_list_setslice_inner(
                     let s = start.min(list.int_items.len());
                     let e = end.min(list.int_items.len());
                     // RPython AbstractUnwrappedStrategy.setslice mutates the
-                    // unerased typed storage directly, and copies the donor
-                    // first when it is the receiver's own storage
-                    // (`splice_rooted_int_items`).
+                    // unerased typed storage directly. It copies backwards
+                    // when the donor is the receiver;
+                    // `splice_rooted_int_items` snapshots the donor instead.
                     if !splice_rooted_int_items(root_base, s, e - s, new_items) {
                         return Err("MemoryError");
                     }
@@ -8991,9 +8991,9 @@ unsafe fn w_list_setslice_inner(
                     let s = start.min(list.int_items.len());
                     let e = end.min(list.int_items.len());
                     // RPython AbstractUnwrappedStrategy.setslice mutates the
-                    // unerased typed storage directly, and copies the donor
-                    // first when it is the receiver's own storage
-                    // (`splice_rooted_int_items`).
+                    // unerased typed storage directly. It copies backwards
+                    // when the donor is the receiver;
+                    // `splice_rooted_int_items` snapshots the donor instead.
                     if !splice_rooted_int_items(root_base, s, e - s, new_items) {
                         return Err("MemoryError");
                     }
@@ -9008,9 +9008,9 @@ unsafe fn w_list_setslice_inner(
                     let s = start.min(list.float_items.len());
                     let e = end.min(list.float_items.len());
                     // RPython AbstractUnwrappedStrategy.setslice mutates the
-                    // unerased typed storage directly, and copies the donor
-                    // first when it is the receiver's own storage
-                    // (`splice_rooted_float_items`).
+                    // unerased typed storage directly. It copies backwards
+                    // when the donor is the receiver;
+                    // `splice_rooted_float_items` snapshots the donor instead.
                     if !splice_rooted_float_items(root_base, s, e - s, new_items) {
                         return Err("MemoryError");
                     }
