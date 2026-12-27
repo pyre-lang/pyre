@@ -14055,6 +14055,27 @@ fn assembled_pycode_w_globals_quasi_descr_is_the_group_mutate_row() {
 }
 
 #[test]
+fn a_builtin_new_carrier_admits_only_a_subtype_of_its_type() {
+    pyre_interpreter::typedef::init_typeobjects();
+    let w_dict = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::DICT_TYPE);
+    let w_list = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
+    let carrier = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_dict, "__new__") }
+        .expect("dict.__new__");
+    let carrier = if unsafe { pyre_object::function::is_staticmethod(carrier) } {
+        unsafe { pyre_object::function::w_staticmethod_get_func(carrier) }
+    } else {
+        carrier
+    };
+    let code = unsafe { pyre_interpreter::function_get_code(carrier) } as pyre_object::PyObjectRef;
+    let admitted = |first| super::inline_call::builtin_first_arg_is_admitted(code, first);
+    assert!(admitted(Some(w_dict)));
+    assert!(!admitted(Some(w_list)), "not a subtype");
+    assert!(!admitted(Some(pyre_object::w_int_new(5))), "not a type");
+    assert!(!admitted(Some(pyre_object::PY_NULL)), "unknown concrete");
+    assert!(!admitted(None), "no positional argument");
+}
+
+#[test]
 fn walker_pin_type_version_tag_records_quasiimmut_from_mutate_descr() {
     // `typeobject.py W_TypeObject._immutable_fields_` `_version_tag?`.
     // `walker_pin_type_version_tag` must pass `mutate_version_tag` so

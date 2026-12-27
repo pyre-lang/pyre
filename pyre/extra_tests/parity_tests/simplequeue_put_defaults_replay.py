@@ -4,7 +4,8 @@
 # call nor the argument shape that causes it.
 # parity-tests reason: the defect is a miscompile, so it needs a fixture that
 # runs the loop hot on both backends and checks a count that the interpreter
-# and the compiled trace must agree on.
+# and the compiled trace must agree on. The `__new__` calls pin the same
+# agreement for the class test in front of a builtin constructor.
 
 """A hot loop must call its producer exactly once per iteration.
 
@@ -100,6 +101,64 @@ def generator_main():
     assert results == list(range(3 * LIMIT)), "a value was lost or put twice"
 
 
+class Foreign:
+    pass
+
+
+class OwnDict(dict):
+    pass
+
+
+class OwnError(ValueError):
+    pass
+
+
+REFUSAL = "(Foreign): Foreign is not a subtype of "
+
+
+def dict_new(cls):
+    return dict.__new__(cls)
+
+
+def error_new(cls):
+    return ValueError.__new__(cls, 1)
+
+
+def foreign_from_the_start():
+    """The class test of a builtin `__new__` runs before the compiled body."""
+    for _ in range(LIMIT):
+        try:
+            result = tuple.__new__(Foreign, ())
+        except TypeError as e:
+            assert REFUSAL in str(e), e
+        else:
+            raise AssertionError(type(result))
+        try:
+            result = dict.__new__(cls=dict)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(type(result))
+
+
+def foreign_after_warmup():
+    """A loop compiled for one class leaves for another one."""
+    for new, owner, own in (
+        (dict_new, dict, OwnDict),
+        (error_new, ValueError, OwnError),
+    ):
+        for cls in (owner, own, Foreign, own, Foreign):
+            for _ in range(LIMIT):
+                try:
+                    result = new(cls)
+                except TypeError as e:
+                    assert cls is Foreign and REFUSAL in str(e), e
+                else:
+                    assert cls is not Foreign and type(result) is cls, type(result)
+
+
 main()
 generator_main()
+foreign_from_the_start()
+foreign_after_warmup()
 print("OK")

@@ -8046,6 +8046,61 @@ fn walker_builtin_code_activation_can_run(builtin_code: pyre_object::PyObjectRef
     }
 }
 
+/// `gateway::builtin_code_check_receiver_present` for a call that enters a
+/// builtin body without that dispatcher: a `__new__` carrier takes the class
+/// to instantiate first (`tp_new_wrapper`), a method its receiver. `first` is
+/// the first positional argument if the call has one, null when its concrete
+/// is not known. The residual call raises what this refuses.
+pub(crate) fn builtin_first_arg_is_admitted(
+    builtin_code: pyre_object::PyObjectRef,
+    first: Option<pyre_object::PyObjectRef>,
+) -> bool {
+    if builtin_code.is_null() || unsafe { !pyre_interpreter::is_builtin_code(builtin_code) } {
+        return true;
+    }
+    let code = builtin_code as *const pyre_interpreter::gateway::BuiltinCode;
+    let new_self = unsafe { (*code).new_self };
+    if new_self.is_null() {
+        return unsafe { (*code).owner }.is_null() || first.is_some();
+    }
+    let first = first.unwrap_or(pyre_object::PY_NULL);
+    !first.is_null()
+        && unsafe { pyre_object::is_type(first) }
+        && (std::ptr::eq(first, new_self)
+            || unsafe { pyre_object::typeobject::w_type_issubtype(first, new_self) })
+}
+
+/// Pin the class a `__new__` carrier instantiates to the one
+/// [`builtin_first_arg_is_admitted`] accepted. `typeobject.py
+/// check_user_subclass` asks `w_subtype.issubtype(self)`, whose
+/// `_pure_issubtype` is keyed on the promoted type and its version tag.
+fn walker_guard_builtin_new_class<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    builtin_code: pyre_object::PyObjectRef,
+    cls_op: OpRef,
+    cls: pyre_object::PyObjectRef,
+) -> Result<(), DispatchError> {
+    let new_self =
+        unsafe { (*(builtin_code as *const pyre_interpreter::gateway::BuiltinCode)).new_self };
+    if new_self.is_null() {
+        return Ok(());
+    }
+    let is_defining_type = std::ptr::eq(cls, new_self);
+    let cls_const = if cls_op.is_constant() {
+        cls_op
+    } else {
+        let expected = ctx.trace_ctx.const_ref(cls as i64);
+        walker_emit_fold_guard_with_snapshot(ctx, op_pc, OpCode::GuardValue, &[cls_op, expected])?;
+        ctx.trace_ctx.heap_cache_mut().replace_box(cls_op, expected);
+        expected
+    };
+    if is_defining_type {
+        return Ok(());
+    }
+    walker_pin_type_version_tag(ctx, op_pc, cls_const)
+}
+
 /// Case (a): CALL positional, stamped `activation`, bind required.
 fn walker_builtin_funcrun_obj_candidate(
     builtin_code: pyre_object::PyObjectRef,
@@ -11478,6 +11533,12 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
         code_box,
         majit_ir::Value::Ref(majit_ir::GcRef(code_now as usize)),
     );
+    if let Some((first_op, first)) = receiver_op
+        .zip(live_receiver())
+        .or_else(|| (n_pos > 0).then(|| (r_args[arg_base], live_operand(arg_base))))
+    {
+        walker_guard_builtin_new_class(ctx, op.pc, live_code(), first_op, first)?;
+    }
 
     let mut early = Vec::with_capacity(
         5 + n_pos + nkw * 2 + usize::from(receiver.is_some()) + usize::from(is_call_kw),
@@ -12451,6 +12512,31 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     } else {
         unsafe { pyre_interpreter::function_get_code(callable) as pyre_object::PyObjectRef }
     };
+    // A keyword never fills the first argument: the dispatcher tests it
+    // before the binder runs.
+    let first_positional = if is_call_kw {
+        match arg_concretes.get(2) {
+            Some(&ConcreteValue::Ref(kwnames))
+                if !kwnames.is_null() && unsafe { pyre_object::is_tuple(kwnames) } =>
+            {
+                let nkw = unsafe { pyre_object::w_tuple_len(kwnames) };
+                (r_args.len() > 3 + nkw).then_some(3)
+            }
+            _ => None,
+        }
+    } else {
+        (r_args.len() > 2).then_some(2)
+    };
+    let first_arg = live_receiver().or_else(|| {
+        first_positional.map(|i| match arg_concretes.get(i) {
+            Some(&ConcreteValue::Ref(first)) => first,
+            _ => pyre_object::PY_NULL,
+        })
+    });
+    if !type_query && !builtin_first_arg_is_admitted(builtin_code, first_arg) {
+        builtin_inline_decline!("first argument needs the dispatcher's check", fnaddr);
+        return Ok(None);
+    }
     // Stamped builtin whose CALL is not an exact `fast_natural_arity` match:
     // bind through `_match_signature` then descend `funcrun_obj`. Exact-arity
     // wrap / fastcall hits keep the lookup below.
@@ -12714,6 +12800,24 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     }
 
     refresh_pinned_concretes(&mut arg_concretes, &arg_pins);
+    // `descr_call` pinned the class it passes.
+    if !type_query && type_call_class.is_none() {
+        let first = match (receiver_op, live_receiver(), first_positional) {
+            (Some(op), Some(receiver), _) => Some((op, receiver)),
+            (_, _, Some(i)) => match arg_concretes.get(i) {
+                Some(&ConcreteValue::Ref(first)) => Some((r_args[i], first)),
+                // Only a call that is not a `__new__` is admitted without it.
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((first_op, first)) = first {
+            let builtin_code = unsafe { pyre_interpreter::function_get_code(live_callable()) }
+                as pyre_object::PyObjectRef;
+            walker_guard_builtin_new_class(ctx, op.pc, builtin_code, first_op, first)?;
+            refresh_pinned_concretes(&mut arg_concretes, &arg_pins);
+        }
+    }
     let receiver = live_receiver();
     let mut wrapper_items = Vec::with_capacity(r_args.len().saturating_sub(1));
     let mut wrapper_item_concretes = Vec::with_capacity(arg_concretes.len().saturating_sub(1));
