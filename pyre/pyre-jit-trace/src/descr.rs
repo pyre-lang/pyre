@@ -3169,14 +3169,14 @@ pub fn module_dict_object_mutate_mstrategy_descr() -> DescrRef {
     module_dict_object_field_descr("mutate_mstrategy")
 }
 
-/// `W_DictViewObject` — `w_dict` back-pointer plus the Keys/Values/Items
-/// kind tag.  Three Python-visible types share this layout
-/// (`DICT_KEYS_TYPE` / `DICT_VALUES_TYPE` / `DICT_ITEMS_TYPE`); the size
-/// descr names the keys type, and `fuse_boxing_alloc` captures the
-/// constructor's actual `ob_type` into `NewWithVtable.vtable`.
-/// `W_DictViewKeysObject.__init__` (`dictmultiobject.py`) is a two-field
-/// store; without this group `malloc_typed_managed` stays an un-lowered
-/// helper and a traced `d.keys()` declines descent.
+/// `W_DictViewObject` — base class group for the `w_dict` back-pointer plus
+/// the Keys/Values/Items kind tag. Never allocated; the three subclasses
+/// (`W_DictViewKeysObject` / `W_DictViewValuesObject` /
+/// `W_DictViewItemsObject`) have their own groups. Field rows here serve
+/// every `kind` / `w_dict` read. `W_DictViewKeysObject.__init__`
+/// (`dictmultiobject.py`) is a two-field store; without the subclass groups
+/// `malloc_typed_managed` stays an un-lowered helper and a traced `d.keys()`
+/// declines descent.
 static W_DICT_VIEW_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_object::dictmultiobject::{
         DICT_KEYS_TYPE, DICT_VIEW_KIND_OFFSET, DICT_VIEW_W_DICT_OFFSET, W_DICT_VIEW_GC_TYPE_ID,
@@ -3217,6 +3217,57 @@ static W_DICT_VIEW_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
         ],
         "W_DictViewObject",
         "dictmultiobject::W_DictViewObject",
+    )
+});
+
+fn build_dict_view_subclass_group(
+    size: usize,
+    vtable: usize,
+    simple_name: &'static str,
+    def_path: &'static str,
+) -> PyreObjectDescrGroup {
+    build_object_descr_group_inlining_parent(
+        size,
+        pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID,
+        vtable,
+        &[],
+        simple_name,
+        def_path,
+        &[],
+        &[],
+        "",
+        false,
+        &inherited_rows(&W_DICT_VIEW_DESCR_GROUP),
+    )
+}
+
+static W_DICT_VIEW_KEYS_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    use pyre_object::dictmultiobject::{DICT_KEYS_TYPE, W_DictViewKeysObject};
+    build_dict_view_subclass_group(
+        std::mem::size_of::<W_DictViewKeysObject>(),
+        &DICT_KEYS_TYPE as *const _ as usize,
+        "W_DictViewKeysObject",
+        "dictmultiobject::W_DictViewKeysObject",
+    )
+});
+
+static W_DICT_VIEW_VALUES_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    use pyre_object::dictmultiobject::{DICT_VALUES_TYPE, W_DictViewValuesObject};
+    build_dict_view_subclass_group(
+        std::mem::size_of::<W_DictViewValuesObject>(),
+        &DICT_VALUES_TYPE as *const _ as usize,
+        "W_DictViewValuesObject",
+        "dictmultiobject::W_DictViewValuesObject",
+    )
+});
+
+static W_DICT_VIEW_ITEMS_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
+    use pyre_object::dictmultiobject::{DICT_ITEMS_TYPE, W_DictViewItemsObject};
+    build_dict_view_subclass_group(
+        std::mem::size_of::<W_DictViewItemsObject>(),
+        &DICT_ITEMS_TYPE as *const _ as usize,
+        "W_DictViewItemsObject",
+        "dictmultiobject::W_DictViewItemsObject",
     )
 });
 
@@ -3551,8 +3602,8 @@ static W_CELL_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 /// one Rust STRUCT (`GeneratorIterator`) with three typeptrs. One SizeDescr
 /// (`descr.py get_size_descr`; `heaptracker.py` one descr per STRUCT); the
 /// group names `GENERATOR_TYPE`, and `fuse_boxing_alloc` captures the
-/// constructor `ob_type` into `NewWithVtable.vtable`, the `W_DictViewObject`
-/// shape. `GeneratorOrCoroutine._immutable_fields_ = ['pycode']`.
+/// constructor `ob_type` into `NewWithVtable.vtable`.
+/// `GeneratorOrCoroutine._immutable_fields_ = ['pycode']`.
 static W_GENERATOR_ITERATOR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_object::generator::{
         GeneratorIterator, W_GENERATOR_GC_TYPE_ID, W_GENERATOR_OBJECT_SIZE,
@@ -11658,6 +11709,43 @@ mod tests {
     }
 
     #[test]
+    fn dict_view_subclasses_carry_their_own_vtable() {
+        let cases: &[(&PyreObjectDescrGroup, usize, &str)] = &[
+            (
+                &*W_DICT_VIEW_KEYS_DESCR_GROUP,
+                &pyre_object::dictmultiobject::DICT_KEYS_TYPE as *const _ as usize,
+                "dictmultiobject::W_DictViewKeysObject",
+            ),
+            (
+                &*W_DICT_VIEW_VALUES_DESCR_GROUP,
+                &pyre_object::dictmultiobject::DICT_VALUES_TYPE as *const _ as usize,
+                "dictmultiobject::W_DictViewValuesObject",
+            ),
+            (
+                &*W_DICT_VIEW_ITEMS_DESCR_GROUP,
+                &pyre_object::dictmultiobject::DICT_ITEMS_TYPE as *const _ as usize,
+                "dictmultiobject::W_DictViewItemsObject",
+            ),
+        ];
+        for (group, vtable, path) in cases {
+            assert_eq!(group.size_descr.vtable(), *vtable);
+            for field_key in ["kind", "w_dict"] {
+                let parent = g9s4_listed_named(&*W_DICT_VIEW_DESCR_GROUP, field_key);
+                let child = g9s4_listed_named(group, field_key);
+                assert!(
+                    std::sync::Arc::ptr_eq(&parent, &child),
+                    "{path} listed {field_key} must be the parent Arc"
+                );
+            }
+            if crate::jitcode_runtime::packed_parent_layout_for(majit_ir::descr::path_hash(path))
+                .is_some()
+            {
+                g9s4_assert_shipped_payload(path, group);
+            }
+        }
+    }
+
+    #[test]
     fn g9s4_int_user_shipped_parent_owned_intval() {
         g9s4_assert_shipped_payload("intobject::W_IntObjectUser", &W_INT_USER_DESCR_GROUP);
         g9s4_assert_parent_owned_row(
@@ -18746,6 +18834,15 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     }),
     ("dictmultiobject::W_DictViewObject", || {
         LazyLock::force(&W_DICT_VIEW_DESCR_GROUP);
+    }),
+    ("dictmultiobject::W_DictViewKeysObject", || {
+        LazyLock::force(&W_DICT_VIEW_KEYS_DESCR_GROUP);
+    }),
+    ("dictmultiobject::W_DictViewValuesObject", || {
+        LazyLock::force(&W_DICT_VIEW_VALUES_DESCR_GROUP);
+    }),
+    ("dictmultiobject::W_DictViewItemsObject", || {
+        LazyLock::force(&W_DICT_VIEW_ITEMS_DESCR_GROUP);
     }),
     ("celldict::ObjectMutableCell", || {
         LazyLock::force(&W_OBJECT_MUTABLE_CELL_DESCR_GROUP);

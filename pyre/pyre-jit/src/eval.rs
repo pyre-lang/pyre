@@ -3215,12 +3215,10 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // `pypy/objspace/std/dictmultiobject.py` — three sibling
     // W_DictView*Object classes (Keys / Values / Items) each
-    // carry a `w_dict` PyObjectRef back to the source.  Pyre
-    // folds the three into one `W_DictViewObject` struct + tag; all
-    // three Python-visible PyTypes (`DICT_KEYS_TYPE` /
-    // `DICT_VALUES_TYPE` / `DICT_ITEMS_TYPE`) share the same tid
-    // / vtable / size / offsets so the view's `w_dict` slot is
-    // traced regardless of which kind it represents.
+    // carry a `w_dict` PyObjectRef back to the source.  The three
+    // structs embed `W_DictViewObject` and share its tid, size and
+    // pointer offsets so the view's `w_dict` slot is traced
+    // regardless of which kind it represents.
     let w_dict_view_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::dictmultiobject::W_DICT_VIEW_GC_TYPE_ID_CELL),
         || {
