@@ -1221,6 +1221,10 @@ pub struct FieldDescriptor {
 /// jtransform loads that word as `GETFIELD_RAW_I` then compares it to
 /// the target-width None word (`layout::target_host_niche_none_word`,
 /// `usize::MAX - 1` in the guest pointer).
+///
+/// `OptionCap` is the same for an `Option<Vec<T>>` field: `getattr` +
+/// `is None` to the annotator, and to jtransform the `cap` word compared
+/// with its None value (`vec_layout::option_none_cap_niche`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VecFieldPart {
     Buf,
@@ -1230,6 +1234,7 @@ pub enum VecFieldPart {
     FatMeta,
     FatVtable,
     HostNicheWord,
+    OptionCap,
     Cap,
 }
 

@@ -1168,8 +1168,10 @@ impl SomeObjectTrait for SomeRustVec {
     fn is_constant(&self) -> bool {
         self.base.const_box.is_some()
     }
+    /// The header address is null for `Option<Vec<T>>::None`; like
+    /// `SomeList`, the annotation does not say whether that can happen.
     fn can_be_none(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -2586,6 +2588,7 @@ impl SomeValue {
             ))),
             SomeValue::List(s) => Ok(SomeValue::List(SomeList::new(s.listdef.clone()))),
             SomeValue::Dict(s) => Ok(SomeValue::Dict(SomeDict::new(s.dictdef.clone()))),
+            SomeValue::RustVec(s) => Ok(SomeValue::RustVec(SomeRustVec::new((*s.s_item).clone()))),
             // `SomeInstance.noneify` reconstructs as
             // `SomeInstance(self.classdef, can_be_None=True)`, taking the
             // `flags={}` default: the flags do NOT survive. Carrying them
@@ -4490,6 +4493,9 @@ mod tests {
         )))));
         assert!(union(&b, &list).is_err());
         assert!(union(&list, &b).is_err());
+        // Nullable like `SomeList`: None leaves the annotation unchanged.
+        assert!(b.can_be_none());
+        assert_eq!(union(&b, &s_none()).expect("RustVec ∪ None"), b);
         for kind in VecItemKind::ALL {
             assert_eq!(SomeRustVec::for_kind(kind).item_kind(), Some(kind));
         }

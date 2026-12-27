@@ -37149,6 +37149,28 @@ fn object_gcarray_to_vec_calls_native_copy() {
                 && args.len() == 1)),
         "native copy missing: {ops:?}"
     );
+    // The helper returns the header address; the `Vec` value is its cast.
+    let word = ops
+        .iter()
+        .find(|op| call_is_leaf(op, "object_gcarray_to_raw_vec_header"))
+        .and_then(|op| op.result.as_ref())
+        .expect("copy result");
+    let header = ops
+        .iter()
+        .find(|op| {
+            call_is_leaf(op, "__cast_instance_intrinsic")
+                && matches!(&op.kind, OpKind::Call { args, .. }
+                    if args.first().and_then(|a| a.as_variable()) == Some(word))
+        })
+        .and_then(|op| op.result.as_ref())
+        .unwrap_or_else(|| panic!("the copied word is cast to the Vec header: {ops:?}"));
+    assert_eq!(
+        header.concretetype(),
+        Some(crate::front::mir::rust_vec_header_lltype(
+            majit_ir::rvec::VecItemKind::Ref,
+            Some("*mut PyObject")
+        ))
+    );
     assert!(
         !ops.iter()
             .any(|op| call_is_leaf(op, "ll_vec_newemptylist_r")
@@ -37416,7 +37438,7 @@ fn by_value_object_vec_arg_casts_rust_vec_ptr_to_r_uint() {
 
 /// `Option<Vec<PyObjectRef>>::as_deref` is the nullable object GcArray
 /// `Vec::as_slice` already copies into (`gcarray_from_pyobject_vec`).
-/// Header 0 is None (`convert_const(None)` on `FixedSizeListRepr`); a
+/// A null header is None (`convert_const(None)` on `FixedSizeListRepr`); a
 /// live header is the Some arm. `ll_vec_items_r` is the buffer address
 /// and must not be the dest word.
 #[test]
@@ -37489,10 +37511,10 @@ fn option_of_object_vec_as_deref_is_items_or_null_gcarray() {
         ops.iter().any(|op| {
             matches!(
                 &op.kind,
-                OpKind::BinOp { op, .. } if op == "ne"
+                OpKind::BinOp { op, .. } if op == "is_"
             )
         }),
-        "FLAG_UNSIGNED overlay disc is ne(header, 0); ops={ops:?}"
+        "the disc is `header is not None`; ops={ops:?}"
     );
     assert!(
         !ops.iter().any(|op| {
@@ -48097,11 +48119,11 @@ fn map_or_niche_raw_address_some_payload_is_cast_int_to_ptr() {
     }
 }
 
-/// `Rvalue::Discriminant` on a local one-word `Option<Vec<i64>>` lowers to
-/// the nullable header word zero-test (`ne`, 0), not a synthetic
-/// `__discriminant` field read on the `SomeInteger` overlay.
+/// `Rvalue::Discriminant` on a local one-word `Option<Vec<i64>>` is
+/// `x is not None` of the nullable header (`rnone.py` `rtype_is_None`), not
+/// a `__discriminant` field read.
 #[test]
-fn option_rust_vec_local_discriminant_uses_zero_test_not_field_read() {
+fn option_rust_vec_local_discriminant_is_a_none_test_not_field_read() {
     let payload_ty = interior_vec_of(&interior_i64());
     let opt_ty = option_adt_node(0, payload_ty.clone());
     let take = interior_opaque(
@@ -48129,21 +48151,20 @@ fn option_rust_vec_local_discriminant_uses_zero_test_not_field_read() {
         !has_disc_field_read,
         "one-word Option<Vec<i64>> discriminant must not emit FieldRead(\"__discriminant\"); ops={ops:?}"
     );
-    let has_ne_zero = ops.iter().any(|op| {
+    let has_none_test = ops.iter().any(|op| {
         matches!(
             &op.kind,
-            OpKind::BinOp { op: name, .. } if name == "ne"
+            OpKind::BinOp { op: name, .. } if name == "is_"
         )
     });
     assert!(
-        has_ne_zero,
-        "one-word Option<Vec<i64>> discriminant must lower to a nonzero test; ops={ops:?}"
+        has_none_test,
+        "one-word Option<Vec<i64>> discriminant must lower to a None test; ops={ops:?}"
     );
 }
 
-/// `Some.__pos_0` of `Option<Vec<i64>>` recasts the overlay integer as
-/// `Ptr(Struct(raw) "RustVec")` then `__cast_instance_intrinsic` onto
-/// the Vec root (`option_rust_vec_store_operand` inverse).
+/// `Some.__pos_0` of `Option<Vec<i64>>` is the Option value itself, the
+/// `Ptr(Struct(raw) "RustVec")` header narrowed to the Vec root.
 #[test]
 fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
@@ -48165,92 +48186,31 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
     );
     let body = lower_map_or_core_body(&llbc);
     let ops = graph_ops(&body);
-    let casts: Vec<&SpaceOperation> = ops
-        .iter()
-        .copied()
-        .filter(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str) == Some("cast_int_to_ptr"),
-            _ => false,
-        })
-        .collect();
-    assert_eq!(
-        casts.len(),
-        1,
-        "Some.__pos_0 retypes the overlay as Ptr(RustVec); ops={ops:?}"
-    );
-    let cast = casts[0];
-    let OpKind::Call {
-        args, result_ty, ..
-    } = &cast.kind
-    else {
-        panic!("cast_int_to_ptr is a Call");
-    };
-    assert_eq!(
-        args.len(),
-        2,
-        "cast_int_to_ptr(PTRTYPE, int); args={args:?}"
-    );
-    assert!(
-        matches!(
-            &args[0],
-            crate::model::LinkArg::Const(c)
-                if matches!(c.value, crate::flowspace::model::ConstValue::LowLevelType(_))
-        ),
-        "PtrT is the raw Ptr constant, got {:?}",
-        args[0]
-    );
-    assert_eq!(
-        result_ty,
-        &ValueType::Int,
-        "raw Ptr getkind is int; ops={ops:?}"
-    );
-    let ptr = cast
-        .result
-        .as_ref()
-        .expect("cast_int_to_ptr writes a result");
-    let overlay = args
-        .get(1)
-        .and_then(crate::model::LinkArg::as_variable)
-        .expect("cast_int_to_ptr int operand");
-    assert_ne!(
-        ptr.id(),
-        overlay.id(),
-        "payload is not a bare alias of the overlay integer; ops={ops:?}"
-    );
-    let ct = ptr.concretetype.borrow();
-    let Some(LowLevelType::Ptr(ptr_ty)) = ct.as_ref() else {
-        panic!("cast concretetype is Ptr(RustVec), got {ct:?}");
-    };
-    let PtrTarget::Struct(st) = &ptr_ty.TO else {
-        panic!("cast Ptr of the RustVec header, got {:?}", ptr_ty.TO);
-    };
-    assert_eq!(st._name, "RustVec");
-    assert_eq!(st._gckind, GcKind::Raw);
     let vec_cast = ops
         .iter()
         .copied()
-        .find(|op| crate::model::cast_instance_of(&op.kind, ptr).is_some())
-        .unwrap_or_else(|| {
-            panic!("Vec-root __cast_instance_intrinsic of the header ptr; ops={ops:?}")
-        });
-    let root = crate::model::cast_instance_root(&vec_cast.kind).expect("Vec-root name");
-    assert!(
-        root.starts_with("Vec<"),
-        "Vec-root cast names the payload Vec, got {root}; ops={ops:?}"
-    );
-    // The tag is the truth of the same word, not a field of a shell.
-    let tag = ops
+        .find(|op| {
+            crate::model::cast_instance_root(&op.kind).is_some_and(|root| root.starts_with("Vec<"))
+        })
+        .unwrap_or_else(|| panic!("the payload is the Vec-root narrow; ops={ops:?}"));
+    let header = vec_cast.result.as_ref().expect("the narrow has a result");
+    let ct = header.concretetype.borrow();
+    let Some(LowLevelType::Ptr(ptr_ty)) = ct.as_ref() else {
+        panic!("payload concretetype is Ptr(RustVec), got {ct:?}");
+    };
+    let PtrTarget::Struct(st) = &ptr_ty.TO else {
+        panic!("payload is the RustVec header, got {:?}", ptr_ty.TO);
+    };
+    assert_eq!(st._name, "RustVec");
+    assert_eq!(st._gckind, GcKind::Raw);
+    // The tag is `x is not None` of the same word, not a field of a shell.
+    let is_none = ops
         .iter()
         .find_map(|op| match &op.kind {
-            OpKind::BinOp { op: name, lhs, .. } if name == "ne" => {
-                Some((lhs, op.result.as_ref().expect("ne writes a result")))
-            }
+            OpKind::BinOp { op: name, .. } if name == "is_" => op.result.as_ref(),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("the tag is ne(word, 0); ops={ops:?}"));
+        .unwrap_or_else(|| panic!("the tag tests the header for None; ops={ops:?}"));
     assert!(
         !ops.iter().any(|op| matches!(
             &op.kind,
@@ -48263,10 +48223,10 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
         .find_map(|op| match &op.kind {
             OpKind::UnaryOp {
                 op: name, operand, ..
-            } if name == "bool" && operand == tag.1 => op.result.as_ref(),
+            } if name == "bool" && operand == is_none => op.result.as_ref(),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("bool(tag) precedes the switch; ops={ops:?}"));
+        .unwrap_or_else(|| panic!("bool(is_none) precedes the switch; ops={ops:?}"));
     let head = body
         .blocks
         .iter()
@@ -48286,17 +48246,15 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
     );
 }
 
-/// `Some.__pos_0` of `Option<Vec<&str>>` recasts the overlay as the
+/// `Some.__pos_0` of `Option<Vec<&str>>` is the Option value as the
 /// `RustVec` header of `GCREF` items. The cast root is the canonical
 /// `Vec<GCREF>` spelling `project_rust_vec` accepts.
 #[test]
 fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
-    use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::bookkeeper::Bookkeeper;
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::{GCREF, GcKind, LowLevelType, PtrTarget};
     use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
-    use crate::translator::rtyper::rtyper::RPythonTyper;
 
     let str_ty = serde_json::json!({"Adt": {"builtin": "Str"}});
     let payload_ty = interior_vec_of(&interior_shared(str_ty));
@@ -48322,61 +48280,14 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
 
     let body = lower_map_or_core_body(&llbc);
     let ops = graph_ops(&body);
-    let casts: Vec<&SpaceOperation> = ops
+    let vec_cast = ops
         .iter()
         .copied()
-        .filter(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str) == Some("cast_int_to_ptr"),
-            _ => false,
+        .find(|op| {
+            crate::model::cast_instance_root(&op.kind).is_some_and(|root| root.starts_with("Vec<"))
         })
-        .collect();
-    assert_eq!(
-        casts.len(),
-        1,
-        "Some.__pos_0 retypes the overlay as Ptr(RustVec); ops={ops:?}"
-    );
-    let cast = casts[0];
-    let OpKind::Call {
-        args, result_ty, ..
-    } = &cast.kind
-    else {
-        panic!("cast_int_to_ptr is a Call");
-    };
-    assert_eq!(
-        args.len(),
-        2,
-        "cast_int_to_ptr(PTRTYPE, int); args={args:?}"
-    );
-    assert!(
-        matches!(
-            &args[0],
-            crate::model::LinkArg::Const(c)
-                if matches!(c.value, crate::flowspace::model::ConstValue::LowLevelType(_))
-        ),
-        "PtrT is the raw Ptr constant, got {:?}",
-        args[0]
-    );
-    assert_eq!(
-        result_ty,
-        &ValueType::Int,
-        "raw Ptr getkind is int; ops={ops:?}"
-    );
-    let ptr = cast
-        .result
-        .as_ref()
-        .expect("cast_int_to_ptr writes a result");
-    let overlay = args
-        .get(1)
-        .and_then(crate::model::LinkArg::as_variable)
-        .expect("cast_int_to_ptr int operand");
-    assert_ne!(
-        ptr.id(),
-        overlay.id(),
-        "payload is not a bare alias of the overlay integer; ops={ops:?}"
-    );
+        .unwrap_or_else(|| panic!("the payload is the Vec-root narrow; ops={ops:?}"));
+    let ptr = vec_cast.result.as_ref().expect("the narrow has a result");
     let ct = ptr.concretetype.borrow();
     let Some(header_ty) = ct.as_ref() else {
         panic!("cast concretetype is Ptr(RustVec), got {ct:?}");
@@ -48389,13 +48300,8 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     };
     assert_eq!(st._name, "RustVec");
     assert_eq!(st._gckind, GcKind::Raw);
-    let vec_cast = ops
-        .iter()
-        .copied()
-        .find(|op| crate::model::cast_instance_of(&op.kind, ptr).is_some())
-        .unwrap_or_else(|| {
-            panic!("Vec-root __cast_instance_intrinsic of the header ptr; ops={ops:?}")
-        });
+    let item = rust_vec_item_lltype(header_ty).expect("RustVec item");
+    assert_eq!(item, &*GCREF, "string-view header items are GCREF");
     let root = crate::model::cast_instance_root(&vec_cast.kind).expect("Vec-root name");
     let word = crate::layout::target_word_size();
     assert_eq!(
@@ -48415,28 +48321,10 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     let s_root = bk
         .project_rust_vec(root)
         .expect("canonical Vec<GCREF> projects");
-    // `rtype_cast_instance_intrinsic` returns the operand unchanged only when
-    // both reprs share one lowleveltype.
-    let ann = RPythonAnnotator::new(None, None, None, false);
-    let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-    rtyper
-        .initialize_exceptiondata()
-        .expect("initialize_exceptiondata");
-    let r_root = rtyper.getrepr(&s_root).expect("RustVecRepr");
-    assert_eq!(
-        header_ty,
-        r_root.lowleveltype(),
-        "PTRTYPE is the RustVecRepr of the Vec-root cast"
-    );
-    let stamped = vec_cast
-        .result
-        .as_ref()
-        .and_then(|var| var.concretetype())
-        .expect("the Vec-root cast is stamped");
-    assert_eq!(
-        rust_vec_item_lltype(&stamped),
-        Some(&*GCREF),
-        "string-view header items are GCREF"
+    // The Option value is the header, so no integer is cast to a pointer.
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "cast_int_to_ptr")),
+        "the payload has no cast_int_to_ptr; ops={ops:?}"
     );
     assert!(
         matches!(s_root, SomeValue::RustVec(_)),
@@ -72514,7 +72402,7 @@ pub(in crate::front::mir) fn disc_site(
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,
-        result_option_of_rust_vec: false,
+        result_rust_vec_lltype: None,
         niche_null_cast: None,
         int_null: None,
         result_int_null: None,
@@ -73005,7 +72893,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
-            option_of_rust_vec: false,
+            rust_vec_null: None,
             declared_value_type: None,
             ty: ValueType::Int,
             skip_signed_paint: false,
@@ -73071,7 +72959,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
-            option_of_rust_vec: false,
+            rust_vec_null: None,
             declared_value_type: None,
             ty: ValueType::Int,
             skip_signed_paint: false,

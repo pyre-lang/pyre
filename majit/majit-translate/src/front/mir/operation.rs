@@ -8449,14 +8449,6 @@ impl<'a> Lowering<'a> {
                         ) {
                             return Ok((None, self.cast_ref_word(mir_bb, value, &root)));
                         }
-                        // Overlay word: the Vec header address as int, so
-                        // None (`UnsignedZero`) and Some share the int bank.
-                        if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
-                            let bb_id = self.emit_bb(mir_bb);
-                            let stored =
-                                option_rust_vec_store_operand(&mut self.graph, bb_id, &value);
-                            return Ok((None, stored));
-                        }
                         Ok(self.retag_error_carrier(dest_ty, value))
                     }
                     AggregateShape::Ctor(mut ctor) => {
@@ -9186,8 +9178,8 @@ impl<'a> Lowering<'a> {
                 // `HostNicheWord` so jtransform loads the first word as
                 // `GETFIELD_RAW_I` of an `_immutable_fields_` slot
                 // (`getfield_raw_i_pure` folds on a constant Signature).
-                // `Option<Vec<one-word>>` is the same 24-byte host niche
-                // with cap high-bit (`host_tag.rs`). Peel
+                // `Option<Vec<T>>` is the same with a list and the niche in
+                // the `cap` word (`OptionCap`). Peel
                 // `Discriminant(*(&self.field))` to the Field.
                 let cow_field_place: &Place = match &place.kind {
                     PlaceKind::Projection(inner, ProjectionElem::Atom(name)) if name == "Deref" => {
@@ -9200,7 +9192,7 @@ impl<'a> Lowering<'a> {
                         &cow_field_place.kind
                         && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                         && tyref_is_option_of_header_niche(&place.ty, self.llbc)
-                        && let Some(tag) = self.raw_enum_host_tag(&place.ty)?
+                        && self.raw_enum_host_tag(&place.ty)?.is_some()
                         && let Some((f_owner_root, f_name, _f_ty, f_owner_id, f_host_index)) =
                             self.resolve_adt_field(&f_base.ty, field_payload)?
                     {
@@ -9221,7 +9213,6 @@ impl<'a> Lowering<'a> {
                             f_owner_id,
                             f_host_index,
                             owner_gc,
-                            tag,
                             pure,
                         ))
                     } else {
@@ -9234,36 +9225,17 @@ impl<'a> Lowering<'a> {
                     f_owner_id,
                     f_host_index,
                     owner_gc,
-                    tag,
                     pure,
                 )) = cow_option_field
                 {
                     let base = self.resolve_place(mir_bb, f_base)?;
-                    if tyref_is_option_of_inline_vec(&place.ty, self.llbc) {
-                        let bb_id = self.emit_bb(mir_bb);
-                        let field = FieldDescriptor::new(f_name, Some(f_owner_root))
-                            .with_owner_id(f_owner_id)
-                            .with_host_index(f_host_index)
-                            .with_owner_declared_gc(owner_gc)
-                            .with_inline_vec(false)
-                            .with_vec_part(crate::model::VecFieldPart::Cap);
-                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                            result: Some(res.clone()),
-                            kind: OpKind::FieldRead {
-                                base,
-                                field,
-                                ty: ValueType::Int,
-                                pure,
-                            },
-                        });
-                        return Ok((None, self.emit_host_variant_index(mir_bb, res, &tag)));
-                    }
+                    let part = option_field_niche_part(&place.ty, self.llbc);
                     let field = FieldDescriptor::new(f_name, Some(f_owner_root))
                         .with_owner_id(f_owner_id)
                         .with_host_index(f_host_index)
-                        .with_owner_declared_gc(owner_gc)
-                        .with_vec_part(crate::model::VecFieldPart::HostNicheWord);
-                    return self.emit_string_option_field_is_some(mir_bb, base, field, pure, res);
+                        .with_owner_declared_gc(owner_gc);
+                    self.emit_option_field_is_some(mir_bb, base, field, part, pure, res.clone());
+                    return Ok((None, res));
                 }
                 // `match &field` is `Discriminant(*(&field))`.
                 // The `&field` is a `taken_by_address` FieldRead that
@@ -9274,7 +9246,7 @@ impl<'a> Lowering<'a> {
                 // `int_add`). `Option<Vec>` also recovers a GC parent-field
                 // value read (`InteriorPtrRepr` `parentptrtype`).
                 let cow_addr_field = if tyref_is_option_of_header_niche(&place.ty, self.llbc)
-                    && let Some(tag) = self.raw_enum_host_tag(&place.ty)?
+                    && self.raw_enum_host_tag(&place.ty)?.is_some()
                     && let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &place.kind
                     && name == "Deref"
                     && let PlaceKind::Local(i) = &inner.kind
@@ -9289,45 +9261,27 @@ impl<'a> Lowering<'a> {
                             &self.graph,
                             &gc_parent_inline_vec_field_var(&self.graph, &addr).unwrap_or(addr),
                         )
-                        .map(|(base, field)| (base, field, tag, true))
                     } else {
                         Self::address_taken_field_producer(&self.graph, &addr)
-                            .map(|(base, field)| (base, field, tag, false))
                     }
                 } else {
                     None
                 };
-                if let Some((base, mut field, tag, is_vec)) = cow_addr_field {
-                    field.taken_by_address = false;
-                    field.inline_vec = false;
+                if let Some((base, mut field)) = cow_addr_field {
                     if field.owner_declared_gc.is_none() {
                         field.owner_declared_gc = Some(false);
                     }
                     let pure = field.owner_root.as_deref().is_some_and(|owner| {
                         self.owner_path_field_declared_immutable(owner, &field.name)
                     });
-                    if is_vec {
-                        field.vec_part = Some(crate::model::VecFieldPart::Cap);
-                        let bb_id = self.emit_bb(mir_bb);
-                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                            result: Some(res.clone()),
-                            kind: OpKind::FieldRead {
-                                base,
-                                field,
-                                ty: ValueType::Int,
-                                pure,
-                            },
-                        });
-                        return Ok((None, self.emit_host_variant_index(mir_bb, res, &tag)));
-                    }
-                    field.vec_part = Some(crate::model::VecFieldPart::HostNicheWord);
-                    return self.emit_string_option_field_is_some(mir_bb, base, field, pure, res);
+                    let part = option_field_niche_part(&place.ty, self.llbc);
+                    self.emit_option_field_is_some(mir_bb, base, field, part, pure, res.clone());
+                    return Ok((None, res));
                 }
                 // Non-one-word `Option<Vec<T>>` (e.g. `Option<Vec<Vec<u8>>>`)
                 // keeps the explicit shell tag (`tyref_is_niche_option` is
                 // false). One-word `Option<Vec<T>>` is the nullable header
-                // integer word and falls through to
-                // `option_nonzero_word_kind_deref_receiver` below. Native
+                // and takes its null test below. Native
                 // residual is the cap niche; do not run
                 // `host_variant_index` of that niche on a 0/1 shell tag.
                 if tyref_is_option_of_inline_vec(&place.ty, self.llbc)
@@ -9586,11 +9540,20 @@ impl<'a> Lowering<'a> {
                 // resolved (`core::option::Option<NonZero<usize>>`). The
                 // payload walk misses some hash-consed generics that this
                 // suffix still names.
+                let option_vec_ty = {
+                    let peeled = tyref_shared_borrow_option_pointee(&place.ty, self.llbc);
+                    let option_ty = peeled.as_ref().unwrap_or(&place.ty);
+                    tyref_option_of_rust_vec_item_kind(option_ty, self.llbc)
+                        .map(|_| clone_tyref(option_ty))
+                };
+                if let Some(option_ty) = option_vec_ty {
+                    let base = self.resolve_place(mir_bb, place)?;
+                    let tag = self.emit_local_option_vec_tag(mir_bb, base, &option_ty);
+                    return Ok((None, tag));
+                }
                 let nonzero_kind = option_nonzero_word_kind_deref_receiver(&place.ty, self.llbc);
                 if let Some(kind) = nonzero_kind {
                     let unsigned = kind == ValueType::Unsigned;
-                    let inline_vec_ty = tyref_is_option_of_inline_vec(&place.ty, self.llbc)
-                        .then(|| clone_tyref(&place.ty));
                     let base = self.resolve_place(mir_bb, place)?;
                     let bb_id = self.emit_bb(mir_bb);
                     let none = self
@@ -9605,9 +9568,6 @@ impl<'a> Lowering<'a> {
                         },
                     });
                     self.niche_disc_vars.insert(res.id());
-                    if let Some(ty) = inline_vec_ty {
-                        self.native_header_tag_sites.push((res.clone(), ty));
-                    }
                     return Ok((
                         Some(OpKind::BinOp {
                             op: "ne".to_string(),
@@ -9771,35 +9731,20 @@ impl<'a> Lowering<'a> {
         None
     }
 
-    /// `getattr` of a host-niche string-option field, then `is None`
-    /// (`rnone.py` `rtype_is_None` of a nullable `StringRepr`). jtransform
-    /// turns that `is_` into `GETFIELD_RAW_I` of the first word plus
-    /// equality with `GcRef::NO_CONCRETE`.
-    fn emit_string_option_field_is_some(
+    /// The discriminant of the header-niched Option field `field` of `base`
+    /// into `res` ([`push_option_field_is_some`]).
+    pub(in crate::front::mir) fn emit_option_field_is_some(
         &mut self,
         mir_bb: usize,
         base: Variable,
         field: FieldDescriptor,
+        part: crate::model::VecFieldPart,
         pure: bool,
         res: Variable,
-    ) -> Result<(Option<OpKind>, Variable), LowerError> {
-        let field_val = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    ) {
         let bb_id = self.emit_bb(mir_bb);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(field_val.clone()),
-            kind: OpKind::FieldRead {
-                base,
-                field,
-                ty: ValueType::Str,
-                pure,
-            },
-        });
-        self.graph
-            .push_niche_is_some(bb_id, field_val, None, None, res.clone());
         self.niche_disc_vars.insert(res.id());
-        Ok((None, res))
+        push_option_field_is_some(&mut self.graph, bb_id, base, field, part, pure, res);
     }
 
     /// GC `Vec<one-word>` or `Option<Vec<one-word>>` field. `&field` is
@@ -10134,65 +10079,43 @@ impl<'a> Lowering<'a> {
     }
 
     /// Tag of a JIT-local `Option<Vec<T>>`. For one-word items the value is
-    /// the word `aggregate_shape` builds, the `RustVec` header address or 0
-    /// for `None`, and the tag is the truth of that word (`rint.py`
-    /// `IntegerRepr.rtype_bool`). Other items keep the tagged shell.
+    /// the nullable `RustVec` header and the tag is `x is not None`
+    /// (`rnone.py` `rtype_is_None`). Other items keep the tagged shell.
     ///
-    /// The word tag is a bool, recorded in `niche_disc_vars`. It is also a
-    /// native header tag site: `finish_gc_header_views` rewrites it when the
-    /// value turns out to be a GC parent's inline header.
+    /// The null test is a bool, recorded in `niche_disc_vars`.
+    /// `finish_gc_header_views` rewrites it when the value turns out to be a
+    /// GC parent's inline header.
     pub(in crate::front::mir) fn emit_local_option_vec_tag(
         &mut self,
         mir_bb: usize,
         base: Variable,
         ty: &TyRef,
     ) -> Variable {
-        if tyref_option_of_rust_vec_item_kind(ty, self.llbc).is_none() {
+        let Some(null) = option_of_rust_vec_null(ty, self.llbc) else {
             return self.emit_explicit_shell_tag(mir_bb, base, ty);
-        }
+        };
         let bb_id = self.emit_bb(mir_bb);
-        let none = self
-            .graph
-            .push_op_var(bb_id, OpKind::ConstInt(0), true)
-            .expect("ConstInt");
         let tag = self
             .graph
-            .push_op_var(
-                bb_id,
-                OpKind::BinOp {
-                    op: "ne".to_string(),
-                    lhs: base,
-                    rhs: none,
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .expect("BinOp");
-        self.native_header_tag_sites
-            .push((tag.clone(), clone_tyref(ty)));
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph
+            .push_niche_is_some(bb_id, base, Some(&null), None, tag.clone());
         self.niche_disc_vars.insert(tag.id());
         tag
     }
 
-    /// `RustVec` header held by the one-word `Option<Vec<T>>` value `word`,
-    /// the inverse of [`option_rust_vec_store_operand`]. `None` when the
-    /// items of `option_ty` are not one word.
+    /// `value` as the `RustVec` header that is the `Some` payload of the
+    /// one-word `Option<Vec<T>>`. `None` when the items of `option_ty` are
+    /// not one word.
     pub(in crate::front::mir) fn recast_option_vec_word(
         &mut self,
         mir_bb: usize,
-        word: Variable,
+        value: Variable,
         option_ty: &TyRef,
     ) -> Option<Variable> {
         let proj = tyref_option_of_rust_vec_projection(option_ty, self.llbc)?;
-        let bb_id = self.emit_bb(mir_bb);
-        let ptr = emit_dest_typed_cast_int_to_ptr(
-            &mut self.graph,
-            bb_id,
-            word,
-            rust_vec_repr_lltype(proj.kind, Some(&proj.annotation_item)),
-        );
         let root = format!("Vec<{}>", proj.annotation_item);
-        let cast = self.cast_ref_word(mir_bb, ptr, &root);
+        let cast = self.cast_ref_word(mir_bb, value, &root);
         cast.set_concretetype(Some(rust_vec_header_lltype(
             proj.kind,
             Some(&proj.annotation_item),
@@ -14997,16 +14920,12 @@ impl<'a> Lowering<'a> {
             )?;
             return Ok(());
         }
-        let (value, ty) = if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
+        let (value, ty) = if let Some(null) = option_of_rust_vec_null(dest_ty, self.llbc) {
             let stored = match value {
-                LinkArg::Value(var) => option_rust_vec_store_operand(&mut self.graph, bb_id, &var),
+                LinkArg::Value(var) if value_is_void(&var) => null.push(&mut self.graph, bb_id),
+                LinkArg::Value(var) => var,
                 LinkArg::Const(constant) => match &constant.value {
-                    crate::flowspace::model::ConstValue::None
-                    | crate::flowspace::model::ConstValue::Int(0)
-                    | crate::flowspace::model::ConstValue::UInt(0) => self
-                        .graph
-                        .push_op_var(bb_id, OpKind::ConstInt(0), true)
-                        .expect("ConstInt"),
+                    crate::flowspace::model::ConstValue::None => null.push(&mut self.graph, bb_id),
                     _ => {
                         return Err(LowerError::Unsupported(
                             "Option<Vec> field store of a non-null constant".to_string(),
@@ -16619,15 +16538,12 @@ impl<'a> Lowering<'a> {
                     // the niched cap word is not a GCREF base.
                     //
                     // When the Option is held by value (not a parent-field
-                    // inline vec), inverse of `option_rust_vec_store_operand`:
+                    // inline vec), its value is that header:
                     // `rlist.py` `AbstractBaseListRepr.convert_const` of None
                     // is `null_const` (`lltypesystem/rlist.py`
                     // `BaseListRepr.null_const` / `nullptr(self.LIST)`).
                     // `annotator/model.py` `SomeList` is that nullable list
-                    // pointer. A one-word-item `Option<Vec<T>>` overlay is
-                    // the header address as Signed; `Some.__pos_0` recasts
-                    // it to the `SomeRustVec` header so `VecOp::Items` can
-                    // read `items`.
+                    // pointer, so `Some.__pos_0` is the value itself.
                     if field_name == "__pos_0"
                         && (tyref_option_of_rust_vec_item_kind(&inner.ty, self.llbc).is_some()
                             || tyref_is_option_of_inline_vec(&inner.ty, self.llbc)
@@ -18625,7 +18541,12 @@ impl<'a> Lowering<'a> {
         // of the payload repr — `push_niche_null_ptr`, the same helper
         // `option_try` `return_niche` uses. Pointer and string niches
         // both go through `tyref_is_niche_option_ptr`.
-        if self.tyref_is_niche_option_ptr(dest_ty) {
+        //
+        // `Option<Vec<T>>` of one-word items is that same nullable pointer:
+        // `Some` is the `RustVec` header and `None` its null.
+        if self.tyref_is_niche_option_ptr(dest_ty)
+            || tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some()
+        {
             return Ok(if n_operands == 0 {
                 AggregateShape::NicheNull
             } else {
@@ -18679,23 +18600,6 @@ impl<'a> Lowering<'a> {
                 }),
                 n => Err(LowerError::Unsupported(format!(
                     "Option<NonZero> aggregate has {n} operands"
-                ))),
-            };
-        }
-        // `Option<Vec<T>>` is the nullable `RustVec` header address
-        // (`rrustvec.rs rust_vec_lltype`; FLAG_UNSIGNED overlay). None is
-        // integer 0; Some is that header. A tagged Option instance is a
-        // GC object; `as_deref`'s `ne(header, 0)` would then treat the
-        // object as a live header (`gcarray_from_pyobject_vec`).
-        if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
-            return match n_operands {
-                0 => Ok(AggregateShape::Discriminant(0)),
-                1 => Ok(AggregateShape::Operand {
-                    index: 0,
-                    transparent: false,
-                }),
-                n => Err(LowerError::Unsupported(format!(
-                    "Option<Vec> aggregate has {n} operands"
                 ))),
             };
         }
@@ -19225,14 +19129,9 @@ impl<'a> Lowering<'a> {
                         )
                         .map(|nested| struct_copy_owner_keys(nested, self.tombstoned_leaves).0)
                     }),
-                    option_of_rust_vec: declared_ty.is_some_and(|ty| {
-                        tyref_option_of_rust_vec_item_kind(ty, self.llbc).is_some()
-                    })
-                        || majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
-                            &field_ty,
-                            crate::layout::target_word_size(),
-                        )
-                        .is_some(),
+                    rust_vec_null: declared_ty
+                        .and_then(|ty| option_of_rust_vec_null(ty, self.llbc))
+                        .or_else(|| option_of_rust_vec_spelling_null(&field_ty)),
                     declared_value_type,
                     ty,
                     skip_signed_paint,

@@ -36,9 +36,10 @@ use crate::translator::rtyper::lltypesystem::lltype::{
     Array, FuncType, GCREF, GcKind, LowLevelType, Ptr, PtrTarget, Struct, functionptr,
 };
 use crate::translator::rtyper::rlist::{
-    FixedSizeListRepr, ListIteratorRepr, ListLayout, ll_vec_copy_from_fixed_list_helper,
-    ll_vec_copy_from_fixed_list_into, rtype_bltn_list_via_ll_copy,
-    rtype_delslice_via_ll_listdelslice, rtype_getslice_via_ll_listslice,
+    FixedSizeListRepr, ListIteratorRepr, ListLayout, list_null_const,
+    ll_vec_copy_from_fixed_list_helper, ll_vec_copy_from_fixed_list_into,
+    rtype_bltn_list_via_ll_copy, rtype_delslice_via_ll_listdelslice,
+    rtype_getslice_via_ll_listslice,
 };
 use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, hop_arg_const_string, inputconst_from_lltype,
@@ -874,6 +875,12 @@ impl Repr for RustVecRepr {
 
     fn repr_class_id(&self) -> super::pairtype::ReprClassId {
         super::pairtype::ReprClassId::RustVecRepr
+    }
+
+    /// `AbstractBaseListRepr.convert_const(None)`: the null header address.
+    /// There are no prebuilt `Vec` constants.
+    fn convert_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
+        list_null_const(&self.lltype, value)
     }
 
     /// Same iterator as a resized list: `ListIteratorRepr` over the header
@@ -2349,6 +2356,21 @@ mod tests {
         assert_eq!(ops.ops.len(), 1);
         assert_eq!(ops.ops[0].opname, "setfield");
         assert_eq!(ops.ops[0].args.len(), 3);
+    }
+
+    /// None is the null header address (`rlist.py` `null_const`); no other
+    /// constant is a `Vec`.
+    #[test]
+    fn convert_const_none_is_the_null_header() {
+        let (_ann, rtyper) = setup_rtyper();
+        let repr = rust_vec_repr(&rtyper, VecItemKind::Ref);
+        let none = repr.convert_const(&ConstValue::None).expect("None");
+        assert_eq!(none.concretetype.as_ref(), Some(repr.lowleveltype()));
+        let ConstValue::LLPtr(ptr) = &none.value else {
+            panic!("null header must be an LLPtr, got {none:?}");
+        };
+        assert!(!ptr.nonzero());
+        assert!(repr.convert_const(&ConstValue::Int(0)).is_err());
     }
 
     /// `PtrRepr.rtype_getattr` (rptr.py): `getfield` of the header `len`,

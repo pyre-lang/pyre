@@ -1630,8 +1630,8 @@ fn window_pair_newtuple(
 }
 
 /// Cap+Buf+Len FieldWrites of one declared-GC `(base, field.name)` whose
-/// values are the three header words of one Vec. Rebuilt as one `setattr`
-/// of that Vec (`classdesc.py` `ClassDef.generalize_attr`; `rclass.py`
+/// values are the three header words of one Vec, or of the None of an
+/// `Option<Vec>`. Rebuilt as one `setattr` of that value (`classdesc.py` `ClassDef.generalize_attr`; `rclass.py`
 /// `InstanceRepr.rtype_setattr`). Incomplete triples stay per-word setattr.
 struct VecHeaderFieldWrite {
     at: usize,
@@ -1644,6 +1644,8 @@ struct VecHeaderFieldWrite {
 }
 
 enum VecHeaderSource {
+    /// The words of `Option<Vec<T>>::None`.
+    None,
     Local(Variable),
     ParentField {
         parent: Variable,
@@ -1854,6 +1856,15 @@ fn vec_header_source(
     let cap_op = producer_op(operations, cap_val)?;
     let buf_op = producer_op(operations, buf_val)?;
     let len_op = producer_op(operations, len_val)?;
+    // The niche is no capacity a `Vec` can have, so these words are `None`.
+    let none_cap = crate::vec_layout::option_none_cap_niche(crate::layout::target_word_size());
+    if matches!(
+        (&cap_op.kind, &buf_op.kind, &len_op.kind),
+        (OpKind::ConstUInt(cap), OpKind::ConstUInt(0), OpKind::ConstUInt(0))
+            if *cap == none_cap as u64
+    ) {
+        return Some(VecHeaderSource::None);
+    }
     if let Some(src) = vec_header_local_source(operations, cap_op, buf_op, len_op) {
         return Some(VecHeaderSource::Local(src));
     }
@@ -9404,6 +9415,15 @@ fn function_graph_to_flowspace_inner(
                     field_without_part.vec_part = None;
                     field_without_part.inline_vec = false;
                     match &triple.source {
+                        VecHeaderSource::None => {
+                            translated_ops.extend(setattr_instance_field(
+                                base_hl,
+                                &field_without_part,
+                                Hlvalue::Constant(Constant::new(ConstValue::None)),
+                                result,
+                                call_registry,
+                            )?);
+                        }
                         VecHeaderSource::Local(src) => {
                             let src_hl = lookup_operand(&value_map, src, legacy_op, "vec")?;
                             translated_ops.extend(setattr_instance_field(
@@ -19666,6 +19686,11 @@ mod tests {
                     ConstValue::byte_str("storage"),
                 ),
                 (
+                    FieldDescriptor::new("cached", Some("Object".into())).with_inline_vec(true),
+                    "getattr",
+                    ConstValue::byte_str("cached"),
+                ),
+                (
                     FieldDescriptor::new("__pos_1", Some("Tuple<i64,Vec<*mut PyObject>>".into())),
                     "getitem",
                     ConstValue::Int(1),
@@ -19702,26 +19727,23 @@ mod tests {
                 assert_eq!(read.args[0], vec.result);
                 assert_eq!(read.result, result);
             }
-            for name in ["bytes", "cached"] {
-                let mut graph = LegacyGraph::new("translate_op_no_vec_header_fixture");
-                let vars = mint_vars(&mut graph, 3);
-                let value_map: HashMap<Variable, Hlvalue> = vars[1..]
-                    .iter()
-                    .map(|v| (v.clone(), Hlvalue::Variable(Variable::new())))
-                    .collect();
-                let op = SpaceOperation {
-                    result: Some(vars[2].clone()),
-                    kind: OpKind::FieldRead {
-                        base: vars[1].clone(),
-                        field: FieldDescriptor::new(name, Some("Object".into()))
-                            .with_vec_part(part),
-                        ty: ValueType::Int,
-                        pure: false,
-                    },
-                };
-                let err = translate_op(&op, &value_map, &registry).expect_err("no Vec header");
-                assert!(err.to_string().contains("is not a Vec header"), "{err}");
-            }
+            let mut graph = LegacyGraph::new("translate_op_no_vec_header_fixture");
+            let vars = mint_vars(&mut graph, 3);
+            let value_map: HashMap<Variable, Hlvalue> = vars[1..]
+                .iter()
+                .map(|v| (v.clone(), Hlvalue::Variable(Variable::new())))
+                .collect();
+            let op = SpaceOperation {
+                result: Some(vars[2].clone()),
+                kind: OpKind::FieldRead {
+                    base: vars[1].clone(),
+                    field: FieldDescriptor::new("bytes", Some("Object".into())).with_vec_part(part),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+            };
+            let err = translate_op(&op, &value_map, &registry).expect_err("no Vec header");
+            assert!(err.to_string().contains("is not a Vec header"), "{err}");
         }
     }
 
@@ -21266,6 +21288,7 @@ mod tests {
     /// value (`classdesc.py` `ClassDef.generalize_attr`): the source local,
     /// or a `getattr` of the parent field the words were read from
     /// (`rclass.py` `InstanceRepr.getfield`, `InstanceRepr.rtype_setattr`).
+    /// The words of an `Option<Vec>`'s None are the constant None.
     /// A Cap write alone is not a triple and stores its word.
     #[test]
     fn function_graph_to_flowspace_rebuilds_vec_header_field_writes_as_one_setattr() {
@@ -21339,6 +21362,13 @@ mod tests {
             read(&vars[4], src, holder_items_part(Buf)),
             read(&vars[5], src, holder_items_part(Len)),
         ];
+        let none_cap = crate::vec_layout::option_none_cap_niche(crate::layout::target_word_size());
+        let none = vec![
+            input(src, ValueType::Int),
+            op(Some(&vars[3]), OpKind::ConstUInt(none_cap as u64)),
+            op(Some(&vars[4]), OpKind::ConstUInt(0)),
+            op(Some(&vars[5]), OpKind::ConstUInt(0)),
+        ];
         let lone_cap = vec![
             input(src, ValueType::Int),
             op(Some(&vars[3]), OpKind::ConstInt(7)),
@@ -21360,6 +21390,7 @@ mod tests {
                     "setattr",
                 ],
             ),
+            ("None", none, &[Cap, Buf, Len], &["setattr"]),
             ("lone cap", lone_cap, &[Cap], &["setattr"]),
         ] {
             let mut operations = vec![input(obj, holder())];
@@ -21430,6 +21461,10 @@ mod tests {
                     assert_eq!(getattr_attr_bytes(getattr), Some(b"items".as_slice()));
                     assert_eq!(value, &getattr.result, "{name}");
                 }
+                "None" => assert!(
+                    matches!(value, Hlvalue::Constant(none) if none.value == ConstValue::None),
+                    "{name}: {value:?}"
+                ),
                 _ => assert!(
                     matches!(value, Hlvalue::Constant(word) if word.value == ConstValue::Int(7)),
                     "{name}: {value:?}"

@@ -31370,6 +31370,38 @@ fn option_of_borrowed_vec_is_not_inline_header() {
     }
 }
 
+/// A raw pointer to a one-word-item `Vec` can be null under `Some`, and a
+/// reference to one is that pointer's value: the Option is tagged, not the
+/// nullable header of `Option<Vec<T>>` / `Option<&Vec<T>>`.
+#[test]
+fn option_of_raw_vec_pointer_is_not_the_nullable_header() {
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), vec_struct(1)], vec![]);
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let vec_i64 = vec_adt_node(1, i64_ty);
+    let raw = serde_json::json!({"RawPtr": [vec_i64.clone(), "Mut"]});
+    for (payload, nullable_header) in [
+        (vec_i64.clone(), true),
+        (option_shared_ref(vec_i64), true),
+        (raw.clone(), false),
+        (option_shared_ref(raw), false),
+    ] {
+        let ty = TyRef::Other(option_adt_node(0, payload.clone()).into());
+        assert_eq!(
+            crate::front::mir::tyref_option_of_rust_vec_item_kind(&ty, &llbc).is_some(),
+            nullable_header,
+            "{payload}"
+        );
+        assert_eq!(
+            crate::front::mir::tyref_rust_vec_class_root(&ty, &llbc).as_deref(),
+            nullable_header.then_some("Vec<i64>"),
+            "{payload}"
+        );
+        if !nullable_header {
+            assert!(!super::tyref_is_niche_option(&ty, &llbc), "{payload}");
+        }
+    }
+}
+
 /// Mut object-pointer slices are the `{ptr, len}` pair at call sites
 /// (`try_lower_pair_unwrap_or`). They are not the shared GcArray list
 /// niche this conversion added.

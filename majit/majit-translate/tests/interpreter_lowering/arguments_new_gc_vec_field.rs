@@ -200,17 +200,16 @@ fn arguments_unpack_spills_gc_vec_header_for_native_slice_copy() {
     );
 }
 
-/// `Option<Vec>::as_deref` on a GC parent field must test the cap niche,
-/// not `ne(header, 0)` (`rptr.py` `InteriorPtrRepr`; `finish_gc_header_views`
-/// `Fix::Tag`).
+/// `Option<Vec>::as_deref` on a GC parent field must be `field is None` on
+/// the cap word (`rnone.py` `rtype_is_None`), not `ne(header, 0)`
+/// (`finish_gc_header_views` `Fix::Tag`).
 #[test]
-fn arguments_topacked_option_vec_as_deref_tests_the_cap_niche() {
+fn arguments_topacked_option_vec_as_deref_is_a_none_test() {
     let llbc = interpreter_llbc();
     let graph = with_shared_lowering(llbc, |context| {
         lower_arguments_method(llbc, context, "topacked")
     });
-    let none_niche = usize::MAX as u64;
-    let mut has_cap_niche = false;
+    let mut has_is_none = false;
     let mut has_header_ne_zero = false;
     for block in &graph.blocks {
         for op in &block.operations {
@@ -220,20 +219,17 @@ fn arguments_topacked_option_vec_as_deref_tests_the_cap_niche() {
             else {
                 continue;
             };
-            if name != "ne" {
-                continue;
-            }
             let Some(OpKind::FieldRead { field, .. }) = producer_kind(&graph, lhs) else {
                 continue;
             };
             if !is_keyword_option_vec_field(&field.name) {
                 continue;
             }
-            match (field.vec_part, producer_kind(&graph, rhs)) {
-                (Some(VecFieldPart::Cap), Some(OpKind::ConstUInt(n))) if *n == none_niche => {
-                    has_cap_niche = true;
+            match (name.as_str(), field.vec_part, producer_kind(&graph, rhs)) {
+                ("is_", Some(VecFieldPart::OptionCap), Some(OpKind::ConstNone)) => {
+                    has_is_none = true;
                 }
-                (None, Some(OpKind::ConstInt(0))) => {
+                ("ne", None, Some(OpKind::ConstInt(0))) => {
                     has_header_ne_zero = true;
                 }
                 _ => {}
@@ -241,8 +237,8 @@ fn arguments_topacked_option_vec_as_deref_tests_the_cap_niche() {
         }
     }
     assert!(
-        has_cap_niche,
-        "as_deref disc of a GC Option<Vec> field must be ne(cap, None niche)\n{}",
+        has_is_none,
+        "as_deref disc of a GC Option<Vec> field must be `is None` of its cap word\n{}",
         graph.dump()
     );
     assert!(

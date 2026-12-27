@@ -3511,7 +3511,7 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,
-        result_option_of_rust_vec: false,
+        result_rust_vec_lltype: None,
         niche_null_cast: None,
         int_null: None,
         result_int_null: None,
@@ -13580,10 +13580,10 @@ fn option_object_ptr_none_aggregate_is_niche_null_not_void() {
     }
 }
 
-/// `Option<Vec<PyObjectRef>>` is the FLAG_UNSIGNED overlay word
-/// (`rrustvec.rs rust_vec_lltype`): None is integer 0, Some is the Vec
-/// header. A tagged Option instance would make `as_deref`'s `ne(header, 0)`
-/// treat the GC object as a live header.
+/// `Option<Vec<PyObjectRef>>` is the nullable `RustVec` header
+/// (`rrustvec.rs rust_vec_lltype`): None is its null, Some the header. A
+/// tagged Option instance would make `as_deref` treat the GC object as a
+/// live header.
 fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::AggregateShape {
     let objptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
     let vec_ty = serde_json::json!({
@@ -13625,11 +13625,11 @@ fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::Aggreg
 }
 
 #[test]
-fn option_of_rust_vec_none_is_int_zero_some_is_header() {
+fn option_of_rust_vec_none_is_null_some_is_header() {
     let none = classify_option_of_rust_vec(0, 0);
     assert!(
-        matches!(none, super::AggregateShape::Discriminant(0)),
-        "Option<Vec>::None is ConstInt(0), got {none:?}"
+        matches!(none, super::AggregateShape::NicheNull),
+        "Option<Vec>::None is the null header, got {none:?}"
     );
     let some = classify_option_of_rust_vec(1, 1);
     assert!(
@@ -13644,8 +13644,8 @@ fn option_of_rust_vec_none_is_int_zero_some_is_header() {
     );
 }
 
-/// Proven-`Some` payload of `Option<Vec<i64>>` annotates `SomeRustVec`;
-/// the wrapper overlay stays Integer (`option_rust_vec_store_operand`).
+/// `Option<Vec<i64>>` and its proven-`Some` payload are one `SomeRustVec`
+/// (`SomeList.can_be_none`).
 #[test]
 fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     use crate::annotator::annrpython::RPythonAnnotator;
@@ -13703,13 +13703,14 @@ fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     let lifted = function_graph_to_flowspace(&graph, &registry).expect("lift take_payload");
     crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
     let start = lifted.graph.borrow().startblock.clone();
-    let n_inputs = start.borrow().inputargs.len();
-    assert!(
-        n_inputs >= 1,
-        "Option<Vec> wrapper is the function input; n_inputs={n_inputs}"
-    );
-    let cells: Vec<Option<SomeValue>> = (0..n_inputs)
-        .map(|_| Some(crate::annotator::model::s_int()))
+    let cells: Vec<Option<SomeValue>> =
+        crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+            &graph,
+            Some(&ann.bookkeeper),
+        )
+        .expect("parameter cells")
+        .into_iter()
+        .map(Some)
         .collect();
     ann.addpendingblock(&lifted.graph, &start, &cells);
     ann.complete_pending_blocks()
@@ -13717,8 +13718,8 @@ fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     let args = lifted.graph.borrow().getargs();
     let s_wrapper = ann.binding(&args[0]);
     assert!(
-        matches!(s_wrapper, SomeValue::Integer(_)),
-        "Option<Vec> wrapper stays Integer, got {s_wrapper:?}"
+        matches!(s_wrapper, SomeValue::RustVec(_)),
+        "Option<Vec> parameter is the nullable SomeRustVec, got {s_wrapper:?}"
     );
     let s_ret = ann.binding(&lifted.graph.borrow().getreturnvar());
     assert!(

@@ -202,11 +202,11 @@ impl<'a> Lowering<'a> {
                 // `rust_vec_header_to_raw_owned(word: usize)` expects `r_uint`
                 // (`SomeInteger(unsigned=true)`). `args[i]` may be `Ptr(RustVec)`
                 // (`SomeRustVec`) or `Signed`; cast pointer -> `Signed` via
-                // `lltype.cast_ptr_to_int` (`option_rust_vec_store_operand`) and
+                // `lltype.cast_ptr_to_int` (`raw_pointer_word`) and
                 // wrap in `r_uint` (`rarithmetic_mask`) so `mergeinputargs`
                 // matches `word: usize` without `RustVec ∪ Integer` or `int ∪ r_uint`.
                 let bb_id = self.emit_bb(mir_bb);
-                let signed = option_rust_vec_store_operand(&mut self.graph, bb_id, &args[i]);
+                let signed = raw_pointer_word(&mut self.graph, bb_id, &args[i]);
                 let word = if matches!(
                     signed.concretetype(),
                     Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Unsigned)
@@ -232,24 +232,38 @@ impl<'a> Lowering<'a> {
                     args[i].clone(),
                 )
             };
-            let mut copied = self.emit_path_call(mir_bb, helper, vec![arg], ValueType::Int);
-            // Both marshal helpers return `usize` (`SomeInteger(unsigned=true)`).
-            // Recast the header word back to `SomeRustVec` for both the real
-            // annotator and the legacy pipeline so callees see a `Vec` rather
-            // than failing `len(v)` with `'int' has no length`.
-            if let Some(proj) = tyref_rust_vec_projection(&inputs[i], self.llbc) {
-                let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
-                let root = format!("Vec<{}>", proj.annotation_item);
-                let cast = self.cast_ref_word(mir_bb, copied, &root);
-                cast.set_concretetype(Some(ptr_ty));
-                copied = cast;
-            } else {
-                stamp_rust_vec_header(&copied, &inputs[i], self.llbc);
-            }
-            self.note_object_vec_header(&copied);
-            args[i] = copied;
+            let copied = self.emit_path_call(mir_bb, helper, vec![arg], ValueType::Int);
+            args[i] = self.object_vec_header_of_word(mir_bb, copied, &inputs[i]);
         }
         keep
+    }
+
+    /// The `usize` header address a native copy helper returns, as the
+    /// `Vec` it is (`lltype.py` `cast_int_to_ptr`). A callee formal is
+    /// `SomeRustVec`; the integer has no `len`.
+    fn object_vec_header_of_word(
+        &mut self,
+        mir_bb: usize,
+        word: Variable,
+        vec_ty: &TyRef,
+    ) -> Variable {
+        let header = match tyref_rust_vec_projection(vec_ty, self.llbc) {
+            Some(proj) => {
+                let root = format!("Vec<{}>", proj.annotation_item);
+                let cast = self.cast_ref_word(mir_bb, word, &root);
+                cast.set_concretetype(Some(rust_vec_header_lltype(
+                    proj.kind,
+                    Some(&proj.annotation_item),
+                )));
+                cast
+            }
+            None => {
+                stamp_rust_vec_header(&word, vec_ty, self.llbc);
+                word
+            }
+        };
+        self.note_object_vec_header(&header);
+        header
     }
 
     /// `TO.OF` of `<*T>::add` (`lltype.py` `direct_ptradd`). A GcArray-item
@@ -1870,14 +1884,13 @@ impl<'a> Lowering<'a> {
             {
                 // Preserve the native copy and its ownership contract;
                 // `Transformer.handle_residual_call` supplies its fnaddr.
-                let result = self.emit_path_call(
+                let word = self.emit_path_call(
                     mir_bb,
                     "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header",
                     vec![src],
-                    self.value_type_of(&call.dest.ty),
+                    ValueType::Int,
                 );
-                stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
-                self.note_object_vec_header(&result);
+                let result = self.object_vec_header_of_word(mir_bb, word, &call.dest.ty);
                 let bb_id = self.emit_bb(mir_bb);
                 self.local_var[dest_local] = Some(LocalValue::One(result));
                 let target_bb = self.block_id[target];

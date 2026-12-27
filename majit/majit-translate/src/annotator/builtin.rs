@@ -2297,6 +2297,16 @@ pub(crate) fn raw_ptr_null_constant(
                     "ptr::null_raw() type argument must be a constant string",
                 ));
             };
+            // The null header is the `None` of the nullable list
+            // (`rlist.py` `AbstractBaseListRepr.convert_const`), so the
+            // constant is `None`: `is None` and a comparison with another
+            // typed null fold alike.
+            if let Some(mut s_vec) = bk.project_rust_vec(spelling) {
+                s_vec.set_const_box(crate::flowspace::model::Constant::new(
+                    crate::flowspace::model::ConstValue::None,
+                ));
+                return Ok(s_vec);
+            }
             if let Some(ann) = bk.raw_struct_ptr_annotation(spelling) {
                 return Ok(ann);
             }
@@ -5038,6 +5048,27 @@ mod tests {
         );
         bk.set_struct_layouts(cc.struct_layouts_handle());
         (bk, ids)
+    }
+
+    /// The typed null of a `Vec` is a constant, as `ann_nullptr` returns
+    /// `immutablevalue(nullptr(T))`; a join with a header that is not known
+    /// drops the constant.
+    #[test]
+    fn typed_null_raw_of_a_vec_is_a_constant() {
+        use crate::annotator::model::{SomeObjectTrait, SomeValue, unionof};
+        use crate::flowspace::model::{ConstValue, Constant};
+
+        let bk = bk();
+        let mut s_ty = crate::annotator::model::s_str0();
+        s_ty.set_const_box(Constant::new(ConstValue::byte_str("Vec<i64>")));
+        let s_null = raw_ptr_null_constant(&bk, &[Some(s_ty)], &std::collections::HashMap::new())
+            .expect("typed null_raw");
+        assert!(matches!(s_null, SomeValue::RustVec(_)), "{s_null:?}");
+        assert_eq!(s_null.const_(), Some(&ConstValue::None));
+        let s_vec = bk.project_rust_vec("Vec<i64>").expect("Vec<i64>");
+        let joined = unionof([&s_null, &s_vec]).expect("null ∪ header");
+        assert!(matches!(joined, SomeValue::RustVec(_)), "{joined:?}");
+        assert!(!joined.is_constant(), "{joined:?}");
     }
 
     /// `lltype.nullptr(T)` of a raw struct is `SomePtr(Ptr(Struct))`, not

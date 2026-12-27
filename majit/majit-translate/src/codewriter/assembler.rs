@@ -8150,7 +8150,7 @@ pub(crate) fn fielddescrof(
         let fat_layout = crate::fat_ptr_layout::probe();
         let word = crate::layout::target_word_size();
         let (add, ty, flag, suffix) = match part {
-            crate::model::VecFieldPart::Cap => (
+            crate::model::VecFieldPart::Cap | crate::model::VecFieldPart::OptionCap => (
                 vec_layout.cap_offset,
                 majit_ir::value::Type::Int,
                 majit_ir::descr::ArrayFlag::Unsigned,
@@ -9708,6 +9708,7 @@ mod tests {
                     VecFieldPart::FatData | VecFieldPart::FatVtable => ValueType::Ref(None),
                     VecFieldPart::Buf
                     | VecFieldPart::Cap
+                    | VecFieldPart::OptionCap
                     | VecFieldPart::Len
                     | VecFieldPart::FatLen
                     | VecFieldPart::FatMeta
@@ -9729,7 +9730,7 @@ mod tests {
             };
             let fat = crate::fat_ptr_layout::probe();
             let add = match part {
-                VecFieldPart::Cap => layout.cap_offset,
+                VecFieldPart::Cap | VecFieldPart::OptionCap => layout.cap_offset,
                 VecFieldPart::Buf => layout.ptr_offset,
                 VecFieldPart::Len => layout.len_offset,
                 VecFieldPart::FatData => fat.data_offset,
@@ -9744,6 +9745,7 @@ mod tests {
                 VecFieldPart::FatData | VecFieldPart::FatVtable => ArrayFlag::Pointer,
                 VecFieldPart::Buf
                 | VecFieldPart::Cap
+                | VecFieldPart::OptionCap
                 | VecFieldPart::Len
                 | VecFieldPart::FatLen
                 | VecFieldPart::FatMeta
@@ -9752,7 +9754,7 @@ mod tests {
             assert_eq!(flag, expect_flag);
             assert!(!signed, "{field} {part:?} must load unsigned");
             assert!(name.ends_with(match part {
-                VecFieldPart::Cap => ".cap",
+                VecFieldPart::Cap | VecFieldPart::OptionCap => ".cap",
                 VecFieldPart::Buf => ".buf",
                 VecFieldPart::Len | VecFieldPart::FatLen | VecFieldPart::FatMeta => ".len",
                 VecFieldPart::FatData => ".data",
@@ -9800,6 +9802,7 @@ mod tests {
             }
         };
         check("bytes", 0, VecFieldPart::Cap, "Vec<u8>", 1);
+        check("bytes", 0, VecFieldPart::OptionCap, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Buf, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Len, "Vec<u8>", 1);
         check("words", 3 * word, VecFieldPart::Buf, "Vec<i64>", word);

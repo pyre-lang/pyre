@@ -1828,7 +1828,7 @@ impl<'a> Lowering<'a> {
                     scalar_niche: false,
                     result_niche: false,
                     result_scalar_niche: false,
-                    result_option_of_rust_vec: false,
+                    result_rust_vec_lltype: None,
                     niche_null_cast: None,
                     int_null: None,
                     result_int_null: None,
@@ -1847,7 +1847,8 @@ impl<'a> Lowering<'a> {
                     site.recv_owner = option_owner;
                     site.recv_tag1_owner = some_owner;
                     site.payload1_class = self.option_payload_instance_class_root(&recv_ty);
-                    site.recv_niche = self.tyref_is_niche_option_ptr(&recv_ty);
+                    site.recv_niche = self.tyref_is_niche_option_ptr(&recv_ty)
+                        || tyref_option_of_rust_vec_item_kind(&recv_ty, self.llbc).is_some();
                     let scalar_kind = if site.recv_niche {
                         None
                     } else {
@@ -1941,7 +1942,8 @@ impl<'a> Lowering<'a> {
                         site.result_payload1_ty = payload_ty;
                         site.result_payload1_class =
                             self.option_payload_instance_class_root(dest_ty);
-                        site.result_niche = self.tyref_is_niche_option_ptr(dest_ty);
+                        site.result_niche = self.tyref_is_niche_option_ptr(dest_ty)
+                            || tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some();
                         site.result_scalar_niche =
                             !site.result_niche && tyref_option_nonzero_scalar(dest_ty, self.llbc);
                         site.result_niche_null_cast = self.option_niche_null_cast(dest_ty);
@@ -1960,12 +1962,14 @@ impl<'a> Lowering<'a> {
                         site.result_tag1_owner = some_owner;
                         site.result_payload1_ty = payload_ty.clone();
                         site.result_payload1_class = self.option_payload_instance_class_root(&dest);
-                        site.result_niche = self.tyref_is_niche_option_ptr(&dest);
-                        site.result_option_of_rust_vec =
-                            tyref_option_of_rust_vec_item_kind(&dest, self.llbc).is_some();
-                        site.result_scalar_niche = !site.result_niche
-                            && (tyref_option_nonzero_scalar(&dest, self.llbc)
-                                || site.result_option_of_rust_vec);
+                        site.result_niche = self.tyref_is_niche_option_ptr(&dest)
+                            || tyref_option_of_rust_vec_item_kind(&dest, self.llbc).is_some();
+                        site.result_rust_vec_lltype =
+                            tyref_option_of_rust_vec_projection(&dest, self.llbc).map(|proj| {
+                                rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item))
+                            });
+                        site.result_scalar_niche =
+                            !site.result_niche && tyref_option_nonzero_scalar(&dest, self.llbc);
                         site.result_niche_null_cast = self.option_niche_null_cast(&dest);
                         site.result_int_null = self.option_niche_int_null(&dest);
                         if kind == DiscCombinator::OptionMap {
@@ -2139,7 +2143,6 @@ impl<'a> Lowering<'a> {
             && !site.carrier_recv
             && !site.result_niche
             && !site.result_scalar_niche
-            && !site.result_option_of_rust_vec
             && let Some(stored) = self.stored_scoped_result_of(kind, dest_ty)?
         {
             site.stored_scoped_result = Some(stored);
@@ -2258,7 +2261,13 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(None);
         };
-        let scalar_kind = option_nonzero_word_kind(recv_ty, self.llbc);
+        let niche = self.tyref_is_niche_option_ptr(recv_ty)
+            || tyref_option_of_rust_vec_item_kind(recv_ty, self.llbc).is_some();
+        let scalar_kind = if niche {
+            None
+        } else {
+            option_nonzero_word_kind(recv_ty, self.llbc)
+        };
         let scalar_niche = scalar_kind.is_some();
         if let Some(kind) = scalar_kind {
             payload_ty = kind;
@@ -2287,7 +2296,7 @@ impl<'a> Lowering<'a> {
             call_once_owner,
             payload_ty,
             error_ty,
-            niche: self.tyref_is_niche_option_ptr(recv_ty),
+            niche,
             pair_slice_niche: self.option_pair_slice_kind(recv_ty).is_some()
                 || self.option_nullable_list_slice(recv_ty)
                 || f1_payload,
@@ -2511,6 +2520,9 @@ impl<'a> Lowering<'a> {
         &self,
         option_ty: &TyRef,
     ) -> Option<crate::model::NicheIntNull> {
+        if let Some(null) = option_of_rust_vec_null(option_ty, self.llbc) {
+            return Some(null);
+        }
         if self.option_niche_is_int_bank(option_ty) {
             // Keep the nullable pointer spelling: `ann_nullptr` annotates
             // `Ptr(FuncType)`, and `rtype_is_None` becomes `ptr_iszero`.

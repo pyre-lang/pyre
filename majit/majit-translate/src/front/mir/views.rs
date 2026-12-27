@@ -2948,17 +2948,12 @@ impl<'a> Lowering<'a> {
                 field.owner_declared_gc == Some(true) && !field_owner_is_option_some(field)
             })
             .map(|(base, field, _)| spill_gc_header(&mut self.graph, bb_id, &base, &field));
-        // `gcarray_from_pyobject_vec` is also called from `Option<Vec>::as_deref`
-        // with an int-banked header address (`SomeInteger`). Cast the `RustVec`
-        // header to `SomeInteger` unconditionally (`lltype.cast_ptr_to_int`
-        // accepts `RustVecRepr` in `rbuiltin.rs`) so every call site unifies
-        // on `SomeInteger` (`gcarray_from_pyobject_vec_jit_abi` takes the header
-        // address word). The spill cell is such an address too.
-        let header = crate::front::mir::push_cast_ptr_to_int(
-            &mut self.graph,
-            bb_id,
-            spill.clone().unwrap_or(header),
-        );
+        // The formal is `&Vec<PyObjectRef>`: every call site passes the
+        // `RustVec` header.
+        let header = match &spill {
+            Some(raw) => push_spilled_object_vec_header(&mut self.graph, bb_id, raw),
+            None => header,
+        };
         let view = self.emit_path_call(
             mir_bb,
             "pyre_object::gc_roots::gcarray_from_pyobject_vec",
@@ -2997,20 +2992,19 @@ impl<'a> Lowering<'a> {
             .clone())
     }
 
-    /// None-niche integer for a registered native header tag site, if the
-    /// host layout stores one (`host_tag_value_for_variant` of variant 0).
-    fn native_header_none_tag(&self, result: &Variable) -> Result<Option<u64>, LowerError> {
+    /// `result` is a registered native header tag site, and the host layout
+    /// stores a None niche for it (`host_tag_value_for_variant` of variant 0).
+    fn is_native_header_tag(&self, result: &Variable) -> Result<bool, LowerError> {
         let Some((_, ty)) = self
             .native_header_tag_sites
             .iter()
             .find(|(site, _)| site == result)
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        let Some(tag) = self.raw_enum_host_tag(ty)? else {
-            return Ok(None);
-        };
-        Ok(crate::front::host_layout::host_tag_value_for_variant(&tag, 0).map(|n| n as u64))
+        Ok(self.raw_enum_host_tag(ty)?.is_some_and(|tag| {
+            crate::front::host_layout::host_tag_value_for_variant(&tag, 0).is_some()
+        }))
     }
 
     /// Close field-only interior views once all SSI edges exist. Tuple
@@ -3022,7 +3016,10 @@ impl<'a> Lowering<'a> {
             Tag {
                 base: Variable,
                 field: FieldDescriptor,
-                none: u64,
+            },
+            IsNone {
+                base: Variable,
+                field: FieldDescriptor,
             },
             Part {
                 base: Variable,
@@ -3037,49 +3034,35 @@ impl<'a> Lowering<'a> {
         let mut fixes = Vec::new();
         for block in &self.graph.blocks {
             for (index, op) in block.operations.iter().enumerate() {
-                let (operand, kind) = match &op.kind {
+                let (operand, is_tag) = match &op.kind {
                     OpKind::FieldRead { base, field, .. } if field.name == "__discriminant" => {
                         let Some(result) = op.result.as_ref() else {
                             continue;
                         };
-                        let Some(none) = self.native_header_none_tag(result)? else {
+                        if !self.is_native_header_tag(result)? {
                             continue;
-                        };
-                        (base.clone(), Some(none))
+                        }
+                        (base.clone(), true)
                     }
                     OpKind::FieldRead { base, field, .. }
                         if field_owner_is_option_some(field) && field.vec_part.is_some() =>
                     {
-                        (base.clone(), None)
+                        (base.clone(), false)
                     }
-                    // `Option<Vec>::as_deref` disc (`try_lower_option_of_rust_vec_as_deref`).
-                    OpKind::BinOp { op: name, lhs, .. } if name == "ne" => {
-                        let Some(result) = op.result.as_ref() else {
+                    // `x is None` (`push_niche_is_some`; `set_branch` may
+                    // have peeled the `eq(is_none, False)` that read it). A
+                    // GC parent's inline header is None by its cap word.
+                    OpKind::BinOp {
+                        op: name, lhs, rhs, ..
+                    } if name == "is_" && is_null_constant(&self.graph, rhs) => {
+                        let Some(header) = gc_parent_inline_vec_field_var(&self.graph, lhs) else {
                             continue;
                         };
-                        let Some(none) = self.native_header_none_tag(result)? else {
+                        let Some((base, field, _)) = field_read_parts(&self.graph, &header) else {
                             continue;
                         };
-                        let lhs = match producer_op(&self.graph, lhs) {
-                            Some(SpaceOperation {
-                                kind:
-                                    OpKind::Call {
-                                        target: CallTarget::FunctionPath { segments, .. },
-                                        args,
-                                        ..
-                                    },
-                                ..
-                            }) if segments.last().map(String::as_str)
-                                == Some("cast_ptr_to_int") =>
-                            {
-                                args.first()
-                                    .and_then(LinkArg::as_variable)
-                                    .cloned()
-                                    .unwrap_or_else(|| lhs.clone())
-                            }
-                            _ => lhs.clone(),
-                        };
-                        (lhs, Some(none))
+                        fixes.push((block.id, index, Fix::IsNone { base, field }));
+                        continue;
                     }
                     OpKind::Call { target, args, .. } => {
                         let Some(parts) = target.path_segments() else {
@@ -3125,8 +3108,8 @@ impl<'a> Lowering<'a> {
                 let Some((base, field, _)) = field_read_parts(&self.graph, &header) else {
                     continue;
                 };
-                let fix = if let Some(none) = kind {
-                    Fix::Tag { base, field, none }
+                let fix = if is_tag {
+                    Fix::Tag { base, field }
                 } else {
                     let OpKind::FieldRead { field: old, .. } = &op.kind else {
                         unreachable!()
@@ -3146,22 +3129,38 @@ impl<'a> Lowering<'a> {
             let mut op = self.graph.block(bb).operations[index].clone();
             let mut free = None;
             match fix {
-                Fix::Tag { base, field, none } => {
-                    let cap = emit_gc_header_word(
+                Fix::Tag { base, field } => {
+                    let result = op.result.clone().expect("tag site has a result");
+                    push_option_field_is_some(
                         &mut self.graph,
                         bb,
-                        &base,
-                        &field,
-                        crate::model::VecFieldPart::Cap,
+                        base,
+                        field,
+                        crate::model::VecFieldPart::OptionCap,
+                        false,
+                        result,
                     );
-                    let niche = self
+                    op = self
                         .graph
-                        .push_op_var(bb, OpKind::ConstUInt(none), true)
-                        .expect("None niche");
+                        .block_mut(bb)
+                        .operations
+                        .pop()
+                        .expect("is_some defines the tag");
+                }
+                Fix::IsNone { base, field } => {
+                    let cap = push_option_field_part_read(
+                        &mut self.graph,
+                        bb,
+                        base,
+                        field,
+                        crate::model::VecFieldPart::OptionCap,
+                        false,
+                    );
+                    let none = self.graph.push_const_none(bb);
                     op.kind = OpKind::BinOp {
-                        op: "ne".into(),
+                        op: "is_".to_string(),
                         lhs: cap,
-                        rhs: niche,
+                        rhs: none,
                         result_ty: ValueType::Int,
                     };
                 }
@@ -3179,8 +3178,7 @@ impl<'a> Lowering<'a> {
                 }
                 Fix::Copy { base, field } => {
                     let raw = spill_gc_header(&mut self.graph, bb, &base, &field);
-                    let header =
-                        crate::front::mir::push_cast_ptr_to_int(&mut self.graph, bb, raw.clone());
+                    let header = push_spilled_object_vec_header(&mut self.graph, bb, &raw);
                     let OpKind::Call { args, .. } = &mut op.kind else {
                         unreachable!()
                     };
@@ -3634,7 +3632,7 @@ impl<'a> Lowering<'a> {
                 cell_address: false,
                 peeled_shared_primitive: false,
                 by_value_struct: None,
-                option_of_rust_vec: false,
+                rust_vec_null: None,
                 declared_value_type: Some(item.word_value_type()),
                 ty: item.word_value_type(),
                 skip_signed_paint: false,
@@ -8444,6 +8442,37 @@ fn spill_gc_header(
     raw
 }
 
+/// `var` is `None` or a typed null (`push_const_none`, `NicheIntNull::push`).
+fn is_null_constant(graph: &FunctionGraph, var: &Variable) -> bool {
+    match producer_op(graph, var).map(|op| &op.kind) {
+        Some(OpKind::ConstNone) => true,
+        Some(OpKind::Call { target, .. }) => {
+            target.path_segments().as_deref() == Some(&["core", "ptr", "null_raw"][..])
+        }
+        _ => false,
+    }
+}
+
+/// The words [`spill_gc_header`] stored, as the `RustVec` header of
+/// `PyObjectRef` items they are (`lltype.py` `cast_int_to_ptr`).
+fn push_spilled_object_vec_header(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    raw: &Variable,
+) -> Variable {
+    let address = crate::front::mir::push_cast_ptr_to_int(graph, bb, raw.clone());
+    let header = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: Some(header.clone()),
+        kind: crate::model::cast_instance_call("Vec<*mut PyObject>", address),
+    });
+    header.set_concretetype(Some(rust_vec_header_lltype(
+        majit_ir::rvec::VecItemKind::Ref,
+        Some("*mut PyObject"),
+    )));
+    header
+}
+
 fn producer_op<'a>(graph: &'a FunctionGraph, var: &Variable) -> Option<&'a SpaceOperation> {
     graph.blocks.iter().find_map(|block| {
         block
@@ -8719,7 +8748,8 @@ pub(in crate::front::mir) fn inline_vec_field_part(
         | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
-        | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
+        | crate::model::VecFieldPart::HostNicheWord
+        | crate::model::VecFieldPart::OptionCap => ValueType::Int,
     };
     let res = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
     graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -8763,7 +8793,8 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
         | crate::model::VecFieldPart::FatVtable
-        | crate::model::VecFieldPart::HostNicheWord => {
+        | crate::model::VecFieldPart::HostNicheWord
+        | crate::model::VecFieldPart::OptionCap => {
             return vec_var.clone();
         }
     };
@@ -8776,7 +8807,8 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
-        | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
+        | crate::model::VecFieldPart::HostNicheWord
+        | crate::model::VecFieldPart::OptionCap => ValueType::Int,
     };
     let res = graph.alloc_value_var_with_type(if part == crate::model::VecFieldPart::Buf {
         crate::model::ConcreteType::Signed
@@ -8961,7 +8993,8 @@ pub(crate) fn fat_part_value_type(
         | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
-        | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
+        | crate::model::VecFieldPart::HostNicheWord
+        | crate::model::VecFieldPart::OptionCap => ValueType::Int,
     }
 }
 
@@ -9521,27 +9554,6 @@ pub(crate) fn rust_vec_header_lltype(
     rust_vec_lltype(&item)
 }
 
-/// `RustVecRepr.lowleveltype` of the `SomeRustVec` that
-/// `Bookkeeper::project_rust_vec` answers for the same item.
-///
-/// A reference item annotates as a classdef-less instance, whose repr is
-/// `OBJECTPTR` (`rclass.py` `InstanceRepr`), where [`rust_vec_header_lltype`]
-/// stamps `GCREF`. This is the PTRTYPE of an `lltype.cast_int_to_ptr` whose
-/// result is then cast to that `SomeRustVec`: with one lowleveltype on both
-/// sides, `rtype_cast_instance_intrinsic` returns the pointer unchanged
-/// instead of retyping it through `llmemory.Address`.
-pub(crate) fn rust_vec_repr_lltype(
-    kind: majit_ir::rvec::VecItemKind,
-    item_spelling: Option<&str>,
-) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
-    match kind {
-        majit_ir::rvec::VecItemKind::Ref => crate::translator::rtyper::rrustvec::rust_vec_lltype(
-            &crate::translator::rtyper::rclass::OBJECTPTR,
-        ),
-        _ => rust_vec_header_lltype(kind, item_spelling),
-    }
-}
-
 /// Stamp `rust_vec_lltype` on `var` when `ty` is a one-word `Vec`.
 ///
 /// `rtyper.py` `setconcretetype` writes `v.concretetype =
@@ -9774,6 +9786,14 @@ pub(in crate::front::mir) fn pair_slice_item_tyref(ty: &TyRef, llbc: &Llbc) -> O
 /// Copy struct item is `Vec<{physical}>` (`one_word_copy_struct_item`);
 /// every other one-word item keeps [`tyref_to_ast_string`].
 pub(in crate::front::mir) fn tyref_rust_vec_class_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    // `Option<Vec<T>>`, also behind a shared borrow, is the same nullable
+    // header (`SomeList.can_be_none`).
+    let borrowed = tyref_shared_borrow_option_pointee(ty, llbc);
+    let option = borrowed.as_ref().unwrap_or(ty);
+    if crate::front::result_exc::tyref_is_option(option, llbc) {
+        return tyref_option_of_rust_vec_projection(option, llbc)
+            .map(|proj| format!("Vec<{}>", proj.annotation_item));
+    }
     tyref_one_word_vec_ast(ty, llbc)
         .or_else(|| tyref_rust_vec_item_kind(ty, llbc).map(|_| tyref_to_ast_string(ty, llbc)))
 }
@@ -9845,6 +9865,65 @@ pub(in crate::front::mir) fn tyref_is_option_of_header_niche(ty: &TyRef, llbc: &
     })
 }
 
+/// The word of a [`tyref_is_option_of_header_niche`] field that holds the
+/// Option's niche.
+pub(in crate::front::mir) fn option_field_niche_part(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> crate::model::VecFieldPart {
+    if tyref_is_option_of_inline_vec(ty, llbc) {
+        crate::model::VecFieldPart::OptionCap
+    } else {
+        crate::model::VecFieldPart::HostNicheWord
+    }
+}
+
+/// `getattr` of a header-niched Option field, then `is not None`
+/// (`rnone.py` `rtype_is_None` of a nullable `StringRepr` / `ListRepr`).
+/// `part` names the niche word: jtransform loads it as an integer and turns
+/// the `is_` into equality with its None value.
+pub(in crate::front::mir) fn push_option_field_is_some(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    base: Variable,
+    field: FieldDescriptor,
+    part: crate::model::VecFieldPart,
+    pure: bool,
+    res: Variable,
+) {
+    let value = push_option_field_part_read(graph, bb, base, field, part, pure);
+    graph.push_niche_is_some(bb, value, None, None, res);
+}
+
+/// The nullable value an `Option` field's niche word decides.
+fn push_option_field_part_read(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    base: Variable,
+    field: FieldDescriptor,
+    part: crate::model::VecFieldPart,
+    pure: bool,
+) -> Variable {
+    let ty = match part {
+        crate::model::VecFieldPart::OptionCap => ValueType::Ref(None),
+        _ => ValueType::Str,
+    };
+    let value = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    graph.block_mut(bb).operations.push(SpaceOperation {
+        result: Some(value.clone()),
+        kind: OpKind::FieldRead {
+            base,
+            field: field
+                .with_taken_by_address(false)
+                .with_inline_vec(false)
+                .with_vec_part(part),
+            ty,
+            pure,
+        },
+    });
+    value
+}
+
 /// By-value `Option<Vec<T>>` of any item. Native layout is the Vec
 /// header itself (`field_layout_is_inline_vec` of the payload); the
 /// Option tag is the cap niche (`vec_layout::option_none_cap_niche`),
@@ -9868,7 +9947,45 @@ pub(in crate::front::mir) fn tyref_option_of_rust_vec_projection(
     llbc: &Llbc,
 ) -> Option<RustVecProjection> {
     crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .filter(|payload| !tyref_reaches_raw_pointer(payload, llbc))
         .and_then(|payload| tyref_rust_vec_projection(&payload, llbc))
+}
+
+/// `Option<*mut Vec<T>>` / `Option<&*mut Vec<T>>`. The payload value is a raw
+/// pointer, which can be null under `Some`, so the Option keeps its tag
+/// (`Bookkeeper::project_struct_field_type`).
+pub(in crate::front::mir) fn tyref_is_option_of_raw_vec_pointer(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc).is_some_and(|payload| {
+        tyref_rust_vec_adt_node(&payload, llbc).is_some()
+            && tyref_reaches_raw_pointer(&payload, llbc)
+    })
+}
+
+/// Null `RustVec` header of `Option<Vec<T>>` / `Option<&Vec<T>>` with
+/// one-word items: `None` of a nullable list is the null pointer of the
+/// list's own repr (`rlist.py` `AbstractBaseListRepr.convert_const`).
+pub(in crate::front::mir) fn option_of_rust_vec_null(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<crate::model::NicheIntNull> {
+    tyref_option_of_rust_vec_projection(ty, llbc).map(|proj| {
+        crate::model::NicheIntNull::RawAddress(Some(format!("Vec<{}>", proj.annotation_item)))
+    })
+}
+
+/// [`option_of_rust_vec_null`] of a field row's spelling.
+pub(in crate::front::mir) fn option_of_rust_vec_spelling_null(
+    ty: &str,
+) -> Option<crate::model::NicheIntNull> {
+    majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+        ty,
+        crate::layout::target_word_size(),
+    )?;
+    let item = majit_ir::rvec::vec_item_spelling(majit_ir::descr::option_payload_spelling(ty)?)?;
+    Some(crate::model::NicheIntNull::RawAddress(Some(format!(
+        "Vec<{}>",
+        item.trim()
+    ))))
 }
 
 pub(in crate::front::mir) fn tyref_option_of_rust_vec_item_kind(

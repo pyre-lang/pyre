@@ -176,7 +176,10 @@ fn list_recast(
 /// `BaseListRepr.null_const` is `nullptr(self.LIST)` — a null `_ptr`
 /// of `self.lowleveltype`, which `inputconst` then checks with
 /// `lltype._contains_value` (`Ptr` accepts `_ptr`, not Python `None`).
-fn list_null_const(lltype: &LowLevelType, value: &ConstValue) -> Result<Constant, TyperError> {
+pub(super) fn list_null_const(
+    lltype: &LowLevelType,
+    value: &ConstValue,
+) -> Result<Constant, TyperError> {
     if matches!(value, ConstValue::None) {
         let LowLevelType::Ptr(ptr) = lltype else {
             return Err(TyperError::message(format!(

@@ -1764,7 +1764,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// Copy-in of a thin raw pointer into a word cell: `cast_ptr_to_int`
-    /// (`option_rust_vec_store_operand` / `rbuiltin.py`
+    /// (`raw_pointer_word` / `rbuiltin.py`
     /// `rtype_cast_ptr_to_int`) so the cell holds a Signed word.
     fn raw_pointer_word_store_operand(
         &mut self,
@@ -1775,7 +1775,7 @@ impl<'a> Lowering<'a> {
         if self.thin_raw_pointer_place_lltype(place_ty).is_none() {
             return value;
         }
-        super::option_rust_vec_store_operand(&mut self.graph, bb, &value)
+        super::raw_pointer_word(&mut self.graph, bb, &value)
     }
 
     /// Copy-out of a thin raw pointer word: typed `cast_int_to_ptr`

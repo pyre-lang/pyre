@@ -2243,7 +2243,9 @@ fn spelling_reaches_option(spelling: &str) -> bool {
     true
 }
 
-/// The spelling is a raw pointer, or a pointer to one.
+/// The spelling is a raw pointer, or a reference or `Box` of one. The value of
+/// the latter is the raw pointer it refers to
+/// ([`Bookkeeper::project_struct_field_type`]), so both can be null.
 fn spelling_reaches_raw_pointer(spelling: &str) -> bool {
     let mut t = spelling.trim().to_string();
     while !(t.starts_with("*mut ") || t.starts_with("*const ")) {
@@ -8059,18 +8061,6 @@ impl Bookkeeper {
         if let Some(s_vec) = self.project_rust_vec(t) {
             return s_vec;
         }
-        // An `Option<Vec<T>>` of one-word items is lowered as a single Signed
-        // word (header address or 0 for None; `option_rust_vec_store_operand`,
-        // `rewrite_native_vec_store` / `rewrite_native_vec_read`), not a
-        // ClassDef instance.
-        if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
-            t,
-            crate::layout::target_word_size(),
-        )
-        .is_some()
-        {
-            return super::model::s_int();
-        }
         // `pyre_object::PyObjectRef` is a Rust type alias for
         // `*mut pyobject::PyObject`.  Charon expands aliases in MIR type
         // nodes, but the source-derived struct-field registry deliberately
@@ -8477,14 +8467,17 @@ impl Bookkeeper {
             {
                 return s_inner;
             }
-            // A raw pointer to a string or a list, or a one-field newtype
-            // of one, annotates as what it points to, but a raw pointer has
-            // no niche: `Some(null)` is not `None`, and `Option` of it is
-            // the tagged ADT the front end lowers
-            // (`tyref_is_transparent_string_pointer_wrapper`).
-            if matches!(s_inner, SomeValue::String(_) | SomeValue::List(_))
-                && (spelling_reaches_raw_pointer(inner)
-                    || self.is_one_field_raw_pointer_payload(inner))
+            // A raw pointer to a string or a list, a reference to such a
+            // pointer, or a one-field newtype of one, annotates as what it
+            // points to. That value can be null under `Some`, so `None`
+            // needs the tag of the ADT the front end lowers
+            // (`tyref_is_transparent_string_pointer_wrapper`,
+            // `tyref_is_option_of_raw_vec_pointer`).
+            if matches!(
+                s_inner,
+                SomeValue::String(_) | SomeValue::List(_) | SomeValue::RustVec(_)
+            ) && (spelling_reaches_raw_pointer(inner)
+                || self.is_one_field_raw_pointer_payload(inner))
             {
                 return self.project_tagged_enum_instantiation(stripped);
             }
@@ -23209,8 +23202,9 @@ mod tests {
         }
     }
 
-    /// A raw pointer can be null under `Some`, so its Option keeps the tag;
-    /// a reference or a `Box` cannot, and its Option is the nullable list.
+    /// A raw pointer can be null under `Some`, and a reference to one is that
+    /// pointer's value, so their Option keeps the tag; a reference or a `Box`
+    /// of the list itself cannot, and its Option is the nullable list.
     #[test]
     fn option_of_a_raw_pointer_to_a_list_keeps_its_tag() {
         let bk = bk();
@@ -23226,10 +23220,17 @@ mod tests {
             ("Option<&*mut Vec<u8>>", true),
             ("Option<&Vec<u8>>", false),
             ("Option<Box<Vec<u8>>>", false),
+            ("Option<*mut Vec<i64>>", true),
+            ("Option<&*mut Vec<i64>>", true),
+            ("Option<&Vec<i64>>", false),
         ] {
             let s = bk.project_struct_field_type(ty);
             assert_eq!(matches!(s, SomeValue::Instance(_)), tagged, "{ty}: {s:?}");
-            assert_eq!(matches!(s, SomeValue::List(_)), !tagged, "{ty}: {s:?}");
+            assert_eq!(
+                matches!(s, SomeValue::List(_) | SomeValue::RustVec(_)),
+                !tagged,
+                "{ty}: {s:?}"
+            );
         }
     }
 
