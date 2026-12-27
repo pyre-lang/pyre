@@ -847,7 +847,7 @@ fn get_dump(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyErr
     // from it.  The last read that can run Python; take it before the reloads
     // below so they answer with final addresses.
     let version = cache_attr(roots.get(cls_slot), "_abc_negative_cache_version")?;
-    let mut items: Vec<PyObjectRef> = data_slots.iter().map(|&slot| roots.get(slot)).collect();
+    let mut items = pyre_object::gc_roots::shadow_stack_get_slots(&data_slots);
     items.push(version);
     Ok(w_tuple_new(items))
 }

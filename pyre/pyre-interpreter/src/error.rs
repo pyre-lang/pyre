@@ -3071,10 +3071,7 @@ impl PyError {
             }
         }
         let args_list = pyre_object::interp_exceptions::w_exception_args_new(
-            arg_slots
-                .iter()
-                .map(|&slot| pyre_object::gc_roots::shadow_stack_get(slot))
-                .collect(),
+            pyre_object::gc_roots::shadow_stack_get_slots(&arg_slots),
         );
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_args(exc(), args_list);

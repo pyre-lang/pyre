@@ -1880,11 +1880,11 @@ impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
             )]));
             value_slots.push(roots.pin_roots(&[unwrap_cell(roots.get(cells_base + i))]));
         }
-        key_slots
-            .iter()
-            .zip(value_slots.iter())
-            .map(|(&k, &v)| (roots.get(k), roots.get(v)))
-            .collect()
+        let mut entries = Vec::with_capacity(key_slots.len());
+        for i in 0..key_slots.len() {
+            entries.push((roots.get(key_slots[i]), roots.get(value_slots[i])));
+        }
+        entries
     }
 
     /// `celldict.py ModuleDictStrategy.copy` — a fresh `W_DictObject`

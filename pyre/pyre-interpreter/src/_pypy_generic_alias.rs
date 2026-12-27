@@ -1283,21 +1283,14 @@ impl UnionBuilder {
                     pyre_object::PY_NULL
                 } else {
                     pyre_object::with_roots!(hashable_args => pyre_object::w_tuple_new(
-                        self.unhashable_slots
-                            .iter()
-                            .map(|&slot| pyre_object::gc_roots::shadow_stack_get(slot))
-                            .collect(),
+                        pyre_object::gc_roots::shadow_stack_get_slots(&self.unhashable_slots),
                     ))
                 };
                 // Read the members and the parameters tuple out of the shadow
                 // stack only here: the frozenset copy and the tuple above are
                 // collection points, and a `Vec` or a by-value argument built
                 // before them holds addresses the walk cannot forward.
-                let members: Vec<_> = self
-                    .member_slots
-                    .iter()
-                    .map(|&slot| pyre_object::gc_roots::shadow_stack_get(slot))
-                    .collect();
+                let members = pyre_object::gc_roots::shadow_stack_get_slots(&self.member_slots);
                 Ok(pyre_object::w_union_from_parts(
                     members,
                     hashable_args,

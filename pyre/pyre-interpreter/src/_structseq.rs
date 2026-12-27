@@ -168,21 +168,21 @@ fn structseq_replace_from(
         let value_slot = roots.pin_roots(&[value]);
         changes.push((key_slot, value_slot));
     }
-    let unexpected: Vec<usize> = changes
-        .iter()
-        .copied()
-        .filter(|(key, _)| !structseq_field_named(roots.get(*key), &fields, &extra_fields))
-        .map(|(key, _)| key)
-        .collect();
+    let mut unexpected: Vec<usize> = Vec::new();
+    for &(key_slot, _) in &changes {
+        if !structseq_field_named(roots.get(key_slot), &fields, &extra_fields) {
+            unexpected.push(key_slot);
+        }
+    }
     if !unexpected.is_empty() {
         // `repr` of a str subclass runs user code, which can move every key
         // still waiting its turn; each key is already on the root stack.
         let mut msg = Wtf8Buf::new();
         msg.push_str("Got unexpected field name(s): [");
-        for (index, key_slot) in unexpected.iter().copied().enumerate() {
-            if index > 0 {
-                msg.push_str(", ");
-            }
+        let mut separator = "";
+        for &key_slot in &unexpected {
+            msg.push_str(separator);
+            separator = ", ";
             let key = roots.get(key_slot);
             if key.is_null() {
                 msg.push_str("'<non-string>'");
@@ -222,12 +222,11 @@ fn structseq_replace_from(
         extra_slots.push(roots.pin_roots(&[value]));
     }
     let cls_slot = roots.pin_roots(&[cls()]);
-    let body: Vec<PyObjectRef> = body_slots.iter().map(|slot| roots.get(*slot)).collect();
-    let extras: Vec<(&str, PyObjectRef)> = extra_fields
-        .iter()
-        .zip(extra_slots)
-        .map(|(field, slot)| (field.as_str(), roots.get(slot)))
-        .collect();
+    let body = pyre_object::gc_roots::shadow_stack_get_slots(&body_slots);
+    let mut extras: Vec<(&str, PyObjectRef)> = Vec::with_capacity(extra_slots.len());
+    for index in 0..extra_slots.len() {
+        extras.push((extra_fields[index].as_str(), roots.get(extra_slots[index])));
+    }
     Ok(new_instance_with_extra(roots.get(cls_slot), body, extras))
 }
 
