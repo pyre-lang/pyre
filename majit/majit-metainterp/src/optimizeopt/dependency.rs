@@ -675,7 +675,7 @@ impl DependencyGraph {
 
             // dependency.py: define result variable
             if op.opcode.result_type() != majit_ir::Type::Void {
-                tracker.define(op.pos().get(), i);
+                tracker.define(op.pos().get(), i, None);
             }
 
             // dependency.py:626-644: build edges based on op type
@@ -683,7 +683,7 @@ impl DependencyGraph {
                 // dependency.py:628-629: pure/final — depend on all args
                 let args: Vec<OpRef> = op.getarglist().iter().map(|a| a.to_opref()).collect();
                 for arg in &args {
-                    Self::depends_on_arg_static(&tracker, *arg, i, &mut self.nodes);
+                    Self::depends_on_arg_static(&tracker, *arg, i, None, &mut self.nodes);
                 }
             } else if op.opcode.is_guard() {
                 // dependency.py: guard dependencies
@@ -723,7 +723,7 @@ impl DependencyGraph {
         }
         // dependency.py: true dependencies on args
         for arg in op.getarglist().iter() {
-            Self::depends_on_arg_static(tracker, arg.to_opref(), guard_idx, &mut self.nodes);
+            Self::depends_on_arg_static(tracker, arg.to_opref(), guard_idx, None, &mut self.nodes);
         }
         // dependency.py: guard_argument_protection
         self.guard_argument_protection(guard_idx, tracker);
@@ -769,10 +769,10 @@ impl DependencyGraph {
             // dependency.py: arg.type not in ('i','f')
             let arg_type = arg.type_();
             if arg_type != majit_ir::Type::Int && arg_type != majit_ir::Type::Float {
-                tracker.define(arg.to_opref(), guard_idx);
+                tracker.define(arg.to_opref(), guard_idx, None);
             }
         }
-        // dependency.py:665-698: special guard priorities
+        // `dependency.py` `DependencyGraph.guard_argument_protection`: special guard priorities.
         match op.opcode {
             OpCode::GuardNotForced2 => {
                 self.nodes[guard_idx].setpriority(-10);
@@ -780,27 +780,33 @@ impl DependencyGraph {
             OpCode::GuardOverflow | OpCode::GuardNoOverflow => {
                 self.nodes[guard_idx].setpriority(100);
                 // Find preceding overflow operation
+                let mut found = false;
                 let mut j = guard_idx;
                 while j > 0 {
                     j -= 1;
                     if self.nodes[j].op().opcode.is_ovf() {
                         Self::add_edge(&mut self.nodes, j, guard_idx, None, false);
+                        found = true;
                         break;
                     }
                 }
+                assert!(found, "(no)overflow: no overflowing op present");
             }
             OpCode::GuardNoException | OpCode::GuardException | OpCode::GuardNotForced => {
                 self.nodes[guard_idx].setpriority(100);
-                // Find preceding can-raise operation
+                // Find preceding can-raise operation or guard
+                let mut found = false;
                 let mut j = guard_idx;
                 while j > 0 {
                     j -= 1;
                     if self.nodes[j].op().opcode.can_raise() || self.nodes[j].op().opcode.is_guard()
                     {
                         Self::add_edge(&mut self.nodes, j, guard_idx, None, false);
+                        found = true;
                         break;
                     }
                 }
+                assert!(found, "(no)exception/not_forced: not op raises for them");
             }
             _ => {}
         }
@@ -817,27 +823,45 @@ impl DependencyGraph {
             if cobj_idx < op.num_args() {
                 let cobj = op.arg(cobj_idx).to_opref();
                 if index_idx >= 0 && (index_idx as usize) < op.num_args() {
-                    // dependency.py: argcell-aware depends_on
+                    // `dependency.py` `build_non_pure_dependencies`: argcell-aware depends_on.
                     let index_var = op.arg(index_idx as usize).to_opref();
-                    Self::depends_on_arg_static(tracker, cobj, node_idx, &mut self.nodes);
-                    Self::depends_on_arg_static(tracker, index_var, node_idx, &mut self.nodes);
+                    Self::depends_on_arg_static(
+                        tracker,
+                        cobj,
+                        node_idx,
+                        Some(index_var),
+                        &mut self.nodes,
+                    );
+                    Self::depends_on_arg_static(
+                        tracker,
+                        index_var,
+                        node_idx,
+                        None,
+                        &mut self.nodes,
+                    );
                 } else {
-                    // dependency.py: no index arg
-                    Self::depends_on_arg_static(tracker, cobj, node_idx, &mut self.nodes);
+                    Self::depends_on_arg_static(tracker, cobj, node_idx, None, &mut self.nodes);
                 }
             }
         } else {
-            // dependency.py: side_effect_arguments processing
+            // `dependency.py` `build_non_pure_dependencies`: side_effect_arguments processing.
             let side_effects = side_effect_arguments(&op);
             for (arg, argcell, destroyed) in &side_effects {
                 if let Some(cell) = argcell {
-                    // dependency.py:754-757: exact cell tracking
-                    Self::depends_on_arg_static(tracker, *arg, node_idx, &mut self.nodes);
-                    Self::depends_on_arg_static(tracker, *cell, node_idx, &mut self.nodes);
+                    // exact cell tracking
+                    Self::depends_on_arg_static(
+                        tracker,
+                        *arg,
+                        node_idx,
+                        Some(*cell),
+                        &mut self.nodes,
+                    );
+                    Self::depends_on_arg_static(tracker, *cell, node_idx, None, &mut self.nodes);
                 } else if *destroyed {
-                    // dependency.py: WAR/WAW dependencies
-                    if let Some(def_idx) = tracker.definition(*arg) {
-                        // dependency.py:767-769: war edges from def's users
+                    // WAR/WAW dependencies
+                    if let Some(def_idx) =
+                        tracker.definition(*arg, Some(node_idx), None, &self.nodes)
+                    {
                         let provides: Vec<usize> = self.nodes[def_idx]
                             .adjacent_list
                             .iter()
@@ -848,16 +872,15 @@ impl DependencyGraph {
                                 Self::add_edge(&mut self.nodes, to, node_idx, *argcell, false);
                             }
                         }
-                        // dependency.py: def_node.edge_to(node)
                         Self::add_edge(&mut self.nodes, def_idx, node_idx, *argcell, false);
                     }
                 } else {
-                    // dependency.py:774-775: normal use
-                    Self::depends_on_arg_static(tracker, *arg, node_idx, &mut self.nodes);
+                    // normal use
+                    Self::depends_on_arg_static(tracker, *arg, node_idx, None, &mut self.nodes);
                 }
                 if *destroyed {
-                    // dependency.py:776-777: redefine
-                    tracker.define(*arg, node_idx);
+                    // redefine with memory cell
+                    tracker.define(*arg, node_idx, *argcell);
                 }
             }
 
@@ -933,8 +956,14 @@ impl DependencyGraph {
     }
 
     /// Helper: depends_on_arg using DefTracker (works with &mut nodes borrow).
-    fn depends_on_arg_static(tracker: &DefTracker, arg: OpRef, to_idx: usize, nodes: &mut [Node]) {
-        if let Some(at_idx) = tracker.definition(arg)
+    fn depends_on_arg_static(
+        tracker: &DefTracker,
+        arg: OpRef,
+        to_idx: usize,
+        argcell: Option<OpRef>,
+        nodes: &mut [Node],
+    ) {
+        if let Some(at_idx) = tracker.definition(arg, Some(to_idx), argcell, nodes)
             && at_idx != to_idx
         {
             // Inline add_edge logic to avoid double borrow issues
@@ -1598,7 +1627,7 @@ impl Dependency {
 /// that define it, enabling def-use chain queries.
 pub struct DefTracker {
     /// OpRef → list of (defining node index, optional memory ref cell)
-    pub defs: indexmap::IndexMap<OpRef, Vec<(usize, Option<usize>)>>,
+    pub defs: indexmap::IndexMap<OpRef, Vec<(usize, Option<OpRef>)>>,
     /// Nodes with side effects (non-pure).
     pub non_pure: Vec<usize>,
 }
@@ -1616,13 +1645,13 @@ impl DefTracker {
         self.non_pure.push(node_idx);
     }
 
-    /// dependency.py: define — register that node_idx defines arg.
-    pub fn define(&mut self, arg: OpRef, node_idx: usize) {
-        // dependency.py:483-484: skip constants.
+    /// `dependency.py` `DefTracker.define` — register that `node_idx` defines `arg`
+    /// (optionally scoped to memory cell `argcell`).
+    pub fn define(&mut self, arg: OpRef, node_idx: usize, argcell: Option<OpRef>) {
         if arg.is_constant() {
             return;
         }
-        self.defs.entry(arg).or_default().push((node_idx, None));
+        self.defs.entry(arg).or_default().push((node_idx, argcell));
     }
 
     /// dependency.py: redefinitions — yield all nodes defining arg.
@@ -1638,21 +1667,51 @@ impl DefTracker {
         self.defs.contains_key(&arg)
     }
 
-    /// dependency.py: definition — find the defining node for arg.
-    pub fn definition(&self, arg: OpRef) -> Option<usize> {
+    /// `dependency.py` `DefTracker.definition` — find the defining node for `arg`,
+    /// walking backward with `MemoryRef::alias` when `argcell` is present.
+    pub fn definition(
+        &self,
+        arg: OpRef,
+        node: Option<usize>,
+        argcell: Option<OpRef>,
+        nodes: &[Node],
+    ) -> Option<usize> {
         if arg.is_constant() {
             return None;
         }
-        let chain = self.defs.get(&arg)?;
-        if chain.is_empty() {
+        let def_chain = self.defs.get(&arg)?;
+        if def_chain.is_empty() {
             return None;
         }
-        Some(chain.last()?.0)
+        if argcell.is_none() {
+            return Some(def_chain.last()?.0);
+        }
+        let node_idx = node.expect("DefTracker::definition with argcell requires node");
+        if let Some(mref) = nodes[node_idx].memory_ref.as_ref() {
+            for &(def_node_idx, _) in def_chain.iter().rev() {
+                if let Some(oref) = nodes[def_node_idx].memory_ref.as_ref() {
+                    if mref.alias(oref) {
+                        return Some(def_node_idx);
+                    }
+                } else {
+                    return Some(def_node_idx);
+                }
+            }
+            return None;
+        }
+        Some(def_chain.last()?.0)
     }
 
-    /// dependency.py: depends_on_arg — add edge from definition to `to_idx`.
-    pub fn depends_on_arg(&self, arg: OpRef, to_idx: usize, graph: &mut [Vec<usize>]) {
-        if let Some(at_idx) = self.definition(arg)
+    /// `dependency.py` `DefTracker.depends_on_arg` — add edge from definition to `to_idx`.
+    pub fn depends_on_arg(
+        &self,
+        arg: OpRef,
+        to_idx: usize,
+        argcell: Option<OpRef>,
+        nodes: &[Node],
+        graph: &mut [Vec<usize>],
+    ) {
+        if let Some(at_idx) = self.definition(arg, Some(to_idx), argcell, nodes)
             && at_idx != to_idx
             && !graph[at_idx].contains(&to_idx)
         {
@@ -1706,14 +1765,17 @@ impl<'a> IntegralForwardModification<'a> {
     /// var can carry `var` as a bound operand in `get_operations`. A tracked var
     /// already in `index_vars` keeps its own (possibly box-carrying) entry.
     fn get_or_create(&mut self, arg: OpRef, arg_box: &Operand) -> IndexVar {
-        self.index_vars.get(&arg).cloned().unwrap_or_else(|| {
-            if Self::is_const(arg_box) {
-                let val = self.const_val(arg_box).unwrap_or(0);
-                IndexVar::new_const(arg, val)
-            } else {
-                IndexVar::new_boxed(arg_box.clone())
-            }
-        })
+        if let Some(var) = self.index_vars.get(&arg) {
+            return var.clone();
+        }
+        let var = if Self::is_const(arg_box) {
+            let val = self.const_val(arg_box).unwrap_or(0);
+            IndexVar::new_const(arg, val)
+        } else {
+            IndexVar::new_boxed(arg_box.clone())
+        };
+        self.index_vars.insert(arg, var.clone());
+        var
     }
 
     /// dependency.py operation_INT_ADD / operation_INT_SUB.
@@ -2003,13 +2065,13 @@ mod tests {
         let mut g = real_graph(2, &arena);
         let arg = OpRef::int_op(0);
         let mut tracker = DefTracker::new(&g);
-        tracker.define(arg, 0);
+        tracker.define(arg, 0, None);
 
         DependencyGraph::add_edge(&mut g.nodes, 0, 1, None, true);
         assert!(g.nodes[0].provides()[0].is_failarg());
         assert!(g.nodes[1].depends()[0].is_failarg());
 
-        DependencyGraph::depends_on_arg_static(&tracker, arg, 1, &mut g.nodes);
+        DependencyGraph::depends_on_arg_static(&tracker, arg, 1, None, &mut g.nodes);
         assert!(!g.nodes[0].provides()[0].is_failarg());
         assert!(!g.nodes[1].depends()[0].is_failarg());
         assert!(g.nodes[0].provides()[0].because_of(arg));
@@ -2112,6 +2174,84 @@ mod tests {
 
         assert!(!tracker.is_defined(i_opnd.to_opref()));
         assert!(!tracker.is_defined(f_opnd.to_opref()));
-        assert_eq!(tracker.definition(r_opnd.to_opref()), Some(0));
+        assert_eq!(
+            tracker.definition(r_opnd.to_opref(), None, None, &graph.nodes),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn cell_sensitive_def_tracker_distinguishes_non_aliasing_array_cells() {
+        let arena = CompileArena::new();
+        let arr = majit_ir::InputArg::from_type_rc(majit_ir::Type::Ref, 0);
+        let idx = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 1);
+        let val = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 2);
+        let arr_opnd = Operand::from_bound_inputarg(&arr);
+        let idx_opnd = Operand::from_bound_inputarg(&idx);
+        let val_opnd = Operand::from_bound_inputarg(&val);
+        let c1 = arena.mint_const(majit_ir::Value::Int(1));
+        let descr = majit_ir::make_array_descr(16, 8, majit_ir::Type::Int);
+
+        let idx_plus_1 = Op::new(OpCode::IntAdd, &[idx_opnd, c1]);
+        idx_plus_1.pos().set(OpRef::int_op(1));
+        let idx_plus_1_rc = OpRc::new_in(&arena, idx_plus_1.clone());
+        let idx_plus_1_opnd = Operand::from_bound_op(&idx_plus_1_rc);
+        let store_i = Op::with_descr(
+            OpCode::SetarrayitemGc,
+            &[arr_opnd, idx_opnd, val_opnd],
+            descr.clone(),
+        );
+        store_i.pos().set(OpRef::void_op(2));
+        let store_i1 = Op::with_descr(
+            OpCode::SetarrayitemGc,
+            &[arr_opnd, idx_plus_1_opnd, val_opnd],
+            descr.clone(),
+        );
+        store_i1.pos().set(OpRef::void_op(3));
+        let load_i = Op::with_descr(OpCode::GetarrayitemGcI, &[arr_opnd, idx_opnd], descr);
+        load_i.pos().set(OpRef::int_op(4));
+
+        let graph =
+            DependencyGraph::build(&[idx_plus_1, store_i, store_i1, load_i], &|b| b.const_int());
+        assert!(
+            graph.nodes[3].deps.contains(&1),
+            "load arr[i] must depend on store arr[i]"
+        );
+        assert!(
+            !graph.nodes[3].deps.contains(&2),
+            "load arr[i] must not depend on non-aliasing store arr[i+1]"
+        );
+    }
+
+    #[test]
+    fn get_or_create_registers_base_index_var() {
+        let arena = CompileArena::new();
+        let i0 = majit_ir::InputArg::from_type_rc(majit_ir::Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c4 = arena.mint_const(majit_ir::Value::Int(4));
+        let add = Op::new(OpCode::IntAdd, &[i0_opnd, c4]);
+        add.pos().set(OpRef::int_op(1));
+        let graph = DependencyGraph::build(&[add], &|b| b.const_int());
+        assert!(
+            graph.index_vars.contains_key(&i0.opref()),
+            "get_or_create must register base arg in index_vars"
+        );
+        assert!(graph.index_vars.contains_key(&OpRef::int_op(1)));
+    }
+
+    #[test]
+    #[should_panic(expected = "(no)overflow: no overflowing op present")]
+    fn guard_no_overflow_panics_without_preceding_ovf_op() {
+        let guard = Op::new(OpCode::GuardNoOverflow, &[]);
+        guard.pos().set(OpRef::void_op(1));
+        let _ = DependencyGraph::build(&[guard], &|b| b.const_int());
+    }
+
+    #[test]
+    #[should_panic(expected = "(no)exception/not_forced: not op raises for them")]
+    fn guard_no_exception_panics_without_preceding_raising_op() {
+        let guard = Op::new(OpCode::GuardNoException, &[]);
+        guard.pos().set(OpRef::void_op(1));
+        let _ = DependencyGraph::build(&[guard], &|b| b.const_int());
     }
 }

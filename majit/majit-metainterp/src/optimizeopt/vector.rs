@@ -3498,30 +3498,19 @@ mod tests {
         // function of the fixture built above, so this is determined end to end
         // rather than sampled — measured, not derived.
         //
-        // With `PackSet::split_overloaded_packs` and cleanup
-        // `SchedulerState::schedule` ported:
-        // - The preamble holds two clean 2-wide packs (8 ops) with no
-        //   overloaded 4-pack.
-        // - Both dead `IntAdd` ops left behind by guard strengthening are
-        //   dropped.
-        // - The loop emits 4 valid 2-wide `VecLoadI`s, 2 `VecIntAdd`s (one per
-        //   pair, with no duplicate emission), and the 3 live `VecUnpackI`s.
+        // With `LoadRestrict` (`argument_restrictions = []`), `RawLoadI` no
+        // longer expands its pointer/index arguments into vector preamble ops,
+        // so `invariant_oplist` stays empty, no `prefix_label` is minted, and
+        // `finaloplist(..., label=false)` emits the loop body + `Jump` without
+        // a leading `Label` (`vector.py` `finaloplist`).
+        // The spurious `VecIntAdd` + `VecUnpackI` from the unrolled first
+        // iteration is now dropped by `cleanup_state`, leaving 4 normalized
+        // 4-arg `VecLoadI`s, 1 `VecIntAdd`, and 2 `VecUnpackI`s feeding `Jump`.
         assert_eq!(
             ops.iter().map(|op| op.opcode).collect::<Vec<_>>(),
             [
-                OpCode::VecExpandI,
-                OpCode::VecI,
-                OpCode::VecPackI,
-                OpCode::VecPackI,
-                OpCode::VecExpandI,
-                OpCode::VecI,
-                OpCode::VecPackI,
-                OpCode::VecPackI,
-                OpCode::Label,
                 OpCode::VecLoadI,
                 OpCode::VecLoadI,
-                OpCode::VecIntAdd,
-                OpCode::VecUnpackI,
                 OpCode::VecLoadI,
                 OpCode::VecLoadI,
                 OpCode::VecIntAdd,
@@ -3530,6 +3519,15 @@ mod tests {
                 OpCode::Jump,
             ]
         );
+        for op in ops.iter().filter(|op| op.opcode == OpCode::VecLoadI) {
+            assert_eq!(
+                op.num_args(),
+                4,
+                "LoadRestrict normalizes VecLoadI to 4 args [base, idx, scale, offset]"
+            );
+            assert_eq!(op.arg(2).const_int(), Some(1));
+            assert_eq!(op.arg(3).const_int(), Some(0));
+        }
 
         // gso materialized the index-var constant it strength-reduced and the
         // wiring surfaced it for the caller to register in the constant pool.
