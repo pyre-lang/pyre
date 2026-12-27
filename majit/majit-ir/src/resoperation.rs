@@ -3940,6 +3940,11 @@ impl Op {
         self.opcode.is_vector_op()
     }
 
+    /// `resoperation.py` `AbstractResOp.returns_vector`.
+    pub fn returns_vector(&self) -> bool {
+        self.opcode.result_type() != Type::Void && self.opcode.is_vector_op()
+    }
+
     /// Read the concrete runtime value stamped on this op identity
     /// (`history.py *FrontendOp.getint()` for the `_resint`/
     /// `_resfloat`/`_resref` slot). `None` until a writer stamps it.

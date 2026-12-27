@@ -19480,16 +19480,27 @@ impl CraneliftMut {
 
                 // ── Vector load/store ──
                 OpCode::VecLoadI | OpCode::VecLoadF => {
-                    if USE_NATIVE_SIMD {
-                        // Load 128 bits (2x i64 or 2x f64) from memory
-                        let base =
-                            resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
+                    let base = resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
+                    let addr = if op.num_args() >= 4 {
+                        let index_val =
+                            resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref());
+                        let scale_val =
+                            resolve_opref(&mut builder, &opref_var_map, op.arg(2).to_opref());
+                        let offset_val =
+                            resolve_opref(&mut builder, &opref_var_map, op.arg(3).to_opref());
+                        let scaled = builder.ins().imul(index_val, scale_val);
+                        let base_scaled = builder.ins().iadd(base, scaled);
+                        builder.ins().iadd(base_scaled, offset_val)
+                    } else {
                         let offset_val = if op.num_args() > 1 {
                             resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref())
                         } else {
                             builder.ins().iconst(cl_types::I64, 0)
                         };
-                        let addr = builder.ins().iadd(base, offset_val);
+                        builder.ins().iadd(base, offset_val)
+                    };
+                    if USE_NATIVE_SIMD {
+                        // Load 128 bits (2x i64 or 2x f64) from memory
                         let load_type = if op.opcode == OpCode::VecLoadF {
                             cl_types::F64X2
                         } else {
@@ -19501,14 +19512,6 @@ impl CraneliftMut {
                                 .load(load_type, MemFlagsData::trusted(), addr, 0);
                         builder.def_var(var(&opref_var_map, vi), result);
                     } else {
-                        let base =
-                            resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
-                        let offset_val = if op.num_args() > 1 {
-                            resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref())
-                        } else {
-                            builder.ins().iconst(cl_types::I64, 0)
-                        };
-                        let addr = builder.ins().iadd(base, offset_val);
                         let result =
                             builder
                                 .ins()
@@ -19518,37 +19521,40 @@ impl CraneliftMut {
                 }
 
                 OpCode::VecStore => {
-                    if USE_NATIVE_SIMD {
-                        // Store 128 bits to memory
-                        let base =
-                            resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
+                    let base = resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
+                    let (addr, value_ref) = if op.num_args() >= 5 {
+                        let index_val =
+                            resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref());
+                        let value_ref = op.arg(2);
+                        let scale_val =
+                            resolve_opref(&mut builder, &opref_var_map, op.arg(3).to_opref());
+                        let offset_val =
+                            resolve_opref(&mut builder, &opref_var_map, op.arg(4).to_opref());
+                        let scaled = builder.ins().imul(index_val, scale_val);
+                        let base_scaled = builder.ins().iadd(base, scaled);
+                        (builder.ins().iadd(base_scaled, offset_val), value_ref)
+                    } else {
                         let offset_val = if op.num_args() > 2 {
                             resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref())
                         } else {
                             builder.ins().iconst(cl_types::I64, 0)
                         };
-                        let value_ref = op.arg(op.num_args() - 1);
+                        (
+                            builder.ins().iadd(base, offset_val),
+                            op.arg(op.num_args() - 1),
+                        )
+                    };
+                    if USE_NATIVE_SIMD {
+                        // Store 128 bits to memory
                         let value = if vec_oprefs.contains(&value_ref.to_opref().raw()) {
                             builder.use_var(var(&opref_var_map, value_ref.to_opref().raw()))
                         } else {
                             resolve_opref(&mut builder, &opref_var_map, value_ref.to_opref())
                         };
-                        let addr = builder.ins().iadd(base, offset_val);
                         builder.ins().store(MemFlagsData::trusted(), value, addr, 0);
                     } else {
-                        let base =
-                            resolve_opref(&mut builder, &opref_var_map, op.arg(0).to_opref());
-                        let offset_val = if op.num_args() > 2 {
-                            resolve_opref(&mut builder, &opref_var_map, op.arg(1).to_opref())
-                        } else {
-                            builder.ins().iconst(cl_types::I64, 0)
-                        };
-                        let value = resolve_opref(
-                            &mut builder,
-                            &opref_var_map,
-                            op.arg(op.num_args() - 1).to_opref(),
-                        );
-                        let addr = builder.ins().iadd(base, offset_val);
+                        let value =
+                            resolve_opref(&mut builder, &opref_var_map, value_ref.to_opref());
                         builder.ins().store(MemFlagsData::trusted(), value, addr, 0);
                     }
                 }

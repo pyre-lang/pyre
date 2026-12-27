@@ -137,6 +137,7 @@ pub mod regalloc;
 pub mod resume_guard_descr;
 pub mod resume_value;
 pub mod synthetic_cpu;
+pub mod vector_ext;
 
 pub use finish_descrs::{
     DescrContainer, DoneWithThisFrameDescrFloat, DoneWithThisFrameDescrInt,
@@ -4527,6 +4528,21 @@ pub trait Backend: Send {
     /// have no vector lowering and keep the 0 default.
     fn vector_register_size(&self) -> usize {
         0
+    }
+
+    /// `rpython/jit/backend/llsupport/vector_ext.py` `VectorExt` owned by the CPU.
+    fn vector_ext(&self) -> Option<vector_ext::VectorExt> {
+        let sz = self.vector_register_size();
+        if sz > 0 {
+            Some(vector_ext::VectorExt::with_size(sz, false))
+        } else {
+            None
+        }
+    }
+
+    /// `llmodel.py` `load_supported_factors`.
+    fn load_supported_factors(&self) -> &'static [i64] {
+        &[1]
     }
 
     /// pyjitpl.py:2215-2217 `backendmodule = self.cpu.__module__
