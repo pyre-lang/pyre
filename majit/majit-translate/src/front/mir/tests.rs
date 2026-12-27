@@ -62191,7 +62191,7 @@ fn slice_get_constant_index_lowers_to_a_guarded_item_read() {
         "/../../target/llbc/pyre-module.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let name = "pyre_module::module::unicodedata::interp_ucd::char_and_default";
+    let name = "pyre_module::module::math::interp_math::__majit_wrap_math_log";
     let graph = crate::test_support::lower_function(llbc, name)
         .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
     assert!(
@@ -62218,12 +62218,8 @@ fn slice_get_constant_index_lowers_to_a_guarded_item_read() {
 #[test]
 fn slice_get_rangefrom_lowers_to_a_guarded_getslice() {
     use crate::model::{CallTarget, OpKind};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-module.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let name = "pyre_module::module::unicodedata::interp_ucd::ucd_method_args";
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let name = "pyre_interpreter::function::descr_method_call";
     let graph = crate::test_support::lower_function(llbc, name)
         .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
     assert!(

@@ -11,27 +11,27 @@ pyre_interpreter::py_module! {
     interpleveldefs: {
         "unidata_version" => w_str_new(rustpython_unicode::UNICODE_VERSION),
     },
-    functions: {
-        "category"         / 1 = interp_ucd::category,
-        "bidirectional"    / 1 = interp_ucd::bidirectional,
-        "east_asian_width" / 1 = interp_ucd::east_asian_width,
-        "combining"        / 1 = interp_ucd::combining,
-        "mirrored"         / 1 = interp_ucd::mirrored,
-        "decomposition"    / 1 = interp_ucd::decomposition,
-        "digit"            / * = interp_ucd::digit; pyre_interpreter::Signature::new(vec!["chr", "default"], None, None, 0, 2),
-        "decimal"          / * = interp_ucd::decimal; pyre_interpreter::Signature::new(vec!["chr", "default"], None, None, 0, 2),
-        "numeric"          / * = interp_ucd::numeric; pyre_interpreter::Signature::new(vec!["chr", "default"], None, None, 0, 2),
-        "name"             / * = interp_ucd::name; pyre_interpreter::Signature::new(vec!["chr", "default"], None, None, 0, 2),
-        "lookup"           / 1 = interp_ucd::lookup,
-        "normalize"        / 2 = interp_ucd::normalize,
-        "is_normalized"    / 2 = interp_ucd::is_normalized,
-        "isxidstart"              / 1 = interp_ucd::isxidstart,
-        "isxidcontinue"           / 1 = interp_ucd::isxidcontinue,
-        "block"                   / 1 = interp_ucd::block,
-        "grapheme_cluster_break"  / 1 = interp_ucd::grapheme_cluster_break,
-        "indic_conjunct_break"    / 1 = interp_ucd::indic_conjunct_break,
-        "extended_pictographic"   / 1 = interp_ucd::extended_pictographic,
-        "iter_graphemes" / * = interp_ucd::iter_graphemes; pyre_interpreter::Signature::new(vec!["unistr", "start", "end"], None, None, 0, 3),
+    interp2app: {
+        "category"               => interp_ucd::functions::category,
+        "bidirectional"          => interp_ucd::functions::bidirectional,
+        "east_asian_width"       => interp_ucd::functions::east_asian_width,
+        "combining"              => interp_ucd::functions::combining,
+        "mirrored"               => interp_ucd::functions::mirrored,
+        "decomposition"          => interp_ucd::functions::decomposition,
+        "digit"                  => interp_ucd::functions::digit,
+        "decimal"                => interp_ucd::functions::decimal,
+        "numeric"                => interp_ucd::functions::numeric,
+        "name"                   => interp_ucd::functions::name,
+        "lookup"                 => interp_ucd::functions::lookup,
+        "normalize"              => interp_ucd::functions::normalize,
+        "is_normalized"          => interp_ucd::functions::is_normalized,
+        "isxidstart"             => interp_ucd::functions::isxidstart,
+        "isxidcontinue"          => interp_ucd::functions::isxidcontinue,
+        "block"                  => interp_ucd::functions::block,
+        "grapheme_cluster_break" => interp_ucd::functions::grapheme_cluster_break,
+        "indic_conjunct_break"   => interp_ucd::functions::indic_conjunct_break,
+        "extended_pictographic"  => interp_ucd::functions::extended_pictographic,
+        "iter_graphemes"         => interp_ucd::functions::iter_graphemes,
     },
     extra_init: |ns| {
         // `unicodedata.ucd_3_2_0` — a `UCD` instance pinned to the Unicode
@@ -42,25 +42,6 @@ pyre_interpreter::py_module! {
         // Install the TypeDef before allocation so the generated allocator
         // can stamp the canonical Python class in `w_class`.
         let mut ns = ns;
-        let extra_ns_slot = pyre_object::gc_roots::shadow_stack_len();
-        ns = pyre_object::gc_roots::pin_root(ns);
-        // Optional `default` is a trailing positional (`UCD.digit` /
-        // `interp2app._getdefaults`). Omitted slots stay `PY_NULL` so
-        // `char_and_default` still distinguishes absence from `None`.
-        for name in ["digit", "decimal", "numeric", "name"] {
-            if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, name) }) {
-                function =
-                    pyre_interpreter::gateway::function_set_null_positional_defaults(function, 1);
-                ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
-                pyre_interpreter::__pyre_store!(ns, name, function);
-            }
-        }
-        if let Some(mut function) = pyre_object::with_roots!(ns => unsafe { pyre_object::w_dict_getitem_str(ns, "iter_graphemes") }) {
-            function =
-                pyre_interpreter::gateway::function_set_null_positional_defaults(function, 2);
-            ns = pyre_object::gc_roots::shadow_stack_get(extra_ns_slot);
-            pyre_interpreter::__pyre_store!(ns, "iter_graphemes", function);
-        }
         let ucd_type = pyre_object::with_roots!(ns => interp_ucd::type_object());
         // `interp_ucd.py UCD.typedef` declares no `__new__`, so the two
         // database instances the module exports are the only ones that exist;

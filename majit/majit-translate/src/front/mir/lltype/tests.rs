@@ -34716,7 +34716,7 @@ fn fundecl_module_is_the_crate_qualified_defining_module() {
         super::fundecl_module(fd)
     };
     assert_eq!(
-        module_of("pyre_module::module::unicodedata::interp_ucd::char_and_default").as_deref(),
+        module_of("pyre_module::module::unicodedata::interp_ucd::extract_char").as_deref(),
         Some("pyre_module::module::unicodedata::interp_ucd")
     );
     let method = llbc
