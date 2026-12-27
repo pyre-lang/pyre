@@ -419,6 +419,28 @@ def table_src(**overrides: object) -> dict:
     return row
 
 
+class FnHeaderTests(unittest.TestCase):
+    def test_fn_headers_are_found_by_whole_name(self) -> None:
+        source = (
+            "fn f() {}\npub unsafe fn f<T>() {}\nfn ff() {}\nxfn f() {}\n"
+            "// fn f()\nfn g() { f(); }\nfn\tf() {}\nfn\nf() {}\n"
+            "fn /* c */ // d\n f() {}\nlet x: fn(f);\n"
+        )
+        self.assertEqual(CHECKER.fn_header_lines(source, "f"), [1, 2, 7, 9, 11])
+        self.assertEqual(CHECKER.fn_header_lines(source, "ff"), [3])
+        self.assertEqual(CHECKER.fn_header_lines(source, "h"), [])
+
+    def test_a_shared_name_records_its_position(self) -> None:
+        row = {"file": "a.rs", "fn_ident": "f", "line": 12}
+        self.assertEqual(CHECKER.shared_name_position([3], row), {})
+        self.assertEqual(
+            CHECKER.shared_name_position([3, 9, 20], row),
+            {"fn_index": 1, "fn_count": 3},
+        )
+        with self.assertRaises(SystemExit):
+            CHECKER.shared_name_position([13, 20], row)
+
+
 class TableLiveSetTests(unittest.TestCase):
     def test_table_row_puts_live_arg_used_after_the_call_into_live(self) -> None:
         row = CHECKER.table_row(
