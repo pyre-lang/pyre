@@ -756,6 +756,58 @@ done:
     return result;
 }
 
+/* One list or tuple entry point by name.  The setters are given a str whose
+   one unit is no code point, so what they report shows which check came first;
+   a `container` of None is a tuple this call has built. */
+static PyObject *m_item_call(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *name;
+    PyObject *container, *item, *built = NULL;
+    Py_ssize_t index;
+    int stored;
+    if (!PyArg_ParseTuple(args, "sOn", &name, &container, &index)) {
+        return NULL;
+    }
+    if (strcmp(name, "PyList_Size") == 0) {
+        Py_ssize_t size = PyList_Size(container);
+        return size < 0 ? NULL : PyLong_FromSsize_t(size);
+    }
+    if (strcmp(name, "PyTuple_Size") == 0) {
+        Py_ssize_t size = PyTuple_Size(container);
+        return size < 0 ? NULL : PyLong_FromSsize_t(size);
+    }
+    if (strcmp(name, "PyList_GetItem") == 0) {
+        return Py_XNewRef(PyList_GetItem(container, index));
+    }
+    if (strcmp(name, "PyList_GetItemRef") == 0) {
+        return PyList_GetItemRef(container, index);
+    }
+    if (strcmp(name, "PyTuple_GetItem") == 0) {
+        return Py_XNewRef(PyTuple_GetItem(container, index));
+    }
+    item = PyUnicode_New(1, 0x10ffff);
+    if (item == NULL) {
+        return NULL;
+    }
+    PyUnicode_WRITE(PyUnicode_KIND(item), PyUnicode_DATA(item), 0, (Py_UCS4)0x110000);
+    if (strcmp(name, "PyList_SetItem") == 0) {
+        stored = PyList_SetItem(container, index, item);
+    }
+    else {
+        if (container == Py_None) {
+            container = built = PyTuple_New(1);
+            if (built == NULL) {
+                Py_DECREF(item);
+                return NULL;
+            }
+        }
+        stored = PyTuple_SetItem(container, index, item);
+        Py_XDECREF(built);
+    }
+    return stored < 0 ? NULL : PyLong_FromLong(stored);
+}
+
 /* Drive the list entry points, PyTuple_Pack and PyTuple_GetSlice.
    `args` is (items,). */
 static PyObject *m_list_ops(PyObject *self, PyObject *args)
@@ -1929,6 +1981,7 @@ static PyMethodDef methods[] = {
     {"call_surface", (PyCFunction)m_call_surface, METH_VARARGS, NULL},
     {"set_ops", (PyCFunction)m_set_ops, METH_VARARGS, NULL},
     {"dict_more", (PyCFunction)m_dict_more, METH_VARARGS, NULL},
+    {"item_call", (PyCFunction)m_item_call, METH_VARARGS, NULL},
     {"list_ops", (PyCFunction)m_list_ops, METH_VARARGS, NULL},
     {"slice_ops", (PyCFunction)m_slice_ops, METH_VARARGS, NULL},
     {"seq_more", (PyCFunction)m_seq_more, METH_VARARGS, NULL},

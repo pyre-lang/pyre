@@ -133,6 +133,30 @@ assert m.get_flags(m.wrap) == 8
 refuses(SystemError, 'bad argument to internal function', lambda: m.get_self(1))
 refuses(SystemError, 'bad argument to internal function', lambda: m.get_flags(1))
 
+# The container is checked first, then the index, which does not count from the
+# end when it is negative, and the item last.
+assert m.item_call('PyList_Size', [7, 8], 0) == 2
+assert m.item_call('PyTuple_Size', (7, 8), 0) == 2
+for name, container in [('PyList_GetItem', [7, 8]), ('PyList_GetItemRef', [7, 8]),
+                        ('PyTuple_GetItem', (7, 8)), ('PyTuple_GetItem', (7, 8, 9))]:
+    assert m.item_call(name, container, 1) == 8
+    kind = 'tuple' if type(container) is tuple else 'list'
+    for index in (-1, len(container)):
+        refuses(IndexError, kind + ' index out of range',
+                lambda: m.item_call(name, container, index))
+for name, other in [('PyList_Size', ()), ('PyList_GetItem', ()), ('PyList_SetItem', ()),
+                    ('PyTuple_Size', []), ('PyTuple_GetItem', []), ('PyTuple_SetItem', [])]:
+    refuses(SystemError, 'bad argument to internal function',
+            lambda: m.item_call(name, other, 5))
+refuses(TypeError, 'expected a list', lambda: m.item_call('PyList_GetItemRef', (), 0))
+kept = [7]
+for index in (-1, 1):
+    refuses(IndexError, 'list assignment index out of range',
+            lambda: m.item_call('PyList_SetItem', kept, index))
+    refuses(IndexError, 'tuple assignment index out of range',
+            lambda: m.item_call('PyTuple_SetItem', None, index))
+assert kept == [7]
+
 present, text, shown, size, truth = m.inspect([1, 2], 'append')
 assert (present, text, shown, size, truth) == (1, '[1, 2]', '[1, 2]', 2, 1)
 present, text, shown, size, truth = m.inspect(7, 'append')

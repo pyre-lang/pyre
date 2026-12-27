@@ -18,26 +18,42 @@ pub unsafe extern "C" fn PyList_New(size: isize) -> *mut CPyObject {
     pyobject::make_ref(pyre_object::listobject::w_list_new_object(items))
 }
 
-/// The list a `PyList_*` entry point operates on.
+/// A list, or the `SystemError` `PyErr_BadInternalCall` records.
 ///
-/// `PyList_Check` is the gate the reading entry points apply (`listobject.py`
-/// `PyList_Size`), so a `list` subclass is accepted.  A subclass instance is
-/// still a `W_ListObject`, unlike a `dict` subclass, so the object itself is
-/// the operand.
-fn list_argument(object: *mut CPyObject, function: &str) -> Option<PyObjectRef> {
+/// The gate is `isinstance` of `W_ListObject`, so a `list` subclass is
+/// accepted.  A subclass instance is still a `W_ListObject`, unlike a `dict`
+/// subclass, so the object itself is the operand.
+fn internal_list(object: *mut CPyObject) -> Option<PyObjectRef> {
     let value = argument(object)?;
     if !unsafe { crate::baseobjspace::isinstance_list_w(value) } {
-        super::pyerrors::set_pending_error(crate::PyError::type_error(format!(
-            "{function}(): list expected"
-        )));
+        unsafe { super::pyerrors::PyErr_BadInternalCall() };
         return None;
     }
     Some(value)
 }
 
+/// The item at `index`, which does not count from the end when it is negative,
+/// or `None` with the `IndexError` recorded.
+fn item_at(value: PyObjectRef, index: isize) -> Option<PyObjectRef> {
+    let item = match index < 0 {
+        true => None,
+        false => unsafe { pyre_object::listobject::w_list_getitem(value, index as i64) },
+    };
+    if item.is_none() {
+        super::pyerrors::set_pending_error(crate::PyError::new(
+            crate::PyErrorKind::IndexError,
+            "list index out of range",
+        ));
+    }
+    item
+}
+
+/// [3.15-spec] `SystemError` for anything but a list ↔ `listobject.py
+/// PyList_Size` raises `TypeError("expected list object")`;
+/// `Objects/listobject.c PyList_Size` calls `PyErr_BadInternalCall`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyList_Size(object: *mut CPyObject) -> isize {
-    let Some(value) = list_argument(object, "PyList_Size") else {
+    let Some(value) = internal_list(object) else {
         return -1;
     };
     unsafe { pyre_object::listobject::w_list_len(value) as isize }
@@ -46,15 +62,7 @@ pub unsafe extern "C" fn PyList_Size(object: *mut CPyObject) -> isize {
 /// Borrowed, owned by the list's mirror.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyList_GetItem(object: *mut CPyObject, index: isize) -> *mut CPyObject {
-    let Some(value) = list_argument(object, "PyList_GetItem") else {
-        return std::ptr::null_mut();
-    };
-    let Some(item) = (unsafe { pyre_object::listobject::w_list_getitem(value, index as i64) })
-    else {
-        super::pyerrors::set_pending_error(crate::PyError::new(
-            crate::PyErrorKind::IndexError,
-            "list index out of range",
-        ));
+    let Some(item) = internal_list(object).and_then(|value| item_at(value, index)) else {
         return std::ptr::null_mut();
     };
     pyobject::borrow_from(object, item)
@@ -68,14 +76,31 @@ pub unsafe extern "C" fn PyList_SetItem(
     item: *mut CPyObject,
 ) -> c_int {
     super::object::realize_all([object, item]);
-    let Some(value) = list_argument(object, "PyList_SetItem") else {
+    let Some(value) = internal_list(object) else {
         unsafe { pyobject::decref(item) };
         return -1;
     };
+    let out_of_range = || {
+        super::pyerrors::set_pending_error(crate::PyError::new(
+            crate::PyErrorKind::IndexError,
+            "list assignment index out of range",
+        ));
+        -1
+    };
+    let length = unsafe { pyre_object::listobject::w_list_len(value) } as isize;
+    if index < 0 || index >= length {
+        unsafe { pyobject::decref(item) };
+        return out_of_range();
+    }
     let roots = pyre_object::gc_roots::push_roots();
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(value);
     let w_item = unsafe { pyobject::from_ref(item) };
+    // Realizing the item failed, and recorded why.
+    if w_item.is_null() && !item.is_null() {
+        unsafe { pyobject::decref(item) };
+        return -1;
+    }
     let stored = unsafe {
         pyre_object::listobject::w_list_setitem(
             pyre_object::gc_roots::shadow_stack_get(value_slot),
@@ -84,14 +109,8 @@ pub unsafe extern "C" fn PyList_SetItem(
         )
     };
     unsafe { pyobject::decref(item) };
-    if !stored {
-        super::pyerrors::set_pending_error(crate::PyError::new(
-            crate::PyErrorKind::IndexError,
-            "list assignment index out of range",
-        ));
-        return -1;
-    }
-    0
+    // Another thread can have shrunk the list since its length was read.
+    if !stored { out_of_range() } else { 0 }
 }
 
 /// `PyList_GET_SIZE(list)` — the unchecked spelling of [`PyList_Size`].
@@ -129,7 +148,7 @@ pub unsafe extern "C" fn PyList_SET_ITEM(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyList_Append(object: *mut CPyObject, item: *mut CPyObject) -> c_int {
     super::object::realize_all([object, item]);
-    let Some(value) = list_argument(object, "PyList_Append") else {
+    let Some(value) = internal_list(object) else {
         return -1;
     };
     let roots = pyre_object::gc_roots::push_roots();
@@ -153,33 +172,17 @@ pub unsafe extern "C" fn PyList_Append(object: *mut CPyObject, item: *mut CPyObj
 /// spelling, the one that stays defined while another thread shrinks the list.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyList_GetItemRef(object: *mut CPyObject, index: isize) -> *mut CPyObject {
-    let Some(value) = list_argument(object, "PyList_GetItemRef") else {
+    let Some(value) = argument(object) else {
         return std::ptr::null_mut();
     };
-    let Some(item) = (unsafe { pyre_object::listobject::w_list_getitem(value, index as i64) })
-    else {
-        super::pyerrors::set_pending_error(crate::PyError::new(
-            crate::PyErrorKind::IndexError,
-            "list index out of range",
-        ));
+    if !unsafe { crate::baseobjspace::isinstance_list_w(value) } {
+        super::pyerrors::set_pending_error(crate::PyError::type_error("expected a list"));
+        return std::ptr::null_mut();
+    }
+    let Some(item) = item_at(value, index) else {
         return std::ptr::null_mut();
     };
     pyobject::make_ref(item)
-}
-
-/// A list, or the `SystemError` `PyErr_BadInternalCall` records.
-///
-/// The rejection `PyList_Sort` and `PyList_Reverse` make, which is not the
-/// `TypeError` the reading entry points make (`listobject.py` `PyList_Sort`).
-/// The gate is still `isinstance` of `W_ListObject`, so a `list` subclass is
-/// accepted; only the error kind differs.
-fn internal_list(object: *mut CPyObject) -> Option<PyObjectRef> {
-    let value = argument(object)?;
-    if !unsafe { crate::baseobjspace::isinstance_list_w(value) } {
-        unsafe { super::pyerrors::PyErr_BadInternalCall() };
-        return None;
-    }
-    Some(value)
 }
 
 /// The `list` type's own method, which is what `space.call_method(space.w_list,

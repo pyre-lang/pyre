@@ -7860,12 +7860,6 @@ impl<'a> Lowering<'a> {
         // slot is the two-word ABI. An opaque helper keeps unsubstituted
         // `TypeVar` / `TraitType` as one word (`core::slice::<Impl>::get`)
         // so the length stays in the caller frame.
-        // `rstr.py copy_string_to_raw` src is `STR` next to a CCHARP
-        // dst (`mark_residual_str_params`). A constructor residual
-        // (`w_bytes_from_bytes(&[u8])`) keeps the two-word window.
-        let residual_str = fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside)
-            && inputs.iter().any(|ty| tyref_is_u8_window(ty, self.llbc))
-            && inputs.iter().any(|ty| tyref_is_raw_u8_ptr(ty, self.llbc));
         // The body this front lowers takes the window. A host body takes
         // one pointer to it (`symbolic.py` `get_size`).
         let lowers_ref_to_window = crate::front::clause_spec::decl_has_unstructured_body(fd)
@@ -7894,9 +7888,7 @@ impl<'a> Lowering<'a> {
             inputs
                 .iter()
                 .map(|ty| {
-                    if residual_str && tyref_is_u8_window(ty, self.llbc) {
-                        false
-                    } else if tyref_is_shared_ref_to_u8_window(ty, self.llbc) {
+                    if tyref_is_shared_ref_to_u8_window(ty, self.llbc) {
                         lowers_ref_to_window
                     } else {
                         is_pair_or_window(ty)
@@ -11502,7 +11494,6 @@ pub(in crate::front::mir) fn pair_len_shadows(
     graph_name: &str,
     accum: &AccumulatorFacts,
     spec: crate::ErrorCarrierSpec<'_>,
-    residual: bool,
 ) -> (
     Vec<Option<usize>>,
     Vec<bool>,
@@ -11516,7 +11507,7 @@ pub(in crate::front::mir) fn pair_len_shadows(
     let native_headers = native_vec_header_locals(body, llbc);
     let (mut str_views, mut list_views, list_view_fixed, list_view_native_vec) =
         body_owner_view_locals(body, llbc, accum, &native_headers);
-    mark_param_str_views(graph_name, &body.locals, llbc, residual, &mut str_views);
+    mark_param_str_views(graph_name, &body.locals, llbc, &mut str_views);
     let dyn_fat_pairs = dyn_fat_pair_locals(body, llbc);
     let mut_u8_window = mut_u8_listsetslice_locals(body, llbc);
     let raw_vec_views = raw_vec_pair_view_locals(body, llbc);
@@ -12543,57 +12534,12 @@ pub(in crate::front::mir) fn mark_param_str_views(
     graph_name: &str,
     locals: &majit_charon_reader::ullbc::Locals,
     llbc: &Llbc,
-    residual: bool,
     str_views: &mut [bool],
 ) {
     // `RDict` / `HashMap` key parameters are `space.bytes_w` / `str`
     // (`BytesDictStrategy.unwrap`), one `Ptr(STR)` word. A window ABI on
     // those formals splices the key and harvests `equivalent` (`PartialEq::eq`).
     mark_dict_method_str_view_keys(graph_name, locals, llbc, str_views);
-    // `rstr.py copy_string_to_raw` src is `STR` next to a CCHARP dst.
-    // A constructor residual (`w_bytes_from_bytes`) keeps the window.
-    if residual {
-        mark_residual_str_params(locals, llbc, str_views);
-    }
-}
-
-/// `dont_look_inside` residual formals that are a shared `&[u8]`.
-/// `rstr.py copy_string_to_raw` takes `STR` next to a CCHARP dst; the
-/// residual's `FUNC.ARGS` has to name the same one-word src. A
-/// constructor residual (`w_bytes_from_bytes(&[u8])`) has no CCHARP
-/// sibling and keeps the two-word window (`jit_w_bytes_from_u8`).
-pub(in crate::front::mir) fn mark_residual_str_params(
-    locals: &majit_charon_reader::ullbc::Locals,
-    llbc: &Llbc,
-    str_views: &mut [bool],
-) {
-    let arg_count = locals.arg_count as usize;
-    let mut has_window = false;
-    let mut has_ccharp = false;
-    for i in 1..=arg_count {
-        let Some(local) = locals.locals.get(i) else {
-            continue;
-        };
-        if tyref_is_u8_window(&local.ty, llbc) {
-            has_window = true;
-        }
-        if tyref_is_raw_u8_ptr(&local.ty, llbc) {
-            has_ccharp = true;
-        }
-    }
-    if !has_window || !has_ccharp {
-        return;
-    }
-    for i in 1..=arg_count {
-        if i < str_views.len()
-            && locals
-                .locals
-                .get(i)
-                .is_some_and(|local| tyref_is_u8_window(&local.ty, llbc))
-        {
-            str_views[i] = true;
-        }
-    }
 }
 
 /// Key formals of [`is_rdict_borrowed_key_method`] that are a shared

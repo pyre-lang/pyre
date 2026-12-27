@@ -8268,31 +8268,11 @@ impl<'a> Transformer<'a> {
                 if crate::front::mir::interpolant_is_rust_heap_string(graph, operand)
                     && !self.config.rust_string_str_helper.is_empty()
                 {
-                    let target =
-                        CallTarget::function_path([self.config.rust_string_str_helper.as_str()]);
-                    let (funcptr, funcptr_op) = self.direct_funcptr_value(graph, &target);
-                    let mut ops = vec![funcptr_op];
-                    ops.push(SpaceOperation {
-                        result: op.result.clone(),
-                        kind: OpKind::CallResidual {
-                            funcptr: CallFuncPtr::Value(funcptr),
-                            descriptor: CallDescriptor::from_signature(
-                                &[majit_ir::value::Type::Ref],
-                                majit_ir::value::Type::Ref,
-                                EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                            ),
-                            args_i: vec![],
-                            args_r: vec![operand.clone()],
-                            args_f: vec![],
-                            result_kind: 'r',
-                            indirect_targets: None,
-                        },
-                    });
-                    ops.push(SpaceOperation {
-                        result: None,
-                        kind: OpKind::live(),
-                    });
-                    RewriteResult::Replace(ops)
+                    RewriteResult::Replace(self.rust_string_copy_call(
+                        graph,
+                        operand,
+                        op.result.clone(),
+                    ))
                 } else {
                     self.abort_unwired_ref_result(op)
                 }
@@ -10610,6 +10590,47 @@ impl<'a> Transformer<'a> {
         RewriteResult::Replace(ops)
     }
 
+    /// Residual call that copies the rust-heap `String` at `header` into a
+    /// fresh rstr `STR`. `header` is a Ref, or the raw address of a `String`
+    /// inside its container.
+    fn rust_string_copy_call(
+        &mut self,
+        graph: &mut FunctionGraph,
+        header: &crate::flowspace::model::Variable,
+        result: Option<crate::flowspace::model::Variable>,
+    ) -> Vec<SpaceOperation> {
+        let target = CallTarget::function_path([self.config.rust_string_str_helper.as_str()]);
+        let (funcptr, funcptr_op) = self.direct_funcptr_value(graph, &target);
+        let (arg_type, args_i, args_r) = if self.get_value_kind_var(header) == 'r' {
+            (majit_ir::value::Type::Ref, vec![], vec![header.clone()])
+        } else {
+            (majit_ir::value::Type::Int, vec![header.clone()], vec![])
+        };
+        vec![
+            funcptr_op,
+            SpaceOperation {
+                result,
+                kind: OpKind::CallResidual {
+                    funcptr: CallFuncPtr::Value(funcptr),
+                    descriptor: CallDescriptor::from_signature(
+                        &[arg_type],
+                        majit_ir::value::Type::Ref,
+                        EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
+                    ),
+                    args_i,
+                    args_r,
+                    args_f: vec![],
+                    result_kind: 'r',
+                    indirect_targets: None,
+                },
+            },
+            SpaceOperation {
+                result: None,
+                kind: OpKind::live(),
+            },
+        ]
+    }
+
     /// Copy a rust-heap `String` (`{cap, ptr, len}`) into rstr `STR`
     /// (`Repr.rtype_str` of a non-STR layout).  Identity when the
     /// operand is already `Ptr(STR)`.
@@ -10624,8 +10645,6 @@ impl<'a> Transformer<'a> {
         if !crate::front::mir::interpolant_is_rust_heap_string(graph, operand) {
             return (operand.clone(), Vec::new());
         }
-        let target = CallTarget::function_path([self.config.rust_string_str_helper.as_str()]);
-        let (funcptr, funcptr_op) = self.direct_funcptr_value(graph, &target);
         let coerced = self.fresh_synthetic_variable_typed(
             graph,
             crate::codewriter::type_state::ConcreteType::GcRef,
@@ -10633,32 +10652,8 @@ impl<'a> Transformer<'a> {
         coerced.set_concretetype(Some(
             crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone(),
         ));
-        (
-            coerced.clone(),
-            vec![
-                funcptr_op,
-                SpaceOperation {
-                    result: Some(coerced),
-                    kind: OpKind::CallResidual {
-                        funcptr: CallFuncPtr::Value(funcptr),
-                        descriptor: CallDescriptor::from_signature(
-                            &[majit_ir::value::Type::Ref],
-                            majit_ir::value::Type::Ref,
-                            EffectInfo::new(ExtraEffect::CanRaise, OopSpecIndex::None),
-                        ),
-                        args_i: vec![],
-                        args_r: vec![operand.clone()],
-                        args_f: vec![],
-                        result_kind: 'r',
-                        indirect_targets: None,
-                    },
-                },
-                SpaceOperation {
-                    result: None,
-                    kind: OpKind::live(),
-                },
-            ],
-        )
+        let ops = self.rust_string_copy_call(graph, operand, Some(coerced.clone()));
+        (coerced, ops)
     }
 
     /// `setfield` of an unresized list-of-str field from a rust-heap
@@ -11440,6 +11435,37 @@ impl<'a> Transformer<'a> {
             kind: OpKind::ConstInt(offset as i64),
         });
         emit_raw_address_add(&mut ops, op.result.clone(), addr, shift, "add");
+        RewriteResult::Replace(ops)
+    }
+
+    /// By-value read of a rust-heap `String` stored inside a raw owner,
+    /// typed `Ptr(STR)`: the interior address, then the copy into `STR`.
+    fn rewrite_raw_string_field_value(
+        &mut self,
+        op: &SpaceOperation,
+        base: &crate::flowspace::model::Variable,
+        offset: usize,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        if self.config.rust_string_str_helper.is_empty() {
+            return self.abort_unwired_ref_result(op);
+        }
+        let header = self.fresh_synthetic_variable_typed(
+            graph,
+            crate::codewriter::type_state::ConcreteType::Signed,
+        );
+        let mut address_op = op.clone();
+        address_op.result = Some(header.clone());
+        let mut ops = match self.rewrite_raw_substruct_address(&address_op, base, offset, graph) {
+            RewriteResult::Replace(ops) => ops,
+            RewriteResult::Identity(_) => Vec::new(),
+            RewriteResult::Keep | RewriteResult::Constant(_) => {
+                unreachable!("rewrite_raw_substruct_address returns Replace or Identity")
+            }
+        };
+        // At offset 0 the header is an alias of the base's address.
+        let header = resolve_alias(&header, &self.aliases);
+        ops.extend(self.rust_string_copy_call(graph, &header, op.result.clone()));
         RewriteResult::Replace(ops)
     }
 
@@ -12876,6 +12902,18 @@ impl<'a> Transformer<'a> {
                 unreachable!("rewrite_op_getfield called on non-FieldRead op")
             };
             return match found {
+                // A `String` payload whose repr is `Ptr(STR)` (`rstr.py`
+                // `StringRepr.lowleveltype`): the address names the
+                // `{cap, ptr, len}` header, so the value is its copy.
+                Ok(offset)
+                    if !later_base
+                        && op.result.as_ref().is_some_and(|result| {
+                            result.concretetype().as_ref()
+                                == Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR)
+                        }) =>
+                {
+                    self.rewrite_raw_string_field_value(op, base, offset, graph)
+                }
                 Ok(offset) => self.rewrite_raw_substruct_address(op, base, offset, graph),
                 // Same abort as `wide_inline_borrow_offset` when the host
                 // layout has no row (`StructLayout::from_type_strings` can
@@ -27574,6 +27612,103 @@ mod tests {
                 .all(|op| !matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add")),
             "pointer seat is not int_add of the slot address; ops={ops:?}"
         );
+    }
+
+    /// A `String` moved out of a raw owner has the repr `Ptr(STR)`: the read
+    /// is the header's address and its copy into `STR`, never the address.
+    #[test]
+    fn raw_inline_string_value_read_copies_into_str() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::FieldDescriptor;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let owner = "raw_inline_string::Error::Value";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        for offset in [0usize, 8] {
+            let mut cc = CallControl::new();
+            cc.set_struct_layout(
+                owner_id,
+                StructLayout {
+                    size: 32,
+                    align: 8,
+                    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                    repr_transparent: false,
+                    fields: vec![StructFieldLayout {
+                        name: "__pos_0".into(),
+                        offset,
+                        size: 24,
+                        flag: majit_ir::descr::ArrayFlag::Struct,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+                },
+            );
+            cc.set_struct_storage(&[crate::StructStorageDescriptor::raw(owner)]);
+
+            let mut graph = FunctionGraph::new("take_message");
+            let start = graph.startblock;
+            let base = graph
+                .push_op_var(start, OpKind::input("error", ValueType::Ref(None)), true)
+                .unwrap();
+            FunctionGraph::set_concretetype_of_inline(&base, ConcreteType::GcRef);
+            graph.push_inputarg_var(start, base.clone());
+            let message = graph
+                .push_op_var(
+                    start,
+                    OpKind::FieldRead {
+                        base: base.clone(),
+                        field: FieldDescriptor::new("__pos_0", Some(owner.into())),
+                        ty: ValueType::Ref(None),
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            message.set_concretetype(Some(STRPTR.clone()));
+            graph.set_return(start, Some(message.clone()));
+
+            let config = GraphTransformConfig::default();
+            let transformed = Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+            let ops = &transformed.graph.block(start).operations;
+            let (call, header) = ops
+                .iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::CallResidual { args_i, args_r, .. } => {
+                        assert!(args_r.is_empty(), "{ops:?}");
+                        Some((op, &args_i[0]))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("offset {offset}: no copy in {ops:?}"));
+            assert_eq!(call.result.as_ref(), Some(&message), "{ops:?}");
+            assert!(
+                ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::ConstFnAddr { path, .. } if path == "jit_ll_str_from_rust_string"
+                )),
+                "{ops:?}"
+            );
+            let header_op = ops
+                .iter()
+                .find(|op| op.result.as_ref() == Some(header))
+                .unwrap_or_else(|| panic!("offset {offset}: undefined header in {ops:?}"));
+            match &header_op.kind {
+                OpKind::UnaryOp { op, operand, .. } if offset == 0 => {
+                    assert_eq!((op.as_str(), operand), ("cast_ptr_to_int", &base));
+                }
+                OpKind::BinOp { op, .. } if offset != 0 => assert_eq!(op, "add"),
+                other => panic!("offset {offset}: header is {other:?}"),
+            }
+        }
     }
 
     /// `(*p).inner.x` on a raw `&mut S`. `rewrite_op_getsubstruct` is

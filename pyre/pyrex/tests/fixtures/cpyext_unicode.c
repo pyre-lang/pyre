@@ -234,6 +234,60 @@ static PyObject *u_new_and_write(PyObject *self, PyObject *args)
     return text;
 }
 
+/* The first unit stored through PyUnicode_DATA, where nothing measures it. */
+static PyObject *u_new_and_store(PyObject *self, PyObject *args)
+{
+    (void)self;
+    Py_ssize_t length;
+    unsigned long maxchar;
+    unsigned long value;
+    if (!PyArg_ParseTuple(args, "nkk", &length, &maxchar, &value)) {
+        return NULL;
+    }
+    PyObject *text = PyUnicode_New(length, (Py_UCS4)maxchar);
+    if (text == NULL) {
+        return NULL;
+    }
+    int kind = PyUnicode_KIND(text);
+    void *data = PyUnicode_DATA(text);
+    for (Py_ssize_t index = 0; index < length; index++) {
+        Py_UCS4 point = index == 0 ? (Py_UCS4)value : (Py_UCS4)'x';
+        PyUnicode_WRITE(kind, data, index, point);
+    }
+    return text;
+}
+
+/* The same string as the item of a list or of a tuple. */
+static PyObject *u_new_in_list(PyObject *self, PyObject *args)
+{
+    PyObject *text = u_new_and_store(self, args);
+    PyObject *list = text == NULL ? NULL : PyList_New(1);
+    if (list == NULL) {
+        Py_XDECREF(text);
+        return NULL;
+    }
+    if (PyList_SetItem(list, 0, text) < 0) {
+        Py_DECREF(list);
+        return NULL;
+    }
+    return list;
+}
+
+static PyObject *u_new_in_tuple(PyObject *self, PyObject *args)
+{
+    PyObject *text = u_new_and_store(self, args);
+    PyObject *tuple = text == NULL ? NULL : PyTuple_New(1);
+    if (tuple == NULL) {
+        Py_XDECREF(text);
+        return NULL;
+    }
+    if (PyTuple_SetItem(tuple, 0, text) < 0) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    return tuple;
+}
+
 /* A write to a string the interpreter already holds. */
 static PyObject *u_write_used(PyObject *self, PyObject *arg)
 {
@@ -647,6 +701,9 @@ static PyMethodDef methods[] = {
     {"rejects", u_rejects, METH_O, "what PyUnicode_New and PyUnicode_AsUTF8AndSize refuse"},
     {"empty", u_empty, METH_NOARGS, "PyUnicode_New(0, 0x110000)"},
     {"new_and_write", u_new_and_write, METH_VARARGS, "PyUnicode_New then PyUnicode_WriteChar"},
+    {"new_and_store", u_new_and_store, METH_VARARGS, "PyUnicode_New then PyUnicode_WRITE"},
+    {"new_in_list", u_new_in_list, METH_VARARGS, "new_and_store through PyList_SetItem"},
+    {"new_in_tuple", u_new_in_tuple, METH_VARARGS, "new_and_store through PyTuple_SetItem"},
     {"write_used", u_write_used, METH_O, "PyUnicode_WriteChar on a string in use"},
     {"write_shared", u_write_shared, METH_O, "PyUnicode_WriteChar on a string not its own"},
     {"not_a_string", u_not_a_string, METH_O, "the type checks of the char accessors"},

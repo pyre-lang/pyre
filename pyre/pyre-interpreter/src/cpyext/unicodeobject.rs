@@ -607,6 +607,9 @@ pub unsafe extern "C" fn PyUnicode_New(size: isize, maxchar: Py_UCS4) -> *mut CP
 /// Reached from [`super::pyobject::realize`], so the string is built the first
 /// time the mirror is read as a value.  What C wrote up to that point is what
 /// the string holds; the buffer must not be modified after this.
+///
+/// A unit that is no code point leaves the block without a `str` and the error
+/// recorded.
 pub(super) fn realize_pending(raw: *mut CPyObject) {
     let Some(text) = canonical(raw) else {
         return;
@@ -648,8 +651,34 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
         unsafe { std::slice::from_raw_parts(text.data, unit_size(text.kind) * (text.length + 1)) };
     let mut value = Wtf8Buf::with_capacity(text.length);
     for index in 0..text.length {
-        let point = read_unit(data, text.kind, index);
-        value.push(CodePoint::from_u32(point).unwrap_or(CodePoint::from_char('\u{fffd}')));
+        let unit = read_unit(data, text.kind, index);
+        let Some(point) = CodePoint::from_u32(unit) else {
+            // Only a 4-byte unit can be out of range.  `PyUnicode_New` shares
+            // such a buffer with the `wchar_t` one where the two are the same
+            // width, and `unicode_realize` reads that through
+            // `wcharpsize2utf8`; any other buffer goes through
+            // `str_decode_utf_32_helper`.
+            let shared = size_of::<wchar_t>() == 4
+                && unsafe { (*(raw as *mut CPyASCIIObject)).state.compact != 0 };
+            let error = match shared {
+                true => out_of_range_error(unit),
+                false => {
+                    let contents = &data[..unit_size(text.kind) * text.length];
+                    crate::typedef::unicode_decode_error(
+                        "utf32",
+                        contents,
+                        unit_size(text.kind) * index,
+                        contents.len(),
+                        "codepoint not in range(0x110000)",
+                    )
+                }
+            };
+            // The block is as it was.
+            state.store(pyobject::UNREALIZED, Ordering::Release);
+            super::pyerrors::set_pending_error(error);
+            return;
+        };
+        value.push(point);
     }
     let w_type = super::typeobject::interpreter_type(unsafe { (*raw).ob_type });
     let w_obj = match w_type.is_null() || is_exact_str_type(unsafe { (*raw).ob_type }) {
@@ -1020,19 +1049,27 @@ fn wide_units(value: PyObjectRef) -> Vec<wchar_t> {
     }
 }
 
+/// `unicodehelper.py wrap_unicode_out_of_range_error`.
+fn out_of_range_error(code: u32) -> crate::PyError {
+    crate::PyError::value_error(format!(
+        "character U+{code:x} is not in range [U+0000; U+10ffff]"
+    ))
+}
+
 /// [`wide_units`]' inverse.
-fn wide_text(units: &[wchar_t]) -> Option<rustpython_wtf8::Wtf8Buf> {
+fn wide_text(units: &[wchar_t]) -> Result<rustpython_wtf8::Wtf8Buf, crate::PyError> {
     #[cfg(windows)]
     {
-        Some(rustpython_wtf8::Wtf8Buf::from_wide(units))
+        Ok(rustpython_wtf8::Wtf8Buf::from_wide(units))
     }
     #[cfg(not(windows))]
     {
         let mut text = rustpython_wtf8::Wtf8Buf::new();
         for &unit in units {
-            text.push(CodePoint::from_u32(unit as u32)?);
+            let unit = unit as u32;
+            text.push(CodePoint::from_u32(unit).ok_or_else(|| out_of_range_error(unit))?);
         }
-        Some(text)
+        Ok(text)
     }
 }
 
@@ -1060,12 +1097,7 @@ pub unsafe extern "C" fn PyUnicode_FromWideChar(
         false => size,
     };
     let units = unsafe { std::slice::from_raw_parts(wide, size as usize) };
-    // A unit no code point answers to is a mistake the caller made; upstream
-    // reads it unchecked, which is a bad character rather than a report.
-    let Some(text) = wide_text(units) else {
-        super::pyerrors::set_pending_error(crate::PyError::value_error(
-            "wide character not in range(0x110000)".to_owned(),
-        ));
+    let Some(text) = super::pyerrors::trap(wide_text(units)) else {
         return std::ptr::null_mut();
     };
     pyobject::make_ref(pyre_object::w_str_from_wtf8_managed(text))
@@ -1447,9 +1479,7 @@ pub unsafe extern "C" fn PyUnicode_FromKindAndData(
         // A surrogate is a code point a `str` holds, so the unit is read as
         // one rather than as half of an encoding.
         let Some(point) = CodePoint::from_u32(point) else {
-            super::pyerrors::set_pending_error(crate::PyError::value_error(format!(
-                "character U+{point:x} is not in range [U+0000; U+10ffff]"
-            )));
+            super::pyerrors::set_pending_error(out_of_range_error(point));
             return std::ptr::null_mut();
         };
         text.push(point);

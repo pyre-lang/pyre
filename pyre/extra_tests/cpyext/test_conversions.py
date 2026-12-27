@@ -108,6 +108,8 @@ eq('from wide embedded nul', m.from_wide([104, 0, 105], 3), ('h\x00i', None))
 eq('from wide surrogate', m.from_wide([0xD800], -1), ('\ud800', None))
 if m.WCHAR_SIZE == 4:
     eq('from wide astral', m.from_wide([0x1F600], -1), ('\U0001F600', None))
+    eq('from wide out of range', m.from_wide([104, 0x110000], 2),
+       ('ValueError', 'character U+110000 is not in range [U+0000; U+10ffff]'))
 
 # The buffer takes the trailing NUL only when there is room for it; the count
 # answered is the length either way.

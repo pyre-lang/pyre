@@ -867,9 +867,8 @@ unsafe fn wchar_ord(w: CWCHARP, index: usize) -> u32 {
 /// / `cast_ptr_to_adr` then `llmemory.raw_memcopy`, and
 /// `jtransform.py rewrite_op_cast_ptr_to_adr` rejects a GC source.
 /// Looked-inside callers (`rffi.py str2charp`) therefore residual-call
-/// this with the GC string and the raw `CCHARP`. An inlined
-/// `as_ptr() as usize` is a same-bank alias of the GC array
-/// (`<[T]>::as_ptr` identity; `*const u8` is already CCHARP Int).
+/// this with their `s` and the raw `CCHARP`. `s` is a window: its data
+/// word and its length.
 #[majit_macros::dont_look_inside_cannot_raise]
 unsafe fn copy_string_to_raw(src: &[u8], dst: CCHARP, n: usize) {
     if n > 0 {

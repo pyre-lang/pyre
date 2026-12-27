@@ -909,8 +909,18 @@ pub(super) fn from_c_result(result: *mut CPyObject) -> Result<PyObjectRef, crate
         ));
     }
     let value = unsafe { pyobject::from_ref(result) };
+    // `from_ref` realizes the result, and what that raises is the call's.
+    let answer = match value.is_null() {
+        true => Err(pyerrors::take_pending_error().unwrap_or_else(|| {
+            crate::PyError::new(
+                crate::PyErrorKind::SystemError,
+                "cpyext function returned an object the interpreter cannot read",
+            )
+        })),
+        false => Ok(value),
+    };
     unsafe { pyobject::decref(result) };
-    Ok(value)
+    answer
 }
 
 /// `_imp.exec_dynamic` — PyPy `cpyext/api.py:exec_extension_module`.

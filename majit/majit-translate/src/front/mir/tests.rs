@@ -71858,9 +71858,10 @@ fn charpsize2str_cp_input_is_ccharp() {
     );
 }
 
-/// `str2charp` `copy_string_to_raw` dst is CCHARP (`rffi.py` `CCHARP`).
+/// `str2charp` passes `s` to `copy_string_to_raw` as the window it is, a
+/// CCHARP data word and a length, next to the CCHARP dst (`rffi.py` `CCHARP`).
 #[test]
-fn str2charp_copy_string_to_raw_dst_is_ccharp() {
+fn str2charp_copy_string_to_raw_src_window_and_dst_are_ccharp() {
     use crate::model::{CallTarget, ConcreteType, OpKind, getkind};
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -71884,15 +71885,12 @@ fn str2charp_copy_string_to_raw_dst_is_ccharp() {
         found = true;
         assert_eq!(
             args.len(),
-            3,
+            4,
             "copy_string_to_raw arity; graph={}",
             graph.dump()
         );
-        for (i, arg) in args.iter().enumerate() {
-            if i != 1 {
-                continue;
-            }
-            let var = arg.as_variable().unwrap_or_else(|| {
+        for i in [0, 2] {
+            let var = args[i].as_variable().unwrap_or_else(|| {
                 panic!(
                     "copy_string_to_raw arg {i} is a pointer; graph={}",
                     graph.dump()
