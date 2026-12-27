@@ -148,3 +148,17 @@ fn unboxed_attribute_store_keeps_the_gc_array_as_its_base() {
         graph.dump()
     );
 }
+
+/// `message[1..close]` on a `&str` is `getslice(message, 1, close)`
+/// (`rstr.py` `ll_stringslice_startstop`), as it is on a `String`.
+#[test]
+fn str_range_index_is_getslice() {
+    let graph = lower_named(load_llbc(MODULE_LLBC), "_ssl::split_library_reason").expect("lower");
+    assert_eq!(
+        path_calls(&graph, "__getslice_range").len(),
+        1,
+        "{}",
+        graph.dump()
+    );
+    assert!(path_calls(&graph, "index").is_empty(), "{}", graph.dump());
+}

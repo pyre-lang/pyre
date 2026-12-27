@@ -6300,14 +6300,20 @@ fn test_sameas_and_conversions() {
             &arena,
         ),
         {
-            let op = Op::new(OpCode::Finish, &[rb(OpRef::int_op(9))]);
-            op.setfailargs(smallvec![rb(OpRef::int_op(9))]);
+            let results = [rb(OpRef::int_op(9)), rb(OpRef::ref_op(4))];
+            let op = Op::new(OpCode::Finish, &results);
+            op.setfailargs(results.into_iter().collect());
             op
         },
     ];
 
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
+    assert_eq!(
+        ref_width_ops(&bytes)[0].2,
+        1,
+        "CastIntToPtr zero-extends the address"
+    );
 }
 
 #[test]
@@ -8391,8 +8397,14 @@ fn test_non_last_label_backedge_validates() {
     );
     assert_eq!(
         tables,
-        vec![5],
-        "entry br_table: key 0, one loader arm per label, one past-loader arm per label"
+        vec![3, 5],
+        "loader br_table ahead of the resume `loop`: key 0 plus one arm per label; \
+         dispatch br_table inside it: one more arm per label for a region"
+    );
+    assert_eq!(
+        param_reads_inside_a_loop(&bytes),
+        0,
+        "only the entry reads the parameters"
     );
 }
 
@@ -8432,6 +8444,114 @@ fn test_registration_loop_stamps_label_block_id() {
         .getdescr()
         .and_then(|d| d.as_loop_target_descr().map(|t| t.label_block_id()));
     assert_eq!(recovered, Some(1));
+}
+
+/// Reads of a wide parameter inside a `loop` of the last function that takes
+/// any: the wide body, which the narrow shim precedes.
+fn param_reads_inside_a_loop(bytes: &[u8]) -> usize {
+    let (types, functions, _) = module_shape(bytes);
+    let mut reads = 0usize;
+    let mut entry = 0usize;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let params = types[functions[entry] as usize].0 as u32;
+            entry += 1;
+            let mut in_loop = false;
+            let mut operators = body.get_operators_reader().unwrap();
+            while !operators.eof() {
+                match operators.read().unwrap() {
+                    // The module's loops nest and run to the end of the body.
+                    wasmparser::Operator::Loop { .. } => in_loop = true,
+                    wasmparser::Operator::LocalGet { local_index }
+                        if in_loop && (1..params).contains(&local_index) =>
+                    {
+                        reads += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    reads
+}
+
+/// `i64.load32_u`s, `i64.load`s and `i32.wrap_i64; i64.extend_i32_u` pairs of
+/// each function.
+fn ref_width_ops(bytes: &[u8]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let (mut narrow, mut wide, mut pairs) = (0, 0, 0);
+            let mut wrapped = false;
+            let mut operators = body.get_operators_reader().unwrap();
+            while !operators.eof() {
+                let op = operators.read().unwrap();
+                match op {
+                    wasmparser::Operator::I64Load32U { .. } => narrow += 1,
+                    wasmparser::Operator::I64Load { .. } => wide += 1,
+                    wasmparser::Operator::I64ExtendI32U if wrapped => pairs += 1,
+                    _ => {}
+                }
+                wrapped = matches!(op, wasmparser::Operator::I32WrapI64);
+            }
+            out.push((narrow, wide, pairs));
+        }
+    }
+    out
+}
+
+/// A Ref store leaves the high half of a frame slot alone, so the shim loads a
+/// slot that only Refs are read from at pointer width and the wide body takes
+/// the parameter as it is. Slot 2 is a Ref on the entry path and an Int at the
+/// LABEL: the shim loads it whole and the entry path drops the high half.
+#[test]
+fn wide_ref_parameters_arrive_zero_extended() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+        InputArg::from_type_rc(Type::Ref, 2),
+    ];
+    let args = |i: u32| {
+        [
+            rb(OpRef::int_op(i)),
+            rb(OpRef::input_arg_ref(1)),
+            rb(OpRef::input_arg_int(0)),
+        ]
+    };
+    let add = |from: OpRef, to: u32| {
+        make_op(
+            OpCode::IntAdd,
+            &[from, OpRef::const_int(1)],
+            OpRef::int_op(to),
+            &arena,
+        )
+    };
+    let ops = vec![
+        add(OpRef::input_arg_int(0), 3),
+        Op::new(OpCode::Label, &args(3)),
+        add(OpRef::int_op(3), 4),
+        make_op(
+            OpCode::IntLt,
+            &[OpRef::int_op(4), OpRef::const_int(100)],
+            OpRef::int_op(5),
+            &arena,
+        ),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(5)],
+            &[OpRef::int_op(4)],
+            &arena,
+        ),
+        Op::new(OpCode::Jump, &args(4)),
+    ];
+    assert_eq!(codegen::label_param_arity_of(&inputargs, &ops), 3);
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&bytes);
+    let widths = ref_width_ops(&bytes);
+    assert_eq!(widths[0], (1, 2, 0), "narrow shim: slot 1 is a Ref slot");
+    assert_eq!(widths[1].2, 1, "wide body: only the mixed slot is narrowed");
 }
 
 /// Emitted `loop` count and entry-`br_table` arm count, the two things that say
@@ -8576,8 +8696,14 @@ fn region_closing_at_a_non_header_label_wraps_the_dispatch_in_a_loop() {
     assert_eq!(loops, 2, "the resume `loop` wraps the entry dispatch");
     assert_eq!(
         tables,
-        vec![5],
-        "entry br_table: key 0, one loader arm per label, one past-loader arm per label"
+        vec![3, 5],
+        "loader br_table ahead of the resume `loop`: key 0 plus one arm per label; \
+         dispatch br_table inside it: one more arm per label for a region"
+    );
+    assert_eq!(
+        param_reads_inside_a_loop(&bytes),
+        0,
+        "only the entry reads the parameters"
     );
 }
 

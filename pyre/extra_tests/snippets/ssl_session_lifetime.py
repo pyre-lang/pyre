@@ -2,6 +2,7 @@
 # pyre-check: requires-modules=_ssl
 # PyPy _stdssl.SSLSession.__new__ retains ssl.ctx as self._ctx. A session
 # must keep its Python context alive after the original connection is gone.
+import ctypes
 import gc
 import os
 import socket
@@ -201,6 +202,51 @@ for assign in (
     assert raised(assign) == (
         ValueError, "Cannot set session for server-side SSLSocket.")
 
+
+
+class Exporter:
+    """A buffer whose release collects and records what it can observe."""
+
+    def __init__(self, observe):
+        self.data = bytearray(b"payload")
+        self.observe = observe
+        self.released = []
+
+    def __len__(self):
+        return len(self.data)
+
+    def __buffer__(self, flags):
+        return memoryview(self.data)
+
+    def __release_buffer__(self, view):
+        view.release()
+        gc.collect()
+        self.released.append(self.observe())
+
+
+# The buffer is released after the operation, whether it fails or not.
+bios = [ssl.MemoryBIO() for _ in range(4)]
+client = client_context._wrap_bio(bios[0], bios[1], False)
+server = both._wrap_bio(bios[2], bios[3], True)
+handshake(client, server, bios)
+bios[1].read()
+exporter = Exporter(lambda: bios[1].pending > 0)
+assert client.write(exporter) == 7
+assert exporter.released == [True]
+bios[2].write(bios[1].read())
+exporter = Exporter(server.pending)
+assert server.read(3, exporter) == 3
+assert exporter.data == b"payload" and exporter.released == [4]
+exporter = Exporter(server.pending)
+assert server.read(0, exporter) == 4
+assert exporter.data == b"loadoad" and exporter.released == [0]
+# A buffer inside a larger one keeps its place.
+rows = ((ctypes.c_ubyte * 4) * 2)()
+client.write(b"abcd")
+bios[2].write(bios[1].read())
+assert server.read(4, rows[1]) == 4
+assert bytes(rows) == b"\0\0\0\0abcd"
+
 # The socket argument is a real socket. A collected socket and a closed one
 # are both gone.
 for value, name in ((1, "int"), (None, "None"), (Owner(), "Owner")):
@@ -232,6 +278,19 @@ for close in (False, True):
             assert error.strerror.startswith("Underlying socket connection gone")
         else:
             raise AssertionError("the socket is gone")
+    # The arguments are converted before the socket is looked at.
+    for operation, expected in (
+        (lambda: connection.write(object()), TypeError),
+        (lambda: connection.read(1, object()), TypeError),
+        (lambda: connection.read(-1), ValueError),
+    ):
+        assert raised(operation)[0] is expected
+    # The error outlives the collection that the release of the buffer makes.
+    for operation in (connection.write, lambda data: connection.read(1, data)):
+        exporter = Exporter(lambda: None)
+        kind, message = raised(operation, exporter)
+        assert kind is ssl.SSLError and "Underlying socket connection gone" in message
+        assert exporter.released == [None]
     peer.close()
 
 # An operation looks at the socket first, so a finished connection sees that it

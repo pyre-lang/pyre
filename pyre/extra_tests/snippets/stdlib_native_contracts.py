@@ -4,6 +4,7 @@
 import _json
 import array
 import codecs
+import ctypes
 import errno
 import functools
 import io
@@ -508,6 +509,9 @@ assert bytes(e.b) == b"\x07"
 e = Exp(b"\x05")
 struct.Struct("b").pack_into(e, 0, 7)
 assert bytes(e.b) == b"\x07"
+rows = ((ctypes.c_ubyte * 2) * 2)()
+struct.pack_into("2B", rows[1], 0, 7, 8)
+assert bytes(rows) == b"\0\0\x07\x08"
 
 assert struct.unpack("b", b"\x05") == (5,)
 assert struct.unpack("b", bytearray(b"\x05")) == (5,)

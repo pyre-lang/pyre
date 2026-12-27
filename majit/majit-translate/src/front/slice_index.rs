@@ -750,12 +750,18 @@ fn slice_index_owner_segments_match(segments: &[String], leaf: &str) -> bool {
     // `core::slice::index::<Impl>::index` (n >= 5 with the `core` prefix).
     let slice_trait_impl =
         n >= 4 && segs[n - 4] == "slice" && segs[n - 3] == "index" && segs[n - 2] == "<Impl>";
+    // `impl Index<I> for str`: `core::str::traits::<Impl>::index`.
+    let str_trait_impl = leaf == "index"
+        && n >= 4
+        && segs[n - 4] == "str"
+        && segs[n - 3] == "traits"
+        && segs[n - 2] == "<Impl>";
     // Inherent `[T]::index`, with or without `core`
     // (`core_array_index_segments` / `translate_op` VecIndex).
     // `index_mut` is declined: `ll_listslice_startonly` copies.
     let slice_inherent = segs[n - 3] == "slice" && segs[n - 2] == "<Impl>";
     let array_impl = segs[n - 3] == "array" && segs[n - 2] == "<Impl>";
-    slice_trait_impl || slice_inherent || array_impl
+    slice_trait_impl || str_trait_impl || slice_inherent || array_impl
 }
 
 /// Inherent `Vec::index` (not `index_mut`). Accepts the impl-owner residual
@@ -3058,6 +3064,14 @@ mod tests {
             "Vec".into(),
             "index".into(),
         ]));
+    }
+
+    #[test]
+    fn range_index_accepts_the_str_index_impl_and_rejects_index_mut() {
+        for (leaf, expected) in [("index", true), ("index_mut", false), ("eq", false)] {
+            let segments = ["core", "str", "traits", "<Impl>", leaf].map(String::from);
+            assert_eq!(slice_index_segments_match(&segments), expected, "{leaf}");
+        }
     }
 
     #[test]

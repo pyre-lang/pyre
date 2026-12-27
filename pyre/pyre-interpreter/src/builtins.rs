@@ -26280,6 +26280,9 @@ fn file_check_writable(self_obj: PyObjectRef) -> Result<(), crate::PyError> {
 pub struct WritableBuffer {
     _roots: pyre_object::gc_roots::RootScope,
     owner_slot: usize,
+    /// The object whose window this is. The owner of its storage can be
+    /// larger: a ctypes object is a slice of its backing bytearray.
+    window_slot: usize,
     held: bool,
     /// A `memoryview` this acquisition made itself, over an exporter that
     /// answers only through `bf_getbuffer`.  Nobody else holds it, so the
@@ -26308,6 +26311,7 @@ impl WritableBuffer {
             _roots: roots,
             made_view,
             owner_slot,
+            window_slot: if made_view { owner_slot } else { obj_slot },
             held,
             address: data.as_mut_ptr(),
             length: data.len(),
@@ -26341,12 +26345,12 @@ impl WritableBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.address, self.length) }
     }
 
-    /// Re-read the writable window from the rooted owner after a call that
+    /// Re-read the writable window from its rooted object after a call that
     /// may have collected.  The captured address must not outlive such a
     /// call; `pack_values` allocates while this lease is held.
     pub unsafe fn refresh_mut_slice(&mut self) -> Result<&mut [u8], crate::PyError> {
-        let owner = pyre_object::gc_roots::shadow_stack_get(self.owner_slot);
-        let (data, _, _) = unsafe { fileio_writebuf(owner)? };
+        let window = pyre_object::gc_roots::shadow_stack_get(self.window_slot);
+        let (data, _, _) = unsafe { fileio_writebuf(window)? };
         self.address = data.as_mut_ptr();
         self.length = data.len();
         Ok(unsafe { std::slice::from_raw_parts_mut(self.address, self.length) })

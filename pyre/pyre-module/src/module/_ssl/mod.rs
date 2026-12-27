@@ -2228,6 +2228,182 @@ mod ssl_socket_methods {
         Ok(())
     }
 
+    /// `_SSLSocket._write_with_length`.
+    fn write_with_length(
+        socket: &W_SSLSocket,
+        data: &[u8],
+    ) -> Result<usize, pyre_interpreter::PyError> {
+        get_socket(socket)?;
+        reject_if_got_eof(socket)?;
+        if socket.shutdown_started.get() {
+            return Err(ssl_error("TLS/SSL connection has been closed"));
+        }
+        ensure_connection(socket)?;
+        let result =
+            unsafe { pyre_native::ssl::connection_write_plain(socket.backend.get(), data) };
+        if let Err((code, _)) = &result {
+            latch_eof_code(socket, *code);
+        }
+        let written = tls_result(result)?;
+        flush_transport(socket)?;
+        Ok(written)
+    }
+
+    /// `_SSLSocket._read_no_buf`.
+    fn read_no_buf(
+        socket: &W_SSLSocket,
+        length: usize,
+    ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        get_socket(socket)?;
+        reject_if_got_eof(socket)?;
+        if length == 0 {
+            return Ok(w_bytes_from_bytes(&[]));
+        }
+        let data = read_plaintext(socket, length)?;
+        Ok(w_bytes_from_bytes(&data))
+    }
+
+    /// `_SSLSocket._read_buf`: the export ends after `_read_buf_mem`, and
+    /// `__release_buffer__` can collect. The error has its slot below the
+    /// bracket of the export.
+    fn read_buf(
+        socket: &W_SSLSocket,
+        length: i64,
+        w_buffer: PyObjectRef,
+    ) -> Result<usize, pyre_interpreter::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let base = roots.pin_roots(&[PY_NULL, w_buffer]);
+        let mut buffer =
+            unsafe { pyre_interpreter::builtins::WritableBuffer::acquire(roots.get(base + 1)) }
+                .map_err(|_| {
+                    pyre_interpreter::PyError::type_error(
+                        "read() argument 2 must be a writable buffer",
+                    )
+                })?;
+        let mut result = read_buf_mem(socket, length, &mut buffer);
+        if let Err(error) = &result {
+            roots.set(base, error.as_gc_ref());
+        }
+        drop(buffer);
+        if let Err(error) = &mut result {
+            error.reload(&roots, base);
+        }
+        result
+    }
+
+    /// `_SSLSocket._read_buf_mem`.
+    fn read_buf_mem(
+        socket: &W_SSLSocket,
+        length: i64,
+        buffer: &mut pyre_interpreter::builtins::WritableBuffer,
+    ) -> Result<usize, pyre_interpreter::PyError> {
+        get_socket(socket)?;
+        reject_if_got_eof(socket)?;
+        // A length that is not positive, or larger than the buffer, is the
+        // buffer's own length.
+        let capacity = buffer.len();
+        let size = if length <= 0 || length as usize > capacity {
+            capacity
+        } else {
+            length as usize
+        };
+        // A zero-length buffer answers 0 before `SSL_read`, so an empty
+        // request never observes the connection -- a plaintext read of no
+        // bytes would otherwise report the peer's EOF and, after a local
+        // shutdown, raise `SSLZeroReturnError`.
+        if size == 0 {
+            return Ok(0);
+        }
+        let data = read_plaintext(socket, size)?;
+        let target = unsafe { buffer.refresh_mut_slice() }?;
+        target[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+
+    /// The `SSL_read_ex` loop that `_read_no_buf` and `_read_buf_mem` share.
+    fn read_plaintext(
+        socket: &W_SSLSocket,
+        size: usize,
+    ) -> Result<Vec<u8>, pyre_interpreter::PyError> {
+        let data = if let Some((transport, fd)) = pump_transport(socket)? {
+            // `SSL_read` under one `PySSL_BEGIN_ALLOW_THREADS`: the
+            // plaintext drain, the transport read and the record parsing
+            // all run in the released region, so a caller waiting for the
+            // peer is parked in `recv` rather than holding the
+            // interpreter between them.  The released run lets another
+            // thread collect, so the transport is rooted and read back
+            // after it.
+            let _roots = pyre_object::gc_roots::push_roots();
+            let transport_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(transport);
+            let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
+            let mut buf = vec![0u8; 32 * 1024];
+            let backend = socket.backend.get();
+            loop {
+                match pump(backend, fd, &mut buf, PumpGoal::Read(size), unsafe {
+                    &mut *socket.record.get()
+                }) {
+                    PumpExit::Done(data) => {
+                        settle_received_tls(socket)?;
+                        break data;
+                    }
+                    PumpExit::NeedsConfig => {
+                        // The events the acceptor observed belong to the
+                        // context that was current while it read them, so
+                        // they are delivered before the callback below is
+                        // given the chance to choose another one.
+                        settle_received_tls(socket)?;
+                        configure_accepted_server(socket)?
+                    }
+                    PumpExit::Interrupted => {
+                        pyre_interpreter::module::signal::interp_signal::checksignals_now()?
+                    }
+                    PumpExit::Failed { write, code }
+                        if wait_for_transport(transport(), fd, write, code)? => {}
+                    PumpExit::Rejected(error) => {
+                        // rustls may have queued the fatal alert describing
+                        // this protocol error. Send it before unwinding so
+                        // the peer cannot remain blocked.
+                        let _ = flush_transport(socket);
+                        latch_eof_code(socket, error.0);
+                        return tls_result(Err(error));
+                    }
+                    exit => return Err(pump_error(socket, transport(), exit)),
+                }
+            }
+        } else {
+            loop {
+                match unsafe { pyre_native::ssl::connection_read_plain(socket.backend.get(), size) }
+                {
+                    Ok(data) => break data,
+                    Err((code, _)) if code == pyre_native::ssl::TLS_ERROR_WANT_READ => {
+                        receive_transport(socket)?;
+                        flush_transport(socket)?;
+                    }
+                    Err((code, message)) => {
+                        latch_eof_code(socket, code);
+                        return Err(tls_error(code, message));
+                    }
+                }
+            }
+        };
+        // PyPy `_cffi_ssl._stdssl._SSLSocket._read` distinguishes the
+        // two clean-close states through `SSL_get_shutdown`: a peer-only
+        // `SSL_RECEIVED_SHUTDOWN` is stream EOF and returns zero bytes,
+        // while a read after our own `shutdown()` has also sent
+        // close_notify sees `SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN`
+        // and falls through to `pyssl_error`, which raises
+        // `SSLZeroReturnError`.  rustls reports both as `Ok(0)`, so retain
+        // the same distinction with the object-owned shutdown flag.
+        if data.is_empty() && socket.shutdown_started.get() {
+            return Err(tls_error(
+                pyre_native::ssl::TLS_ERROR_ZERO_RETURN,
+                "TLS/SSL connection has been closed (EOF)".to_string(),
+            ));
+        }
+        Ok(data)
+    }
+
     fn latch_eof_code(socket: &W_SSLSocket, code: i32) {
         if code == pyre_native::ssl::TLS_ERROR_EOF {
             socket.got_eof_error.set(true);
@@ -2681,30 +2857,25 @@ mod ssl_socket_methods {
             }
         }
 
-        fn write(&self, mut data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
-            pyre_object::with_roots!(data => get_socket(self))?;
-            pyre_object::with_roots!(data => reject_if_got_eof(self))?;
-            if self.shutdown_started.get() {
-                return Err(ssl_error("TLS/SSL connection has been closed"));
-            }
-            pyre_object::with_roots!(data => ensure_connection(self))?;
-            let buffer =
-                pyre_interpreter::baseobjspace::simple_buffer_bytes(data)?.ok_or_else(|| {
+        fn write(&self, data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
+            // `with _str_to_ffi_buffer(bytestring) as buf`: the export ends
+            // after `_write_with_length`, and `__release_buffer__` can
+            // collect. The error has its slot below the bracket of the export.
+            let roots = pyre_object::gc_roots::push_roots();
+            let base = roots.pin_roots(&[PY_NULL, data]);
+            let buffer = pyre_interpreter::baseobjspace::simple_buffer_bytes(roots.get(base + 1))?
+                .ok_or_else(|| {
                     pyre_interpreter::PyError::type_error("a bytes-like object is required")
                 })?;
-            let result = unsafe {
-                pyre_native::ssl::connection_write_plain(self.backend.get(), buffer.as_bytes())
-            };
-            if let Err((code, _)) = &result {
-                latch_eof_code(self, *code);
+            let mut result = write_with_length(self, buffer.as_bytes());
+            if let Err(error) = &result {
+                roots.set(base, error.as_gc_ref());
             }
-            // `rffi.scoped_nonmovingbuffer`: close the export before
-            // instantiating the exception so `pop_roots` cannot discard a
-            // pin appended above it.
             buffer.release();
-            let written = tls_result(result)?;
-            flush_transport(self)?;
-            Ok(written)
+            if let Err(error) = &mut result {
+                error.reload(&roots, base);
+            }
+            result
         }
 
         fn read(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
@@ -2734,126 +2905,10 @@ mod ssl_socket_methods {
                     "size should not be negative",
                 ));
             }
-            pyre_object::with_roots!(w_buffer => get_socket(self))?;
-            pyre_object::with_roots!(w_buffer => reject_if_got_eof(self))?;
-            let output_buffer = (!w_buffer.is_null()).then_some(w_buffer);
-            if requested == 0 && output_buffer.is_none() {
-                return Ok(w_bytes_from_bytes(&[]));
-            }
-            let mut writable = if let Some(buffer) = output_buffer {
-                Some(
-                    unsafe { pyre_interpreter::builtins::WritableBuffer::acquire(buffer) }
-                        .map_err(|_| {
-                            pyre_interpreter::PyError::type_error(
-                                "read() argument 2 must be a writable buffer",
-                            )
-                        })?,
-                )
+            if w_buffer.is_null() {
+                read_no_buf(self, requested as usize)
             } else {
-                None
-            };
-            let size = if let Some(buffer) = writable.as_mut() {
-                let capacity = unsafe { buffer.as_mut_slice() }.len();
-                // `_read_buf`: a length that is not positive, or larger than
-                // the buffer, is the buffer's own length.
-                if requested <= 0 || requested as usize > capacity {
-                    capacity
-                } else {
-                    requested as usize
-                }
-            } else {
-                requested as usize
-            };
-            // `_read_buf` answers a zero-length buffer with 0 before reaching
-            // `SSL_read`, so an empty request never observes the connection --
-            // a plaintext read of no bytes would otherwise report the peer's
-            // EOF and, after a local shutdown, raise `SSLZeroReturnError`.
-            if size == 0 {
-                return Ok(w_int_new(0));
-            }
-            let data = if let Some((transport, fd)) = pump_transport(self)? {
-                // `SSL_read` under one `PySSL_BEGIN_ALLOW_THREADS`: the
-                // plaintext drain, the transport read and the record parsing
-                // all run in the released region, so a caller waiting for the
-                // peer is parked in `recv` rather than holding the
-                // interpreter between them.  The released run lets another
-                // thread collect, so the transport is rooted and read back
-                // after it.
-                let _roots = pyre_object::gc_roots::push_roots();
-                let transport_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(transport);
-                let transport = || pyre_object::gc_roots::shadow_stack_get(transport_slot);
-                let mut buf = vec![0u8; 32 * 1024];
-                let backend = self.backend.get();
-                loop {
-                    match pump(backend, fd, &mut buf, PumpGoal::Read(size), unsafe {
-                        &mut *self.record.get()
-                    }) {
-                        PumpExit::Done(data) => {
-                            settle_received_tls(self)?;
-                            break data;
-                        }
-                        PumpExit::NeedsConfig => {
-                            // The events the acceptor observed belong to the
-                            // context that was current while it read them, so
-                            // they are delivered before the callback below is
-                            // given the chance to choose another one.
-                            settle_received_tls(self)?;
-                            configure_accepted_server(self)?
-                        }
-                        PumpExit::Interrupted => {
-                            pyre_interpreter::module::signal::interp_signal::checksignals_now()?
-                        }
-                        PumpExit::Failed { write, code }
-                            if wait_for_transport(transport(), fd, write, code)? => {}
-                        PumpExit::Rejected(error) => {
-                            // rustls may have queued the fatal alert describing
-                            // this protocol error. Send it before unwinding so
-                            // the peer cannot remain blocked.
-                            let _ = flush_transport(self);
-                            latch_eof_code(self, error.0);
-                            return tls_result(Err(error));
-                        }
-                        exit => return Err(pump_error(self, transport(), exit)),
-                    }
-                }
-            } else {
-                loop {
-                    match unsafe {
-                        pyre_native::ssl::connection_read_plain(self.backend.get(), size)
-                    } {
-                        Ok(data) => break data,
-                        Err((code, _)) if code == pyre_native::ssl::TLS_ERROR_WANT_READ => {
-                            receive_transport(self)?;
-                            flush_transport(self)?;
-                        }
-                        Err((code, message)) => {
-                            latch_eof_code(self, code);
-                            return Err(tls_error(code, message));
-                        }
-                    }
-                }
-            };
-            // PyPy `_cffi_ssl._stdssl._SSLSocket._read` distinguishes the
-            // two clean-close states through `SSL_get_shutdown`: a peer-only
-            // `SSL_RECEIVED_SHUTDOWN` is stream EOF and returns zero bytes,
-            // while a read after our own `shutdown()` has also sent
-            // close_notify sees `SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN`
-            // and falls through to `pyssl_error`, which raises
-            // `SSLZeroReturnError`.  rustls reports both as `Ok(0)`, so retain
-            // the same distinction with the object-owned shutdown flag.
-            if data.is_empty() && self.shutdown_started.get() {
-                return Err(tls_error(
-                    pyre_native::ssl::TLS_ERROR_ZERO_RETURN,
-                    "TLS/SSL connection has been closed (EOF)".to_string(),
-                ));
-            }
-            if let Some(buffer) = writable.as_mut() {
-                let target = unsafe { buffer.as_mut_slice() };
-                target[..data.len()].copy_from_slice(&data);
-                Ok(w_int_new(data.len() as i64))
-            } else {
-                Ok(w_bytes_from_bytes(&data))
+                Ok(w_int_new(read_buf(self, requested, w_buffer)? as i64))
             }
         }
 

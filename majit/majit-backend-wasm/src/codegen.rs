@@ -6796,7 +6796,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         codes.function(&build_label_param_shim(
             *frame,
             trace_func_idx + 1,
-            label_param_arity,
+            &label_param_ref_slots(inputargs, &analysis_ops, label_param_arity),
             depth_check,
         ));
     }
@@ -6893,7 +6893,7 @@ struct LabelParamDepthCheck<'a> {
 fn build_label_param_shim(
     frame: FrameGeometry,
     wide_func_idx: u32,
-    wide_arity: usize,
+    ref_slots: &[bool],
     depth_check: Option<LabelParamDepthCheck<'_>>,
 ) -> Function {
     // Local 1 is `_check_frame_depth`'s realloc result when the shim, not
@@ -6923,7 +6923,7 @@ fn build_label_param_shim(
 
     sink.local_get(0);
     let key = frame.dispatch_key_ofs;
-    for k in 0..wide_arity {
+    for (k, &is_ref) in ref_slots.iter().enumerate() {
         let ofs = frame.spill_slot_ofs(k as u64);
         // This owner's frozen width. The frame may be narrower: load only
         // slots that end at or before the dispatch key
@@ -6931,7 +6931,11 @@ fn build_label_param_shim(
         // `jfi_frame_size` need not follow the type arity.
         if ofs + SLOT_SIZE <= key {
             sink.local_get(0);
-            sink.i64_load(mem64(ofs));
+            if is_ref {
+                sink.i64_load32_u(memarg(ofs, 2));
+            } else {
+                sink.i64_load(mem64(ofs));
+            }
         } else {
             sink.i64_const(0);
         }
@@ -7785,6 +7789,106 @@ fn build_function(
         .map(|op| op.getarglist().iter().map(|a| a.to_opref()).collect())
         .collect();
 
+    // Load inputs from frame into locals, and store Ref inputs to their homes.
+    // The input value lives at the frame slot its producer wrote it to: the
+    // caller fills slot `k` for the k-th input — `execute_token` for a loop
+    // entry, `emit_guard_spill`'s positional fail-arg spill for a bridge entry —
+    // so read from the POSITIONAL slot `k`, not `ia.index` (a value number that
+    // equals `k` for a loop but not for a bridge, whose live-in args carry their
+    // trace value numbers). `ValueLocals` maps each body value id to its dense
+    // local index. For `key_dispatch` this runs on
+    // the key-0 (preamble) path only, so a resuming
+    // bridge never scatters its frame-passed label values into the function
+    // inputargs' home slots; those stay null-initialized (GC-safe) and the
+    // resume loader sets the live label-arg homes.
+    //
+    // A Ref parameter arrives zero-extended: the guard and JUMP senders push a
+    // Ref local, and the shim loads a slot only Refs are read from at pointer
+    // width (`label_param_ref_slots`).
+    let param_ref_slots = if label_param_entry {
+        label_param_ref_slots(entry_inputargs, ops, label_param_arity)
+    } else {
+        Vec::new()
+    };
+    let load_param = |sink: &mut PeepSink<'_, '_>, k: usize, is_ref: bool| {
+        sink.local_get(k as u32 + 1);
+        if is_ref && param_ref_slots.get(k) == Some(&false) {
+            sink.i32_wrap_i64();
+            sink.i64_extend_i32_u();
+        }
+    };
+    let load_entry_inputs = |sink: &mut PeepSink<'_, '_>| {
+        for (k, ia) in entry_inputargs.iter().enumerate() {
+            let local_idx = value_types.local(ia.index);
+            let is_ref = ia.tp.get() == Type::Ref;
+            if bridge_entry_arity.is_some() || label_param_entry {
+                // Parameter entries carry raw i64 words after frame_ptr. Float
+                // values use their IEEE bit pattern, matching the guard boundary.
+                load_param(sink, k, is_ref);
+            } else {
+                let offset = frame.spill_slot_ofs(k as u64);
+                sink.local_get(0);
+                // Value slots are 8 bytes apart (`SLOT_SIZE`), but a Ref store is
+                // narrowed to the pointer width. A full `i64.load` then keeps
+                // whatever the previous occupant left in the high half, and
+                // `PtrEq` against a zero-extended `topframeref` fails on every
+                // call-assembler entry. Load the low word the way `GcLoadR` does.
+                if is_ref {
+                    sink.i64_load32_u(memarg(offset, 2));
+                } else {
+                    sink.i64_load(mem64(offset));
+                }
+            }
+            if value_types.ty(ia.index) == ValType::F64 {
+                sink.f64_reinterpret_i64();
+            }
+            sink.local_set(local_idx);
+            if let Some(h) = ref_homes.home_id(ia.index) {
+                sink.local_get(0);
+                sink.local_get(local_idx);
+                sink.i64_store(mem64(frame.home_ofs(h as u64)));
+            }
+        }
+        // Past the entry loader, so the count is one per entry on the same path
+        // the inputs are loaded on.
+        if let Some(probe) = inline_trip {
+            emit_inline_trip_probe(sink, probe, types.i64_arity(1));
+        }
+    };
+    // Resume loader of label `j`: a loop-closing bridge wrote each label arg
+    // into frame slot i (positionally, matching the in-loop JUMP move); load
+    // them into the label-arg locals and store their Ref homes. JUMP
+    // fall-through does not run this, so dating must not treat this store as
+    // "stored" on the back edge (`HomeStoreAt` dates a LABEL arg at the first
+    // collecting site after that LABEL: `before_call` / `_sync_var_to_stack`).
+    let load_label_args = |sink: &mut PeepSink<'_, '_>, j: usize| {
+        for (i, la) in all_label_args[j].iter().enumerate() {
+            let is_ref = la.ty() == Some(Type::Ref);
+            if label_param_entry && all_label_args[j].len() <= label_param_arity {
+                load_param(sink, i, is_ref);
+            } else {
+                sink.local_get(0);
+                let offset = frame.spill_slot_ofs(i as u64);
+                if is_ref {
+                    sink.i64_load32_u(memarg(offset, 2));
+                } else {
+                    sink.i64_load(mem64(offset));
+                }
+            }
+            if value_types.ty(la.raw()) == ValType::F64 {
+                sink.f64_reinterpret_i64();
+            }
+            sink.local_set(value_types.local(la.raw()));
+            if let Some(h) = ref_homes.home(*la) {
+                sink.local_get(0);
+                sink.local_get(value_types.local(la.raw()));
+                sink.i64_store(mem64(frame.home_ofs(h as u64)));
+            }
+        }
+        // Restore backend-only live-ins after the semantic LABEL args.
+        emit_label_capture_restore(sink, label_resume, value_types, ref_homes, frame, j);
+    };
+
     // The enclosing exit block gives each guard and Finish a direct path to
     // the bridge-dispatch epilogue after it has spilled its fail arguments.
     sink.block(BlockType::Empty); // A $hot_exit
@@ -7800,6 +7904,24 @@ fn build_function(
         if let Some(census) = trace_entry_census {
             emit_trace_entry_census(&mut sink, census, bridge_slot_local, Some(resume_key_local));
         }
+        // Read the parameters ahead of the `loop`. A loader inside it would
+        // keep every parameter live around the back edge, next to the local
+        // the value was copied to, though only the entry reads them.
+        sink.block(BlockType::Empty); // loaded
+        for _ in 0..num_labels {
+            sink.block(BlockType::Empty); // label j's loader (j descending)
+        }
+        sink.block(BlockType::Empty); // entry loader
+        sink.local_get(resume_key_local);
+        sink.br_table((0..=num_labels as u32).collect::<Vec<u32>>(), 0);
+        sink.end();
+        load_entry_inputs(&mut sink);
+        for j in 0..num_labels {
+            sink.br((num_labels - j) as u32); // loaded
+            sink.end();
+            load_label_args(&mut sink, j);
+        }
+        sink.end(); // end loaded
         sink.loop_(BlockType::Empty); // R $resume
         // One block per preamble-sourced region, outside the (B_j, C_j) label
         // pairs and outside the header `loop`, so a guard anywhere in the
@@ -7871,63 +7993,8 @@ fn build_function(
     // `jf_gcmap` stays null until a safepoint (`push_gcmap`). A slot is
     // marked only after a store dominates that safepoint (`get_gcmap`).
 
-    // Load inputs from frame into locals, and store Ref inputs to their homes.
-    // The input value lives at the frame slot its producer wrote it to: the
-    // caller fills slot `k` for the k-th input — `execute_token` for a loop
-    // entry, `emit_guard_spill`'s positional fail-arg spill for a bridge entry —
-    // so read from the POSITIONAL slot `k`, not `ia.index` (a value number that
-    // equals `k` for a loop but not for a bridge, whose live-in args carry their
-    // trace value numbers). `ValueLocals` maps each body value id to its dense
-    // local index. For `key_dispatch` this runs on
-    // the key-0 (preamble) path only — past the `br_if` above — so a resuming
-    // bridge never scatters its frame-passed label values into the function
-    // inputargs' home slots; those stay null-initialized (GC-safe) and the
-    // resume loader sets the live label-arg homes.
-    for (k, ia) in entry_inputargs.iter().enumerate() {
-        let local_idx = value_types.local(ia.index);
-        if bridge_entry_arity.is_some() || label_param_entry {
-            // Parameter entries carry raw i64 words after frame_ptr. Float
-            // values use their IEEE bit pattern, matching the guard boundary.
-            sink.local_get(k as u32 + 1);
-            if value_types.ty(ia.index) == ValType::F64 {
-                sink.f64_reinterpret_i64();
-            } else if ia.tp.get() == Type::Ref {
-                // Same pointer-width load as the frame-entry arm's
-                // `i64.load32_u`. The wide i64 param ABI is type-blind
-                // (`build_label_param_shim` `i64.load`, JUMP / param-dispatch
-                // `emit_resolve`); a wasm32 Ref can carry leftover high bits,
-                // and `PtrEq` is `i64.eq`.
-                sink.i32_wrap_i64();
-                sink.i64_extend_i32_u();
-            }
-        } else {
-            let offset = frame.spill_slot_ofs(k as u64);
-            sink.local_get(0);
-            // Value slots are 8 bytes apart (`SLOT_SIZE`), but a Ref store is
-            // narrowed to the pointer width. A full `i64.load` then keeps
-            // whatever the previous occupant left in the high half, and
-            // `PtrEq` against a zero-extended `topframeref` fails on every
-            // call-assembler entry. Load the low word the way `GcLoadR` does.
-            if ia.tp.get() == Type::Ref {
-                sink.i64_load32_u(memarg(offset, 2));
-            } else {
-                sink.i64_load(mem64(offset));
-            }
-            if value_types.ty(ia.index) == ValType::F64 {
-                sink.f64_reinterpret_i64();
-            }
-        }
-        sink.local_set(local_idx);
-        if let Some(h) = ref_homes.home_id(ia.index) {
-            sink.local_get(0);
-            sink.local_get(local_idx);
-            sink.i64_store(mem64(frame.home_ofs(h as u64)));
-        }
-    }
-    // Past the entry loader, so the count is one per entry on the same path
-    // the inputs are loaded on.
-    if let Some(probe) = inline_trip {
-        emit_inline_trip_probe(&mut sink, probe, types.i64_arity(1));
+    if !resume_dispatch {
+        load_entry_inputs(&mut sink);
     }
 
     // Seed with the fail-index base so each guard/finish exit writes
@@ -7994,45 +8061,11 @@ fn build_function(
             }
             sink.br(1); // segment done -> past_loader_j, over the resume loader
             sink.end(); // end C_j (the br_table lands here for key j+1)
-            // Resume loader: a loop-closing bridge wrote each label arg into
-            // frame slot i (positionally, matching the in-loop JUMP move);
-            // load them into the label-arg locals and store their Ref homes.
-            // JUMP fall-through skipped this via the `br 1` above, so dating
-            // must not treat this store as "stored" on the back edge
-            // (`HomeStoreAt` dates a LABEL arg at the first collecting site
-            // after that LABEL: `before_call` / `_sync_var_to_stack`).
-            for (i, la) in all_label_args[labels_passed].iter().enumerate() {
-                if label_param_entry && all_label_args[labels_passed].len() <= label_param_arity {
-                    sink.local_get(i as u32 + 1);
-                    if la.ty() == Some(Type::Ref) {
-                        // Same wrap as the param-entry loader / frame-entry
-                        // `i64.load32_u`.
-                        sink.i32_wrap_i64();
-                        sink.i64_extend_i32_u();
-                    }
-                } else {
-                    sink.local_get(0);
-                    sink.i64_load(mem64(frame.spill_slot_ofs(i as u64)));
-                }
-                if value_types.ty(la.raw()) == ValType::F64 {
-                    sink.f64_reinterpret_i64();
-                }
-                sink.local_set(value_types.local(la.raw()));
-                if let Some(h) = ref_homes.home(*la) {
-                    sink.local_get(0);
-                    sink.local_get(value_types.local(la.raw()));
-                    sink.i64_store(mem64(frame.home_ofs(h as u64)));
-                }
+            // Under `resume_dispatch` the arguments were loaded ahead of the
+            // resume `loop`, and key j+1 only skips to the label.
+            if !resume_dispatch {
+                load_label_args(&mut sink, labels_passed);
             }
-            // Restore backend-only live-ins after the semantic LABEL args.
-            emit_label_capture_restore(
-                &mut sink,
-                label_resume,
-                value_types,
-                ref_homes,
-                frame,
-                labels_passed,
-            );
             sink.end(); // end B_j $past_loader
             labels_passed += 1;
         }
@@ -9095,6 +9128,12 @@ fn build_function(
                 let vi = op.pos().get().raw();
                 if !OpRef::raw_is_constant(vi) {
                     emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    if op.opcode == OpCode::CastIntToPtr {
+                        // The word is a sign-extended address
+                        // (`CastPtrToInt`); a Ref is zero-extended.
+                        sink.i32_wrap_i64();
+                        sink.i64_extend_i32_u();
+                    }
                     sink.local_set(value_types.local(vi));
                 }
             }
@@ -12100,6 +12139,35 @@ pub fn resolved_label_param_arity(
     } else {
         0
     }
+}
+
+/// For each wide parameter, whether every entry that reads it reads a Ref:
+/// input `k` of the entry path and argument `k` of each resumable LABEL.
+///
+/// A Ref store into a frame slot has pointer width and leaves the high half of
+/// the slot alone, so the shim has to load such a slot at pointer width too. A
+/// slot that one entry reads as a Ref and another as an Int is loaded whole,
+/// and the reader that wants a Ref drops the high half itself.
+fn label_param_ref_slots(inputargs: &[InputArgRc], ops: &[Op], arity: usize) -> Vec<bool> {
+    let mut slots: Vec<Option<bool>> = vec![None; arity];
+    let mut read = |k: usize, is_ref: bool| {
+        if let Some(slot) = slots.get_mut(k) {
+            *slot = Some(slot.unwrap_or(true) && is_ref);
+        }
+    };
+    for (k, ia) in inputargs.iter().enumerate() {
+        read(k, ia.tp.get() == Type::Ref);
+    }
+    for label in ops
+        .iter()
+        .filter(|op| op.opcode == OpCode::Label)
+        .take(resumable_label_count(ops))
+    {
+        for (k, arg) in label.getarglist().iter().enumerate() {
+            read(k, arg.to_opref().ty() == Some(Type::Ref));
+        }
+    }
+    slots.into_iter().map(|slot| slot == Some(true)).collect()
 }
 
 /// Per-label `(resume_safe, requires_own_frame)` metadata in ordinal order.
