@@ -48,17 +48,6 @@ fn clinic_bool(w: PyObjectRef, default: bool) -> Result<bool, pyre_interpreter::
     pyre_interpreter::baseobjspace::is_true(w)
 }
 
-/// An optional `oldcrc` slot: an omitted slot (`PY_NULL`) keeps `default`;
-/// any supplied value — including `None` — goes through `truncatedint_w`
-/// (`interp_crc32.py` `oldcrc='truncatedint_w'`), which raises `TypeError`
-/// for `None` and keeps the low 32 bits of a wider integer.
-fn slot_u32(w: PyObjectRef, default: u32) -> Result<u32, pyre_interpreter::PyError> {
-    if w.is_null() {
-        return Ok(default);
-    }
-    Ok(pyre_interpreter::baseobjspace::truncatedint_w(w)? as u32)
-}
-
 /// `ascii_buffer_converter` — accept a str (ASCII) or any bytes-like and
 /// surface the raw bytes.  Only the `a2b_*` decoders take a str source.
 fn as_bytes(mut obj: PyObjectRef) -> Result<Vec<u8>, pyre_interpreter::PyError> {
@@ -291,6 +280,26 @@ pyre_interpreter::py_module! {
         "Incomplete" => pyre_interpreter::builtins::lookup_exc_class("Exception").expect("Exception installed"),
     },
     inline_functions: {
+        // interp_crc32.py `crc32(space, data, oldcrc=0)`.
+        fn crc32(
+            data: PyObjectRef,
+            #[default(pyre_object::w_int_new(0))] mut crc: PyObjectRef,
+            __posonly__: (),
+        ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            let data = pyre_object::with_roots!(crc => as_buffer_bytes(data))?;
+            let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
+            Ok(w_int_new(common_binascii::crc32(&data, init) as i64))
+        }
+        // interp_hqx.py `crc_hqx(space, data, w_oldcrc)`.
+        fn crc_hqx(
+            data: PyObjectRef,
+            mut crc: PyObjectRef,
+            __posonly__: (),
+        ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            let data = pyre_object::with_roots!(crc => as_buffer_bytes(data))?;
+            let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
+            Ok(w_int_new(common_binascii::crc_hqx(&data, init) as i64))
+        }
         fn b2a_hex(
             data: PyObjectRef,
             #[default(pyre_object::PY_NULL)] sep: PyObjectRef,
@@ -307,7 +316,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_hex(
             hexstr: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::w_bytes_from_bytes(b""))]
             ignorechars: PyObjectRef,
@@ -316,7 +325,7 @@ pyre_interpreter::py_module! {
         }
         fn unhexlify(
             hexstr: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::w_bytes_from_bytes(b""))]
             ignorechars: PyObjectRef,
@@ -349,7 +358,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_base64(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(omitted_kwarg())]
             mut strict_mode: PyObjectRef,
@@ -398,7 +407,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_base64(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(true))]
             mut padded: PyObjectRef,
@@ -431,7 +440,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_uu(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut backtick: PyObjectRef,
@@ -445,7 +454,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_ascii85(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut foldspaces: PyObjectRef,
@@ -472,7 +481,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_ascii85(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut foldspaces: PyObjectRef,
@@ -499,7 +508,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_base85(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::w_bytes_from_bytes(transforms::BASE85_ALPHABET))]
             mut alphabet: PyObjectRef,
@@ -525,7 +534,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_base85(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut pad: PyObjectRef,
@@ -548,7 +557,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_base32(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(true))]
             mut padded: PyObjectRef,
@@ -578,7 +587,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_base32(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(true))]
             mut padded: PyObjectRef,
@@ -613,40 +622,6 @@ pyre_interpreter::py_module! {
         },
     },
     extra_init: |ns| {
-        // interp_crc32.py `crc32(data, oldcrc=0)` and interp_hqx.py crc_hqx
-        // `crc_hqx(data, w_oldcrc)`.  Both are all-positional-only, a shape the
-        // `#[pyre_function]` `#[posonly]` marker cannot express (there is no
-        // trailing parameter to mark the boundary before), so their
-        // `Signature` is built by hand: `posonlyargcount == argnames.len()`.
-        // With no keyword-only slot and `posonly == n_pos_params`, a keyword
-        // call is rejected as "() takes no keyword arguments".
-        // `oldcrc` is optional, so the argument count is not fixed: the
-        // signature is `HOPELESS` and the positional path routes through the
-        // binder rather than the fixed-arity fast entry.
-        pyre_interpreter::__pyre_store!(ns, "crc32", pyre_interpreter::gateway::with_module(
-                "binascii",
-                pyre_interpreter::gateway::function_set_null_positional_defaults(
-                    pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
-                        "crc32",
-                        crc32,
-                        pyre_interpreter::HOPELESS,
-                        Some(sig_all_posonly("crc32", &["data", "crc"])),
-                    ),
-                    1,
-                ),
-            ));
-        // `HOPELESS` as well: a fixed arity would take the positional fast
-        // entry, which skips the binder and would let a surplus positional
-        // reach the body unchecked (`finish_builtin_code_positional`).
-        pyre_interpreter::__pyre_store!(ns, "crc_hqx", pyre_interpreter::gateway::with_module(
-                "binascii",
-                pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
-                    "crc_hqx",
-                    crc_hqx,
-                    pyre_interpreter::HOPELESS,
-                    Some(sig_all_posonly("crc_hqx", &["data", "crc"])),
-                ),
-            ));
         for (name, alphabet) in [
             ("BASE64_ALPHABET", transforms::BASE64_ALPHABET),
             ("URLSAFE_BASE64_ALPHABET", transforms::URLSAFE_BASE64_ALPHABET),
@@ -693,46 +668,4 @@ fn a2b_hex_impl(
     let ignore = ignorechars_bytes(ignorechars)?;
     let out = transforms::a2b_hex(&data, &ignore).map_err(local_transform_error)?;
     Ok(w_bytes_from_bytes(&out))
-}
-
-/// interp_crc32.py `crc32(space, data, oldcrc=0)` — all-positional-only:
-/// `data` required, `oldcrc` an optional truncated-int.
-fn crc32(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let data = args.first().copied().unwrap_or(PY_NULL);
-    let mut oldcrc = args.get(1).copied().unwrap_or(PY_NULL);
-    let data = pyre_object::with_roots!(oldcrc => {
-        as_buffer_bytes(arg_required(data, "crc32", "data", 1)?)
-    })?;
-    let init = slot_u32(oldcrc, 0)?;
-    Ok(w_int_new(common_binascii::crc32(&data, init) as i64))
-}
-
-/// interp_hqx.py `crc_hqx(space, data, w_oldcrc)` — both positional-only
-/// and required.
-fn crc_hqx(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-    let data = args.first().copied().unwrap_or(PY_NULL);
-    let mut crc = args.get(1).copied().unwrap_or(PY_NULL);
-    let data = pyre_object::with_roots!(crc => {
-        as_buffer_bytes(arg_required(data, "crc_hqx", "data", 1)?)
-    })?;
-    let crc = arg_required(crc, "crc_hqx", "crc", 2)?;
-    let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
-    Ok(w_int_new(common_binascii::crc_hqx(&data, init) as i64))
-}
-
-/// gateway `Signature` for an all-positional-only builtin: N appends then
-/// `marker_posonly()` gives `posonlyargcount == N`.
-fn sig_all_posonly(
-    name: &'static str,
-    names: &[&'static str],
-) -> pyre_interpreter::gateway::Signature {
-    let mut b = pyre_interpreter::SignatureBuilder {
-        name,
-        ..Default::default()
-    };
-    for n in names {
-        b.append(n);
-    }
-    b.marker_posonly();
-    b.signature()
 }

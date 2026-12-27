@@ -1154,7 +1154,7 @@ pyre_interpreter::py_module! {
         // `data` positional-only, `level`/`wbits` positional-or-keyword.
         fn compress(
             data: PyBufferStr,
-            #[posonly]
+            __posonly__: (),
             #[default(PY_NULL)]
             level: PyObjectRef,
             #[default(PY_NULL)]
@@ -1174,7 +1174,7 @@ pyre_interpreter::py_module! {
         // interp_zlib.py `decompress(string, __posonly__=None, wbits, bufsize)`.
         fn decompress(
             data: PyBufferStr,
-            #[posonly]
+            __posonly__: (),
             #[default(PY_NULL)]
             wbits: PyObjectRef,
             #[default(PY_NULL)]

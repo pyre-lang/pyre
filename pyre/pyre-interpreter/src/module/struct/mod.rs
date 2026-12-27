@@ -2616,7 +2616,8 @@ fn struct_unpack(
 #[crate::pyre_function]
 fn struct_unpack_from(
     fmt_obj: PyObjectRef,
-    #[posonly] mut buffer: PyObjectRef,
+    __posonly__: (),
+    mut buffer: PyObjectRef,
     offset: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
     let has_offset = offset.is_some();

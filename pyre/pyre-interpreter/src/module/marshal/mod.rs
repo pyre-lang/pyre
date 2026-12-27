@@ -1449,7 +1449,7 @@ crate::py_module! {
         fn dumps(
             value: PyObjectRef,
             version: Option<PyObjectRef>,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             allow_code: Option<PyObjectRef>,
         ) -> Result<PyObjectRef, crate::PyError> {
@@ -1485,7 +1485,7 @@ crate::py_module! {
         // `allow_code` keyword-only (`loads(bytes, /, *, allow_code=True)`).
         fn loads(
             data: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             allow_code: Option<PyObjectRef>,
         ) -> Result<PyObjectRef, crate::PyError> {
@@ -1512,7 +1512,7 @@ crate::py_module! {
             value: PyObjectRef,
             file: PyObjectRef,
             version: Option<PyObjectRef>,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             allow_code: Option<PyObjectRef>,
         ) -> Result<PyObjectRef, crate::PyError> {
@@ -1556,7 +1556,7 @@ crate::py_module! {
         // (`load(file, /, *, allow_code=True)`).
         fn load(
             file: PyObjectRef,
-            #[posonly]
+            __posonly__: (),
             #[kwonly]
             allow_code: Option<PyObjectRef>,
         ) -> Result<PyObjectRef, crate::PyError> {

@@ -116,17 +116,11 @@ fn _kwonly_bound_probe(
     value + adjustment
 }
 
-/// A `#[posonly]` marker on the first non-positional-only parameter ends the
-/// positional-only run before it: `base` is positional-only, so the derived
+/// A `__posonly__` marker ends the positional-only run before it: `base` is positional-only, so the derived
 /// `Signature` carries `posonlyargcount == 1` and a keyword named `base` is
 /// rejected by `raise_if_posonly_kwds`.
 #[pyre_interpreter::pyre_function]
-fn _posonly_bound_probe(
-    base: i64,
-    #[posonly]
-    #[default(0i64)]
-    offset: i64,
-) -> i64 {
+fn _posonly_bound_probe(base: i64, __posonly__: (), #[default(0i64)] offset: i64) -> i64 {
     base + offset
 }
 

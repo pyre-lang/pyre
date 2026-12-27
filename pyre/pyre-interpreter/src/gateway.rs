@@ -1225,8 +1225,8 @@ pub struct BuiltinCode {
     /// Variadic / keyword-only / more-than-4 signatures use
     /// HOPELESS (0x400). Defaults do not disqualify
     /// (`BuiltinCode.__init__` `make_fastfunc`). Signature positional-only
-    /// names do not disqualify; the unwrap-spec `__posonly__` marker
-    /// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `#[posonly]` on the
+    /// names do not disqualify; the unwrap-spec marker
+    /// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `__posonly__: ()` on the
     /// macro path and `builtin_code_new_with_signature_posonly_marker` on
     /// the hand-registration path.
     pub fast_natural_arity: u16,
@@ -1501,8 +1501,8 @@ pub fn with_module(module: &'static str, func: PyObjectRef) -> PyObjectRef {
 /// arguments also records that count as `fast_natural_arity`
 /// (`BuiltinCode0`..`BuiltinCode4`), so an exact positional call takes
 /// `fastcall_N`.  Defaults do not disqualify.  Signature positional-only
-/// names do not disqualify; the unwrap-spec `__posonly__` marker
-/// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `#[posonly]` on the
+/// names do not disqualify; the unwrap-spec marker
+/// (`UnwrapSpec_FastFunc_Unwrap.visit_posonly`) is `__posonly__: ()` on the
 /// macro path and [`builtin_code_new_with_signature_posonly_marker`] on
 /// the hand-registration path.  Any other call still binds through the
 /// signature.
@@ -3010,7 +3010,7 @@ pub fn make_module_builtin_function_with_signature_posonly_marker(
 /// Hand-registered builtins pass a `Signature` here.  A `#[pyre_function]`
 /// item keeps the arity from `<name>_pyre_arity()` through
 /// `make_builtin_function_with_arity_and_maybe_sig` (or the module twin),
-/// so an unwrap-spec `#[posonly]` marker stays `HOPELESS`.
+/// so an unwrap-spec `__posonly__` marker stays `HOPELESS`.
 pub fn make_builtin_function_maybe_sig(
     name: &'static str,
     func: BuiltinCodeFn,
@@ -4145,7 +4145,7 @@ mod tests {
         );
     }
 
-    /// `_struct.unpack_from` is a `#[pyre_function]` with a `#[posonly]`
+    /// `_struct.unpack_from` is a `#[pyre_function]` with a `__posonly__`
     /// marker, registered through `py_module!` `inline_functions:` from
     /// `_pyre_arity()`. `UnwrapSpec_FastFunc_Unwrap.visit_posonly` makes
     /// `fastfunc_eligible` false, so the arity is `HOPELESS`.
