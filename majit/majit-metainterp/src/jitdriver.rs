@@ -10372,6 +10372,7 @@ impl<S: JitState> JitDriver<S> {
             // SAFETY: `finish_setup` runs before any compiled code exists, so
             // no guard failure can be resumed while it runs.
             let vrefinfo = unsafe { staticdata.virtualref_info_ref() };
+            let callinfocollection = staticdata.callinfocollection();
             // `resume.py blackhole_from_resumedata` decodes and allocates
             // virtuals only: no Python, no `push_jitcode`, no liveness
             // publication.
@@ -10381,6 +10382,7 @@ impl<S: JitState> JitDriver<S> {
                     jitcodes,
                     rd_consts_slice,
                     all_liveness,
+                    Some(&*callinfocollection),
                     fail_args,
                     rd_virtuals_slice,
                     Some(rd_pendingfields),

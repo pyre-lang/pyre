@@ -1934,7 +1934,7 @@ use pyre_object::floatobject::{FLOAT_FLOATVAL_OFFSET, W_FloatObject};
 use pyre_object::intobject::{INT_INTVAL_OFFSET, W_IntObject};
 use pyre_object::lowlevel_string::{
     LOWLEVEL_STR_BASE_SIZE, LOWLEVEL_UNICODE_BASE_SIZE, bh_alloc_lowlevel_string,
-    bh_read_lowlevel_string, bh_write_lowlevel_char,
+    bh_write_lowlevel_char,
 };
 use pyre_object::{w_bool_from, w_int_new, w_none, w_str_new_managed, w_tuple_new};
 
@@ -23178,39 +23178,6 @@ fn bh_setfield_gc_int_write(struct_ptr: i64, value: i64, descr_info: &majit_ir::
 // `jit_ll_append_res0`/`jit_ll_append_res_slice` residual targets) likewise live
 // in `pyre_object::rbuilder::rbuilder_runtime` so the registry can bind them.
 
-fn bh_concat_lowlevel_strings(left: i64, right: i64, item_size: usize) -> i64 {
-    let mut chars = bh_read_lowlevel_string(left, item_size);
-    chars.extend(bh_read_lowlevel_string(right, item_size));
-    let (base_size, item_size) = if item_size == 1 {
-        (LOWLEVEL_STR_BASE_SIZE, 1)
-    } else {
-        (LOWLEVEL_UNICODE_BASE_SIZE, 4)
-    };
-    let result = bh_alloc_lowlevel_string(chars.len(), base_size, item_size);
-    for (index, char) in chars.into_iter().enumerate() {
-        bh_write_lowlevel_char(result, index, char, item_size);
-    }
-    result
-}
-
-fn bh_slice_lowlevel_string(string: i64, start: i64, stop: i64, item_size: usize) -> i64 {
-    let chars = bh_read_lowlevel_string(string, item_size);
-    let len = chars.len();
-    let start = start.clamp(0, len as i64) as usize;
-    let stop = stop.clamp(start as i64, len as i64) as usize;
-    let slice = &chars[start..stop];
-    let (base_size, item_size) = if item_size == 1 {
-        (LOWLEVEL_STR_BASE_SIZE, 1)
-    } else {
-        (LOWLEVEL_UNICODE_BASE_SIZE, 4)
-    };
-    let result = bh_alloc_lowlevel_string(slice.len(), base_size, item_size);
-    for (index, char) in slice.iter().copied().enumerate() {
-        bh_write_lowlevel_char(result, index, char, item_size);
-    }
-    result
-}
-
 impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
     fn bh_new_array_clear(&self, length: usize, arraydescr: &majit_ir::DescrRef) -> i64 {
         // resume.py:1446 cpu.bh_new_array_clear(length, arraydescr)
@@ -23441,14 +23408,6 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         bh_write_lowlevel_char(string, index, char, 1);
     }
 
-    fn os_str_concat(&self, str1: i64, str2: i64) -> i64 {
-        bh_concat_lowlevel_strings(str1, str2, 1)
-    }
-
-    fn os_str_slice(&self, str: i64, start: i64, stop: i64) -> i64 {
-        bh_slice_lowlevel_string(str, start, stop, 1)
-    }
-
     fn bh_newunicode(&self, length: usize) -> i64 {
         bh_alloc_lowlevel_string(length, LOWLEVEL_UNICODE_BASE_SIZE, 4)
     }
@@ -23457,41 +23416,19 @@ impl majit_metainterp::resume::BlackholeAllocator for PyreBlackholeAllocator {
         bh_write_lowlevel_char(string, index, char, 4);
     }
 
-    fn os_uni_concat(&self, str1: i64, str2: i64) -> i64 {
-        bh_concat_lowlevel_strings(str1, str2, 4)
-    }
-
-    fn os_uni_slice(&self, str: i64, start: i64, stop: i64) -> i64 {
-        bh_slice_lowlevel_string(str, start, stop, 4)
-    }
-
-    /// resume.py allocate_raw_buffer(func, size)
-    /// Concrete reader: cpu.bh_call_i(func, [size], None, None, calldescr)
-    fn allocate_raw_buffer(&self, func: i64, size: usize) -> i64 {
-        let (driver, _) = driver_pair();
-        // resume.py:1453-1455: calldescr, _ = cic.callinfo_for_oopspec(
-        //   OS_RAW_MALLOC_VARSIZE_CHAR). The calldescr comes from the shared
-        // callinfocollection, not a freshly minted MOST_GENERAL descr; func is
-        // the caller's argument (resume.py discards the callinfo's func as `_`).
-        let cic = driver
-            .shared_meta()
-            .callinfocollection()
-            .expect(
-                "allocate_raw_buffer: MetaInterp.callinfocollection required \
-                 (resume.py:1453)",
-            )
-            .clone();
-        let (calldescr, _) =
-            cic.callinfo_for_oopspec(majit_ir::effectinfo::OopSpecIndex::RawMallocVarsizeChar);
-        let calldescr = calldescr.expect("callinfo_for_oopspec missing OS_RAW_MALLOC_VARSIZE_CHAR");
+    /// `cpu.bh_call_i(func, args_i, None, None, calldescr)` — resume.py
+    /// `allocate_raw_buffer` passes the `OS_RAW_MALLOC_VARSIZE_CHAR`
+    /// calldescr from the shared callinfocollection.
+    fn bh_call_i(&self, func: i64, args_i: &[i64], calldescr: &majit_ir::DescrRef) -> i64 {
         let cd = calldescr
             .as_call_descr()
-            .expect("OS_RAW_MALLOC_VARSIZE_CHAR calldescr must downcast to CallDescr");
+            .expect("bh_call_i: calldescr must downcast to CallDescr");
         let bh_calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(cd);
+        let (driver, _) = driver_pair();
         driver
             .shared_meta()
             .backend()
-            .bh_call_i(func, &[size as i64], &[], &[], &bh_calldescr)
+            .bh_call_i(func, args_i, &[], &[], &bh_calldescr)
     }
 
     /// resume.py:1547 cpu.bh_raw_store_f(buffer, offset, value, descr).

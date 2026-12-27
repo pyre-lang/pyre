@@ -18442,10 +18442,12 @@ impl<M: Clone> MetaInterp<M> {
         let all_liveness_bytes = self.staticdata.liveness_info().snapshot_arc();
         let all_liveness = all_liveness_bytes.as_ref();
         let vrefinfo = self.staticdata.virtualref_info();
+        let callinfocollection = self.staticdata.callinfocollection();
         let (all_virtuals_ptr, all_virtuals_int, _) = crate::resume::force_from_resumedata(
             &self.staticdata.profiler,
             rd_consts,
             all_liveness,
+            Some(&*callinfocollection),
             fail_values,
             rd_virtuals.as_deref(),
             storage.and_then(|s| s.rd_pendingfields()),
@@ -37003,11 +37005,37 @@ mod tests {
         );
     }
 
+    /// resume.py `allocate_raw_buffer` calls the virtual's `func` with the
+    /// `OS_RAW_MALLOC_VARSIZE_CHAR` calldescr. Seed that row and return a
+    /// `func` whose buffer is null, so a forced raw buffer reads back 0.
+    pub(super) fn seed_null_raw_malloc(meta: &MetaInterp<()>) -> i64 {
+        extern "C" fn null_raw_malloc(_size: i64) -> i64 {
+            0
+        }
+        let calldescr = crate::make_call_descr_with_effect(
+            &[majit_ir::Type::Int],
+            majit_ir::Type::Int,
+            majit_ir::EffectInfo::const_new(
+                majit_ir::ExtraEffect::CanRaise,
+                majit_ir::OopSpecIndex::RawMallocVarsizeChar,
+            ),
+        );
+        let func = null_raw_malloc as *const () as usize;
+        meta.ensure_oopspec_callinfo(
+            majit_ir::OopSpecIndex::RawMallocVarsizeChar,
+            calldescr,
+            func as u64,
+            "null_raw_malloc",
+        );
+        func as i64
+    }
+
     #[test]
     fn test_handle_async_forcing_prepares_rd_virtuals_from_descr() {
         let _test_gil = crate::test_gil();
         let meta = MetaInterp::<()>::new(1);
         meta.finish_setup_descrs_for_jitdrivers();
+        let raw_malloc = seed_null_raw_malloc(&meta);
         let green_key = gk(29);
 
         let mut writer = crate::resumecode::Writer::new(4);
@@ -37024,7 +37052,7 @@ mod tests {
         fd.set_rd_consts(Some(vec![]));
         fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
             majit_ir::RdVirtualInfo::VRawBufferInfo {
-                func: 77,
+                func: raw_malloc,
                 size: 0,
                 offsets: vec![],
                 descrs: vec![],
@@ -41728,6 +41756,7 @@ mod loop_side_table_tests {
         assert_eq!(jd0, 0);
         assert_eq!(jd1, 1);
         meta.finish_setup_descrs_for_jitdrivers();
+        let raw_malloc = super::tests::seed_null_raw_malloc(&meta);
         let green_key = gk(91);
 
         let mut writer = crate::resumecode::Writer::new(4);
@@ -41744,7 +41773,7 @@ mod loop_side_table_tests {
         fd.set_rd_consts(Some(vec![]));
         fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
             majit_ir::RdVirtualInfo::VRawBufferInfo {
-                func: 77,
+                func: raw_malloc,
                 size: 0,
                 offsets: vec![],
                 descrs: vec![],

@@ -3261,6 +3261,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // per-driver pick is needed. Snapshot once per call so the slice outlives
     // ResumeDataDirectReader.
     let all_liveness = pyre_jit_trace::state::liveness_info_snapshot();
+    // resume.py `self.callinfocollection = metainterp_sd.callinfocollection`.
+    let callinfocollection = staticdata.callinfocollection();
     let bh = {
         let mut builder =
             majit_metainterp::SharedBlackholeInterpPool::new(&staticdata.blackholeinterpbuilder);
@@ -3274,6 +3276,7 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             resolve_jitcode,
             rd_consts,
             &all_liveness,
+            Some(&*callinfocollection),
             deadframe.clone(),
             rd_virtuals_slice,      // rd_virtuals
             rd_guard_pendingfields, // rd_guard_pendingfields
@@ -10697,10 +10700,13 @@ pub fn cranelift_resumedata_deopt(
         })
     };
     let allocator = crate::eval::PyreBlackholeAllocator;
+    // resume.py `self.callinfocollection = metainterp_sd.callinfocollection`.
+    let callinfocollection = driver.shared_meta().callinfocollection();
     let mut reader = resume::ResumeDataDirectReader::new(
         numb.as_slice(),
         rd_consts,
         &all_liveness,
+        callinfocollection.as_deref(),
         majit_backend::FailArgSource::Slice(&deadframe),
         None,
         &allocator,
