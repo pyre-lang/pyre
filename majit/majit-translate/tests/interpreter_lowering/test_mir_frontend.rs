@@ -4545,15 +4545,8 @@ fn flat_pycall_frame_comes_from_deref_mut() {
         }
     }
 
-    fn is_frame_box_new(kind: &OpKind) -> bool {
-        let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } = kind
-        else {
-            return false;
-        };
-        matches!(segments.as_slice(), [.., owner, name] if owner == "FrameBox" && name == "new")
+    fn is_createframe(kind: &OpKind) -> bool {
+        matches!(kind, OpKind::Call { target, .. } if call_leaf(target) == "createframe_obj")
     }
 
     fn receiver_id(kind: &OpKind) -> Option<u64> {
@@ -4569,7 +4562,7 @@ fn flat_pycall_frame_comes_from_deref_mut() {
             continue;
         }
         for op in &block.operations {
-            if is_frame_box_new(&op.kind)
+            if is_createframe(&op.kind)
                 && let Some(var) = &op.result
             {
                 frame_boxes.insert(var.id());
@@ -4578,10 +4571,10 @@ fn flat_pycall_frame_comes_from_deref_mut() {
     }
     assert!(
         !frame_boxes.is_empty(),
-        "no FrameBox::new result in _flat_pycall"
+        "no createframe_obj result in _flat_pycall"
     );
     // A loop-carried block argument is the same handle when every source
-    // reaches `FrameBox::new` and none reaches a different value. A source
+    // reaches `createframe_obj` and none reaches a different value. A source
     // that only cycles counts once some other source is grounded.
     fn frame_box_verdict(
         graph: &FunctionGraph,
@@ -4743,7 +4736,7 @@ fn flat_pycall_frame_comes_from_deref_mut() {
                     .is_some_and(|root| root.ends_with("Result<FrameBox,PyError>::Ok"))
                 && frame_box_verdict(graph, base.id(), live, frame_boxes, &mut HashSet::new()) == 2
             {
-                // `FrameBox::new` is fallible. Its Ok payload is already the
+                // `createframe_obj` is fallible. Its Ok payload is already the
                 // GC PyFrame word, so the erased `deref_mut` body is identity
                 // (`ObjSpace.createframe` / `Function._flat_pycall`). The
                 // Result wrapper itself is still rejected above.

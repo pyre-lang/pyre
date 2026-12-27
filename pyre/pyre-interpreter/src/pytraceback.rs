@@ -650,17 +650,12 @@ pub fn traceback_add(w_exc: PyObjectRef, funcname: &str, filename: &str, lineno:
     let code_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_code);
 
-    let frame = match crate::pyframe::PyFrame::try_new_for_call_with_closure_and_globals_obj(
+    let mut boxed = match crate::pyframe::createframe_obj(
         roots.get(code_slot) as *const (),
         roots.get(globals_slot),
         crate::call::take_last_exec_ctx(),
-        PY_NULL,
-        crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
+        None,
     ) {
-        Ok(frame) => frame,
-        Err(_) => return,
-    };
-    let mut boxed = match crate::pyframe::FrameBox::new(frame) {
         Ok(boxed) => boxed,
         Err(_) => return,
     };

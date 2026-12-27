@@ -947,7 +947,7 @@ pub fn function_new_from_code(w_code: PyObjectRef, w_func_globals_obj: PyObjectR
     // `malloc_fixedsize` births the Function in the nursery; pin it before
     // the construction-time name/qualname stamps, which may collect.
     let func_slot = roots.publish(&[func]);
-    // `pick_builtin_obj` inside the constructor is a collection point, so read
+    // `pick_builtin_obj_checked` inside the constructor is a collection point, so read
     // the realized values back through the forwarded code root rather than a
     // stale pre-call copy. These calls are plain cache hits.
     let w_name = unsafe { crate::pycode::w_code_name_obj(roots.get(root_base)) };
@@ -4636,19 +4636,13 @@ fn funccall_flat_1(
     let (mut new_frame, mut func) = {
         let _roots = pyre_object::gc_roots::push_roots();
         let root_base = _roots.pin_roots(&[func, code, arg0]);
-        let func = _roots.get(root_base);
-        let w_globals = unsafe { function_get_globals_obj(func) };
-        let closure = unsafe { function_get_closure(func) };
-        let env_base = _roots.pin_roots(&[w_globals, closure as PyObjectRef]);
-
-        let mut new_frame =
-            crate::pyframe::FrameBox::new(crate::pyframe::PyFrame::try_createframe(
-                _roots.get(root_base + 1) as *const (),
-                _roots.get(env_base),
-                crate::call::getexecutioncontext(),
-                _roots.get(env_base + 1),
-                crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-            )?)?;
+        let w_globals = unsafe { function_get_globals_obj(_roots.get(root_base)) };
+        let mut new_frame = crate::pyframe::createframe_obj(
+            _roots.get(root_base + 1) as *const (),
+            w_globals,
+            crate::call::getexecutioncontext(),
+            Some(_roots.get(root_base)),
+        )?;
 
         new_frame.set_locals_w(0, _roots.get(root_base + 2));
         crate::pyframe::remember_frame_locals(&new_frame);
@@ -4679,19 +4673,13 @@ fn funccall_flat_2(
     let (mut new_frame, mut func) = {
         let _roots = pyre_object::gc_roots::push_roots();
         let root_base = _roots.pin_roots(&[func, code, a0, a1]);
-        let func = _roots.get(root_base);
-        let w_globals = unsafe { function_get_globals_obj(func) };
-        let closure = unsafe { function_get_closure(func) };
-        let env_base = _roots.pin_roots(&[w_globals, closure as PyObjectRef]);
-
-        let mut new_frame =
-            crate::pyframe::FrameBox::new(crate::pyframe::PyFrame::try_createframe(
-                _roots.get(root_base + 1) as *const (),
-                _roots.get(env_base),
-                crate::call::getexecutioncontext(),
-                _roots.get(env_base + 1),
-                crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-            )?)?;
+        let w_globals = unsafe { function_get_globals_obj(_roots.get(root_base)) };
+        let mut new_frame = crate::pyframe::createframe_obj(
+            _roots.get(root_base + 1) as *const (),
+            w_globals,
+            crate::call::getexecutioncontext(),
+            Some(_roots.get(root_base)),
+        )?;
 
         new_frame.set_locals_w(0, _roots.get(root_base + 2));
         new_frame.set_locals_w(1, _roots.get(root_base + 3));
@@ -4797,25 +4785,13 @@ fn funccall_flat_from_args(
     };
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.pin_roots(&[func, code, a0, a1, a2, a3]);
-    let func = _roots.get(root_base);
-    let w_globals = unsafe { function_get_globals_obj(func) };
-    let closure = unsafe { function_get_closure(func) };
-    // Pin globals/closure on the same scope as func/code/args so
-    // `createframe` / `getexecutioncontext` / `FrameBox::new` /
-    // `frame_into_generator_for_function` / `new_frame.run` stay under one
-    // `push_roots`, matching `_flat_pycall_defaults`.
-    let env_base = _roots.pin_roots(&[w_globals, closure as PyObjectRef]);
-    let mut func = _roots.get(root_base);
-
-    let mut new_frame = crate::pyframe::FrameBox::new(pyre_object::with_roots!(func => {
-        crate::pyframe::PyFrame::try_createframe(
-            _roots.get(root_base + 1) as *const (),
-            _roots.get(env_base),
-            crate::call::getexecutioncontext(),
-            _roots.get(env_base + 1),
-            crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-        )
-    })?)?;
+    let w_globals = unsafe { function_get_globals_obj(_roots.get(root_base)) };
+    let mut new_frame = crate::pyframe::createframe_obj(
+        _roots.get(root_base + 1) as *const (),
+        w_globals,
+        crate::call::getexecutioncontext(),
+        Some(_roots.get(root_base)),
+    )?;
 
     // funccallunrolling: `for i in unrolling_iterable(range(4)): if i < nargs`
     // `locals_cells_stack_w[i] = args_w[i]` — barrier then store.
@@ -5213,28 +5189,15 @@ fn _flat_pycall(
     // `caller.live()`. `function.py _flat_pycall` copies positional arguments
     // off the caller value stack after `space.createframe`.
     let w_globals = unsafe { function_get_globals_obj(func) };
-    let closure = unsafe { function_get_closure(func) };
 
     // function.py `_flat_pycall` — createframe(code, w_func_globals, self)
-    // FrameBox: the callee runs through the JIT, so it must be a
-    // header-bearing heap frame (write barrier reads a valid header at
-    // frame - GC_HEADER_SIZE) rather than a bare interpreter-stack frame.
-    // `shadowstack.py` `push_roots` / `pop_roots` across `FrameBox::new`.
     let mut new_frame = match pyre_object::with_roots!(func => {
-        let inner = match crate::pyframe::PyFrame::try_createframe(
+        crate::pyframe::createframe_obj(
             code as *const (),
             w_globals,
             crate::call::getexecutioncontext(),
-            closure as PyObjectRef,
-            crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
-                crate::call::set_call_error(e);
-                return pyre_object::PY_NULL;
-            }
-        };
-        crate::pyframe::FrameBox::new(inner)
+            Some(func),
+        )
     }) {
         Ok(f) => f,
         Err(e) => {
@@ -5313,23 +5276,13 @@ fn _flat_pycall_defaults(
     let code = _roots.get(inputs_base + 1);
     let defs_idx = inputs_base + 2;
     let w_globals = unsafe { function_get_globals_obj(func) };
-    let closure = unsafe { function_get_closure(func) };
 
-    // FrameBox: header-bearing heap frame for the JIT write barrier.
-    let inner = match crate::pyframe::PyFrame::try_createframe(
+    let mut new_frame = match crate::pyframe::createframe_obj(
         code as *const (),
         w_globals,
         crate::call::getexecutioncontext(),
-        closure as PyObjectRef,
-        crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
+        Some(func),
     ) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::call::set_call_error(e);
-            return pyre_object::PY_NULL;
-        }
-    };
-    let mut new_frame = match crate::pyframe::FrameBox::new(inner) {
         Ok(f) => f,
         Err(e) => {
             crate::call::set_call_error(e);

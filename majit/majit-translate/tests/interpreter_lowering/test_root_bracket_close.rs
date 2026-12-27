@@ -925,8 +925,8 @@ fn a_constant_offset_bracket_is_scalar_replaced() {
         // Batch-publishes the operands and calls `eval_slice_index`, which is
         // stack-sensitive.
         "binary_slice_values_inner",
-        // Publishes a 4-element array, then the incoming `args` slice.
-        "finish_for_call_with_globals_obj",
+        // Pins a 4-element array.
+        "try_new_for_call_with_closure_and_globals_obj",
         "get_and_call_function",
         "get_and_call_function_slow",
     ] {
@@ -1513,9 +1513,7 @@ fn object_vec_rangefrom_jtransform_rewrites_getslice_marker() {
             _ => None,
         })
         .collect();
-    // `try_new_for_call_with_closure_and_globals_obj` forwards `args` to
-    // `finish_for_call_with_globals_obj` without slicing; a marker is
-    // checked only when the body plants one.
+    // A marker is checked only when the body plants one.
     assert!(
         markers.iter().all(|s| s.len() == 2),
         "getslice marker must carry the object-array suffix, got {markers:?}"
@@ -2379,23 +2377,23 @@ fn calls_to_frame_locals_root_new(graph: &FunctionGraph, ids: &[u64]) -> usize {
         .count()
 }
 
-/// `finish_for_call_with_globals_obj` roots `addr_of_mut!(frame.locals_cells_stack_w)`
+/// `try_new_for_call_with_closure_and_globals_obj` roots `addr_of_mut!(frame.locals_cells_stack_w)`
 /// through a RAII guard over a by-value local aggregate. The slot is already
 /// an SSA Ref in this graph, so the opener is not a jitcode op
 /// (`shadowstack.py` `push_roots` / `pop_roots` run after `make_jitcodes`).
 #[test]
-fn finish_for_call_erases_the_frame_locals_root_registration() {
+fn the_rebuilt_call_frame_erases_its_locals_root_registration() {
     let llbc = interpreter_llbc();
     let ids = frame_locals_root_new_ids(llbc);
     assert!(
         !ids.is_empty(),
         "interpreter LLBC must contain FrameLocalsRoot::new"
     );
-    let graph = lower_named(llbc, "finish_for_call_with_globals_obj");
+    let graph = lower_named(llbc, "try_new_for_call_with_closure_and_globals_obj");
     assert_eq!(
         calls_to_frame_locals_root_new(&graph, &ids),
         0,
-        "finish_for_call still calls FrameLocalsRoot::new"
+        "the constructor still calls FrameLocalsRoot::new"
     );
     for leaf in [
         "register_frame_locals_slot",
@@ -2406,7 +2404,7 @@ fn finish_for_call_erases_the_frame_locals_root_registration() {
         assert_eq!(
             calls_to(&graph, leaf),
             0,
-            "finish_for_call still calls {leaf} after the local-aggregate root erase"
+            "the constructor still calls {leaf} after the local-aggregate root erase"
         );
     }
 }

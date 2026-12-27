@@ -18324,7 +18324,7 @@ pub(crate) fn try_walker_load_global_cell_fold<Sym: WalkSym>(
     // An INLINED callee has no materialised frame (`frame_ptr == 0`, its
     // `portal_frame_reg` unseeded); derive the builtin module from the concrete
     // globals' `__builtins__` cell instead — the same object `pick_builtin`
-    // resolves (`pick_builtin_obj` in baseobjspace.rs) and the one the
+    // resolves (`pick_builtin_obj_checked` in baseobjspace.rs) and the one the
     // interpreter fallback would
     // rebuild for the resumed callee frame.  #670 keeps `__builtins__` in every
     // module dict, `ns_ptr` is the callee's own namespace field (so it is the

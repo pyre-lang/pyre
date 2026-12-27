@@ -218,22 +218,13 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     let _ = roots.pin_root(w_code);
     let _ = roots.pin_root(w_globals);
     // `frameobject.py frame_realize` `space.FrameClass(space, code, w_globals,
-    // outer_func=None)` — no arguments and no closure, so the locals array is
-    // whatever the code object's own counts ask for.
-    let frame = match crate::pyframe::PyFrame::try_new_for_call_with_closure_and_globals_obj(
+    // outer_func=None)`.
+    let mut boxed = match crate::pyframe::createframe_obj(
         roots.get(base) as *const (),
         roots.get(base + 1),
         crate::call::take_last_exec_ctx(),
-        PY_NULL,
-        crate::pyframe::FrameLocalsArrayAllocation::NurseryGc,
+        None,
     ) {
-        Ok(frame) => frame,
-        Err(err) => {
-            crate::runtime_ops::jit_publish_residual_error(err);
-            return;
-        }
-    };
-    let mut boxed = match crate::pyframe::FrameBox::new(frame) {
         Ok(boxed) => boxed,
         Err(err) => {
             crate::runtime_ops::jit_publish_residual_error(err);

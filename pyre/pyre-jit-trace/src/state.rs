@@ -10788,7 +10788,7 @@ pub(crate) fn reconstruct_inline_recipe(
     // `consume_boxes` rebuilds every MIFrame register.  The forward inline
     // (`try_walker_inline_resolved_user_call`) threads the closure's cells
     // into that band and stores a fresh `w_cell_new` for each pure cellvar,
-    // as `PyFrame::finish_for_call_with_globals_obj` does; a cellvar that
+    // as `PyFrame::initialize_frame_scopes` does; a cellvar that
     // also names a parameter keeps that varname's slot, which `MAKE_CELL`
     // wraps in the callee prologue.
     // pyframe.py get_w_globals get_w_globals_storage(): the reconstructed callee frame's
@@ -21170,7 +21170,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
                 }
             };
         }
-        // `PyFrame::new_for_call_*` leaves `valuestackdepth` at the locals/cells
+        // `PyFrame::try_new_for_call_with_closure_and_globals_obj` leaves `valuestackdepth` at the locals/cells
         // prefix. Write the operand stack from the shadow-stack slots (`consume_boxes`
         // fills the rebuilt frame from the current box values) and bump the depth
         // so a residual `FOR_ITER` peek on this recording-time frame sees

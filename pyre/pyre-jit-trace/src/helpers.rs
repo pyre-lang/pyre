@@ -1642,7 +1642,7 @@ pub fn emit_box_float_inline(
 ///     The caller verifies this against the concrete `PyCode`
 ///     before invoking the helper.
 ///
-/// The IR sequence mirrors `pyframe.rs::PyFrame::new_for_call_with_closure`:
+/// The IR sequence mirrors `pyframe.rs::PyFrame::__init__`:
 ///
 /// 1. `emit_box_int_inline(raw_int_arg)` → `boxed` W_IntObject (one
 ///    nursery alloc, optimizer can fold into a virtual when the boxed
@@ -1660,7 +1660,7 @@ pub fn emit_box_float_inline(
 /// 5. `SetfieldGc` ops for the constructor-visible fields. The non-zero
 ///    fields (`pycode`,
 ///    `locals_cells_stack_w`, `valuestackdepth`, `last_instr=-1`) mirror
-///    `new_for_call_with_closure`; the nullable GC fields
+///    `PyFrame::__init__`; the nullable GC fields
 ///    (`f_generator_wref`, `w_yielding_from`, `f_backref`) are written
 ///    explicitly to match the same constructor shape instead of relying on
 ///    an implicit backend zero-fill side effect.
@@ -1669,7 +1669,7 @@ pub fn emit_box_float_inline(
 /// [`emit_new_pyframe_inline_self_recursive`] but seeds `locals[0..nparams]`
 /// from `param_boxes` (Ref boxes at the Python call boundary) instead of
 /// boxing a single raw int. The cell band is placed at `cell_start..`,
-/// matching `PyFrame::finish_for_call_with_globals_obj`: the caller composes it
+/// matching `PyFrame::initialize_frame_scopes`: the caller composes it
 /// as one freshly emitted cell per pure cellvar ([`emit_new_cell_inline`])
 /// followed by the closure's existing cell objects. The frame is
 /// the callee MIFrame's `frame` red —
@@ -1754,7 +1754,7 @@ pub fn emit_new_pyframe_inline_with_params(
         );
         ctx.heapcache_setarrayitem(locals_array, idx, heapcache_item_descr_index, p);
     }
-    // PyFrame.finish_for_call_with_globals_obj: the pure cellvars take a fresh
+    // PyFrame::initialize_frame_scopes: the pure cellvars take a fresh
     // cell each and a closure then contributes its existing cell objects
     // themselves, in that order. LOAD_DEREF must read the live cell, not a
     // snapshot of its contents, so the slot holds the cell.
@@ -2031,7 +2031,7 @@ pub fn emit_new_pyframe_inline_self_recursive(
     ctx.heap_cache_mut().new_object(new_frame);
 
     // Step 5 — SetfieldGc for the constructor-visible fields, mirroring
-    // the explicit assignments inside `new_for_call_with_closure`.
+    // the explicit assignments inside `PyFrame::__init__`.
     // Order matches the field declaration so the optimizer's lazy-set
     // replace logic groups them together.
     // `pycode` arrives as a trace-time Ref Const (the bound `PyCode`).

@@ -13297,7 +13297,7 @@ mod tests {
         }
     }
 
-    /// `do_call` n>1 / `finish_for_call` `get(args_base + i)`: `i` is a
+    /// `do_call` n>1 / `make_user_call_frame` `get(args_base + i)`: `i` is a
     /// local this body assigned, not a parameter. Dummy `k == 0` names the
     /// get operand as the element index.
     #[test]
