@@ -3647,7 +3647,7 @@ pub unsafe fn write_unboxed_storage_raw(
 ) {
     let slot = unsafe { read_boxed_storage(w_obj, storageindex) };
     unsafe {
-        unboxed_items_mut(slot)[listindex] = raw;
+        unboxed_setitem(slot, listindex, raw);
     }
 }
 
@@ -4896,17 +4896,18 @@ unsafe fn unboxed_getitem(slot: PyObjectRef, listindex: usize) -> i64 {
     }
 }
 
-/// Mutable twin of [`unboxed_items`], for the same-type in-place update.
+/// mapdict.py `unerase_unboxed(...)[listindex] = val`: one `setarrayitem_gc`.
+/// A `&mut [i64]` over the block records the address as an integer, which a
+/// minor collection before the store leaves pointing at the old copy.
 ///
 /// # Safety
-/// `slot` must have been produced by `erase_unboxed` and still be live.
-unsafe fn unboxed_items_mut<'a>(slot: PyObjectRef) -> &'a mut [i64] {
+/// `slot` must have been produced by `erase_unboxed` and still be live;
+/// `listindex` must be in range of that block.
+unsafe fn unboxed_setitem(slot: PyObjectRef, listindex: usize, val: i64) {
     unsafe {
         let block = unerase_unboxed(slot);
-        std::slice::from_raw_parts_mut(
-            pyre_object::object_array::typed_items_block_items_base(block) as *mut i64,
-            pyre_object::object_array::typed_items_block_capacity(block),
-        )
+        let base = pyre_object::object_array::typed_items_block_items_base(block) as *mut i64;
+        *base.add(listindex) = val;
     }
 }
 
@@ -5161,7 +5162,7 @@ pub unsafe fn prim_direct_read<O: MapdictObject>(attr: MapRef, obj: &O) -> PyObj
         // `UnboxedPlainAttribute._prim_direct_read`: box the longlong at
         // (storageindex, listindex).
         let slot = obj._mapdict_read_storage(u.base.storageindex);
-        let raw = unsafe { unboxed_items(slot)[u.listindex] };
+        let raw = unsafe { unboxed_getitem(slot, u.listindex) };
         let w_res = box_value(u.typ, raw);
         // This is `_prim_direct_read` (`UnboxedPlainAttribute._prim_direct_read`),
         // the non-converting read shared by node_read / copy_attr /
@@ -5196,7 +5197,7 @@ pub unsafe fn plain_direct_write<O: MapdictObject>(
             let val = unsafe { unbox_value(u.typ, w_value) };
             let slot = obj._mapdict_read_storage(u.base.storageindex);
             unsafe {
-                unboxed_items_mut(slot)[u.listindex] = val;
+                unboxed_setitem(slot, u.listindex, val);
             }
         } else {
             // `UnboxedPlainAttribute._direct_write` — type change. Freeze

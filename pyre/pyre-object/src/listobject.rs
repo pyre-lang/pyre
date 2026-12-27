@@ -4872,30 +4872,26 @@ pub unsafe fn w_list_getitem(obj: PyObjectRef, index: i64) -> Option<PyObjectRef
     w_list_getitem_inner(obj, index)
 }
 
-/// [`w_list_getitem`]'s body, run with the list's guard already held.
-///
-/// # Safety
-/// `obj` must point to a valid `W_ListObject`, and the caller must hold
-/// `w_list_lock(obj)`.
-/// `rlist.py ll_getitem` (`func is dum_checkidx`): `r_uint(index) >= r_uint(length)`,
-/// then `index = r_uint(index) + r_uint(length)` and the same test again.
-/// Returns `-1` on out-of-bounds (avoiding `Option<usize>` + `ControlFlow`
-/// enum allocations in the traced `w_list_getitem_inner` path).
-#[inline(always)]
-fn ll_getitem_index(index: i64, length: i64) -> isize {
-    let mut index_u = index as u64;
-    let length_u = length as u64;
-    if index_u >= length_u {
-        index_u = index_u.wrapping_add(length_u);
-        if index_u >= length_u {
-            return -1;
+/// `rlist.py` `ll_getitem` / `ll_setitem` with `func is dum_checkidx`: one
+/// unsigned comparison for the common case `0 <= index < length`. A miss adds
+/// the length and compares again; the second miss leaves the caller with
+/// `$miss`, where upstream raises IndexError.
+macro_rules! ll_checked_index {
+    ($index:expr, $length:expr, $miss:expr) => {{
+        let length = $length as u64;
+        let mut index = $index as u64;
+        if index >= length {
+            index = index.wrapping_add(length);
+            if index >= length {
+                return $miss;
+            }
         }
-    }
-    index_u as isize
+        index as usize
+    }};
 }
 
 /// `AbstractUnwrappedStrategy.getitem`: after `wrap`, a collector failure
-/// stays pending on `None`. A proven `ll_getitem_index` miss is the bounds
+/// stays pending on `None`. A `ll_checked_index!` miss is the bounds
 /// `None`.
 #[inline(always)]
 fn list_boxed_getitem(wrapped: PyObjectRef) -> Option<PyObjectRef> {
@@ -4906,9 +4902,15 @@ fn list_boxed_getitem(wrapped: PyObjectRef) -> Option<PyObjectRef> {
     }
 }
 
+/// [`w_list_getitem`]'s body, run with the list's guard already held.
+///
 /// `#[inline(never)]` keeps a unique Charon leaf so
 /// `array_descr_identity` can name `w_list_getitem_inner` the way
 /// `list_setitem_jitcode()` resolves `w_list_setitem_inner`.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`, and the caller must hold
+/// `w_list_lock(obj)`.
 #[inline(never)]
 pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObjectRef> {
     let list = &*(obj as *const W_ListObject);
@@ -4916,36 +4918,20 @@ pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObj
         // listobject.py EmptyListStrategy.getitem raises IndexError.
         ListStrategy::Empty | ListStrategy::Size => None,
         ListStrategy::SimpleRange | ListStrategy::Range => {
-            let len = range_list_length(list) as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
-            list_boxed_getitem(w_int_new(range_list_item_unchecked(list, idx as usize)))
+            let idx = ll_checked_index!(index, range_list_length(list), None);
+            list_boxed_getitem(w_int_new(range_list_item_unchecked(list, idx)))
         }
         ListStrategy::Object => {
-            let len = list.length_relaxed() as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
-            Some(ll_list_obj_getitem_fast(list, idx as usize))
+            let idx = ll_checked_index!(index, list.length_relaxed(), None);
+            Some(ll_list_obj_getitem_fast(list, idx))
         }
         ListStrategy::Integer => {
-            let len = ll_list_int_length(list) as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
-            list_boxed_getitem(w_int_new(ll_list_int_getitem_fast(list, idx as usize)))
+            let idx = ll_checked_index!(index, ll_list_int_length(list), None);
+            list_boxed_getitem(w_int_new(ll_list_int_getitem_fast(list, idx)))
         }
         ListStrategy::IntOrFloat => {
-            let len = ll_list_int_length(list) as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
-            let value = ll_list_int_getitem_fast(list, idx as usize);
+            let idx = ll_checked_index!(index, ll_list_int_length(list), None);
+            let value = ll_list_int_getitem_fast(list, idx);
             let wrapped = if int_or_float_is_int(value) {
                 w_int_new(int_or_float_decode_int(value))
             } else {
@@ -4954,32 +4940,17 @@ pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObj
             list_boxed_getitem(wrapped)
         }
         ListStrategy::Float => {
-            let len = ll_list_float_length(list) as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
-            list_boxed_getitem(w_float_new(ll_list_float_getitem_fast(list, idx as usize)))
+            let idx = ll_checked_index!(index, ll_list_float_length(list), None);
+            list_boxed_getitem(w_float_new(ll_list_float_getitem_fast(list, idx)))
         }
         ListStrategy::Bytes => {
-            let len = ll_list_bytes_length(list) as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
-            list_boxed_getitem(w_bytes_from_block(ll_list_bytes_getitem_fast(
-                list,
-                idx as usize,
-            )))
+            let idx = ll_checked_index!(index, ll_list_bytes_length(list), None);
+            list_boxed_getitem(w_bytes_from_block(ll_list_bytes_getitem_fast(list, idx)))
         }
         ListStrategy::Ascii => {
-            let len = ll_list_ascii_length(list) as i64;
-            let idx = ll_getitem_index(index, len);
-            if idx < 0 {
-                return None;
-            }
+            let idx = ll_checked_index!(index, ll_list_ascii_length(list), None);
             list_boxed_getitem(w_str_from_storage(
-                ll_list_ascii_getitem_fast(list, idx as usize) as *mut _,
+                ll_list_ascii_getitem_fast(list, idx) as *mut _
             ))
         }
     }
@@ -4994,7 +4965,7 @@ fn list_iter_index_misses(index: i64, length: usize) -> bool {
 
 /// Item for `W_FastListIterObject.descr_next`.
 ///
-/// `ll_getitem` wraps a negative index (`ll_getitem_index`). This cursor does
+/// `ll_getitem` wraps a negative index (`ll_checked_index!`). This cursor does
 /// not: a negative value is the iterator's exhausted sentinel, so null means
 /// `list_iter_index_misses`. Empty and Size answer null the way
 /// `EmptyListStrategy.getitem` does. An in-bounds Object slot that is null is
@@ -5446,11 +5417,7 @@ pub unsafe fn w_list_setitem_inner(obj: PyObjectRef, index: i64, value: PyObject
             }
         }
         ListStrategy::Object => {
-            let len = list.length_relaxed() as i64;
-            let idx = if index < 0 { index + len } else { index };
-            if idx < 0 || idx >= len {
-                return false;
-            }
+            let idx = ll_checked_index!(index, list.length_relaxed(), false);
             // `object_push`: livevars across `prepare_list_ref_store`, then
             // `ll_setitem_fast`. Reload both words from the shadow stack.
             let roots = crate::gc_roots::push_roots();
@@ -5462,18 +5429,14 @@ pub unsafe fn w_list_setitem_inner(obj: PyObjectRef, index: i64, value: PyObject
             let obj = roots.get(base);
             let value = roots.get(base + 1);
             let list = &mut *(obj as *mut W_ListObject);
-            ll_list_obj_setitem_fast(list, idx as usize, value);
+            ll_list_obj_setitem_fast(list, idx, value);
             true
         }
         ListStrategy::Integer => {
-            let len = ll_list_int_length(list) as i64;
-            let idx = if index < 0 { index + len } else { index };
-            if idx < 0 || idx >= len {
-                return false;
-            }
             // AbstractUnwrappedStrategy.setitem (listobject.py): plain_int_w (unwrap)
             if is_plain_int1(value) {
-                ll_list_int_setitem_fast(list, idx as usize, plain_int_w(value));
+                let idx = ll_checked_index!(index, ll_list_int_length(list), false);
+                ll_list_int_setitem_fast(list, idx, plain_int_w(value));
                 true
             } else {
                 // `integer_to_int_or_float` allocates the new storage, so the
@@ -5499,13 +5462,9 @@ pub unsafe fn w_list_setitem_inner(obj: PyObjectRef, index: i64, value: PyObject
             }
         }
         ListStrategy::IntOrFloat => {
-            let len = ll_list_int_length(list) as i64;
-            let idx = if index < 0 { index + len } else { index };
-            if idx < 0 || idx >= len {
-                return false;
-            }
             if let Some(value) = int_or_float_encode_item(value) {
-                ll_list_int_setitem_fast(list, idx as usize, value);
+                let idx = ll_checked_index!(index, ll_list_int_length(list), false);
+                ll_list_int_setitem_fast(list, idx, value);
                 true
             } else {
                 let roots = crate::gc_roots::push_roots();
@@ -5519,13 +5478,9 @@ pub unsafe fn w_list_setitem_inner(obj: PyObjectRef, index: i64, value: PyObject
             }
         }
         ListStrategy::Float => {
-            let len = ll_list_float_length(list) as i64;
-            let idx = if index < 0 { index + len } else { index };
-            if idx < 0 || idx >= len {
-                return false;
-            }
             if is_float_strategy_item(value) {
-                ll_list_float_setitem_fast(list, idx as usize, w_float_get_value(value));
+                let idx = ll_checked_index!(index, ll_list_float_length(list), false);
+                ll_list_float_setitem_fast(list, idx, w_float_get_value(value));
                 true
             } else {
                 // `float_to_int_or_float` allocates the new storage, so the
@@ -5552,15 +5507,11 @@ pub unsafe fn w_list_setitem_inner(obj: PyObjectRef, index: i64, value: PyObject
             }
         }
         ListStrategy::Bytes => {
-            let len = list.bytes_items.len() as i64;
-            let idx = if index < 0 { index + len } else { index };
-            if idx < 0 || idx >= len {
-                return false;
-            }
             if is_bytes_strategy_item(value) {
+                let idx = ll_checked_index!(index, list.bytes_items.len(), false);
                 let value = prepare_list_ref_store(obj, value);
                 let list = &mut *(obj as *mut W_ListObject);
-                list.bytes_items.set(idx as usize, w_bytes_block(value));
+                list.bytes_items.set(idx, w_bytes_block(value));
                 true
             } else {
                 let roots = crate::gc_roots::push_roots();
@@ -5574,16 +5525,11 @@ pub unsafe fn w_list_setitem_inner(obj: PyObjectRef, index: i64, value: PyObject
             }
         }
         ListStrategy::Ascii => {
-            let len = list.ascii_items.len() as i64;
-            let idx = if index < 0 { index + len } else { index };
-            if idx < 0 || idx >= len {
-                return false;
-            }
             if is_ascii_strategy_item(value) {
+                let idx = ll_checked_index!(index, list.ascii_items.len(), false);
                 let value = prepare_list_ref_store(obj, value);
                 let list = &mut *(obj as *mut W_ListObject);
-                list.ascii_items
-                    .set(idx as usize, w_str_storage(value) as *const _);
+                list.ascii_items.set(idx, w_str_storage(value) as *const _);
                 true
             } else {
                 let roots = crate::gc_roots::push_roots();

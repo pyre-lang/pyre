@@ -3,7 +3,7 @@
 //! an integer with `cast_ptr_to_int` before `r_uint` / `intmask` /
 //! `cast_int_to_ptr`, and `raw_store` takes that address, not a GC pointer.
 
-use crate::common::{MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named};
+use crate::common::{INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named};
 use majit_translate::{
     flowspace::model::Variable,
     model::{CallTarget, FunctionGraph, OpKind},
@@ -121,6 +121,30 @@ fn word_store_through_a_byte_pointer_takes_the_address() {
     assert!(
         !bases.into_iter().any(is_gc_struct_pointer),
         "raw_store through a GC pointer:\n{}",
+        graph.dump()
+    );
+}
+
+/// `mapdict.py` `UnboxedPlainAttribute._direct_write` stores with
+/// `setarrayitem_gc`. An integer address of the list goes stale when the
+/// tracer collects before the store, and the update is lost.
+#[test]
+fn unboxed_attribute_store_keeps_the_gc_array_as_its_base() {
+    let graph = lower_named(load_llbc(INTERPRETER_LLBC), "mapdict::unboxed_setitem")
+        .expect("lower unboxed_setitem");
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    assert_eq!(
+        ops()
+            .filter(|op| matches!(op.kind, OpKind::ArrayWrite { .. }))
+            .count(),
+        1,
+        "{}",
+        graph.dump()
+    );
+    assert!(
+        !ops().any(|op| matches!(op.kind, OpKind::RawStore { .. }))
+            && path_calls(&graph, "cast_ptr_to_int").is_empty(),
+        "the list is written through an integer address:\n{}",
         graph.dump()
     );
 }

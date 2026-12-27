@@ -581,6 +581,30 @@ fn parse_server_hostname(
     Ok((Some(hostname.clone()), w_str_new_managed(&hostname)))
 }
 
+fn wrap_argument_error(
+    function: &str,
+    name: &str,
+    expected: &str,
+    value: PyObjectRef,
+) -> pyre_interpreter::PyError {
+    pyre_interpreter::PyError::type_error(format!(
+        "{function}() argument '{name}' must be {expected}, not {}",
+        pyre_interpreter::type_methods::clinic_arg_type_name(value)
+    ))
+}
+
+fn check_memory_bio(name: &str, value: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
+    if W_MemoryBIO::from_obj(value).is_none() {
+        return Err(wrap_argument_error(
+            "_wrap_bio",
+            name,
+            "_ssl.MemoryBIO",
+            value,
+        ));
+    }
+    Ok(())
+}
+
 fn allocate_ssl_socket(
     backend: *mut pyre_native::ssl::TlsConnection,
     context: PyObjectRef,
@@ -1474,6 +1498,8 @@ mod context_methods {
             let mut owner = owner.unwrap_or(pyre_object::PY_NULL);
             let mut session = session.unwrap_or(pyre_object::PY_NULL);
             let mut server_hostname = server_hostname.unwrap_or(pyre_object::PY_NULL);
+            check_memory_bio("incoming", incoming)?;
+            check_memory_bio("outgoing", outgoing)?;
             // `is_true` may run a user `__bool__` and collect.
             let server_side = pyre_object::with_roots!(
                 incoming,
@@ -1498,13 +1524,6 @@ mod context_methods {
             };
             let mut owner = owner.unwrap_or_else(w_none);
             let hostname = server_hostname;
-            if W_MemoryBIO::from_obj(incoming).is_none()
-                || W_MemoryBIO::from_obj(outgoing).is_none()
-            {
-                return Err(pyre_interpreter::PyError::type_error(
-                    "incoming and outgoing must be MemoryBIO objects",
-                ));
-            }
             let session_roots = pyre_object::gc_roots::push_roots();
             let session_slot = session_roots.pin_roots(&[session.unwrap_or_else(w_none)]);
             let (hostname, hostname_obj) = pyre_object::with_roots!(incoming, outgoing, owner => parse_server_hostname(hostname))?;
@@ -1559,6 +1578,23 @@ mod context_methods {
             let mut owner = owner.unwrap_or(pyre_object::PY_NULL);
             let mut session = session.unwrap_or(pyre_object::PY_NULL);
             let mut server_hostname = server_hostname.unwrap_or(pyre_object::PY_NULL);
+            let socket_type = pyre_object::with_roots!(
+                sock,
+                owner,
+                session,
+                server_hostname => crate::module::_socket::interp_socket::socket_type()
+            );
+            // [3.15-spec] `_ssl__SSLContext__wrap_socket` (`_ssl.c` v3.15.1)
+            // takes `object(subclass_of="get_state_ctx(self)->Sock_Type")`;
+            // `lib_pypy/_cffi_ssl` takes any object that has a `fileno`.
+            if !unsafe { pyre_interpreter::baseobjspace::isinstance_w(sock, socket_type) } {
+                return Err(wrap_argument_error(
+                    "_wrap_socket",
+                    "sock",
+                    "_socket.socket",
+                    sock,
+                ));
+            }
             // `is_true` may run a user `__bool__` and collect.
             let server_side = pyre_object::with_roots!(
                 sock,
@@ -1776,12 +1812,38 @@ mod ssl_socket_methods {
         Ok(())
     }
 
+    fn connection_gone() -> pyre_interpreter::PyError {
+        // [3.15-spec] The exception of `get_socket` (`_ssl.c` v3.15.1) has
+        // errno 0; `get_socket_or_connection_gone` of `lib_pypy/_cffi_ssl`
+        // passes `SSL_ERROR_NO_SOCKET`.
+        ssl_error("Underlying socket connection gone")
+    }
+
+    /// The live transport of a socket-backed connection. A collected socket and
+    /// a closed one are both gone.
     fn transport_socket(socket: &W_SSLSocket) -> Result<PyObjectRef, pyre_interpreter::PyError> {
-        let value = dereference(socket.socket.get());
+        let mut value = dereference(socket.socket.get());
         if value.is_null() {
-            Err(ssl_error("underlying socket has been collected"))
+            return Err(connection_gone());
+        }
+        // Reading the descriptor can materialise the socket's dict.
+        let closed = pyre_object::with_roots!(value => {
+            crate::module::_socket::interp_socket::socket_is_closed(value)
+        });
+        if closed {
+            Err(connection_gone())
         } else {
             Ok(value)
+        }
+    }
+
+    /// The transport that an operation acquires at its entry, before it reads
+    /// the state of the connection. None for a `MemoryBIO` pair.
+    fn get_socket(socket: &W_SSLSocket) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+        if unsafe { is_none(socket.socket.get()) } {
+            Ok(w_none())
+        } else {
+            transport_socket(socket)
         }
     }
 
@@ -1838,7 +1900,8 @@ mod ssl_socket_methods {
     /// attribute that its `_SSLSocket` never has, so it skips the transport.
     fn callback_connection(socket: &W_SSLSocket) -> PyObjectRef {
         let mut collected = false;
-        for reference in [socket.owner.get(), socket.socket.get()] {
+        for slot in [&socket.owner, &socket.socket] {
+            let reference = slot.get();
             if unsafe { is_none(reference) } {
                 continue;
             }
@@ -1871,15 +1934,15 @@ mod ssl_socket_methods {
             if unsafe { is_none(msg_callback) } {
                 return Ok(());
             }
+            let _event_roots = pyre_object::gc_roots::push_roots();
+            let callback_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(msg_callback);
             let mut connection = callback_connection(socket);
             if connection.is_null() {
                 connection = socket as *const W_SSLSocket as PyObjectRef;
             }
-            let _event_roots = pyre_object::gc_roots::push_roots();
             let owner_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(connection);
-            let callback_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(msg_callback);
             let data_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_bytes_from_bytes(&event.data));
             let direction_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2344,6 +2407,9 @@ mod ssl_socket_methods {
             .expect("SSL socket owns a live initial context");
         let callback = context.sni_callback;
         if !unsafe { is_none(callback) } {
+            let _sni_roots = pyre_object::gc_roots::push_roots();
+            let context_slot = pyre_object::gc_roots::pin_roots(&[initial_context, callback]);
+            let callback_slot = context_slot + 1;
             let owner = callback_connection(socket);
             if owner.is_null() {
                 return Err(tls_error(
@@ -2351,10 +2417,8 @@ mod ssl_socket_methods {
                     "[SSL: PARSE_TLSEXT] SNI callback owner is no longer available".to_string(),
                 ));
             }
-            let _sni_roots = pyre_object::gc_roots::push_roots();
-            let owner_slot = pyre_object::gc_roots::pin_roots(&[owner, initial_context, callback]);
-            let context_slot = owner_slot + 1;
-            let callback_slot = owner_slot + 2;
+            let owner_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(owner);
             let name_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(unsafe {
                 pyre_native::ssl::connection_server_name(backend)
@@ -2533,6 +2597,7 @@ mod ssl_socket_methods {
         }
 
         fn do_handshake(&self) -> Result<(), pyre_interpreter::PyError> {
+            get_socket(self)?;
             reject_if_got_eof(self)?;
             ensure_connection(self)?;
             if self.server_side {
@@ -2617,6 +2682,7 @@ mod ssl_socket_methods {
         }
 
         fn write(&self, mut data: PyObjectRef) -> Result<usize, pyre_interpreter::PyError> {
+            pyre_object::with_roots!(data => get_socket(self))?;
             pyre_object::with_roots!(data => reject_if_got_eof(self))?;
             if self.shutdown_started.get() {
                 return Err(ssl_error("TLS/SSL connection has been closed"));
@@ -2668,6 +2734,7 @@ mod ssl_socket_methods {
                     "size should not be negative",
                 ));
             }
+            pyre_object::with_roots!(w_buffer => get_socket(self))?;
             pyre_object::with_roots!(w_buffer => reject_if_got_eof(self))?;
             let output_buffer = (!w_buffer.is_null()).then_some(w_buffer);
             if requested == 0 && output_buffer.is_none() {
@@ -2997,6 +3064,11 @@ mod ssl_socket_methods {
         }
 
         fn shutdown(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+            // The result is the socket acquired here, also when a message
+            // callback closes it.
+            let _socket_roots = pyre_object::gc_roots::push_roots();
+            let socket_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(get_socket(self)?);
             ensure_connection(self)?;
             if !self.shutdown_started.get() {
                 unsafe { pyre_native::ssl::connection_send_close_notify(self.backend.get()) };
@@ -3077,11 +3149,7 @@ mod ssl_socket_methods {
                     flush_transport(self)?;
                 }
             }
-            if unsafe { is_none(self.socket.get()) } {
-                Ok(w_none())
-            } else {
-                transport_socket(self)
-            }
+            Ok(pyre_object::gc_roots::shadow_stack_get(socket_slot))
         }
     }
 } // ssl_socket_methods
