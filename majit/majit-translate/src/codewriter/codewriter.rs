@@ -230,6 +230,7 @@ fn prejit_inline_helpers(
     ));
     let mut refused = Vec::new();
     let mut invalid = Vec::new();
+    let mut lltype_to_classdef = None;
     loop {
         let mut candidates = Vec::new();
         for site in iter_callsites(&handle, CalleeMatcher::Any, translator) {
@@ -299,7 +300,9 @@ fn prejit_inline_helpers(
                     translator,
                     InlineFuncTarget::Graph(callee.clone()),
                     handle.clone(),
-                    (),
+                    std::rc::Rc::clone(lltype_to_classdef.get_or_insert_with(|| {
+                        std::rc::Rc::new(rtyper.lltype_to_classdef_mapping())
+                    })),
                     crate::translator::backendopt::canraise::RaiseAnalyzer::new(translator),
                     None,
                     true,

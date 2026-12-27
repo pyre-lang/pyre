@@ -1037,6 +1037,12 @@ impl RPythonTyper {
                 }
             }
         }
+        // `specialize_block` starts with `setup_block_entry`, which types the
+        // inputs of a reached exceptblock.
+        let exceptiondata_available = self.rootclass_repr.borrow().is_some();
+        if exceptiondata_available && blocks.iter().any(|block| Rc::ptr_eq(block, &exceptblock)) {
+            self.setup_block_entry(&exceptblock)?;
+        }
         if canraise_exits.is_empty() && exceptblock_host_links.is_empty() {
             return Ok(());
         }
@@ -1046,7 +1052,6 @@ impl RPythonTyper {
         // Helper graphs skip that prelude; `ClassRepr.convert_const` and
         // `inputconst` still need class reprs and inheritance ids to
         // materialise exception vtables.
-        let exceptiondata_available = self.rootclass_repr.borrow().is_some();
         if exceptiondata_available {
             let rtyper = self.self_rc()?;
             rtyper.finish_exceptiondata()?;
@@ -8671,6 +8676,22 @@ mod tests {
             Some(ConstValue::LLPtr(_)) => {}
             other => panic!("expected ConstValue::LLPtr vtable llexitcase, got {other:?}"),
         }
+        // The handler raises, so `setup_block_entry` has typed the exceptblock.
+        let exceptblock = pygraph.graph.borrow().exceptblock.clone();
+        let exceptiondata = rtyper.exceptiondata().expect("exceptiondata");
+        let types: Vec<_> = (exceptblock.borrow().inputargs.iter())
+            .map(|arg| match arg {
+                Hlvalue::Variable(var) => var.concretetype(),
+                Hlvalue::Constant(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            types,
+            [
+                Some(exceptiondata.lltype_of_exception_type.clone()),
+                Some(exceptiondata.lltype_of_exception_value.clone()),
+            ]
+        );
     }
 
     #[test]

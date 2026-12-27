@@ -33,29 +33,23 @@
 //!   `search_for_calls` / `find_args_in_exceptional_case`).
 //! * Orchestrator and rewire mutators — `inline_all` / `inline_once`
 //!   / `do_inline` / `rewire_returnblock` / `rewire_exceptblock` /
-//!   `rewire_exceptblock_no_guard` / `cleanup`.
+//!   `rewire_exceptblock_no_guard` / `rewire_exceptblock_with_guard` /
+//!   `generic_exception_matching` / `cleanup`.
+//! * `_find_exception_type`.
 //! * Public entry points — `BaseInliner::new_inliner` (`:439-459`),
 //!   free-function [`inline_function`] (`:75-80`), free-function
 //!   [`simple_inline_function`] (`:82-86`, wraps [`inline_function`]
-//!   with the upstream defaults; threads `()` in place of
-//!   `lltype_to_classdef_mapping()` since that mapping is consumed
-//!   only by `rewire_exceptblock_with_guard`).
+//!   with the upstream defaults).
 //! * `instrument_inline_candidates` (`:569-602`) / `auto_inlining` /
 //!   `auto_inline_graphs` (`:608-731`).
-//!
-//! Deferred (anchored in upstream order):
-//!
-//! * `_find_exception_type` (`:89-107`),
-//!   `rewire_exceptblock_with_guard` (`:326-353`),
-//!   `generic_exception_matching` (`:355-390`) — blocked on
-//!   `lltype.normalizeptr` + `RPythonTyper.lltype_to_classdef_mapping()`
-//!   ports.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::annotator::classdesc::ClassDef;
 use crate::flowspace::model::{ConstValue, GraphKey, GraphRef, Hlvalue, SpaceOperation};
 use crate::translator::backendopt::canraise::RaiseAnalyzer;
+use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, normalizeptr};
 use crate::translator::simplify::get_graph;
 use crate::translator::translator::TranslationContext;
 
@@ -68,6 +62,20 @@ use crate::translator::translator::TranslationContext;
 /// `Clone`, so cloning into per-parent `BaseInliner`s would force
 /// `None`).
 pub type CallCountPred = Rc<RefCell<dyn FnMut(i64) -> bool>>;
+
+/// The result of `RPythonTyper.lltype_to_classdef_mapping()`.
+pub type LltypeToClassdef = std::collections::HashMap<LowLevelType, Option<Rc<RefCell<ClassDef>>>>;
+
+/// `translator.rtyper.lltype_to_classdef_mapping()`. Empty for a translator
+/// without an rtyper, whose graphs carry no low-level exception classes.
+fn lltype_to_classdef_of(translator: &TranslationContext) -> Rc<LltypeToClassdef> {
+    Rc::new(
+        translator
+            .rtyper()
+            .map(|rtyper| rtyper.lltype_to_classdef_mapping())
+            .unwrap_or_default(),
+    )
+}
 
 /// `class CannotInline(Exception)` at `inline.py`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -371,6 +379,65 @@ fn callable_name_matches(op: &SpaceOperation, name: &str) -> bool {
         return false;
     };
     funcobj._callable.as_deref() == Some(name)
+}
+
+/// `_find_exception_type(block)` at `inline.py`: the exception class of the
+/// simple cases (`raise XXXError`), found by pattern matching.
+fn find_exception_type(
+    block: &crate::flowspace::model::BlockRef,
+) -> Option<(LowLevelType, crate::flowspace::model::LinkRef)> {
+    let block = block.borrow();
+    let link = block.exits[0].clone();
+    let mut currvar = link.borrow().args[1].clone()?;
+    let mut ops = block.operations.iter().rev();
+    loop {
+        if let Hlvalue::Constant(value) = &currvar {
+            let ConstValue::LLPtr(ptr) = &value.value else {
+                return None;
+            };
+            let normalized = normalizeptr(ptr, true).ok()??;
+            return Some((LowLevelType::Ptr(Box::new(normalized._TYPE.clone())), link));
+        }
+        let op = ops.next()?;
+        if op.result != currvar {
+            continue;
+        }
+        match op.opname.as_str() {
+            "same_as" | "cast_pointer" => currvar = op.args[0].clone(),
+            "malloc" => {
+                let Hlvalue::Constant(value) = &op.args[0] else {
+                    return None;
+                };
+                let ConstValue::LowLevelType(container) = &value.value else {
+                    return None;
+                };
+                let ptr = Ptr::from_container_type((**container).clone()).ok()?;
+                return Some((LowLevelType::Ptr(Box::new(ptr)), link));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `link.llexitcase` of an exception link, a pointer to the vtable of the
+/// class it catches, and `typeOf(link.llexitcase)`.
+fn llexitcase_vtable(
+    link: &crate::flowspace::model::LinkRef,
+) -> (
+    Box<crate::translator::rtyper::lltypesystem::lltype::_ptr>,
+    LowLevelType,
+) {
+    let link = link.borrow();
+    if let Some(Hlvalue::Constant(case)) = &link.llexitcase
+        && let ConstValue::LLPtr(vtable) = &case.value
+    {
+        let vtable_type = LowLevelType::Ptr(Box::new(vtable._TYPE.clone()));
+        return (vtable.clone(), vtable_type);
+    }
+    panic!(
+        "the llexitcase of an exception link is a vtable, got {:?}",
+        link.llexitcase
+    );
 }
 
 /// `does_raise_directly(graph, raise_analyzer)` at
@@ -979,12 +1046,9 @@ pub struct BaseInliner<'t> {
     pub inline_guarded_calls_no_matter_what: bool,
     /// Upstream `self.raise_analyzer`.
     pub raise_analyzer: crate::translator::backendopt::canraise::RaiseAnalyzer<'t>,
-    /// Upstream `self.lltype_to_classdef`. Pyre's
-    /// `RPythonTyper.lltype_to_classdef_mapping()` is unported;
-    /// the slot is held as `()` so the public surface lines up
-    /// for the day the dependency lands. Consumed only by
-    /// `rewire_exceptblock_with_guard` (unported).
-    pub lltype_to_classdef: (),
+    /// Upstream `self.lltype_to_classdef`, read by
+    /// `rewire_exceptblock_with_guard`.
+    pub lltype_to_classdef: Rc<LltypeToClassdef>,
     /// Upstream `self.call_count_pred` — predicate consulted
     /// inside `inline_all` for the
     /// `instrument_count`-tagged path (`:176-182`).
@@ -1064,6 +1128,7 @@ impl<'t> BaseInliner<'t> {
         translator: &'t TranslationContext,
         graph: GraphRef,
         kind: InlinerKind,
+        lltype_to_classdef: Rc<LltypeToClassdef>,
         raise_analyzer: crate::translator::backendopt::canraise::RaiseAnalyzer<'t>,
         inline_guarded_calls: bool,
         inline_guarded_calls_no_matter_what: bool,
@@ -1077,7 +1142,7 @@ impl<'t> BaseInliner<'t> {
             inline_guarded_calls,
             inline_guarded_calls_no_matter_what,
             raise_analyzer,
-            lltype_to_classdef: (),
+            lltype_to_classdef,
             call_count_pred,
             kind,
             block_to_index: std::collections::HashMap::new(),
@@ -1564,9 +1629,6 @@ impl<'t> BaseInliner<'t> {
     ///   does_raise_directly` arm.
     /// * upstream `:205-207 not inline_guarded_calls AND
     ///   any_call_to_raising_graphs` arm.
-    /// * a guarded call that needs the unported
-    ///   `rewire_exceptblock_with_guard`: `inline_guarded_calls`, or a
-    ///   callee whose exceptblock is linked.
     pub fn inline_once(
         &mut self,
         block: &crate::flowspace::model::BlockRef,
@@ -1613,30 +1675,6 @@ impl<'t> BaseInliner<'t> {
             //             raise CannotInline("can't inline because the call is exception guarded")
             //     elif any_call_to_raising_graphs(...):
             //         raise CannotInline("can't handle exceptions")
-            //
-            // `do_inline` calls `rewire_exceptblock` only for a callee whose
-            // exceptblock is linked. For a guarded call that reaches
-            // `rewire_exceptblock_with_guard`, which depends on:
-            //   * `lltype.normalizeptr` (`lltype.py`) —
-            //     pointer normalization for exception-class
-            //     constants in `_find_exception_type`.
-            //   * `RPythonTyper.lltype_to_classdef_mapping()` —
-            //     dict from lltype Ptr to ClassDef, used to look up
-            //     the matching exception handler.
-            //   * `RPythonTyper.exceptiondata.fn_exception_match` —
-            //     runtime helper that checks vtable identity.
-            //   * `RPythonTyper.exceptiondata.lltype_of_exception_type`
-            //     — type alias used to extract the vtable from the
-            //     class repr.
-            //   * `RPythonTyper.exceptiondata.generate_exception_match`
-            //     — code-generator that emits ll-ops for the
-            //     `generic_exception_matching` fallback path.
-            //   * `rclass.getclassrepr(rtyper, classdef)` — class
-            //     repr resolver from the rtyper rclass module.
-            //
-            // None of these have local equivalents, so such a callee is
-            // refused. A callee that never links its exceptblock needs none
-            // of them and is inlined.
             if self.inline_guarded_calls {
                 if !self.inline_guarded_calls_no_matter_what
                     && does_raise_directly(&graph_to_inline, &mut self.raise_analyzer)
@@ -1645,24 +1683,12 @@ impl<'t> BaseInliner<'t> {
                         "can't inline because the call is exception guarded",
                     ));
                 }
-                return Err(CannotInline::new(
-                    "inline.py:201-204 inline_guarded_calls pass-through requires \
-                     rewire_exceptblock_with_guard (unported: \
-                     lltype.normalizeptr + lltype_to_classdef_mapping).",
-                ));
             } else if any_call_to_raising_graphs(
                 &graph_to_inline,
                 self.translator,
                 &mut self.raise_analyzer,
             ) {
                 return Err(CannotInline::new("can't handle exceptions"));
-            } else if crate::flowspace::model::mkentrymap(&graph_to_inline.borrow()).contains_key(
-                &crate::flowspace::model::BlockKey::of(&graph_to_inline.borrow().exceptblock),
-            ) {
-                return Err(CannotInline::new(
-                    "a callee with its own raise needs rewire_exceptblock_with_guard \
-                     (unported: lltype.normalizeptr + lltype_to_classdef_mapping).",
-                ));
             }
         }
         // Upstream `:208-209`:
@@ -1812,8 +1838,8 @@ impl<'t> BaseInliner<'t> {
         if self.entrymap.contains_key(&BlockKey::of(&exceptblock)) {
             self.rewire_exceptblock(&afterblock);
         }
-        // The callee cannot raise (`inline_once`), so only the normal exit
-        // of the guarded block stays.
+        // Upstream `if self.exception_guarded:`. The copied blocks reach the
+        // handlers now, so only the normal exit of the guarded block stays.
         if self.exception_guarded {
             use crate::flowspace::model::BlockRefExt;
             let normal = afterblock.borrow().exits[0].clone();
@@ -1898,14 +1924,230 @@ impl<'t> BaseInliner<'t> {
             // self.rewire_exceptblock_no_guard(...)`.
             self.rewire_exceptblock_no_guard(afterblock, &copiedexceptblock);
         } else {
-            // Unported guarded path: `inline_once` refuses a guarded call
-            // of a callee whose exceptblock is linked.
-            unreachable!(
-                "inline.py:303-308 exception-guarded path requires \
-                 rewire_exceptblock_with_guard + generic_exception_matching \
-                 (unported). inline_once gates this case with CannotInline."
-            );
+            self.close_exception_exits(afterblock);
+            // First try to match exceptions using a very simple heuristic.
+            self.rewire_exceptblock_with_guard(afterblock);
+            // Generate blocks that do generic matching for cases when the
+            // heuristic did not work.
+            self.generic_exception_matching(afterblock, &copiedexceptblock);
         }
+    }
+
+    /// End the exception exits of `afterblock` with the `Exception` link that
+    /// every guarded call has upstream (`flowcontext.py guessexception` and
+    /// `simplify.py simplify_exceptions`): the last exit of
+    /// [`Self::generic_exception_matching`] takes what is left without a test.
+    ///
+    /// A block here may leave that link out when it would only raise the
+    /// exception again.
+    fn close_exception_exits(&mut self, afterblock: &crate::flowspace::model::BlockRef) {
+        use crate::flowspace::model::{BlockRefExt, Constant, Link, Variable};
+        let exitcase = Hlvalue::Constant(Constant::new(ConstValue::builtin("Exception")));
+        let mut exits = afterblock.borrow().exits.to_vec();
+        if exits
+            .last()
+            .is_some_and(|link| link.borrow().exitcase.as_ref() == Some(&exitcase))
+        {
+            return;
+        }
+        let rtyper = self.rtyper();
+        let excdata = rtyper.exceptiondata().expect("rtyper.exceptiondata");
+        let typed = |name: &str, concretetype: &LowLevelType| {
+            let var = Variable::named(name);
+            var.set_concretetype(Some(concretetype.clone()));
+            var
+        };
+        let etype = typed("last_exception", &excdata.lltype_of_exception_type);
+        let evalue = typed("last_exc_value", &excdata.lltype_of_exception_value);
+        let host_exceptblock = self.graph.borrow().exceptblock.clone();
+        for (raised, input) in [&etype, &evalue]
+            .into_iter()
+            .zip(&host_exceptblock.borrow().inputargs)
+        {
+            if let Hlvalue::Variable(input) = input
+                && input.concretetype().is_none()
+            {
+                input.set_concretetype(raised.concretetype());
+            }
+        }
+        let mut link = Link::new(
+            vec![etype.clone().into(), evalue.clone().into()],
+            Some(host_exceptblock),
+            Some(exitcase),
+        );
+        link.last_exception = Some(etype.into());
+        link.last_exc_value = Some(evalue.into());
+        let link = link.into_ref();
+        rtyper
+            ._convert_link(afterblock, &link)
+            .expect("the Exception class has a vtable");
+        exits.push(link);
+        afterblock.recloseblock(exits);
+    }
+
+    fn rtyper(&self) -> Rc<crate::translator::rtyper::rtyper::RPythonTyper> {
+        self.translator
+            .rtyper()
+            .expect("matching exceptions needs translator.rtyper")
+    }
+
+    /// `rewire_exceptblock_with_guard(self, afterblock,
+    /// copiedexceptblock)` at `inline.py`.
+    ///
+    /// This rewiring does not always succeed. In the cases where it does not,
+    /// [`Self::generic_exception_matching`] inserts generic code.
+    fn rewire_exceptblock_with_guard(&mut self, afterblock: &crate::flowspace::model::BlockRef) {
+        use crate::flowspace::model::BlockKey;
+        use crate::translator::rtyper::rclass::{getclassrepr_arc, ll_issubclass};
+        let rtyper = self.rtyper();
+        let excdata = rtyper.exceptiondata().expect("rtyper.exceptiondata");
+        let exceptblock = self
+            .graph_to_inline
+            .as_ref()
+            .expect("graph_to_inline")
+            .borrow()
+            .exceptblock
+            .clone();
+        let entry_links = self.entrymap[&BlockKey::of(&exceptblock)].clone();
+        for link in &entry_links {
+            let prevblock = link
+                .borrow()
+                .prevblock
+                .as_ref()
+                .and_then(|prev| prev.upgrade())
+                .expect("a link of the entry map has a prevblock");
+            if !Rc::ptr_eq(&prevblock.borrow().exits[0], link) {
+                continue;
+            }
+            let copiedblock = self.copy_block(&prevblock);
+            let Some((value_type, copiedlink)) = find_exception_type(&copiedblock) else {
+                continue;
+            };
+            let Some(classdef) = self.lltype_to_classdef.get(&value_type) else {
+                continue;
+            };
+            let classrepr =
+                getclassrepr_arc(&rtyper, classdef.as_ref()).expect("rclass.getclassrepr");
+            let vtable = classrepr
+                .getruntime(&excdata.lltype_of_exception_type)
+                .expect("classrepr.getruntime");
+            let (var_etype, var_evalue) = {
+                let link = copiedlink.borrow();
+                (
+                    link.args[0].clone().expect("raised type"),
+                    link.args[1].clone().expect("raised value"),
+                )
+            };
+            let handlers = afterblock.borrow().exits[1..].to_vec();
+            for exceptionlink in &handlers {
+                // `exc_match` is `fn_exception_match`, a function pointer to
+                // `ll_issubclass`.
+                if ll_issubclass(&vtable, llexitcase_vtable(exceptionlink).0.as_ref())
+                    .expect("exc_match")
+                {
+                    let passon_vars =
+                        self.passon_vars(PassonCacheKey::Block(BlockKey::of(&prevblock)));
+                    let linkargs = self.find_args_in_exceptional_case(
+                        exceptionlink,
+                        &prevblock,
+                        &var_etype,
+                        &var_evalue,
+                        afterblock,
+                        &passon_vars,
+                    );
+                    let target = exceptionlink.borrow().target.clone();
+                    let mut copiedlink = copiedlink.borrow_mut();
+                    copiedlink.target = target;
+                    copiedlink.args = linkargs.into_iter().map(Some).collect();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// `generic_exception_matching(self, afterblock, copiedexceptblock)`
+    /// at `inline.py`.
+    ///
+    /// Inserts blocks that do exception matching for the cases where direct
+    /// matching did not work.
+    fn generic_exception_matching(
+        &mut self,
+        afterblock: &crate::flowspace::model::BlockRef,
+        copiedexceptblock: &crate::flowspace::model::BlockRef,
+    ) {
+        use crate::flowspace::model::{Block, BlockRef, BlockRefExt, Constant, Link};
+        let rtyper = self.rtyper();
+        let excdata = rtyper.exceptiondata().expect("rtyper.exceptiondata");
+        let new_link = |args: Vec<Hlvalue>, target: &BlockRef, exitcase: bool| {
+            let exitcase = Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Bool(exitcase),
+                LowLevelType::Bool,
+            ));
+            let mut link = Link::new(args, Some(target.clone()), Some(exitcase.clone()));
+            link.llexitcase = Some(exitcase);
+            link.into_ref()
+        };
+        let mut blocks: Vec<BlockRef> = Vec::new();
+        let handlers = afterblock.borrow().exits[1..].to_vec();
+        for (i, link) in handlers.iter().enumerate() {
+            let [etype, evalue] = [0, 1].map(|n| {
+                let Hlvalue::Variable(var) = &copiedexceptblock.borrow().inputargs[n] else {
+                    panic!("an exceptblock input is a Variable");
+                };
+                Hlvalue::Variable(var.copy())
+            });
+            let passon_vars = self.passon_vars(PassonCacheKey::Index(i));
+            let mut inputargs = vec![etype.clone(), evalue.clone()];
+            inputargs.extend(passon_vars.iter().cloned().map(Hlvalue::Variable));
+            let block = Block::shared(inputargs);
+            let (vtable, vtable_type) = llexitcase_vtable(link);
+            let cexitcase = Constant::with_concretetype(ConstValue::LLPtr(vtable), vtable_type);
+            let mut operations = Vec::new();
+            let res = excdata
+                .generate_exception_match(
+                    rtyper.clone(),
+                    &mut operations,
+                    etype.clone(),
+                    Hlvalue::Constant(cexitcase),
+                )
+                .expect("generate_exception_match");
+            {
+                let mut block = block.borrow_mut();
+                block.operations = operations;
+                block.exitswitch = Some(res);
+            }
+            let target = link.borrow().target.clone().expect("handler link target");
+            let linkargs = self.find_args_in_exceptional_case(
+                link,
+                &target,
+                &etype,
+                &evalue,
+                afterblock,
+                &passon_vars,
+            );
+            block.closeblock(vec![new_link(linkargs, &target, true)]);
+            if let Some(previous) = blocks.last() {
+                let args = previous.borrow().inputargs.clone();
+                let mut exits = vec![new_link(args, &block, false)];
+                exits.extend(previous.borrow().exits.iter().cloned());
+                previous.recloseblock(exits);
+            }
+            blocks.push(block);
+        }
+        {
+            let last = blocks.last().expect("a guarded block has a handler");
+            let mut last = last.borrow_mut();
+            last.exits.truncate(1);
+            last.operations.clear();
+            last.exitswitch = None;
+            let mut exit = last.exits[0].borrow_mut();
+            exit.exitcase = None;
+            exit.llexitcase = None;
+        }
+        let linkargs = copiedexceptblock.borrow().inputargs.clone();
+        copiedexceptblock.recloseblock(vec![
+            Link::new(linkargs, Some(blocks[0].clone()), None).into_ref(),
+        ]);
     }
 
     /// `rewire_exceptblock_no_guard(self, afterblock,
@@ -2059,6 +2301,7 @@ impl<'t> BaseInliner<'t> {
         translator: &'t TranslationContext,
         graph: GraphRef,
         inline_func: InlineFuncTarget,
+        lltype_to_classdef: Rc<LltypeToClassdef>,
         raise_analyzer: crate::translator::backendopt::canraise::RaiseAnalyzer<'t>,
         inline_guarded_calls: bool,
         inline_guarded_calls_no_matter_what: bool,
@@ -2081,6 +2324,7 @@ impl<'t> BaseInliner<'t> {
             translator,
             graph,
             InlinerKind::Inliner(inline_func),
+            lltype_to_classdef,
             raise_analyzer,
             inline_guarded_calls,
             inline_guarded_calls_no_matter_what,
@@ -2120,11 +2364,7 @@ impl<'t> BaseInliner<'t> {
 ///     return inliner.inline_all()
 /// ```
 ///
-/// `lltype_to_classdef` is unported (see
-/// [`BaseInliner::lltype_to_classdef`] docstring); the parameter is
-/// preserved as `()` for surface parity with the upstream signature
-/// and threaded through unchanged. Upstream's defaults
-/// `inline_guarded_calls=False` /
+/// Upstream's defaults `inline_guarded_calls=False` /
 /// `inline_guarded_calls_no_matter_what=False` are not separately
 /// configurable here — the wrapper covers only the public surface
 /// upstream's free function exposes.
@@ -2132,7 +2372,7 @@ pub fn inline_function<'t>(
     translator: &'t TranslationContext,
     inline_func: InlineFuncTarget,
     graph: GraphRef,
-    _lltype_to_classdef: (),
+    lltype_to_classdef: Rc<LltypeToClassdef>,
     raise_analyzer: RaiseAnalyzer<'t>,
     call_count_pred: Option<CallCountPred>,
     cleanup: bool,
@@ -2141,6 +2381,7 @@ pub fn inline_function<'t>(
         translator,
         graph,
         inline_func,
+        lltype_to_classdef,
         raise_analyzer,
         false,
         false,
@@ -2160,14 +2401,6 @@ pub fn inline_function<'t>(
 ///                       raise_analyzer=RaiseAnalyzer(translator))
 ///     return inliner.inline_all()
 /// ```
-///
-/// `lltype_to_classdef_mapping()` is consumed only by the unported
-/// `rewire_exceptblock_with_guard` / `generic_exception_matching`,
-/// which `inline_once` already gates with `CannotInline`. Pyre's
-/// thread-through is `()`; the wrapper is otherwise a faithful
-/// port — non-exception-guarded callsites inline as upstream does,
-/// and the guarded ones surface the same `CannotInline` shape until
-/// the guarded path lands.
 pub fn simple_inline_function(
     translator: &TranslationContext,
     inline_func: InlineFuncTarget,
@@ -2178,7 +2411,7 @@ pub fn simple_inline_function(
         translator,
         inline_func,
         graph,
-        (),
+        lltype_to_classdef_of(translator),
         raise_analyzer,
         None,
         true,
@@ -2477,11 +2710,9 @@ pub fn auto_inlining(
     // Upstream `:625-626 valid_weight = {}; try_again = {}`.
     let mut valid_weight: HashMap<usize, bool> = HashMap::new();
     let mut try_again: HashMap<usize, String> = HashMap::new();
-    // Upstream `:627 lltype_to_classdef =
-    // translator.rtyper.lltype_to_classdef_mapping()`. Threaded as
-    // `()` per `inline_function` signature; TODO:
-    // documented at `BaseInliner.lltype_to_classdef`.
-    let lltype_to_classdef: () = ();
+    // Upstream `lltype_to_classdef =
+    // translator.rtyper.lltype_to_classdef_mapping()`.
+    let lltype_to_classdef = lltype_to_classdef_of(translator);
     // Upstream `:629 count = 0`.
     let mut count: usize = 0;
 
@@ -2591,7 +2822,7 @@ pub fn auto_inlining(
                 translator,
                 InlineFuncTarget::Graph(top.graph.clone()),
                 parent_graph.clone(),
-                lltype_to_classdef,
+                lltype_to_classdef.clone(),
                 raise,
                 call_count_pred.clone(),
                 false, // upstream `:682 cleanup=False`
@@ -3183,6 +3414,7 @@ mod tests {
             translator,
             graph,
             kind,
+            lltype_to_classdef_of(translator),
             raise_analyzer,
             false,
             false,
@@ -3411,27 +3643,303 @@ mod tests {
         assert!(at.borrow().exits[0].borrow().exitcase.is_none());
     }
 
-    #[test]
-    fn inline_once_refuses_a_guarded_call_of_a_graph_that_raises() {
-        let x = Variable::named("x");
-        let start = Block::shared(vec![Hlvalue::Variable(x)]);
-        let callee = FunctionGraph::new("callee", start.clone());
-        start.closeblock(vec![
+    /// A translator whose standard exceptions have vtables. It refers to the
+    /// annotator weakly, so the caller keeps both.
+    fn exception_translator() -> (
+        Rc<crate::annotator::annrpython::RPythonAnnotator>,
+        Rc<TranslationContext>,
+    ) {
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        crate::annotator::exception::standard_exception_classdefs(&ann.bookkeeper)
+            .expect("standard exceptions");
+        crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
+        let translator = Rc::clone(&ann.translator);
+        translator.set_annotator(Rc::downgrade(&ann));
+        translator
+            .buildrtyper()
+            .finish_exceptiondata()
+            .expect("finish_exceptiondata");
+        (ann, translator)
+    }
+
+    fn signed(name: &str) -> Variable {
+        let var = Variable::named(name);
+        var.set_concretetype(Some(LowLevelType::Signed));
+        var
+    }
+
+    /// A graph that returns a Signed. As after `RPythonTyper.specialize`, the
+    /// inputs of its exceptblock are typed.
+    fn signed_graph(
+        translator: &TranslationContext,
+        name: &str,
+        start: &crate::flowspace::model::BlockRef,
+    ) -> GraphRef {
+        let graph = FunctionGraph::with_return_var(name, start.clone(), signed("result").into());
+        let excdata = translator.rtyper().unwrap().exceptiondata().unwrap();
+        for (input, concretetype) in graph.exceptblock.borrow().inputargs.iter().zip([
+            &excdata.lltype_of_exception_type,
+            &excdata.lltype_of_exception_value,
+        ]) {
+            let Hlvalue::Variable(input) = input else {
+                unreachable!("an exceptblock input is a Variable")
+            };
+            input.set_concretetype(Some(concretetype.clone()));
+        }
+        Rc::new(RefCell::new(graph))
+    }
+
+    /// The class and the instance that `raise name()` links to the exceptblock.
+    fn raised(translator: &TranslationContext, name: &str) -> Vec<Hlvalue> {
+        let rtyper = translator.rtyper().unwrap();
+        let ConstValue::HostObject(class) = ConstValue::builtin(name) else {
+            unreachable!("{name} is a class")
+        };
+        let etype = crate::translator::rtyper::rclass::get_type_repr(&rtyper)
+            .unwrap()
+            .convert_const(&ConstValue::HostObject(class.clone()))
+            .unwrap();
+        let evalue = rtyper
+            .exceptiondata()
+            .unwrap()
+            .get_standard_ll_exc_instance_by_class(&rtyper, &class)
+            .unwrap();
+        vec![Hlvalue::Constant(etype), Hlvalue::Constant(evalue)]
+    }
+
+    /// `if x == 0: raise ValueError; elif x == 1: raise KeyError;
+    /// elif x == 2: raise IndexError; return x`.
+    ///
+    /// The `ValueError` has a block of its own, as every `raise` of the flow
+    /// space. The other two leave from the second exit of a switch, which
+    /// `rewire_exceptblock_with_guard` does not look at.
+    fn raising_callee(translator: &TranslationContext) -> GraphRef {
+        let x = signed("x");
+        let start = Block::shared(vec![x.clone().into()]);
+        let graph = signed_graph(translator, "callee", &start);
+        let (returnblock, exceptblock) = {
+            let graph = graph.borrow();
+            (graph.returnblock.clone(), graph.exceptblock.clone())
+        };
+        let raise = Block::shared(vec![]);
+        raise.closeblock(vec![
             Link::new(
-                vec![
-                    Hlvalue::Constant(Constant::new(ConstValue::builtin("ValueError"))),
-                    Hlvalue::Constant(Constant::new(ConstValue::builtin("ValueError"))),
-                ],
-                Some(callee.exceptblock.clone()),
+                raised(translator, "ValueError"),
+                Some(exceptblock.clone()),
                 None,
             )
             .into_ref(),
         ]);
-        let (_, result) = inline_guarded_call_of(callee);
-        assert!(
-            matches!(&result, Err(e) if e.0.contains("rewire_exceptblock_with_guard")),
-            "{result:?}",
-        );
+        let mut block = start;
+        let mut x = x;
+        for case in 0..3 {
+            let equal = Variable::named("equal");
+            equal.set_concretetype(Some(LowLevelType::Bool));
+            block.borrow_mut().operations.push(SpaceOperation::new(
+                "int_eq",
+                vec![
+                    x.clone().into(),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::Int(case),
+                        LowLevelType::Signed,
+                    )),
+                ],
+                equal.clone().into(),
+            ));
+            block.borrow_mut().exitswitch = Some(equal.into());
+            let next_x = signed("x");
+            let next = if case == 2 {
+                returnblock.clone()
+            } else {
+                Block::shared(vec![next_x.clone().into()])
+            };
+            let (args, target) = match case {
+                0 => (vec![], &raise),
+                1 => (raised(translator, "KeyError"), &exceptblock),
+                _ => (raised(translator, "IndexError"), &exceptblock),
+            };
+            let exit = |args, target, value| {
+                let exitcase = Hlvalue::Constant(Constant::new(ConstValue::Bool(value)));
+                let mut link = Link::new(args, Some(target), Some(exitcase.clone()));
+                link.llexitcase = Some(exitcase);
+                link.into_ref()
+            };
+            block.closeblock(vec![
+                exit(vec![x.into()], next.clone(), false),
+                exit(args, target.clone(), true),
+            ]);
+            block = next;
+            x = next_x;
+        }
+        translator.graphs.borrow_mut().push(graph.clone());
+        graph
+    }
+
+    /// `try: callee(x) except <handlers[n]>: return x + 100 * (n + 1)`, and
+    /// `return x + 1000` when the call returns. The last of `handlers` may be
+    /// `Exception`, which raises the exception again.
+    fn guarded_host(
+        translator: &TranslationContext,
+        callee: &GraphRef,
+        handlers: &[&str],
+    ) -> GraphRef {
+        let x = signed("x");
+        let start = Block::shared(vec![x.clone().into()]);
+        let graph = signed_graph(translator, "host", &start);
+        let (returnblock, exceptblock) = {
+            let graph = graph.borrow();
+            (graph.returnblock.clone(), graph.exceptblock.clone())
+        };
+        let callee_ptr =
+            crate::translator::rtyper::lltypesystem::lltype::functionptr_for_graph_with_type(
+                callee,
+                crate::translator::rtyper::lltypesystem::lltype::FuncType {
+                    args: vec![LowLevelType::Signed],
+                    result: LowLevelType::Signed,
+                    _id: Default::default(),
+                },
+            );
+        let callee_ptr = Hlvalue::Constant(Constant::new(ConstValue::LLPtr(Box::new(callee_ptr))));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "direct_call",
+            vec![callee_ptr, x.clone().into()],
+            signed("r").into(),
+        ));
+        start.borrow_mut().exitswitch = Some(Hlvalue::Constant(Constant::new(ConstValue::Atom(
+            crate::flowspace::model::LAST_EXCEPTION.clone(),
+        ))));
+        let returning = |added: i64| {
+            let (x, sum) = (signed("x"), signed("sum"));
+            let block = Block::shared(vec![x.clone().into()]);
+            block.borrow_mut().operations.push(SpaceOperation::new(
+                "int_add",
+                vec![
+                    x.into(),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::Int(added),
+                        LowLevelType::Signed,
+                    )),
+                ],
+                sum.clone().into(),
+            ));
+            block.closeblock(vec![
+                Link::new(vec![sum.into()], Some(returnblock.clone()), None).into_ref(),
+            ]);
+            block
+        };
+        let mut exits =
+            vec![Link::new(vec![x.clone().into()], Some(returning(1000)), None).into_ref()];
+        for (n, name) in handlers.iter().enumerate() {
+            let exitcase = Hlvalue::Constant(Constant::new(ConstValue::builtin(name)));
+            let link = if *name == "Exception" {
+                let excdata = translator.rtyper().unwrap().exceptiondata().unwrap();
+                let etype = Variable::named("etype");
+                etype.set_concretetype(Some(excdata.lltype_of_exception_type.clone()));
+                let evalue = Variable::named("evalue");
+                evalue.set_concretetype(Some(excdata.lltype_of_exception_value.clone()));
+                let mut link = Link::new(
+                    vec![etype.clone().into(), evalue.clone().into()],
+                    Some(exceptblock.clone()),
+                    Some(exitcase),
+                );
+                link.last_exception = Some(etype.into());
+                link.last_exc_value = Some(evalue.into());
+                link
+            } else {
+                Link::new(
+                    vec![x.clone().into()],
+                    Some(returning(100 * (n as i64 + 1))),
+                    Some(exitcase),
+                )
+            };
+            let link = link.into_ref();
+            translator
+                .rtyper()
+                .unwrap()
+                ._convert_link(&start, &link)
+                .unwrap();
+            exits.push(link);
+        }
+        start.closeblock(exits);
+        graph
+    }
+
+    /// The `subclassrange_min` of a vtable, which identifies its class.
+    fn class_id(vtable: &crate::translator::rtyper::lltypesystem::lltype::_ptr) -> i64 {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+        match vtable.getattr("subclassrange_min") {
+            Ok(LowLevelValue::Signed(id)) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `host(x)`, or the [`class_id`] of the exception it raises.
+    fn eval_host(translator: &TranslationContext, host: &GraphRef, x: i64) -> Result<i64, i64> {
+        use crate::translator::rtyper::llinterp::{FrameError, LLInterpreter, LLValue};
+        let interp = Rc::new(LLInterpreter::new(
+            translator.rtyper().unwrap(),
+            false,
+            None,
+        ));
+        match interp.eval_graph(host.clone(), vec![Rc::new(x)], false) {
+            Ok(result) => Ok(*result.downcast::<i64>().expect("Signed")),
+            Err(FrameError::LLException {
+                etype: LLValue::Ptr(etype),
+                ..
+            }) => Err(class_id(&etype)),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    /// `test_inline.py test_inline_const_exceptions`: a guarded call of a
+    /// graph that raises reaches the same handler after it is inlined,
+    /// whether the class is found directly or by generic matching.
+    #[test]
+    fn a_guarded_call_of_a_raising_graph_is_inlined_with_its_handlers() {
+        for (handlers, expected) in [
+            (
+                &["ValueError", "KeyError", "Exception"][..],
+                [Ok(100), Ok(201), Err("IndexError"), Ok(1003)],
+            ),
+            (
+                &["LookupError", "Exception"],
+                [Err("ValueError"), Ok(101), Ok(102), Ok(1003)],
+            ),
+            // No `Exception` link: what is not caught still leaves the host.
+            (
+                &["KeyError"],
+                [Err("ValueError"), Ok(101), Err("IndexError"), Ok(1003)],
+            ),
+        ] {
+            let (_ann, translator) = exception_translator();
+            let callee = raising_callee(&translator);
+            let host = guarded_host(&translator, &callee, handlers);
+            let check = |when: &str| {
+                for (x, expected) in expected.iter().enumerate() {
+                    let expected = expected.map_err(|name| {
+                        let Hlvalue::Constant(class) = &raised(&translator, name)[0] else {
+                            unreachable!("a class is a constant")
+                        };
+                        let ConstValue::LLPtr(vtable) = &class.value else {
+                            unreachable!("a class is a vtable")
+                        };
+                        class_id(vtable)
+                    });
+                    assert_eq!(
+                        eval_host(&translator, &host, x as i64),
+                        expected,
+                        "{handlers:?} host({x}) {when} inlining"
+                    );
+                }
+            };
+            check("before");
+            let count =
+                simple_inline_function(&translator, InlineFuncTarget::Graph(callee), host.clone());
+            assert_eq!(count, Ok(1));
+            assert!(find_callsites(&host, CalleeMatcher::Any, &translator).is_empty());
+            crate::flowspace::model::checkgraph(&host.borrow());
+            check("after");
+        }
     }
 
     #[test]
@@ -3501,6 +4009,7 @@ mod tests {
             &translator,
             g.clone(),
             InlinerKind::Inliner(InlineFuncTarget::Graph(f.clone())),
+            lltype_to_classdef_of(&translator),
             raise,
             false,
             false,
@@ -3572,6 +4081,7 @@ mod tests {
             &translator,
             host,
             InlineFuncTarget::Graph(f.clone()),
+            lltype_to_classdef_of(&translator),
             raise,
             false,
             false,
@@ -3601,6 +4111,7 @@ mod tests {
             &translator,
             host,
             InlineFuncTarget::Graph(h.clone()),
+            lltype_to_classdef_of(&translator),
             raise,
             false,
             false,
@@ -3641,7 +4152,7 @@ mod tests {
             &translator,
             InlineFuncTarget::Graph(f.clone()),
             g.clone(),
-            (),
+            lltype_to_classdef_of(&translator),
             raise,
             None,
             true,

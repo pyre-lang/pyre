@@ -340,6 +340,9 @@ fn const_to_llvalue(c: &Constant) -> LLValue {
         // makes `int_is_true` false, so the llinterp takes the false
         // link and stores `hash = 0`.
         ConstValue::SpecTag(tag) if *tag == MALLOC_ZERO_FILLED_TAG_ID => LLValue::Int(0),
+        // `LLFrame.getval`: `if isinstance(val, ComputedIntSymbolic):
+        // val = val.compute_fn()`.
+        ConstValue::InheritanceId { value, .. } => LLValue::Int(*value),
         other => llvalue_from_constvalue(other),
     }
 }

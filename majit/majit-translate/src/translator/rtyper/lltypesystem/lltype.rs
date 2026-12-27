@@ -7462,7 +7462,7 @@ impl _ptr_obj {
             let Some(LowLevelType::Struct(parent_struct)) = parentable.parent_type() else {
                 break;
             };
-            let Some((first_name, _)) = parent_struct._first_struct() else {
+            let Some((first_name, _)) = parent_struct._first_struct_owned() else {
                 break;
             };
             if parentable.parent_index() != Some(ParentIndex::Field(first_name)) {
@@ -9122,6 +9122,28 @@ mod tests {
         )));
         let p = nullptr(T).unwrap();
         assert!(normalizeptr(&p, true).unwrap().is_none());
+    }
+
+    /// `InstanceRepr._setup_repr` types the `super` field of an instance with
+    /// a resolved `ForwardReference`; the walk to the largest containing
+    /// structure goes through it as through the struct itself.
+    #[test]
+    fn normalizeptr_walks_through_a_forward_reference_header() {
+        let nested = |name: &str, header: LowLevelType| {
+            LowLevelType::Struct(Box::new(Struct::gc(name, vec![("super".into(), header)])))
+        };
+        let base = LowLevelType::Struct(Box::new(Struct::gc(
+            "base",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let forward = ForwardReference::gc();
+        forward.r#become(nested("middle", base.clone())).unwrap();
+        let derived = nested("derived", LowLevelType::ForwardReference(Box::new(forward)));
+        let p = malloc(derived.clone(), None, MallocFlavor::Gc, true).unwrap();
+        let header = cast_pointer(&Ptr::from_container_type(base).unwrap(), &p).unwrap();
+        let normalized = normalizeptr(&header, true).unwrap().unwrap();
+        assert_eq!(normalized, p);
+        assert_eq!(normalized._TYPE, Ptr::from_container_type(derived).unwrap());
     }
 
     #[test]
