@@ -2735,6 +2735,19 @@ impl JitCodeBuilder {
         self.push_u16(descr_idx);
     }
 
+    /// Emit `raw_store_f/iifd` (`blackhole.py bhimpl_raw_store_f`): the
+    /// `raw_store_i` layout with `value_reg` in the float bank.
+    pub fn raw_store_f(&mut self, base_reg: u16, ea_reg: u16, value_reg: u16, descr_idx: u16) {
+        self.touch_reg(base_reg);
+        self.touch_reg(ea_reg);
+        self.touch_float_reg(value_reg);
+        self.write_insn("raw_store_f/iifd");
+        self.push_reg_u8(base_reg, "raw_store_f base");
+        self.push_reg_u8(ea_reg, "raw_store_f ea");
+        self.push_reg_u8(value_reg, "raw_store_f value");
+        self.push_u16(descr_idx);
+    }
+
     /// Add a GC-array descriptor for a raw-pointer-element array (one-word
     /// `*mut T` items) to the descrs pool; returns the descr index for
     /// `getarrayitem_gc_r`.  Models `[*mut T; N]` living inside a struct the

@@ -4678,9 +4678,8 @@ impl Backend for DynasmBackend {
         descr: &majit_jitcode::jitcode::BhDescr,
     ) -> i64 {
         // llmodel.py: ofs, size, sign = self.unpack_arraydescr_size(descr)
-        // ofs == 0 always for raw lengthless arrays (llmodel.py assert)
-        let size = descr.as_itemsize();
-        let sign = descr.is_item_signed();
+        let (base, size, sign) = descr.unpack_arraydescr_size();
+        assert_eq!(base, 0, "bh_raw_load_i requires a lengthless raw array");
         // llmodel.py: return self.read_int_at_mem(addr, offset, size, sign)
         self.read_int_at_mem(addr, offset, size, sign, descr.load_is_acquire())
     }
@@ -4694,8 +4693,8 @@ impl Backend for DynasmBackend {
         descr: &majit_jitcode::jitcode::BhDescr,
     ) {
         // llmodel.py: ofs, size, _ = self.unpack_arraydescr_size(descr)
-        // ofs == 0 always for raw lengthless arrays (llmodel.py assert)
-        let size = descr.as_itemsize();
+        let (base, size, _) = descr.unpack_arraydescr_size();
+        assert_eq!(base, 0, "bh_raw_store_i requires a lengthless raw array");
         // llmodel.py: self.write_int_at_mem(addr, offset, size, newvalue)
         self.write_int_at_mem(addr, offset, size, newvalue, false);
     }

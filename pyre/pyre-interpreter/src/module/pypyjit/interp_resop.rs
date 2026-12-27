@@ -347,7 +347,7 @@ fn install_new_and_seal(
     let defaults = param_names.len().saturating_sub(required);
     let roots = pyre_object::gc_roots::push_roots();
     let ty_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(ty);
+    let ty = roots.pin_root(ty);
     let dict = unsafe { w_type_get_dict_ptr(ty) } as PyObjectRef;
     let dict_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(dict);

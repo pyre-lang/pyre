@@ -43,6 +43,7 @@ const LEAK_SINK_ID: u64 = 10;
 const LEAK_ID: u64 = 11;
 const RETHROW_ID: u64 = 12;
 const FROM_FN_ID: u64 = 13;
+const FORMAL_ID: u64 = 14;
 
 fn carrier_spec() -> crate::ErrorCarrierSpec<'static> {
     crate::ErrorCarrierSpec {
@@ -777,6 +778,63 @@ fn fixture() -> Llbc {
         ),
     );
 
+    // `match r { Ok(v) => Ok(v), Err(e) => Err(e) }` over a formal.
+    let formal = fun(
+        FORMAL_ID,
+        "exception_sum_formal",
+        vec![carrier_result.clone()],
+        carrier_result.clone(),
+        unstructured(
+            1,
+            vec![
+                local(0, &carrier_result),
+                local(1, &carrier_result),
+                local(2, &isize),
+                local(3, &u),
+                local(4, &carrier),
+            ],
+            vec![
+                regular(
+                    vec![assign(
+                        place(2, &isize),
+                        json!({"Discriminant": place(1, &carrier_result)}),
+                    )],
+                    switch_int(place(2, &isize), &[(0, 1)], 2),
+                ),
+                ret_block(vec![
+                    assign(
+                        place(3, &u),
+                        use_copy(place(1, &carrier_result), &carrier_result, 0, 0, &u),
+                    ),
+                    assign(
+                        place(0, &carrier_result),
+                        aggregate_generic(
+                            RESULT_ID,
+                            0,
+                            &[u.clone(), carrier.clone()],
+                            vec![copy_of(place(3, &u))],
+                        ),
+                    ),
+                ]),
+                ret_block(vec![
+                    assign(
+                        place(4, &carrier),
+                        use_copy(place(1, &carrier_result), &carrier_result, 1, 0, &carrier),
+                    ),
+                    assign(
+                        place(0, &carrier_result),
+                        aggregate_generic(
+                            RESULT_ID,
+                            1,
+                            &[u.clone(), carrier.clone()],
+                            vec![copy_of(place(4, &carrier))],
+                        ),
+                    ),
+                ]),
+            ],
+        ),
+    );
+
     parse_llbc(
         vec![
             e_decl,
@@ -819,6 +877,7 @@ fn fixture() -> Llbc {
                 },
                 "body": "Opaque"
             }),
+            formal,
         ],
         vec![marker(
             0,
@@ -1940,4 +1999,41 @@ fn from_into_the_sum_uses_declaration_identity() {
             "{missing}: {err}"
         );
     }
+}
+
+/// `exceptiontransform.py` `create_exception_handling` changes what a graph
+/// returns, never its arguments. The caller hands over the `Result` it
+/// matched or rebuilt, so the formal keeps that type and the body reads the
+/// discriminant off it.
+#[test]
+fn a_result_formal_keeps_its_type_in_a_transformed_graph() {
+    let llbc = fixture();
+    let graph = lower_named(&llbc, "exception_sum_formal");
+    assert!(graph.exceptiontransformed);
+    let (ty, class_root) = graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Input { ty, class_root, .. } => Some((ty.clone(), class_root.clone())),
+            _ => None,
+        })
+        .expect("the formal has an Input");
+    let crate::model::ValueType::Ref(Some(root)) = &ty else {
+        panic!("the formal is the Result, not its payload: {ty:?}");
+    };
+    assert!(root.contains("Result<"), "{root}");
+    assert_eq!(class_root.as_ref(), Some(root));
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )),
+        "{}",
+        graph.dump()
+    );
 }

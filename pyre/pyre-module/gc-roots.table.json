@@ -448,24 +448,8 @@
       "live": [
         "at"
       ],
-      "line": 131,
+      "line": 132,
       "col": 26
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_ctypes/callbacks.rs",
-      "func": "pyre_module::module::_ctypes::callbacks::imp::write_result",
-      "func_key": "pyre_module::module::_ctypes::callbacks::imp::write_result",
-      "fn_ident": "write_result",
-      "impl_self": null,
-      "segment": "null_terminated_copy",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "value",
-        "w_thunk"
-      ],
-      "line": 337,
-      "col": 52
     },
     {
       "file": "pyre/pyre-module/src/module/_ctypes/cdata.rs",

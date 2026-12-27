@@ -71,8 +71,9 @@ mod imp {
                 .map(|i| pyre_object::gc_roots::shadow_stack_get(argtypes_slot + i))
                 .collect(),
         );
+        let types_slot = pyre_object::gc_roots::pin_roots(&[w_argtypes]);
         let w_restype = funcptr::restype_obj(current_obj()).unwrap_or(pyre_object::PY_NULL);
-        let types_slot = pyre_object::gc_roots::pin_roots(&[w_argtypes, w_restype]);
+        let _ = pyre_object::gc_roots::pin_root(w_restype);
         let restype = funcptr::ret_of(pyre_object::gc_roots::shadow_stack_get(types_slot + 1))
             .map_err(|_| invalid_callback_result_type())?;
         let ffi_res_type = ffi_type_for_ret(&restype)?;
@@ -327,14 +328,20 @@ mod imp {
     }
 
     fn write_result(
-        w_thunk: PyObjectRef,
+        mut w_thunk: PyObjectRef,
         mut value: PyObjectRef,
         result: *mut c_void,
     ) -> Result<(), pyre_interpreter::PyError> {
-        match pyre_object::with_roots!(value => funcptr::ret_of(thunk_ref(w_thunk).w_restype))? {
+        let ret = pyre_object::with_roots!(w_thunk, value => {
+            funcptr::ret_of(thunk_ref(w_thunk).w_restype)
+        });
+        match ret? {
             funcptr::Ret::Void => Ok(()),
             funcptr::Ret::Code(c) => {
-                let bytes = if let Some(w_string) = cdata::null_terminated_copy(&c, value) {
+                let copy = pyre_object::with_roots!(w_thunk, value => {
+                    cdata::null_terminated_copy(&c, value)
+                });
+                let bytes = if let Some(w_string) = copy {
                     thunk_ref(w_thunk).w_result = w_string;
                     pyre_object::gc_hook::try_gc_write_barrier_managed(w_thunk.cast());
                     cdata::encode_string_address(&c, w_string, false)?

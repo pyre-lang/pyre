@@ -294,8 +294,8 @@ const PYRE_ONLY: &[&str] = &[
     // (`c4363351bad`) bound `opimpl_new_array`, `opimpl_setarrayitem_gc_*`,
     // `opimpl_any_push`/`opimpl_any_pop`, `opimpl_gc_load_indexed_i` and
     // `opimpl_strgetitem` onto those bytes.
-    // Raw float store.
-    "raw_store_f/iifd",
+    // `raw_store_f/iifd` left when majit's tracer bound `_opimpl_raw_store`
+    // onto the float byte.
     // The six `{get,set}interiorfield_gc_{i,r,f}` keys left this list when
     // majit's tracer gained `pyjitpl.py` `_opimpl_getinteriorfield_gc_any` /
     // `opimpl_setinteriorfield_gc_{i,r,f}`.

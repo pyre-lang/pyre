@@ -1734,6 +1734,7 @@ two-phase-annotate-skipped	pyre_object::kwargsdict::kwargs_setitem_correct_indir
 two-phase-annotate-skipped	pyre_object::lltype::malloc_typed
 two-phase-annotate-skipped	pyre_object::mapdict::<Impl>::set_typ
 two-phase-annotate-skipped	pyre_object::module::w_module_new_managed
+two-phase-annotate-skipped	result::Result::map_err__spec____CSocketError_PyError_rsocket_os_error_____f7fdc5e5998c2ef4
 two-phase-annotate-skipped	shared_opcode::SharedOpcodeHandler::set_function_typeparams__spec_PyFrame_ad590f76bd97bf19__AccessDirect_None
 two-phase-annotate-skipped	shared_opcode::opcode_store_attr__spec_PyFrame_f994b4a4dbc39903__AccessDirect_None
 two-phase-annotate-skipped	shared_opcode::opcode_store_subscr__spec_PyFrame_896c36c159f8bf7c__AccessDirect_None
