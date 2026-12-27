@@ -218,10 +218,12 @@ mod imp {
         args: *const *const c_void,
         w_thunk: PyObjectRef,
     ) {
-        let _roots = pyre_object::gc_roots::push_roots();
+        let roots = pyre_object::gc_roots::push_roots();
         // The callable can drop the instance dict, the only referrer of the
         // `W_CallbackPtr` whose closure is running, so it stays pinned.
-        let w_thunk = pyre_object::gc_roots::pin_root(w_thunk);
+        let slot = roots.pin_roots(&[w_thunk]);
+        pyre_interpreter::module::thread::try_enter_thread();
+        let w_thunk = roots.get(slot);
         let flags = thunk_ref(w_thunk).flags;
         let use_errno = flags & funcptr::FUNCFLAG_USE_ERRNO != 0;
         let use_last_error = flags & funcptr::FUNCFLAG_USE_LASTERROR != 0;

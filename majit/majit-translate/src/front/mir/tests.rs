@@ -19643,7 +19643,6 @@ fn real_llbc_slice_len_slot_and_dyn_meta_slot_store_word_kinds() {
             "object_items_as_slice",
             "full_data",
             "remaining_data",
-            "thread_local_refs",
             "DYN_IMPL_ObjectSetStrategy_canonical_dyn",
             "w_set_items",
         ],

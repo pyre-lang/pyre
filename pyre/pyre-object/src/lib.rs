@@ -68,6 +68,7 @@ pub mod rint;
 pub mod rlist;
 pub mod rordereddict;
 pub mod rordereddict_entries;
+pub mod rshrinklist;
 pub mod rstring;
 pub mod rutf8;
 pub mod rweakkeydict;

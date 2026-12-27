@@ -537,6 +537,7 @@ fn invoke_callback(
             let roots = pyre_object::gc_roots::push_roots();
             let base = roots.base();
             let _ = roots.pin_root(w_callback);
+            pyre_interpreter::module::thread::try_enter_thread();
             // `ccallback.py W_ExternPython.invoke` `except Exception as e`:
             // the last-level attempt to recover.
             if let Err(mut e) = unsafe { do_invoke(roots.get(base), ll_res.cast::<u8>(), ll_args) }

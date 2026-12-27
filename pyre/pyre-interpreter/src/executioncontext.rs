@@ -745,9 +745,10 @@ pub struct ExecutionContext {
     /// Only the owning OS thread writes these fields.
     pub trace_all_generation: usize,
     pub profile_all_generation: usize,
-    /// `os_local.py:ExecutionContext._thread_local_objs`: weak references to
-    /// `_thread._local` objects which own a dictionary for this EC.
-    thread_local_refs: Vec<PyObjectRef>,
+    /// `os_local.py` `ExecutionContext._thread_local_objs`: null, or the weak
+    /// references to the `_thread._local` objects that own a dictionary for this
+    /// context.
+    thread_local_objs: *mut pyre_object::rshrinklist::WRefShrinkList,
     /// Cached access to process-owned `space.actionflag`.  Every EC points to
     /// the same flag, matching `baseobjspace.py:450`.
     pub actionflag: SpaceActionFlag,
@@ -967,9 +968,10 @@ pub unsafe fn executioncontext_custom_trace(
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).contextvar_context));
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).w_asyncgen_firstiter_fn));
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).w_asyncgen_finalizer_fn));
-        for wref in &mut (*ec).thread_local_refs {
-            visit_ec_obj(f, wref as *mut PyObjectRef);
-        }
+        visit_ec_obj(
+            f,
+            std::ptr::addr_of_mut!((*ec).thread_local_objs) as *mut PyObjectRef,
+        );
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).genentry_note_gen));
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).genentry_note_word));
         visit_ec_obj(f, std::ptr::addr_of_mut!((*ec).py_repr));
@@ -1121,7 +1123,7 @@ impl Clone for ExecutionContext {
             signals_enabled: self.signals_enabled,
             trace_all_generation: self.trace_all_generation,
             profile_all_generation: self.profile_all_generation,
-            thread_local_refs: self.thread_local_refs.clone(),
+            thread_local_objs: self.thread_local_objs,
             actionflag: self.actionflag,
             check_signal_action: self.check_signal_action,
             sys_exc_value: self.sys_exc_value,
@@ -1337,24 +1339,20 @@ impl ExecutionContext {
         self.genentry_note_word = value;
     }
 
-    pub fn thread_local_refs(&self) -> &[PyObjectRef] {
-        &self.thread_local_refs
+    pub fn thread_local_objs(&self) -> *mut pyre_object::rshrinklist::WRefShrinkList {
+        self.thread_local_objs
+    }
+
+    pub fn set_thread_local_objs(&mut self, objs: *mut pyre_object::rshrinklist::WRefShrinkList) {
+        pyre_object::gc_hook::try_gc_write_barrier(
+            self as *const Self as pyre_object::gc_hook::GCREF,
+        );
+        self.thread_local_objs = objs;
     }
 
     /// Reads only; pushes and pops go through `lazy_imports_push` / `lazy_imports_pop`, which take the write barrier.
     pub fn lazy_imports_resolving(&self) -> &RefCell<Vec<PyObjectRef>> {
         &self.lazy_imports_resolving
-    }
-
-    pub fn push_thread_local_ref(&mut self, wref: PyObjectRef) {
-        pyre_object::gc_hook::try_gc_write_barrier(
-            self as *const Self as pyre_object::gc_hook::GCREF,
-        );
-        self.thread_local_refs.push(wref);
-    }
-
-    pub fn take_thread_local_refs(&mut self) -> Vec<PyObjectRef> {
-        std::mem::take(&mut self.thread_local_refs)
     }
 
     pub fn repr_active_enter(&self, obj: PyObjectRef) -> bool {
@@ -1441,7 +1439,7 @@ impl ExecutionContext {
             signals_enabled: 0,
             trace_all_generation: 0,
             profile_all_generation: 0,
-            thread_local_refs: Vec::new(),
+            thread_local_objs: std::ptr::null_mut(),
             actionflag: SpaceActionFlag::new(),
             check_signal_action: None,
             sys_exc_value: pyre_object::PY_NULL,
@@ -1494,7 +1492,7 @@ impl ExecutionContext {
         ec.signals_enabled = 0;
         ec.trace_all_generation = 0;
         ec.profile_all_generation = 0;
-        ec.thread_local_refs.clear();
+        ec.thread_local_objs = std::ptr::null_mut();
         ec.actionflag = SpaceActionFlag::new();
         // `threadlocals.py` creates ExecutionContext(space): the worker
         // shares space.builtin through the process-wide space; the EC

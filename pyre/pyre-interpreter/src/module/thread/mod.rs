@@ -221,6 +221,16 @@ pub fn enter_external_callback_from_foreign_thread() -> majit_gc::gc_sync::Callb
     guard
 }
 
+/// `threadlocals.py OSThreadLocals.try_enter_thread`: give the calling thread an
+/// ExecutionContext if it has none. The caller holds the GIL.
+///
+/// The context stays until the thread finishes, so a later callback on the same
+/// thread finds the same one. `try_enter_thread` answers False on that path and
+/// the caller never calls `leave_thread`; hence no result here.
+pub fn try_enter_thread() {
+    crate::call::ensure_executioncontext();
+}
+
 thread_local! {
     /// Set once this thread owns a mutator registration, so the entry below
     /// stays a single thread-local read on every later entry.
@@ -631,6 +641,7 @@ thread_local! {
 pub extern "C" fn PyGILState_Ensure() -> i32 {
     let held = majit_gc::rgil::am_i_holding_the_gil();
     let guard = enter_external_callback_from_foreign_thread();
+    try_enter_thread();
     GIL_STATES.with(|states| states.borrow_mut().push(guard));
     // The caller may be inside a `Py_BEGIN_ALLOW_THREADS` block, or on a thread
     // that has never run pyre at all; either way its thread state is the
@@ -862,15 +873,22 @@ pub(crate) fn after_fork_child() {
         }
         contexts.retain(|thread_ident, _| *thread_ident == ident);
         if let Some(&ec) = contexts.get(&ident) {
-            for &wref in unsafe { (*(ec as *const crate::PyExecutionContext)).thread_local_refs() }
-            {
-                let local = unsafe {
-                    pyre_object::weakref::w_weakref_deref(
-                        wref as *const pyre_object::weakref::Weakref,
-                    )
-                };
-                if let Some(local) = W_Local::from_obj(local) {
-                    local.after_fork_reinit();
+            let tlobjs = unsafe { (*(ec as *const crate::PyExecutionContext)).thread_local_objs() };
+            if !tlobjs.is_null() {
+                unsafe {
+                    let n = pyre_object::rlist::ll_length(pyre_object::rshrinklist::items(tlobjs));
+                    for i in 0..n {
+                        let wref = pyre_object::rlist::ll_getitem_fast(
+                            pyre_object::rshrinklist::items(tlobjs),
+                            i,
+                        );
+                        let local = pyre_object::weakref::w_weakref_deref(
+                            wref as *const pyre_object::weakref::Weakref,
+                        );
+                        if let Some(local) = W_Local::from_obj(local) {
+                            local.after_fork_reinit();
+                        }
+                    }
                 }
             }
         }
@@ -1566,13 +1584,14 @@ impl W_ThreadHandle {
 
 mod local_class {
     use super::*;
+    use pyre_object::DictStrategyMethods;
 
     /// `pypy/module/thread/os_local.py Local`.
     ///
-    /// `dicts` is deliberately a Python dict, matching upstream's
-    /// `self.dicts = {}` and keeping every per-ExecutionContext dictionary on the
-    /// object's ordinary GC graph.  The integer key is pyre's stable identity for
-    /// the current OS-thread ExecutionContext.
+    /// `dicts` maps ExecutionContexts to the wrapped dict (`self.dicts = {}`),
+    /// stored as an `IdentityDictStorage`. An ExecutionContext does not move
+    /// and the table keeps it alive, so a context that starts later never has
+    /// the key of one that finished.
     ///
     /// `initargs` and `initkwargs` are `Local.__init__`'s `self.initargs`
     /// (os_local.py).  Upstream keeps one `Arguments`; pyre's call surface
@@ -1582,22 +1601,51 @@ mod local_class {
     // Modules/_threadmodule.c builds local_type_spec as immutable module heap.
     #[crate::pyre_class("_thread._local", cpython_heaptype, user_layout, weakrefable)]
     pub struct W_Local {
+        /// The erased `IdentityDictStorage` table. Declared as `PyObjectRef`
+        /// because that is the spelling `pyre_class` traces.
         dicts: PyObjectRef,
         initargs: PyObjectRef,
         initkwargs: PyObjectRef,
         last_dict: PyObjectRef,
-        last_ident: i64,
-        /// Guards `dicts` and the `last_dict`/`last_ident` pair.  Upstream
+        /// The `ExecutionContext` that `last_dict` belongs to, or null. Traced
+        /// like `dicts`.
+        last_ec: PyObjectRef,
+        /// Guards `dicts` and the `last_dict`/`last_ec` pair.  Upstream
         /// keeps both unsynchronized — `os_local.py:36` "cache the last seen
         /// dict, works because we are protected by the GIL" — which
         /// free-threaded pyre cannot rely on.
         state_lock: Mutex<()>,
     }
 
+    /// `self.dicts` as its table.
+    unsafe fn dicts_table<'a>(
+        dicts: PyObjectRef,
+    ) -> &'a mut pyre_object::identitydict::IdentityDictStorage {
+        unsafe { &mut *(dicts as *mut pyre_object::identitydict::IdentityDictStorage) }
+    }
+
+    fn ec_key(ec: *const crate::PyExecutionContext) -> pyre_object::identitydict::IdentityKey {
+        pyre_object::identitydict::IdentityKey(ec as PyObjectRef)
+    }
+
+    /// `self.dicts[ec] = w_dict`. `false` with MemoryError pending is a refused
+    /// allocation. Can collect; the caller roots `dicts` and `w_dict`.
+    fn dicts_setitem(
+        dicts: PyObjectRef,
+        ec: *const crate::PyExecutionContext,
+        w_dict: PyObjectRef,
+    ) -> bool {
+        unsafe { dicts_table(dicts) }.insert(ec_key(ec), w_dict);
+        !pyre_object::gc_hook::gc_alloc_failed_pending()
+    }
+
     impl W_Local {
         /// `os_local.py create_new_dict` (`@jit.dont_look_inside`).
         #[majit_macros::dont_look_inside]
-        fn create_new_dict(&self, ident: i64) -> Result<PyObjectRef, crate::PyError> {
+        fn create_new_dict(
+            &self,
+            ec: *mut crate::PyExecutionContext,
+        ) -> Result<PyObjectRef, crate::PyError> {
             let this = self as *const Self as *mut Self;
             let obj = this as PyObjectRef;
             // Live `self` is on the root stack before `newdict`
@@ -1607,15 +1655,18 @@ mod local_class {
             let obj_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(obj);
             // create a new dict for this thread
-            let w_dict = pyre_object::w_dict_new();
+            let w_dict = pyre_object::w_dict_new_instance();
             let w_dict = pyre_object::gc_roots::pin_root(w_dict);
             let dict_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             // Published before the initializer runs: the `__init__` about to be
             // entered reaches `getdict` again, and finding this entry is what
             // stops it recursing back into `create_new_dict` (os_local.py).
-            {
+            let stored = {
                 let _guard = self.state_lock.lock();
-                unsafe { pyre_object::w_dict_setitem(self.dicts, ident, w_dict) };
+                dicts_setitem(self.dicts, ec, w_dict)
+            };
+            if !stored {
+                return Err(crate::runtime_ops::fetch_memory_error());
             }
             // call __init__ — `space.call_obj_args(w_init, self, self.initargs)`.
             // The argument pointers are copied out of the tuple only after the
@@ -1641,47 +1692,44 @@ mod local_class {
             if let Err(mut err) = result {
                 let error_slot = err.pin(&roots);
                 // failed, forget w_dict and propagate the exception
-                let key = w_int_new(ident);
                 let _guard = self.state_lock.lock();
-                unsafe { pyre_object::w_dict_delitem(self.dicts, key) };
-                // The initializer reached `current_dict` before it raised —
-                // assigning an instance attribute is what publishes the dict —
-                // so this thread's cache now names the entry just removed.
-                // Leaving it makes the next access return a half-initialized
-                // dict instead of rerunning `__init__`; `thread_is_stopping`
-                // drops the same pair alongside the same removal.
+                unsafe { dicts_table(self.dicts) }.remove(&ec_key(ec));
+                // [3.15-spec] the next access runs `__init__` again ↔ PyPy
+                // `create_new_dict` deletes only `self.dicts[ec]`, so `last_dict`
+                // still answers with the half-initialized dict; evidence: v3.15.0
+                // free-threaded build, an `__init__` that stores an attribute and
+                // raises in a new thread runs again on the next access in that
+                // thread (pypy3 returns the stored attribute). Test:
+                // `thread_local_failed_init_runs_again.py`.
                 unsafe {
-                    if (*this).last_ident == ident {
-                        (*this).last_ident = 0;
+                    if (*this).last_ec == ec as PyObjectRef {
+                        (*this).last_ec = PY_NULL;
                         (*this).last_dict = PY_NULL;
                     }
                 }
                 err.reload(&roots, error_slot);
                 return Err(err);
             }
-            // ready.  `register_local_in_current_ec` allocates a weakref, so
+            // ready.  `register_local_in_ec` allocates a weakref, so
             // the dict stays rooted across it and is reloaded afterwards: it is
             // still reachable through `self.dicts`, and a moving collection
             // would relocate it there while this frame's copy kept the pre-move
             // address for `current_dict` to cache and return.
-            register_local_in_current_ec(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+            register_local_in_ec(pyre_object::gc_roots::shadow_stack_get(obj_slot), ec)?;
             let w_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
             drop(roots);
             Ok(w_dict)
         }
 
-        /// The call itself of `os_local.py:57 space.call_obj_args(w_init, self,
-        /// self.initargs)`.  `args` is the instance followed by the stored
-        /// positional arguments; the stored keywords are bound by name.
+        /// The call itself of `os_local.py create_new_dict`'s
+        /// `space.call_obj_args(w_init, self, self.initargs)`.  `args` is the
+        /// instance followed by the stored positional arguments; the stored
+        /// keywords are bound by name.
         ///
         /// Upstream passes a single `Arguments` to `space.call_args`, which
-        /// binds keywords whatever the caller is.  Pyre splits that surface:
-        /// `call::call_with_kwargs` binds keywords but needs the running frame,
-        /// while the frame-less `call_function_impl_result` is positional only.
-        /// Reaching the frame through the execution context is the same
-        /// resolution `call::call_metaclass_with_kwargs` uses, down to falling
-        /// back to the positional call when there is no frame — a receiver only
-        /// reaches here from Python code, which always has one.
+        /// binds keywords whether or not a Python frame is active. Keywords
+        /// go through `call_with_kwargs_in_ctx` so a callback that has an
+        /// ExecutionContext but no frame still binds them.
         fn call_init(
             &self,
             w_init: PyObjectRef,
@@ -1690,26 +1738,27 @@ mod local_class {
             let kwds = crate::builtins::builtin_kwarg_entries(
                 (!self.initkwargs.is_null()).then_some(self.initkwargs),
             );
-            let frame = {
-                let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
-                if ec.is_null() {
-                    std::ptr::null_mut()
-                } else {
-                    unsafe { (*ec).gettopframe_raw() }
-                }
-            };
-            if kwds.is_empty() || frame.is_null() {
+            if kwds.is_empty() {
                 return crate::call::call_function_impl_result(w_init, args);
             }
-            crate::call::call_with_kwargs(unsafe { &mut *frame }, w_init, args, &kwds)
+            crate::call::call_with_kwargs_in_ctx(
+                crate::call::getexecutioncontext(),
+                w_init,
+                args,
+                &kwds,
+            )
         }
 
         /// `os_local.py getdict`.
         pub(super) fn current_dict(&self) -> Result<PyObjectRef, crate::PyError> {
-            let ident = current_ident();
+            // `local_init` was refused its table.
+            if self.dicts.is_null() {
+                return Err(crate::PyError::memory_error(""));
+            }
+            let ec = crate::call::ensure_executioncontext() as *mut crate::PyExecutionContext;
             {
                 let _guard = self.state_lock.lock();
-                if self.last_ident == ident && !self.last_dict.is_null() {
+                if self.last_ec == ec as PyObjectRef {
                     return Ok(self.last_dict);
                 }
             }
@@ -1720,30 +1769,29 @@ mod local_class {
             // `__init__` and reenters this method.
             let existing = {
                 let _guard = self.state_lock.lock();
-                unsafe { pyre_object::w_dict_getitem(self.dicts, ident) }
+                unsafe { dicts_table(self.dicts) }.get_value(&ec_key(ec))
             };
             let w_dict = match existing {
                 Some(w_dict) => w_dict,
-                None => self.create_new_dict(ident)?,
+                None => self.create_new_dict(ec)?,
             };
             let this = self as *const Self as *mut Self;
             let _guard = self.state_lock.lock();
             unsafe {
-                (*this).last_ident = ident;
+                (*this).last_ec = ec as PyObjectRef;
                 (*this).last_dict = w_dict;
             }
             pyre_object::gc_hook::try_gc_write_barrier(this as pyre_object::gc_hook::GCREF);
             Ok(w_dict)
         }
 
-        pub(super) fn thread_is_stopping(&self, ident: i64) {
+        pub(super) fn thread_is_stopping(&self, ec: *const crate::PyExecutionContext) {
             let _guard = self.state_lock.lock();
             let this = self as *const Self as *mut Self;
-            let key = w_int_new(ident);
             unsafe {
-                pyre_object::w_dict_delitem(self.dicts, key);
-                if (*this).last_ident == ident {
-                    (*this).last_ident = 0;
+                dicts_table(self.dicts).remove(&ec_key(ec));
+                if (*this).last_ec == ec as PyObjectRef {
+                    (*this).last_ec = PY_NULL;
                     (*this).last_dict = PY_NULL;
                 }
             }
@@ -1756,7 +1804,81 @@ mod local_class {
                 std::ptr::write(&mut (*this).state_lock, parking_lot::const_mutex(()));
             }
         }
+    }
 
+    /// `os_local.py` `Local.__init__` (`@jit.dont_look_inside`). `obj` is the fresh
+    /// instance with null fields; the caller roots it. An instance does not move.
+    ///
+    /// A free function: `#[dont_look_inside]` names the trampoline with a bare
+    /// ident, which is not in scope for an associated function without `&self`.
+    #[majit_macros::dont_look_inside]
+    fn local_init(
+        obj: PyObjectRef,
+        extra_pos: &[PyObjectRef],
+        kwargs: Option<PyObjectRef>,
+    ) -> Result<(), crate::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(obj);
+        let n_extra = extra_pos.len();
+        let extra_base = pyre_object::gc_roots::pin_roots(extra_pos);
+        let initkwargs_slot = kwargs.map(|dict| {
+            let slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(dict);
+            slot
+        });
+        // os_local.py `Local.__init__` installs the first dictionary
+        // before app-level __init__ is entered, preventing recursive
+        // initialization.
+        // Pinned BEFORE the tuple is built: `w_tuple_new` allocates, and
+        // while it roots the elements it is given, `obj` and the keyword
+        // mapping are raw locals of this frame that a moving collection
+        // cannot update.  Pinning them afterwards would record evacuated
+        // addresses, so both are read back from their slots below.
+        let dicts = pyre_object::identitydict::IdentityDictStrategy::cached().get_empty_storage()
+            as PyObjectRef;
+        if dicts.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        let this = obj as *mut W_Local;
+        unsafe {
+            (*this).dicts = dicts;
+        }
+        pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+        let extra_now: Vec<PyObjectRef> = (0..n_extra)
+            .map(|i| pyre_object::gc_roots::shadow_stack_get(extra_base + i))
+            .collect();
+        let initargs = w_tuple_new(extra_now);
+        let initargs_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(initargs);
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let w_dict = pyre_object::w_dict_new_instance();
+        let _ = pyre_object::gc_roots::pin_root(w_dict);
+        let ec = crate::call::ensure_executioncontext() as *mut crate::PyExecutionContext;
+        let this = pyre_object::gc_roots::shadow_stack_get(obj_slot) as *mut W_Local;
+        if !dicts_setitem(
+            unsafe { (*this).dicts },
+            ec,
+            pyre_object::gc_roots::shadow_stack_get(dict_slot),
+        ) {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        unsafe {
+            (*this).initargs = pyre_object::gc_roots::shadow_stack_get(initargs_slot);
+            (*this).initkwargs = initkwargs_slot
+                .map(pyre_object::gc_roots::shadow_stack_get)
+                .unwrap_or(PY_NULL);
+            (*this).last_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
+            (*this).last_ec = ec as PyObjectRef;
+        }
+        pyre_object::gc_hook::try_gc_write_barrier(this as pyre_object::gc_hook::GCREF);
+        register_local_in_ec(pyre_object::gc_roots::shadow_stack_get(obj_slot), ec)?;
+        drop(roots);
+        Ok(())
+    }
+
+    impl W_Local {
         /// `os_local.py descr_local__new__`. Wrap is the positional slice;
         /// keywords stay on `Arguments` for [`local_descr_new_args`].
         fn descr_new(
@@ -1794,64 +1916,35 @@ mod local_class {
                     ));
                 }
             }
-            // os_local.py `Local.__init__` installs the first dictionary
-            // before app-level __init__ is entered, preventing recursive
-            // initialization.
-            // Pinned BEFORE the tuple is built: `w_tuple_new` allocates, and
-            // while it roots the elements it is given, `cls` and the keyword
-            // mapping are raw locals of this frame that a moving collection
-            // cannot update.  Pinning them afterwards would record evacuated
-            // addresses, so both are read back from their slots below.
-            let extra_now: Vec<PyObjectRef> = (0..n_extra)
-                .map(|i| pyre_object::gc_roots::shadow_stack_get(extra_base + i))
-                .collect();
-            let initargs = w_tuple_new(extra_now);
-            let initargs_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(initargs);
-            let dicts_slot = pyre_object::gc_roots::shadow_stack_len();
-            let dicts = pyre_object::w_dict_new();
-            let _ = pyre_object::gc_roots::pin_root(dicts);
-            let dict_slot = pyre_object::gc_roots::shadow_stack_len();
-            let w_dict = pyre_object::w_dict_new();
-            let _ = pyre_object::gc_roots::pin_root(w_dict);
-            let ident = current_ident();
-            unsafe {
-                pyre_object::w_dict_setitem(
-                    pyre_object::gc_roots::shadow_stack_get(dicts_slot),
-                    ident,
-                    pyre_object::gc_roots::shadow_stack_get(dict_slot),
-                )
-            };
-            // The object slots are filled after the allocation, from the
-            // shadow stack, so a collection triggered by `allocate_stable`
-            // cannot leave the fresh instance holding pre-move addresses.
-            let obj = Self::allocate_instance(
-                Self {
+            let obj = W_Local::allocate_instance(
+                W_Local {
                     ob: PyObject::default(),
                     dicts: PY_NULL,
                     initargs: PY_NULL,
                     initkwargs: PY_NULL,
                     last_dict: PY_NULL,
-                    last_ident: ident,
+                    last_ec: PY_NULL,
                     state_lock: parking_lot::const_mutex(()),
                     lifeline: PY_NULL,
                 },
                 pyre_object::gc_roots::shadow_stack_get(cls_slot),
             );
-            unsafe {
-                let this = obj as *mut Self;
-                (*obj).w_class = pyre_object::gc_roots::shadow_stack_get(cls_slot);
-                (*this).dicts = pyre_object::gc_roots::shadow_stack_get(dicts_slot);
-                (*this).initargs = pyre_object::gc_roots::shadow_stack_get(initargs_slot);
-                (*this).initkwargs = initkwargs_slot
-                    .map(pyre_object::gc_roots::shadow_stack_get)
-                    .unwrap_or(PY_NULL);
-                (*this).last_dict = pyre_object::gc_roots::shadow_stack_get(dict_slot);
+            if obj.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
             }
-            pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+            unsafe {
+                (*obj).w_class = pyre_object::gc_roots::shadow_stack_get(cls_slot);
+            }
             let obj_slot = pyre_object::gc_roots::shadow_stack_len();
             let obj = pyre_object::gc_roots::pin_root(obj);
-            register_local_in_current_ec(obj);
+            let extra_now: Vec<PyObjectRef> = (0..n_extra)
+                .map(|i| pyre_object::gc_roots::shadow_stack_get(extra_base + i))
+                .collect();
+            local_init(
+                obj,
+                &extra_now,
+                initkwargs_slot.map(pyre_object::gc_roots::shadow_stack_get),
+            )?;
             let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             drop(roots);
             Ok(obj)
@@ -1966,28 +2059,60 @@ pub(crate) fn is_local(obj: PyObjectRef) -> bool {
     W_Local::from_obj(obj).is_some()
 }
 
-/// `os_local.py:Local._register_in_ec`.
-fn register_local_in_current_ec(local: PyObjectRef) {
-    let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
-    if ec.is_null() {
-        return;
+/// `os_local.py Local._register_in_ec`.
+fn register_local_in_ec(
+    local: PyObjectRef,
+    ec: *mut crate::PyExecutionContext,
+) -> Result<(), crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let local_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(local);
+    unsafe {
+        if (*ec).thread_local_objs().is_null() {
+            let objs = pyre_object::rshrinklist::new();
+            if objs.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            (*ec).set_thread_local_objs(objs);
+        }
+        let wref = pyre_object::weakref::w_weakref_new(pyre_object::gc_roots::shadow_stack_get(
+            local_slot,
+        )) as PyObjectRef;
+        if wref.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        if !pyre_object::rshrinklist::append((*ec).thread_local_objs(), wref) {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
     }
-    let root = pyre_object::gc_roots::push_roots();
-    let local = pyre_object::gc_roots::pin_root(local);
-    let wref = unsafe { pyre_object::weakref::w_weakref_new(local) as PyObjectRef };
-    unsafe { (*ec).push_thread_local_ref(wref) };
-    drop(root);
+    drop(roots);
+    Ok(())
 }
 
-/// `os_local.py:thread_is_stopping`.
+/// `os_local.py thread_is_stopping`.
 fn thread_is_stopping(ec: &mut crate::PyExecutionContext) {
-    let ident = current_ident();
-    for wref in ec.take_thread_local_refs() {
+    let tlobjs = ec.thread_local_objs();
+    if tlobjs.is_null() {
+        return;
+    }
+    ec.set_thread_local_objs(std::ptr::null_mut());
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[tlobjs as PyObjectRef]);
+    let n = unsafe {
+        pyre_object::rlist::ll_length(pyre_object::rshrinklist::items(
+            roots.get(slot) as *mut pyre_object::rshrinklist::WRefShrinkList
+        ))
+    };
+    for i in 0..n {
+        let wref = unsafe {
+            let tlobjs = roots.get(slot) as *mut pyre_object::rshrinklist::WRefShrinkList;
+            pyre_object::rlist::ll_getitem_fast(pyre_object::rshrinklist::items(tlobjs), i)
+        };
         let local = unsafe {
             pyre_object::weakref::w_weakref_deref(wref as *const pyre_object::weakref::Weakref)
         };
         if let Some(local) = W_Local::from_obj(local) {
-            local.thread_is_stopping(ident);
+            local.thread_is_stopping(ec as *const crate::PyExecutionContext);
         }
     }
 }
@@ -3200,6 +3325,20 @@ mod fallback_ec_registry_tests {
             "fallback Drop must not unregister the real EC that replaced it"
         );
         EXECUTION_CONTEXTS.lock().shift_remove(&ident);
+    }
+
+    #[test]
+    fn try_enter_thread_keeps_one_context_per_thread() {
+        std::thread::spawn(|| {
+            try_enter_thread();
+            let first = crate::call::getexecutioncontext();
+            try_enter_thread();
+            let second = crate::call::getexecutioncontext();
+            assert!(!first.is_null());
+            assert_eq!(first, second);
+        })
+        .join()
+        .unwrap();
     }
 }
 

@@ -5820,6 +5820,17 @@ fn build_gc() -> Box<MiniMarkGC> {
     pyre_object::rlist::RLIST_GC_TYPE_ID_CELL.set(rlist_tid);
     let _ = pyre_jit_trace::descr::rlist_size_descr();
 
+    let wref_shrink_list_tid = gc.get_type_id(
+        GcTypeKey::of(&pyre_object::rshrinklist::WREF_SHRINK_LIST_GC_TYPE_ID_CELL),
+        || {
+            TypeInfo::with_gc_ptrs(
+                pyre_object::rshrinklist::WREF_SHRINK_LIST_SIZE,
+                vec![pyre_object::rshrinklist::WREF_SHRINK_LIST_LIST_OFFSET],
+            )
+        },
+    );
+    pyre_object::rshrinklist::WREF_SHRINK_LIST_GC_TYPE_ID_CELL.set(wref_shrink_list_tid);
+
     // gateway.py interp2app is an internal prebuilt W_Root, not an
     // app-level builtin type. Trace its Code reference like the hidden
     // WeakrefLifeline above.

@@ -3065,7 +3065,7 @@ pub fn eval_loop_plain(frame: &mut PyFrame) -> PyResult {
 /// collecting call (`shadowstack.py` `pop_roots`), matching `eval_loop_jit`.
 /// A JIT nursery frame is resumed through `eval_loop_jit`.
 pub fn eval_loop(
-    frame: &mut PyFrame,
+    mut frame: &mut PyFrame,
     ec: *mut crate::PyExecutionContext,
     relink: bool,
 ) -> PyResult {
@@ -3092,7 +3092,11 @@ pub fn eval_loop(
         majit_ir::eval_breaker_word::set_gc_interp();
         // The periodic poll rides the action ticker. Without
         // `has_bytecode_counter` the ticker never wraps (`decrement_ticker`).
+        // With the GIL disabled this takes the action lock. Waiting for it is
+        // a safepoint, so another thread's collection can move the frame.
+        let entry_anchor = FrameAnchor::new(frame);
         crate::executioncontext::enable_gc_bytecode_counter();
+        frame = unsafe { &mut *entry_anchor.live() };
     }
     // A force/resume continues a frame whose `enter` already ran
     // (`blackhole.py` `_resume_mainloop`, `resume.py` `force_from_resumedata`).

@@ -208,6 +208,31 @@ pub unsafe fn ll_pop_default(l: *mut RList) -> PyObjectRef {
     res
 }
 
+/// `@jit.look_inside_iff(lambda l, start: jit.isconstant(start) and
+/// jit.isvirtual(l))`.
+fn ll_listdelslice_startonly_iff(l: *mut RList, start: usize) -> bool {
+    majit_rlib::jit::isconstant(&start) && majit_rlib::jit::isvirtual(unsafe { &*l })
+}
+
+/// `ll_listdelslice_startonly`: `del l[start:]`. A refused allocation leaves
+/// MemoryError pending with the length already set. Can collect; the caller roots `l`.
+///
+/// # Safety
+/// `l` is a live list and `start <= ll_length(l)`.
+#[majit_macros::oopspec("list.delslice_startonly(l, start)")]
+#[majit_macros::look_inside_iff(ll_listdelslice_startonly_iff)]
+pub unsafe fn ll_listdelslice_startonly(l: *mut RList, start: usize) {
+    debug_assert!(start <= ll_length(l), "del l[start:] with start > len(l)");
+    // `ll_null_item` for an object list is `None`. Walk with a signed index
+    // so an empty list does not underflow.
+    let mut j = ll_length(l) as i64 - 1;
+    while j >= start as i64 {
+        ll_setitem_fast(l, j as usize, PY_NULL);
+        j -= 1;
+    }
+    ll_list_resize_le(l, start as i64);
+}
+
 /// `ll_copy`. Null with MemoryError pending is a refused allocation. Can
 /// collect; the caller roots `l`.
 ///
@@ -313,6 +338,22 @@ mod tests {
                 [word(9), word(1), word(2), word(3), word(4)]
             );
             assert_eq!(ll_length(ll_copy(ll_newemptylist())), 0);
+        }
+    }
+
+    #[test]
+    fn listdelslice_startonly_clears_the_tail_and_shrinks() {
+        unsafe {
+            let l = ll_newemptylist();
+            for i in 0..17 {
+                assert!(ll_append(l, word(i)));
+            }
+            ll_listdelslice_startonly(l, 3);
+            assert_eq!(ll_length(l), 3);
+            assert_eq!(ll_getitem_fast(l, 0), word(0));
+            assert_eq!(ll_getitem_fast(l, 1), word(1));
+            assert_eq!(ll_getitem_fast(l, 2), word(2));
+            assert_eq!(items_block_capacity((*l).items), 3);
         }
     }
 }

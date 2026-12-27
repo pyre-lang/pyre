@@ -1419,6 +1419,8 @@ pub fn getexecutioncontext() -> *const crate::PyExecutionContext {
 /// threadlocals slot is empty, `enter_thread` / `createexecutioncontext`
 /// installs one. Used by `repr_enter` so a missing EC is not treated
 /// as "already in repr" and is not a silent first-enter without a set.
+/// `module::thread::try_enter_thread` uses it for a callback on a thread
+/// that foreign code created.
 /// `dont_look_inside`: the fallback `RefCell` lives in a thread-local,
 /// and that `.with` has no extractable graph.
 #[majit_macros::dont_look_inside]
