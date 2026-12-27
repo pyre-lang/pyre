@@ -14276,6 +14276,17 @@ mod tests {
     }
 
     #[test]
+    fn dyn_impl_key_matches_whole_path_segments_only() {
+        assert!(dyn_impl_key_matches("a::b::Ty", "a::b::Ty"));
+        assert!(dyn_impl_key_matches("b::Ty", "a::b::Ty"));
+        assert!(dyn_impl_key_matches("a::b::Ty", "b::Ty"));
+        assert!(!dyn_impl_key_matches("a::b::MyTy", "Ty"));
+        assert!(!dyn_impl_key_matches("Ty", "a::b::MyTy"));
+        assert!(!dyn_impl_key_matches("", "a::b::Ty"));
+        assert!(!dyn_impl_key_matches("a::c::Ty", "b::Ty"));
+    }
+
+    #[test]
     fn dyn_impl_vtables_are_nonnull_and_named_by_impl() {
         let tables = dyn_impl_vtables();
         assert!(
