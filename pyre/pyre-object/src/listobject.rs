@@ -8973,7 +8973,7 @@ unsafe fn w_list_setslice_inner(
                     if obj == w_other {
                         let mut values = list.bytes_items.to_vec();
                         let donated = values.clone();
-                        values.splice(s..e, donated.into_iter());
+                        values.splice(s..e, donated);
                         let fresh = BytesArray::from_vec(values);
                         if crate::gc_hook::gc_alloc_failed_pending() {
                             return Err("MemoryError");
