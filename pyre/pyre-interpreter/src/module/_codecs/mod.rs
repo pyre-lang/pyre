@@ -2123,6 +2123,7 @@ crate::py_module! {
         fn readbuffer_encode(
             data: PyObjectRef,
             #[default(w_none())] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
             let mut errors = errors;
             // `Py_buffer(accept={str, buffer})`: a str contributes its own
@@ -2141,78 +2142,89 @@ crate::py_module! {
                 .finish())
         }
         fn ascii_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "ascii_encode", "ascii")
+            encode_with_name(str, errors, "ascii_encode", "ascii")
         }
         fn ascii_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] _final: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            decode_with_name(obj, errors, "ascii_decode", "ascii")
+            decode_with_name(data, errors, "ascii_decode", "ascii")
         }
         fn latin_1_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "latin_1_encode", "latin-1")
+            encode_with_name(str, errors, "latin_1_encode", "latin-1")
         }
         fn latin_1_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] _final: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            decode_with_name(obj, errors, "latin_1_decode", "latin-1")
+            decode_with_name(data, errors, "latin_1_decode", "latin-1")
         }
         fn utf_8_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_8_encode", "utf-8")
+            encode_with_name(str, errors, "utf_8_encode", "utf-8")
         }
         fn utf_8_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            utf8_decode_impl(obj, errors, final_)
+            utf8_decode_impl(data, errors, final_)
         }
         fn utf_16_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_16_encode", "utf-16")
+            encode_with_name(str, errors, "utf_16_encode", "utf-16")
         }
         fn utf_16_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            utf16_32_decode_impl(obj, errors, final_, false, None, "utf16", "utf_16_decode")
+            utf16_32_decode_impl(data, errors, final_, false, None, "utf16", "utf_16_decode")
         }
         fn utf_16_ex_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(0i64)] byteorder: i64,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            utf16_32_ex_decode_impl(obj, errors, byteorder, final_, false, "utf_16_ex_decode")
+            utf16_32_ex_decode_impl(data, errors, byteorder, final_, false, "utf_16_ex_decode")
         }
         fn utf_16_be_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_16_be_encode", "utf-16-be")
+            encode_with_name(str, errors, "utf_16_be_encode", "utf-16-be")
         }
         fn utf_16_be_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
             utf16_32_decode_impl(
-                obj,
+                data,
                 errors,
                 final_,
                 false,
@@ -2222,18 +2234,20 @@ crate::py_module! {
             )
         }
         fn utf_16_le_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_16_le_encode", "utf-16-le")
+            encode_with_name(str, errors, "utf_16_le_encode", "utf-16-le")
         }
         fn utf_16_le_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
             utf16_32_decode_impl(
-                obj,
+                data,
                 errors,
                 final_,
                 false,
@@ -2243,39 +2257,44 @@ crate::py_module! {
             )
         }
         fn utf_32_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_32_encode", "utf-32")
+            encode_with_name(str, errors, "utf_32_encode", "utf-32")
         }
         fn utf_32_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            utf16_32_decode_impl(obj, errors, final_, true, None, "utf32", "utf_32_decode")
+            utf16_32_decode_impl(data, errors, final_, true, None, "utf32", "utf_32_decode")
         }
         fn utf_32_ex_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(0i64)] byteorder: i64,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            utf16_32_ex_decode_impl(obj, errors, byteorder, final_, true, "utf_32_ex_decode")
+            utf16_32_ex_decode_impl(data, errors, byteorder, final_, true, "utf_32_ex_decode")
         }
         fn utf_32_be_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_32_be_encode", "utf-32-be")
+            encode_with_name(str, errors, "utf_32_be_encode", "utf-32-be")
         }
         fn utf_32_be_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
             utf16_32_decode_impl(
-                obj,
+                data,
                 errors,
                 final_,
                 true,
@@ -2285,18 +2304,20 @@ crate::py_module! {
             )
         }
         fn utf_32_le_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            encode_with_name(obj, errors, "utf_32_le_encode", "utf-32-le")
+            encode_with_name(str, errors, "utf_32_le_encode", "utf-32-le")
         }
         fn utf_32_le_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
             utf16_32_decode_impl(
-                obj,
+                data,
                 errors,
                 final_,
                 true,
@@ -2306,86 +2327,96 @@ crate::py_module! {
             )
         }
         fn raw_unicode_escape_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
             encode_with_name(
-                obj,
+                str,
                 errors,
                 "raw_unicode_escape_encode",
                 "raw-unicode-escape",
             )
         }
         fn raw_unicode_escape_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_bool_from(true))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            let mut obj = obj;
+            let mut data = data;
             let mut errors = errors;
             let final_ =
-                pyre_object::with_roots!(obj, errors => crate::baseobjspace::is_true(final_))?;
-            raw_unicode_escape_decode_impl(obj, errors, final_)
+                pyre_object::with_roots!(data, errors => crate::baseobjspace::is_true(final_))?;
+            raw_unicode_escape_decode_impl(data, errors, final_)
         }
         fn utf_7_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            utf7_encode_impl(obj, errors)
+            utf7_encode_impl(str, errors)
         }
         fn utf_7_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
-            #[default(w_bool_from(false))] is_final: PyObjectRef,
+            #[default(w_bool_from(false))] final_: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            let mut obj = obj;
-            let mut errors = errors;
-            let is_final =
-                pyre_object::with_roots!(obj, errors => crate::baseobjspace::is_true(is_final))?;
-            utf7_decode_impl(obj, errors, is_final)
-        }
-        fn unicode_escape_encode(
-            obj: PyObjectRef,
-            #[default(w_str_new("strict"))] errors: PyObjectRef,
-        ) -> Result<PyObjectRef, crate::PyError> {
-            unicode_escape_encode_impl(obj, errors)
-        }
-        fn unicode_escape_decode(
-            obj: PyObjectRef,
-            #[default(w_str_new("strict"))] errors: PyObjectRef,
-            #[default(w_bool_from(true))] final_: PyObjectRef,
-        ) -> Result<PyObjectRef, crate::PyError> {
-            let mut obj = obj;
+            let mut data = data;
             let mut errors = errors;
             let final_ =
-                pyre_object::with_roots!(obj, errors => crate::baseobjspace::is_true(final_))?;
-            unicode_escape_decode_impl(obj, errors, final_)
+                pyre_object::with_roots!(data, errors => crate::baseobjspace::is_true(final_))?;
+            utf7_decode_impl(data, errors, final_)
+        }
+        fn unicode_escape_encode(
+            str: PyObjectRef,
+            #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
+        ) -> Result<PyObjectRef, crate::PyError> {
+            unicode_escape_encode_impl(str, errors)
+        }
+        fn unicode_escape_decode(
+            data: PyObjectRef,
+            #[default(w_str_new("strict"))] errors: PyObjectRef,
+            #[default(w_bool_from(true))] final_: PyObjectRef,
+            __slash__: (),
+        ) -> Result<PyObjectRef, crate::PyError> {
+            let mut data = data;
+            let mut errors = errors;
+            let final_ =
+                pyre_object::with_roots!(data, errors => crate::baseobjspace::is_true(final_))?;
+            unicode_escape_decode_impl(data, errors, final_)
         }
         fn escape_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            escape_decode_impl(obj, errors)
+            escape_decode_impl(data, errors)
         }
         fn escape_encode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            escape_encode_impl(obj, errors)
+            escape_encode_impl(data, errors)
         }
         fn charmap_encode(
-            obj: PyObjectRef,
+            str: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_none())] mapping: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            charmap_encode_impl(obj, errors, mapping)
+            charmap_encode_impl(str, errors, mapping)
         }
         fn charmap_decode(
-            obj: PyObjectRef,
+            data: PyObjectRef,
             #[default(w_str_new("strict"))] errors: PyObjectRef,
             #[default(w_none())] mapping: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, crate::PyError> {
-            charmap_decode_impl(obj, errors, mapping)
+            charmap_decode_impl(data, errors, mapping)
         }
         fn encode(
             obj: PyObjectRef,

@@ -4261,17 +4261,12 @@ mod tests {
         );
     }
 
-    /// `_struct.unpack_from` is a `#[pyre_function]` with a `__posonly__`
-    /// marker, registered through `py_module!` `inline_functions:` from
-    /// `_pyre_arity()`. `UnwrapSpec_FastFunc_Unwrap.visit_posonly` makes
-    /// `fastfunc_eligible` false, so the arity is `HOPELESS`.
-    /// [3.15-spec] `unpack_from(format, /, buffer, offset=0)` ↔
     /// `interp_struct.py unpack_from(space, w_format, w_buffer, offset=0)`
-    /// (no `__posonly__`, `BuiltinCode3`): the marker carries the 3.15
-    /// positional-only `format`, and an unwrap spec with that marker has no
-    /// fastfunc.
+    /// has no `__posonly__` and is a `BuiltinCode3`. The 3.15 signature
+    /// `unpack_from(format, /, buffer, offset=0)` is spelled `__slash__`,
+    /// which leaves the unwrap spec and so `BuiltinCode3` alone.
     #[test]
-    fn unpack_from_posonly_pyre_function_is_hopeless() {
+    fn unpack_from_slash_marker_keeps_builtincode3() {
         crate::typedef::init_typeobjects();
         crate::builtins::install_default_builtins(pyre_object::w_dict_new());
         let _roots = pyre_object::gc_roots::push_roots();
@@ -4288,10 +4283,9 @@ mod tests {
         };
         let code = unsafe { crate::function::getcode(unpack_from) };
         assert!(unsafe { is_builtin_code(code) });
-        assert_eq!(
-            unsafe { builtin_code_get_fast_natural_arity(code) },
-            HOPELESS
-        );
+        assert_eq!(unsafe { builtin_code_get_fast_natural_arity(code) }, 3);
+        let sig = unsafe { builtin_code_get_signature(code) }.expect("unpack_from Signature");
+        assert_eq!(sig.posonlyargcount, 1);
     }
 
     /// `interp2app._getdefaults` stores wrapped positional defaults on

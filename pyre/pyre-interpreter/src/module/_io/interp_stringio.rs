@@ -316,11 +316,11 @@ impl W_StringIO {
         Ok(())
     }
 
-    fn write(&mut self, w_obj: PyObjectRef) -> Result<i64, crate::PyError> {
+    fn write(&mut self, s_: PyObjectRef, __slash__: ()) -> Result<i64, crate::PyError> {
         // interp_stringio.py write_w.
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
+        let _ = pyre_object::gc_roots::pin_root(s_);
         let input_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let decoded =
             Self::decode_string(slot, pyre_object::gc_roots::shadow_stack_get(input_slot))?;
@@ -340,13 +340,14 @@ impl W_StringIO {
 
     fn read(
         &mut self,
-        #[default(pyre_object::w_none())] w_size: PyObjectRef,
+        #[default(pyre_object::w_none())] size: PyObjectRef,
+        __slash__: (),
     ) -> Result<PyObjectRef, crate::PyError> {
         // interp_stringio.py read_w plus interp_iobase.py `convert_size`.
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let size = super::iobase_convert_size(w_size)?;
+        let size = super::iobase_convert_size(size)?;
         let this = Self::from_slot(slot);
         this.check_closed()?;
         if this.pos >= this.len() as i64 {
@@ -367,13 +368,14 @@ impl W_StringIO {
 
     fn readline(
         &mut self,
-        #[default(pyre_object::w_none())] w_limit: PyObjectRef,
+        #[default(pyre_object::w_none())] size: PyObjectRef,
+        __slash__: (),
     ) -> Result<PyObjectRef, crate::PyError> {
         // interp_stringio.py readline_w.
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let limit = super::iobase_convert_size(w_limit)?;
+        let limit = super::iobase_convert_size(size)?;
         let this = Self::from_slot(slot);
         this.check_closed()?;
         if this.pos >= this.len() as i64 {
@@ -423,8 +425,9 @@ impl W_StringIO {
 
     fn seek(
         &mut self,
-        w_pos: PyObjectRef,
-        #[default(pyre_object::w_int_new(0))] w_whence: PyObjectRef,
+        pos: PyObjectRef,
+        #[default(pyre_object::w_int_new(0))] whence: PyObjectRef,
+        __slash__: (),
     ) -> Result<i64, crate::PyError> {
         // W_StringIO.seek_w `@unwrap_spec(pos=int, mode=int)`. Conversion
         // stays inside the pinned region because either argument may execute
@@ -437,7 +440,7 @@ impl W_StringIO {
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let arg_base = pyre_object::gc_roots::pin_roots(&[w_pos, w_whence]);
+        let arg_base = pyre_object::gc_roots::pin_roots(&[pos, whence]);
         let pos =
             crate::baseobjspace::index_int_w(pyre_object::gc_roots::shadow_stack_get(arg_base))?;
         let whence = crate::baseobjspace::index_c_int_w(pyre_object::gc_roots::shadow_stack_get(
@@ -471,17 +474,18 @@ impl W_StringIO {
 
     fn truncate(
         &mut self,
-        #[default(pyre_object::w_none())] w_size: PyObjectRef,
+        #[default(pyre_object::w_none())] pos: PyObjectRef,
+        __slash__: (),
     ) -> Result<i64, crate::PyError> {
         // interp_stringio.py truncate_w plus interp_iobase.py `convert_size`.
         self.check_closed()?;
         let current = self.pos;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let size = if unsafe { pyre_object::is_none(w_size) } {
+        let size = if unsafe { pyre_object::is_none(pos) } {
             current
         } else {
-            super::iobase_convert_size(w_size)?
+            super::iobase_convert_size(pos)?
         };
         let this = Self::from_slot(slot);
         this.check_closed()?;
@@ -584,7 +588,8 @@ impl W_StringIO {
         ]))
     }
 
-    fn __setstate__(&mut self, w_state: PyObjectRef) -> Result<(), crate::PyError> {
+    fn __setstate__(&mut self, state: PyObjectRef, __slash__: ()) -> Result<(), crate::PyError> {
+        let w_state = state;
         // interp_stringio.py descr_setstate, including acceptance of future state
         // tuples longer than four items.
         self.check_closed()?;

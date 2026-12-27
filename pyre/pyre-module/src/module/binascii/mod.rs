@@ -284,9 +284,10 @@ pyre_interpreter::py_module! {
         fn crc32(
             data: PyObjectRef,
             #[default(pyre_object::w_int_new(0))] mut crc: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             let data = pyre_object::with_roots!(crc => as_buffer_bytes(data))?;
+            let crc = pyre_interpreter::baseobjspace::space_index(crc)?;
             let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
             Ok(w_int_new(common_binascii::crc32(&data, init) as i64))
         }
@@ -294,9 +295,10 @@ pyre_interpreter::py_module! {
         fn crc_hqx(
             data: PyObjectRef,
             mut crc: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
         ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
             let data = pyre_object::with_roots!(crc => as_buffer_bytes(data))?;
+            let crc = pyre_interpreter::baseobjspace::space_index(crc)?;
             let init = pyre_interpreter::baseobjspace::truncatedint_w(crc)? as u32;
             Ok(w_int_new(common_binascii::crc_hqx(&data, init) as i64))
         }
@@ -316,7 +318,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_hex(
             hexstr: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::w_bytes_from_bytes(b""))]
             ignorechars: PyObjectRef,
@@ -325,7 +327,7 @@ pyre_interpreter::py_module! {
         }
         fn unhexlify(
             hexstr: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::w_bytes_from_bytes(b""))]
             ignorechars: PyObjectRef,
@@ -358,7 +360,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_base64(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(omitted_kwarg())]
             mut strict_mode: PyObjectRef,
@@ -407,7 +409,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_base64(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(true))]
             mut padded: PyObjectRef,
@@ -440,7 +442,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_uu(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut backtick: PyObjectRef,
@@ -454,7 +456,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_ascii85(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut foldspaces: PyObjectRef,
@@ -481,7 +483,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_ascii85(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut foldspaces: PyObjectRef,
@@ -508,7 +510,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_base85(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::w_bytes_from_bytes(transforms::BASE85_ALPHABET))]
             mut alphabet: PyObjectRef,
@@ -534,7 +536,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_base85(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(false))]
             mut pad: PyObjectRef,
@@ -557,7 +559,7 @@ pyre_interpreter::py_module! {
         }
         fn a2b_base32(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(true))]
             mut padded: PyObjectRef,
@@ -587,7 +589,7 @@ pyre_interpreter::py_module! {
         }
         fn b2a_base32(
             data: PyObjectRef,
-            __posonly__: (),
+            __slash__: (),
             #[kwonly]
             #[default(pyre_object::boolobject::w_bool_from(true))]
             mut padded: PyObjectRef,

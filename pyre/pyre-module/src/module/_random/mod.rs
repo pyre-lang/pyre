@@ -205,8 +205,10 @@ impl W_Random {
 
     fn seed(
         &mut self,
-        #[default(pyre_object::w_none())] w_n: PyObjectRef,
+        #[default(pyre_object::w_none())] n: PyObjectRef,
+        __slash__: (),
     ) -> Result<(), pyre_interpreter::PyError> {
+        let w_n = n;
         // None: seed from `interp_posix.urandom(space, 8)`; fall back to a
         // time-based int only when that raises OSError (interp_random.py).
         let w_n = if unsafe { is_none(w_n) } {
@@ -253,7 +255,8 @@ impl W_Random {
         w_tuple_new(state.take())
     }
 
-    fn setstate(&mut self, w_state: PyTuple) -> Result<(), pyre_interpreter::PyError> {
+    fn setstate(&mut self, state: PyTuple, __slash__: ()) -> Result<(), pyre_interpreter::PyError> {
+        let w_state = state;
         unsafe {
             if w_tuple_len(w_state) != N + 1 {
                 pyre_interpreter::bail_value_error!("state vector is the wrong size");
@@ -309,7 +312,11 @@ impl W_Random {
         Ok(())
     }
 
-    fn getrandbits(&mut self, k: PyIndexInt) -> Result<PyObjectRef, pyre_interpreter::PyError> {
+    fn getrandbits(
+        &mut self,
+        k: PyIndexInt,
+        __slash__: (),
+    ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
         let mut k = k;
         if k < 0 {
             pyre_interpreter::bail_value_error!("number of bits must be non-negative");

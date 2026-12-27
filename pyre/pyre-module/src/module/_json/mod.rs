@@ -1456,20 +1456,24 @@ pyre_interpreter::py_module! {
         }
 
         fn scanstring(
-            mut string: PyObjectRef,
+            mut pystr: PyObjectRef,
             end: PyObjectRef,
             #[default(pyre_object::w_bool_from(true))] mut strict: PyObjectRef,
+            __slash__: (),
         ) -> Result<PyObjectRef, PyError> {
-            let end = pyre_object::with_roots!(strict, string => index_i64(end))?;
-            scanstring_impl(string, end, strict)
+            let end = pyre_object::with_roots!(strict, pystr => index_i64(end))?;
+            scanstring_impl(pystr, end, strict)
         }
 
-        fn encode_basestring(string: PyObjectRef) -> Result<PyObjectRef, PyError> {
-            encode_basestring_impl(string, false)
+        fn encode_basestring(pystr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+            encode_basestring_impl(pystr, false)
         }
 
-        fn encode_basestring_ascii(string: PyObjectRef) -> Result<PyObjectRef, PyError> {
-            encode_basestring_impl(string, true)
+        fn encode_basestring_ascii(
+            pystr: PyObjectRef,
+            __slash__: (),
+        ) -> Result<PyObjectRef, PyError> {
+            encode_basestring_impl(pystr, true)
         }
 
         fn make_encoder(

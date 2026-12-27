@@ -1259,11 +1259,11 @@ impl W_Deque {
         }
         Ok(())
     }
-    fn append(&mut self, item: PyObjectRef) {
+    fn append(&mut self, item: PyObjectRef, __slash__: ()) {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         append_right(self_obj, item);
     }
-    fn appendleft(&mut self, item: PyObjectRef) {
+    fn appendleft(&mut self, item: PyObjectRef, __slash__: ()) {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         append_left(self_obj, item);
     }
@@ -1279,24 +1279,24 @@ impl W_Deque {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         clear_blocks(self_obj);
     }
-    fn extend(&mut self, iterable: PyObjectRef) -> Result<(), crate::PyError> {
+    fn extend(&mut self, iterable: PyObjectRef, __slash__: ()) -> Result<(), crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         extend_from_iterable(self_obj, iterable, true)
     }
-    fn extendleft(&mut self, iterable: PyObjectRef) -> Result<(), crate::PyError> {
+    fn extendleft(&mut self, iterable: PyObjectRef, __slash__: ()) -> Result<(), crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         // Each element is appended on the left, so the result is
         // the reverse of `iterable`.
         extend_from_iterable(self_obj, iterable, false)
     }
-    fn count(&mut self, x: PyObjectRef) -> Result<i64, crate::PyError> {
+    fn count(&mut self, value: PyObjectRef, __slash__: ()) -> Result<i64, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        find_or_count(self_obj, x, false, false)
+        find_or_count(self_obj, value, false, false)
     }
-    fn remove(&mut self, x: PyObjectRef) -> Result<(), crate::PyError> {
+    fn remove(&mut self, value: PyObjectRef, __slash__: ()) -> Result<(), crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL, x]);
+        let slot = pyre_object::gc_roots::pin_roots(&[self_obj, PY_NULL, value]);
         // The token `_find_or_count` checks against: `getlock` answers the
         // installed token until a mutation clears it, so the re-check below
         // sees the same identity.
@@ -1334,9 +1334,9 @@ impl W_Deque {
         del_item_unlocked(self_obj, i);
         Ok(())
     }
-    fn __contains__(&mut self, x: PyObjectRef) -> Result<bool, crate::PyError> {
+    fn __contains__(&mut self, key: PyObjectRef, __slash__: ()) -> Result<bool, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        Ok(find_or_count(self_obj, x, true, false)? >= 0)
+        Ok(find_or_count(self_obj, key, true, false)? >= 0)
     }
     fn reverse(&mut self) {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
@@ -1345,28 +1345,35 @@ impl W_Deque {
         // stripe covers the whole transition.
         pyre_object::with_objlock!(w_deque_lock_acquire; self_obj => reverse_unlocked(self_obj))
     }
-    fn rotate(&mut self, n: Option<PyObjectRef>) -> Result<(), crate::PyError> {
+    fn rotate(
+        &mut self,
+        #[default(pyre_object::w_int_new(1))] n: PyObjectRef,
+        __slash__: (),
+    ) -> Result<(), crate::PyError> {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
         // Rotate right by n (negative rotates left).  The count goes
         // through `__index__` so non-integers raise `TypeError`.
-        let n = match n {
-            Some(v) => pyre_object::with_roots!(self_obj => crate::builtins::getindex_w(v))?,
-            None => 1,
-        };
+        let n = pyre_object::with_roots!(self_obj => crate::builtins::getindex_w(n))?;
         // The stripe is held across the whole pop/append sequence, so no
         // other thread observes the deque half-rotated. No Python runs from
         // here on.
         pyre_object::with_objlock!(w_deque_lock_acquire; self_obj => rotate_unlocked(self_obj, n));
         Ok(())
     }
-    fn insert(&mut self, i: PyObjectRef, mut x: PyObjectRef) -> Result<(), crate::PyError> {
+    fn insert(
+        &mut self,
+        index: PyObjectRef,
+        mut value: PyObjectRef,
+        __slash__: (),
+    ) -> Result<(), crate::PyError> {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
         // `W_Deque.insert(i, x)` — the index goes through `__index__` (converted
         // before the deque is inspected), then a bounded deque that is already
         // full raises before the element is placed.
-        let index = pyre_object::with_roots!(self_obj, x => crate::builtins::getindex_w(i))?;
+        let index =
+            pyre_object::with_roots!(self_obj, value => crate::builtins::getindex_w(index))?;
         // See `rotate`: the stripe covers the whole rotate/append/rotate sequence.
-        pyre_object::with_objlock!(w_deque_lock_acquire; self_obj, x => insert_unlocked(self_obj, index, x))
+        pyre_object::with_objlock!(w_deque_lock_acquire; self_obj, value => insert_unlocked(self_obj, index, value))
     }
     fn index(
         &mut self,
@@ -1538,9 +1545,9 @@ impl W_Deque {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         deque_rev_iter::make(self_obj, 0)
     }
-    fn __getitem__(&self, index: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __getitem__(&self, key: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let mut self_obj = self as *const W_Deque as PyObjectRef;
-        let idx = pyre_object::with_roots!(self_obj => deque_index(index, self_obj))? as i64;
+        let idx = pyre_object::with_roots!(self_obj => deque_index(key, self_obj))? as i64;
         // `locate` walks the chain and the caller then reads through the block
         // it returns, so the pair has to exclude a concurrent mutation. The
         // index conversion runs Python and stays outside.
@@ -1548,20 +1555,21 @@ impl W_Deque {
     }
     fn __setitem__(
         &mut self,
-        index: PyObjectRef,
+        key: PyObjectRef,
         mut value: PyObjectRef,
+        __slash__: (),
     ) -> Result<(), crate::PyError> {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
-        let idx = pyre_object::with_roots!(self_obj, value => deque_index(index, self_obj))? as i64;
+        let idx = pyre_object::with_roots!(self_obj, value => deque_index(key, self_obj))? as i64;
         // interp_deque.py W_Deque.setitem replaces the block entry in place
         // and deliberately does not call `modified()`: deque iterators remain
         // valid and observe subsequently assigned elements (including after
         // pickle reconstruction).
         pyre_object::with_objlock!(w_deque_lock_acquire; self_obj, value => setitem_unlocked(self_obj, idx, value))
     }
-    fn __delitem__(&mut self, index: PyObjectRef) -> Result<(), crate::PyError> {
+    fn __delitem__(&mut self, key: PyObjectRef, __slash__: ()) -> Result<(), crate::PyError> {
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
-        let idx = pyre_object::with_roots!(self_obj => deque_index(index, self_obj))?;
+        let idx = pyre_object::with_roots!(self_obj => deque_index(key, self_obj))?;
         // The stripe covers the whole rotate/popleft/rotate
         // of `W_Deque.del_item`.
         let _roots = pyre_object::gc_roots::push_roots();
@@ -1573,69 +1581,81 @@ impl W_Deque {
         del_item_unlocked(self_obj, idx as i64);
         Ok(())
     }
-    fn __eq__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __eq__(&mut self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        deque_compare(self_obj, other, crate::baseobjspace::CompareOp::Eq)
+        deque_compare(self_obj, value, crate::baseobjspace::CompareOp::Eq)
     }
-    fn __ne__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __ne__(&mut self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        deque_compare(self_obj, other, crate::baseobjspace::CompareOp::Ne)
+        deque_compare(self_obj, value, crate::baseobjspace::CompareOp::Ne)
     }
-    fn __lt__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __lt__(&mut self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        deque_compare(self_obj, other, crate::baseobjspace::CompareOp::Lt)
+        deque_compare(self_obj, value, crate::baseobjspace::CompareOp::Lt)
     }
-    fn __le__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __le__(&mut self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        deque_compare(self_obj, other, crate::baseobjspace::CompareOp::Le)
+        deque_compare(self_obj, value, crate::baseobjspace::CompareOp::Le)
     }
-    fn __gt__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __gt__(&mut self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        deque_compare(self_obj, other, crate::baseobjspace::CompareOp::Gt)
+        deque_compare(self_obj, value, crate::baseobjspace::CompareOp::Gt)
     }
-    fn __ge__(&mut self, other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __ge__(&mut self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
-        deque_compare(self_obj, other, crate::baseobjspace::CompareOp::Ge)
+        deque_compare(self_obj, value, crate::baseobjspace::CompareOp::Ge)
     }
-    fn __add__(&self, mut other: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __add__(
+        &self,
+        mut value: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *const W_Deque as PyObjectRef;
-        if W_Deque::from_obj(other).is_none() {
+        if W_Deque::from_obj(value).is_none() {
             return Err(crate::PyError::type_error(format!(
                 "can only concatenate deque (not \"{}\") to deque",
-                crate::error::type_name_of(other),
+                crate::error::type_name_of(value),
             )));
         }
 
         // CPython 3.14 deque_concat copies the left operand, preserving its
         // concrete subtype, then extends that copy with the right deque.
         // The right deque is then read through `deque.iter()`.
-        let copy = pyre_object::with_roots!(other => self.copy())?;
+        let copy = pyre_object::with_roots!(value => self.copy())?;
         let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::pin_roots(&[copy, other]);
+        let slot = pyre_object::gc_roots::pin_roots(&[copy, value]);
         let w_iter = deque_iter::make(pyre_object::gc_roots::shadow_stack_get(slot + 1), 0);
         extend_from_iterable(pyre_object::gc_roots::shadow_stack_get(slot), w_iter, true)?;
         Ok(pyre_object::gc_roots::shadow_stack_get(slot))
     }
-    fn __iadd__(&mut self, iterable: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __iadd__(
+        &mut self,
+        value: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
         // interp_deque.py W_Deque.iadd: extend in place and return self.
         let mut self_obj = self as *mut W_Deque as PyObjectRef;
-        pyre_object::with_roots!(self_obj => self.extend(iterable))?;
+        pyre_object::with_roots!(self_obj => self.extend(value))?;
         Ok(self_obj)
     }
-    fn __mul__(&self, n: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __mul__(&self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *const W_Deque as PyObjectRef;
-        deque_repeat(self_obj, n)
+        deque_repeat(self_obj, value)
     }
-    fn __rmul__(&self, n: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __rmul__(&self, value: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *const W_Deque as PyObjectRef;
-        deque_repeat(self_obj, n)
+        deque_repeat(self_obj, value)
     }
-    fn __imul__(&mut self, n: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    fn __imul__(
+        &mut self,
+        value: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, crate::PyError> {
         let self_obj = self as *mut W_Deque as PyObjectRef;
         // `W_Deque.imul`. As in `deque_repeat`, the public descriptor applies
         // CPython 3.14's sq_repeat __index__ contract before the PyPy body.
         let _roots = pyre_object::gc_roots::push_roots();
-        let roots = pyre_object::gc_roots::pin_roots(&[self_obj, n]);
+        let roots = pyre_object::gc_roots::pin_roots(&[self_obj, value]);
         let w_count = crate::baseobjspace::getindex_repeat(
             pyre_object::gc_roots::shadow_stack_get(roots + 1),
         )?;
