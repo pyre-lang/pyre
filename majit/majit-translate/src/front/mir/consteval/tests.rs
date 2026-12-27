@@ -4164,10 +4164,9 @@ fn opaque_f64_nan_global_read_folds_to_const_float() {
 }
 
 /// Charon records a function-local static as
-/// `Ident [leaf, n]` under the enclosing function. `name_path`
-/// drops `n` (except `closure#N` and `_#N`), so two `OWNER` statics inside
-/// `method_owner` collapse onto one key. The Global-place key keeps
-/// `n` as `leaf#n` for `n > 0`.
+/// `Ident [leaf, n]` under the enclosing function. The Global-place key
+/// keeps `n` as `leaf#n` for `n > 0`, so two `OWNER` statics inside
+/// `method_owner` are two keys.
 #[test]
 fn function_local_static_key_keeps_ident_disambiguator() {
     let owner = |n: u64| {
@@ -4220,7 +4219,7 @@ fn function_local_static_key_keeps_ident_disambiguator() {
         ]),
         ["core", "f64", "<Impl>", "NAN"]
     );
-    // `closure#N` keeps the same spelling `name_path` already used.
+    // `closure#N` has the spelling of `name_path`.
     assert_eq!(
         static_key_segments(&[NameSeg::Ident {
             ident: ("closure".into(), 3),

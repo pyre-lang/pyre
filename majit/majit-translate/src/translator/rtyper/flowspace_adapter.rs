@@ -2102,6 +2102,29 @@ fn nonraising_core_bridge_opname(segments: &[String], arg_count: usize) -> Optio
     }
 }
 
+/// `rstring.StringBuilder`'s `new` / `append` / `build` by path. A graph
+/// outside builder form keeps the callable for its residual calls; the
+/// lifted graph has the `SomeStringBuilder` operation the
+/// `__majit_stringbuilder_*` markers name.
+fn string_builder_method(segments: &[String]) -> Option<FunctionPathHighLevel> {
+    let path = match segments {
+        [krate, path @ ..] if krate == "pyre_object" => path,
+        path => path,
+    };
+    let [module, owner, leaf] = path else {
+        return None;
+    };
+    if module != "rstring" || owner != "StringBuilder" {
+        return None;
+    }
+    match leaf.as_str() {
+        "new" => Some(FunctionPathHighLevel::StringBuilderNew),
+        "append" => Some(FunctionPathHighLevel::StringBuilderAppend),
+        "build" => Some(FunctionPathHighLevel::StringBuilderBuild),
+        _ => None,
+    }
+}
+
 /// `true` iff `segments` is the `core::slice::<Impl>::reverse` FunctionPath
 /// that `front::mir` emits for a Rust `slice.reverse()` call (which has no
 /// source body to register).  Unlike the bridge ops above, `reverse` has no
@@ -3842,6 +3865,9 @@ fn function_path_high_level_kind<'a>(
     }
     if segments.len() == 1 && segments[0] == shims::STRINGBUILDER_BUILD {
         return Some(FunctionPathHighLevel::StringBuilderBuild);
+    }
+    if let Some(method) = string_builder_method(segments) {
+        return Some(method);
     }
     if is_len_op_segments(segments) {
         return Some(FunctionPathHighLevel::Len);
@@ -18026,6 +18052,33 @@ mod tests {
         assert_eq!(translated[0].opname, "newstringbuilder");
         assert!(translated[0].args.is_empty());
         assert_eq!(translated[0].result, result_var);
+    }
+
+    #[test]
+    fn string_builder_methods_by_path_are_the_builder_operations() {
+        let method = |path: &str| {
+            let segments: Vec<String> = path.split("::").map(String::from).collect();
+            match super::string_builder_method(&segments) {
+                Some(FunctionPathHighLevel::StringBuilderNew) => "new",
+                Some(FunctionPathHighLevel::StringBuilderAppend) => "append",
+                Some(FunctionPathHighLevel::StringBuilderBuild) => "build",
+                _ => "",
+            }
+        };
+        for leaf in ["new", "append", "build"] {
+            assert_eq!(method(&format!("rstring::StringBuilder::{leaf}")), leaf);
+            assert_eq!(
+                method(&format!("pyre_object::rstring::StringBuilder::{leaf}")),
+                leaf
+            );
+        }
+        for other in [
+            "rstring::StringBuilder::len",
+            "fixture::StringBuilder::new",
+            "rutf8::Utf8StringBuilder::new",
+        ] {
+            assert_eq!(method(other), "", "{other}");
+        }
     }
 
     #[test]

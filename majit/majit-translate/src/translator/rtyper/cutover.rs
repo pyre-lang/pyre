@@ -82,6 +82,11 @@ use crate::translator::translator::TranslationContext;
 /// required for `cast_opaque_ptr` back to StringRepr / InstanceRepr.
 pub(crate) const GCREF_RETURN_TYPE: &str = "gcref";
 
+/// FUNC.RESULT token of a byte pointer (`rffi.CCHARP`): the int-banked
+/// `raw:<owner>` form whose annotation is `SomePtr(CCHARP)`
+/// ([`raw_ptr_token_annotation`]).
+pub(crate) const CCHARP_RETURN_TYPE: &str = "raw:CCHARP";
+
 /// Annotator-only residual stub: Charon `name_path` segments, signature,
 /// the pre-existing FUNC.RESULT token, the declared result lltype when
 /// the LLBC signature supplies `ext_type.RESULT` (`rffi.py`
@@ -26482,6 +26487,15 @@ mod tests {
         assert!(
             matches!(t_shell, SomeValue::Ptr(_)),
             "raw: token shell is {t_shell:?}"
+        );
+        let SomeValue::Ptr(bytes) = raw_ptr_token_annotation(&registry, Some(CCHARP_RETURN_TYPE))
+            .expect("a byte pointer result has a pointer annotation")
+        else {
+            panic!("CCHARP is SomePtr");
+        };
+        assert_eq!(
+            LowLevelType::Ptr(Box::new(bytes.ll_ptrtype)),
+            *crate::translator::rtyper::lltypesystem::rffi::CCHARP
         );
         let tuple_shell = raw_ptr_token_annotation(&registry, Some("Tuple<raw:rawptr::T,i64>"))
             .expect("Tuple<raw:T,i64> carries the owner's pointer annotation");

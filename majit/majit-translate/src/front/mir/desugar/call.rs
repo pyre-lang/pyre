@@ -427,6 +427,9 @@ impl<'a> Lowering<'a> {
         if self.try_lower_as_chunks(mir_bb, &call, dest_local, target)? {
             return Ok(());
         }
+        if self.try_lower_align_to_bytes(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
         if self.try_lower_slice_iter_enumerate_alias(mir_bb, &call, dest_local, target)? {
             return Ok(());
         }
@@ -1349,6 +1352,8 @@ impl<'a> Lowering<'a> {
             }
             _ => Vec::new(),
         };
+        // The bytes of a formatted string, whose result is already an `STR`.
+        let format_str_view = call_dest_is_format_str_view(&call, self.llbc, &self.accum);
         for (mir_i, op) in call.args.into_iter().enumerate() {
             let index = mir_i;
             let ref_to_window = operand_tyref(&op)
@@ -3276,7 +3281,10 @@ impl<'a> Lowering<'a> {
                     // (`AbstractStringBuilderRepr.rtype_method_build`).
                     let arg = match self.builder_identity_string(mir_bb, &arg_locals)? {
                         Some(built) => built,
-                        None => args[0].clone(),
+                        None if format_str_view => args[0].clone(),
+                        None => self
+                            .str_of_heap_string_receiver(bb_id, &args[0], first_arg_ty.as_ref())
+                            .unwrap_or_else(|| args[0].clone()),
                     };
                     self.bind_str_source_to_dest(mir_bb, dest_local, arg);
                     let target_bb = self.block_id[target];
@@ -12039,14 +12047,16 @@ impl<'a> Lowering<'a> {
                     });
             }
         }
-        // Capture `Iterator::any(it, f)` at the construction site, where
+        // Capture `Iterator::any(it, f)` / `Iterator::all(it, f)` at the
+        // construction site, where
         // the closure env is a concrete ADT.  The default body is
         // polymorphic (Charon does not monomorphise per iterator item);
         // the caller is not.  A miss — non-bool dest, or env that does
         // not resolve to a closure ADT — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
-            && crate::front::iter_adapter::is_iterator_any_target(target)
+            && let stop_on = crate::front::iter_adapter::is_iterator_any_target(target)
+            && (stop_on || crate::front::iter_adapter::is_iterator_all_target(target))
             && tyref_to_value_type_with(
                 &call.dest.ty,
                 self.llbc,
@@ -12097,6 +12107,7 @@ impl<'a> Lowering<'a> {
                 self.iterator_any_sites
                     .push(crate::front::iter_adapter::IteratorAnySite {
                         result_var: result_var.clone(),
+                        stop_on,
                         call_once_owner,
                         payload_ty: payload_ty.clone(),
                         payload_class_root,

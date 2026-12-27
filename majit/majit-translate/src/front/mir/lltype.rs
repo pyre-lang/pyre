@@ -1874,16 +1874,18 @@ pub(in crate::front::mir) fn collect_fn_stubs_from_llbc_if(
         // signature lltype (`rffi.py` `llexternal` `ext_type.RESULT` /
         // `extfunc.py` `register_external` `annotation(result)`).
         // A token the shell declines keeps the original Skip.
-        // `rffi.py llexternal`'s C pointer result is a raw address, even
-        // when the C char type is u8. Rust's erased managed-byte-pointer
-        // convention belongs to Rust bodies, not foreign declarations;
-        // agree with tyref_to_external_lltype's Address / getkind('int').
+        // `rffi.py llexternal`'s C pointer result is a raw address; agree
+        // with tyref_to_external_lltype's Address / getkind('int').
         // `void *` is `rffi.VOIDP`: the call result carries that `Ptr`
         // (`stamp_raw_c_void_voidp`), so `lltype_to_annotation` of
-        // `ext_type.RESULT` is `SomePtr`, still `getkind` `'int'`.
+        // `ext_type.RESULT` is `SomePtr`, still `getkind` `'int'`. A byte
+        // pointer is `rffi.CCHARP` here as in a Rust body.
         let token = if fd.is_extern() && tyref_is_raw_c_void_ptr(&fd.signature.output, llbc) {
             Some("raw:VOIDP".to_string())
-        } else if fd.is_extern() && tyref_is_raw_pointer(&fd.signature.output, llbc) {
+        } else if fd.is_extern()
+            && tyref_is_raw_pointer(&fd.signature.output, llbc)
+            && !tyref_is_raw_u8_ptr(&fd.signature.output, llbc)
+        {
             Some("i64".to_string())
         } else {
             dont_look_inside_return_token(
@@ -8431,10 +8433,15 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
-    // `history.py` `getkind` of a raw `Ptr` is `int`, including `*mut f64`
-    // and a byte pointer (`rffi.CCHARP`). `return_type_string_to_value_type`
-    // reads the `i64` token as that int. `llmemory.GCREF` already returned
-    // above.
+    // A byte pointer is `rffi.CCHARP`, the type `stamp_raw_u8_ccharp` gives
+    // the call result. `lltype_to_annotation(CCHARP)` is `SomePtr`, so the
+    // token names the pointer; its bank is still int.
+    if tyref_is_raw_u8_ptr(kind_src, llbc) {
+        return Some(crate::translator::rtyper::cutover::CCHARP_RETURN_TYPE.to_string());
+    }
+    // `history.py` `getkind` of any other raw `Ptr` is `int`, including
+    // `*mut f64`. `return_type_string_to_value_type` reads the `i64` token
+    // as that int. `llmemory.GCREF` already returned above.
     if raw_scalar_address_value_type(kind_src, llbc).is_some() {
         return Some("i64".to_string());
     }
@@ -16067,6 +16074,32 @@ pub(in crate::front::mir) fn tyref_is_raw_u8_ptr(ty: &TyRef, llbc: &Llbc) -> boo
         .and_then(|pointee| json_ty_scalar_element_spelling(pointee, llbc))
         .as_deref()
         == Some("u8")
+}
+
+/// Whether a value of type `ty` can hold an address borrowed from another
+/// value: a reference, a `*const u8`, or an ADT with a lifetime argument, at
+/// any depth of the type arguments.
+pub(in crate::front::mir) fn tyref_carries_borrow(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_is_raw_u8_ptr(ty, llbc) {
+        return true;
+    }
+    let mut pending: Vec<&serde_json::Value> = tyref_node(ty, llbc).into_iter().collect();
+    while let Some(node) = pending.pop() {
+        let Some(node) = strip_ty_indirections(node, llbc) else {
+            continue;
+        };
+        if node.get("Ref").is_some() {
+            return true;
+        }
+        if let Some(generics) = node.get("Adt").and_then(|adt| adt.get("generics")) {
+            let args = |key: &str| generics.get(key).and_then(serde_json::Value::as_array);
+            if args("regions").is_some_and(|regions| !regions.is_empty()) {
+                return true;
+            }
+            pending.extend(args("types").into_iter().flatten());
+        }
+    }
+    false
 }
 
 /// `*const u8` / `*mut u8` after `type T = U` (`TypeDeclKind::Alias`) on

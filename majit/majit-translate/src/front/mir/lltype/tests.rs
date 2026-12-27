@@ -16304,13 +16304,13 @@ fn fn_item_const_keeps_disambiguated_parent_of_nested_free_fn() {
     let llbc = nested_free_fn_item_const_llbc();
     let f2 = llbc.fn_by_id(1).expect("parent#2::f");
     let f3 = llbc.fn_by_id(2).expect("parent#3::f");
-    assert_eq!(f2.item_meta.name_path(), "c::parent::f");
-    assert_eq!(f3.item_meta.name_path(), "c::parent::f");
+    assert_eq!(f2.item_meta.name_path(), "c::parent#2::f");
+    assert_eq!(f3.item_meta.name_path(), "c::parent#3::f");
     let harvest2 = super::fundecl_fn_item_segments(&llbc, f2);
     let harvest3 = super::fundecl_fn_item_segments(&llbc, f3);
-    assert_eq!(
+    assert_ne!(
         harvest2, harvest3,
-        "harvest spelling of parent#2::f vs parent#3::f should collide"
+        "harvest spelling of parent#2::f vs parent#3::f"
     );
     let id2 = super::registered_path_for_fun_decl(&llbc, f2);
     let id3 = super::registered_path_for_fun_decl(&llbc, f3);
@@ -16347,10 +16347,6 @@ fn fn_item_const_keeps_disambiguated_parent_of_nested_free_fn() {
         "FnDef harvest is fundecl_fn_item_segments"
     );
     assert_eq!(const_harvest3, harvest3);
-    assert_eq!(
-        const_harvest2, const_harvest3,
-        "FnDef harvest tails collide the way name_path drops Ident #N"
-    );
 
     let take_a = crate::test_support::lower_function(&llbc, "take_a").expect("lower take_a");
     let take_b = crate::test_support::lower_function(&llbc, "take_b").expect("lower take_b");
@@ -16381,7 +16377,7 @@ fn fn_item_const_keeps_disambiguated_parent_of_nested_free_fn() {
         .iter()
         .map(|t| crate::model::fn_const_segments(t).unwrap().to_vec())
         .collect();
-    assert_eq!(segs[0], segs[1], "harvest tails of the two constants");
+    assert_ne!(segs[0], segs[1], "harvest tails of the two constants");
     let resolved: Vec<Option<Vec<String>>> = fn_consts
         .iter()
         .map(|t| t.resolved_path().map(|p| p.segments.clone()))
@@ -35954,12 +35950,12 @@ fn foreign_byte_pointer_stub_keeps_the_c_address_bank() {
             .2
             .as_deref()
     };
-    assert_eq!(token("f0"), Some("i64"));
+    assert_eq!(token("f0"), Some("raw:CCHARP"));
     assert_eq!(token("f1"), Some("i64"));
     assert_eq!(
         token("f2"),
-        Some("i64"),
-        "a raw byte pointer is the int-kinded address (`history.py` `getkind`)"
+        Some("raw:CCHARP"),
+        "a `*mut u8` result is `rffi.CCHARP`, an int-kinded pointer"
     );
 }
 

@@ -6,12 +6,10 @@ impl<'a> Lowering<'a> {
     /// Resolve a global `def_id` to its fully-qualified path segments
     /// via the reader's `global_decls` table.
     ///
-    /// Uses [`static_key_segments`] rather than `item_meta.name_path()`:
-    /// `name_path` drops every Ident disambiguator except `closure#N` and
-    /// `_#N`, so two function-local statics that share a leaf
-    /// (`method_owner::OWNER`) collapse onto one key and neither
-    /// `HostStaticAddrs` row can name just one of them. Charon stores the
-    /// disambiguator as the `u64` of `NameSeg::Ident`; the key keeps it.
+    /// Function-local statics can share a leaf (`method_owner::OWNER`).
+    /// Charon stores the disambiguator as the `u64` of `NameSeg::Ident`;
+    /// [`static_key_segments`] keeps it, so a `HostStaticAddrs` row names
+    /// one of them.
     pub(in crate::front::mir) fn global_segments(
         &self,
         mir_bb: usize,
@@ -2536,14 +2534,10 @@ pub(in crate::front::mir) fn static_key_matches(full: &str, stripped: &str, key:
 /// Path segments of a Global place, including the Ident disambiguator
 /// Charon records as `Ident [name, n]`.
 ///
-/// `item_meta.name_path()` is the human-facing label and is not injective:
-/// it keeps `closure#N` so co-located closure envs stay distinct ClassDefs,
-/// and `_#N` so two `bitflags!` `InternalBitFlags` carriers in one parent
-/// stay distinct, but drops every other Ident's `n`. Function-local statics
-/// reuse a leaf (`OWNER` inside `method_owner`, rustc `n` in `0..57`) and
-/// would all look up as one key. `n == 0` stays the bare ident so existing
-/// module-level table keys keep matching; `n > 0` is spelled `name#n`,
-/// the same shape `name_path` already uses for closures. Other segments
+/// Function-local statics reuse a leaf (`OWNER` inside `method_owner`), so
+/// the key keeps `n`. `n == 0` stays the bare ident so module-level table
+/// keys keep matching; `n > 0` is spelled `name#n`, as
+/// `item_meta.name_path()` spells it. Other segments
 /// still render as `<Variant>` — a label, recovered by
 /// `item_meta.trait_impl_id()` when identity is required.
 pub(in crate::front::mir) fn static_key_segments(name: &[NameSeg]) -> Vec<String> {

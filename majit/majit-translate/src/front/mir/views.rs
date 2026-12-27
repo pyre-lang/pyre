@@ -5921,7 +5921,7 @@ impl<'a> Lowering<'a> {
         // take the HEAD STR-view lowering (`string_byte_view_locals`).
         // A mixed STR/list dest has a length shadow and converts here.
         if !dest_is_window_slot {
-            if call_dest_is_w1_str_source(call, self.llbc) {
+            if call_dest_is_w1_str_source(call, self.body, self.llbc) {
                 return false;
             }
             if operand_local(call.args.first())
@@ -6445,7 +6445,7 @@ impl<'a> Lowering<'a> {
             };
             if let Some(built) = built {
                 self.bind_str_source_to_dest(mir_bb, dest_local, built);
-            } else if call_dest_is_w1_str_source(&call, self.llbc)
+            } else if call_dest_is_w1_str_source(&call, self.body, self.llbc)
                 || call_dest_is_format_str_view(&call, self.llbc, &self.accum)
             {
                 let header = if self.is_w_bytes_data(reg) || self.is_w_bytes_block(reg) {
@@ -6454,8 +6454,13 @@ impl<'a> Lowering<'a> {
                 } else if self.is_w_str_storage(reg) {
                     let bb_id = self.emit_bb(mir_bb);
                     self.emit_w_str_utf8_read(bb_id, args[0].clone())
-                } else {
+                } else if call_dest_is_format_str_view(&call, self.llbc, &self.accum) {
                     args[0].clone()
+                } else {
+                    let bb_id = self.emit_bb(mir_bb);
+                    let first_ty = arg_tys.first().and_then(Option::as_ref);
+                    self.str_of_heap_string_receiver(bb_id, &args[0], first_ty)
+                        .unwrap_or_else(|| args[0].clone())
                 };
                 self.bind_str_source_to_dest(mir_bb, dest_local, header);
             } else if vec_header_view {
@@ -12069,9 +12074,18 @@ pub(in crate::front::mir) fn is_as_view_noop(
 
 /// A 1-arg call whose dest is a shared `&[u8]` / `*const [u8]` and whose
 /// defining value is a W1 STR source (`BytesDictStrategy.unwrap` /
-/// `space.bytes_w`). Matches [`Lowering::lower_window_dest_call`]'s
-/// `str_src` predicate.
-pub(in crate::front::mir) fn call_dest_is_w1_str_source(call: &CallPayload, llbc: &Llbc) -> bool {
+/// `space.bytes_w`), or the bytes of a rust-heap `String`, whose defining
+/// value is the STR `Repr.rtype_str` makes of the header. Matches
+/// [`Lowering::lower_window_dest_call`]'s `str_src` predicate.
+///
+/// The caller holds the `String`, not that STR, and `keepalive_until_here`
+/// ends in this graph (`rffi.get_raw_address_of_string`). In a body whose
+/// result can carry the borrow, the `String` call stays.
+pub(in crate::front::mir) fn call_dest_is_w1_str_source(
+    call: &CallPayload,
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> bool {
     if !tyref_is_u8_window(&call.dest.ty, llbc) {
         return false;
     }
@@ -12092,6 +12106,13 @@ pub(in crate::front::mir) fn call_dest_is_w1_str_source(call: &CallPayload, llbc
         || (leaf == "bytes"
             && path.contains("str")
             && first_ty.is_some_and(|ty| tyref_is_w1_str_receiver(ty, llbc)))
+        || ((leaf == "as_bytes" || is_as_ref_byte_view(Some(leaf), &call.dest.ty, llbc))
+            && first_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, llbc))
+            && !body
+                .locals
+                .locals
+                .first()
+                .is_some_and(|result| tyref_carries_borrow(&result.ty, llbc)))
         || leaf == "utf8_payload_bytes"
         || leaf == "bytes_block_chars"
         || leaf == "w_bytes_data"
@@ -12159,7 +12180,7 @@ pub(in crate::front::mir) fn body_owner_view_locals(
         {
             let dest = dest as usize;
             if is_body_local(dest) && tyref_is_u8_window(&call.dest.ty, llbc) {
-                if call_dest_is_w1_str_source(call, llbc)
+                if call_dest_is_w1_str_source(call, body, llbc)
                     || call_dest_is_built_str_view(call, accum)
                     || call_dest_is_format_str_view(call, llbc, accum)
                 {
@@ -12809,8 +12830,8 @@ fn place_slice_reborrow_local(place: &Place) -> Option<usize> {
 /// Dest of W1 STR `as_bytes` / `str::bytes`: the receiver is already the
 /// rstr `STR` word (`tyref_is_w1_str_receiver`), so the `&[u8]` dest is
 /// that same header, not a host pair. A rust-heap
-/// `alloc::string::String` is `{cap, ptr, len}` and keeps a window dest
-/// (`heap_string_as_bytes_into_window_param_keeps_call`).
+/// `alloc::string::String` is `{cap, ptr, len}`: its bytes are those of the
+/// `STR` copied from it (`str_of_heap_string_receiver`).
 fn call_dest_is_string_as_bytes_view(llbc: &Llbc, call: &CallPayload) -> bool {
     if !tyref_slice_elem_is_u8(&call.dest.ty, llbc) {
         return false;

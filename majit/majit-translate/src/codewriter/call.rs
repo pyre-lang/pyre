@@ -8281,7 +8281,14 @@ impl CallControl {
         {
             return Some(rank);
         }
-        None
+        // `container.leaf` is a leaf of the struct inlined in `container`.
+        // `STRUCT._immutable_field` is asked of the struct that declares the
+        // leaf. A quasi-immutable leaf stays a plain read: its mutate word is
+        // not a leaf of the object that holds the struct.
+        let (container, leaf) = field_name.split_once('.')?;
+        let inlined = self.struct_fields.field_type(owner, container)?;
+        self.field_immutability(Some(inlined), leaf)
+            .filter(|rank| !rank.is_quasi_immutable())
     }
 
     /// True when `field_name` is a rtyper-owned mutate word of `owner`.
@@ -25747,6 +25754,30 @@ mod tests {
             Some(ImmutableRank::Immutable)
         );
         assert_eq!(cc.field_immutability(Some("b::Foo"), "x"), None);
+    }
+
+    /// The leaf of an inlined struct has the hint of the struct that
+    /// declares it, not of the object that holds it.
+    #[test]
+    fn field_immutability_of_an_inlined_leaf_asks_the_inlined_struct() {
+        use crate::model::ImmutableRank;
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "m::Holder".to_string(),
+            vec![
+                ("lock".to_string(), "m::Lock".to_string()),
+                ("count".to_string(), "i64".to_string()),
+            ],
+        );
+        let mut cc = CallControl::new();
+        cc.set_struct_fields(fields);
+        cc.set_layout_field_rank("m::Lock", "_lock", ImmutableRank::Immutable);
+        assert_eq!(
+            cc.field_immutability(Some("m::Holder"), "lock._lock"),
+            Some(ImmutableRank::Immutable)
+        );
+        assert_eq!(cc.field_immutability(Some("m::Holder"), "lock.other"), None);
+        assert_eq!(cc.field_immutability(Some("m::Holder"), "count"), None);
     }
 
     /// `rclass.py _immutable_fields_` lives on the class object. A suffixed

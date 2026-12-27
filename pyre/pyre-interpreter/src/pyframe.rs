@@ -1627,6 +1627,13 @@ pub const FRAME_DEBUG_DATA_GC_TYPE_ID: u32 = 98;
 pub static FRAME_DEBUG_DATA_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =
     pyre_object::lltype::TypeIdCell::with(FRAME_DEBUG_DATA_GC_TYPE_ID);
 
+impl pyre_object::lltype::GcType for FrameDebugData {
+    fn type_id() -> u32 {
+        FRAME_DEBUG_DATA_GC_TYPE_ID
+    }
+    const SIZE: usize = std::mem::size_of::<FrameDebugData>();
+}
+
 /// GC header size in bytes — single source of truth is
 /// [`majit_gc::header::GcHeader::SIZE`]. Every `FixedObjectArray` and
 /// `PyFrame` allocation prepends this many bytes so RPython-style

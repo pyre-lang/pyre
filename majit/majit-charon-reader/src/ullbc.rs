@@ -2806,19 +2806,17 @@ impl ItemMeta {
                 NameSeg::Ident {
                     ident: (s, disambiguator),
                 } => {
+                    let is_crate = out.is_empty();
                     out.push_str(s);
-                    // Multiple anonymous closures in one function all
-                    // carry the bare segment `closure`; only the
-                    // disambiguator index distinguishes them.  Keep it
-                    // (as `closure#N`) so co-located closure envs mint
-                    // distinct ClassDefs instead of collapsing their
-                    // captured `__pos_N` fields onto one shared row.
-                    // `bitflags!` expands `InternalBitFlags` into a
-                    // `const _: ()` module named `_`; two flags types in
-                    // one parent (`MemberFlags: c_int` and `SlotFlags: u16`
-                    // in `cpyext::typeobject`) share that ident and
-                    // disagree on signedness. Keep `_#N` the same way.
-                    if (s == "closure" || s == "_") && *disambiguator > 0 {
+                    // Items of one parent can share an ident: the closures
+                    // of a function, the `const _: ()` modules `bitflags!`
+                    // expands to, the `static OWNER` of each match arm of
+                    // `method_owner`. Only the disambiguator tells them
+                    // apart, and each is an item of its own (a ClassDef, a
+                    // FunctionDesc), so the path keeps it as `ident#N`.
+                    // The first segment is the crate, which callees are
+                    // matched by: it stays the bare name.
+                    if *disambiguator > 0 && !is_crate {
                         out.push('#');
                         out.push_str(&disambiguator.to_string());
                     }
@@ -5713,6 +5711,39 @@ mod tests {
             {"Ident": ["InternalBitFlags", 0]}
         ]));
         assert_eq!(first.name_path_str(), "cpyext::buffer::_::InternalBitFlags");
+    }
+
+    /// The closures of two statics that share an ident are two items.
+    #[test]
+    fn closure_of_a_repeated_static_keeps_the_static_disambiguator() {
+        let closure_of = |n: u64| {
+            item_meta(serde_json::json!([
+                {"Ident": ["typedef", 0]},
+                {"Ident": ["method_owner", 0]},
+                {"Ident": ["OWNER", n]},
+                {"Builtin": ["Closure", 0]}
+            ]))
+        };
+        assert_eq!(
+            closure_of(0).name_path_str(),
+            "typedef::method_owner::OWNER::closure"
+        );
+        assert_eq!(
+            closure_of(7).name_path_str(),
+            "typedef::method_owner::OWNER#7::closure"
+        );
+    }
+
+    /// A dependency's crate segment is its name, whatever index the
+    /// extracted crate gave it.
+    #[test]
+    fn crate_segment_has_no_disambiguator() {
+        let promote = item_meta(serde_json::json!([
+            {"Ident": ["majit_ir", 1]},
+            {"Ident": ["jit", 0]},
+            {"Ident": ["promote", 0]}
+        ]));
+        assert_eq!(promote.name_path_str(), "majit_ir::jit::promote");
     }
 
     #[test]

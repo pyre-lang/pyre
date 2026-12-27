@@ -954,12 +954,16 @@ fn select_target<'a>(
         interior_args: &target.interior_args,
         leaves_caller_roots: decl.leaves_caller_roots,
     };
-    // A field address is one raw word; it is neither a GC root nor a cell.
-    let pin_slots = adapter_pin_slots(&adapter);
+    // The parameter is the parent pointer. It is one word and not a cell, and
+    // no conversion reads it before the offset is added.
     if target.interior_args.iter().any(|&(arg, _)| {
         arg_first_slot(&adapter, arg).is_none_or(|slot| {
-            arg_formal_slots(&adapter.plan.args[arg].conversion) != 1
-                || pin_slots.iter().any(|&(pinned, _, _)| pinned == slot)
+            let planned = &adapter.plan.args[arg];
+            arg_formal_slots(&planned.conversion) != 1
+                || arg_is_cell(&adapter, arg)
+                || arg_local_name(planned, slot, false).is_some()
+                || frame_anchor_binding(&planned.conversion).is_some()
+                || borrowed_scalar_binding(&planned.conversion).is_some()
         })
     }) {
         return Err(skip_detailed("arg-shape", "arg-interior"));
@@ -1216,7 +1220,13 @@ fn adapter_pin_slots(adapter: &SelectedAdapter<'_>) -> Vec<(usize, bool, bool)> 
         }
         abi += n;
     }
-    for &slot in &adapter.plan.roots.slots {
+    // `rptr.py` `InteriorPtrRepr` keeps the parent pointer, so the parent is
+    // the root and not the field address made from it.
+    let parents = adapter
+        .interior_args
+        .iter()
+        .filter_map(|&(arg, _)| arg_first_slot(adapter, arg));
+    for slot in adapter.plan.roots.slots.iter().copied().chain(parents) {
         if !slots.iter().any(|(s, _, _)| *s == slot) {
             slots.push((slot, false, false));
         }
@@ -3614,13 +3624,6 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     out.push_str("    ::majit_ir::icf_identity!(\"");
     out.push_str(&escape_rust_string(&icf_identity_key(adapter)));
     out.push_str("\");\n");
-    for &(arg, words) in adapter.interior_args {
-        let slot = arg_first_slot(adapter, arg).expect("select_target checked the parameter");
-        let _ = writeln!(
-            out,
-            "    let a{slot} = a{slot} + {words} * core::mem::size_of::<usize>() as i64;"
-        );
-    }
     // Copy STR/u8 slice payloads before `pin_roots`, which may collect.
     // Object-element GcArray copies wait until after the pin reloads `aN`.
     // Graph-cell handles unpack after pin (`HandleRefPlan` / MutRef<T>).
@@ -3692,6 +3695,14 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
                 }
             }
         }
+    }
+    // From the reloaded parent: pinning may move it.
+    for &(arg, words) in adapter.interior_args {
+        let slot = arg_first_slot(adapter, arg).expect("select_target checked the parameter");
+        let _ = writeln!(
+            out,
+            "    let a{slot} = a{slot} + {words} * core::mem::size_of::<usize>() as i64;"
+        );
     }
     bind_slot = 0;
     for (i, arg) in plan.args.iter().enumerate() {
@@ -5547,6 +5558,12 @@ mod tests {
             .expect("offset");
         let call = copy.find("super::wait(").expect("call");
         assert!(add < call, "{copy}");
+        // The parent is the root: the address is made from the reloaded word.
+        let reload = copy
+            .find("let a0 = pyre_object::gc_roots::shadow_stack_get(base)")
+            .expect("reload");
+        assert!(copy.find("pin_roots(&[").expect("pin") < reload, "{copy}");
+        assert!(reload < add, "{copy}");
     }
 
     #[test]

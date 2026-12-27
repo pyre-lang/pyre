@@ -47,6 +47,7 @@
 //! Opaque and one residual stub is shared across instantiations, so this
 //! pass rewrites at the call site — where `it` and `f` are concrete —
 //! instead of letting `mergeinputargs` union unrelated iterator items.
+//! `Iterator::all` is that loop with the two booleans exchanged.
 //! `Iterator::find` / `Iterator::position` are the same loop with an
 //! `Option` result (`Some(x)` / `Some(i)` or `None`). `FilterMap::next`
 //! still stays residual.
@@ -625,14 +626,19 @@ pub(crate) struct MapCollectSite {
     pub rust_vec_item_spelling: Option<String>,
 }
 
-/// A recognized `Iterator::any(it, f)` construction site. Types are
+/// A recognized `Iterator::any(it, f)` / `Iterator::all(it, f)`
+/// construction site. Types are
 /// resolved while the receiver iterator and the predicate closure are
 /// still MIR `TyRef`s; the post-pass only needs the closure's inherent
 /// `call_once` owner and the inner-item kind.
 #[derive(Clone)]
 pub(crate) struct IteratorAnySite {
-    /// The `any` call result (the `bool`) — locates block A.
+    /// The `any` / `all` call result (the `bool`) — locates block A.
     pub result_var: Variable,
+    /// The predicate value that ends the loop, which is then the result:
+    /// `true` for `any`, `false` for `all`. An exhausted iterator gives
+    /// the other value.
+    pub stop_on: bool,
     /// The closure env ADT `name_path` — the `call_once` inherent-method owner.
     pub call_once_owner: String,
     /// `I::Item` projected to a [`ValueType`] — the `next` element and the
@@ -790,17 +796,26 @@ pub(crate) fn is_map_collect_target(target: &CallTarget) -> bool {
 /// (`trait_default_call_segments`). `["slice","iter","Iter","any"]` is
 /// that crate-stripped spelling.
 pub(crate) fn is_iterator_any_target(target: &CallTarget) -> bool {
+    is_iterator_predicate_target(target, "any")
+}
+
+/// [`is_iterator_any_target`] for `Iterator::all`.
+pub(crate) fn is_iterator_all_target(target: &CallTarget) -> bool {
+    is_iterator_predicate_target(target, "all")
+}
+
+fn is_iterator_predicate_target(target: &CallTarget, leaf: &str) -> bool {
     match target {
         CallTarget::Method {
             name,
             receiver_root: Some(root),
             ..
-        } => name == "any" && owner_root_is_core_iterator(root),
+        } => name == leaf && owner_root_is_core_iterator(root),
         CallTarget::FunctionPath {
             segments,
             resolved_path,
             ..
-        } => function_path_is_core_iterator_method(segments, resolved_path.as_ref(), "any"),
+        } => function_path_is_core_iterator_method(segments, resolved_path.as_ref(), leaf),
         _ => false,
     }
 }
@@ -1991,9 +2006,11 @@ fn rewire_one_map_collect_site(
 }
 
 /// Rewrite every recorded `any(it, f)` into
-/// `loop { next(it) -> None => false; Some(x) => if f(x) { true } else continue }`.
+/// `loop { next(it) -> None => false; Some(x) => if f(x) { true } else continue }`,
+/// and `all(it, f)` into
+/// `loop { next(it) -> None => true; Some(x) => if f(x) continue else { false } }`.
 /// The synthesized `next` is returned so `front::iter_next` can fold it.
-/// Fail-safe: a structural mismatch leaves the residual `any` (census Skip).
+/// Fail-safe: a structural mismatch leaves the residual call (census Skip).
 pub(crate) fn rewire_iterator_any_sites(
     graph: &mut FunctionGraph,
     sites: &[IteratorAnySite],
@@ -2023,6 +2040,11 @@ fn rewire_one_iterator_any_site(
     site: &IteratorAnySite,
 ) -> Result<Variable, String> {
     let name = graph.name.clone();
+    let kind_label = if site.stop_on {
+        "Iterator::any"
+    } else {
+        "Iterator::all"
+    };
     let a = graph
         .blocks
         .iter()
@@ -2031,15 +2053,15 @@ fn rewire_one_iterator_any_site(
                 .iter()
                 .any(|op| op.result.as_ref() == Some(&site.result_var))
         })
-        .ok_or_else(|| format!("{name}: Iterator::any result var has no producer block"))?;
+        .ok_or_else(|| format!("{name}: {kind_label} result var has no producer block"))?;
     let ci = graph.blocks[a]
         .operations
         .iter()
         .position(|op| op.result.as_ref() == Some(&site.result_var))
-        .ok_or_else(|| format!("{name}: Iterator::any call op not found in block {a}"))?;
+        .ok_or_else(|| format!("{name}: {kind_label} call op not found in block {a}"))?;
     if ci + 1 != graph.blocks[a].operations.len() {
         return Err(format!(
-            "{name}: Iterator::any call is not the last op of block {a}"
+            "{name}: {kind_label} call is not the last op of block {a}"
         ));
     }
     let (inner, env) = match &graph.blocks[a].operations[ci].kind {
@@ -2049,30 +2071,30 @@ fn rewire_one_iterator_any_site(
         ),
         other => {
             return Err(format!(
-                "{name}: Iterator::any producer op is not a 2-arg call: {other:?}"
+                "{name}: {kind_label} producer op is not a 2-arg call: {other:?}"
             ));
         }
     };
     let [exit] = graph.blocks[a].exits.as_slice() else {
         return Err(format!(
-            "{name}: Iterator::any call block {a} does not have a single exit"
+            "{name}: {kind_label} call block {a} does not have a single exit"
         ));
     };
     if exit.exitcase.is_some() || exit.last_exception.is_some() || exit.last_exc_value.is_some() {
         return Err(format!(
-            "{name}: Iterator::any call block {a} exit is not a plain goto"
+            "{name}: {kind_label} call block {a} exit is not a plain goto"
         ));
     }
     let saved_exit = exit.clone();
     let b_target = saved_exit.target;
     if !inner_is_list_or_range(graph, &inner) {
         return Err(format!(
-            "{name}: Iterator::any inner is neither a list iter nor an exclusive Range"
+            "{name}: {kind_label} inner is neither a list iter nor an exclusive Range"
         ));
     }
     if !var_in_block_scope(graph, a, &inner) || !var_in_block_scope(graph, a, &env) {
         return Err(format!(
-            "{name}: any(it, f) operands are not in scope at the call"
+            "{name}: {kind_label} operands are not in scope at the call"
         ));
     }
     let mut carried: Vec<Variable> = Vec::new();
@@ -2087,7 +2109,7 @@ fn rewire_one_iterator_any_site(
     for v in &carried {
         if !var_in_block_scope(graph, a, v) {
             return Err(format!(
-                "{name}: any continuation value is not in scope at the call"
+                "{name}: {kind_label} continuation value is not in scope at the call"
             ));
         }
     }
@@ -2129,13 +2151,13 @@ fn rewire_one_iterator_any_site(
         let idx = header_sources
             .iter()
             .position(|s| s == v)
-            .expect("carried any-call values are header sources");
+            .expect("carried values are header sources");
         done_sources.push(switch_inputs[1 + idx].clone());
     }
     let body_sources: Vec<Variable> = switch_inputs.clone();
     let (body_bb, body_inputs) = graph.create_block_with_arg_vars(body_sources.len());
-    let (done_false, done_false_inputs) = graph.create_block_with_arg_vars(done_sources.len());
-    let (done_true, done_true_inputs) = graph.create_block_with_arg_vars(done_sources.len());
+    let (exhausted, exhausted_inputs) = graph.create_block_with_arg_vars(done_sources.len());
+    let (stop, stop_inputs) = graph.create_block_with_arg_vars(done_sources.len());
 
     let disc = graph.alloc_value_var();
     graph.block_mut(switch_bb).operations.push(SpaceOperation {
@@ -2149,7 +2171,7 @@ fn rewire_one_iterator_any_site(
     });
     let none_link = Link::new_mixed(
         done_sources.iter().cloned().map(LinkArg::Value).collect(),
-        done_false,
+        exhausted,
         Some(ExitCase::Const(ConstValue::Int(0))),
     )
     .with_llexitcase_from_exitcase();
@@ -2195,57 +2217,64 @@ fn rewire_one_iterator_any_site(
         ValueType::Bool,
         &site.args_tuple_suffix,
     )?;
-    let true_args: Vec<Variable> = {
+    let stop_args: Vec<Variable> = {
         let mut args = Vec::with_capacity(carried.len());
         for v in &carried {
             let idx = header_sources
                 .iter()
                 .position(|s| s == v)
-                .expect("carried any-call values are header sources");
+                .expect("carried values are header sources");
             args.push(body_inputs[1 + idx].clone());
         }
         args
     };
-    let mut false_args = vec![it_b, env_b];
-    false_args.extend(body_inputs.iter().skip(3).cloned());
+    let mut continue_args = vec![it_b, env_b];
+    continue_args.extend(body_inputs.iter().skip(3).cloned());
+    let stop_exit = (stop, stop_args);
+    let continue_exit = (header, continue_args);
+    let ((true_bb, true_args), (false_bb, false_args)) = if site.stop_on {
+        (stop_exit, continue_exit)
+    } else {
+        (continue_exit, stop_exit)
+    };
     graph.set_branch(
         body_bb,
         call_result,
-        done_true,
+        true_bb,
         true_args,
-        header,
+        false_bb,
         false_args,
     );
 
-    let false_val = graph.alloc_value_var();
-    graph.block_mut(done_false).operations.push(SpaceOperation {
-        result: Some(false_val.clone()),
-        kind: OpKind::ConstBool(false),
+    let exhausted_val = graph.alloc_value_var();
+    graph.block_mut(exhausted).operations.push(SpaceOperation {
+        result: Some(exhausted_val.clone()),
+        kind: OpKind::ConstBool(!site.stop_on),
     });
-    let false_link_args = reproduce_exit_args(
+    let exhausted_link_args = reproduce_exit_args(
         &saved_exit,
         &site.result_var,
-        &false_val,
+        &exhausted_val,
         &carried,
-        &done_false_inputs,
+        &exhausted_inputs,
         &name,
     )?;
-    close_goto_mixed(graph, done_false, b_target, false_link_args);
+    close_goto_mixed(graph, exhausted, b_target, exhausted_link_args);
 
-    let true_val = graph.alloc_value_var();
-    graph.block_mut(done_true).operations.push(SpaceOperation {
-        result: Some(true_val.clone()),
-        kind: OpKind::ConstBool(true),
+    let stop_val = graph.alloc_value_var();
+    graph.block_mut(stop).operations.push(SpaceOperation {
+        result: Some(stop_val.clone()),
+        kind: OpKind::ConstBool(site.stop_on),
     });
-    let true_link_args = reproduce_exit_args(
+    let stop_link_args = reproduce_exit_args(
         &saved_exit,
         &site.result_var,
-        &true_val,
+        &stop_val,
         &carried,
-        &done_true_inputs,
+        &stop_inputs,
         &name,
     )?;
-    close_goto_mixed(graph, done_true, b_target, true_link_args);
+    close_goto_mixed(graph, stop, b_target, stop_link_args);
 
     let emit_id = graph.blocks[a].id;
     close_goto_mixed(
@@ -5234,6 +5263,7 @@ mod tests {
     fn iterator_any_site(result_var: Variable) -> IteratorAnySite {
         IteratorAnySite {
             result_var,
+            stop_on: true,
             call_once_owner: "test::closure".into(),
             payload_ty: ValueType::Int,
             payload_class_root: None,
@@ -6326,6 +6356,54 @@ mod tests {
             1,
             "native next op on the inner list iterator"
         );
+    }
+
+    /// `all` ends the loop on a false predicate with `false`, goes back to
+    /// the header on a true one, and is `true` on an exhausted iterator.
+    #[test]
+    fn rewrite_lowers_iterator_all_to_the_loop_that_stops_on_false() {
+        let path = |leaf: &str| CallTarget::function_path(["ops", "range", "Range", leaf]);
+        assert!(is_iterator_all_target(&path("all")));
+        assert!(!is_iterator_all_target(&path("any")));
+        assert!(!is_iterator_any_target(&path("all")));
+
+        for stop_on in [true, false] {
+            let (mut g, found) = build_iterator_any_two_blocks();
+            let site = IteratorAnySite {
+                stop_on,
+                ..iterator_any_site(found)
+            };
+            assert_eq!(rewire_iterator_any_sites(&mut g, &[site]).len(), 1);
+            let const_bool = |id: BlockId| {
+                g.block(id).operations.iter().find_map(|op| match op.kind {
+                    OpKind::ConstBool(value) => Some(value),
+                    _ => None,
+                })
+            };
+            let target = |case: ExitCase| {
+                g.blocks
+                    .iter()
+                    .flat_map(|b| &b.exits)
+                    .find(|link| link.exitcase.as_ref() == Some(&case))
+                    .map(|link| link.target)
+                    .expect("switch exit")
+            };
+            assert_eq!(
+                const_bool(target(ExitCase::Bool(stop_on))),
+                Some(stop_on),
+                "the predicate value {stop_on} is the result"
+            );
+            assert_eq!(
+                const_bool(target(ExitCase::Bool(!stop_on))),
+                None,
+                "the other predicate value goes back to the header"
+            );
+            assert_eq!(
+                const_bool(target(ExitCase::Const(ConstValue::Int(0)))),
+                Some(!stop_on),
+                "an exhausted iterator gives the other value"
+            );
+        }
     }
 
     /// An adapter whose inner iterator is not a list `iter` and not a

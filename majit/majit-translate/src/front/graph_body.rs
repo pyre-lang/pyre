@@ -2370,8 +2370,8 @@ mod tests {
         );
         assert_eq!(
             spec_of(&expected_u8).graph.header().return_type.as_deref(),
-            Some("i64"),
-            "u8 instantiation output is the raw Ptr address; declared={declared_paths:?}"
+            Some(crate::translator::rtyper::cutover::CCHARP_RETURN_TYPE),
+            "u8 instantiation output is `rffi.CCHARP`; declared={declared_paths:?}"
         );
         assert_eq!(
             spec_of(&expected_i8).graph.header().return_type.as_deref(),

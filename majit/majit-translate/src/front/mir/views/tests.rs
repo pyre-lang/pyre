@@ -1251,6 +1251,233 @@ fn as_chunks_nested_pair_items_use_the_inner_tuple_owner() {
     );
 }
 
+/// `fn align_to_bytes(items: &[item]) -> usize { items.align_to::<u8>().1.len() }`
+fn align_to_bytes_llbc(types: Vec<serde_json::Value>, item: serde_json::Value) -> Llbc {
+    let n = window_usize();
+    let items = serde_json::json!({"Ref": ["Erased", {"Slice": [item.clone(), null]}, "Shared"]});
+    let bytes = window_shared_slice();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [items.clone(), bytes.clone(), items.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let align_to = window_opaque_fun(
+        1,
+        &["core", "slice", "<Impl>", "align_to"],
+        vec![items.clone()],
+        tuple_ty.clone(),
+    );
+    let slice_len = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "len"],
+        vec![bytes.clone()],
+        n.clone(),
+    );
+    let tuple_place = window_place(serde_json::json!({"Local": 2}), &tuple_ty);
+    let bytes_place = window_place(
+        serde_json::json!({"Projection": [tuple_place, {"Field": [null, 1]}]}),
+        &bytes,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "align_to_bytes"], true),
+        "signature": {"is_unsafe": true, "inputs": [items.clone()], "output": n.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &items),
+                window_local(2, &tuple_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": {
+                                "regions": [],
+                                "types": [item, window_u8()],
+                                "const_generics": [],
+                                "trait_refs": []
+                            }
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &items)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 2}), &tuple_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": bytes_place}]
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    window_llbc(types, vec![caller, align_to, slice_len])
+}
+
+/// The slice of a zero-sized item is all `prefix`, and its length is not a
+/// byte count: the call stays.
+#[test]
+fn align_to_bytes_of_zero_sized_items_keeps_the_call() {
+    let marker = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Marker"], true),
+        "kind": {"Struct": []},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 0,
+                "align": 1,
+                "variant_layouts": [{"field_offsets": []}],
+                "repr": {"transparent": false}
+            }
+        }]
+    });
+    let item = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let llbc = align_to_bytes_llbc(vec![marker], item.clone());
+    let items = serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
+    assert_eq!(
+        super::tyref_f1_shared_slice_item_bytes(&TyRef::Other(items.into()), &llbc),
+        Some(0)
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "align_to_bytes").expect("lower align_to::<u8>");
+    assert!(
+        window_call_leafs(&graph)
+            .iter()
+            .any(|leaf| leaf == "align_to"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+/// A `&[u8]` window has a GC owner that the tuple cannot hold: the call
+/// stays.
+#[test]
+fn align_to_bytes_of_a_byte_window_keeps_the_call() {
+    let llbc = align_to_bytes_llbc(vec![], window_u8());
+    let graph =
+        crate::test_support::lower_function(&llbc, "align_to_bytes").expect("lower align_to::<u8>");
+    assert!(
+        window_call_leafs(&graph)
+            .iter()
+            .any(|leaf| leaf == "align_to"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+/// `[u32]::align_to::<u8>()` builds `(empty, bytes, empty)`: the byte
+/// window is the item address with a length of `len * 4`, `.1` reads it
+/// back as the two words of that window, and the last slice starts after
+/// the last item.
+#[test]
+fn align_to_bytes_builds_the_byte_window_of_the_items() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let llbc = align_to_bytes_llbc(vec![], u32_ty);
+    let graph =
+        crate::test_support::lower_function(&llbc, "align_to_bytes").expect("lower align_to::<u8>");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                if segments.last().is_some_and(|leaf| leaf == "align_to")
+        )),
+        "align_to is lowered; graph={}",
+        graph.dump()
+    );
+    let four = ops
+        .iter()
+        .find_map(|op| matches!(op.kind, OpKind::ConstUInt(4)).then(|| op.result.clone()))
+        .flatten()
+        .unwrap_or_else(|| panic!("item size; graph={}", graph.dump()));
+    let (len, byte_len) = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::BinOp {
+                op: name, lhs, rhs, ..
+            } if name == "mul" && *rhs == four => Some((lhs.clone(), op.result.clone()?)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("len * 4; graph={}", graph.dump()));
+    let stored = |name: &str, part: crate::model::VecFieldPart| {
+        ops.iter()
+            .find_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, value, .. }
+                    if field.name == name && field.vec_part == Some(part) =>
+                {
+                    value.as_variable().cloned()
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} {part:?}; graph={}", graph.dump()))
+    };
+    use crate::model::VecFieldPart::{FatData, FatLen};
+    assert_eq!(stored("__pos_1", FatLen), byte_len);
+    let empty = stored("__pos_0", FatLen);
+    assert_eq!(stored("__pos_2", FatLen), empty);
+    assert!(
+        ops.iter()
+            .any(|op| op.result.as_ref() == Some(&empty) && matches!(op.kind, OpKind::ConstUInt(0))),
+        "prefix and suffix are empty; graph={}",
+        graph.dump()
+    );
+    // The address of the last slice is `direct_ptradd(items, len)`, stored
+    // as an integer word.
+    let mut end = stored("__pos_2", FatData);
+    let moved = loop {
+        let Some(OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        }) = ops
+            .iter()
+            .find(|op| op.result.as_ref() == Some(&end))
+            .map(|op| &op.kind)
+        else {
+            panic!("the last slice is not moved; graph={}", graph.dump());
+        };
+        if segments.last().is_some_and(|leaf| leaf == "direct_ptradd") {
+            break args[1].clone();
+        }
+        end = args
+            .iter()
+            .find_map(|arg| arg.as_variable().cloned())
+            .unwrap_or_else(|| panic!("cast operand; graph={}", graph.dump()));
+    };
+    assert_eq!(moved, LinkArg::Value(len), "graph={}", graph.dump());
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__pos_1" && field.vec_part == Some(FatLen)
+        )),
+        "`.1` reads the window length; graph={}",
+        graph.dump()
+    );
+}
+
 /// [`tyref_pair_field_kind`] of `&&[u64]` is `None`; `&[u64]` is `Int`.
 #[test]
 fn tyref_pair_field_kind_nested_ref_is_not_a_pair() {

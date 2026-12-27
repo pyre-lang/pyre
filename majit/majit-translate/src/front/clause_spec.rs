@@ -3673,14 +3673,8 @@ mod tests {
         let ty1 = json!({"FnDef": {"kind": {"Fun": 1}, "generics": generics}});
         let display0 = spec_type_name(&ty0, &llbc, 0, false);
         let display1 = spec_type_name(&ty1, &llbc, 0, false);
-        assert!(
-            !display0.contains("parent#2"),
-            "display spec_type_name of FnDef stays canonical JSON, got {display0}"
-        );
-        assert!(
-            !display1.contains("parent#3"),
-            "display spec_type_name of FnDef stays canonical JSON, got {display1}"
-        );
+        assert!(display0.contains("parent#2"), "{display0}");
+        assert!(display1.contains("parent#3"), "{display1}");
         let named0 = crate::front::mir::identity_type_value(&llbc, &ty0, 0);
         let named1 = crate::front::mir::identity_type_value(&llbc, &ty1, 0);
         assert!(named0.contains("parent#2"), "{named0}");
