@@ -129,7 +129,7 @@ pub fn alloc_utf8_payload_stable(bytes: &[u8]) -> *mut UnicodeValueStorage {
         ((p as *mut u8).add(crate::lowlevel_string::LOWLEVEL_STRING_LEN_OFFSET) as *mut usize)
             .write(bytes.len());
     }
-    fill_utf8_payload_chars(p, bytes)
+    fill_utf8_payload_chars(p as *mut UnicodeValueStorage, bytes)
 }
 
 /// `rutf8.codepoints_in_utf8` over a whole buffer (`objspace.py` `newtext`).
