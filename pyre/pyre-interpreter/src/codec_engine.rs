@@ -4,6 +4,11 @@
 //! module supplies the `EncodeContext` / `DecodeContext` adapter and
 //! routes named / registered handlers through the same UnicodeError
 //! objects the rest of pyre already builds.
+//!
+//! Every `unicodehelper.py` decoder walks its input in a `while` loop, so
+//! `policy.py` `look_inside_graph` leaves the loop residual. Here the loop is
+//! in another crate and the entry point is the only graph the JIT can meet,
+//! so the decoders carry `dont_look_inside` themselves.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -332,11 +337,13 @@ pub fn encode_latin1(
     )
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_ascii(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
     let ctx = PyreDecodeContext::new(encodings::ascii::ENCODING_NAME, data, Rc::new(Cell::new(0)));
     encodings::ascii::decode(ctx, &PyreErrors { errors }).map(|(text, _)| text)
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_latin1(data: Vec<u8>, errors: &str) -> Result<Wtf8Buf, crate::PyError> {
     let ctx = PyreDecodeContext::new(
         encodings::latin_1::ENCODING_NAME,
@@ -385,6 +392,7 @@ pub fn encode_utf32(
 /// Bare `utf-16` / `utf-32` still use native/BOM detection, but a
 /// `UnicodeDecodeError.encoding` names the effective `-le` / `-be`
 /// spelling the settled byte order selected.
+#[majit_macros::dont_look_inside]
 pub fn decode_utf16_32(
     data: &[u8],
     is32: bool,
@@ -404,6 +412,7 @@ pub fn decode_utf16_32(
     Ok((text, adjust_consumed(consumed, &pos_delta), byteorder))
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_unicode_escape(
     data: Vec<u8>,
     errors: &str,
@@ -423,6 +432,7 @@ pub fn decode_unicode_escape(
     Ok((text, consumed, note))
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_raw_unicode_escape(
     data: Vec<u8>,
     errors: &str,
@@ -442,6 +452,7 @@ pub fn decode_raw_unicode_escape(
     Ok((text, consumed))
 }
 
+#[majit_macros::dont_look_inside]
 pub fn decode_utf7(
     data: Vec<u8>,
     errors: &str,
