@@ -1681,17 +1681,6 @@ unsafe fn attr_migrates_to_boxed(attr: MapRef) -> bool {
         .get()
 }
 
-/// [`direct_read`]'s migration half alone, for a caller that has already taken
-/// the value through `prim_direct_read` off the same node.
-///
-/// # Safety
-/// `attr` must point to a live `PlainAttribute`; `obj` to its live carrier.
-unsafe fn migrate_to_boxed_if_frozen<O: MapdictObject>(attr: MapRef, obj: &mut O) {
-    if unsafe { attr_migrates_to_boxed(attr) } {
-        unsafe { convert_to_boxed(obj) };
-    }
-}
-
 /// mapdict.py `_fill_cache`. Store the resolved `(map, attr,
 /// version_tag)` into slot `nameindex`. PyPy's `INVALID_CACHE_ENTRY` is a `None`
 /// slot, so a fill always writes `Some(entry)`.
@@ -6844,13 +6833,39 @@ unsafe fn dict_nodes_in_order<O: MapdictObject>(inst: &O) -> Vec<MapRef> {
 ///
 /// Sequential `pin_root` would query after the first write and leave later
 /// entries unrooted while they move (`framework.py` `push_roots`). mapdict.py
-/// `IteratorMixin._init` keeps this snapshot in a GC list (`attrs`).
+/// `MapDictStrategy.copy` keeps this snapshot in a GC list (`attrs`).
 fn pin_dict_node_snapshot(nodes: &[MapRef]) -> usize {
     // SAFETY: MapRef and PyObjectRef are pointer-sized GC object words;
     // `pin_roots` only copies the bits onto the shadow stack.
     pyre_object::gc_roots::pin_roots(unsafe {
         std::slice::from_raw_parts(nodes.as_ptr().cast(), nodes.len())
     })
+}
+
+/// mapdict.py `IteratorMixin._init` keeps `attrs`, the attribute names;
+/// publishes them as one root run.
+///
+/// # Safety
+/// Every node must be a live `PlainAttribute`.
+unsafe fn pin_dict_attr_names(nodes: &[MapRef]) -> usize {
+    let mut attrs: Vec<PyObjectRef> = Vec::new();
+    let mut i: usize = 0;
+    while i < nodes.len() {
+        attrs.push((*nodes[i]).as_plain().name as PyObjectRef);
+        i += 1;
+    }
+    pyre_object::gc_roots::pin_roots(&attrs)
+}
+
+/// Read the `STR` published by [`pin_dict_attr_names`] as `&Wtf8`
+/// (`PlainAttribute::name_wtf8`).
+///
+/// # Safety
+/// The slot holds a name published by [`pin_dict_attr_names`], and stays
+/// published while the borrow is used (the `STR` does not move:
+/// `alloc_utf8_payload_stable`).
+unsafe fn pinned_attr_name<'a>(slot: usize) -> &'a Wtf8 {
+    utf8_payload_wtf8(pyre_object::gc_roots::shadow_stack_get(slot) as *mut UnicodeValueStorage)
 }
 
 /// `MapDictStrategy.iterkeys` materialised (mapdict.py / w_keys) —
@@ -6869,18 +6884,17 @@ pub unsafe fn instance_node_dict_keys(obj: PyObjectRef) -> Vec<PyObjectRef> {
         ensure_mapdict_initialized(obj);
         let inst = mapdict_carrier(obj);
         let nodes = dict_nodes_in_order(&inst);
-        // mapdict.py `MapDictIteratorKeys.next_key_entry`: reload each node from
-        // the published run after `IteratorMixin._init`.
+        // mapdict.py `IteratorMixin._init` / `MapDictIteratorKeys.next_key_entry`.
         let node_count = nodes.len();
-        let node_base = pin_dict_node_snapshot(&nodes);
+        let name_base = pin_dict_attr_names(&nodes);
         let mut keys: Vec<PyObjectRef> = Vec::new();
         let mut i: usize = 0;
         while i < node_count {
-            let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let name = (*node).as_plain().name_wtf8();
-            // baseobjspace.py:new_interned_str / mapdict.py attribute names:
-            // materialising an instance dictionary must return the canonical
-            // interned name object, not a fresh equal string on every iteration.
+            let name = pinned_attr_name(name_base + i);
+            // Attribute names are interned, so `next(iter(vars(o))) is "x"`
+            // holds and two iterations return the same key object;
+            // `space.newtext(attr)` would return a new object for a name
+            // built at run time.
             keys.push(pyre_object::unicodeobject::box_str_constant(name));
             i += 1;
         }
@@ -6891,16 +6905,9 @@ pub unsafe fn instance_node_dict_keys(obj: PyObjectRef) -> Vec<PyObjectRef> {
 /// `MapDictStrategy` values materialised (mapdict.py) — the DICT
 /// attribute values in insertion order. `dont_look_inside` (same rationale).
 ///
-/// Reads via `prim_direct_read` (the pure `_prim_direct_read`), intentionally
-/// omitting the `_direct_read` convert-on-read tail (mapdict.py). That
-/// tail is value-invisible — it returns the same box and only re-lays-out
-/// storage — and upstream performs it safely only because `MapDictIterator*`
-/// is name-keyed and lazy, re-resolving each attr against the rebuilt map on
-/// every `next_*`. This materialiser instead snapshots raw node pointers up
-/// front; converting mid-walk would `_set_mapdict_storage_and_map` in place and
-/// leave the already-snapshotted nodes' `storageindex` desynced against the
-/// re-laid-out storage Vec. The migrate stays at the name-keyed getattr
-/// boundary (`instance_node_getdictvalue`), matching upstream's read site.
+/// Each name is re-resolved on the current map because the conversion of one
+/// attribute replaces the instance's map (`MapDictIteratorValues.next_value_entry`
+/// / `getdictvalue`).
 ///
 /// # Safety
 /// `obj` must be a live `W_ObjectObject` backing a hasdict instance.
@@ -6914,10 +6921,9 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
         ensure_mapdict_initialized(obj);
         let inst = mapdict_carrier(obj);
         let nodes = dict_nodes_in_order(&inst);
-        // mapdict.py `MapDictIteratorValues.next_value_entry`: reload each node
-        // from the published run after `IteratorMixin._init`.
+        // mapdict.py `IteratorMixin._init` / `MapDictIteratorValues.next_value_entry`.
         let node_count = nodes.len();
-        let node_base = pin_dict_node_snapshot(&nodes);
+        let name_base = pin_dict_attr_names(&nodes);
         // A value the read had to box is named by nothing the collector walks
         // until this `Vec` is handed on, and old-gen birth buys immobility rather
         // than survival, so the walk's own allocations can sweep one collected
@@ -6926,11 +6932,16 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
         let mut vals: Vec<PyObjectRef> = Vec::new();
         let mut i: usize = 0;
         while i < node_count {
-            let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let inst = mapdict_carrier(roots.get(obj_slot));
-            let w_value = prim_direct_read(node, &inst);
-            let w_value = roots.pin_root(w_value);
-            vals.push(w_value);
+            let name = pinned_attr_name(name_base + i);
+            let mut inst = mapdict_carrier(roots.get(obj_slot));
+            let map = inst._get_mapdict_map();
+            match node_read_converting(map, &mut inst, name, DICT) {
+                Ok(Some(w_value)) => {
+                    let w_value = roots.pin_root(w_value);
+                    vals.push(w_value);
+                }
+                Ok(None) | Err(_) => break,
+            }
             i += 1;
         }
         for (i, slot) in vals.iter_mut().enumerate() {
@@ -6943,8 +6954,9 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
 /// `MapDictStrategy` items materialised (mapdict.py) — (str key,
 /// value) pairs in insertion order. `dont_look_inside` (same rationale).
 ///
-/// Uses the pure `prim_direct_read` and omits the `_direct_read` convert-on-
-/// read tail for the same reason as [`instance_node_dict_values`].
+/// Each name is re-resolved on the current map because the conversion of one
+/// attribute replaces the instance's map (`MapDictIteratorItems.next_item_entry`
+/// / `getdictvalue`).
 ///
 /// # Safety
 /// `obj` must be a live `W_ObjectObject` backing a hasdict instance.
@@ -6958,10 +6970,9 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
         ensure_mapdict_initialized(obj);
         let inst = mapdict_carrier(obj);
         let nodes = dict_nodes_in_order(&inst);
-        // mapdict.py `MapDictIteratorItems.next_item_entry`: reload each node from
-        // the published run after `IteratorMixin._init`.
+        // mapdict.py `IteratorMixin._init` / `MapDictIteratorItems.next_item_entry`.
         let node_count = nodes.len();
-        let node_base = pin_dict_node_snapshot(&nodes);
+        let name_base = pin_dict_attr_names(&nodes);
         // A value the read had to box is named by nothing the collector walks
         // until this `Vec` is handed on, and old-gen birth buys immobility rather
         // than survival, so the walk's own allocations can sweep one collected
@@ -6971,14 +6982,18 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
         let mut out: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
         let mut i: usize = 0;
         while i < node_count {
-            let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let name = (*node).as_plain().name_wtf8();
+            let name = pinned_attr_name(name_base + i);
             let w_key = pyre_object::unicodeobject::box_str_constant(name);
-            let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let inst = mapdict_carrier(roots.get(obj_slot));
-            let w_value = prim_direct_read(node, &inst);
-            let w_value = roots.pin_root(w_value);
-            out.push((w_key, w_value));
+            let name = pinned_attr_name(name_base + i);
+            let mut inst = mapdict_carrier(roots.get(obj_slot));
+            let map = inst._get_mapdict_map();
+            match node_read_converting(map, &mut inst, name, DICT) {
+                Ok(Some(w_value)) => {
+                    let w_value = roots.pin_root(w_value);
+                    out.push((w_key, w_value));
+                }
+                Ok(None) | Err(_) => break,
+            }
             i += 1;
         }
         for (i, entry) in out.iter_mut().enumerate() {
@@ -7390,33 +7405,25 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         let Some(curr) = node_search(map, DICT) else {
             return None;
         };
-        let key = (*curr).as_plain().name_wtf8();
         // mapdict.py reads the value with `getitem_str(w_dict, key)`, but
         // the trait's `getitem_str` takes a one-word rstr `STR` and a node name is WTF-8:
         // `setitem` stores the full name (mapdict.py), so a lone surrogate
-        // is a node here and has no `&str` form. The `node_search` hit makes
-        // the value-present arm explicit: `node_read` would return
-        // `Some(prim_direct_read(curr, inst))` (mapdict.py).
+        // is a node here and has no `&str` form. `direct_read` is the converting
+        // read `getitem_str` → `getdictvalue` takes (`_direct_read`).
         //
-        // Box the key before the read's conversion tail runs: `key` borrows the
-        // map node, and the migration below replaces the instance's map.
-        //
-        // Boxing, the read and the migration all allocate, so each is a point
-        // where a minor collection can forward a nursery address out from under
-        // a Rust local. Pin the carrier and the two results and read them back
-        // from the shadow stack after every such call. `map`, `curr` and `key`
-        // need no pin: map nodes are not GC-allocated.
+        // Pin `curr` before boxing the key: `box_str_constant` allocates and
+        // can collect. Reload `curr` from the shadow stack for the converting
+        // read. Pin the carrier and the two results and read them back after
+        // every allocating call.
+        let curr_slot = pyre_object::gc_roots::pin_roots(&[curr as PyObjectRef]);
+        let key = (*(pyre_object::gc_roots::shadow_stack_get(curr_slot) as MapRef))
+            .as_plain()
+            .name_wtf8();
         let key_slot =
             pyre_object::gc_roots::pin_roots(&[pyre_object::unicodeobject::box_str_constant(key)]);
-        let inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        let value_slot = pyre_object::gc_roots::pin_roots(&[prim_direct_read(curr, &inst)]);
-        // `prim_direct_read` is only `_prim_direct_read` (mapdict.py).
-        // The read still owes `_direct_read`'s tail (mapdict.py): an
-        // unboxed attribute whose terminator has stopped allowing unboxing
-        // converts the whole instance to boxed storage. `getdictvalue` pairs
-        // the two the same way.
+        let curr = pyre_object::gc_roots::shadow_stack_get(curr_slot) as MapRef;
         let mut inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        migrate_to_boxed_if_frozen(curr, &mut inst);
+        let value_slot = pyre_object::gc_roots::pin_roots(&[direct_read(curr, &mut inst)]);
         self.delitem(
             pyre_object::gc_roots::shadow_stack_get(dict_slot),
             pyre_object::gc_roots::shadow_stack_get(key_slot),
@@ -7429,36 +7436,50 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
     }
 
     /// mapdict.py `copy`.
+    ///
+    /// Snapshots the DICT nodes (`attrs.append(curr_map)`), then stores
+    /// `space.newtext(map.name)` → `map._prim_direct_read(w_obj)` into a
+    /// UnicodeDictStrategy copy. The copy does not convert. Every GC value is
+    /// read back from its root slot right before use; the copy dict stays
+    /// pinned.
     unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
         use pyre_object::dictmultiobject::DictStrategyMethods;
 
-        // Both dicts move, and every step after the receiver arrives collects:
-        // the copy and its storage are allocated, materialising the items boxes
-        // each unboxed attribute, and a store hashes its key through `__hash__`.
-        // Publish the receiver and the copy and read each back at its use. The
-        // item values are published as one run before the first store, because
-        // a store that relocates one of them would leave every entry still to
-        // come naming a pre-move address; the names are interned constants,
-        // which do not move.
+        let w_obj = mapdict_strategy_unerase(w_dict);
         let _roots = pyre_object::gc_roots::push_roots();
-        let dict_slot = pyre_object::gc_roots::pin_roots(&[w_dict]);
+        let obj_slot = pyre_object::gc_roots::pin_roots(&[w_obj]);
         let copy_slot = pyre_object::gc_roots::pin_roots(&[pyre_object::w_dict_new_with(
             pyre_object::dictmultiobject::unicode_dict_strategy_ref(),
             pyre_object::dictmultiobject::UnicodeDictStrategy::cached().get_empty_storage(),
         )]);
-        let items = instance_node_dict_items(mapdict_strategy_unerase(
-            pyre_object::gc_roots::shadow_stack_get(dict_slot),
-        ));
-        let values: Vec<PyObjectRef> = items.iter().map(|&(_, w_value)| w_value).collect();
-        let values_slot = pyre_object::gc_roots::pin_roots(&values);
-        for (i, &(w_key, _)) in items.iter().enumerate() {
-            pyre_object::w_dict_store(
-                pyre_object::gc_roots::shadow_stack_get(copy_slot),
-                w_key,
-                pyre_object::gc_roots::shadow_stack_get(values_slot + i),
-            );
-        }
-        pyre_object::gc_roots::shadow_stack_get(copy_slot)
+        let mut obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        pyre_object::with_objlock!(instance_lock; obj => {
+            let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            ensure_mapdict_initialized(w_obj);
+            let inst = mapdict_carrier(w_obj);
+            let nodes = dict_nodes_in_order(&inst);
+            let node_count = nodes.len();
+            let node_base = pin_dict_node_snapshot(&nodes);
+            let mut i: usize = 0;
+            while i < node_count {
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let name = (*node).as_plain().name_wtf8();
+                let key_slot = pyre_object::gc_roots::pin_roots(&[
+                    pyre_object::unicodeobject::box_str_constant(name),
+                ]);
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+                let value_slot =
+                    pyre_object::gc_roots::pin_roots(&[prim_direct_read(node, &inst)]);
+                pyre_object::w_dict_store(
+                    pyre_object::gc_roots::shadow_stack_get(copy_slot),
+                    pyre_object::gc_roots::shadow_stack_get(key_slot),
+                    pyre_object::gc_roots::shadow_stack_get(value_slot),
+                );
+                i += 1;
+            }
+            pyre_object::gc_roots::shadow_stack_get(copy_slot)
+        })
     }
 
     /// mapdict.py:1268-1276 iterator order.
@@ -7487,12 +7508,12 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         pyre_object::with_objlock!(instance_lock; obj => {
             let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             ensure_mapdict_initialized(w_obj);
-            let inst = mapdict_carrier(w_obj);
+            let mut inst = mapdict_carrier(w_obj);
             let nodes = dict_nodes_in_order(&inst);
             let Some(node) = nodes.get(index).copied() else {
                 return pyre_object::PY_NULL;
             };
-            prim_direct_read(node, &inst)
+            direct_read(node, &mut inst)
         })
     }
 
@@ -7506,12 +7527,12 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             let w_obj = roots.get(obj_slot);
             ensure_mapdict_initialized(w_obj);
             let inst = mapdict_carrier(w_obj);
-            // Same walk as `instance_node_dict_items`, so the same bracket: a value
-            // the read had to box is named by nothing the collector walks until the
-            // `Vec` is handed on, and old-gen birth buys immobility rather than
-            // survival, so the walk's own allocations can sweep one collected
-            // earlier.  Pin each value at its read and copy the run back once the
-            // walk is over; the names are immortal interned constants.
+            // Newest-first names (`MapDictKeyIteratorReversed`). Each name is
+            // re-resolved on the current map because the conversion of one
+            // attribute replaces the instance's map. A value the read had to
+            // box is named by nothing the collector walks until the `Vec` is
+            // handed on, so pin each value at its read and copy the run back;
+            // the names are immortal interned constants.
             let mut nodes: Vec<MapRef> = Vec::new();
             let mut curr = node_search(inst._get_mapdict_map(), DICT);
             while let Some(node) = curr {
@@ -7519,18 +7540,23 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
                 curr = node_search((*node).as_plain().back, DICT);
             }
             let node_count = nodes.len();
-            let node_base = pin_dict_node_snapshot(&nodes);
+            let name_base = pin_dict_attr_names(&nodes);
             let values_base = pyre_object::gc_roots::shadow_stack_len();
             let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
             let mut i: usize = 0;
             while i < node_count {
-                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-                let w_key = pyre_object::unicodeobject::box_str_constant((*node).as_plain().name_wtf8());
-                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-                let inst = mapdict_carrier(roots.get(obj_slot));
-                let w_value = prim_direct_read(node, &inst);
-                let w_value = roots.pin_root(w_value);
-                items.push((w_key, w_value));
+                let name = pinned_attr_name(name_base + i);
+                let w_key = pyre_object::unicodeobject::box_str_constant(name);
+                let name = pinned_attr_name(name_base + i);
+                let mut inst = mapdict_carrier(roots.get(obj_slot));
+                let map = inst._get_mapdict_map();
+                match node_read_converting(map, &mut inst, name, DICT) {
+                    Ok(Some(w_value)) => {
+                        let w_value = roots.pin_root(w_value);
+                        items.push((w_key, w_value));
+                    }
+                    Ok(None) | Err(_) => break,
+                }
                 i += 1;
             }
             for (i, entry) in items.iter_mut().enumerate() {
@@ -9451,13 +9477,75 @@ mod tests {
             // mapdict.py — a read now lazily migrates obj to boxed storage.
             let m = obj._get_mapdict_map();
             let attr = find_map_attr(m, wn("x"), DICT).unwrap();
-            migrate_to_boxed_if_frozen(attr, &mut obj);
+            let w_value = direct_read(attr, &mut obj);
+            assert_eq!(pyre_object::w_int_get_value(w_value), 10);
             // the rebuilt map's attribute is boxed; the value is preserved.
             assert!(!(*obj.map).is_unboxed_plain());
             let m = obj._get_mapdict_map();
             assert_eq!(
                 pyre_object::w_int_get_value(node_read(m, &obj, wn("x"), DICT).unwrap()),
                 10
+            );
+        }
+    }
+
+    #[test]
+    fn dict_iteration_converts_attributes_of_a_frozen_class() {
+        unsafe {
+            let setup = || {
+                let term = new_dict_terminator(std::ptr::null_mut());
+                let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
+                let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
+                obj._set_mapdict_map(term);
+                assert!(instance_node_setdictvalue(
+                    obj_ref,
+                    wn("x"),
+                    pyre_object::w_int_new(5)
+                ));
+                assert!(instance_node_setdictvalue(
+                    obj_ref,
+                    wn("y"),
+                    pyre_object::w_int_new(6)
+                ));
+                let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+                assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+                (term, obj_ref)
+            };
+
+            let (term, obj_ref) = setup();
+            (*term).as_terminator().set_allow_unboxing(false);
+            let values = instance_node_dict_values(obj_ref);
+            assert_eq!(values.len(), 2);
+            assert_eq!(pyre_object::w_int_get_value(values[0]), 5);
+            assert_eq!(pyre_object::w_int_get_value(values[1]), 6);
+            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+            assert!(!(*obj._get_mapdict_map()).is_unboxed_plain());
+            assert_eq!(
+                pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("x")).unwrap()),
+                5
+            );
+            assert_eq!(
+                pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("y")).unwrap()),
+                6
+            );
+
+            let (term, obj_ref) = setup();
+            (*term).as_terminator().set_allow_unboxing(false);
+            let items = instance_node_dict_items(obj_ref);
+            assert_eq!(items.len(), 2);
+            assert_eq!(pyre_object::w_str_get_wtf8(items[0].0), "x");
+            assert_eq!(pyre_object::w_int_get_value(items[0].1), 5);
+            assert_eq!(pyre_object::w_str_get_wtf8(items[1].0), "y");
+            assert_eq!(pyre_object::w_int_get_value(items[1].1), 6);
+            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
+            assert!(!(*obj._get_mapdict_map()).is_unboxed_plain());
+            assert_eq!(
+                pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("x")).unwrap()),
+                5
+            );
+            assert_eq!(
+                pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("y")).unwrap()),
+                6
             );
         }
     }

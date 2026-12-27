@@ -2714,7 +2714,7 @@ unsafe fn push_root_into(entries: *mut Vec<ResumeRefRoots>, slot: &mut GcRef) {
 /// `slice` must remain alive and at a fixed address until the matching
 /// `pop_resume_ref_roots_to` runs.  Both the `virtuals_cache` and a
 /// blackhole frame's `registers_r` are stable after allocation
-/// (`prepare_virtuals` / `setposition` size them once; later fills only
+/// (`_prepare_virtuals` / `setposition` size them once; later fills only
 /// index), so the captured pointer stays valid for the whole window.
 /// A pooled interpreter's `registers_r` is not this case: `setposition`
 /// may grow the Vec, so `register_bh_interp_with_live` walks the live
@@ -2874,7 +2874,7 @@ impl ResumeRefRootsDepthGuard {
     /// `slice` must remain alive and at a fixed address until the matching
     /// `pop_resume_ref_roots_to` runs.  Both the `virtuals_cache` and a
     /// blackhole frame's `registers_r` are stable after allocation
-    /// (`prepare_virtuals` / `setposition` size them once; later fills only
+    /// (`_prepare_virtuals` / `setposition` size them once; later fills only
     /// index), so the captured pointer stays valid for the whole window.
     /// A pooled interpreter's `registers_r` is not this case: `setposition`
     /// may grow the Vec, so `register_bh_interp_with_live` walks the live

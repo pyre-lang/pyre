@@ -12129,9 +12129,9 @@ fn init_frame_type(ns: PyObjectRef) {
 
 /// `pypy/objspace/std/dictmultiobject.py:1605-1623`
 /// `_all_contained_in` + `_is_set_like` — shared helpers for
-/// `SetLikeDictView`'s comparison + set-op dispatch.  Pyre folds
-/// the three view types into one `W_DictViewObject`, so kind-aware
-/// branching happens here.
+/// `SetLikeDictView`'s comparison + set-op dispatch.  The three
+/// classes embed `W_DictViewObject`, and `kind` in the base is what
+/// the shared readers dispatch on.
 fn dict_view_is_set_like(obj: pyre_object::PyObjectRef) -> bool {
     if obj.is_null() {
         return false;

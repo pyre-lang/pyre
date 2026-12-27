@@ -3836,7 +3836,7 @@ impl crate::resume::VirtualizableInfo for VirtualizableInfo {
         // no write — upstream has no such case at all, `cast_gcref_to_vtype`
         // hands `setattr` a null and it crashes — but the read still happens.
         for (field_index, field) in self.static_fields.iter().enumerate() {
-            let value = reader.next_value_of_type(field.field_type);
+            let value = reader.load_next_value_of_type(field.field_type);
             let vable_ptr = reader.virtualizable_ptr as *mut u8;
             if !vable_ptr.is_null() {
                 unsafe {
@@ -3863,7 +3863,7 @@ impl crate::resume::VirtualizableInfo for VirtualizableInfo {
             let base = (array.item_type != Type::Ref)
                 .then(|| unsafe { vable_array_write_base(vable_ptr, array) });
             for j in 0..arr_len {
-                let value = reader.next_value_of_type(array.item_type);
+                let value = reader.load_next_value_of_type(array.item_type);
                 // `next_ref` / `getvirtual_ptr` can malloc; the GC transform
                 // roots the decoded GCREF local across the store. Re-read
                 // `virtualizable_ptr` after that malloc — it is the live

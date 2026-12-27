@@ -3503,7 +3503,7 @@ impl<'a> Lowering<'a> {
                         &self.raw_alloc_flavor_structs,
                         self.struct_fields,
                     ) || self.place_is_cell_address_repr(parent)?
-                        || matches!(&parent.kind, PlaceKind::Local(local) if self.is_cell_local(*local as usize));
+                        || matches!(&parent.kind, PlaceKind::Local(local) if self.is_raw_cell_local(*local as usize));
                     let next_elem = if through_raw_cell {
                         ProjectionElem::Atom("Deref".to_string())
                     } else {
@@ -3527,7 +3527,7 @@ impl<'a> Lowering<'a> {
                         self.gc_struct_ids,
                         &self.raw_alloc_flavor_structs,
                         self.struct_fields,
-                    ) || self.is_cell_local(local as usize);
+                    ) || self.is_raw_cell_local(local as usize);
                     if through_raw_cell {
                         return self.emit_projection_write(
                             mir_bb,
@@ -4815,7 +4815,7 @@ impl<'a> Lowering<'a> {
             BorrowReferent::Place { place, locals } => {
                 match &place.kind {
                     PlaceKind::Local(borrowed) => {
-                        self.local_var[*borrowed as usize] = Some(LocalValue::One(value.clone()));
+                        self.bind_local_word(mir_bb, *borrowed as usize, value.clone())?;
                     }
                     PlaceKind::Projection(inner, elem) => {
                         self.with_captured_locals(mir_bb, locals, |this| {
@@ -6078,6 +6078,7 @@ impl<'a> Lowering<'a> {
     /// cell writes `value` (`emit_error_carrier_deref_store`). Independent
     /// copies keep the old word; `shadowcolor.py` `expand_one_pop_roots`
     /// restores each live variable at its reload site (`PyError::reload`).
+    /// A promoted local's cell takes the word.
     fn emit_error_carrier_dest_assignment(
         &mut self,
         mir_bb: usize,
@@ -6085,6 +6086,12 @@ impl<'a> Lowering<'a> {
         mutref_cell: Option<Variable>,
         retagged: Variable,
     ) -> Result<Option<OpKind>, LowerError> {
+        if let Some(local) = dest_local
+            && self.gc_cell_root(local).is_some()
+        {
+            self.emit_cell_store(mir_bb, local, retagged)?;
+            return Ok(None);
+        }
         if let Some(local) = dest_local
             && let Some(root) = self
                 .gc_mut_ref_cell_root(local)
@@ -7459,6 +7466,15 @@ impl<'a> Lowering<'a> {
                     let v = self.emit_cell_pointer_cast(mir_bb, dest_ty, v);
                     return Ok((None, v));
                 }
+                if let PlaceKind::Local(id) = place.kind {
+                    let local = id as usize;
+                    if self.gc_cell_root(local).is_some() {
+                        if borrow_kind_is_exclusive(&kind) {
+                            return Ok((None, self.defined_local(mir_bb, local)?));
+                        }
+                        return Ok((None, self.emit_cell_load(mir_bb, local)?));
+                    }
+                }
                 // `&mut *p` of a cell parameter is that cell. The reborrow
                 // does not load `value`.
                 if borrow_kind_is_exclusive(&kind)
@@ -8517,23 +8533,37 @@ impl<'a> Lowering<'a> {
                                 };
                                 match self.classify_fn_family_args_item(mir_bb, &op)? {
                                     GcMutRefArg::WholeLocal(local) => {
-                                        let current = self
-                                            .local_var
-                                            .get(local)
-                                            .and_then(Clone::clone)
-                                            .ok_or_else(gc_mut_ref_not_whole_local)?;
-                                        let cell = self.emit_gc_mut_ref_cell(
-                                            mir_bb,
-                                            &root,
-                                            current.one()?,
-                                        );
-                                        fn_family_args_captures.push(FnFamilyArgsCapture {
-                                            index: i,
-                                            root,
-                                            target: FnFamilyArgsCopyTarget::Local(local),
-                                        });
-                                        arg_vars.push(cell);
-                                        pair_lens.push(None);
+                                        if self.gc_cell_root(local).is_some() {
+                                            let current = self
+                                                .local_var
+                                                .get(local)
+                                                .and_then(Clone::clone)
+                                                .ok_or_else(|| {
+                                                    LowerError::Unsupported(format!(
+                                                        "bb{mir_bb}: GC reference cell {local} before its definition"
+                                                    ))
+                                                })?;
+                                            arg_vars.push(current.one()?);
+                                            pair_lens.push(None);
+                                        } else {
+                                            let current = self
+                                                .local_var
+                                                .get(local)
+                                                .and_then(Clone::clone)
+                                                .ok_or_else(gc_mut_ref_not_whole_local)?;
+                                            let cell = self.emit_gc_mut_ref_cell(
+                                                mir_bb,
+                                                &root,
+                                                current.one()?,
+                                            );
+                                            fn_family_args_captures.push(FnFamilyArgsCapture {
+                                                index: i,
+                                                root,
+                                                target: FnFamilyArgsCopyTarget::Local(local),
+                                            });
+                                            arg_vars.push(cell);
+                                            pair_lens.push(None);
+                                        }
                                     }
                                     GcMutRefArg::Place { place, locals } => {
                                         let value =

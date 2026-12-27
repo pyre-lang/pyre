@@ -157,25 +157,11 @@ pub(in crate::front::mir) fn simplify_lowered_graph_expanding(
     // taken link and the dead arm is emptied — the registry lift
     // (`translate_op`) walks blocks by index, so a disconnected arm
     // reading an unliftable static (`SMALL_INTS`) would otherwise
-    // still fail the whole graph.  `constant_fold_graph` link folding
-    // is a fixpoint (`backendopt/constfold.py`): rewiring one
-    // constant switch can make a nested guard single-predecessor, so
-    // fold, `eliminate_empty_blocks`, and `clear_unreachable_blocks`
-    // repeat until an iteration folds nothing.  This runs before
+    // still fail the whole graph.  This runs before
     // `remove_assertion_errors` so a ConstBool(false) match-guard
     // selects the abort arm; pruning the abort first would keep the
     // null_mut arm as the only remaining exit.
-    loop {
-        crate::model::eliminate_empty_blocks(graph);
-        crate::model::clear_unreachable_blocks(graph);
-        let folded = crate::model::fold_constant_exitswitch(graph)
-            + crate::model::rewire_links_for_known_exitswitch(graph);
-        if folded == 0 {
-            break;
-        }
-        crate::model::clear_unreachable_blocks(graph);
-        dirty = true;
-    }
+    dirty |= crate::model_constfold::constant_fold_graph(graph);
     // Bring the raise into the shape `remove_assertion_errors` matches: the
     // MIR front builds the exception in a block of its own, where upstream's
     // flow space links straight to `exceptblock`.

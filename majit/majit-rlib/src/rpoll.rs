@@ -5,7 +5,7 @@
 
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use indexmap::IndexMap;
 
 use crate::_rsocket_rffi as _c;
 
@@ -34,10 +34,34 @@ pub struct SelectError {
     pub errno: i32,
 }
 
-/// `rpoll.poll`. `timeout` is milliseconds; `-1` blocks.
-pub fn poll(fddict: &HashMap<i32, i16>, timeout: i32) -> Result<Vec<(i32, i32)>, PollError> {
-    let numfd = fddict.len();
-    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(numfd);
+/// `rpoll.poll`. `timeout` is milliseconds; `-1` blocks. The result keeps the
+/// order of `fddict`.
+pub fn poll(fddict: &IndexMap<i32, i16>, timeout: i32) -> Result<Vec<(i32, i32)>, PollError> {
+    poll_with(fddict, |pollfds, numfd| unsafe {
+        _c::poll(pollfds, numfd, timeout)
+    })
+}
+
+/// `poll` over `ppoll()` with a null signal mask: the timeout has nanosecond
+/// precision and no `INT_MAX` milliseconds bound. `None` blocks.
+#[cfg(rpoll_have_ppoll)]
+pub fn ppoll(
+    fddict: &IndexMap<i32, i16>,
+    timeout: Option<libc::timespec>,
+) -> Result<Vec<(i32, i32)>, PollError> {
+    let timeout = timeout
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    poll_with(fddict, |pollfds, numfd| unsafe {
+        _c::ppoll(pollfds, numfd, timeout, std::ptr::null())
+    })
+}
+
+fn poll_with(
+    fddict: &IndexMap<i32, i16>,
+    call: impl FnOnce(*mut libc::pollfd, libc::nfds_t) -> i32,
+) -> Result<Vec<(i32, i32)>, PollError> {
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(fddict.len());
     for (&fd, &events) in fddict {
         pollfds.push(libc::pollfd {
             fd,
@@ -45,8 +69,7 @@ pub fn poll(fddict: &HashMap<i32, i16>, timeout: i32) -> Result<Vec<(i32, i32)>,
             revents: 0,
         });
     }
-    let ret = unsafe { _c::poll(pollfds.as_mut_ptr(), numfd as libc::nfds_t, timeout) };
-    if ret < 0 {
+    if call(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t) < 0 {
         return Err(PollError {
             errno: _c::geterrno(),
         });
@@ -212,7 +235,7 @@ mod tests {
     fn poll_sees_bytes_written_to_a_pipe() {
         let _table = fd_table();
         let fds = pipe();
-        let mut fddict = HashMap::new();
+        let mut fddict = IndexMap::new();
         fddict.insert(fds.0[0], POLLIN);
         let idle = poll(&fddict, 0).expect("poll");
         assert!(idle.is_empty());

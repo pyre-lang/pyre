@@ -697,32 +697,31 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                         let mut w_exit = args.get(3).copied().unwrap_or(pyre_object::PY_NULL);
                         let mut w_max_threads =
                             args.get(4).copied().unwrap_or(pyre_object::PY_NULL);
-                        // `handler.py Handler.dump_traceback_later`.
-                        let timeout = pyre_object::with_roots!(w_timeout, w_repeat, w_file_arg, w_exit, w_max_threads => pyre_interpreter::baseobjspace::float_w(w_timeout))?
-                            * 1e6;
-                        let repeat = if w_repeat.is_null() {
-                            0
-                        } else {
-                            pyre_object::with_roots!(w_repeat, w_file_arg, w_exit, w_max_threads => pyre_interpreter::baseobjspace::gateway_int_w(w_repeat))?
-                        };
-                        let exit = if w_exit.is_null() {
-                            0
-                        } else {
-                            pyre_object::with_roots!(w_exit, w_file_arg, w_max_threads => pyre_interpreter::baseobjspace::gateway_int_w(w_exit))?
-                        };
+                        // [3.15-spec] `repeat` and `exit` are read for their
+                        // truth value, and the timeout is converted after
+                        // them to an int64 nanosecond count ↔ PyPy
+                        // `Handler.dump_traceback_later` unwraps ints and a
+                        // float in argument order; evidence: v3.15.0
+                        // `Modules/faulthandler.c` declares `repeat: bool`,
+                        // `exit: bool` and `timeout as timeout_obj: object`,
+                        // and `faulthandler_dump_traceback_later_impl` calls
+                        // `_PyTime_FromSecondsObject`.
+                        let repeat = !w_repeat.is_null()
+                            && pyre_object::with_roots!(w_timeout, w_repeat, w_file_arg, w_exit, w_max_threads => pyre_interpreter::baseobjspace::is_true(w_repeat))?;
+                        let exit = !w_exit.is_null()
+                            && pyre_object::with_roots!(w_timeout, w_exit, w_file_arg, w_max_threads => pyre_interpreter::baseobjspace::is_true(w_exit))?;
                         let max_threads = if w_max_threads.is_null() {
                             100
                         } else {
-                            pyre_object::with_roots!(w_max_threads, w_file_arg => pyre_interpreter::baseobjspace::gateway_int_w(w_max_threads))?
+                            pyre_object::with_roots!(w_timeout, w_max_threads, w_file_arg => pyre_interpreter::baseobjspace::gateway_int_w(w_max_threads))?
                         };
-                        // `ovfcheck_float_to_longlong`: in range or OverflowError,
-                        // NaN included; the conversion truncates.
-                        if !(-9.223372036854776e18..9.223372036854776e18).contains(&timeout) {
-                            return Err(pyre_interpreter::PyError::overflow_error(
-                                "timeout value is too large",
-                            ));
-                        }
-                        let microseconds = timeout as i64;
+                        use pyre_interpreter::module::time::timeutils;
+                        let timeout = pyre_object::with_roots!(w_timeout, w_file_arg => timeutils::timestamp_w(w_timeout, timeutils::Round::Timeout))?;
+                        let microseconds = timeutils::timestamp_divide(
+                            timeout,
+                            timeutils::US_TO_NS,
+                            timeutils::Round::Timeout,
+                        );
                         if microseconds <= 0 {
                             return Err(pyre_interpreter::PyError::value_error(
                                 "timeout must be greater than 0",

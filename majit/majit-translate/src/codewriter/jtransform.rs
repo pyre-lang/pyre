@@ -4681,7 +4681,7 @@ impl<'a> Transformer<'a> {
         // `transform_dead_code`; this sweep still runs for unit tests
         // that call `Transformer::transform` without that cut, and for
         // constants introduced during rewriting.
-        let _ = crate::model::fold_constant_exitswitch(&mut rewritten);
+        let _ = crate::model_constfold::fold_constant_exitswitch(&mut rewritten);
         crate::model::clear_unreachable_blocks(&mut rewritten);
         // `backendopt/all.py` `remove_obvious_noops` always runs
         // `simplify.transform_dead_op_vars` after rtyping. A pre-rtype
@@ -5352,32 +5352,13 @@ impl<'a> Transformer<'a> {
     /// 3-arg `jit_force_virtualizable` genop and lets
     /// `rewrite_op_jit_force_virtualizable` file this per-block table.
     ///
-    /// The two frame constructors call the hint (`pyre-interpreter`
-    /// `pyframe.rs` `PyFrame::new` and `createframe_obj`, mirroring
-    /// `pyframe.py PyFrame.__init__`), but neither is the caller this arm
-    /// answers for:
-    /// both hint a frame they hold by value, so the reachable path there
-    /// is the structural sibling below,
-    /// `FieldDescriptor::base_is_local_aggregate`, which recovers the
-    /// same fact from the access reaching a container that was never
-    /// dereferenced.  Keep this arm anyway — the two are not the same
-    /// claim, and the structural one is not a superset.  "The container
-    /// is a value in this frame" and "the programmer asserts this object
-    /// is freshly allocated" diverge for a frame that is heap-allocated
-    /// and then initialised *through* the pointer: fresh, but reached by
-    /// a deref, so only the hint can see it.  The frame constructor takes
-    /// its frame by value today, which is exactly why the structural arm
-    /// suffices; this arm is what survives that becoming by-pointer.
-    ///
-    /// That by-value parameter is not a JIT-imposed constraint, so do not
-    /// "fix" it on the JIT's behalf: the constructor publishes every GCREF
-    /// field into the root bracket, allocates, reads them back, then does a
-    /// single `ptr::write` of the whole aggregate.  Allocating first would
-    /// leave those fields in a heap object live across the allocation —
-    /// the situation the `push_roots` / `pin_roots` / `get` dance exists to
-    /// avoid for a stack aggregate — and would cost a write barrier per
-    /// field instead of one at the end.  The GC and the JIT want the same
-    /// shape here; they simply want it for different reasons.
+    /// `pyframe.rs` `PyFrame::__init__` initialises the frame its caller
+    /// allocated through a pointer, as `pyframe.py PyFrame.__init__` does, so
+    /// only the hint can say that the frame is fresh. The structural sibling
+    /// below, `FieldDescriptor::base_is_local_aggregate`, answers for the
+    /// constructors that still build a `PyFrame` by value
+    /// (`finish_for_call_with_globals_obj`): the access reaches a container
+    /// that was never dereferenced.
     fn is_fresh_virtualizable(&self, base: &crate::flowspace::model::Variable) -> bool {
         // `flags = self.vable_flags[op.args[0]]` — KeyError if the hook
         // did not file this access. Missing is not "empty flags".
@@ -19018,8 +18999,11 @@ impl<'a> Transformer<'a> {
     /// for each Constant (`optimize_block` renames the result of a folded
     /// `cast_int_to_ptr(PTRTYPE, 0)` to its Constant).
     ///
-    /// `None` when no actual is a Constant, or when the callee has no graph
-    /// with one formal per actual: a Constant is then the type marker of an
+    /// `None` when no actual is a Constant. A callee whose graph has one
+    /// formal per actual takes every Constant. So does a function that is
+    /// declared but has no graph (an external one), except for the class root
+    /// `call_args_with_rawrefcount_type_root` appends, a `ByteStr` without a
+    /// concretetype. A Constant of any other callee is the type marker of an
     /// intrinsic, not an argument.
     fn materialize_const_actuals(
         &self,
@@ -19031,17 +19015,28 @@ impl<'a> Transformer<'a> {
         let OpKind::Call { args, .. } = &mut call.kind else {
             return None;
         };
-        if !args.iter().any(|arg| matches!(arg, LinkArg::Const(_)))
-            || self
-                .callcontrol
-                .as_deref()?
-                .declared_arity_for_target(target)?
-                != args.len()
+        let arity = self
+            .callcontrol
+            .as_deref()?
+            .declared_arity_for_target(target);
+        let is_actual = |arg: &LinkArg| {
+            let LinkArg::Const(c) = arg else {
+                return false;
+            };
+            arity.is_some()
+                || c.concretetype.is_some()
+                || !matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_))
+        };
+        if arity.map_or(target.fun_decl_id().is_none(), |arity| arity != args.len())
+            || !args.iter().any(is_actual)
         {
             return None;
         }
         let mut consts = Vec::new();
         for arg in args {
+            if !is_actual(arg) {
+                continue;
+            }
             let LinkArg::Const(c) = arg else {
                 continue;
             };
@@ -20514,10 +20509,18 @@ impl<'a> Transformer<'a> {
                 crate::residual_shim::residual_instance_callpath(path, target.generic_rust_args())
             })
         });
+        let cell_words: Vec<bool> = args
+            .iter()
+            .filter(|arg| self.get_value_kind_var(arg) != 'v')
+            .map(crate::codewriter::jtransform_opname::is_mut_ref_cell_var)
+            .collect();
+        // `__dyn_call` takes the function pointer as its first argument: it is
+        // the name of no function, and its calls have as many FUNCs as callees.
         if let Some(cc) = self.callcontrol.as_mut()
             && let Some(path) = instantiated_path.clone()
+            && !crate::model::is_unknown_indirect_call_target(target)
         {
-            cc.note_residual_call_descr(path, descriptor.clone());
+            cc.note_residual_call_descr(path, descriptor.clone(), cell_words, graph_name);
         }
         // A generic residual instance has its own shim address; only the
         // uninstantiated target can be the published `CallFuncPtr::Target`.
@@ -33337,6 +33340,57 @@ mod tests {
             crate::front::mir::interpolant_is_rust_heap_string(&graph, &dest),
             "stamped dest is the rust-heap String interpolant"
         );
+    }
+
+    /// `__dyn_call` names no function: its first argument is the function
+    /// pointer, so two calls may pass a different number of arguments
+    /// (`getcalldescr` reads FUNC from `op.args[0]` of each call).
+    #[test]
+    fn dyn_calls_with_different_arity_are_not_one_function() {
+        use crate::call::CallDescriptor;
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let target = CallTarget::function_path([crate::model::UNKNOWN_INDIRECT_CALL]);
+        let config = GraphTransformConfig::default();
+        let mut cc = crate::call::CallControl::new();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        for arity in [1, 2] {
+            let mut graph = FunctionGraph::new("caller");
+            let args: Vec<_> = (0..arity)
+                .map(|_| graph.alloc_value_var_with_type(ConcreteType::Signed))
+                .collect();
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(args.clone()),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+            let op = graph
+                .block(graph.startblock)
+                .operations
+                .last()
+                .cloned()
+                .expect("the Call op");
+            let descriptor = CallDescriptor::from_signature(
+                &vec![Type::Int; arity],
+                Type::Void,
+                EffectInfo::default(),
+            );
+            let _ = transformer.handle_residual_call(
+                &mut graph,
+                &op,
+                &target,
+                descriptor,
+                &args,
+                &ValueType::Void,
+                "caller",
+            );
+        }
+        assert!(cc.residual_shim_targets(&[]).is_empty());
     }
 
     /// Declared `&str` dest is `Ptr(STR)` (`rstr.py` `StringRepr`).

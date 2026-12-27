@@ -5232,6 +5232,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::builtin_code_call_scope",
         crate::gateway::builtin_code_call_scope_jit_abi,
     );
+    // Generator arm of `PyCode.funcrun`: the frame and the function.
+    cpa2!(
+        &mut entries,
+        "call::frame_into_generator_for_function",
+        "pyre_interpreter::call::frame_into_generator_for_function",
+        crate::call::frame_into_generator_for_function_jit_abi,
+    );
     // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`
     // are the same word shape as `call_builtin_code_positional_jit_abi`.
     cpa5!(
@@ -6174,6 +6181,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::longobject::jit_bigint_from_u64",
         "pyre_object::jit_bigint_from_u64",
         pyre_object::jit_bigint_from_u64,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_object::longobject::jit_bigint_fromfloat_finite",
+        "pyre_object::jit_bigint_fromfloat_finite",
+        pyre_object::jit_bigint_fromfloat_finite,
     );
     cpa1!(
         &mut entries,
@@ -9222,11 +9235,11 @@ where
 }
 
 fn intern_fnaddr_path(s: String) -> &'static str {
-    use std::collections::HashMap;
+    use rustc_hash::FxHashMap;
     use std::sync::{Mutex, OnceLock};
-    static INTERN: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    static INTERN: OnceLock<Mutex<FxHashMap<String, &'static str>>> = OnceLock::new();
     let mut map = INTERN
-        .get_or_init(|| Mutex::new(HashMap::new()))
+        .get_or_init(|| Mutex::new(FxHashMap::default()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&path) = map.get(&s) {
@@ -9263,10 +9276,10 @@ fn merge_macro_helper_fnaddrs(
     entries: &mut Vec<(&'static str, i64)>,
     abi_unsound_arguments: &[i64],
 ) {
-    use std::collections::{HashMap, HashSet};
+    use rustc_hash::{FxHashMap, FxHashSet};
 
     fn claim<'a, K: Eq + std::hash::Hash>(
-        map: &mut HashMap<K, Option<&'a str>>,
+        map: &mut FxHashMap<K, Option<&'a str>>,
         key: K,
         path: &'a str,
     ) {
@@ -9284,8 +9297,8 @@ fn merge_macro_helper_fnaddrs(
 
     fn publish(
         entries: &mut Vec<(&'static str, i64)>,
-        entry_pos: &mut HashMap<&'static str, usize>,
-        abi_unsound: &HashSet<i64>,
+        entry_pos: &mut FxHashMap<&'static str, usize>,
+        abi_unsound: &FxHashSet<i64>,
         path: &'static str,
         addr: i64,
     ) {
@@ -9305,7 +9318,7 @@ fn merge_macro_helper_fnaddrs(
     }
 
     #[cfg(debug_assertions)]
-    fn check_arity<'a>(arities: &mut HashMap<&'a str, u8>, path: &'a str, arity: u8) {
+    fn check_arity<'a>(arities: &mut FxHashMap<&'a str, u8>, path: &'a str, arity: u8) {
         match arities.entry(path) {
             std::collections::hash_map::Entry::Occupied(existing) => {
                 debug_assert_eq!(
@@ -9320,13 +9333,14 @@ fn merge_macro_helper_fnaddrs(
         }
     }
 
-    let mut entry_pos: HashMap<&'static str, usize> = HashMap::with_capacity(entries.len());
+    let mut entry_pos: FxHashMap<&'static str, usize> =
+        FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
     for (i, (path, _)) in entries.iter().enumerate() {
         entry_pos.entry(*path).or_insert(i);
     }
-    let abi_unsound: HashSet<i64> = abi_unsound_arguments.iter().copied().collect();
+    let abi_unsound: FxHashSet<i64> = abi_unsound_arguments.iter().copied().collect();
     #[cfg(debug_assertions)]
-    let mut arities: HashMap<&str, u8> = HashMap::new();
+    let mut arities: FxHashMap<&str, u8> = FxHashMap::default();
 
     let mut rows: Vec<(&'static str, i64, u8)> = Vec::new();
     majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
@@ -9339,9 +9353,9 @@ fn merge_macro_helper_fnaddrs(
 
     // `Some(path)` while one full path owns the key, `None` once a second
     // distinct path claims it.
-    let mut short_alias_owner: HashMap<(&str, &str), Option<&str>> = HashMap::new();
-    let mut remainder_owner: HashMap<&str, Option<&str>> = HashMap::new();
-    let mut addr_row_counts: HashMap<i64, usize> = HashMap::new();
+    let mut short_alias_owner: FxHashMap<(&str, &str), Option<&str>> = FxHashMap::default();
+    let mut remainder_owner: FxHashMap<&str, Option<&str>> = FxHashMap::default();
+    let mut addr_row_counts: FxHashMap<i64, usize> = FxHashMap::default();
     for &(path, addr, _) in &rows {
         *addr_row_counts.entry(addr).or_insert(0) += 1;
         if let Some((crate_seg, rest)) = path.split_once("::") {

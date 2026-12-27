@@ -4198,6 +4198,471 @@ fn result_question_ignores_unread_locals_on_the_error_path() {
     assert_eq!(to_close.args.len(), 2, "residual and scope word");
 }
 
+fn steal_branch_behind_hop(
+    graph: &mut FunctionGraph,
+    join: crate::model::BlockId,
+) -> (crate::model::BlockId, Vec<Variable>) {
+    let join_in = graph.block(join).inputargs.clone();
+    let ops = std::mem::take(&mut graph.block_mut(join).operations);
+    let exits = std::mem::take(&mut graph.block_mut(join).exits);
+    assert_eq!(ops.len(), 1, "join holds the branch");
+    assert_eq!(exits.len(), 1, "join has one exit");
+    let disc = exits[0].target;
+    let cf = ops[0].result.clone().expect("branch result");
+    let (hop, hop_in) = graph.create_block_with_arg_vars(2);
+    let (branch_b, branch_in) = graph.create_block_with_arg_vars(2);
+    graph.set_goto(join, hop, join_in);
+    graph.push_op_var(
+        hop,
+        OpKind::Call {
+            target: CallTarget::function_path(["cleanup"]),
+            args: vec![LinkArg::Value(hop_in[0].clone())],
+            result_ty: ValueType::Void,
+        },
+        false,
+    );
+    graph.set_goto(hop, branch_b, hop_in.clone());
+    let mut branch_op = ops.into_iter().next().expect("branch op");
+    if let OpKind::Call { args, .. } = &mut branch_op.kind {
+        *args = vec![LinkArg::Value(branch_in[1].clone())];
+    }
+    graph.block_mut(branch_b).operations.push(branch_op);
+    graph.set_goto(branch_b, disc, vec![branch_in[0].clone(), cf]);
+    (hop, hop_in)
+}
+
+fn literal_result_question_with_hop(
+    result_owner: &str,
+) -> (FunctionGraph, [crate::model::BlockId; 5]) {
+    let (mut graph, [ok, err, join, cont]) = literal_result_question(result_owner);
+    let (hop, _) = steal_branch_behind_hop(&mut graph, join);
+    (graph, [ok, err, join, cont, hop])
+}
+
+fn is_cleanup_call(op: &crate::model::SpaceOperation) -> bool {
+    matches!(
+        &op.kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.as_slice() == ["cleanup"]
+    )
+}
+
+fn reachable_cleanup_blocks(graph: &FunctionGraph) -> Vec<crate::model::BlockId> {
+    graph
+        .iterblocks_order()
+        .into_iter()
+        .filter(|&id| graph.block(id).operations.iter().any(is_cleanup_call))
+        .collect()
+}
+
+fn reachable_method_call(graph: &FunctionGraph, method: &str) -> bool {
+    graph.iterblocks().iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::Method { name, .. },
+                    ..
+                } if name == method
+            )
+        })
+    })
+}
+
+fn unique_path(
+    graph: &FunctionGraph,
+    from: crate::model::BlockId,
+    to: crate::model::BlockId,
+) -> Vec<crate::model::BlockId> {
+    let mut path = vec![from];
+    let mut cur = from;
+    while cur != to {
+        let exits = &graph.block(cur).exits;
+        assert_eq!(
+            exits.len(),
+            1,
+            "block {} should have one exit; graph={}",
+            cur.0,
+            graph.dump()
+        );
+        let next = exits[0].target;
+        assert!(
+            !path.contains(&next),
+            "cycle at {}; graph={}",
+            next.0,
+            graph.dump()
+        );
+        path.push(next);
+        cur = next;
+    }
+    path
+}
+
+fn cleanups_on_path(graph: &FunctionGraph, path: &[crate::model::BlockId]) -> usize {
+    path.iter()
+        .filter(|id| graph.block(**id).operations.iter().any(is_cleanup_call))
+        .count()
+}
+
+fn resolve_arg(graph: &FunctionGraph, arg: &LinkArg) -> LinkArg {
+    match arg {
+        LinkArg::Const(_) => arg.clone(),
+        LinkArg::Value(var) => {
+            for block in graph.iterblocks() {
+                if let Some(pos) = block.inputargs.iter().position(|v| v == var) {
+                    let preds =
+                        crate::front::result_exc::reachable_predecessor_exits(graph, block.id.0);
+                    if preds.len() != 1 {
+                        continue;
+                    }
+                    let (pred, exit) = preds[0];
+                    return resolve_arg(graph, &graph.blocks[pred].exits[exit].args[pos]);
+                }
+            }
+            arg.clone()
+        }
+    }
+}
+
+fn shell_pos0(graph: &FunctionGraph, shell: &Variable) -> Option<LinkArg> {
+    for block in graph.iterblocks() {
+        for op in &block.operations {
+            if let OpKind::FieldWrite {
+                base, field, value, ..
+            } = &op.kind
+                && *base == *shell
+                && field.name == "__pos_0"
+            {
+                return Some(value.clone());
+            }
+        }
+    }
+    None
+}
+
+fn assert_hop_rewritten_on_both_paths(
+    graph: &FunctionGraph,
+    ok: crate::model::BlockId,
+    err: crate::model::BlockId,
+    cont: crate::model::BlockId,
+) {
+    use crate::flowspace::model::ConstValue;
+
+    assert_eq!(
+        reachable_cleanup_blocks(graph).len(),
+        2,
+        "cleanup on both copies; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !reachable_method_call(graph, "branch"),
+        "branch still reachable; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !reachable_method_call(graph, "from_residual"),
+        "from_residual still reachable; graph={}",
+        graph.dump()
+    );
+
+    let ok_path = unique_path(graph, ok, cont);
+    assert_eq!(
+        cleanups_on_path(graph, &ok_path),
+        1,
+        "Ok path cleanups; graph={}",
+        graph.dump()
+    );
+    let ok_preds = crate::front::result_exc::reachable_predecessor_exits(graph, cont.0);
+    assert_eq!(ok_preds.len(), 1, "continue preds; graph={}", graph.dump());
+    let (pred, exit) = ok_preds[0];
+    let payload = resolve_arg(graph, &graph.blocks[pred].exits[exit].args[1]);
+    let LinkArg::Const(constant) = payload else {
+        panic!("Ok payload {payload:?}; graph={}", graph.dump());
+    };
+    assert_eq!(constant.value, ConstValue::Int(7));
+
+    let err_path = unique_path(graph, err, graph.returnblock);
+    assert_eq!(
+        cleanups_on_path(graph, &err_path),
+        1,
+        "Err path cleanups; graph={}",
+        graph.dump()
+    );
+    let pred = err_path[err_path.len() - 2];
+    let err_link = &graph.block(pred).exits[0];
+    assert_eq!(err_link.target, graph.returnblock);
+    let LinkArg::Value(shell) = &err_link.args[0] else {
+        panic!("Err return {:?}; graph={}", err_link.args, graph.dump());
+    };
+    let pos0 = shell_pos0(graph, shell).expect("Err __pos_0");
+    let err_carried = graph.block(err).operations[0].result.clone().unwrap();
+    assert_eq!(resolve_arg(graph, &pos0), LinkArg::Value(err_carried));
+}
+
+#[test]
+fn literal_result_question_runs_the_hop_on_both_paths() {
+    let (mut graph, [ok, err, _, cont, _]) =
+        literal_result_question_with_hop("core::result::Result<i64,PyError>");
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 1, "{}", graph.dump());
+    assert_hop_rewritten_on_both_paths(&graph, ok, err, cont);
+}
+
+#[test]
+fn literal_result_question_splits_work_in_the_branch_block() {
+    let (mut graph, [ok, err, join, cont]) =
+        literal_result_question("core::result::Result<i64,PyError>");
+    let carried = graph.block(join).inputargs[0].clone();
+    graph.block_mut(join).operations.insert(
+        0,
+        crate::model::SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: CallTarget::function_path(["cleanup"]),
+                args: vec![LinkArg::Value(carried)],
+                result_ty: ValueType::Void,
+            },
+        },
+    );
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 1, "{}", graph.dump());
+    assert_hop_rewritten_on_both_paths(&graph, ok, err, cont);
+}
+
+#[test]
+fn literal_result_question_with_two_err_arms() {
+    use crate::flowspace::model::ConstValue;
+    use crate::model::{FieldDescriptor, Link};
+
+    let owner = "core::result::Result<i64,PyError>";
+    let (mut graph, [ok, err, join, _, _]) = literal_result_question_with_hop(owner);
+    let (err2, _) = graph.create_block_with_arg_vars(0);
+    let carried = graph
+        .push_op_var(err2, OpKind::ConstStr(b"Err2".to_vec()), true)
+        .expect("carried");
+    let shell = graph
+        .push_op_var(
+            err2,
+            OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor_with_owner(
+                    vec![owner.into()],
+                    "Err",
+                ),
+                args: Vec::new(),
+                result_ty: ValueType::Ref(Some(format!("{owner}::Err"))),
+            },
+            true,
+        )
+        .expect("shell");
+    graph.push_op_var(
+        err2,
+        OpKind::FieldWrite {
+            base: shell.clone(),
+            field: FieldDescriptor::new("__pos_0", Some(format!("{owner}::Err"))),
+            value: LinkArg::Value(carried.clone()),
+            ty: ValueType::Ref(None),
+        },
+        false,
+    );
+    graph.set_goto(err2, join, vec![carried, shell]);
+    let start = graph.startblock;
+    let n = graph.block(start).exits.len();
+    graph.block_mut(start).exits.push(Link::new_mixed(
+        Vec::new(),
+        err2,
+        Some(ExitCase::Const(ConstValue::Int(n as i64))),
+    ));
+
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 1, "{}", graph.dump());
+    assert!(
+        !reachable_method_call(&graph, "branch"),
+        "branch still reachable; graph={}",
+        graph.dump()
+    );
+    let err_first = graph.block(err).exits[0].target;
+    let err2_first = graph.block(err2).exits[0].target;
+    assert_eq!(
+        err_first,
+        err2_first,
+        "one exceptional copy; graph={}",
+        graph.dump()
+    );
+    let ok_first = graph.block(ok).exits[0].target;
+    assert_ne!(
+        ok_first,
+        err_first,
+        "Ok copy is distinct; graph={}",
+        graph.dump()
+    );
+    let preds = crate::front::result_exc::reachable_predecessor_exits(&graph, err_first.0);
+    assert_eq!(
+        preds.len(),
+        2,
+        "exceptional copy preds; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn literal_result_question_with_second_consumer_is_left_alone() {
+    use crate::model::FieldDescriptor;
+
+    let (mut graph, [_, _, _, _, hop]) =
+        literal_result_question_with_hop("core::result::Result<i64,PyError>");
+    let shell = graph.block(hop).inputargs[1].clone();
+    graph.push_op_var(
+        hop,
+        OpKind::FieldRead {
+            base: shell,
+            field: FieldDescriptor::new(
+                "__discriminant",
+                Some("core::result::Result<i64,PyError>".into()),
+            ),
+            ty: ValueType::Int,
+            pure: true,
+        },
+        true,
+    );
+    let before = graph.dump();
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 0);
+    assert_eq!(graph.dump(), before);
+}
+
+#[test]
+fn literal_result_question_with_conditional_hop_is_left_alone() {
+    use crate::flowspace::model::ConstValue;
+    use crate::model::Link;
+
+    let (mut graph, [_, _, _, _, hop]) =
+        literal_result_question_with_hop("core::result::Result<i64,PyError>");
+    let hop_in = graph.block(hop).inputargs.clone();
+    let (sink, _) = graph.create_block_with_arg_vars(2);
+    graph.set_return(sink, None);
+    let flag = graph
+        .push_op_var(hop, OpKind::ConstBool(true), true)
+        .expect("flag");
+    let first = graph.block(hop).exits[0].clone();
+    graph.block_mut(hop).exitswitch = Some(ExitSwitch::Value(flag));
+    graph.block_mut(hop).exits = vec![
+        first,
+        Link::new_mixed(
+            hop_in.iter().cloned().map(LinkArg::Value).collect(),
+            sink,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        ),
+    ];
+    let before = graph.dump();
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 0);
+    assert_eq!(graph.dump(), before);
+}
+
+#[test]
+fn literal_result_question_with_a_doubled_shell_slot_is_left_alone() {
+    let (mut graph, [_, _, _, _, hop]) =
+        literal_result_question_with_hop("core::result::Result<i64,PyError>");
+    let branch = graph.block(hop).exits[0].target;
+    let extra = graph.alloc_value_var();
+    graph.push_inputarg_var(branch, extra);
+    let shell = graph.block(hop).inputargs[1].clone();
+    graph.block_mut(hop).exits[0]
+        .args
+        .push(LinkArg::Value(shell));
+    let before = graph.dump();
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 0);
+    assert_eq!(graph.dump(), before);
+}
+
+#[test]
+fn unit_ok_question_drops_the_payload_slot() {
+    let owner = "core::result::Result<(),PyError>";
+    let (mut graph, [ok, err, join, _]) = literal_result_question(owner);
+    {
+        let ops = &mut graph.block_mut(ok).operations;
+        if let OpKind::Call {
+            target, result_ty, ..
+        } = &mut ops[1].kind
+        {
+            *target = CallTarget::synthetic_transparent_ctor_with_owner(vec![owner.into()], "Ok")
+                .with_payload_void();
+            *result_ty = ValueType::Ref(Some(format!("{owner}::Ok")));
+        }
+        ops.retain(|op| {
+            !matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. } if field.name == "__pos_0"
+            )
+        });
+    }
+    steal_branch_behind_hop(&mut graph, join);
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 1, "{}", graph.dump());
+    let ok_first = graph.block(ok).exits[0].target;
+    let err_first = graph.block(err).exits[0].target;
+    assert_eq!(
+        graph.block(ok_first).inputargs.len() + 1,
+        graph.block(err_first).inputargs.len(),
+        "normal copy drops the payload slot; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn joined_call_arms_question_has_no_reachable_branch() {
+    let owner = "core::result::Result<i64,PyError>";
+    let (mut graph, [ok, err, join, _]) = literal_result_question(owner);
+    steal_branch_behind_hop(&mut graph, join);
+    let mut calls = Vec::new();
+    for (arm, name) in [(ok, "call_one"), (err, "call_two")] {
+        graph.block_mut(arm).operations.clear();
+        let carried = graph
+            .push_op_var(arm, OpKind::ConstStr(name.as_bytes().to_vec()), true)
+            .expect("carried");
+        let result = graph
+            .push_op_var(
+                arm,
+                OpKind::Call {
+                    target: CallTarget::function_path([name]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call");
+        graph.set_goto(arm, join, vec![carried, result.clone()]);
+        calls.push(crate::front::result_exc::ResultExcCall::new(
+            result,
+            Some("<i64,PyError>".into()),
+            ValueType::Int,
+        ));
+    }
+    let outcome = crate::front::result_exc::rewire_result_exc_call_sites(
+        &mut graph,
+        &calls,
+        true,
+        literal_question_carrier(),
+        &mut [],
+    )
+    .expect("rewire_result_exc_call_sites");
+    assert!(
+        outcome.rewrapped >= 2,
+        "both calls rewrapped; graph={}",
+        graph.dump()
+    );
+    let rewritten = super::rewire_literal_result_questions(&mut graph, literal_question_carrier());
+    assert_eq!(rewritten, 1, "{}", graph.dump());
+    assert!(
+        !reachable_method_call(&graph, "branch"),
+        "branch still reachable; graph={}",
+        graph.dump()
+    );
+}
+
 /// `Result<Wtf8Buf, E>::Ok.__pos_0` has no tuple intern. The write's
 /// type is the declared field kind (`InstanceRepr.rtype_setattr` /
 /// `Struct._flds`), not `Ref(None)`.

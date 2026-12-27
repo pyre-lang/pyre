@@ -21,6 +21,7 @@ default = []
 # and served from an in-memory VFS (`pyre-interpreter/wasm_vfs`).
 web = [
     "dep:wasm-bindgen",
+    "dep:majit-backend-wasm",
     "pyre-jit/wasm-web",
     "pyre-jit/prepass-module",
     "getrandom/wasm_js",

@@ -2752,7 +2752,7 @@ impl<'a> Lowering<'a> {
                     else {
                         return Ok(false);
                     };
-                    self.local_var[dest_local] = Some(LocalValue::One(old));
+                    self.bind_local_word(mir_bb, dest_local, old)?;
                 } else if let Some(place) = self.bare_deref_place(&slot) {
                     let Some(old) = self.with_slot_locals(mir_bb, &slot, |this| {
                         if let Some(old) =
@@ -2765,12 +2765,12 @@ impl<'a> Lowering<'a> {
                     else {
                         return Ok(false);
                     };
-                    self.local_var[dest_local] = Some(LocalValue::One(old));
+                    self.bind_local_word(mir_bb, dest_local, old)?;
                 } else {
                     let old = self.read_mem_slot(mir_bb, &slot)?;
                     self.write_mem_slot(mir_bb, slot, args[1].clone())?;
                     self.refresh_borrow_words(&referent_of(self, 0), &args[1]);
-                    self.local_var[dest_local] = Some(LocalValue::One(old));
+                    self.bind_local_word(mir_bb, dest_local, old)?;
                 }
             }
             Some("swap") if args.len() == 2 => {
@@ -2818,7 +2818,8 @@ impl<'a> Lowering<'a> {
                     self.refresh_borrow_words(&referent_of(self, 1), &old0);
                 }
                 let bb_id = self.emit_bb(mir_bb);
-                self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+                let unit = self.emit_unit(bb_id);
+                self.bind_local_word(mir_bb, dest_local, unit)?;
             }
             Some("take") if args.len() == 1 => {
                 if !option_take
@@ -2871,7 +2872,7 @@ impl<'a> Lowering<'a> {
                         self.local_var[acc] = Some(LocalValue::One(empty));
                         old
                     };
-                    self.local_var[dest_local] = Some(LocalValue::One(taken));
+                    self.bind_local_word(mir_bb, dest_local, taken)?;
                 } else {
                     let Some(slot) =
                         self.exchange_slot(mir_bb, arg_locals.first().copied().flatten())?
@@ -2895,7 +2896,7 @@ impl<'a> Lowering<'a> {
                         else {
                             return Ok(false);
                         };
-                        self.local_var[dest_local] = Some(LocalValue::One(old));
+                        self.bind_local_word(mir_bb, dest_local, old)?;
                     } else if let Some(place) = self.bare_deref_place(&slot)
                         && self.move_plan(&place.ty)?.is_some()
                     {
@@ -2936,7 +2937,7 @@ impl<'a> Lowering<'a> {
                         else {
                             return Ok(false);
                         };
-                        self.local_var[dest_local] = Some(LocalValue::One(old));
+                        self.bind_local_word(mir_bb, dest_local, old)?;
                     } else {
                         let fresh = if option_take {
                             // `Option::take` is `replace(self, None)`: no
@@ -2963,7 +2964,7 @@ impl<'a> Lowering<'a> {
                         let old = self.read_mem_slot(mir_bb, &slot)?;
                         self.write_mem_slot(mir_bb, slot, fresh.clone())?;
                         self.refresh_borrow_words(&referent_of(self, 0), &fresh);
-                        self.local_var[dest_local] = Some(LocalValue::One(old));
+                        self.bind_local_word(mir_bb, dest_local, old)?;
                     }
                 }
             }
@@ -5112,7 +5113,7 @@ impl<'a> Lowering<'a> {
                 let place = self.concrete_borrow_place(place);
                 match place.kind {
                     PlaceKind::Local(i) => {
-                        self.local_var[i as usize] = Some(LocalValue::One(value));
+                        self.bind_local_word(mir_bb, i as usize, value)?;
                         // The stored word of a `&mut` local borrows whatever
                         // its source did.
                         self.record_borrow_referent(i as usize, BorrowReferent::Conflict);

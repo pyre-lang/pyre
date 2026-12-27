@@ -2993,7 +2993,8 @@ fn legacy_adapter_layout_defer_reason(
                 // call stands.
                 OpKind::Call { target, args, .. }
                     if !args.is_empty()
-                        && crate::model::lltype_fixed_malloc_flavor(target).is_some() =>
+                        && (crate::model::lltype_fixed_malloc_flavor(target).is_some()
+                            || crate::model::is_raw_malloc_of_value(target)) =>
                 {
                     return Some("adapter_erased_malloc_initializer");
                 }
@@ -7216,7 +7217,7 @@ mod opname_spine_prejit_tests {
         use crate::codewriter::call::CallControl;
         use crate::model::{CallTarget, FunctionGraph, OpKind, ValueType};
 
-        let defer = |leaf: &str, with_value: bool| {
+        let defer = |path: [&str; 3], with_value: bool| {
             let mut graph = FunctionGraph::new("new_node");
             let entry = graph.startblock;
             let args = with_value
@@ -7227,7 +7228,7 @@ mod opname_spine_prejit_tests {
             graph.push_op_var(
                 entry,
                 OpKind::Call {
-                    target: CallTarget::function_path(["pyre_object", "lltype", leaf]),
+                    target: CallTarget::function_path(path),
                     args,
                     result_ty: ValueType::Ref(Some("mapdict::Node".to_string())),
                 },
@@ -7235,19 +7236,21 @@ mod opname_spine_prejit_tests {
             );
             super::legacy_adapter_layout_defer_reason(&graph, &CallControl::new())
         };
-        for leaf in [
-            "malloc",
-            "malloc_typed",
-            "malloc_typed_managed",
-            "malloc_typed_stable",
-            "malloc_typed_young_nonmoving",
+        for path in [
+            ["pyre_object", "lltype", "malloc"],
+            ["pyre_object", "lltype", "malloc_typed"],
+            ["pyre_object", "lltype", "malloc_typed_managed"],
+            ["pyre_object", "lltype", "malloc_typed_stable"],
+            ["pyre_object", "lltype", "malloc_typed_young_nonmoving"],
+            ["pyre_object", "lltype", "malloc_raw"],
+            ["boxed", "Box", "new"],
         ] {
             assert_eq!(
-                defer(leaf, true),
+                defer(path, true),
                 Some("adapter_erased_malloc_initializer"),
-                "{leaf}"
+                "{path:?}"
             );
-            assert_eq!(defer(leaf, false), None, "{leaf}");
+            assert_eq!(defer(path, false), None, "{path:?}");
         }
     }
 }

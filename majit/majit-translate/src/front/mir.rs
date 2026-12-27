@@ -14284,6 +14284,11 @@ fn lower_unstructured_body(
                 )
                 .map_err(LowerError::Unsupported)?;
                 tail_forwarded_returns = outcome.tail_forwards;
+                if result_exc_callee && outcome.rewrapped > 0 {
+                    // A call arm that `catch_and_rewrap` caught now builds its own `Ok` and
+                    // `Err` shells, so a `?` past the join of such arms has only literal ones.
+                    rewire_literal_result_questions(&mut lo.graph, static_addrs.error_carrier);
+                }
             }
         }
         crate::front::result_exc::apply_payload_recasts(&mut lo.graph, &recasts)
@@ -14790,6 +14795,58 @@ fn lower_unstructured_body(
         lo.graph.shrink_to_fit();
         Ok(())
     };
+    let constructed = std::cell::Cell::new(false);
+    let mut new_lowering = || -> Result<Lowering<'_>, LowerError> {
+        let mut lo = Lowering::new_with_program_oopspec(
+            llbc,
+            name.clone(),
+            u,
+            static_addrs,
+            jitdriver_receiver_roots,
+            fd.generics.as_ref(),
+            trait_impl_id_for_fundecl(fd),
+            dont_look_inside,
+            specialize_memo,
+            tombstoned_leaves,
+            gc_struct_ids,
+            immutable_fields,
+            raw_alloc_flavor_structs,
+            accum,
+            root_stack,
+            self_dont_look_inside,
+            keep_zst_self,
+            program_oopspec,
+            value_type_by_id,
+            Some(struct_fields),
+            input_bindings.clone(),
+            binding_graphs,
+        )?;
+        constructed.set(true);
+        lo.fn_id = fd.def_id;
+        lo.cache_leaf = cache_leaf.clone();
+        lo.struct_layouts = struct_layouts.clone();
+        lo.inline_variant_fields = inline_variant_fields;
+        lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
+        if builder_mode {
+            lo.enable_builder_mode();
+        }
+        if let Some(spec) = spec {
+            lo.set_spec(spec);
+            if spec_body {
+                lo.set_spec_body();
+            }
+        }
+        if let Some(cross) = cross_crate {
+            lo.set_cross_crate(cross);
+        }
+        if let Some(cache) = gc_root_effects {
+            lo.set_gc_root_effects(cache);
+        }
+        if let Some((types, consts)) = spec_instantiation {
+            lo.set_spec_instantiation(types, consts);
+        }
+        Ok(lo)
+    };
     // Framestate-threaded lowering (the GAP-B path that threads locals
     // as block inputargs / phis — the orthodox flowspace shape).
     // Default-on; `MAJIT_MIR_FRAMESTATE=0` rolls back to the monotonic
@@ -14807,53 +14864,6 @@ fn lower_unstructured_body(
         // That check is the same DFS over the MIR CFG, so skip constructing
         // the first `Lowering` when it cannot succeed.
         if !loop_headers.first().copied().unwrap_or(false) {
-            let mut lo = Lowering::new_with_program_oopspec(
-                llbc,
-                name.clone(),
-                u,
-                static_addrs,
-                jitdriver_receiver_roots,
-                fd.generics.as_ref(),
-                trait_impl_id_for_fundecl(fd),
-                dont_look_inside,
-                specialize_memo,
-                tombstoned_leaves,
-                gc_struct_ids,
-                immutable_fields,
-                raw_alloc_flavor_structs,
-                accum,
-                root_stack,
-                self_dont_look_inside,
-                keep_zst_self,
-                program_oopspec,
-                value_type_by_id,
-                Some(struct_fields),
-                input_bindings.clone(),
-                binding_graphs,
-            )?;
-            lo.fn_id = fd.def_id;
-            lo.cache_leaf = cache_leaf.clone();
-            lo.struct_layouts = struct_layouts.clone();
-            lo.inline_variant_fields = inline_variant_fields;
-            lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
-            if builder_mode {
-                lo.enable_builder_mode();
-            }
-            if let Some(spec) = spec {
-                lo.set_spec(spec);
-                if spec_body {
-                    lo.set_spec_body();
-                }
-            }
-            if let Some(cross) = cross_crate {
-                lo.set_cross_crate(cross);
-            }
-            if let Some(cache) = gc_root_effects {
-                lo.set_gc_root_effects(cache);
-            }
-            if let Some((types, consts)) = spec_instantiation {
-                lo.set_spec_instantiation(types, consts);
-            }
             // Back-edge targets (loop headers); empty for an acyclic body, in
             // which case `lower_framestate` reduces exactly to the two-pass
             // RPO walk.  Treat the threaded lowering and its shared
@@ -14869,11 +14879,11 @@ fn lower_unstructured_body(
             // fold both into one fallback: on any error fall through to the
             // monotonic path below, which is known to lower the body — the
             // threaded path is never worse than the monotonic one.
-            let attempt = lo
-                .lower_framestate(&loop_headers)
-                .and_then(|()| finish(&mut lo));
+            let attempt = Lowering::lower_framestate_to_fixpoint(&mut new_lowering, &loop_headers)
+                .and_then(|mut lo| finish(&mut lo).map(|()| lo));
             match attempt {
-                Ok(()) => return Ok(lo.graph),
+                Ok(lo) => return Ok(lo.graph),
+                Err(e) if !constructed.get() => return Err(e),
                 Err(e) => {
                     if std::env::var_os("MAJIT_MIR_FRAMESTATE_DEBUG").is_some() {
                         eprintln!("[FRAMESTATE fallback] {:?}: {e:?}", name);
@@ -14885,53 +14895,7 @@ fn lower_unstructured_body(
             }
         }
     }
-    let mut lo = Lowering::new_with_program_oopspec(
-        llbc,
-        name.clone(),
-        u,
-        static_addrs,
-        jitdriver_receiver_roots,
-        fd.generics.as_ref(),
-        trait_impl_id_for_fundecl(fd),
-        dont_look_inside,
-        specialize_memo,
-        tombstoned_leaves,
-        gc_struct_ids,
-        immutable_fields,
-        raw_alloc_flavor_structs,
-        accum,
-        root_stack,
-        self_dont_look_inside,
-        keep_zst_self,
-        program_oopspec,
-        value_type_by_id,
-        Some(struct_fields),
-        input_bindings.clone(),
-        binding_graphs,
-    )?;
-    lo.fn_id = fd.def_id;
-    lo.cache_leaf = cache_leaf.clone();
-    lo.struct_layouts = struct_layouts.clone();
-    lo.inline_variant_fields = inline_variant_fields;
-    lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
-    if builder_mode {
-        lo.enable_builder_mode();
-    }
-    if let Some(spec) = spec {
-        lo.set_spec(spec);
-        if spec_body {
-            lo.set_spec_body();
-        }
-    }
-    if let Some(cross) = cross_crate {
-        lo.set_cross_crate(cross);
-    }
-    if let Some(cache) = gc_root_effects {
-        lo.set_gc_root_effects(cache);
-    }
-    if let Some((types, consts)) = spec_instantiation {
-        lo.set_spec_instantiation(types, consts);
-    }
+    let mut lo = new_lowering()?;
     match lo.lower(BlockOrder::Linear) {
         Ok(()) => {
             finish(&mut lo)?;
@@ -14949,53 +14913,7 @@ fn lower_unstructured_body(
         // inputargs), which is order-independent.  RPO only resolves the
         // acyclic forward-reference case above.
         Err(LowerError::Unsupported(msg)) if is_known_lowering_gap(&msg) => {
-            let mut lo = Lowering::new_with_program_oopspec(
-                llbc,
-                name,
-                u,
-                static_addrs,
-                jitdriver_receiver_roots,
-                fd.generics.as_ref(),
-                trait_impl_id_for_fundecl(fd),
-                dont_look_inside,
-                specialize_memo,
-                tombstoned_leaves,
-                gc_struct_ids,
-                immutable_fields,
-                raw_alloc_flavor_structs,
-                accum,
-                root_stack,
-                self_dont_look_inside,
-                keep_zst_self,
-                program_oopspec,
-                value_type_by_id,
-                Some(struct_fields),
-                input_bindings.clone(),
-                binding_graphs,
-            )?;
-            lo.struct_layouts = struct_layouts.clone();
-            lo.inline_variant_fields = inline_variant_fields;
-            lo.raw_alloc_flavor_structs = raw_alloc_flavor_structs.clone();
-            if builder_mode {
-                lo.enable_builder_mode();
-            }
-            if let Some(spec) = spec {
-                lo.set_spec(spec);
-                if spec_body {
-                    lo.set_spec_body();
-                }
-            }
-            if let Some(cross) = cross_crate {
-                lo.set_cross_crate(cross);
-            }
-            if let Some(cache) = gc_root_effects {
-                lo.set_gc_root_effects(cache);
-            }
-            lo.fn_id = fd.def_id;
-            lo.cache_leaf = cache_leaf;
-            if let Some((types, consts)) = spec_instantiation {
-                lo.set_spec_instantiation(types, consts);
-            }
+            let mut lo = new_lowering()?;
             lo.lower(BlockOrder::ReversePostorder)?;
             finish(&mut lo)?;
             Ok(lo.graph)

@@ -369,6 +369,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// current call terminator is lowering (see
     /// [`Self::owner_root_reroot_call`]).
     pub(in crate::front::mir) owner_root_reroot: Option<CallPayload>,
+    /// Cell local the current assignment or call writes, with its cell pointer.
+    /// A lowering that binds the result directly leaves the value in `local_var`;
+    /// `settle_assigned_cell` stores it in the cell.
+    pub(in crate::front::mir) assigned_cell: Option<(usize, Variable)>,
     pub(in crate::front::mir) block_entry_local_var: Vec<PackedLocalRow>,
     /// Fresh block-input id → the predecessor Variable `FrameState.copy`
     /// minted it from. The target body is lowered before pass 2 writes
@@ -527,11 +531,16 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// True while [`Self::lower_framestate`] is lowering per-block flowstates
     /// (overwrites rather than monotonic exact-mask merges on reassignment).
     pub(in crate::front::mir) in_framestate: bool,
+    /// Loop-header slots to seed generalized when the body is lowered
+    /// (`FlowContext.mergeblock` records the generalized block).
+    pub(in crate::front::mir) widened_header_slots: Vec<WidenedHeaderSlot>,
+    /// A back edge that disagreed with the header the body was lowered against.
+    pub(in crate::front::mir) header_to_widen: Option<WidenedHeaderSlot>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
     pub(in crate::front::mir) cell_locals: bit_set::BitSet,
-    pub(in crate::front::mir) cell_descr: Vec<Option<(ValueType, usize, bool)>>,
+    pub(in crate::front::mir) cell_descr: Vec<Option<CellDescr>>,
     pub(in crate::front::mir) cell_has_storage_live: bit_set::BitSet,
     /// Residual `&T` of a parameter or field: extra Char-varsize slots
     /// freed at every modeled function exit (`ScopedAlloc` of caller
@@ -2542,7 +2551,7 @@ impl<'a> Lowering<'a> {
         let lowered = lowered_reachable_mask(llbc, body);
         let block_id = MirBlockMap::from_lowered(&mut graph, &lowered);
         let oopspec_fns = OopspecFns::new(oopspec_fn_paths(llbc), program_oopspec);
-        let cell_plan = collect_cell_scalar_locals(
+        let mut cell_plan = collect_cell_scalar_locals(
             llbc,
             gc_struct_ids,
             body,
@@ -2563,6 +2572,27 @@ impl<'a> Lowering<'a> {
             &cell_plan.locals,
             struct_fields,
         );
+        for (local, root) in
+            compute_gc_cell_locals(llbc, body, &gc_mut_ref_locals, &gc_mut_ref_params, |ty| {
+                mut_ref_cell_root_of(
+                    ty,
+                    llbc,
+                    tombstoned_leaves,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                )
+            })
+        {
+            if cell_plan.locals.contains(local) {
+                continue;
+            }
+            if local >= cell_plan.descr.len() {
+                cell_plan.descr.resize(local + 1, None);
+            }
+            cell_plan.locals.insert(local);
+            cell_plan.descr[local] = Some(CellDescr::GcRef { root });
+        }
         let function_scope_start = n_slots;
         n_slots += function_scope_plan.len();
         local_var.resize(n_slots, None);
@@ -2676,12 +2706,27 @@ impl<'a> Lowering<'a> {
         // flow into the switch that targets them. Only the lowered closure
         // keeps a row; filtering before the extensions below keeps the
         // dropped rows from growing to `n_slots` bits.
-        let mut block_live_in: Vec<(usize, LocalSet)> =
-            compute_mir_liveness(llbc, body, &extra_live, &glue_call_drops, &cell_plan.locals)
-                .into_iter()
-                .enumerate()
-                .filter(|(mir_bb, _)| lowered.get(*mir_bb).copied().unwrap_or(false))
-                .collect();
+        let mut gc_cell_locals = bit_set::BitSet::new();
+        for local in cell_plan.locals.iter() {
+            if matches!(
+                cell_plan.descr.get(local).and_then(Option::as_ref),
+                Some(CellDescr::GcRef { .. })
+            ) {
+                gc_cell_locals.insert(local);
+            }
+        }
+        let mut block_live_in: Vec<(usize, LocalSet)> = compute_mir_liveness(
+            llbc,
+            body,
+            &extra_live,
+            &glue_call_drops,
+            &cell_plan.locals,
+            &gc_cell_locals,
+        )
+        .into_iter()
+        .enumerate()
+        .filter(|(mir_bb, _)| lowered.get(*mir_bb).copied().unwrap_or(false))
+        .collect();
         // Seed live-in ordinary parameters with empty tuple provenance
         // (`SomeTuple.union`): an unused parameter whose entry value is
         // unconditionally overwritten before any read stays `None` so replacing
@@ -2865,29 +2910,50 @@ impl<'a> Lowering<'a> {
             ) {
                 continue;
             }
-            if cell_plan.has_storage_live.contains(local) {
-                continue;
-            }
-            let Some((item_ty, itemsize, is_item_signed)) =
-                cell_plan.descr.get(local).and_then(|d| d.as_ref()).cloned()
-            else {
-                continue;
-            };
-            let start = graph.startblock;
-            let incoming = local_var[local].as_ref().and_then(|value| value.one().ok());
-            let ptr = emit_raw_cell_malloc(&mut graph, start, itemsize);
-            if let Some(incoming) = incoming {
-                emit_raw_cell_store(
-                    &mut graph,
-                    start,
-                    ptr.clone(),
-                    incoming,
+            match cell_plan.descr.get(local).and_then(|d| d.as_ref()).cloned() {
+                Some(CellDescr::GcRef { root }) => {
+                    let start = graph.startblock;
+                    let incoming = local_var[local].as_ref().and_then(|value| value.one().ok());
+                    let cell = emit_mut_ref_cell_ctor(&mut graph, start, &root);
+                    if local >= 1 && local <= arg_count {
+                        if let Some(incoming) = incoming {
+                            emit_mut_ref_cell_store(
+                                &mut graph,
+                                start,
+                                cell.clone(),
+                                &root,
+                                incoming,
+                            );
+                        }
+                    }
+                    local_var[local] = Some(LocalValue::One(cell));
+                }
+                Some(CellDescr::Raw {
                     item_ty,
                     itemsize,
                     is_item_signed,
-                );
+                }) => {
+                    if cell_plan.has_storage_live.contains(local) {
+                        continue;
+                    }
+                    let start = graph.startblock;
+                    let incoming = local_var[local].as_ref().and_then(|value| value.one().ok());
+                    let ptr = emit_raw_cell_malloc(&mut graph, start, itemsize);
+                    if let Some(incoming) = incoming {
+                        emit_raw_cell_store(
+                            &mut graph,
+                            start,
+                            ptr.clone(),
+                            incoming,
+                            item_ty,
+                            itemsize,
+                            is_item_signed,
+                        );
+                    }
+                    local_var[local] = Some(LocalValue::One(ptr));
+                }
+                None => {}
             }
-            local_var[local] = Some(LocalValue::One(ptr));
         }
         let mut function_scope_cells = Vec::with_capacity(function_scope_plan.len());
         for (i, plan) in function_scope_plan.into_iter().enumerate() {
@@ -3075,6 +3141,8 @@ impl<'a> Lowering<'a> {
                 .map(|(local, _)| local)
                 .collect(),
             in_framestate: false,
+            widened_header_slots: Vec::new(),
+            header_to_widen: None,
 
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
@@ -3171,6 +3239,7 @@ impl<'a> Lowering<'a> {
             root_bracket,
             owner_root: analyze_owner_roots(body, llbc),
             owner_root_reroot: None,
+            assigned_cell: None,
             pending_vec_frees: Vec::new(),
             erased_gc_root_locals,
             gc_root_effects: None,
@@ -4322,6 +4391,34 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    /// Lower with the frame state until the borrows of every loop header agree
+    /// with its back edges. `flowcontext.py` `FlowContext.mergeblock` replaces
+    /// a block whose state a later edge generalizes; here the body is lowered
+    /// again with that header slot generalized. Each round generalizes a slot
+    /// that was not, so the rounds end.
+    pub(in crate::front::mir) fn lower_framestate_to_fixpoint(
+        mut new_lowering: impl FnMut() -> Result<Lowering<'a>, LowerError>,
+        loop_headers: &[bool],
+    ) -> Result<Lowering<'a>, LowerError> {
+        let mut widened: Vec<WidenedHeaderSlot> = Vec::new();
+        loop {
+            let mut lo = new_lowering()?;
+            lo.widened_header_slots = widened.clone();
+            match lo.lower_framestate(loop_headers) {
+                Ok(()) => return Ok(lo),
+                Err(e) => {
+                    let Some(slot) = lo.header_to_widen.take() else {
+                        return Err(e);
+                    };
+                    match widened.binary_search(&slot) {
+                        Ok(_) => return Err(e),
+                        Err(at) => widened.insert(at, slot),
+                    }
+                }
+            }
+        }
+    }
+
     fn lower_framestate_inner(&mut self, loop_headers: &[bool]) -> Result<(), LowerError> {
         let n = self.body.body().len();
         if n == 0 {
@@ -4377,10 +4474,33 @@ impl<'a> Lowering<'a> {
         for (h, &is_header) in loop_headers.iter().enumerate().take(n) {
             if is_header && h != 0 && self.block_id.is_lowered(h) {
                 let row = self.block_id.row(h);
-                entry_state[row] = Some(PackedFrameState::pack_seed(FrameState {
+                let mut seed = PackedFrameState::pack_seed(FrameState {
                     entries: self.block_entry_local_var[row].unpack(),
                     ..Default::default()
-                }));
+                });
+                for widened in &self.widened_header_slots {
+                    if widened.header != h {
+                        continue;
+                    }
+                    let key = widened.slot as u32;
+                    if seed
+                        .entries
+                        .binary_search_by_key(&key, |(i, _)| *i)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    match seed
+                        .borrow_referents
+                        .binary_search_by_key(&key, |(i, _)| *i)
+                    {
+                        Ok(i) => seed.borrow_referents[i].1 = BorrowReferent::Conflict,
+                        Err(i) => seed
+                            .borrow_referents
+                            .insert(i, (key, BorrowReferent::Conflict)),
+                    }
+                }
+                entry_state[row] = Some(seed);
             }
         }
 
@@ -4521,7 +4641,17 @@ impl<'a> Lowering<'a> {
                         // header, so a dead slot has no column entry.
                         header
                             .merge_borrow_referents_from(&packed_ex, lowered)
-                            .map_err(|slot| {
+                            .map_err(|mismatch| {
+                                let slot = match mismatch {
+                                    HeaderBorrowMismatch::Changed(slot) => {
+                                        self.header_to_widen = Some(WidenedHeaderSlot {
+                                            header: tmir,
+                                            slot,
+                                        });
+                                        slot
+                                    }
+                                    HeaderBorrowMismatch::CellAndWord(slot) => slot,
+                                };
                                 LowerError::Unsupported(format!(
                                     "bb{tmir}: loop-carried local {slot} merges borrows of different places"
                                 ))
@@ -4852,6 +4982,7 @@ impl<'a> Lowering<'a> {
         let bb: &BasicBlock = &self.body.body()[mir_bb];
         let row = self.block_id.row(mir_bb);
         self.local_var = self.hydrate_row(&self.block_entry_local_var[row]);
+        self.assigned_cell = None;
         // `FrameState.copy` mints a fresh Variable per slot
         // (`framestate.py` `_copy` / `Variable(v)`) and leaves
         // `concretetype` unset. Stamp `Ptr(STR)` from the local's
@@ -4911,7 +5042,7 @@ impl<'a> Lowering<'a> {
             // local is `raw_free`'d (`ScopedAlloc.__exit__`).
             StmtKind::StorageLive(local) => {
                 let local = local as usize;
-                if self.is_cell_local(local) && self.cell_has_storage_live.contains(local) {
+                if self.is_raw_cell_local(local) && self.cell_has_storage_live.contains(local) {
                     self.emit_cell_free(mir_bb, local)?;
                     self.emit_cell_malloc_bind(mir_bb, local)?;
                 }
@@ -4919,7 +5050,7 @@ impl<'a> Lowering<'a> {
             }
             StmtKind::StorageDead(local) => {
                 let local = local as usize;
-                if self.is_cell_local(local) {
+                if self.is_raw_cell_local(local) {
                     self.emit_cell_free(mir_bb, local)?;
                 }
                 self.emit_window_owner_keepalive(mir_bb, local);
@@ -5094,10 +5225,14 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn place_is_gc_mut_ref_cell(&self, place: &Place) -> bool {
-        if let PlaceKind::Local(local) = place.kind
-            && self.gc_mut_ref_params.contains(&(local as usize))
-        {
-            return true;
+        if let PlaceKind::Local(local) = place.kind {
+            let local = local as usize;
+            if self.gc_mut_ref_params.contains(&local)
+                || self.gc_mut_ref_cell_root(local).is_some()
+                || self.gc_cell_root(local).is_some()
+            {
+                return true;
+            }
         }
         if let Some(opt_base) = option_some_payload_base(place, self.llbc) {
             let opt_is_cell = match &opt_base.kind {
@@ -6070,7 +6205,52 @@ impl<'a> Lowering<'a> {
             return Ok(!self.reassigned_locals.contains(dest_local)
                 && !self.reassigned_locals.contains(cell));
         }
+        if let PlaceKind::Local(id) = place.kind
+            && self.gc_cell_root(id as usize).is_some()
+        {
+            return Ok(false);
+        }
         Ok(!self.multi_assigned_locals.contains(&dest_local))
+    }
+
+    pub(in crate::front::mir) fn open_assigned_cell(&mut self, local: usize) {
+        self.assigned_cell = if self.is_cell_local(local) {
+            match self.local_var.get(local) {
+                Some(Some(LocalValue::One(ptr))) => Some((local, ptr.clone())),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    }
+
+    fn settle_assigned_cell(&mut self, mir_bb: usize) -> Result<(), LowerError> {
+        let Some((local, ptr)) = self.assigned_cell.clone() else {
+            return Ok(());
+        };
+        let bound = self.local_var.get(local).and_then(Clone::clone);
+        match bound {
+            None => Ok(()),
+            Some(LocalValue::One(v) | LocalValue::Impossible(v)) if v == ptr => Ok(()),
+            Some(LocalValue::One(value) | LocalValue::Impossible(value)) => {
+                let bb = self.emit_bb(mir_bb);
+                // A diamond reserves the destination with a placeholder that no
+                // operation defines (`remap_diamond_goto_args`).
+                if !self.graph.variable_defined_in_block(bb, &value)
+                    || !self.graph.variable_defined_in_block(bb, &ptr)
+                {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: value of cell local {local} is not defined in the block that stores it"
+                    )));
+                }
+                self.assigned_cell = None;
+                self.local_var[local] = Some(LocalValue::One(ptr));
+                self.emit_cell_store(mir_bb, local, value)
+            }
+            Some(_) => Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: cell local {local} bound to a value that is not one word"
+            ))),
+        }
     }
 
     pub(in crate::front::mir) fn lower_assign(
@@ -6087,14 +6267,26 @@ impl<'a> Lowering<'a> {
         // `r = &mut (*r).next` resolves the borrowed place with the word `r`
         // held before the assignment, and reads that word as what it was
         // (`flowcontext.py` `STORE_FAST` replaces the local last).
-        let borrowed = match dest.kind {
-            PlaceKind::Local(local) if self.gc_mut_ref_locals.contains(local as usize) => {
-                let local = local as usize;
+        let dest_local = match dest.kind {
+            PlaceKind::Local(local) => Some(local as usize),
+            _ => None,
+        };
+        let borrowed = match dest_local {
+            Some(local) if self.gc_mut_ref_locals.contains(local) => {
                 Some((local, self.borrow_referent_of_rvalue(local, &rvalue)))
             }
             _ => None,
         };
+        if let Some(local) = dest_local {
+            self.open_assigned_cell(local);
+        } else {
+            self.assigned_cell = None;
+        }
         self.lower_assign_value(mir_bb, dest, rvalue)?;
+        if dest_local.is_some() {
+            self.settle_assigned_cell(mir_bb)?;
+            self.assigned_cell = None;
+        }
         if let Some((local, referent)) = borrowed {
             self.record_borrow_referent(local, referent);
         }
@@ -7835,6 +8027,7 @@ impl<'a> Lowering<'a> {
         from_bb: usize,
         target_bb: usize,
     ) -> Result<Vec<Variable>, LowerError> {
+        self.settle_assigned_cell(from_bb)?;
         self.apply_terminator_whole_owner(from_bb);
         // A place `drop_unvalued_index_local` removed from `block_live_in`
         // is absent here. `ll_setitem_fast` has no loaded item to pass.

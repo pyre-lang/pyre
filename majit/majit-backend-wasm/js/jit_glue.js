@@ -345,13 +345,10 @@ function jitCallTrampoline(framePtr, callAreaOfs = CALL_RESULT_OFS) {
   let result;
   let ok = false;
   if (mainTable) {
-    try {
-      const fn = mainTable.get(funcPtrLo);
-      result = fn(...args);
-      ok = true;
-    } catch (e) {
-      console.error('[jit_call] trampoline error:', e);
-    }
+    // A trap inside the callee propagates, as it does through the wasmtime
+    // host's trampoline; a zero here would be read as the call's result.
+    result = mainTable.get(funcPtrLo)(...args);
+    ok = true;
   }
 
   // Re-fetch DataView in case the callee grew linear memory.
@@ -385,6 +382,12 @@ function jitCallTrampoline(framePtr, callAreaOfs = CALL_RESULT_OFS) {
   } else {
     outView.setBigInt64(area, 0n, true);
   }
+}
+
+// Residual call the main module makes through the table entry's real signature
+// (`residual_host_call`), the web side of the runner's `jit_call_host`.
+export function jit_call_host(framePtr) {
+  jitCallTrampoline(framePtr);
 }
 
 export function jit_func_sig(slot) {

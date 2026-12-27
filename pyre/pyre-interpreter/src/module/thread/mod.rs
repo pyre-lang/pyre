@@ -5,6 +5,7 @@
 //! ExecutionContext plus GC shadow stack.  No process-global side table is
 //! used for per-object state.
 
+use crate::module::time::timeutils;
 use parking_lot::{Condvar, Mutex};
 use pyre_object::*;
 use std::cell::UnsafeCell;
@@ -927,68 +928,44 @@ fn lock_state<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// argument of the `RPyThreadAcquireLockTimed` ABI: negative blocks forever,
 /// zero polls once.
 ///
-/// The argument is rejected the way `lock_acquire_parse_args` does in 3.14,
-/// which is stricter than `os_lock.py`: upstream converts the seconds straight
-/// to microseconds, while 3.14 first builds a nanosecond timestamp, so NaN and
-/// anything outside the nanosecond range are rejected before the microsecond
-/// bound is ever reached — and that bound, being a thousand times wider than
-/// the nanosecond one, is then unreachable and is not tested here.
+/// [3.15-spec] `lock_acquire_parse_timeout` converts the timeout to an int64
+/// nanosecond count first ↔ PyPy `parse_acquire_args` takes a float of seconds
+/// straight to microseconds — NaN and a value outside the nanosecond range are
+/// reported before the checks below, also for a non-blocking call, and an
+/// argument with `__index__` is read through it; evidence: v3.15.0
+/// `Modules/_threadmodule.c` `lock_acquire_parse_timeout`.
 fn parse_acquire_args(
     blocking: i64,
     w_timeout: Option<PyObjectRef>,
 ) -> Result<i64, crate::PyError> {
-    // os_lock.py `@unwrap_spec(blocking=int, timeout=float)`: unlike the
-    // macro's concrete `f64` receiver, `space.float_w` performs Python's
-    // numeric coercion first, so integer timeout arguments retain their
-    // value instead of being read through a float object's layout.
+    // `unset_timeout`.
+    const UNSET: i64 = -timeutils::SECS_TO_NS;
     let blocking = blocking != 0;
     let timeout = match w_timeout {
-        Some(w_timeout) => crate::baseobjspace::float_w(w_timeout)?,
-        None => -1.0,
+        Some(w_timeout) => timeutils::timestamp_w(w_timeout, timeutils::Round::Timeout)?,
+        None => UNSET,
     };
-    // `_PyTime_FromSecondsObject(&timeout, timeout_obj, _PyTime_ROUND_TIMEOUT)`
-    // runs before either check below, so a value it cannot represent is
-    // reported even for a non-blocking call.
-    if timeout.is_nan() {
-        return Err(crate::PyError::value_error(
-            "Invalid value NaN (not a number)",
-        ));
-    }
-    // `rarithmetic.ovfcheck_float_to_longlong` bounds, the ones `time.sleep`
-    // converts its own argument against (`interp_time.rs`'s `sleep`).
-    const NS_MIN: f64 = -9223372036854776832.0;
-    const NS_MAX: f64 = 9223372036854775296.0;
-    if !(NS_MIN..NS_MAX).contains(&(timeout * 1e9).ceil()) {
-        return Err(crate::PyError::overflow_error(
-            "timestamp out of range for platform time_t",
-        ));
-    }
-    if !blocking && timeout != -1.0 {
+    if !blocking && timeout != UNSET {
         return Err(crate::PyError::value_error(
             "can't specify a timeout for a non-blocking call",
         ));
     }
-    if timeout < 0.0 && timeout != -1.0 {
+    if timeout < 0 && timeout != UNSET {
         return Err(crate::PyError::value_error(
             "timeout value must be a non-negative number",
         ));
     }
     if !blocking {
         Ok(0)
-    } else if timeout == -1.0 {
+    } else if timeout == UNSET {
         Ok(-1)
     } else {
-        // `_PyTime_ROUND_TIMEOUT` rounds away from zero, both in
-        // `lock_acquire_parse_args`' seconds→ns step and in
-        // `_PyTime_AsMicroseconds`.  Truncating instead would collapse any
-        // positive sub-microsecond timeout to 0, which `acquire_timed` reads
-        // as a non-blocking poll rather than a timed wait.
-        let microseconds = (timeout * 1e6).ceil() as i64;
-        // `lock_acquire_parse_args` bounds the MICROSECONDS against
-        // `PY_TIMEOUT_MAX`, which the nanosecond range above does not stand in
-        // for: on Windows the wait primitive takes a DWORD of milliseconds, so
-        // its bound is three orders of magnitude below what an `i64` of
-        // nanoseconds can carry.
+        // Rounding up keeps a positive timeout below a microsecond a timed
+        // wait: `acquire_timed` reads 0 as a non-blocking poll.
+        let microseconds =
+            timeutils::timestamp_divide(timeout, timeutils::US_TO_NS, timeutils::Round::Timeout);
+        // Reached on Windows only, where the wait primitive takes a DWORD of
+        // milliseconds.
         if microseconds > PY_TIMEOUT_MAX {
             return Err(crate::PyError::overflow_error("timeout value is too large"));
         }
@@ -1461,29 +1438,12 @@ mod handle_class {
             &self,
             #[default(pyre_object::w_none())] timeout: PyObjectRef,
         ) -> Result<(), crate::PyError> {
-            let duration = unsafe {
-                if is_none(timeout) {
-                    None
-                } else if is_float(timeout) {
-                    // os_lock.py parse_acquire_args — a timeout past the
-                    // microsecond clock's range is an OverflowError, never a
-                    // native abort.  The negated comparison rejects NaN too.
-                    let secs = floatobject::w_float_get_value(timeout);
-                    if !(secs <= TIMEOUT_MAX) {
-                        return Err(crate::PyError::overflow_error("timeout value is too large"));
-                    }
-                    Some(Duration::from_secs_f64(secs.max(0.0)))
-                } else if is_int(timeout) {
-                    let secs = w_int_get_value(timeout);
-                    if secs as f64 > TIMEOUT_MAX {
-                        return Err(crate::PyError::overflow_error("timeout value is too large"));
-                    }
-                    Some(Duration::from_secs(secs.max(0) as u64))
-                } else {
-                    return Err(crate::PyError::type_error(
-                        "timeout must be a number or None",
-                    ));
-                }
+            // `PyThreadHandleObject_join`: any negative timeout blocks.
+            let duration = if unsafe { is_none(timeout) } {
+                None
+            } else {
+                let ns = timeutils::timestamp_w(timeout, timeutils::Round::Timeout)?;
+                u64::try_from(ns).ok().map(Duration::from_nanos)
             };
             let mut state = lock_state(&self.state);
             if !state.started {
@@ -2601,45 +2561,17 @@ fn stack_size(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     Ok(w_int_new(old as i64))
 }
 
-/// The message `PyLong_AsLong` reports a number that does not fit with.
-fn c_long_overflow() -> crate::PyError {
-    crate::PyError::overflow_error("Python int too large to convert to C long")
-}
-
 fn interrupt_main(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if args.len() > 1 {
         return Err(crate::PyError::type_error(
             "interrupt_main() takes at most 1 argument",
         ));
     }
-    // `PyArg_ParseTuple("|i:interrupt_main")` reads the argument as a C
-    // `long`, so a non-integer is a TypeError and a number too large for one
-    // an OverflowError.  Reading the payload word of whatever was passed
-    // instead takes `(1 << 32) | SIGINT` for `SIGINT` and interrupts the main
-    // thread over a number that is not a signal at all.
+    // `PyArg_ParseTuple("|i:interrupt_main")`: a non-integer is a TypeError
+    // and a number too large for a C int an OverflowError, so `(1 << 32) |
+    // SIGINT` does not interrupt the main thread.
     let signum = match args.first() {
-        Some(&arg) => {
-            let value = crate::baseobjspace::int_w(crate::baseobjspace::space_index(arg)?)
-                .map_err(|err| {
-                    if err.kind == crate::PyErrorKind::OverflowError {
-                        c_long_overflow()
-                    } else {
-                        err
-                    }
-                })?;
-            // `PyLong_AsLong` reports the width of the platform's C `long`
-            // first — 32 bits under MSVC, so everything out of range is that
-            // one message there — and `getargs.c`'s `'i'` then range-checks
-            // the result against a C `int` with two messages of its own.
-            let value = std::ffi::c_long::try_from(value).map_err(|_| c_long_overflow())?;
-            i32::try_from(value).map_err(|_| {
-                crate::PyError::overflow_error(if value > 0 {
-                    "signed integer is greater than maximum"
-                } else {
-                    "signed integer is less than minimum"
-                })
-            })?
-        }
+        Some(&arg) => crate::baseobjspace::getargs_int_w(arg)?,
         #[cfg(not(target_arch = "wasm32"))]
         None => libc::SIGINT,
         #[cfg(target_arch = "wasm32")]

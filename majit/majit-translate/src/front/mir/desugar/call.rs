@@ -338,6 +338,7 @@ impl<'a> Lowering<'a> {
             GcArrayItemPtrProducer::Call(&call),
         )?;
         self.clear_atomic_slots(dest_local);
+        self.open_assigned_cell(dest_local);
         // `FromResidual::from_residual` of remaining-pointer
         // `Option<&mut V>` is `None` (`option.rs` `from_residual`).
         // None is `lltype.nullptr` of `InteriorPtrRepr.lowleveltype`
@@ -11322,12 +11323,15 @@ impl<'a> Lowering<'a> {
                 self.tyref_literal_uint_atom(arg_ty),
                 Some("U8" | "U16" | "U32" | "U64" | "Usize")
             );
-            if (signed || unsigned)
-                && let Some(residual) = crate::front::rbigint_call::constructor_residual_path(
-                    &call_segments_with_template_leaf(segments),
-                    unsigned,
-                )
-            {
+            let segments = call_segments_with_template_leaf(segments);
+            let residual = if signed || unsigned {
+                crate::front::rbigint_call::constructor_residual_path(&segments, unsigned)
+            } else if self.tyref_literal_float_atom(arg_ty) == Some("F64") {
+                crate::front::rbigint_call::fromfloat_finite_residual_path(&segments)
+            } else {
+                None
+            };
+            if let Some(residual) = residual {
                 OpKind::Call {
                     target: CallTarget::FunctionPath {
                         segments: residual,
@@ -13244,6 +13248,10 @@ impl<'a> Lowering<'a> {
             }
         }
         let dest_is_cell = self.is_cell_local(dest_local);
+        if dest_is_cell {
+            // This path stores the call result itself.
+            self.assigned_cell = None;
+        }
         // Look-inside dest is `binding(getreturnvar())` (`recursivecall`)
         // for every BindingKey, all-One included. A declared return with
         // no reference or pointer is `One` by type (`SomeInteger` is

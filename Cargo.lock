@@ -2963,6 +2963,7 @@ dependencies = [
  "bitflags 2.13.0",
  "cc",
  "ctor",
+ "indexmap",
  "libc",
  "linkme",
  "majit-eci",

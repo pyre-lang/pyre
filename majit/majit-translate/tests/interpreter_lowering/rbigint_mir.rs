@@ -925,6 +925,10 @@ fn rbigint_impl_methods_preserve_upstream_elidable_markers() {
     );
     for (path, effect) in [
         ("longobject::jit_bigint_from_i64", "elidable_or_memerror"),
+        (
+            "longobject::jit_bigint_fromfloat_finite",
+            "elidable_or_memerror",
+        ),
         ("longobject::jit_bigint_eq", "elidable_cannot_raise"),
     ] {
         let values = hints
@@ -2373,6 +2377,26 @@ fn rbigint_add_residual_calls_the_rbigint_add_body_once() {
         }),
         "long_pow must not residualize rbigint::RBigInt::from: {long_pow_calls:?}"
     );
+
+    // A blackhole that resumes behind this call enters the residual, so it
+    // must name a published pointer-ABI function.
+    let from_float = lower_named(llbcs[0], "RBigInt::fromfloat")
+        .or_else(|_| lower_named(llbcs[0], "fromfloat"))
+        .expect("lower RBigInt::fromfloat");
+    let from_float_leaves: Vec<&str> = from_float
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|operation| match &operation.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str),
+            _ => None,
+        })
+        .filter(|leaf| leaf.contains("fromfloat_finite"))
+        .collect();
+    assert_eq!(from_float_leaves, ["jit_bigint_fromfloat_finite"]);
 
     let clone_caller = program
         .functions

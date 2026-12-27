@@ -7900,9 +7900,8 @@ pub unsafe fn w_dict_str_entries_wtf8(
 // Iteration and views (`dictmultiobject.py W_BaseDictMultiIterObject+`, `:1603+`).
 
 /// `dictmultiobject.py` — three sibling view classes share the
-/// `W_DictViewObject` base. Pyre folds them into one struct + tag
-/// because the body is otherwise identical (only the iteration / repr
-/// shape differs).
+/// `W_DictViewObject` base. The three classes embed the base, and
+/// `kind` in the base is what the shared readers dispatch on.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DictViewKind {
@@ -8252,6 +8251,54 @@ impl crate::lltype::GcType for W_DictViewObject {
     const SIZE: usize = W_DICT_VIEW_OBJECT_SIZE;
 }
 
+/// `dictmultiobject.py` `W_DictViewKeysObject(W_DictViewObject, SetLikeDictView)`.
+///
+/// Each class is its own STRUCT because the JIT keeps one SizeDescr, hence
+/// one vtable, per STRUCT (`descr.py get_size_descr`).
+#[repr(C)]
+pub struct W_DictViewKeysObject {
+    pub base: W_DictViewObject,
+}
+
+/// `dictmultiobject.py` `W_DictViewValuesObject(W_DictViewObject)`.
+#[repr(C)]
+pub struct W_DictViewValuesObject {
+    pub base: W_DictViewObject,
+}
+
+/// `dictmultiobject.py` `W_DictViewItemsObject(W_DictViewObject, SetLikeDictView)`.
+#[repr(C)]
+pub struct W_DictViewItemsObject {
+    pub base: W_DictViewObject,
+}
+
+impl crate::lltype::GcType for W_DictViewKeysObject {
+    fn type_id() -> u32 {
+        W_DICT_VIEW_GC_TYPE_ID
+    }
+    const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+impl crate::lltype::GcType for W_DictViewValuesObject {
+    fn type_id() -> u32 {
+        W_DICT_VIEW_GC_TYPE_ID
+    }
+    const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+impl crate::lltype::GcType for W_DictViewItemsObject {
+    fn type_id() -> u32 {
+        W_DICT_VIEW_GC_TYPE_ID
+    }
+    const SIZE: usize = std::mem::size_of::<Self>();
+}
+
+const _: () = assert!(
+    std::mem::size_of::<W_DictViewKeysObject>() == W_DICT_VIEW_OBJECT_SIZE
+        && std::mem::size_of::<W_DictViewValuesObject>() == W_DICT_VIEW_OBJECT_SIZE
+        && std::mem::size_of::<W_DictViewItemsObject>() == W_DICT_VIEW_OBJECT_SIZE
+);
+
 /// Pick the Python-visible type for a given view kind. Mirrors
 /// PyPy's three distinct W_TypeObject identities so
 /// `type(d.keys()) is dict_keys`, `type(d.values()) is dict_values`,
@@ -8274,39 +8321,45 @@ pub fn dict_view_type_for_kind(kind: DictViewKind) -> &'static PyType {
 /// `ob_type` non-constant and the cluster unfused.
 #[inline(always)]
 pub fn w_dict_keys_new(w_dict: PyObjectRef) -> PyObjectRef {
-    crate::lltype::malloc_typed_managed(W_DictViewObject {
-        ob_header: PyObject {
-            ob_type: &DICT_KEYS_TYPE as *const PyType,
-            w_class: get_instantiate(&DICT_KEYS_TYPE),
+    crate::lltype::malloc_typed_managed(W_DictViewKeysObject {
+        base: W_DictViewObject {
+            ob_header: PyObject {
+                ob_type: &DICT_KEYS_TYPE as *const PyType,
+                w_class: get_instantiate(&DICT_KEYS_TYPE),
+            },
+            kind: DictViewKind::Keys,
+            w_dict,
         },
-        kind: DictViewKind::Keys,
-        w_dict,
     }) as PyObjectRef
 }
 
 /// Allocate a `dict_values` view.  `W_DictViewValuesObject.__init__`.
 #[inline(always)]
 pub fn w_dict_values_new(w_dict: PyObjectRef) -> PyObjectRef {
-    crate::lltype::malloc_typed_managed(W_DictViewObject {
-        ob_header: PyObject {
-            ob_type: &DICT_VALUES_TYPE as *const PyType,
-            w_class: get_instantiate(&DICT_VALUES_TYPE),
+    crate::lltype::malloc_typed_managed(W_DictViewValuesObject {
+        base: W_DictViewObject {
+            ob_header: PyObject {
+                ob_type: &DICT_VALUES_TYPE as *const PyType,
+                w_class: get_instantiate(&DICT_VALUES_TYPE),
+            },
+            kind: DictViewKind::Values,
+            w_dict,
         },
-        kind: DictViewKind::Values,
-        w_dict,
     }) as PyObjectRef
 }
 
 /// Allocate a `dict_items` view.  `W_DictViewItemsObject.__init__`.
 #[inline(always)]
 pub fn w_dict_items_new(w_dict: PyObjectRef) -> PyObjectRef {
-    crate::lltype::malloc_typed_managed(W_DictViewObject {
-        ob_header: PyObject {
-            ob_type: &DICT_ITEMS_TYPE as *const PyType,
-            w_class: get_instantiate(&DICT_ITEMS_TYPE),
+    crate::lltype::malloc_typed_managed(W_DictViewItemsObject {
+        base: W_DictViewObject {
+            ob_header: PyObject {
+                ob_type: &DICT_ITEMS_TYPE as *const PyType,
+                w_class: get_instantiate(&DICT_ITEMS_TYPE),
+            },
+            kind: DictViewKind::Items,
+            w_dict,
         },
-        kind: DictViewKind::Items,
-        w_dict,
     }) as PyObjectRef
 }
 
