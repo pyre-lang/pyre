@@ -7182,6 +7182,46 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 )
             }
         }
+        extern "C" fn copy_into_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::copy_into_word");
+            unsafe {
+                pyre_object::listobject::copy_into(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn copy_into_int_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::copy_into_int_word");
+            unsafe {
+                pyre_object::listobject::copy_into_int(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn copy_into_float_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::copy_into_float_word");
+            unsafe {
+                pyre_object::listobject::copy_into_float(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn copy_into_items_word(a: i64, b: i64) {
+            majit_ir::icf_identity!("jit_fnaddr::copy_into_items_word");
+            unsafe {
+                pyre_object::listobject::copy_into_items(
+                    a as pyre_object::PyObjectRef,
+                    b as pyre_object::PyObjectRef,
+                )
+            }
+        }
+        extern "C" fn list_resize_target_word(a: i64, b: i64, c: i64) -> i64 {
+            majit_ir::icf_identity!("jit_fnaddr::list_resize_target_word");
+            pyre_object::listobject::list_resize_target(a as usize, b as usize, c as usize) as i64
+        }
         extern "C" fn ll_alloc_and_set_int_word(count: i64, item: i64) -> i64 {
             majit_ir::icf_identity!("jit_fnaddr::ll_alloc_and_set_int_word");
             unsafe { pyre_object::listobject::ll_alloc_and_set_int(count, item) as i64 }
@@ -7317,6 +7357,36 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
             "pyre_object::listobject::ll_extend_items",
             "pyre_object::ll_extend_items",
             ll_extend_items_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::copy_into",
+            "pyre_object::copy_into",
+            copy_into_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::copy_into_int",
+            "pyre_object::copy_into_int",
+            copy_into_int_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::copy_into_float",
+            "pyre_object::copy_into_float",
+            copy_into_float_word,
+        );
+        cpa2!(
+            &mut entries,
+            "pyre_object::listobject::copy_into_items",
+            "pyre_object::copy_into_items",
+            copy_into_items_word,
+        );
+        cpa3!(
+            &mut entries,
+            "pyre_object::listobject::list_resize_target",
+            "pyre_object::list_resize_target",
+            list_resize_target_word,
         );
         cpa2!(
             &mut entries,
@@ -8136,6 +8206,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "majit_gc::rgil::gil_disabled",
         majit_gc::rgil::gil_disabled_jit_abi,
+    );
+    // `raise MemoryError` of an `ovfcheck` that failed (`rlist.py ll_extend`,
+    // `ll_mul`).
+    p0!(
+        &mut entries,
+        "majit_gc::raise_memory_error",
+        majit_gc::raise_memory_error,
     );
     // The portal's prologue arms this bit before the dispatch loop, so it is
     // the first residual an `ENTRY=start` walk of `eval_loop_jit` meets.
