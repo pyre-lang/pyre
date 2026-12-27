@@ -343,6 +343,16 @@ mod tests {
             !activation_of(kwonly).is_null(),
             "apply_kwonly_defaults stamps a kw-only function"
         );
+        let renamed = pyre_interpreter::interp2app!("renamed", super::_posonly_bound_probe);
+        assert!(
+            !activation_of(renamed).is_null(),
+            "interp2app! stamps a positional-only function"
+        );
+        let code = unsafe { pyre_interpreter::getcode(renamed) } as PyObjectRef;
+        assert_eq!(
+            unsafe { &*(code as *const pyre_interpreter::gateway::BuiltinCode) }.name,
+            "renamed"
+        );
     }
 
     /// `Vec<i64>` return auto-wraps to a list.

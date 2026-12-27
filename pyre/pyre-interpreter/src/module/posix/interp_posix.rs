@@ -10383,18 +10383,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         crate::__pyre_put_new!(
             ns_slot,
             "dup2",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::gateway::function_set_text_signature(
-                    crate::make_builtin_function_with_arity_and_maybe_sig(
-                        "dup2",
-                        dup2,
-                        dup2_pyre_arity(),
-                        dup2_pyre_sig(),
-                    ),
-                    dup2_pyre_text_sig(),
-                ),
-                dup2_pyre_ndef(),
-            )
+            crate::interp2app!("dup2", dup2)
         );
 
         // os.fsync(fd)
@@ -14131,18 +14120,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
         crate::__pyre_put_new!(
             ns_slot,
             "dup2",
-            crate::gateway::function_set_null_positional_defaults(
-                crate::gateway::function_set_text_signature(
-                    crate::make_builtin_function_with_arity_and_maybe_sig(
-                        "dup2",
-                        dup2,
-                        dup2_pyre_arity(),
-                        dup2_pyre_sig(),
-                    ),
-                    dup2_pyre_text_sig(),
-                ),
-                dup2_pyre_ndef(),
-            )
+            crate::interp2app!("dup2", dup2)
         );
 
         // os.fsync(fd) — `_commit`, the runtime's flush-to-disk.

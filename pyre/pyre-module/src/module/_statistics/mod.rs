@@ -129,12 +129,7 @@ pub fn init(ns: PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
         "_normal_dist_inv_cdf",
         pyre_interpreter::gateway::with_module(
             "_statistics",
-            pyre_interpreter::make_module_builtin_function_with_arity_and_maybe_sig(
-                "_normal_dist_inv_cdf",
-                _normal_dist_inv_cdf,
-                _normal_dist_inv_cdf_pyre_arity(),
-                _normal_dist_inv_cdf_pyre_sig(),
-            ),
+            pyre_interpreter::interp2app!("_normal_dist_inv_cdf", _normal_dist_inv_cdf),
         )
     );
     Ok(())

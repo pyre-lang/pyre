@@ -3034,12 +3034,14 @@ crate::py_module! {
         "error"         => crate::builtins::lookup_exc_class("RuntimeError")
                                .unwrap_or_else(crate::typedef::w_object),
     },
+    interp2app: {
+        "get_ident"     => get_ident,
+        "get_native_id" => get_native_id,
+    },
     functions: {
         "allocate_lock"          / 0 = new_lock,
         "allocate"               / 0 = new_lock,
         "_make_thread_handle"    / 1 = make_thread_handle,
-        "get_ident"              / 0 = get_ident,
-        "get_native_id"          / 0 = get_native_id,
         "_count"                 / 0 = |_| Ok(w_int_new(THREAD_COUNT.load(Ordering::SeqCst))),
         "_is_main_interpreter"   / 0 = |_| Ok(w_bool_from(true)),
         "daemon_threads_allowed" / 0 = |_| Ok(w_bool_from(true)),
