@@ -14106,7 +14106,6 @@ pub unsafe fn getfulltypename_of_type(w_type: PyObjectRef) -> Wtf8Buf {
         out.push_str(w_type_get_name(w_type));
         return out;
     }
-    let qualname = pyre_object::w_type_get_qualname(w_type);
     // `w_type.lookup("__module__")` prepends a string module name; a
     // non-string `__module__` is ignored (`utf8_w` raises `TypeError`).
     // A string module is `W_UnicodeObject.text_w`: the raw buffer, so a
@@ -14116,12 +14115,12 @@ pub unsafe fn getfulltypename_of_type(w_type: PyObjectRef) -> Wtf8Buf {
             let mut out = Wtf8Buf::new();
             out.push_wtf8(unsafe { w_str_get_wtf8(m) });
             out.push_str(".");
-            out.push_str(qualname);
+            out.push_wtf8(pyre_object::w_type_get_qualname(w_type));
             out
         }
         _ => {
             let mut out = Wtf8Buf::new();
-            out.push_str(qualname);
+            out.push_wtf8(pyre_object::w_type_get_qualname(w_type));
             out
         }
     }
@@ -14152,7 +14151,7 @@ pub unsafe fn type_repr_qualified_name(w_type: PyObjectRef) -> Wtf8Buf {
                 let mut out = Wtf8Buf::new();
                 out.push_wtf8(module);
                 out.push_str(".");
-                out.push_str(qualname);
+                out.push_wtf8(qualname);
                 return out;
             }
             let mut out = Wtf8Buf::new();
@@ -14295,7 +14294,10 @@ pub unsafe fn type_fully_qualified_name(w_type: PyObjectRef) -> Wtf8Buf {
     if !unsafe { type_owner_is_in_dict(w_type) } {
         return Wtf8Buf::from(w_type_get_name(w_type));
     }
-    let qualname = pyre_object::w_type_get_qualname(w_type);
+    // `getfulltypename` reads the qualified name first. The copy outlives the
+    // lookup below, where a colliding non-string key runs its `__eq__`: that
+    // can assign `__qualname__` or move `w_type`.
+    let qualname = pyre_object::w_type_get_qualname(w_type).to_owned();
     // typeobject.c:type_module reads the heap type's own namespace, not an
     // inherited `__module__`. The string is the raw buffer (`text_w`).
     let dict = pyre_object::w_type_get_dict_ptr(w_type) as PyObjectRef;
@@ -14311,12 +14313,12 @@ pub unsafe fn type_fully_qualified_name(w_type: PyObjectRef) -> Wtf8Buf {
                 let mut out = Wtf8Buf::new();
                 out.push_wtf8(module);
                 out.push_str(".");
-                out.push_str(qualname);
+                out.push_wtf8(&qualname);
                 return out;
             }
-            Wtf8Buf::from(qualname)
+            qualname
         }
-        None => Wtf8Buf::from(qualname),
+        None => qualname,
     }
 }
 
@@ -16994,7 +16996,6 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
                         crate::error::type_name_of(value)
                     )));
                 }
-                pyre_object::with_roots!(obj, value => crate::builtins::check_surrogate(value))?;
                 pyre_object::w_type_set_qualname(obj, value);
                 mutated(obj, name);
                 return Ok(w_none());
@@ -17027,7 +17028,6 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
                             object_functionstr_type_name(value),
                         )));
                     }
-                    pyre_object::with_roots!(obj, value => crate::builtins::check_surrogate(value))?;
                     pyre_object::w_type_set_qualname(obj, value);
                     return Ok(w_none());
                 }
@@ -25252,18 +25252,7 @@ unsafe fn property_no_accessor(prop: PyObjectRef, obj: PyObjectRef, kind: &str) 
         let obj = pyre_object::gc_roots::shadow_stack_get(base + 2);
         qualname.push_str((*(*obj).ob_type).name);
     } else {
-        // `w_qualname` is the WTF-8 spelling of the same field: a lone
-        // surrogate assigned onto the type lives there, while the `&str`
-        // `qualname` slot cannot hold it. Read the object when present;
-        // otherwise the `qualname` field. Never `getattr_str`.
-        let w_qn = pyre_object::w_type_get_qualname_obj(w_type);
-        if !w_qn.is_null() && is_str(w_qn) {
-            qualname.push_wtf8(pyre_object::w_str_get_wtf8(w_qn));
-        } else {
-            qualname.push_str(pyre_object::w_type_get_qualname(
-                pyre_object::gc_roots::shadow_stack_get(base + 1),
-            ));
-        }
+        qualname.push_wtf8(pyre_object::w_type_get_qualname(w_type));
     }
     let prop = pyre_object::gc_roots::shadow_stack_get(base);
     let w_name = pyre_object::descriptor::w_property_get_name(prop);

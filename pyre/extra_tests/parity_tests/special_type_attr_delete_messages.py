@@ -90,4 +90,33 @@ except AttributeError as e:
 else:
     raise AssertionError("del D.__mro__ succeeded")
 
+
+# `descr_set__qualname__` keeps the assigned text, a lone surrogate included,
+# and every reader of the type's qualified name shows that same text.
+class Q:
+    __slots__ = ("x",)
+
+
+def same(got, want):
+    if got != want:
+        raise AssertionError(ascii(got) + " != " + ascii(want))
+
+
+Q.__qualname__ = "A\udc80B"
+same(Q.__qualname__, "A\udc80B")
+same(repr(Q), "<class '__main__.A\udc80B'>")
+same(repr(Q()).split(" object at ")[0], "<__main__.A\udc80B")
+type.__dict__["__qualname__"].__set__(Q, "h\xe9\ud800")
+same(repr(Q), "<class '__main__.h\xe9\ud800'>")
+
+
+class R:
+    __qualname__ = "R\udc80"
+
+
+same(R.__qualname__, "R\udc80")
+same(repr(R), "<class '__main__.R\udc80'>")
+same("__qualname__" in R.__dict__, False)
+same(repr(type("E", (), {"__qualname__": "E\udc80"})), "<class '__main__.E\udc80'>")
+
 print("OK")

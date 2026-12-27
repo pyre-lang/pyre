@@ -244,8 +244,9 @@ pub struct W_TypeObject {
     /// initial exact string has not been materialised yet.
     pub w_name: PyObjectRef,
     /// Qualified class name.  PyPy `W_TypeObject.qualname` is populated by
-    /// consuming `__qualname__` from the class namespace at construction.
-    pub qualname: *mut String,
+    /// consuming `__qualname__` from the class namespace at construction —
+    /// rstr `STR`, like [`Self::name`].
+    pub qualname: *mut crate::unicodeobject::UnicodeValueStorage,
     /// App-level `__qualname__` object, with the same lazy/identity semantics
     /// as `w_name`.
     pub w_qualname: PyObjectRef,
@@ -633,35 +634,6 @@ unsafe fn name_as_str(name: *const crate::unicodeobject::UnicodeValueStorage) ->
     unsafe { std::str::from_utf8_unchecked(crate::unicodeobject::utf8_payload_bytes(name)) }
 }
 
-/// GC-managed box for `W_TypeObject.qualname` (`String` behind a raw pointer).
-///
-/// `W_TypeObject.name` is rstr `STR` (`UnicodeValueStorage`), not this box.
-/// A leaf (`String` = heap `Vec<u8>`, no inner `PyObjectRef`); its GC box
-/// carries only drop glue that reclaims the buffer on sweep. Immortal holders
-/// keep a `malloc_raw` qualname, because an immortal holder is never greyed
-/// and so could never keep an old-gen box alive.
-pub type NameStorage = String;
-
-/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`NameStorage`].
-pub static NAME_STORAGE_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
-    crate::lltype::TypeIdCell::auto();
-
-/// Runtime-assigned GC type id for [`NameStorage`]. Published by
-/// `pyre-jit::eval` after the fixed-constant type registrations; never embedded
-/// in a JIT allocation descriptor.
-static NAME_STORAGE_GC_TYPE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Record the GC type id registered for [`NameStorage`].
-pub fn set_name_storage_gc_type_id(id: u32) {
-    NAME_STORAGE_GC_TYPE_ID.store(id, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Read the runtime-assigned GC type id for [`NameStorage`].
-#[majit_macros::dont_look_inside]
-pub fn name_storage_gc_type_id() -> u32 {
-    NAME_STORAGE_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Leak a Layout to get a 'static pointer for sharing.
 ///
 /// Seals [`Layout::dict_data_slot`] on the way through: the name scan runs
@@ -729,15 +701,14 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
     // The immortal fallback (pre-GC / snapshot tools) keeps an immortal STR that
     // an immortal holder can never grey. The type alloc above may collect; bases
     // / dict are pinned. `malloc_str_nofill` does not collect, so the STR cannot
-    // be swept before it is stored into the type below. `qualname` is a
-    // `NameStorage` box born by `malloc_fixedsize` (nursery bump).
-    let (name, qualname, raw) = if raw.is_null() {
+    // be swept before it is stored into the type below. `qualname` starts as the
+    // same string (`typeobject.py __init__` `self.qualname = self.getname(space)`).
+    let (name, raw) = if raw.is_null() {
         if crate::gc_hook::gc_alloc_failed_pending() {
             return crate::PY_NULL;
         }
         (
             crate::unicodeobject::alloc_utf8_payload(name.as_bytes(), false),
-            crate::lltype::malloc_raw(name.to_string()),
             raw,
         )
     } else {
@@ -745,19 +716,13 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         let _ = crate::gc_roots::pin_root(raw as PyObjectRef);
         let name_utf8 = crate::unicodeobject::alloc_utf8_payload(name.as_bytes(), true);
         let _ = crate::gc_roots::pin_root(name_utf8 as PyObjectRef);
-        let qualname = crate::gc_storage::gc_alloc_nursery_storage_box(
-            name.to_string(),
-            name_storage_gc_type_id(),
-        );
-        let _ = crate::gc_roots::pin_root(qualname as PyObjectRef);
         crate::gc_hook::try_gc_write_barrier(
             crate::gc_roots::shadow_stack_get(save_point + 2) as crate::gc_hook::GCREF
         );
         let raw = crate::gc_roots::shadow_stack_get(save_point + 2) as crate::gc_hook::GCREF;
         let name_utf8 = crate::gc_roots::shadow_stack_get(save_point + 3)
             as *mut crate::unicodeobject::UnicodeValueStorage;
-        let qualname = crate::gc_roots::shadow_stack_get(save_point + 4) as *mut String;
-        (name_utf8, qualname, raw)
+        (name_utf8, raw)
     };
     // Install the forwarded bases and managed namespace addresses rather than the
     // pre-collection arguments (the pins survive any collection the alloc forces).
@@ -772,7 +737,7 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         mro_w: std::ptr::null_mut(),
         name,
         w_name: PY_NULL,
-        qualname,
+        qualname: name,
         w_qualname: PY_NULL,
         w_doc: PY_NULL,
         text_signature: std::ptr::null_mut(),
@@ -999,8 +964,10 @@ pub unsafe fn w_type_init_builtin(
     let w_self = &mut *(w_type as *mut W_TypeObject);
     assert!(w_self.name.is_null(), "builtin type initialized twice");
     w_self.name = crate::unicodeobject::alloc_utf8_payload(name.as_bytes(), false);
-    w_self.qualname =
-        crate::lltype::malloc_raw(name.rsplit('.').next().unwrap_or(name).to_string());
+    w_self.qualname = crate::unicodeobject::alloc_utf8_payload(
+        name.rsplit('.').next().unwrap_or(name).as_bytes(),
+        false,
+    );
     w_self.bases = bases;
     w_self.dict = dict_ptr;
     // Construction wrote the pointer fields with no per-store barrier.
@@ -1738,8 +1705,8 @@ pub unsafe fn w_type_set_name(obj: PyObjectRef, w_name: PyObjectRef) {
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn w_type_get_qualname(obj: PyObjectRef) -> &'static str {
-    &*(*(obj as *const W_TypeObject)).qualname
+pub unsafe fn w_type_get_qualname(obj: PyObjectRef) -> &'static rustpython_wtf8::Wtf8 {
+    crate::unicodeobject::utf8_payload_wtf8((*(obj as *const W_TypeObject)).qualname)
 }
 
 /// Return the stable app-level `type.__qualname__` object.
@@ -1749,7 +1716,7 @@ pub unsafe fn w_type_get_qualname(obj: PyObjectRef) -> &'static str {
 pub unsafe fn w_type_get_qualname_obj(obj: PyObjectRef) -> PyObjectRef {
     let t = &mut *(obj as *mut W_TypeObject);
     if t.w_qualname.is_null() {
-        let w_qualname = crate::w_str_new(&*t.qualname);
+        let w_qualname = crate::w_str_from_wtf8(w_type_get_qualname(obj).to_owned());
         type_write_barrier(obj);
         t.w_qualname = w_qualname;
     }
@@ -1761,12 +1728,13 @@ pub unsafe fn w_type_get_qualname_obj(obj: PyObjectRef) -> PyObjectRef {
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_type_set_qualname(obj: PyObjectRef, w_qualname: PyObjectRef) {
     let t = &mut *(obj as *mut W_TypeObject);
-    // `qualname` is the `&str` view display and error messages read, so a name
-    // carrying a lone surrogate is stored there with the replacement character
-    // `Wtf8`'s `Display` substitutes.  `w_qualname` keeps the name object
-    // itself, and `w_type_get_qualname_obj` hands that back verbatim, so
-    // `__qualname__` still reads the code points that were assigned.
-    *t.qualname = crate::w_str_get_wtf8(w_qualname).to_string();
+    // `descr_set__qualname__`: `w_type.qualname = space.utf8_w(w_value)` shares
+    // the payload, a lone surrogate included.
+    // [3.15-spec] `w_qualname` keeps the assigned object, so `__qualname__`
+    // reads back a `str` subclass instance as itself (v3.15.0
+    // `Objects/typeobject.c type_set_qualname`, `type_qualname`);
+    // PyPy's `descr_get__qualname__` wraps the text again.
+    t.qualname = crate::unicodeobject::w_str_storage(w_qualname);
     type_write_barrier(obj);
     t.w_qualname = w_qualname;
 }
@@ -2896,7 +2864,7 @@ mod tests {
                 ns as crate::gc_hook::GCREF,
             );
             assert_eq!(w_type_get_name(shell), "module.Example");
-            assert_eq!(&*(*(shell as *const W_TypeObject)).qualname, "Example");
+            assert_eq!(w_type_get_qualname(shell).as_bytes(), b"Example");
             assert_eq!(w_type_get_dict_ptr(shell), ns as crate::gc_hook::GCREF);
             assert!(!w_type_is_heaptype(shell));
         }

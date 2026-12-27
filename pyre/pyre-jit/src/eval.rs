@@ -5723,19 +5723,6 @@ fn build_gc() -> Box<MiniMarkGC> {
         pyre_object::gc_storage::storage_box_destructor::<pyre_object::rutf8::Utf8IndexStorage>,
         pyre_object::unicodeobject::set_utf8_index_gc_type_id,
     );
-    // Mortal `qualname` string storage box for heap `W_TypeObject` (off-GC
-    // storage). A leaf `String` (no inner refs); the type's
-    // `type_object_custom_trace` qualname-slot greying reaches it, and the box
-    // tid's drop glue reclaims the buffer on sweep. Only mortal types box
-    // their qualname; immortal builtin types keep a `malloc_raw` qualname.
-    // `W_TypeObject.name` and Function names are rstr `STR` payloads, not this
-    // box. Keep this id at the absolute registration tail.
-    register_leaf_storage_box::<pyre_object::typeobject::NameStorage>(
-        &mut gc,
-        &pyre_object::typeobject::NAME_STORAGE_GC_TYPE_ID_CELL,
-        pyre_object::gc_storage::storage_box_destructor::<pyre_object::typeobject::NameStorage>,
-        pyre_object::typeobject::set_name_storage_gc_type_id,
-    );
     // `virtualizable.py _DUMMY`: a registered GC leaf whose address is
     // the TOKEN_TRACING_RESCALL sentinel. Append it so established ids do not
     // move, then publish the id before any tracing protocol can request it.
