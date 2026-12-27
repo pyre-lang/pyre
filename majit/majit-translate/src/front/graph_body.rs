@@ -1312,28 +1312,10 @@ mod tests {
     /// `debug_assert`, so that operand does not survive and the graph
     /// stays look-inside. The header's `SemanticFunction.hints` is the
     /// snapshot, not the hint the codewriter reads.
-    #[test]
-    fn deferred_malloc_template_with_a_clause_size_is_not_look_inside() {
-        let llbc = Llbc::load(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/llbc/pyre-object.ullbc"
-        ))
-        .expect("pyre-object.ullbc is already extracted");
-        let mut provider = GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
-            &[],
-            HashMap::new(),
-            FuncObjDeclarations::default(),
-            Default::default(),
-        );
-        let program = provider.lower_named_for_test(
-            llbc,
-            &[
-                "malloc_typed",
-                "malloc_typed_managed",
-                "malloc_typed_stable",
-            ],
-        );
+    fn check_deferred_malloc_template_with_a_clause_size_is_not_look_inside(
+        provider: &GraphBodyProvider,
+        program: &SemanticProgram,
+    ) {
         let function = |name: &str| {
             program
                 .functions
@@ -3770,21 +3752,54 @@ mod tests {
             .then(|| Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
     }
 
-    /// DirectCall of a capturing-closure body through a wrapper must be a
-    /// regular candidate (`call.py guess_call_kind` / `is_candidate`). A
-    /// residual of that FunDecl has no `getfunctionptr`.
+    /// Functions of `pyre_object` declared by one provider and checked by the
+    /// helpers it calls.
     #[test]
-    fn capturing_closure_through_wrapper_is_regular_candidate() {
-        use crate::call::{CallControl, CallKind, GraphSource, GraphTransform};
-        use crate::front::mir::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
-        use crate::parse::CallPath;
-        use crate::policy::DefaultJitPolicy;
-        use majit_charon_reader::TypeDeclSrc;
-
-        let Some(llbc) = load_llbc_if_present(INTERP_LLBC) else {
+    fn object_provider_graphs() {
+        let Some(object) = load_llbc_if_present(OBJECT_LLBC) else {
             return;
         };
-        let body_ids: Vec<u64> = llbc
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        let program = provider.lower_named_for_test(
+            object,
+            &[
+                "malloc_typed",
+                "malloc_typed_managed",
+                "malloc_typed_stable",
+                "getitem_str_hashed",
+                "view_as_kwargs",
+                "w_dict_lookup_int_strategy",
+                "w_dict_lookup_bytes_strategy",
+            ],
+        );
+        check_deferred_malloc_template_with_a_clause_size_is_not_look_inside(&provider, &program);
+        check_dict_lookups_call_typed_slots_and_narrow_their_receivers(&program);
+    }
+
+    /// Functions of `pyre_interpreter` declared by one provider and checked by
+    /// the helpers it calls.
+    #[test]
+    fn interpreter_provider_graphs() {
+        use crate::front::mir::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
+        use crate::parse::CallPath;
+        use majit_charon_reader::TypeDeclSrc;
+
+        let Some(mut object) = load_llbc_if_present(OBJECT_LLBC) else {
+            return;
+        };
+        let Some(interpreter) = load_llbc_if_present(INTERP_LLBC) else {
+            return;
+        };
+        let impls = crate::front::mir::harvest_published_trait_impls(&interpreter);
+        crate::front::mir::apply_published_trait_impls(&mut object, &impls);
+
+        let body_ids: Vec<u64> = interpreter
             .iter_type_decls()
             .filter_map(|td| {
                 let TypeDeclSrc::Closure(info) = &td.src else {
@@ -3802,15 +3817,34 @@ mod tests {
         );
         let mut body_paths: Vec<(CallPath, CallPath)> = Vec::new();
         for id in &body_ids {
-            let Some(fd) = llbc.fn_by_id(*id) else {
+            let Some(fd) = interpreter.fn_by_id(*id) else {
                 continue;
             };
             body_paths.push((
-                harvest_path_for_fun_decl(&llbc, fd),
-                registered_path_for_fun_decl(&llbc, fd),
+                harvest_path_for_fun_decl(&interpreter, fd),
+                registered_path_for_fun_decl(&interpreter, fd),
             ));
         }
-        let gc_struct_ids = mir::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+        let match_ids = crate::front::vec_pop::tests::sre_match_ids(&interpreter);
+
+        let mut extra: Vec<String> = Vec::new();
+        for id in &body_ids {
+            let Some(fd) = interpreter.fn_by_id(*id) else {
+                continue;
+            };
+            extra.push(mir::decl_module_path_and_name(fd).1);
+        }
+        let mut names: Vec<&str> = vec![
+            "getitem_str_hashed",
+            "copy",
+            "class_dict_strategy_ref",
+            "pop",
+            "pop_discard",
+            "_match",
+            "builtin_code_fastcall_1",
+        ];
+        names.extend(extra.iter().map(String::as_str));
+
         let declarations = FuncObjDeclarations::default();
         let mut provider = GraphBodyProvider::new(
             crate::HostStaticAddrs {
@@ -3822,13 +3856,36 @@ mod tests {
             declarations.clone(),
             Default::default(),
         );
-        let program = provider.lower_prelinked_crate(
-            llbc,
-            &["gateway"],
-            &HashSet::new(),
-            &gc_struct_ids,
-            &HashSet::new(),
+        provider.lower_named_for_test(object, &[]);
+        let program = provider.lower_named_for_test(interpreter, &names);
+        check_capturing_closure_through_wrapper_is_regular_candidate(
+            &program,
+            declarations,
+            body_ids,
+            body_paths,
         );
+        check_class_dict_slots_call_inherited_defaults_in_the_trait_crate(&provider, &program);
+        crate::front::vec_pop::tests::check_rewrite_lifts_lazy_source_lift_sre_engine_marks(
+            &provider, &program, match_ids,
+        );
+    }
+
+    /// DirectCall of a capturing-closure body through a wrapper must be a
+    /// regular candidate (`call.py guess_call_kind` / `is_candidate`). A
+    /// residual of that FunDecl has no `getfunctionptr`.
+    /// The names select the wrapper and its closure bodies: a module path
+    /// would not, since `should_lower_module` only drops paths under
+    /// `module::`.
+    fn check_capturing_closure_through_wrapper_is_regular_candidate(
+        program: &SemanticProgram,
+        declarations: FuncObjDeclarations,
+        body_ids: Vec<u64>,
+        body_paths: Vec<(crate::parse::CallPath, crate::parse::CallPath)>,
+    ) {
+        use crate::call::{CallControl, CallKind, GraphSource, GraphTransform};
+        use crate::parse::CallPath;
+        use crate::policy::DefaultJitPolicy;
+
         let mut declared = 0usize;
         let mut built = 0usize;
         for id in &body_ids {
@@ -3996,34 +4053,14 @@ mod tests {
     /// `MethodsPBCRepr.redispatch_call`: class word, typed slot, instance self.
     /// The adapter rewrites `RDict::get_value` to dict `get`, so its receiver
     /// is narrowed to the dict like the receivers of `get` and `insert`.
-    #[test]
-    fn dict_lookups_call_typed_slots_and_narrow_their_receivers() {
-        let Some(object) = load_llbc_if_present(OBJECT_LLBC) else {
-            return;
-        };
-        let mut provider = GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
-            &[],
-            HashMap::new(),
-            FuncObjDeclarations::default(),
-            Default::default(),
-        );
+    fn check_dict_lookups_call_typed_slots_and_narrow_their_receivers(program: &SemanticProgram) {
         let names = ["w_dict_lookup_int_strategy", "w_dict_lookup_bytes_strategy"];
-        let program = provider.lower_named_for_test(
-            object,
-            &[
-                "getitem_str_hashed",
-                "view_as_kwargs",
-                "w_dict_lookup_int_strategy",
-                "w_dict_lookup_bytes_strategy",
-            ],
-        );
         for method in ["getitem_str_hashed", "view_as_kwargs"] {
-            let function = program_function(&program, "dictstrategy::<Impl>", method);
+            let function = program_function(program, "dictstrategy::<Impl>", method);
             assert_class_slot_indirect_call(function.graph(), method);
         }
         for name in names {
-            let graph = program_function(&program, "dictmultiobject", name).graph();
+            let graph = program_function(program, "dictmultiobject", name).graph();
             let (block, call) = graph
                 .blocks
                 .iter()
@@ -4066,31 +4103,13 @@ mod tests {
     /// `ClassDictStrategy` inherits these from the trait's crate. The class
     /// slot names a specialized graph of the provided body
     /// (`classdesc.py ClassDesc.lookup`).
-    #[test]
-    fn class_dict_slots_call_inherited_defaults_in_the_trait_crate() {
-        let Some(mut object) = load_llbc_if_present(OBJECT_LLBC) else {
-            return;
-        };
-        let Some(interpreter) = load_llbc_if_present(INTERP_LLBC) else {
-            return;
-        };
-        let impls = crate::front::mir::harvest_published_trait_impls(&interpreter);
-        crate::front::mir::apply_published_trait_impls(&mut object, &impls);
-        let mut provider = GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
-            &[],
-            HashMap::new(),
-            FuncObjDeclarations::default(),
-            Default::default(),
-        );
-        provider.lower_named_for_test(object, &[]);
-        let program = provider.lower_named_for_test(
-            interpreter,
-            &["getitem_str_hashed", "copy", "class_dict_strategy_ref"],
-        );
+    fn check_class_dict_slots_call_inherited_defaults_in_the_trait_crate(
+        provider: &GraphBodyProvider,
+        program: &SemanticProgram,
+    ) {
         for (slot, callee) in [("getitem_str_hashed", "getitem_str"), ("copy", "items")] {
             let function =
-                program_function(&program, "objspace::std::classdict::class_dict_class", slot);
+                program_function(program, "objspace::std::classdict::class_dict_class", slot);
             let calls = call_paths(function.graph());
             let leaf = format!("{slot}__spec_ClassDictStrategy");
             let path = calls
@@ -4111,7 +4130,7 @@ mod tests {
                 "{path} calls {calls:?}"
             );
         }
-        check_arc_deref_casts_the_address_word(&provider, &program);
+        check_arc_deref_casts_the_address_word(provider, program);
     }
 
     /// `Arc::deref` of a flavor-raw class narrows the interior address itself

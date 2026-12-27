@@ -94,6 +94,7 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
         let marker_keys = |gd: &GlobalDecl, prefix: &str| {
             harvest_marker_fn_keys(llbc, gd, prefix, &function_paths)
         };
+        let decl_hint_keys = std::cell::OnceCell::new();
         // `extregistry.py` `AutoRegisteringType._register` raises
         // `ValueError` on a second registration of the same function object.
         let mut register_external_first: BTreeMap<u64, String> = BTreeMap::new();
@@ -184,7 +185,10 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                     // (`support.py parse_oopspec`).
                     push_hint(&mut out, key.clone(), &spec_hint);
                     if spec.contains('(')
-                        && let Some(fd) = fun_decl_for_hint_key(llbc, &key)
+                        && let Some(fd) = fun_decl_for_hint_key_in(
+                            decl_hint_keys.get_or_init(|| fun_decls_with_hint_keys(llbc)),
+                            &key,
+                        )
                         && let Some(argnames) = fd.arg_local_names()
                         && !argnames.is_empty()
                     {
@@ -1571,17 +1575,31 @@ pub(crate) fn fun_decl_hint_keys(llbc: &Llbc, fd: &FunDecl) -> Vec<String> {
 /// `specialize.py` `memo` evaluates `func(*args)`) is the real funcobj,
 /// not a zero-input marker or an Opaque import.
 pub fn fun_decl_for_hint_key<'a>(llbc: &'a Llbc, key: &str) -> Option<&'a FunDecl> {
+    fun_decl_for_hint_key_in(&fun_decls_with_hint_keys(llbc), key)
+}
+
+/// Every FunDecl of `llbc` with its [`fun_decl_hint_keys`].
+fn fun_decls_with_hint_keys(llbc: &Llbc) -> Vec<(&FunDecl, Vec<String>)> {
+    llbc.iter_fun_decls()
+        .map(|fd| (fd, fun_decl_hint_keys(llbc, fd)))
+        .collect()
+}
+
+/// [`fun_decl_for_hint_key`] over the [`fun_decls_with_hint_keys`] of one
+/// artefact.
+fn fun_decl_for_hint_key_in<'a>(
+    decls: &[(&'a FunDecl, Vec<String>)],
+    key: &str,
+) -> Option<&'a FunDecl> {
     let stripped = strip_crate_prefix(key);
-    let mut best: Option<&FunDecl> = None;
-    for fd in llbc.iter_fun_decls() {
-        if !fun_decl_matches_hint_key(llbc, fd, key)
-            && (stripped == key || !fun_decl_matches_hint_key(llbc, fd, &stripped))
-        {
+    let mut best: Option<&'a FunDecl> = None;
+    for (fd, keys) in decls {
+        if !hint_keys_match(keys, key) && (stripped == key || !hint_keys_match(keys, &stripped)) {
             continue;
         }
         best = Some(match best {
-            None => fd,
-            Some(prev) => pick_hint_key_decl(prev, fd),
+            None => *fd,
+            Some(prev) => pick_hint_key_decl(prev, *fd),
         });
     }
     best
@@ -1594,8 +1612,8 @@ pub fn fun_decl_for_name<'a>(llbc: &'a Llbc, name: &str) -> Option<&'a FunDecl> 
         .or_else(|| fun_decl_for_hint_key(llbc, name))
 }
 
-fn fun_decl_matches_hint_key(llbc: &Llbc, fd: &FunDecl, key: &str) -> bool {
-    fun_decl_hint_keys(llbc, fd).iter().any(|k| {
+fn hint_keys_match(keys: &[String], key: &str) -> bool {
+    keys.iter().any(|k| {
         k == key
             || k.strip_prefix(key)
                 .is_some_and(|rest| rest.starts_with("::<"))

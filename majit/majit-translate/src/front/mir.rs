@@ -6865,7 +6865,7 @@ fn fun_decl_name_path_is_host_env(fd: &FunDecl) -> bool {
     crate::flowspace::model::host_env_callable(&dotted).is_some()
 }
 
-fn decl_module_path_and_name(fd: &FunDecl) -> (String, String) {
+pub(crate) fn decl_module_path_and_name(fd: &FunDecl) -> (String, String) {
     let stripped = fd.item_meta.name_path_stripped();
     match stripped.rsplit_once("::") {
         Some((module, leaf)) => (module.to_string(), leaf.to_string()),

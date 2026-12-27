@@ -1593,7 +1593,7 @@ impl StructFieldRegistry {
         if !self
             .foreign_callables
             .iter()
-            .any(|(root, path)| root == crate_root && path == stripped_path)
+            .any(|(root, path)| path == stripped_path && root == crate_root)
         {
             self.foreign_callables
                 .push((crate_root.to_string(), stripped_path.to_string()));
@@ -1709,6 +1709,9 @@ impl StructFieldRegistry {
             let mut ambiguous = false;
             if let Some(bucket) = index.by_last.get(leaf) {
                 for key in bucket {
+                    if !(is_path_suffix(owner, key) || is_path_suffix(key, owner)) {
+                        continue;
+                    }
                     if owner.contains("::") && !key.contains("::") {
                         let canonical = majit_ir::descr::canonical_struct_name(key);
                         if !canonical.contains("::")
@@ -1717,10 +1720,6 @@ impl StructFieldRegistry {
                         {
                             continue;
                         }
-                    }
-                    let matches = is_path_suffix(owner, key) || is_path_suffix(key, owner);
-                    if !matches {
-                        continue;
                     }
                     if found.is_some() {
                         ambiguous = true;

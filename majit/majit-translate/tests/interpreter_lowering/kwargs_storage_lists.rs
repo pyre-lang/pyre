@@ -11,6 +11,7 @@ use common::{
 };
 use majit_charon_reader::Llbc;
 use majit_translate::HostStaticAddrs;
+use majit_translate::SemanticProgram;
 use majit_translate::model::{
     CallTarget, FunctionGraph, OpKind, ValueType, VecFieldPart, cast_instance_root,
 };
@@ -119,12 +120,9 @@ fn reads_field(graph: &FunctionGraph, names: &[&str]) -> bool {
         })
 }
 
-/// `gc_alloc_nursery_storage_box` is one `dont_look_inside` body
-/// (`monomorphize: false`). Every `get_empty_storage` young-box call
-/// goes through an `__inst_` copy (`annlowlevel.specialize` /
-/// `getfunctionptr`); kwargs Tuple storage is the one boxed shape.
+/// The `get_empty_storage` callers, lowered once.
 #[test]
-fn gc_alloc_nursery_storage_box_gets_one_residual_per_storage_shape() {
+fn nursery_storage_box_graphs() {
     let llbc = object_llbc();
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[llbc],
@@ -135,10 +133,20 @@ fn gc_alloc_nursery_storage_box_gets_one_residual_per_storage_shape() {
             "gc_storage",
             "identitydict",
         ],
-        &["get_empty_storage"],
+        &["get_empty_storage", "gc_alloc_nursery_storage_box"],
     )
-    .expect("lower get_empty_storage callers");
+    .expect("lower get_empty_storage callers and nursery-box residual");
+    check_gc_alloc_nursery_storage_box_gets_one_residual_per_storage_shape(&program);
+    check_gc_alloc_nursery_storage_box_inst_gets_substituted_return_token(&program);
+}
 
+/// `gc_alloc_nursery_storage_box` is one `dont_look_inside` body
+/// (`monomorphize: false`). Every `get_empty_storage` young-box call
+/// goes through an `__inst_` copy (`annlowlevel.specialize` /
+/// `getfunctionptr`); kwargs Tuple storage is the one boxed shape.
+fn check_gc_alloc_nursery_storage_box_gets_one_residual_per_storage_shape(
+    program: &SemanticProgram,
+) {
     let mut inst_leaves = std::collections::BTreeSet::new();
     let mut unspecialized = 0usize;
     for function in &program.functions {
@@ -247,22 +255,9 @@ fn gc_alloc_nursery_storage_box_gets_one_residual_per_storage_shape() {
 /// `gc_alloc_nursery_storage_box` (`dont_look_inside`, `*mut T`) carries
 /// the residual token of the substituted kwargs storage output. The
 /// generic template stays `None`. kwargs storage is unrooted `ref`.
-#[test]
-fn gc_alloc_nursery_storage_box_inst_gets_substituted_return_token() {
-    let llbc = object_llbc();
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        HostStaticAddrs::default(),
-        &[
-            "kwargsdict",
-            "dictmultiobject",
-            "gc_storage",
-            "identitydict",
-        ],
-        &["get_empty_storage", "gc_alloc_nursery_storage_box"],
-    )
-    .expect("lower get_empty_storage callers and nursery-box residual");
-
+fn check_gc_alloc_nursery_storage_box_inst_gets_substituted_return_token(
+    program: &SemanticProgram,
+) {
     let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let generic = program
         .functions

@@ -22,10 +22,7 @@ use crate::common;
 
 use std::collections::HashSet;
 
-use common::{
-    OBJECT_LLBC, build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,
-    lower_function, shared_context, with_shared_lowering,
-};
+use common::{OBJECT_LLBC, load_llbc, lower_function, shared_context, with_shared_lowering};
 use majit_charon_reader::Llbc;
 use majit_translate::front::mir::lower_fun_decl;
 use majit_translate::model::{CallTarget, FunctionGraph, OpKind};
@@ -86,20 +83,10 @@ fn find_inst_leaf<'a>(leaves: &'a [(String, String)], needle: &str) -> Option<&'
         .map(|(_, leaf)| leaf.as_str())
 }
 
-#[test]
-fn identity_and_module_lookup_residualize_distinct_instantiations() {
-    let llbc = object_llbc();
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["identitydict", "celldict", "rordereddict"],
-        &[
-            "_orig_w_dict_lookup_identity_strategy",
-            "_orig_module_dict_entries_get",
-        ],
-    )
-    .expect("lower identity and module lookup graphs");
-    let leaves = program_inst_leaves(&program);
+pub(crate) fn check_identity_and_module_lookup_residualize_distinct_instantiations(
+    program: &SemanticProgram,
+) {
+    let leaves = program_inst_leaves(program);
     let identity_leaf = find_inst_leaf(&leaves, "IdentityKey").unwrap_or_else(|| {
         panic!(
             "identity instantiation must residualize a distinct __inst_ path\nleaves={leaves:?}\nspecs={:?}",

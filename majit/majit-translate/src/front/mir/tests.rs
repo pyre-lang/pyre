@@ -3644,8 +3644,8 @@ fn raw_guard_constructor_return_uses_the_declared_int_kind() {
         "the transparent RootScope value is already its usize word: {}",
         graph.dump()
     );
-    let llbc = Llbc::load(crate::runtime_names::artifacts::OBJECT_ULLBC).expect("object LLBC");
-    let program = super::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[llbc],
         crate::HostStaticAddrs::default(),
         &["gc_roots"],
@@ -65392,7 +65392,7 @@ fn look_inside_unit_signature_stamps_void_result() {
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = super::lower_function(&llbc, "_setitem_str_cell_known")
+    let graph = crate::test_support::lower_function(llbc, "_setitem_str_cell_known")
         .expect("lower _setitem_str_cell_known");
     assert_eq!(graph.return_type.as_deref(), Some("()"));
 
@@ -66234,11 +66234,10 @@ fn oefmt_decode_utf8_err_arm_is_assert_raise(graph: &crate::model::FunctionGraph
     );
 }
 
-/// Checked `Wtf8::from_bytes` is `rutf8.py check_utf8` plus the
-/// Option Some/None wrap (`unicodehelper.py str_decode_utf8` fast arm).
+/// Interpreter functions lowered once with the `PyError` carrier and checked
+/// by the helpers it calls.
 #[test]
-fn oefmt_wtf8_from_bytes_lowers_to_check_utf8_option() {
-    use crate::model::{CallTarget, OpKind};
+fn error_carrier_program_graphs() {
     let interpreter =
         crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
     let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
@@ -66257,11 +66256,30 @@ fn oefmt_wtf8_from_bytes_lowers_to_check_utf8_option() {
                 },
                 ..Default::default()
             },
-            &["error"],
-            &["oefmt"],
+            &["error", "rsocket_rffi"],
+            &[
+                "gai_strerror",
+                "oefmt",
+                "sys_displayhook",
+                "unwrap_or_else",
+                "w_none",
+            ],
         )
     })
-    .expect("lower oefmt");
+    .expect("lower the error-carrier program");
+    check_oefmt_wtf8_from_bytes_lowers_to_check_utf8_option(&program);
+    check_oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace(&program);
+    #[cfg(unix)]
+    check_gai_strerror_lowers_cstr_lossy_to_charp2str(&program);
+    check_real_unwrap_or_else_fn_item_input_starts_at_bottom(&program);
+}
+
+/// Checked `Wtf8::from_bytes` is `rutf8.py check_utf8` plus the
+/// Option Some/None wrap (`unicodehelper.py str_decode_utf8` fast arm).
+fn check_oefmt_wtf8_from_bytes_lowers_to_check_utf8_option(
+    program: &crate::front::semantic::SemanticProgram,
+) {
+    use crate::model::{CallTarget, OpKind};
     let graph = program
         .functions
         .iter()
@@ -66329,27 +66347,9 @@ fn oefmt_wtf8_from_bytes_lowers_to_check_utf8_option() {
 /// (`rtyper/debug.py ll_assert`), never a fabricated `""`.
 /// `decode_utf8_with_errors`'s `&[u8]` is a CCHARP window, so the call
 /// takes `{data, len, "replace"}` (`rutf8.py check_utf8` ABI).
-#[test]
-fn oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace() {
-    let interpreter =
-        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter, object],
-        crate::HostStaticAddrs {
-            error_carrier: crate::ErrorCarrierSpec {
-                carrier_path: "pyre_interpreter::error::PyError",
-                carrier_class: "",
-                carrier_wrappers: &[],
-                to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
-                from_exc_object: Some(("PyError", "from_exc_object")),
-            },
-            ..Default::default()
-        },
-        &["error"],
-        &["oefmt"],
-    )
-    .expect("lower oefmt");
+fn check_oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let graph = program
         .functions
         .iter()
@@ -66403,34 +66403,9 @@ fn oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace() {
 /// `decode_utf8_with_errors(data, len, "replace")`, never a residual Cow
 /// or a byte copy (`rffi.charp2str`).
 #[cfg(unix)]
-#[test]
-fn gai_strerror_lowers_cstr_lossy_to_charp2str() {
-    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
-    let Some(object) =
-        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
-    else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter, object],
-        crate::HostStaticAddrs {
-            error_carrier: crate::ErrorCarrierSpec {
-                carrier_path: "pyre_interpreter::error::PyError",
-                carrier_class: "",
-                carrier_wrappers: &[],
-                to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
-                from_exc_object: Some(("PyError", "from_exc_object")),
-            },
-            ..Default::default()
-        },
-        &["rsocket_rffi"],
-        &["gai_strerror"],
-    )
-    .expect("lower gai_strerror");
+fn check_gai_strerror_lowers_cstr_lossy_to_charp2str(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let names: Vec<_> = program
         .functions
         .iter()
@@ -70568,7 +70543,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     let _lock = specialize_test_lock();
     let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
     let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-    let (mut struct_fields, enum_variant, raw_alloc_flavor_structs) =
+    let (struct_fields, enum_variant, raw_alloc_flavor_structs) =
         crate::test_support::with_shared_lowering(llbc, |field_ctx| {
             (
                 field_ctx.struct_field_registry(),
@@ -70576,27 +70551,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                 field_ctx.raw_alloc_flavor_structs.clone(),
             )
         });
-    // Production `CrateLoweringState::new` (no function filter) walks
-    // `ObjSpace.fromcache` and `register_ref_enum_instantiation_rows`
-    // of that crate's instantiations. `LowerContext::new` does not;
-    // leftover MixLevel of `InternalSpaceCache.getorbuild` getattr's
-    // the memo `getorbuild` Result dest.
-    let tombstones = super::tombstoned_leaves_of(llbc);
-    let ref_enum_insts = super::collect_ref_enum_instantiations(llbc, &gc, None, None, tombstones);
-    let mut struct_ids = std::collections::HashMap::new();
-    super::register_ref_enum_instantiation_rows(
-        llbc,
-        &ref_enum_insts,
-        &enum_variant,
-        &mut struct_fields,
-        &mut struct_ids,
-        &gc,
-        super::lltype::llbc_exception_class_hints(llbc),
-        &mut std::collections::HashMap::new(),
-        &mut Vec::new(),
-        tombstones,
-        &raw_alloc_flavor_structs,
-    );
     let struct_fields = std::rc::Rc::new(struct_fields);
     ann.bookkeeper.set_struct_fields(struct_fields.clone());
     ann.bookkeeper
@@ -77592,9 +77546,31 @@ fn sre_engine_marks_clear_truncates_int_marks() {
     }
 }
 
-/// `SreOpcode::try_from_primitive` stores a `TryFromPrimitiveError<SreOpcode>` into the `Err` payload; the payload projection interns that instantiation, not the bare template (`bookkeeper.py` `getuniqueclassdef`).
+/// Interpreter functions lowered once with the default addresses and checked
+/// by the helpers it calls.
 #[test]
-fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
+fn default_address_program_graphs() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        crate::HostStaticAddrs::default(),
+        &["executioncontext", "rustpython_sre_engine"],
+        &["_trace", "try_from_primitive"],
+    )
+    .expect("lower the default-address program");
+    check_sre_try_from_primitive_err_payload_keeps_specialized_error_class(&program);
+    check_try_from_primitive_error_instantiation_resolves_primitive_field(&program);
+    check_trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin(&program);
+}
+
+/// `SreOpcode::try_from_primitive` stores a `TryFromPrimitiveError<SreOpcode>` into the `Err` payload; the payload projection interns that instantiation, not the bare template (`bookkeeper.py` `getuniqueclassdef`).
+fn check_sre_try_from_primitive_err_payload_keeps_specialized_error_class(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::classdesc::ClassDef;
     use crate::annotator::model::SomeValue;
@@ -77618,13 +77594,6 @@ fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
     fds.sort_by_key(|fd| fd.def_id);
     assert!(!fds.is_empty(), "no {path} body for SreOpcode");
 
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &["rustpython_sre_engine"],
-        &["try_from_primitive"],
-    )
-    .expect("build constants try_from_primitive graphs");
     let fields = Rc::new(program.struct_fields.clone());
     let enums = Rc::new(program.enum_variant_by_discriminant.clone());
 
@@ -77934,25 +77903,13 @@ fn sre_string_underscore_named_const_harvests_to_95() {
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).
-#[test]
-fn try_from_primitive_error_instantiation_resolves_primitive_field() {
+fn check_try_from_primitive_error_instantiation_resolves_primitive_field(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::classdesc::ClassDef;
     use crate::annotator::model::SomeValue;
     use std::rc::Rc;
-
-    let Some(llbc) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &["rustpython_sre_engine"],
-        &["try_from_primitive"],
-    )
-    .expect("build constants try_from_primitive graphs");
 
     let matching: Vec<_> = program
         .struct_fields
@@ -91366,13 +91323,11 @@ fn exception_trace_option_mut_ref_preserves_nullable_cell_abi() {
 /// `PyError::pin` is a translator residual. The closure's `(x,)` item stays the
 /// `MutRef` cell, and the residual call reads the cell's `value`; `_trace`'s
 /// by-value receiver is passed unwrapped.
-#[test]
-fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
+fn check_trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
 
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc], crate::HostStaticAddrs::default(), &["executioncontext"], &["_trace"],
-    ).expect("lower _trace and its Option::map specialization");
     let mut checked_map_tuple = false;
     for function in &program.functions {
         if !function.name.starts_with("map__spec_") {
@@ -108914,35 +108869,13 @@ fn builtin_array_index_mut_join_reassignment_keeps_capture() {
 /// `tyref_fn_def_input_class_root` names it with the `"fn"` root so the
 /// `Option::unwrap_or_else` template does not seed its `f` argument as a
 /// classdef-less instance before `FunctionDesc.pycall` propagates that PBC.
-#[test]
-fn real_unwrap_or_else_fn_item_input_starts_at_bottom() {
+fn check_real_unwrap_or_else_fn_item_input_starts_at_bottom(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::annotator::model::SomeValue;
     use crate::model::OpKind;
     use crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells;
 
-    let interpreter =
-        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter, object],
-        crate::HostStaticAddrs {
-            error_carrier: crate::ErrorCarrierSpec {
-                carrier_path: "pyre_interpreter::error::PyError",
-                carrier_class: "",
-                carrier_wrappers: &[],
-                to_exc_object: Some(&[
-                    "pyre_interpreter",
-                    "error",
-                    "pyerror_to_exc_object",
-                ]),
-                from_exc_object: Some(("PyError", "from_exc_object")),
-            },
-            ..Default::default()
-        },
-        &[],
-        &["sys_displayhook", "unwrap_or_else", "w_none"],
-    )
-    .expect("lower the real Option::unwrap_or_else<w_none> specialization");
     let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let function = program
         .functions
