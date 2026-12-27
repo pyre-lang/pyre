@@ -4098,6 +4098,10 @@ pub(crate) fn exc_args(
 /// load-bearing once Z4's flowcontext-walker rewrite materialises
 /// intermediate `SpamBlock`s per fold step (the upstream
 /// `flowcontext.py mergeblock` chain pattern).
+///
+/// The substitution renames the args of the link only.  A block whose
+/// inputarg is read below without a link arg defines it for that block, so
+/// it stays; a graph in SSI form has none.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -4106,6 +4110,7 @@ pub fn eliminate_empty_blocks(graph: &mut FunctionGraph) {
     use std::collections::HashMap;
     // upstream: `for link in list(graph.iterlinks()):` — walk every
     // (block_id, exit_idx) pair.
+    let read_below = crate::model_ssa::variables_read_below(graph);
     let block_count = graph.blocks.len();
     for block_id_idx in 0..block_count {
         let block_id = BlockId(block_id_idx);
@@ -4123,6 +4128,13 @@ pub fn eliminate_empty_blocks(graph: &mut FunctionGraph) {
                     break;
                 }
                 if target_block.exits.is_empty() {
+                    break;
+                }
+                if target_block
+                    .inputargs
+                    .iter()
+                    .any(|v| read_below.contains(v))
+                {
                     break;
                 }
                 // upstream: `exit = block1.exits[0]`.

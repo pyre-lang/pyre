@@ -64,12 +64,29 @@ use crate::tool::algo::unionfind::UnionFind;
 /// never reorders blocks or exits).
 type EntryMap = HashMap<BlockId, Vec<(BlockId, usize)>>;
 
+/// [`FunctionGraph::iterblocks_order`] of the startblock, then of every
+/// secondary entry: upstream has one graph for each of these bodies.
+pub(crate) fn iterblocks_of_all_entries(graph: &FunctionGraph) -> Vec<BlockId> {
+    let mut order = graph.iterblocks_order();
+    let mut seen: HashSet<BlockId> = order.iter().copied().collect();
+    for root in crate::model::secondary_entry_roots(graph) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                order.push(id);
+                stack.extend(graph.block(id).exits.iter().rev().map(|exit| exit.target));
+            }
+        }
+    }
+    order
+}
+
 /// RPython `mkentrymap(graph)` then `del entrymap[graph.startblock]`
 /// (`ssa.py:141-142`).  Scans every block's exits; the startblock has no
 /// real incoming edge, so removing it matches upstream's delete.
 fn build_entrymap(graph: &FunctionGraph) -> EntryMap {
     let mut map: EntryMap = HashMap::new();
-    for src in graph.iterblocks_order() {
+    for src in iterblocks_of_all_entries(graph) {
         let exits_len = graph.block(src).exits.len();
         for idx in 0..exits_len {
             let target = graph.block(src).exits[idx].target;
@@ -104,7 +121,7 @@ fn compute_variable_families(
     let mut opportunities: Vec<Opportunity> = Vec::new();
     // Iterate targets in block-id order (deterministic) rather than over
     // `entrymap`'s `HashMap` order.
-    for target in graph.iterblocks_order() {
+    for target in iterblocks_of_all_entries(graph) {
         let Some(links) = entrymap.get(&target) else {
             continue;
         };
@@ -227,7 +244,7 @@ pub(crate) fn renamevariables(graph: &mut FunctionGraph, id: BlockId, v: &Variab
 /// per non-start block, in block-id then in-block order.
 fn collect_pending(graph: &FunctionGraph, entrymap: &EntryMap) -> Vec<(BlockId, Variable)> {
     let mut pending: Vec<(BlockId, Variable)> = Vec::new();
-    for id in graph.iterblocks_order() {
+    for id in iterblocks_of_all_entries(graph) {
         if !entrymap.contains_key(&id) {
             continue;
         }
@@ -287,6 +304,19 @@ fn collect_pending(graph: &FunctionGraph, entrymap: &EntryMap) -> Vec<(BlockId, 
 /// [`ssa_to_ssi`] has nothing to thread.
 pub(crate) fn is_ssi(graph: &FunctionGraph) -> bool {
     collect_pending(graph, &build_entrymap(graph)).is_empty()
+}
+
+/// The variables that a block reads without defining them, which is none in
+/// a graph in SSI form.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+pub(crate) fn variables_read_below(graph: &FunctionGraph) -> HashSet<Variable> {
+    collect_pending(graph, &build_entrymap(graph))
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
 }
 
 /// RPython `SSA_to_SSI(graph)` (`ssa.py`) against the codewriter

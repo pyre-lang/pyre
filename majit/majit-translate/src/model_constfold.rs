@@ -18,7 +18,7 @@
 //!   `flowspace/operation.py`'s `pyfunc` instead of a `llop`.
 //! - The front's graphs may read a variable below its block without passing it
 //!   on a link.  Rewiring needs every block to read its own inputargs, so
-//!   [`ssa_to_ssi`] runs before the first link is rewired.
+//!   [`ssa_to_ssi`] runs before the first block or link is folded.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +27,7 @@ use crate::flowspace::operation;
 use crate::model::{
     BlockId, ExitCase, ExitSwitch, FunctionGraph, Link, LinkArg, OpKind, ValueType,
 };
-use crate::model_ssa::{is_ssi, ssa_to_ssi};
+use crate::model_ssa::{is_ssi, iterblocks_of_all_entries, ssa_to_ssi};
 
 /// The value of every Variable that is a constant on all paths.
 type KnownConstants = HashMap<Variable, ConstValue>;
@@ -76,9 +76,11 @@ fn fold_op(
                 "le" => operation::OpKind::Le,
                 "gt" => operation::OpKind::Gt,
                 "ge" => operation::OpKind::Ge,
-                "and" => operation::OpKind::And,
-                "or" => operation::OpKind::Or,
-                "xor" => operation::OpKind::Xor,
+                // `canonical_binop_label` spells a MIR operation `bit*`; the
+                // front's own expansions use the bare name.
+                "and" | "bitand" => operation::OpKind::And,
+                "or" | "bitor" => operation::OpKind::Or,
+                "xor" | "bitxor" => operation::OpKind::Xor,
                 "add" => operation::OpKind::Add,
                 "sub" => operation::OpKind::Sub,
                 "mul" => operation::OpKind::Mul,
@@ -93,7 +95,9 @@ fn fold_op(
     };
     let typed = match result_ty {
         ValueType::Bool => matches!(result, ConstValue::Bool(_)),
-        ValueType::Int => matches!(result, ConstValue::Int(_)),
+        // The front has no `Bool` result for a MIR comparison: it types the
+        // destination `Int`.
+        ValueType::Int => matches!(result, ConstValue::Int(_) | ConstValue::Bool(_)),
         ValueType::Unsigned => matches!(result, ConstValue::UInt(_)),
         _ => false,
     };
@@ -396,45 +400,45 @@ fn substitute(args: &[LinkArg], constants: &HashMap<Variable, LinkArg>) -> Vec<L
 /// A link into a block to be split: the position, the link, and its constants.
 type Split = (usize, (BlockId, usize), HashMap<Variable, LinkArg>);
 
-/// The link half of `constant_fold_graph`, one round.  `passed` holds, for
-/// each link, the blocks it has already been sent past: upstream follows a
-/// ring of constant switches for ever.  Returns the number of rewired links.
+/// The link half of `constant_fold_graph`, one round.  A link is followed
+/// until its constants decide nothing more.  One that comes back to a block
+/// with the same args is in a ring of constant switches, which upstream
+/// follows for ever; it stops there.  Returns the number of rewired links.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
-fn constant_fold_links(
-    graph: &mut FunctionGraph,
-    known: &KnownConstants,
-    passed: &mut HashMap<(BlockId, usize), HashSet<BlockId>>,
-) -> usize {
+fn constant_fold_links(graph: &mut FunctionGraph, known: &KnownConstants) -> usize {
     let mut rewired = 0;
     let mut splitblocks: Vec<(BlockId, Vec<Split>)> = Vec::new();
-    for source in graph.iterblocks_order() {
+    for source in iterblocks_of_all_entries(graph) {
         for exit in 0..graph.block(source).exits.len() {
-            let Some(fold) = prepare_constant_fold_link(graph, known, source, exit) else {
-                continue;
-            };
-            let target = graph.block(source).exits[exit].target;
-            match fold {
-                FoldedLink::Rewire(next, args) => {
-                    let passed = passed.entry((source, exit)).or_default();
-                    passed.insert(target);
-                    if next == source || passed.contains(&next) {
-                        continue;
+            let original = graph.block(source).exits[exit].clone();
+            let mut seen = HashSet::from([(original.target, original.args.clone())]);
+            while let Some(fold) = prepare_constant_fold_link(graph, known, source, exit) {
+                let link = &mut graph.block_mut(source).exits[exit];
+                match fold {
+                    FoldedLink::Rewire(next, args) => {
+                        link.target = next;
+                        link.args = args;
+                        if !seen.insert((next, link.args.clone())) {
+                            break;
+                        }
                     }
-                    let link = &mut graph.block_mut(source).exits[exit];
-                    link.target = next;
-                    link.args = args;
-                    rewired += 1;
-                }
-                FoldedLink::Split(position, constants) => {
-                    let split = (position, (source, exit), constants);
-                    match splitblocks.iter_mut().find(|(block, _)| *block == target) {
-                        Some((_, splits)) => splits.push(split),
-                        None => splitblocks.push((target, vec![split])),
+                    FoldedLink::Split(position, constants) => {
+                        let target = link.target;
+                        let split = (position, (source, exit), constants);
+                        match splitblocks.iter_mut().find(|(block, _)| *block == target) {
+                            Some((_, splits)) => splits.push(split),
+                            None => splitblocks.push((target, vec![split])),
+                        }
+                        break;
                     }
                 }
+            }
+            let link = &graph.block(source).exits[exit];
+            if link.target != original.target || link.args != original.args {
+                rewired += 1;
             }
         }
     }
@@ -482,36 +486,50 @@ fn rewire_links(graph: &mut FunctionGraph, splitblocks: Vec<(BlockId, Vec<Split>
 )]
 pub fn constant_fold_graph(graph: &mut FunctionGraph) -> bool {
     let mut changed = false;
-    let mut passed = HashMap::new();
+    crate::model::eliminate_empty_blocks(graph);
+    crate::model::clear_unreachable_blocks(graph);
+    // The flow space hands upstream a graph in SSI form.  Here a block below
+    // may read what a folded block defines, and a link may not go past the
+    // definition then.  The folds keep the form, so one conversion is enough.
+    // It leaves an operand alone that no path defines; the graph is in SSI
+    // form once the arm that reads it is gone.
+    let mut ssi = is_ssi(graph);
+    if !ssi && is_foldable(graph) {
+        ssa_to_ssi(graph);
+        ssi = is_ssi(graph);
+        changed = true;
+    }
     loop {
-        crate::model::eliminate_empty_blocks(graph);
-        crate::model::clear_unreachable_blocks(graph);
         let known = known_constants(graph);
-        if fold_known_exitswitches(graph, &known) > 0 {
-            changed = true;
-            continue;
+        let mut folded = fold_known_exitswitches(graph, &known);
+        if folded == 0 && ssi {
+            folded = constant_fold_links(graph, &known);
         }
-        let foldable_link = graph.iterblocks_order().into_iter().any(|source| {
-            (0..graph.block(source).exits.len())
-                .any(|exit| prepare_constant_fold_link(graph, &known, source, exit).is_some())
-        });
-        if !foldable_link {
-            return changed;
-        }
-        // The flow space hands upstream a graph in SSI form.
-        if !is_ssi(graph) {
-            ssa_to_ssi(graph);
-            changed = true;
-            if !is_ssi(graph) {
-                return changed;
-            }
-            continue;
-        }
-        if constant_fold_links(graph, &known, &mut passed) == 0 {
+        if folded == 0 {
             return changed;
         }
         changed = true;
+        crate::model::eliminate_empty_blocks(graph);
+        crate::model::clear_unreachable_blocks(graph);
+        ssi = ssi || is_ssi(graph);
     }
+}
+
+/// Whether a switch is decided by a constant, or a link's constants decide
+/// anything in its target.
+fn is_foldable(graph: &FunctionGraph) -> bool {
+    let known = known_constants(graph);
+    graph.blocks.iter().any(|block| {
+        let decided = matches!(
+            &block.exitswitch,
+            Some(ExitSwitch::Value(vexit)) if known.get(vexit).is_some_and(|value| {
+                exit_for_switch_constant(graph, block.id, value).is_some()
+            })
+        );
+        decided
+            || (0..block.exits.len())
+                .any(|exit| prepare_constant_fold_link(graph, &known, block.id, exit).is_some())
+    })
 }
 
 #[cfg(test)]
@@ -739,6 +757,70 @@ mod tests {
         }
     }
 
+    /// `eliminate_empty_blocks` sends the links past a block once its switch
+    /// is folded; a block below still gets what that block defined.
+    #[test]
+    fn a_folded_empty_switch_read_below_is_passed_on_the_links() {
+        let mut graph = FunctionGraph::new("empty_switch");
+        let entry = graph.startblock;
+        let cond = graph.alloc_value_var();
+        graph.push_inputarg_var(entry, cond.clone());
+        let arms = [graph.create_block(), graph.create_block()];
+        let (switch, args) = graph.create_block_with_arg_vars(2);
+        let live = graph.create_block();
+        let dead = graph.create_block();
+        graph.set_branch(entry, cond, arms[0], vec![], arms[1], vec![]);
+        for arm in arms {
+            let flag = push(&mut graph, arm, OpKind::ConstBool(true));
+            let value = push(&mut graph, arm, effect());
+            graph.set_goto(arm, switch, vec![flag, value]);
+        }
+        graph.set_branch(switch, args[0].clone(), live, vec![], dead, vec![]);
+        graph.block_mut(switch).operations.clear();
+        graph.block_mut(switch).exitswitch = Some(ExitSwitch::Value(args[0].clone()));
+        for arm in [live, dead] {
+            let read = push(&mut graph, arm, truth(&args[1]));
+            graph.set_goto(arm, graph.returnblock, vec![read]);
+        }
+        assert!(constant_fold_graph(&mut graph));
+        assert!(is_ssi(&graph));
+        for arm in arms {
+            assert_eq!(graph.block(arm).exits[0].target, live);
+        }
+        assert!(
+            graph.block(switch).inputargs.is_empty(),
+            "nothing reaches it"
+        );
+    }
+
+    /// The body of a secondary entry is folded like that of the startblock.
+    #[test]
+    fn the_body_of_a_secondary_entry_is_folded() {
+        for read_below in [false, true] {
+            let (mut graph, [ok, err], join, drop_block, _) = drop_flag_join();
+            if read_below {
+                let read = graph.block(join).inputargs[1].clone();
+                push(&mut graph, drop_block, truth(&read));
+            }
+            let (secondary, args) = graph.create_block_with_arg_vars(1);
+            graph.push_op_with_result_var(
+                secondary,
+                OpKind::input("is_ok", ValueType::Int),
+                args[0].clone(),
+            );
+            graph.set_branch(secondary, args[0].clone(), ok, vec![], err, vec![]);
+            let entry = graph.startblock;
+            let cond = graph.block(entry).inputargs[0].clone();
+            graph.block_mut(entry).operations.clear();
+            graph.set_goto(entry, graph.returnblock, vec![cond]);
+            assert_eq!(is_ssi(&graph), !read_below);
+            assert!(constant_fold_graph(&mut graph));
+            assert!(is_ssi(&graph));
+            assert_eq!(graph.block(ok).exits[0].target, drop_block);
+            assert_eq!(graph.block(err).exits[0].target, graph.returnblock);
+        }
+    }
+
     /// An exit that passes the switched value on gets the folded value.
     #[test]
     fn a_folded_operation_is_passed_on_as_a_constant() {
@@ -775,23 +857,35 @@ mod tests {
         (graph, [known, unknown], join, args[0].clone())
     }
 
-    /// `int_eq(arg, 0)` in front of the switch, on the one path that knows
-    /// `arg`.
+    /// An operation on `arg` and a constant in front of the switch, on the one
+    /// path that knows `arg` is 3.  The front types a MIR comparison `Int` and
+    /// names a MIR bit operation `bit*`.
     #[test]
-    fn a_comparison_before_the_switch_is_folded_along_one_path() {
-        let (mut graph, [known, unknown], join, arg) = integer_join();
-        let zero = push(&mut graph, join, OpKind::ConstInt(0));
-        let is_zero = push(&mut graph, join, binop("eq", &arg, &zero, ValueType::Bool));
-        let arms = [graph.create_block(), graph.create_block()];
-        graph.set_branch(join, is_zero, arms[0], vec![], arms[1], vec![]);
-        for arm in arms {
-            let result = push(&mut graph, arm, effect());
-            graph.set_goto(arm, graph.returnblock, vec![result]);
+    fn an_operation_before_the_switch_is_folded_along_one_path() {
+        for (op, operand, result_ty, taken) in [
+            ("eq", 0, ValueType::Bool, false),
+            ("eq", 3, ValueType::Int, true),
+            ("lt", 3, ValueType::Int, false),
+            ("and", 4, ValueType::Int, false),
+            ("bitand", 1, ValueType::Int, true),
+            ("bitor", 0, ValueType::Int, true),
+            ("bitxor", 3, ValueType::Int, false),
+        ] {
+            let (mut graph, [known, unknown], join, arg) = integer_join();
+            let operand = push(&mut graph, join, OpKind::ConstInt(operand));
+            let result = push(&mut graph, join, binop(op, &arg, &operand, result_ty));
+            let arms = [graph.create_block(), graph.create_block()];
+            graph.set_branch(join, result, arms[0], vec![], arms[1], vec![]);
+            for arm in arms {
+                let result = push(&mut graph, arm, effect());
+                graph.set_goto(arm, graph.returnblock, vec![result]);
+            }
+            assert!(constant_fold_graph(&mut graph));
+            let expected = arms[usize::from(!taken)];
+            assert_eq!(graph.block(known).exits[0].target, expected, "{op}");
+            assert_eq!(graph.block(unknown).exits[0].target, join, "{op}");
+            assert_eq!(graph.block(join).exits.len(), 2, "{op}");
         }
-        assert!(constant_fold_graph(&mut graph));
-        assert_eq!(graph.block(known).exits[0].target, arms[1]);
-        assert_eq!(graph.block(unknown).exits[0].target, join);
-        assert_eq!(graph.block(join).exits.len(), 2);
     }
 
     /// `rewire_links` splits the join behind the operations one link folds.
@@ -847,7 +941,85 @@ mod tests {
         graph.set_branch(b, b_args[0].clone(), a, b_args.clone(), out, vec![]);
         push(&mut graph, out, effect());
         graph.set_goto(out, graph.returnblock, vec![]);
-        constant_fold_graph(&mut graph);
-        assert!([a, b].contains(&graph.block(entry).exits[0].target));
+        assert!(!constant_fold_graph(&mut graph));
+        let targets = graph.block(entry).exits.iter().map(|exit| exit.target);
+        assert!(targets.eq([b, a]), "the false exit comes first");
+    }
+
+    /// A link that comes back to a block with other constants goes on: the
+    /// steps of a counter are followed to the exit of its loop.
+    #[test]
+    fn a_loop_of_constant_steps_is_followed_to_its_end() {
+        let mut graph = FunctionGraph::new("counter");
+        let entry = graph.startblock;
+        let (head, args) = graph.create_block_with_arg_vars(1);
+        let (out, out_args) = graph.create_block_with_arg_vars(1);
+        let zero = push(&mut graph, entry, OpKind::ConstInt(0));
+        push(&mut graph, entry, effect());
+        graph.set_goto(entry, head, vec![zero]);
+        let one = push(&mut graph, head, OpKind::ConstInt(1));
+        let next = push(
+            &mut graph,
+            head,
+            binop("add", &args[0], &one, ValueType::Int),
+        );
+        let limit = push(&mut graph, head, OpKind::ConstInt(3));
+        let more = push(&mut graph, head, binop("lt", &next, &limit, ValueType::Int));
+        graph.set_branch(head, more, head, vec![next.clone()], out, vec![next]);
+        push(&mut graph, out, effect());
+        graph.set_goto(out, graph.returnblock, vec![out_args[0].clone()]);
+        assert!(constant_fold_graph(&mut graph));
+        let [exit] = graph.block(entry).exits.as_slice() else {
+            panic!("one exit");
+        };
+        assert_eq!(exit.target, out);
+        let [LinkArg::Const(last)] = exit.args.as_slice() else {
+            panic!("the last value of the counter: {:?}", exit.args);
+        };
+        assert_eq!(last.value, ConstValue::Int(3));
+    }
+
+    /// An operand that no path defines keeps the graph out of SSI form only
+    /// as long as the arm that reads it is there.
+    #[test]
+    fn links_are_folded_once_the_arm_with_an_undefined_operand_is_gone() {
+        let (mut graph, [ok, _], _, drop_block, _) = drop_flag_join();
+        let undefined = graph.alloc_value_var();
+        let value = graph.block(drop_block).inputargs[0].clone();
+        let dead = graph.create_block();
+        let read = push(&mut graph, dead, truth(&undefined));
+        graph.set_goto(dead, graph.returnblock, vec![read]);
+        let flag = push(&mut graph, drop_block, OpKind::ConstBool(true));
+        graph.block_mut(drop_block).exits.clear();
+        graph.set_branch(
+            drop_block,
+            flag,
+            graph.returnblock,
+            vec![value],
+            dead,
+            vec![],
+        );
+        assert!(!is_ssi(&graph));
+        assert!(constant_fold_graph(&mut graph));
+        assert!(is_ssi(&graph));
+        assert_eq!(graph.block(ok).exits[0].target, drop_block);
+    }
+
+    /// An empty block defines its inputarg for a block that reads it without
+    /// a link arg.
+    #[test]
+    fn an_empty_block_whose_inputarg_is_read_below_stays() {
+        let mut graph = FunctionGraph::new("empty_definition");
+        let entry = graph.startblock;
+        let value = push(&mut graph, entry, effect());
+        let (empty, args) = graph.create_block_with_arg_vars(1);
+        let below = graph.create_block();
+        graph.set_goto(entry, empty, vec![value]);
+        graph.set_goto(empty, below, vec![]);
+        let read = push(&mut graph, below, truth(&args[0]));
+        graph.set_goto(below, graph.returnblock, vec![read]);
+        assert!(!constant_fold_graph(&mut graph));
+        assert_eq!(graph.block(entry).exits[0].target, empty);
+        assert_eq!(graph.block(empty).inputargs, args);
     }
 }

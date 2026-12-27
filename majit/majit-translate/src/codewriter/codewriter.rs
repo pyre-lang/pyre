@@ -204,10 +204,15 @@ const DEFL_INLINE_THRESHOLD: f64 = 32.4;
 /// shared rtyped graphs by operation index. Revisit calls exposed by an
 /// inline before callee discovery. A refused call stays, which is an error
 /// only for a graph with `_always_inline_ = True` (`auto_inlining`).
+///
+/// `on_spine_a` names the callees whose jitcode comes from the pre-rtyping
+/// graph because the rtyped one lost something. Inlining the rtyped graph
+/// would carry that loss into the caller, so such a call is refused.
 fn prejit_inline_helpers(
     graph: &crate::flowspace::model::FunctionGraph,
     translator: &crate::translator::translator::TranslationContext,
     rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
+    on_spine_a: &dyn Fn(&crate::flowspace::model::GraphKey) -> bool,
 ) -> Result<(), crate::translator::backendopt::inline::CannotInline> {
     use crate::flowspace::model::GraphKey;
     use crate::translator::backendopt::inline::{
@@ -264,8 +269,14 @@ fn prejit_inline_helpers(
             // updating callees; this per-caller pass leaves such cycles as
             // calls without mutating shared callee graphs.
             let mut seen = Vec::new();
-            let recursive = prejit_marked_call_reaches(&callee, &key, translator, &mut seen);
-            if !recursive {
+            let refusal = if prejit_marked_call_reaches(&callee, &key, translator, &mut seen) {
+                Some("inlining a recursive function")
+            } else if on_spine_a(&key) {
+                Some("its rtyped graph lost the initializer of a malloc")
+            } else {
+                None
+            };
+            if refusal.is_none() {
                 for site in iter_callsites(&handle, CalleeMatcher::Graph(&callee), translator) {
                     // The Result adapter can encode propagation as a catch
                     // immediately forwarding the same exception pair. This
@@ -292,8 +303,8 @@ fn prejit_inline_helpers(
                     }
                 }
             }
-            let inlined = if recursive {
-                Err(CannotInline::new("inlining a recursive function"))
+            let inlined = if let Some(refusal) = refusal {
+                Err(CannotInline::new(refusal))
             } else {
                 inline_function(
                     translator,
@@ -1980,12 +1991,19 @@ impl CodeWriter {
         // marked interpreter graphs and low-level leaves are inlined before the callee walk below,
         // so an inlined helper never becomes a jitcode candidate.
         {
-            let session = self
-                .dual_gate_registry(callcontrol)
+            let registry = self.dual_gate_registry(callcontrol);
+            let session = registry
                 .session_if_started()
                 .map(|(ann, rt)| (std::rc::Rc::clone(&ann.translator), std::rc::Rc::clone(&rt)));
             if let Some((translator, rt)) = session {
-                prejit_inline_helpers(flow_graph, &translator, &rt)
+                let tp = registry.two_phase();
+                let on_spine_a = |key: &crate::flowspace::model::GraphKey| {
+                    tp.subject_paths
+                        .get(key)
+                        .and_then(|path| callcontrol.function_graphs().get(path))
+                        .is_some_and(|callee| initializes_a_malloc(&callee))
+                };
+                prejit_inline_helpers(flow_graph, &translator, &rt, &on_spine_a)
                     .unwrap_or_else(|e| panic!("CannotInline: {}", e.0));
             }
         }
@@ -2943,6 +2961,32 @@ fn verify_spine_b_quasi_immutable_hooks(
     }
 }
 
+/// Whether `op` allocates a block and copies a whole value into it.
+///
+/// Of a gc block, the rtyped form (`malloc` plus field stores) keeps neither
+/// the destructor of the STRUCT, for which `rewrite_op_malloc` takes
+/// `alloc_with_del`, nor `nonmovable`, which it refuses. Of a raw block it
+/// changes the allocator: `ll_raw_malloc_fixedsize` is C `malloc`, and the
+/// interpreter frees the block with `Box::from_raw`. Spine A's residual call
+/// of the native function keeps all three.
+fn is_malloc_with_initializer(op: &crate::model::OpKind) -> bool {
+    matches!(
+        op,
+        crate::model::OpKind::Call { target, args, .. }
+            if !args.is_empty()
+                && (crate::model::lltype_fixed_malloc_flavor(target).is_some()
+                    || crate::model::is_raw_malloc_of_value(target))
+    )
+}
+
+fn initializes_a_malloc(graph: &FunctionGraph) -> bool {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| is_malloc_with_initializer(&op.kind))
+}
+
 fn legacy_adapter_layout_defer_reason(
     graph: &FunctionGraph,
     callcontrol: &CallControl,
@@ -2986,16 +3030,7 @@ fn legacy_adapter_layout_defer_reason(
                 } if segments.as_slice() == [crate::model::UNKNOWN_INDIRECT_CALL] => {
                     return Some("adapter_erased_indirect_call");
                 }
-                // The native call copies the whole value, destructor
-                // included. `rewrite_op_malloc` takes `alloc_with_del` for
-                // such a STRUCT and refuses `nonmovable`; `malloc` plus
-                // field stores keeps neither fact, so Spine A's residual
-                // call stands.
-                OpKind::Call { target, args, .. }
-                    if !args.is_empty()
-                        && (crate::model::lltype_fixed_malloc_flavor(target).is_some()
-                            || crate::model::is_raw_malloc_of_value(target)) =>
-                {
+                kind if is_malloc_with_initializer(kind) => {
                     return Some("adapter_erased_malloc_initializer");
                 }
                 OpKind::Call {
@@ -5079,7 +5114,7 @@ mod opname_spine_prejit_tests {
             .borrow_mut()
             .extend([leaf, wrapper.clone(), opaque.clone()]);
         let original = graph_opnames(&wrapper.borrow());
-        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt).unwrap();
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt, &|_| false).unwrap();
         assert_eq!(
             graph_opnames(&wrapper.borrow()),
             original,
@@ -5108,7 +5143,7 @@ mod opname_spine_prejit_tests {
             .graphs
             .borrow_mut()
             .extend([blocked.clone(), tiny.clone(), marked]);
-        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt).unwrap();
+        prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt, &|_| false).unwrap();
         let calls = crate::translator::backendopt::inline::iter_callsites(
             &caller,
             crate::translator::backendopt::inline::CalleeMatcher::Any,
@@ -5125,6 +5160,42 @@ mod opname_spine_prejit_tests {
                 .iter()
                 .any(|s| Rc::ptr_eq(s.graph.as_ref().unwrap(), &tiny))
         );
+    }
+
+    #[test]
+    fn prejit_leaves_a_call_of_a_callee_on_spine_a() {
+        use crate::flowspace::model::AlwaysInline;
+        for hint in [AlwaysInline::True, AlwaysInline::Try] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rt = RPythonTyper::new(&ann);
+            let allocating = marked_int_graph("allocating", true);
+            allocating
+                .borrow_mut()
+                .func
+                .as_mut()
+                .unwrap()
+                ._always_inline_ = hint;
+            let marked = marked_int_graph("marked", true);
+            let caller = marked_int_graph("caller", false);
+            replace_int_body_with_calls(&caller, &[allocating.clone(), marked.clone()]);
+            ann.translator
+                .graphs
+                .borrow_mut()
+                .extend([allocating.clone(), marked]);
+            let key = crate::flowspace::model::GraphKey::of(&allocating);
+            let result =
+                prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt, &|k| *k == key);
+            assert_eq!(result.is_err(), hint.is_strict(), "{result:?}");
+            let calls = crate::translator::backendopt::inline::iter_callsites(
+                &caller,
+                crate::translator::backendopt::inline::CalleeMatcher::Any,
+                &ann.translator,
+            );
+            let [call] = calls.as_slice() else {
+                panic!("one call stays");
+            };
+            assert!(Rc::ptr_eq(call.graph.as_ref().unwrap(), &allocating));
+        }
     }
 
     #[test]
@@ -5151,11 +5222,11 @@ mod opname_spine_prejit_tests {
                 .graphs
                 .borrow_mut()
                 .extend([a.clone(), b.clone()]);
-            let result = prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+            let result = prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt, &|_| false);
             assert_eq!(result.is_err(), hint.is_strict(), "{result:?}");
             assert_eq!(graph_opnames(&caller.borrow()), ["direct_call"]);
             if !mutual {
-                let own = prejit_inline_helpers(&a.borrow(), &ann.translator, &rt);
+                let own = prejit_inline_helpers(&a.borrow(), &ann.translator, &rt, &|_| false);
                 assert!(own.is_ok(), "{own:?}");
                 assert_eq!(graph_opnames(&a.borrow()), ["direct_call"]);
             }
@@ -5190,7 +5261,7 @@ mod opname_spine_prejit_tests {
             caller.borrow().startblock.borrow_mut().exitswitch =
                 Some(Hlvalue::Constant(c_last_exception()));
             ann.translator.graphs.borrow_mut().push(callee);
-            let result = prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt);
+            let result = prejit_inline_helpers(&caller.borrow(), &ann.translator, &rt, &|_| false);
             assert_eq!(result.is_err(), raises && hint.is_strict(), "{result:?}");
             let calls = graph_opnames(&caller.borrow()) == ["direct_call"];
             assert_eq!(calls, raises);
