@@ -703,6 +703,11 @@ impl Operand {
         self.packed == 0
     }
 
+    /// `resoperation.py` `AbstractValue.is_vector` / `VectorOp.is_vector`.
+    pub fn is_vector(&self) -> bool {
+        self.bound_op().is_some_and(|op| op.is_vector())
+    }
+
     /// Object-identity token (`AbstractValue` `is`). Distinct mints of
     /// the same bits get distinct keys; a clone keeps the token.
     pub fn identity_key(&self) -> u64 {

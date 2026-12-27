@@ -389,8 +389,9 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   `emit_guard_no_exception_check` and repeated `ldr [sp, #SAVED_THREADLOCAL_OFS]`
   per nursery alloc.
 - **P9 — SIMD vectorization (`OptVector`) & Cranelift / Wasm backend perf gaps. [v]**
-  `optimizeopt/vector.rs` has unported pieces (`SchedulerState::walk_and_emit`,
-  `split_overloaded_packs`), defaults OFF, and `DynasmBackend::vector_register_size()`
+  `optimizeopt/vector.rs` (`SchedulerState::walk_and_emit` and
+  `PackSet::split_overloaded_packs` are ported) defaults OFF, and
+  `DynasmBackend::vector_register_size()`
   returns `0` (no x86 SSE2/AVX2 or AArch64 NEON lowering). Cranelift routes
   cross-loop `JUMP`s through `JitFrame` memory slots (`emit_attached_loop_dispatch`
   → `fannkuch` 3.2–5× vs PyPy) and spills/reloads all live refs around every

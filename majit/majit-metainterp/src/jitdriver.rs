@@ -10306,6 +10306,7 @@ impl<S: JitState> JitDriver<S> {
         }
         let n_fail_args = fail_arg_types.len();
         let mut fallback_raw = Vec::new();
+        let mut fallback_roots = None;
         let fail_args = match deadframe.and_then(|frame| {
             majit_backend::fail_arg_source_from_frame_with_locs(frame, fd, rd_locs, n_fail_args)
         }) {
@@ -10313,6 +10314,14 @@ impl<S: JitState> JitDriver<S> {
             None => {
                 if let Some(frame) = deadframe {
                     fallback_raw = Self::raw_exit_slots_slow(attempt, frame, fd);
+                    // `ResumeDataDirectReader.deadframe` is a GCREF. The copy
+                    // is not, so its Ref slots are rooted while
+                    // `blackhole_from_resumedata` allocates virtuals.
+                    fallback_roots = Some(unsafe {
+                        crate::resume::DeadFrameRefRoots::enter(&mut fallback_raw, |index| {
+                            fail_arg_types.get(index) == Some(&majit_ir::Type::Ref)
+                        })
+                    });
                 }
                 majit_backend::FailArgSource::Slice(&fallback_raw)
             }
@@ -10399,6 +10408,7 @@ impl<S: JitState> JitDriver<S> {
                 )
             })
         };
+        drop(fallback_roots);
         if !seed_vinfo_ptr.is_null() {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
         }

@@ -3923,6 +3923,17 @@ impl Op {
         self.type_
     }
 
+    /// `resoperation.py` `AbstractResOp.is_vector` / `VectorOp.is_vector`.
+    /// `VEC_UNPACK_I` / `VEC_UNPACK_F` are vectors only when their count
+    /// argument (`args[2]`) is greater than 1; `VecGuardTrue` /
+    /// `VecGuardFalse` inherit from `VectorGuardOp`, not `VectorOp`.
+    pub fn is_vector(&self) -> bool {
+        if matches!(self.opcode, OpCode::VecUnpackI | OpCode::VecUnpackF) {
+            return self.num_args() > 2 && self.arg(2).const_int().is_some_and(|v| v > 1);
+        }
+        self.opcode.is_vector_op()
+    }
+
     /// Read the concrete runtime value stamped on this op identity
     /// (`history.py *FrontendOp.getint()` for the `_resint`/
     /// `_resfloat`/`_resref` slot). `None` until a writer stamps it.
@@ -4811,12 +4822,12 @@ impl OpCode {
 
     pub fn is_raw_load(self) -> bool {
         let n = self.as_u16();
-        RAW_LOAD_FIRST < n && n < RAW_LOAD_LAST
+        RAW_LOAD_FIRST <= n && n <= RAW_LOAD_LAST
     }
 
     pub fn is_raw_store(self) -> bool {
         let n = self.as_u16();
-        RAW_STORE_FIRST < n && n < RAW_STORE_LAST
+        RAW_STORE_FIRST <= n && n <= RAW_STORE_LAST
     }
 
     /// resoperation.py `is_primitive_load` / `is_primitive_store`.
@@ -4904,6 +4915,45 @@ impl OpCode {
             OpCode::CastSinglefloatToFloat | OpCode::VecCastSinglefloatToFloat => Some(8),
             OpCode::IntSignext | OpCode::VecIntSignext => None,
             _ => None,
+        }
+    }
+
+    /// `resoperation.py` `CastOp.cast_from_bytesize` — returns `cls_casts[1]`.
+    /// Mirrors `cast_to_bytesize_static` for the non-x86 override in
+    /// `_cast_ops`, and returns `None` for `INT_SIGNEXT` / `VEC_INT_SIGNEXT`
+    /// where `SignExtOp.cast_from_bytesize` reads `arg(0)`'s vecinfo.
+    pub fn cast_from_bytesize_static(self) -> Option<i32> {
+        const FLOAT_TO_INT_BYTESIZE: i32 = if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+        {
+            4
+        } else {
+            8
+        };
+        match self {
+            OpCode::CastFloatToInt
+            | OpCode::VecCastFloatToInt
+            | OpCode::CastFloatToSinglefloat
+            | OpCode::VecCastFloatToSinglefloat => Some(8),
+            OpCode::CastIntToFloat | OpCode::VecCastIntToFloat => Some(FLOAT_TO_INT_BYTESIZE),
+            OpCode::CastSinglefloatToFloat | OpCode::VecCastSinglefloatToFloat => Some(4),
+            OpCode::IntSignext | OpCode::VecIntSignext => None,
+            _ => None,
+        }
+    }
+
+    /// `resoperation.py` `CastOp.cast_count` — returns `cls_casts[4]`.
+    pub fn cast_count_static(self) -> i32 {
+        match self {
+            OpCode::CastFloatToInt
+            | OpCode::VecCastFloatToInt
+            | OpCode::CastIntToFloat
+            | OpCode::VecCastIntToFloat
+            | OpCode::CastFloatToSinglefloat
+            | OpCode::VecCastFloatToSinglefloat
+            | OpCode::CastSinglefloatToFloat
+            | OpCode::VecCastSinglefloatToFloat => 2,
+            OpCode::IntSignext | OpCode::VecIntSignext => 0,
+            _ => 0,
         }
     }
 
@@ -5042,6 +5092,48 @@ impl OpCode {
                 | OpCode::VecFloatTrueDiv
                 | OpCode::VecFloatNeg
                 | OpCode::VecFloatAbs
+        )
+    }
+
+    /// `resoperation.py` `VectorOp` membership (excludes `VecGuardTrue` /
+    /// `VecGuardFalse`, which inherit from `VectorGuardOp(GuardResOp)`).
+    pub fn is_vector_op(self) -> bool {
+        matches!(
+            self,
+            OpCode::VecIntAdd
+                | OpCode::VecIntSub
+                | OpCode::VecIntMul
+                | OpCode::VecIntAnd
+                | OpCode::VecIntOr
+                | OpCode::VecIntXor
+                | OpCode::VecFloatAdd
+                | OpCode::VecFloatSub
+                | OpCode::VecFloatMul
+                | OpCode::VecFloatTrueDiv
+                | OpCode::VecFloatNeg
+                | OpCode::VecFloatAbs
+                | OpCode::VecFloatEq
+                | OpCode::VecFloatNe
+                | OpCode::VecFloatXor
+                | OpCode::VecIntIsTrue
+                | OpCode::VecIntNe
+                | OpCode::VecIntEq
+                | OpCode::VecIntSignext
+                | OpCode::VecCastFloatToSinglefloat
+                | OpCode::VecCastSinglefloatToFloat
+                | OpCode::VecCastFloatToInt
+                | OpCode::VecCastIntToFloat
+                | OpCode::VecI
+                | OpCode::VecF
+                | OpCode::VecUnpackI
+                | OpCode::VecUnpackF
+                | OpCode::VecPackI
+                | OpCode::VecPackF
+                | OpCode::VecExpandI
+                | OpCode::VecExpandF
+                | OpCode::VecLoadI
+                | OpCode::VecLoadF
+                | OpCode::VecStore
         )
     }
 
@@ -7959,6 +8051,73 @@ mod tests {
             );
         }
         assert!(!OpCode::IntAdd.is_vector_arithmetic());
+    }
+
+    #[test]
+    fn test_is_vector_and_cast_bytesize_helpers() {
+        let arena = CompileArena::new();
+        let vec_op = OpRc::new(Op::new(OpCode::VecIntAdd, &[]));
+        let vec_opnd = Operand::from_bound_op(&vec_op);
+        assert!(vec_op.is_vector());
+        assert!(vec_opnd.is_vector());
+
+        let unpack_1 = OpRc::new(Op::new(
+            OpCode::VecUnpackI,
+            &[
+                vec_opnd,
+                arena.mint_const(Value::Int(0)),
+                arena.mint_const(Value::Int(1)),
+            ],
+        ));
+        let unpack_2 = OpRc::new(Op::new(
+            OpCode::VecUnpackI,
+            &[
+                vec_opnd,
+                arena.mint_const(Value::Int(0)),
+                arena.mint_const(Value::Int(2)),
+            ],
+        ));
+        assert!(!unpack_1.is_vector());
+        assert!(!Operand::from_bound_op(&unpack_1).is_vector());
+        assert!(unpack_2.is_vector());
+        assert!(Operand::from_bound_op(&unpack_2).is_vector());
+
+        let vec_guard = OpRc::new(Op::new(OpCode::VecGuardTrue, &[vec_opnd]));
+        assert!(!vec_guard.is_vector());
+        assert!(!Operand::from_bound_op(&vec_guard).is_vector());
+
+        let scalar_op = OpRc::new(Op::new(OpCode::IntAdd, &[]));
+        assert!(!scalar_op.is_vector());
+        assert!(!Operand::from_bound_op(&scalar_op).is_vector());
+
+        let expected_int = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            4
+        } else {
+            8
+        };
+        assert_eq!(OpCode::CastFloatToInt.cast_from_bytesize_static(), Some(8));
+        assert_eq!(
+            OpCode::CastIntToFloat.cast_from_bytesize_static(),
+            Some(expected_int)
+        );
+        assert_eq!(
+            OpCode::CastFloatToSinglefloat.cast_from_bytesize_static(),
+            Some(8)
+        );
+        assert_eq!(
+            OpCode::CastSinglefloatToFloat.cast_from_bytesize_static(),
+            Some(4)
+        );
+        assert_eq!(OpCode::IntSignext.cast_from_bytesize_static(), None);
+        assert_eq!(OpCode::VecIntSignext.cast_from_bytesize_static(), None);
+        assert_eq!(OpCode::CastFloatToInt.cast_count_static(), 2);
+        assert_eq!(OpCode::VecCastIntToFloat.cast_count_static(), 2);
+        assert_eq!(OpCode::IntSignext.cast_count_static(), 0);
+        assert_eq!(OpCode::IntAdd.cast_count_static(), 0);
+        assert!(OpCode::GetarrayitemGcI.is_primitive_load());
+        assert!(OpCode::VecLoadF.is_primitive_load());
+        assert!(OpCode::SetarrayitemGc.is_primitive_store());
+        assert!(OpCode::VecStore.is_primitive_store());
     }
 
     // ── Consistency invariants ──

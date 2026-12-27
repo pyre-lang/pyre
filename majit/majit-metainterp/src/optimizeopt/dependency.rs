@@ -269,6 +269,8 @@ pub struct Node {
     pub schedule_position: i32,
     /// dependency.py:142: priority — scheduling priority.
     pub priority: i32,
+    /// `dependency.py` `Node.delayed` — pure nodes delayed until this node emits.
+    pub delayed: Option<Vec<usize>>,
     /// Compat: indices of operations this one depends on.
     pub deps: Vec<usize>,
     /// Compat: indices of operations that depend on this one.
@@ -289,6 +291,7 @@ impl Node {
             emitted: false,
             schedule_position: -1,
             priority: 0,
+            delayed: None,
             deps: Vec::new(),
             users: Vec::new(),
         }
@@ -317,9 +320,15 @@ impl Node {
             emitted: false,
             schedule_position: -1,
             priority: 0,
+            delayed: None,
             deps: Vec::new(),
             users: Vec::new(),
         }
+    }
+
+    /// `dependency.py` `Node.getindex`.
+    pub fn getindex(&self) -> usize {
+        self.idx
     }
 
     /// dependency.py `getoperation` — `self.op`, `None` when imaginary.
@@ -555,6 +564,15 @@ impl DependencyGraph {
         if let Some(pos) = self.nodes[from_idx].users.iter().position(|&u| u == to_idx) {
             self.nodes[from_idx].users.remove(pos);
         }
+    }
+
+    /// `dependency.py` `Node.clear_dependencies`.
+    pub fn clear_dependencies(&mut self, node_idx: usize) {
+        let node = &mut self.nodes[node_idx];
+        node.adjacent_list.clear();
+        node.adjacent_list_back.clear();
+        node.deps.clear();
+        node.users.clear();
     }
 
     /// dependency.py: build_dependencies — construct def-use chains
@@ -1143,6 +1161,29 @@ impl IndexVar {
         self.coefficient_mul == 1 && self.coefficient_div == 1 && self.constant == 0
     }
 
+    /// `dependency.py` `IndexVar.calculated_by` — quick check matching the
+    /// upstream `INT_ADD` / `INT_SUB` forms verbatim.
+    pub fn calculated_by(&self, op: &Op) -> bool {
+        if op.opcode == OpCode::IntAdd && op.num_args() >= 2 {
+            let a0 = op.arg(0);
+            let a1 = op.arg(1);
+            if a0.to_opref() == self.var && a1.const_int() == Some(self.constant) {
+                return true;
+            }
+            if a1.to_opref() == self.var && a0.const_int() == Some(self.constant) {
+                return true;
+            }
+        }
+        if op.opcode == OpCode::IntSub && op.num_args() >= 2 {
+            let a0 = op.arg(0);
+            let a1 = op.arg(1);
+            if a0.to_opref() == self.var && a1.const_int() == Some(self.constant) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// dependency.py: compare(other)
     ///
     /// Returns `(valid, ordering)` where `ordering` is the signed constant
@@ -1208,7 +1249,27 @@ impl IndexVar {
     /// sheds to `Operand::Const`.
     pub fn get_operations(
         &self,
+        next_const: impl FnMut(i64) -> OpRef,
+        arena: &CompileArena,
+    ) -> Vec<majit_ir::Op> {
+        self.get_operations_inner(next_const, None::<fn() -> OpRef>, arena)
+    }
+
+    /// Like [`IndexVar::get_operations`], stamping each materialized op with a
+    /// fresh position from `next_op_pos` before chaining `var = op.pos().get()`.
+    pub fn get_operations_with_pos(
+        &self,
+        next_const: impl FnMut(i64) -> OpRef,
+        next_op_pos: impl FnMut() -> OpRef,
+        arena: &CompileArena,
+    ) -> Vec<majit_ir::Op> {
+        self.get_operations_inner(next_const, Some(next_op_pos), arena)
+    }
+
+    fn get_operations_inner(
+        &self,
         mut next_const: impl FnMut(i64) -> OpRef,
+        mut next_op_pos: Option<impl FnMut() -> OpRef>,
         arena: &CompileArena,
     ) -> Vec<majit_ir::Op> {
         use majit_ir::{Op, OpCode};
@@ -1243,6 +1304,9 @@ impl IndexVar {
                     majit_ir::operand::Operand::from_opref_in(c, arena),
                 ],
             );
+            if let Some(alloc) = next_op_pos.as_mut() {
+                op.pos().set(alloc());
+            }
             var = op.pos().get();
             tolist.push(op);
         }
@@ -1261,6 +1325,9 @@ impl IndexVar {
                     majit_ir::operand::Operand::from_opref_in(c, arena),
                 ],
             );
+            if let Some(alloc) = next_op_pos.as_mut() {
+                op.pos().set(alloc());
+            }
             var = op.pos().get();
             tolist.push(op);
         }
@@ -1274,6 +1341,9 @@ impl IndexVar {
                     majit_ir::operand::Operand::from_opref_in(c, arena),
                 ],
             );
+            if let Some(alloc) = next_op_pos.as_mut() {
+                op.pos().set(alloc());
+            }
             #[allow(unused_assignments)]
             {
                 var = op.pos().get();
@@ -1305,6 +1375,13 @@ impl IndexVar {
             new_ops.push(op);
         }
         last
+    }
+}
+
+/// `dependency.py` `IndexVar.__eq__`.
+impl PartialEq for IndexVar {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_variable(other) && self.same_mulfactor(other) && self.constant_diff(other) == 0
     }
 }
 
