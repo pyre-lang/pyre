@@ -3775,32 +3775,6 @@ impl Bookkeeper {
         )
     }
 
-    /// `Result::Err` of `Result<Never, E>` / `Result<Infallible, E>` whose
-    /// `E` is the exception carrier is the carrier ClassDef
-    /// (`result_exc.rs` `peel_infallible_result`). A `Result<(), E>` match
-    /// keeps both variants as the Result ADT so `Ok` ∪ `Err` is
-    /// `result::Result` (`bookkeeper.py` `getuniqueclassdef(cls)`).
-    fn carrier_result_err_is_exception(&self, enum_root: &str) -> bool {
-        if self.exception_carrier.borrow().is_none() {
-            return false;
-        }
-        let lookup = normalize_class_qualname(enum_root);
-        let template = majit_ir::descr::strip_generic_args(&lookup);
-        let leaf = template.rsplit("::").next().unwrap_or(template.as_ref());
-        if leaf != "Result" {
-            return false;
-        }
-        match result_generic_args(&lookup) {
-            Some(args) if args.len() == 2 => {
-                let ok = args[0].trim();
-                self.exception_carrier_type_spelling(args[1].trim())
-                    && (crate::front::result_exc::type_spelling_is_uninhabited(ok)
-                        || ok == "??scalar")
-            }
-            _ => false,
-        }
-    }
-
     /// The `__bases__` a first mint of class `key` receives when nothing
     /// else supplies one: `Exception` for the error carrier, none otherwise.
     fn default_class_bases(&self, key: &str) -> Vec<HostObject> {
@@ -6477,18 +6451,6 @@ impl Bookkeeper {
         enum_root: &str,
         variant_name: &str,
     ) -> HostObject {
-        // `Try::branch` Break of `Result<Never, E>` is the error
-        // (`result_exc.rs` `peel_infallible_result`). Interning that
-        // `Err` as `result::Result::Err` left `Exception ∪ result::Result`
-        // at `mergeinputargs`. A `Result<(), E>` match keeps the ADT so
-        // `Ok` ∪ `Err` is `result::Result` (`bookkeeper.py`
-        // `getuniqueclassdef(cls)`).
-        if variant_name == "Err"
-            && self.carrier_result_err_is_exception(enum_root)
-            && let Some(host) = self.exception_carrier_class()
-        {
-            return host;
-        }
         let canon_root = self.intern_class_key(enum_root);
         // Field reads intern the crate-stripped template
         // (`pyopcode::StepResult`). `intern_class_key` reduces a
@@ -10107,9 +10069,8 @@ impl Bookkeeper {
         // *error type*, not the Break payload). Interning that Result
         // as `E` left `Result::Err ∪ PyErrorObject` on
         // `setattr(Break, __pos_0, instantiate(Result::Err))`. The
-        // payload stays the Result ADT; `intern_enum_variant_host` of
-        // `Result<Never, E>::Err` still peels the *variant* to the
-        // carrier.
+        // payload stays the Result ADT, and its `Err` variant is a
+        // subclass of it like any other variant.
         let Some(reg) = self.struct_fields.borrow().clone() else {
             return lookup;
         };
@@ -11502,13 +11463,6 @@ fn strip_generic_leaf<'a>(input: &'a str, leaf: &str) -> Option<&'a str> {
     }
     let head_leaf = head.trim().rsplit("::").next().unwrap_or(head.trim());
     (head_leaf == leaf).then_some(&rest[..rest.len() - 1])
-}
-
-/// Type arguments of a `Result<T, E>` spelling, including
-/// `result::Result<…>` / `core::result::Result<…>`. `None` when the
-/// spelling is not that ADT.
-fn result_generic_args(spelling: &str) -> Option<Vec<&str>> {
-    adt_generic_args(spelling, "Result")
 }
 
 /// Type arguments of `Leaf<…>`, including `mod::Leaf<…>` /
@@ -15437,8 +15391,8 @@ mod tests {
             strip_generic_leaf("option::Option<Vec<u8>>::Some", "Option"),
             None
         );
-        assert!(result_generic_args("core::result::Result<(),PyError>").is_some());
-        assert!(result_generic_args("core::result::Result<(),PyError>::Ok").is_none());
+        assert!(adt_generic_args("core::result::Result<(),PyError>", "Result").is_some());
+        assert!(adt_generic_args("core::result::Result<(),PyError>::Ok", "Result").is_none());
         fn_ptr_somevalue_for_spelling("Option<fn(&[PyObjectRef]) -> Result<PyObjectRef, PyError>>")
             .expect("Option wrapping a fn with a Result return peels to that FuncType");
     }
@@ -19942,13 +19896,12 @@ mod tests {
     }
 
     #[test]
-    fn intern_carrier_result_err_unions_with_exception() {
+    fn uninhabited_ok_result_err_is_a_variant_of_the_break_payload() {
         // `Try::branch` Break of `Result<Never, PyError>` stores
-        // `Result::Err`. The field intern stays the Result ADT so that
-        // setattr of `instantiate(Result::Err)` unions.
-        // `Result<Never, E>::Err` still interned as the carrier. A
-        // `Result<(), PyError>` match keeps the ADT
-        // (`bookkeeper.py` `getuniqueclassdef(cls)`).
+        // `Result<Never, PyError>::Err`. The field and the stored
+        // variant are one Result ADT (`bookkeeper.py`
+        // `getuniqueclassdef(cls)`), so the setattr unions. The raise
+        // reads the carrier out of that `Err`.
         use crate::annotator::model::{SomeInstance, SomeValue};
         use crate::front::StructFieldRegistry;
         use std::collections::HashMap;
@@ -20003,31 +19956,20 @@ mod tests {
             bk.intern_class_key("error::PyError"),
             "Result<??scalar,PyError> intern stays the Result ADT (Break payload)"
         );
-        let inst_err = bk.intern_enum_variant_host("result::Result<Never,PyError>", "Err");
-        assert_eq!(inst_err.qualname(), carrier.qualname());
-        let residual_err = bk.intern_enum_variant_host("result::Result<??scalar,PyError>", "Err");
-        assert_eq!(residual_err.qualname(), carrier.qualname());
-        let err_cd = bk.getuniqueclassdef(&inst_err).expect("Err classdef");
-        let exception = bk
-            .getuniqueclassdef(
-                &crate::flowspace::model::HOST_ENV
-                    .lookup_exception_class("Exception")
-                    .unwrap(),
-            )
-            .expect("Exception");
-        assert!(err_cd.borrow().issubclass(&exception));
-        let s_err = SomeValue::Instance(SomeInstance::new(
-            Some(err_cd),
-            false,
-            std::collections::BTreeMap::new(),
-        ));
-        let s_exc = SomeValue::Instance(SomeInstance::new(
-            Some(exception),
-            false,
-            std::collections::BTreeMap::new(),
-        ));
-        crate::annotator::model::union(&s_err, &s_exc)
-            .unwrap_or_else(|err| panic!("carrier Result::Err ∪ Exception must union, got {err}"));
+        for ok in ["Never", "??scalar"] {
+            let inst = format!("result::Result<{ok},PyError>");
+            let inst_err = bk.intern_enum_variant_host(&inst, "Err");
+            assert_eq!(inst_err.qualname(), format!("{inst}::Err"));
+            let err_cd = bk.getuniqueclassdef(&inst_err).expect("Err classdef");
+            let s_err = SomeValue::Instance(SomeInstance::new(
+                Some(err_cd),
+                false,
+                std::collections::BTreeMap::new(),
+            ));
+            let s_field = bk.project_struct_field_type(&inst);
+            crate::annotator::model::union(&s_field, &s_err)
+                .unwrap_or_else(|err| panic!("Break payload {inst} ∪ its Err must union: {err}"));
+        }
         // Break.__pos_0 is the Result ADT (`Try::branch` stores
         // `instantiate(Result::Err)`). Peeling the field to E unions
         // `result::Result::Err ∪ error::PyError` at setattr.

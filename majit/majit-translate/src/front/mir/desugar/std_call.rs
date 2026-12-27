@@ -8188,8 +8188,9 @@ impl<'a> Lowering<'a> {
         // yields Unicode scalars (`Utf8StringIterator`), so it is not a
         // byte view and keeps the ordinary call.
         // `<String as AsRef<[u8]>>::as_ref` is `as_bytes`.
-        // A Rust-heap `String` receiver is converted to `STR` first
-        // ([`Self::str_of_heap_string_receiver`]).
+        // A Rust-heap `String` receiver keeps the pre-existing `as_bytes`
+        // identity for len / eq / iteration consumers; its window conversion
+        // is a separate follow-up.
         let byte_view = leaf == Some("as_bytes")
             || (leaf == Some("bytes") && path.contains("str"))
             || is_as_ref_byte_view(leaf, dest_ty, self.llbc);
@@ -13769,46 +13770,32 @@ impl<'a> Lowering<'a> {
     ) {
         let dest_is_str =
             tyref_strips_to_str(dest_ty, self.llbc) || tyref_is_string_value(dest_ty, self.llbc);
-        if dest_is_str && let Some(res) = self.str_of_heap_string_receiver(bb_id, &arg, arg_ty) {
+        let typed_heap_string = arg_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, self.llbc))
+            && arg.concretetype().as_ref()
+                != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
+        if dest_is_str
+            && (typed_heap_string
+                || crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg)
+                || self.copied_input_is_rust_heap_string(&arg))
+        {
+            let res = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+            stamp_as_rstr_str(&res);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(res.clone()),
+                kind: OpKind::UnaryOp {
+                    op: "str".to_string(),
+                    operand: arg,
+                    result_ty: ValueType::Str,
+                },
+            });
             self.string_byte_view_locals
                 .retain(|&local| local != dest_local);
             self.local_var[dest_local] = Some(LocalValue::One(res));
         } else {
             self.alias_dest_to_arg0_inherit(dest_local, arg, arg_locals);
         }
-    }
-
-    /// `str(arg)` when `arg` is a rust-heap `String` header: `Repr.rtype_str`
-    /// copies `{cap, ptr, len}` into a fresh `STR`. `None` when `arg` is
-    /// already an `STR`.
-    pub(in crate::front::mir) fn str_of_heap_string_receiver(
-        &mut self,
-        bb_id: crate::model::BlockId,
-        arg: &Variable,
-        arg_ty: Option<&TyRef>,
-    ) -> Option<Variable> {
-        let typed_heap_string = arg_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, self.llbc))
-            && arg.concretetype().as_ref()
-                != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
-        if !typed_heap_string
-            && !crate::front::mir::interpolant_is_rust_heap_string(&self.graph, arg)
-            && !self.copied_input_is_rust_heap_string(arg)
-        {
-            return None;
-        }
-        let res = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
-        stamp_as_rstr_str(&res);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(res.clone()),
-            kind: OpKind::UnaryOp {
-                op: "str".to_string(),
-                operand: arg.clone(),
-                result_ty: ValueType::Str,
-            },
-        });
-        Some(res)
     }
 
     /// Follow `FrameState.copy` identities (`input_copied_from`) to a

@@ -5287,3 +5287,22 @@ fn string_iter_next_passes_the_instance_to_its_getitem_fn() {
         .count();
     assert_eq!(casts, 0, "a function-set call takes instance arguments");
 }
+
+#[test]
+fn a_string_builder_attribute_is_one_field() {
+    // `rutf8.py` `Utf8StringBuilder.__init__`: `self._s = StringBuilder(size)`.
+    let graph = lower_function(load_llbc(OBJECT_LLBC), "pyre_object::rutf8::<Impl>::new")
+        .expect("lower Utf8StringBuilder::new");
+    let fields: Vec<&str> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fields, ["_s", "_lgt"], "the builder is stored whole");
+}

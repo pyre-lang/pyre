@@ -4650,46 +4650,6 @@ pub(in crate::front::mir) fn window_call_leafs(graph: &crate::model::FunctionGra
         .collect()
 }
 
-/// The bytes of a heap `String` read by `leaf` are the window of the `STR`
-/// that `str(s)` returns.
-fn assert_heap_string_bytes_window(graph: &crate::model::FunctionGraph, leaf: &str) {
-    use crate::model::{CallTarget, OpKind};
-    let leafs = window_call_leafs(graph);
-    assert!(
-        !leafs.iter().any(|name| name == leaf),
-        "String::{leaf} is lowered; leafs={leafs:?} graph={}",
-        graph.dump()
-    );
-    let ops = window_graph_ops(graph);
-    let converted = ops
-        .iter()
-        .filter(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "str"))
-        .filter_map(|op| op.result.as_ref().map(|result| result.id()))
-        .collect();
-    let converted = ids_flowing_from(graph, &converted);
-    let addressed: Vec<_> = ops
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if segments.last().is_some_and(|name| {
-                name == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING
-            }) =>
-            {
-                args.first()?.as_variable().cloned()
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !addressed.is_empty() && addressed.iter().all(|arg| converted.contains(&arg.id())),
-        "the window address is taken of str(s); graph={}",
-        graph.dump()
-    );
-}
-
 fn window_has_join_chars(graph: &crate::model::FunctionGraph) -> bool {
     window_call_leafs(graph).iter().any(|leaf| {
         leaf == "ll_join_chars"
@@ -14286,10 +14246,9 @@ fn as_star_into_option_dest_is_not_a_view_noop() {
 }
 
 /// Heap `String::as_bytes` / `String::as_ref` into a shared `&[u8]`
-/// parameter is the window of `str(s)`: the receiver is a `{cap, ptr, len}`
-/// header, not an `STR`.
+/// parameter keeps the residual call; the receiver is not a W1 STR.
 #[test]
-fn heap_string_bytes_into_window_param_is_the_window_of_its_str() {
+fn heap_string_bytes_into_window_param_keeps_call() {
     for (name, method) in [
         ("string_as_bytes_window_param", "as_bytes"),
         ("string_as_ref_window_param", "as_ref"),
@@ -14369,77 +14328,20 @@ fn heap_string_bytes_into_window_param_is_the_window_of_its_str() {
         let graph = crate::test_support::lower_function(&llbc, name).unwrap_or_else(|err| {
             panic!("{name}: lower String::{method} into window param: {err}")
         });
-        assert_heap_string_bytes_window(&graph, method);
+        let leafs = window_call_leafs(&graph);
+        assert!(
+            leafs.iter().any(|leaf| leaf == method),
+            "{name}: heap String::{method} keeps the residual call; leafs={leafs:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
+            "{name}: heap String::{method} is not get_raw_address_of_string; leafs={leafs:?} graph={}",
+            graph.dump()
+        );
     }
-}
-
-/// `fn f(s: &String) -> &[u8] { s.as_bytes() }` returns the bytes of `s`
-/// itself: the caller does not hold the `STR` that `str(s)` would make.
-#[test]
-fn returned_heap_string_bytes_keep_the_string_call() {
-    let string_adt = serde_json::json!({
-        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
-    });
-    let string_ref = serde_json::json!({"Ref": ["Erased", string_adt, "Shared"]});
-    let shared = window_shared_slice();
-    let string_td = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["alloc", "string", "String"], true),
-        "kind": {"Struct": [
-            {"name": "ptr", "ty": window_usize(), "attr_info": null},
-            {"name": "len", "ty": window_usize(), "attr_info": null},
-            {"name": "cap", "ty": window_usize(), "attr_info": null}
-        ]}
-    });
-    let as_bytes = window_opaque_fun(
-        1,
-        &["alloc", "string", "<Impl>", "as_bytes"],
-        vec![string_ref.clone()],
-        shared.clone(),
-    );
-    let (unwind, ret) = window_unwind_and_return_blocks();
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["fixture", "returned_string_bytes"], true),
-        "signature": {"is_unsafe": false, "inputs": [string_ref.clone()], "output": shared.clone()},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &shared),
-                window_local(1, &string_ref)
-            ]},
-            "body": [
-                {
-                    "statements": [],
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &string_ref)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &shared), "target": 2, "on_unwind": 1}}}
-                },
-                unwind,
-                ret
-            ]
-        }}
-    });
-    let llbc = window_llbc(vec![string_td], vec![caller, as_bytes]);
-    let graph = crate::test_support::lower_function(&llbc, "returned_string_bytes")
-        .expect("lower returned String::as_bytes");
-    assert!(
-        window_call_leafs(&graph)
-            .iter()
-            .any(|leaf| leaf == "as_bytes"),
-        "graph={}",
-        graph.dump()
-    );
-    assert!(
-        !window_graph_ops(&graph)
-            .iter()
-            .any(|op| matches!(&op.kind, crate::model::OpKind::UnaryOp { op, .. } if op == "str")),
-        "graph={}",
-        graph.dump()
-    );
 }
 
 /// Keep-gain: `FmtArg::Bytes(qualname.as_bytes())` writes a window
@@ -62624,9 +62526,9 @@ fn format_string_as_bytes_into_window_param_binds_the_str() {
 }
 
 /// The `String` local is also defined by `String::new` on another
-/// `If` arm, so it is not a format_str local: `as_bytes` converts it.
+/// `If` arm, so it is not a format_str local and `as_bytes` stays.
 #[test]
-fn mixed_format_and_heap_string_as_bytes_is_the_window_of_its_str() {
+fn mixed_format_and_heap_string_as_bytes_keeps_call() {
     let string = string_adt();
     let args_ty = fmt_arguments_adt();
     let unit = unit_ty();
@@ -62720,7 +62622,17 @@ fn mixed_format_and_heap_string_as_bytes_is_the_window_of_its_str() {
             fmt_format_decl(5),
         ],
     );
-    assert_heap_string_bytes_window(&graph, "as_bytes");
+    assert!(
+        has_path_leaf(&graph, "as_bytes"),
+        "mixed format/new String::as_bytes keeps the residual call: {graph:#?}"
+    );
+    assert!(
+        !has_path_leaf(
+            &graph,
+            crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING
+        ),
+        "mixed format/new as_bytes is not get_raw_address_of_string: {graph:#?}"
+    );
 }
 
 fn shadowed_builder_as_bytes_graph(

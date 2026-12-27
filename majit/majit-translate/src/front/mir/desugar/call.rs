@@ -1373,8 +1373,6 @@ impl<'a> Lowering<'a> {
             }
             _ => Vec::new(),
         };
-        // The bytes of a formatted string, whose result is already an `STR`.
-        let format_str_view = call_dest_is_format_str_view(&call, self.llbc, &self.accum);
         for (mir_i, op) in call.args.into_iter().enumerate() {
             let index = mir_i;
             let ref_to_window = operand_tyref(&op)
@@ -3301,10 +3299,7 @@ impl<'a> Lowering<'a> {
                     // (`AbstractStringBuilderRepr.rtype_method_build`).
                     let arg = match self.builder_identity_string(mir_bb, &arg_locals)? {
                         Some(built) => built,
-                        None if format_str_view => args[0].clone(),
-                        None => self
-                            .str_of_heap_string_receiver(bb_id, &args[0], first_arg_ty.as_ref())
-                            .unwrap_or_else(|| args[0].clone()),
+                        None => args[0].clone(),
                     };
                     self.bind_str_source_to_dest(mir_bb, dest_local, arg);
                     let target_bb = self.block_id[target];

@@ -2846,6 +2846,9 @@ fn cast_instance_intrinsic(
     // `SomeList` carries no `can_be_None` — upstream's does not either — so
     // the nullability computed above has nowhere to land on this arm; a null
     // operand is still admitted rather than hard-errored.
+    // An `Option<Vec<T>>` root is this list as well. No tag or payload
+    // `getattr` follows the cast: `option_is_nullable_list` turns the
+    // constructor into its payload or `None` and the tag read into `is_`.
     if let SomeValue::List(list) = &projected {
         let dest_item = list.listdef.s_value();
         return match operand {
