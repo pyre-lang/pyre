@@ -1203,6 +1203,8 @@ impl HLOperation {
             OpKind::Pow => const_pow(&args),
             OpKind::GetItem => const_getitem(&args),
             OpKind::Contains => const_contains(&args),
+            OpKind::Eq => const_eq(&args),
+            OpKind::Ne => const_ne(&args),
             kind => match constfold_always_raises(kind, &args) {
                 Some(err) => return Err(err),
                 None => Ok(pyfunc(kind, &args)),
@@ -1689,14 +1691,9 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         // comparisons (int / float / str / bool)
         (OpKind::Lt, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_lt())),
         (OpKind::Le, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_le())),
-        // `None` when an instance compares with a method of its own.
-        (OpKind::Eq, [a, b]) => python_eq_const(a, b).map(ConstValue::Bool),
-        (OpKind::Ne, [a, b])
-            if defines_method(a, &["__ne__"]) || defines_method(b, &["__ne__"]) =>
-        {
-            None
-        }
-        (OpKind::Ne, [a, b]) => python_eq_const(a, b).map(|equal| ConstValue::Bool(!equal)),
+        // `constfold` reports the exception of a comparison that raises.
+        (OpKind::Eq, _) => const_eq(args).ok().flatten(),
+        (OpKind::Ne, _) => const_ne(args).ok().flatten(),
         (OpKind::Gt, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_gt())),
         (OpKind::Ge, [a, b]) => cmp_fold(a, b).map(|o| ConstValue::Bool(o.is_ge())),
 
@@ -2407,20 +2404,16 @@ fn float_py_floor_div(x: f64, y: f64) -> f64 {
 ///   `(1, True) == (1, 1)` returns `True` (each numeric element
 ///   coerces). `Dict` compares its entries, in any order.
 ///
-/// `None` when the comparison reaches a method of a user class, which this
-/// port cannot call. An item that decides the result earlier does so.
-fn python_eq_const(a: &ConstValue, b: &ConstValue) -> Option<bool> {
-    eq_const(a, b, EQ_DEPTH)
-}
-
-/// The nesting at which a comparison is given up. Two module dicts that
-/// reach themselves have no end.
-const EQ_DEPTH: usize = 100;
-
-fn eq_const(a: &ConstValue, b: &ConstValue, depth: usize) -> Option<bool> {
+/// Nested containers are compared until the stack is used up, so two dicts
+/// that reach themselves raise.
+fn eq_const(a: &ConstValue, b: &ConstValue, stack: StackCheck) -> Result<bool, NoResult> {
     use ConstValue as C;
+    if stack.is_used_up() {
+        let reason = "RuntimeError: maximum recursion depth exceeded";
+        return Err(NoResult::Raises(reason.to_string()));
+    }
     if let (Some(x), Some(y)) = (integer_numeric(a), integer_numeric(b)) {
-        return Some(x.cmp_numeric(&y).is_eq());
+        return Ok(x.cmp_numeric(&y).is_eq());
     }
     let float_eq = |bits: u64, other: &ConstValue| {
         integer_numeric(other)
@@ -2428,55 +2421,79 @@ fn eq_const(a: &ConstValue, b: &ConstValue, depth: usize) -> Option<bool> {
             .is_some_and(|o| o.is_eq())
     };
     match (a, b) {
-        _ if may_define_eq(a) || may_define_eq(b) => None,
-        (C::Float(x), C::Float(y)) => Some(f64::from_bits(*x) == f64::from_bits(*y)),
-        (C::Float(bits), other) | (other, C::Float(bits)) => Some(float_eq(*bits, other)),
-        (C::ByteStr(s), C::UniStr(u)) | (C::UniStr(u), C::ByteStr(s)) => {
-            Some(s.is_ascii() && s.as_slice() == u.as_bytes())
+        _ if may_define_eq(a) || may_define_eq(b) => Err(NoResult::UserMethod),
+        (C::Float(x), C::Float(y)) => Ok(f64::from_bits(*x) == f64::from_bits(*y)),
+        (C::Float(bits), other) | (other, C::Float(bits)) => Ok(float_eq(*bits, other)),
+        (C::ByteStr(s), u @ (C::UniStr(_) | C::UniChar(_)))
+        | (u @ (C::UniStr(_) | C::UniChar(_)), C::ByteStr(s)) => {
+            Ok(decode_ascii(s).is_ok_and(|s| unicode_code_points(u) == Some(code_points(s))))
         }
         // Container deep equality — Python compares
         // `tuple` / `list` element-wise via `==` per element. So
         // `(True,) == (1,)` is True even though Bool/Int are
         // distinct variants. Cross-container types stay distinct
         // (`(1,) == [1]` is False).
-        (C::Tuple(xs), C::Tuple(ys)) => sequence_eq_const(xs, ys, depth),
-        (C::List(xs), C::List(ys)) => sequence_eq_const(xs, ys, depth),
+        (C::Tuple(xs), C::Tuple(ys)) => sequence_eq_const(xs, ys, stack),
+        (C::List(xs), C::List(ys)) => sequence_eq_const(xs, ys, stack),
         // `W_DictMultiObject.descr_eq`: `space.is_w(self, w_other)` first.
-        (C::Dict(_) | C::ModuleDict(_), _) if a.object_is(b) => Some(true),
-        (C::Dict(x), C::Dict(y)) => dict_eq_const(x, y, depth),
-        (C::ModuleDict(x), C::ModuleDict(y)) => dict_eq_const(
-            &x.items().into_iter().collect(),
-            &y.items().into_iter().collect(),
-            depth,
-        ),
-        (C::ModuleDict(m), C::Dict(d)) => dict_eq_const(&m.items().into_iter().collect(), d, depth),
-        (C::Dict(d), C::ModuleDict(m)) => dict_eq_const(d, &m.items().into_iter().collect(), depth),
-        _ => Some(a == b),
+        (C::Dict(_) | C::ModuleDict(_), _) if a.object_is(b) => Ok(true),
+        (C::Dict(_) | C::ModuleDict(_), C::Dict(_) | C::ModuleDict(_)) => {
+            dict_eq_const(&dict_items(a), &dict_items(b), stack)
+        }
+        _ => Ok(a == b),
     }
 }
 
 /// `space.eq_w` of two items of a container: `x is y or x == y`. Two floats
 /// with the same bits are one object (`W_FloatObject.is_w`,
 /// `pypy/objspace/std/floatobject.py`), so a NaN item equals a NaN with its
-/// bits.
-fn item_eq_const(a: &ConstValue, b: &ConstValue, depth: usize) -> Option<bool> {
-    if a.object_is(b) {
-        return Some(true);
+/// bits. `object_is` compares the items of tuples; `eq_const` does that too.
+fn item_eq_const(a: &ConstValue, b: &ConstValue, stack: StackCheck) -> Result<bool, NoResult> {
+    let is_tuple = matches!(a, ConstValue::Tuple(_));
+    if !is_tuple && a.object_is(b) {
+        return Ok(true);
     }
-    eq_const(a, b, depth.checked_sub(1)?)
+    eq_const(a, b, stack)
 }
 
 /// The same length, then the items in order.
-fn sequence_eq_const(xs: &[ConstValue], ys: &[ConstValue], depth: usize) -> Option<bool> {
+fn sequence_eq_const(
+    xs: &[ConstValue],
+    ys: &[ConstValue],
+    stack: StackCheck,
+) -> Result<bool, NoResult> {
     if xs.len() != ys.len() {
-        return Some(false);
+        return Ok(false);
     }
     for (x, y) in xs.iter().zip(ys) {
-        if !item_eq_const(x, y, depth)? {
-            return Some(false);
+        if !item_eq_const(x, y, stack)? {
+            return Ok(false);
         }
     }
-    Some(true)
+    Ok(true)
+}
+
+/// `dict.items()` of a constant dict.
+fn dict_items(w_dict: &ConstValue) -> Vec<(ConstValue, ConstValue)> {
+    match w_dict {
+        ConstValue::Dict(items) => items.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ConstValue::ModuleDict(dict) => dict.items(),
+        _ => unreachable!("{w_dict:?} is not a dict"),
+    }
+}
+
+/// The code points of a string.
+fn code_points(s: &str) -> Vec<u32> {
+    s.chars().map(u32::from).collect()
+}
+
+/// The code points of a `unicode` constant.
+fn unicode_code_points(v: &ConstValue) -> Option<Vec<u32>> {
+    match v {
+        ConstValue::UniStr(s) => Some(code_points(s)),
+        ConstValue::UniChar(c) => Some(vec![*c]),
+        _ => None,
+    }
 }
 
 /// Whether `v` is an instance whose class has one of the methods `names`,
@@ -2501,35 +2518,117 @@ fn may_define_eq(v: &ConstValue) -> bool {
     defines_method(v, &["__eq__", "__cmp__"])
 }
 
-/// Whether `hash(v)` may run a method of a user class.
-fn may_define_hash(v: &ConstValue) -> bool {
+/// Whether `hash(v)` returns: `Raises` for a value without a hash,
+/// `UserMethod` for an instance with a `__hash__` of its own. The items of a
+/// tuple are hashed in order, so the first one without a known hash decides.
+fn check_hash(v: &ConstValue, stack: StackCheck) -> Result<(), NoResult> {
+    if stack.is_used_up() {
+        let reason = "RuntimeError: maximum recursion depth exceeded";
+        return Err(NoResult::Raises(reason.to_string()));
+    }
+    let unhashable = |message: String| Err(NoResult::Raises(format!("TypeError: {message}")));
     match v {
-        ConstValue::Tuple(items) => items.iter().any(may_define_hash),
-        _ => defines_method(v, &["__hash__"]),
+        ConstValue::List(_) => unhashable("unhashable type: 'list'".to_string()),
+        ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+            unhashable("unhashable type: 'dict'".to_string())
+        }
+        // `_abstract_ptr.__hash__` (`lltype.py`).
+        ConstValue::LLPtr(_) => unhashable("pointer objects are not hashable".to_string()),
+        // `Symbolic.__hash__` (`rlib/objectmodel.py`).
+        ConstValue::AddressAsInt(_) | ConstValue::AddressOffset(_) => {
+            unhashable(format!("Symbolics are not hashable! {}", const_repr(v)))
+        }
+        ConstValue::Tuple(items) => items.iter().try_for_each(|item| check_hash(item, stack)),
+        v if defines_method(v, &["__hash__"]) => Err(NoResult::UserMethod),
+        _ => Ok(()),
     }
 }
 
 /// `DictStrategy.eq`: the same length, then `w_other.getitem(w_key)` and
 /// `space.eq_w` of the values.
 fn dict_eq_const(
-    a: &indexmap::IndexMap<ConstValue, ConstValue>,
-    b: &indexmap::IndexMap<ConstValue, ConstValue>,
-    depth: usize,
-) -> Option<bool> {
+    a: &[(ConstValue, ConstValue)],
+    b: &[(ConstValue, ConstValue)],
+    stack: StackCheck,
+) -> Result<bool, NoResult> {
     if a.len() != b.len() {
-        return Some(false);
+        return Ok(false);
     }
     for (w_key, w_val) in a {
-        let equal = match lookup_const(w_key, b.iter(), depth) {
-            Lookup::Found(w_rightval) => item_eq_const(w_val, &w_rightval, depth)?,
-            Lookup::Missing => false,
-            Lookup::Unknown => return None,
+        let equal = match lookup_const(w_key, b, stack)? {
+            Some(w_rightval) => item_eq_const(w_val, w_rightval, stack)?,
+            None => false,
         };
         if !equal {
-            return Some(false);
+            return Ok(false);
         }
     }
-    Some(true)
+    Ok(true)
+}
+
+/// `stack_check` (`rlib/rstack.py`): how much of the stack an operation on
+/// nested constants may use.
+#[derive(Clone, Copy)]
+struct StackCheck {
+    start: usize,
+}
+
+impl StackCheck {
+    /// `MAX_STACK_SIZE` (`translator/c/src/stack.h`).
+    const MAX_STACK_SIZE: usize = 3 << 18;
+
+    fn new() -> Self {
+        let start = Self::position();
+        StackCheck { start }
+    }
+
+    #[inline(never)]
+    fn position() -> usize {
+        let local = 0u8;
+        std::ptr::from_ref(std::hint::black_box(&local)) as usize
+    }
+
+    fn is_used_up(self) -> bool {
+        self.start.abs_diff(Self::position()) > Self::MAX_STACK_SIZE
+    }
+}
+
+/// Why an operation on constants has no result.
+enum NoResult {
+    /// It reaches a method of a user class, which this port cannot call.
+    UserMethod,
+    /// It raises: the name of the exception class, `": "` and `str(e)`.
+    Raises(String),
+}
+
+/// `Ok(None)` for an operation that reaches a method of a user class.
+fn known<T>(result: Result<T, NoResult>) -> Result<Option<T>, String> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(NoResult::UserMethod) => Ok(None),
+        Err(NoResult::Raises(reason)) => Err(reason),
+    }
+}
+
+/// `operator.eq(a, b)`.
+fn const_eq(args: &[&ConstValue]) -> PyFuncResult {
+    let [a, b] = args else {
+        return Ok(None);
+    };
+    let equal = known(eq_const(a, b, StackCheck::new()))?;
+    Ok(equal.map(ConstValue::Bool))
+}
+
+/// `operator.ne(a, b)`.
+fn const_ne(args: &[&ConstValue]) -> PyFuncResult {
+    let [a, b] = args else {
+        return Ok(None);
+    };
+    if defines_method(a, &["__ne__"]) || defines_method(b, &["__ne__"]) {
+        return Ok(None);
+    }
+    let equal = known(eq_const(a, b, StackCheck::new()))?;
+    Ok(equal.map(|equal| ConstValue::Bool(!equal)))
 }
 
 /// What `pyfunc(*args)` does with constants: `Err` is the exception it
@@ -2546,7 +2645,7 @@ fn builtin_type_name(v: &ConstValue) -> Option<&'static str> {
         ConstValue::Float(_) => "float",
         ConstValue::None => "NoneType",
         ConstValue::ByteStr(_) => "str",
-        ConstValue::UniStr(_) => "unicode",
+        ConstValue::UniStr(_) | ConstValue::UniChar(_) => "unicode",
         ConstValue::Tuple(_) => "tuple",
         ConstValue::List(_) => "list",
         ConstValue::Dict(_) | ConstValue::ModuleDict(_) => "dict",
@@ -2568,6 +2667,18 @@ fn decode_ascii(s: &[u8]) -> Result<&str, String> {
 
 /// `repr(v)` of a constant of a builtin type.
 fn const_repr(v: &ConstValue) -> String {
+    repr_of(v, &mut Vec::new(), StackCheck::new())
+}
+
+/// `visiting` holds the dicts whose `repr` is not finished. One of them
+/// reached again is `{...}` (`dictrepr`). What the stack has no room for is
+/// `...`: the text is the message of an error that is raised in any case.
+fn repr_of(v: &ConstValue, visiting: &mut Vec<ConstValue>, stack: StackCheck) -> String {
+    use crate::translator::rtyper::lltypesystem::lltype::_address;
+
+    if stack.is_used_up() {
+        return "...".to_string();
+    }
     fn quoted(prefix: &str, chars: impl Iterator<Item = u32> + Clone) -> String {
         let has = |quote: char| chars.clone().any(|c| c == u32::from(quote));
         let quote = if has('\'') && !has('"') { '"' } else { '\'' };
@@ -2590,15 +2701,13 @@ fn const_repr(v: &ConstValue) -> String {
         out.push(quote);
         out
     }
-    fn joined<'a>(items: impl Iterator<Item = &'a ConstValue>) -> String {
-        items.map(const_repr).collect::<Vec<_>>().join(", ")
-    }
-    fn dict<'a>(items: impl Iterator<Item = (&'a ConstValue, &'a ConstValue)>) -> String {
+    let mut joined = |items: &[ConstValue]| {
         let items: Vec<String> = items
-            .map(|(k, v)| format!("{}: {}", const_repr(k), const_repr(v)))
+            .iter()
+            .map(|item| repr_of(item, visiting, stack))
             .collect();
-        format!("{{{}}}", items.join(", "))
-    }
+        items.join(", ")
+    };
     match v {
         ConstValue::Bool(true) => "True".to_string(),
         ConstValue::Bool(false) => "False".to_string(),
@@ -2607,11 +2716,28 @@ fn const_repr(v: &ConstValue) -> String {
         ConstValue::ByteStr(s) => quoted("", s.iter().map(|byte| u32::from(*byte))),
         ConstValue::UniStr(s) => quoted("u", s.chars().map(u32::from)),
         ConstValue::UniChar(c) => quoted("u", std::iter::once(*c)),
-        ConstValue::Tuple(items) if items.len() == 1 => format!("({},)", const_repr(&items[0])),
-        ConstValue::Tuple(items) => format!("({})", joined(items.iter())),
-        ConstValue::List(items) => format!("[{}]", joined(items.iter())),
-        ConstValue::Dict(items) => dict(items.iter()),
-        ConstValue::ModuleDict(items) => dict(items.items().iter().map(|(k, v)| (k, v))),
+        ConstValue::Tuple(items) if items.len() == 1 => format!("({},)", joined(items)),
+        ConstValue::Tuple(items) => format!("({})", joined(items)),
+        ConstValue::List(items) => format!("[{}]", joined(items)),
+        ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
+            if visiting.iter().any(|w_dict| w_dict.object_is(v)) {
+                return "{...}".to_string();
+            }
+            visiting.push(v.clone());
+            let items: Vec<String> = dict_items(v)
+                .iter()
+                .map(|(k, v)| {
+                    let (k, v) = (repr_of(k, visiting, stack), repr_of(v, visiting, stack));
+                    format!("{k}: {v}")
+                })
+                .collect();
+            visiting.pop();
+            format!("{{{}}}", items.join(", "))
+        }
+        ConstValue::AddressOffset(offset) => offset.to_string(),
+        // `AddressAsInt.__repr__` (`llmemory.py`).
+        ConstValue::AddressAsInt(_address::Fake(ptr)) => format!("<AddressAsInt {ptr}>"),
+        ConstValue::AddressAsInt(_address::Null) => "<AddressAsInt None>".to_string(),
         v => v.to_string(),
     }
 }
@@ -2800,70 +2926,34 @@ fn const_pow(args: &[&ConstValue]) -> PyFuncResult {
     ))
 }
 
-/// What a lookup of a key or an item in a constant gives.
-enum Lookup {
-    Found(ConstValue),
-    Missing,
-    /// It runs a method of a user class.
-    Unknown,
-}
-
-/// `dict.get(key)` of a constant dict, `Err` for a key without a hash.
-fn const_dict_lookup(w_dict: &ConstValue, w_key: &ConstValue) -> Result<Lookup, String> {
-    fn unhashable(w_key: &ConstValue) -> Option<&'static str> {
-        match w_key {
-            ConstValue::List(_) => Some("list"),
-            ConstValue::Dict(_) | ConstValue::ModuleDict(_) => Some("dict"),
-            ConstValue::Tuple(items) => items.iter().find_map(unhashable),
-            _ => None,
-        }
-    }
-    if let Some(name) = unhashable(w_key) {
-        return Err(format!("TypeError: unhashable type: '{name}'"));
-    }
-    Ok(match w_dict {
-        ConstValue::Dict(items) => lookup_const(w_key, items.iter(), EQ_DEPTH),
-        ConstValue::ModuleDict(dict) => {
-            let items = dict.items();
-            lookup_const(w_key, items.iter().map(|(k, v)| (k, v)), EQ_DEPTH)
-        }
-        _ => Lookup::Unknown,
-    })
-}
-
-/// `ll_dict_lookup` (`rordereddict.py`) over the entries in the order of
-/// their insertion, in which the ones with an equal hash are compared. An
-/// entry whose hash or comparison is a method of a user class leaves the
-/// result open, also when a later one would match.
+/// `dict.get(key)` of the items of a constant dict, as `ll_dict_lookup`
+/// (`rordereddict.py`): the key is hashed, then `keyeq(entry, key)`. Upstream
+/// compares only the entries with the hash of the key. Equal constants have
+/// equal hashes, so this changes nothing while the comparison is known. The
+/// number that `hash` gives an instance is not known here, so an entry whose
+/// comparison is a method of a user class leaves the result open.
 fn lookup_const<'a>(
     w_key: &ConstValue,
-    items: impl Iterator<Item = (&'a ConstValue, &'a ConstValue)>,
-    depth: usize,
-) -> Lookup {
-    if may_define_hash(w_key) {
-        return Lookup::Unknown;
-    }
+    items: &'a [(ConstValue, ConstValue)],
+    stack: StackCheck,
+) -> Result<Option<&'a ConstValue>, NoResult> {
+    check_hash(w_key, stack)?;
     for (w_other, w_value) in items {
-        if may_define_hash(w_other) {
-            return Lookup::Unknown;
-        }
-        match item_eq_const(w_key, w_other, depth) {
-            Some(true) => return Lookup::Found(w_value.clone()),
-            Some(false) => {}
-            None => return Lookup::Unknown,
+        if item_eq_const(w_other, w_key, stack)? {
+            return Ok(Some(w_value));
         }
     }
-    Lookup::Missing
+    Ok(None)
 }
 
-/// `elem in items`, `None` when it runs a method of a user class.
-fn const_sequence_contains(items: &[ConstValue], w_elem: &ConstValue) -> Option<bool> {
+/// `elem in items`.
+fn const_sequence_contains(items: &[ConstValue], w_elem: &ConstValue) -> Result<bool, NoResult> {
     for item in items {
-        if item_eq_const(item, w_elem, EQ_DEPTH)? {
-            return Some(true);
+        if item_eq_const(item, w_elem, StackCheck::new())? {
+            return Ok(true);
         }
     }
-    Some(false)
+    Ok(false)
 }
 
 /// `operator.getitem(obj, index)`.
@@ -2872,15 +2962,17 @@ fn const_getitem(args: &[&ConstValue]) -> PyFuncResult {
         return Ok(None);
     };
     if let ConstValue::Dict(_) | ConstValue::ModuleDict(_) = w_obj {
-        return match const_dict_lookup(w_obj, w_index)? {
-            Lookup::Found(w_value) => Ok(Some(w_value)),
-            Lookup::Missing => Err(format!("KeyError: {}", const_repr(w_index))),
-            Lookup::Unknown => Ok(None),
+        let items = dict_items(w_obj);
+        return match known(lookup_const(w_index, &items, StackCheck::new()))? {
+            Some(Some(w_value)) => Ok(Some(w_value.clone())),
+            Some(None) => Err(format!("KeyError: {}", const_repr(w_index))),
+            None => Ok(None),
         };
     }
     let (kind, length) = match w_obj {
         ConstValue::ByteStr(s) => ("string", s.len()),
         ConstValue::UniStr(s) => ("string", s.chars().count()),
+        ConstValue::UniChar(_) => ("string", 1),
         ConstValue::Tuple(items) => ("tuple", items.len()),
         ConstValue::List(items) => ("list", items.len()),
         _ => {
@@ -2915,6 +3007,7 @@ fn const_getitem(args: &[&ConstValue]) -> PyFuncResult {
             .chars()
             .nth(position)
             .map(|ch| ConstValue::UniStr(ch.to_string())),
+        ConstValue::UniChar(c) => Some(ConstValue::UniChar(*c)),
         ConstValue::Tuple(items) => Some(items[position].clone()),
         ConstValue::List(items) => Some(items[position].clone()),
         _ => None,
@@ -2923,32 +3016,42 @@ fn const_getitem(args: &[&ConstValue]) -> PyFuncResult {
 
 /// `operator.contains(seq, elem)`.
 fn const_contains(args: &[&ConstValue]) -> PyFuncResult {
+    fn has_part<T: PartialEq>(s: &[T], sub: &[T]) -> bool {
+        sub.is_empty() || s.windows(sub.len()).any(|window| window == sub)
+    }
+    // `unicode(s)` of a string next to a `unicode`.
+    let decoded = |v: &ConstValue| match v {
+        ConstValue::ByteStr(s) => decode_ascii(s).map(code_points),
+        v => Ok(unicode_code_points(v).expect("a unicode")),
+    };
+    let is_string = |v: &ConstValue| {
+        matches!(
+            v,
+            ConstValue::ByteStr(_) | ConstValue::UniStr(_) | ConstValue::UniChar(_)
+        )
+    };
     let [w_seq, w_elem] = args else {
         return Ok(None);
     };
     let found = match (w_seq, w_elem) {
         (ConstValue::Dict(_) | ConstValue::ModuleDict(_), _) => {
-            match const_dict_lookup(w_seq, w_elem)? {
-                Lookup::Found(_) => true,
-                Lookup::Missing => false,
-                Lookup::Unknown => return Ok(None),
-            }
+            let items = dict_items(w_seq);
+            let found = known(lookup_const(w_elem, &items, StackCheck::new()))?;
+            return Ok(found.map(|found| ConstValue::Bool(found.is_some())));
         }
         (ConstValue::Tuple(items), _) => {
-            return Ok(const_sequence_contains(items, w_elem).map(ConstValue::Bool));
+            let found = known(const_sequence_contains(items, w_elem))?;
+            return Ok(found.map(ConstValue::Bool));
         }
         (ConstValue::List(items), _) => {
-            return Ok(const_sequence_contains(items, w_elem).map(ConstValue::Bool));
+            let found = known(const_sequence_contains(items, w_elem))?;
+            return Ok(found.map(ConstValue::Bool));
         }
-        (ConstValue::ByteStr(s), ConstValue::ByteStr(sub)) => {
-            sub.is_empty() || s.windows(sub.len()).any(|window| window == sub.as_slice())
+        (ConstValue::ByteStr(s), ConstValue::ByteStr(sub)) => has_part(s, sub),
+        (w_seq, w_elem) if is_string(w_seq) && is_string(w_elem) => {
+            has_part(&decoded(w_seq)?, &decoded(w_elem)?)
         }
-        (ConstValue::UniStr(s), ConstValue::UniStr(sub)) => s.contains(sub.as_str()),
-        (ConstValue::ByteStr(s), ConstValue::UniStr(sub)) => {
-            decode_ascii(s)?.contains(sub.as_str())
-        }
-        (ConstValue::UniStr(s), ConstValue::ByteStr(sub)) => s.contains(decode_ascii(sub)?),
-        (ConstValue::ByteStr(_) | ConstValue::UniStr(_), _) => {
+        (w_seq, w_elem) if is_string(w_seq) => {
             return match builtin_type_name(w_elem) {
                 Some(name) => Err(format!(
                     "TypeError: 'in <string>' requires string as left operand, not {name}"
@@ -6192,8 +6295,23 @@ mod tests {
             vec![latin(), cu("a")],
             "UnicodeDecodeError",
         );
+        // The type of the element is checked before the string is decoded.
+        assert_always_raises(OpKind::Contains, vec![latin(), ci(1)], "TypeError");
         let unhashable = c(ConstValue::List(Arc::new(items())));
         assert_always_raises(OpKind::Contains, vec![dict(), unhashable], "TypeError");
+        let symbolic = ConstValue::AddressOffset(
+            crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::ItemOffset(
+                crate::translator::rtyper::lltypesystem::llmemory::ItemOffset {
+                    TYPE: crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+                    repeat: 1,
+                },
+            ),
+        );
+        let args = [&ConstValue::Dict(Default::default()), &symbolic];
+        assert_eq!(
+            const_contains(&args).unwrap_err(),
+            "TypeError: Symbolics are not hashable! <ItemOffset <Signed> 1>"
+        );
     }
 
     #[test]
@@ -6217,15 +6335,34 @@ mod tests {
         let bool_ = |value| Some(ConstValue::Bool(value));
         for name in ["__eq__", "__cmp__"] {
             let custom = instance(&[name]);
+            // The hash of its identity may be the one of the key.
+            let entries = dict(&[(&custom, 1), (&int, 2)]);
+            assert_eq!(pyfunc_or_fold(OpKind::GetItem, [&entries, &int]), None);
+            assert_eq!(
+                pyfunc_or_fold(OpKind::GetItem, [&entries, &custom]),
+                Some(ConstValue::Int(1))
+            );
+            // An entry with an unknown hash is compared before the one that
+            // matches, but not before an earlier match.
+            let hashed = instance(&[name, "__hash__"]);
+            let entries = dict(&[(&hashed, 1), (&int, 2)]);
+            assert_eq!(pyfunc_or_fold(OpKind::GetItem, [&entries, &int]), None);
+            assert_eq!(pyfunc_or_fold(OpKind::Contains, [&entries, &int]), None);
+            assert_eq!(
+                pyfunc_or_fold(OpKind::Eq, [&entries, &dict(&[(&int, 2)])]),
+                bool_(false)
+            );
+            let entries = dict(&[(&int, 2), (&hashed, 1)]);
+            assert_eq!(
+                pyfunc_or_fold(OpKind::GetItem, [&entries, &int]),
+                Some(ConstValue::Int(2))
+            );
             for (kind, args) in [
                 (OpKind::Eq, [&custom, &int]),
                 (OpKind::Eq, [&custom, &custom]),
                 (OpKind::Ne, [&tuple(&custom), &tuple(&int)]),
                 (OpKind::Contains, [&tuple(&custom), &int]),
                 (OpKind::Contains, [&tuple(&int), &custom]),
-                (OpKind::GetItem, [&dict(&[(&custom, 1)]), &int]),
-                // An earlier entry is compared before the one that matches.
-                (OpKind::GetItem, [&dict(&[(&custom, 1), (&int, 2)]), &int]),
             ] {
                 assert_eq!(pyfunc_or_fold(kind, args), None, "{kind:?} with {name}");
             }
@@ -6260,8 +6397,20 @@ mod tests {
             bool_(false)
         );
         let entries = dict(&[(&hashed, 1), (&int, 2)]);
-        assert_eq!(pyfunc_or_fold(OpKind::GetItem, [&entries, &int]), None);
+        assert_eq!(
+            pyfunc_or_fold(OpKind::GetItem, [&entries, &int]),
+            Some(ConstValue::Int(2))
+        );
         assert_eq!(pyfunc_or_fold(OpKind::Contains, [&entries, &hashed]), None);
+        // The items of a tuple are hashed in order.
+        let list = ConstValue::List(Arc::new(vec![]));
+        let key = ConstValue::Tuple(vec![hashed.clone(), list.clone()]);
+        assert_eq!(pyfunc_or_fold(OpKind::Contains, [&entries, &key]), None);
+        let key = ConstValue::Tuple(vec![list, hashed.clone()]);
+        assert_eq!(
+            const_contains(&[&entries, &key]),
+            Err("TypeError: unhashable type: 'list'".to_string())
+        );
         // `__ne__` takes part in `!=` of the instance alone.
         let unequal = instance(&["__ne__"]);
         assert_eq!(pyfunc_or_fold(OpKind::Ne, [&unequal, &int]), None);
@@ -6296,7 +6445,67 @@ mod tests {
             pyfunc_or_fold(OpKind::Eq, [&a, &a]),
             Some(ConstValue::Bool(true))
         );
-        assert_eq!(pyfunc_or_fold(OpKind::Eq, [&a, &b]), None);
+        // Two of them have no end.
+        let recursion = "RuntimeError: maximum recursion depth exceeded";
+        assert_eq!(const_eq(&[&a, &b]), Err(recursion.to_string()));
+        assert_eq!(const_ne(&[&a, &b]), Err(recursion.to_string()));
+        assert_eq!(const_repr(&a), "{'me': ({...},)}");
+        let missing = HLOperation::new(OpKind::GetItem, vec![c(a), cs("x")]);
+        assert_eq!(
+            missing.constfold().expect_err("no such key").message,
+            "getitem({'me': ({...},)}, 'x') always raises <type 'exceptions.KeyError'>: 'x'"
+        );
+
+        // Containers deeper than the stack raise too. They have no `Drop` that
+        // ends, so they are leaked.
+        let deep_tuple = |leaf| (0..100_000).fold(leaf, |item, _| ConstValue::Tuple(vec![item]));
+        let deep_dict = |leaf| {
+            (0..100_000).fold(leaf, |item, _| {
+                ConstValue::Dict(Arc::new([(ConstValue::Int(1), item)].into_iter().collect()))
+            })
+        };
+        for deep in [&deep_tuple as &dyn Fn(ConstValue) -> ConstValue, &deep_dict] {
+            let operands = [deep(ConstValue::Int(1)), deep(ConstValue::Bool(true))];
+            let operands = operands.map(|operand| &*Box::leak(Box::new(operand)));
+            assert_eq!(const_eq(&operands), Err(recursion.to_string()));
+            assert!(const_repr(operands[0]).contains("..."));
+        }
+
+        // Otherwise a comparison ends with its operands.
+        let nested = |leaf| (0..300).fold(leaf, |item, _| ConstValue::Tuple(vec![item]));
+        let (int, bool_) = (nested(ConstValue::Int(1)), nested(ConstValue::Bool(true)));
+        assert_eq!(
+            pyfunc_or_fold(OpKind::Eq, [&int, &bool_]),
+            Some(ConstValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn constfold_takes_a_code_point_for_a_unicode() {
+        let k = ConstValue::UniChar(u32::from('k'));
+        let surrogate = ConstValue::UniChar(0xd800);
+        let byte = ConstValue::byte_str;
+        let entries = [(byte("k"), ConstValue::Int(2))];
+        let dict = ConstValue::Dict(Arc::new(entries.into_iter().collect()));
+        let t = ConstValue::Bool(true);
+        let f = ConstValue::Bool(false);
+        for (kind, args, expected) in [
+            (OpKind::Eq, [&k, &byte("k")], &t),
+            (OpKind::Eq, [&byte("kk"), &k], &f),
+            (OpKind::Ne, [&surrogate, &byte("k")], &t),
+            (OpKind::Contains, [&byte("ok"), &k], &t),
+            (OpKind::Contains, [&k, &byte("k")], &t),
+            (
+                OpKind::Contains,
+                [&ConstValue::uni_str("ok"), &surrogate],
+                &f,
+            ),
+            (OpKind::Contains, [&dict, &k], &t),
+            (OpKind::GetItem, [&dict, &k], &ConstValue::Int(2)),
+            (OpKind::GetItem, [&k, &ConstValue::Int(-1)], &k),
+        ] {
+            assert_eq!(pyfunc_or_fold(kind, args).as_ref(), Some(expected));
+        }
     }
 
     /// The fold of the values, whether or not a graph may hold them.
@@ -6304,6 +6513,8 @@ mod tests {
         match kind {
             OpKind::Contains => const_contains(&args).expect("no exception"),
             OpKind::GetItem => const_getitem(&args).expect("no exception"),
+            OpKind::Eq => const_eq(&args).expect("no exception"),
+            OpKind::Ne => const_ne(&args).expect("no exception"),
             _ => pyfunc(kind, &args),
         }
     }

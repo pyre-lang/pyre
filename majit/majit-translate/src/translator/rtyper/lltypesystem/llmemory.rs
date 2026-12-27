@@ -367,6 +367,31 @@ pub enum AddressOffset {
     ArrayLengthOffset(ArrayLengthOffset),
 }
 
+/// The `__repr__` of each class. `repr(T)` of a low-level type is
+/// `'<%s>' % T`.
+impl std::fmt::Display for AddressOffset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddressOffset::ItemOffset(offset) => {
+                write!(f, "<ItemOffset <{}> {}>", offset.TYPE, offset.repeat)
+            }
+            AddressOffset::FieldOffset(offset) => {
+                write!(f, "<FieldOffset <{}> '{}'>", offset.TYPE, offset.fldname)
+            }
+            AddressOffset::CompositeOffset(offset) => {
+                let offsets: Vec<String> = offset.offsets.iter().map(ToString::to_string).collect();
+                write!(f, "< {} >", offsets.join(" + "))
+            }
+            AddressOffset::ArrayItemsOffset(offset) => {
+                write!(f, "< ArrayItemsOffset <{}> >", offset.0)
+            }
+            AddressOffset::ArrayLengthOffset(offset) => {
+                write!(f, "< ArrayLengthOffset <{}> >", offset.0)
+            }
+        }
+    }
+}
+
 impl AddressOffset {
     /// llmemory.py `def lltype(self): return lltype.Signed`.
     pub fn lltype(&self) -> LowLevelType {
