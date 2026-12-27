@@ -1097,7 +1097,7 @@ pub fn pair_tuple_repr_rtype_contains(
         None => ll_equal(&hop.rtyper, r_item.lowleveltype())?,
     };
     let mut v_result: Option<Hlvalue> = None;
-    for x in &tuple_items {
+    for x in tuple_items.iter() {
         let s_const_item = bookkeeper_immutablevalue_for(&hop.rtyper, x)?;
         if !crate::annotator::model::contains(&s_item, &s_const_item) {
             continue;
@@ -1594,7 +1594,7 @@ pub struct TupleRepr {
     /// mutates the cached entry via a brief `borrow_mut` per field
     /// write so recursive `r.convert_const(obj)` calls stay
     /// re-entrancy-safe.
-    tuple_cache: RefCell<HashMap<Vec<ConstValue>, _ptr>>,
+    tuple_cache: RefCell<HashMap<Arc<Vec<ConstValue>>, _ptr>>,
     state: ReprState,
 }
 
@@ -1831,7 +1831,7 @@ impl TupleRepr {
         if r_tuple.items_r.is_empty() {
             // upstream `inputconst(Void, ())` — Void-typed empty tuple sentinel.
             return Ok(Hlvalue::Constant(Constant::with_concretetype(
-                ConstValue::Tuple(Vec::new()),
+                ConstValue::tuple(Vec::new()),
                 LowLevelType::Void,
             )));
         }
@@ -2327,7 +2327,7 @@ impl Repr for TupleRepr {
             // `dum_empty_tuple` (a Python sentinel function used as
             // a Void-typed PBC placeholder), and caches that
             // sentinel under the empty-tuple key in `tuple_cache`.
-            // Pyre's `tuple_cache` is `HashMap<Vec<ConstValue>, _ptr>`
+            // Pyre's `tuple_cache` is `HashMap<Arc<Vec<ConstValue>>, _ptr>`
             // — it cannot store a Void-typed sentinel because
             // `TUPLE_TYPE([]) == Void` and `_ptr` describes a Ptr
             // value. The structural parity is achieved by the
@@ -2580,7 +2580,7 @@ mod tests {
         let rtyper = fresh_rtyper();
         let repr = TupleRepr::new(&rtyper, vec![]).unwrap();
         let out = repr
-            .convert_const(&ConstValue::Tuple(vec![]))
+            .convert_const(&ConstValue::tuple(vec![]))
             .expect("empty tuple must succeed");
         assert_eq!(out.concretetype, Some(LowLevelType::Void));
         assert!(matches!(out.value, ConstValue::None));
@@ -2593,7 +2593,7 @@ mod tests {
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone()]).unwrap();
         let out = repr
-            .convert_const(&ConstValue::Tuple(vec![
+            .convert_const(&ConstValue::tuple(vec![
                 ConstValue::Int(7),
                 ConstValue::Int(11),
             ]))
@@ -2615,7 +2615,7 @@ mod tests {
         let rtyper = fresh_rtyper();
         let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
         let repr = TupleRepr::new(&rtyper, vec![r_int.clone()]).unwrap();
-        let value = ConstValue::Tuple(vec![ConstValue::Int(42)]);
+        let value = ConstValue::tuple(vec![ConstValue::Int(42)]);
         let a = repr.convert_const(&value).unwrap();
         let b = repr.convert_const(&value).unwrap();
         let (ConstValue::LLPtr(pa), ConstValue::LLPtr(pb)) = (&a.value, &b.value) else {
@@ -4034,7 +4034,7 @@ mod tests {
             TupleRepr::new(&rtyper, vec![r_int.clone(), r_int.clone(), r_int.clone()]).unwrap(),
         );
         // Constant 3-tuple: (1, 2, 3).
-        let const_tup = ConstValue::Tuple(vec![
+        let const_tup = ConstValue::tuple(vec![
             ConstValue::Int(1),
             ConstValue::Int(2),
             ConstValue::Int(3),

@@ -18127,7 +18127,7 @@ mod tests {
         let (repr, tuple_repr) = tuple_int_str_signed_ordered_dict_repr();
         let mut items = indexmap::IndexMap::new();
         items.insert(
-            ConstValue::Tuple(vec![ConstValue::Int(1), ConstValue::byte_str("a")]),
+            ConstValue::tuple(vec![ConstValue::Int(1), ConstValue::byte_str("a")]),
             ConstValue::Int(99),
         );
         let c = repr
@@ -18331,7 +18331,7 @@ mod tests {
     fn convert_const_empty_and_nested_empty_tuple_keys() {
         let repr = empty_tuple_signed_ordered_dict_repr();
         let mut items = indexmap::IndexMap::new();
-        items.insert(ConstValue::Tuple(vec![]), ConstValue::Int(11));
+        items.insert(ConstValue::tuple(vec![]), ConstValue::Int(11));
         let c = repr
             .convert_const(&ConstValue::Dict(Arc::new(items)))
             .expect("empty-tuple dict");
@@ -18347,7 +18347,7 @@ mod tests {
         let (repr, tuple_repr) = nested_empty_tuple_int_signed_ordered_dict_repr();
         let mut items = indexmap::IndexMap::new();
         items.insert(
-            ConstValue::Tuple(vec![ConstValue::Tuple(vec![]), ConstValue::Int(1)]),
+            ConstValue::tuple(vec![ConstValue::tuple(vec![]), ConstValue::Int(1)]),
             ConstValue::Int(22),
         );
         let c = repr
@@ -18358,8 +18358,8 @@ mod tests {
         x = 1000003i64.wrapping_mul(x) ^ 0x345678;
         x = 1000003i64.wrapping_mul(x) ^ 1;
         let key_const = tuple_repr
-            .convert_const(&ConstValue::Tuple(vec![
-                ConstValue::Tuple(vec![]),
+            .convert_const(&ConstValue::tuple(vec![
+                ConstValue::tuple(vec![]),
                 ConstValue::Int(1),
             ]))
             .expect("nested key");

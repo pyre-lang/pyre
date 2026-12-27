@@ -8,6 +8,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use crate::annotator::model::{KnownType, SomeObject, SomeObjectTrait, SomeValue};
 use crate::flowspace::model::ConstValue;
+use crate::flowspace::operation::string_repr;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     _address, _arraylenref, _endmarker, _ptr, _ptr_obj, _wref, Array, ArrayContainer,
@@ -376,7 +377,8 @@ impl std::fmt::Display for AddressOffset {
                 write!(f, "<ItemOffset <{}> {}>", offset.TYPE, offset.repeat)
             }
             AddressOffset::FieldOffset(offset) => {
-                write!(f, "<FieldOffset <{}> '{}'>", offset.TYPE, offset.fldname)
+                let fldname = string_repr("", offset.fldname.bytes().map(u32::from));
+                write!(f, "<FieldOffset <{}> {fldname}>", offset.TYPE)
             }
             AddressOffset::CompositeOffset(offset) => {
                 let offsets: Vec<String> = offset.offsets.iter().map(ToString::to_string).collect();

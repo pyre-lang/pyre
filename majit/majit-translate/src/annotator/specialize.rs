@@ -761,7 +761,7 @@ impl Hash for MemoKey {
         } else if let ConstValue::Tuple(items) = &self.0 {
             1u8.hash(state);
             items.len().hash(state);
-            for item in items {
+            for item in items.iter() {
                 MemoKey(item.clone()).hash(state);
             }
         } else {

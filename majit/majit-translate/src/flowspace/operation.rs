@@ -37,6 +37,7 @@
 //!   land in Phases 4–6. `OpKind::dispatch()` preserves the `None` / 1
 //!   / 2 classification so those phases can populate their own tables.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,6 +47,7 @@ use super::flowcontext::FlowingError;
 use super::model::{
     ConstValue, Constant, Hlvalue, SpaceOperation, Variable, host_class_mro_lookup,
 };
+use crate::rlib::rstack::stack_check;
 
 /// RPython `NOT_REALLY_CONST` (operation.py). Maps a module
 /// qualname to the set of attribute names that are *real* constants
@@ -1321,7 +1323,7 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
         // whose `pyfunc = lambda *args: args`.
         (OpKind::NewTuple, _) => {
             let items: Vec<ConstValue> = args.iter().map(|&v| v.clone()).collect();
-            return Some(ConstValue::Tuple(items));
+            return Some(ConstValue::tuple(items));
         }
         // RPython `GetAttr.constfold()` (operation.py).
         //
@@ -1488,9 +1490,9 @@ pub(crate) fn pyfunc(kind: OpKind, args: &[&ConstValue]) -> Option<ConstValue> {
             Some(ConstValue::uni_str(format!("{a}{b}")))
         }
         (OpKind::Add, [ConstValue::Tuple(a), ConstValue::Tuple(b)]) => {
-            let mut out = a.clone();
+            let mut out = a.as_ref().clone();
             out.extend(b.iter().cloned());
-            Some(ConstValue::Tuple(out))
+            Some(ConstValue::tuple(out))
         }
         (OpKind::Add, [ConstValue::List(a), ConstValue::List(b)]) => {
             let mut out = a.as_ref().clone();
@@ -2406,12 +2408,8 @@ fn float_py_floor_div(x: f64, y: f64) -> f64 {
 ///
 /// Nested containers are compared until the stack is used up, so two dicts
 /// that reach themselves raise.
-fn eq_const(a: &ConstValue, b: &ConstValue, stack: StackCheck) -> Result<bool, NoResult> {
+fn eq_const(a: &ConstValue, b: &ConstValue) -> Result<bool, NoResult> {
     use ConstValue as C;
-    if stack.is_used_up() {
-        let reason = "RuntimeError: maximum recursion depth exceeded";
-        return Err(NoResult::Raises(reason.to_string()));
-    }
     if let (Some(x), Some(y)) = (integer_numeric(a), integer_numeric(b)) {
         return Ok(x.cmp_numeric(&y).is_eq());
     }
@@ -2433,13 +2431,11 @@ fn eq_const(a: &ConstValue, b: &ConstValue, stack: StackCheck) -> Result<bool, N
         // `(True,) == (1,)` is True even though Bool/Int are
         // distinct variants. Cross-container types stay distinct
         // (`(1,) == [1]` is False).
-        (C::Tuple(xs), C::Tuple(ys)) => sequence_eq_const(xs, ys, stack),
-        (C::List(xs), C::List(ys)) => sequence_eq_const(xs, ys, stack),
+        (C::Tuple(xs), C::Tuple(ys)) => sequence_eq_const(xs, ys),
+        (C::List(xs), C::List(ys)) => sequence_eq_const(xs, ys),
         // `W_DictMultiObject.descr_eq`: `space.is_w(self, w_other)` first.
         (C::Dict(_) | C::ModuleDict(_), _) if a.object_is(b) => Ok(true),
-        (C::Dict(_) | C::ModuleDict(_), C::Dict(_) | C::ModuleDict(_)) => {
-            dict_eq_const(&dict_items(a), &dict_items(b), stack)
-        }
+        (C::Dict(_) | C::ModuleDict(_), C::Dict(_) | C::ModuleDict(_)) => dict_eq_const(a, b),
         _ => Ok(a == b),
     }
 }
@@ -2447,37 +2443,51 @@ fn eq_const(a: &ConstValue, b: &ConstValue, stack: StackCheck) -> Result<bool, N
 /// `space.eq_w` of two items of a container: `x is y or x == y`. Two floats
 /// with the same bits are one object (`W_FloatObject.is_w`,
 /// `pypy/objspace/std/floatobject.py`), so a NaN item equals a NaN with its
-/// bits. `object_is` compares the items of tuples; `eq_const` does that too.
-fn item_eq_const(a: &ConstValue, b: &ConstValue, stack: StackCheck) -> Result<bool, NoResult> {
-    let is_tuple = matches!(a, ConstValue::Tuple(_));
-    if !is_tuple && a.object_is(b) {
+/// bits.
+fn item_eq_const(a: &ConstValue, b: &ConstValue) -> Result<bool, NoResult> {
+    if a.object_is(b) {
         return Ok(true);
     }
-    eq_const(a, b, stack)
+    eq_const(a, b)
 }
 
 /// The same length, then the items in order.
-fn sequence_eq_const(
-    xs: &[ConstValue],
-    ys: &[ConstValue],
-    stack: StackCheck,
-) -> Result<bool, NoResult> {
+fn sequence_eq_const(xs: &[ConstValue], ys: &[ConstValue]) -> Result<bool, NoResult> {
+    check_stack()?;
     if xs.len() != ys.len() {
         return Ok(false);
     }
     for (x, y) in xs.iter().zip(ys) {
-        if !item_eq_const(x, y, stack)? {
+        if !item_eq_const(x, y)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// `dict.items()` of a constant dict.
-fn dict_items(w_dict: &ConstValue) -> Vec<(ConstValue, ConstValue)> {
+/// `len()` of a constant dict.
+fn dict_len(w_dict: &ConstValue) -> usize {
     match w_dict {
-        ConstValue::Dict(items) => items.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        ConstValue::ModuleDict(dict) => dict.items(),
+        ConstValue::Dict(items) => items.len(),
+        ConstValue::ModuleDict(dict) => dict.len(),
+        _ => unreachable!("{w_dict:?} is not a dict"),
+    }
+}
+
+/// `dict.items()` of a constant dict. The items of a `ModuleDict` are read
+/// under its lock, which a comparison of them must not hold.
+fn dict_items(w_dict: &ConstValue) -> Vec<(Cow<'_, ConstValue>, Cow<'_, ConstValue>)> {
+    match w_dict {
+        ConstValue::Dict(items) => {
+            let items = items.iter();
+            items
+                .map(|(k, v)| (Cow::Borrowed(k), Cow::Borrowed(v)))
+                .collect()
+        }
+        ConstValue::ModuleDict(dict) => {
+            let items = dict.items().into_iter();
+            items.map(|(k, v)| (Cow::Owned(k), Cow::Owned(v))).collect()
+        }
         _ => unreachable!("{w_dict:?} is not a dict"),
     }
 }
@@ -2521,11 +2531,7 @@ fn may_define_eq(v: &ConstValue) -> bool {
 /// Whether `hash(v)` returns: `Raises` for a value without a hash,
 /// `UserMethod` for an instance with a `__hash__` of its own. The items of a
 /// tuple are hashed in order, so the first one without a known hash decides.
-fn check_hash(v: &ConstValue, stack: StackCheck) -> Result<(), NoResult> {
-    if stack.is_used_up() {
-        let reason = "RuntimeError: maximum recursion depth exceeded";
-        return Err(NoResult::Raises(reason.to_string()));
-    }
+fn check_hash(v: &ConstValue) -> Result<(), NoResult> {
     let unhashable = |message: String| Err(NoResult::Raises(format!("TypeError: {message}")));
     match v {
         ConstValue::List(_) => unhashable("unhashable type: 'list'".to_string()),
@@ -2536,9 +2542,13 @@ fn check_hash(v: &ConstValue, stack: StackCheck) -> Result<(), NoResult> {
         ConstValue::LLPtr(_) => unhashable("pointer objects are not hashable".to_string()),
         // `Symbolic.__hash__` (`rlib/objectmodel.py`).
         ConstValue::AddressAsInt(_) | ConstValue::AddressOffset(_) => {
-            unhashable(format!("Symbolics are not hashable! {}", const_repr(v)))
+            let repr = const_repr(v).map_err(NoResult::Raises)?;
+            unhashable(format!("Symbolics are not hashable! {repr}"))
         }
-        ConstValue::Tuple(items) => items.iter().try_for_each(|item| check_hash(item, stack)),
+        ConstValue::Tuple(items) => {
+            check_stack()?;
+            items.iter().try_for_each(check_hash)
+        }
         v if defines_method(v, &["__hash__"]) => Err(NoResult::UserMethod),
         _ => Ok(()),
     }
@@ -2546,17 +2556,14 @@ fn check_hash(v: &ConstValue, stack: StackCheck) -> Result<(), NoResult> {
 
 /// `DictStrategy.eq`: the same length, then `w_other.getitem(w_key)` and
 /// `space.eq_w` of the values.
-fn dict_eq_const(
-    a: &[(ConstValue, ConstValue)],
-    b: &[(ConstValue, ConstValue)],
-    stack: StackCheck,
-) -> Result<bool, NoResult> {
-    if a.len() != b.len() {
+fn dict_eq_const(a: &ConstValue, b: &ConstValue) -> Result<bool, NoResult> {
+    check_stack()?;
+    if dict_len(a) != dict_len(b) {
         return Ok(false);
     }
-    for (w_key, w_val) in a {
-        let equal = match lookup_const(w_key, b, stack)? {
-            Some(w_rightval) => item_eq_const(w_val, w_rightval, stack)?,
+    for (w_key, w_val) in dict_items(a) {
+        let equal = match lookup_const(&w_key, b)? {
+            Some(w_rightval) => item_eq_const(&w_val, &w_rightval)?,
             None => false,
         };
         if !equal {
@@ -2566,31 +2573,12 @@ fn dict_eq_const(
     Ok(true)
 }
 
-/// `stack_check` (`rlib/rstack.py`): how much of the stack an operation on
-/// nested constants may use.
-#[derive(Clone, Copy)]
-struct StackCheck {
-    start: usize,
-}
+/// `str(e)` and the class of the error of a recursion that has no room left.
+const RECURSION_ERROR: &str = "RuntimeError: maximum recursion depth exceeded";
 
-impl StackCheck {
-    /// `MAX_STACK_SIZE` (`translator/c/src/stack.h`).
-    const MAX_STACK_SIZE: usize = 3 << 18;
-
-    fn new() -> Self {
-        let start = Self::position();
-        StackCheck { start }
-    }
-
-    #[inline(never)]
-    fn position() -> usize {
-        let local = 0u8;
-        std::ptr::from_ref(std::hint::black_box(&local)) as usize
-    }
-
-    fn is_used_up(self) -> bool {
-        self.start.abs_diff(Self::position()) > Self::MAX_STACK_SIZE
-    }
+/// `stack_check()`, for the functions that recurse into a container.
+fn check_stack() -> Result<(), NoResult> {
+    stack_check().map_err(|_| NoResult::Raises(RECURSION_ERROR.to_string()))
 }
 
 /// Why an operation on constants has no result.
@@ -2615,7 +2603,7 @@ fn const_eq(args: &[&ConstValue]) -> PyFuncResult {
     let [a, b] = args else {
         return Ok(None);
     };
-    let equal = known(eq_const(a, b, StackCheck::new()))?;
+    let equal = known(eq_const(a, b))?;
     Ok(equal.map(ConstValue::Bool))
 }
 
@@ -2627,7 +2615,7 @@ fn const_ne(args: &[&ConstValue]) -> PyFuncResult {
     if defines_method(a, &["__ne__"]) || defines_method(b, &["__ne__"]) {
         return Ok(None);
     }
-    let equal = known(eq_const(a, b, StackCheck::new()))?;
+    let equal = known(eq_const(a, b))?;
     Ok(equal.map(|equal| ConstValue::Bool(!equal)))
 }
 
@@ -2665,72 +2653,68 @@ fn decode_ascii(s: &[u8]) -> Result<&str, String> {
     Ok(std::str::from_utf8(s).expect("ASCII bytes are UTF-8"))
 }
 
-/// `repr(v)` of a constant of a builtin type.
-fn const_repr(v: &ConstValue) -> String {
-    repr_of(v, &mut Vec::new(), StackCheck::new())
+/// `repr(v)` of a constant of a builtin type. `Err` is the exception of a
+/// container deeper than the stack.
+fn const_repr(v: &ConstValue) -> Result<String, String> {
+    repr_of(v, &mut Vec::new())
+}
+
+/// `repr` of a `str` (no `prefix`) or a `unicode` (`u`).
+pub(crate) fn string_repr(prefix: &str, chars: impl Iterator<Item = u32> + Clone) -> String {
+    let has = |quote: char| chars.clone().any(|c| c == u32::from(quote));
+    let quote = if has('\'') && !has('"') { '"' } else { '\'' };
+    let mut out = format!("{prefix}{quote}");
+    for c in chars {
+        match char::from_u32(c) {
+            Some('\t') => out.push_str("\\t"),
+            Some('\n') => out.push_str("\\n"),
+            Some('\r') => out.push_str("\\r"),
+            Some(ch) if ch == quote || ch == '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            Some(ch @ ' '..='~') => out.push(ch),
+            _ if c < 0x100 => out.push_str(&format!("\\x{c:02x}")),
+            _ if c < 0x10000 => out.push_str(&format!("\\u{c:04x}")),
+            _ => out.push_str(&format!("\\U{c:08x}")),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// `visiting` holds the dicts whose `repr` is not finished. One of them
-/// reached again is `{...}` (`dictrepr`). What the stack has no room for is
-/// `...`: the text is the message of an error that is raised in any case.
-fn repr_of(v: &ConstValue, visiting: &mut Vec<ConstValue>, stack: StackCheck) -> String {
+/// reached again is `{...}` (`dictrepr`).
+fn repr_of(v: &ConstValue, visiting: &mut Vec<ConstValue>) -> Result<String, String> {
     use crate::translator::rtyper::lltypesystem::lltype::_address;
 
-    if stack.is_used_up() {
-        return "...".to_string();
-    }
-    fn quoted(prefix: &str, chars: impl Iterator<Item = u32> + Clone) -> String {
-        let has = |quote: char| chars.clone().any(|c| c == u32::from(quote));
-        let quote = if has('\'') && !has('"') { '"' } else { '\'' };
-        let mut out = format!("{prefix}{quote}");
-        for c in chars {
-            match char::from_u32(c) {
-                Some('\t') => out.push_str("\\t"),
-                Some('\n') => out.push_str("\\n"),
-                Some('\r') => out.push_str("\\r"),
-                Some(ch) if ch == quote || ch == '\\' => {
-                    out.push('\\');
-                    out.push(ch);
-                }
-                Some(ch @ ' '..='~') => out.push(ch),
-                _ if c < 0x100 => out.push_str(&format!("\\x{c:02x}")),
-                _ if c < 0x10000 => out.push_str(&format!("\\u{c:04x}")),
-                _ => out.push_str(&format!("\\U{c:08x}")),
-            }
-        }
-        out.push(quote);
-        out
-    }
     let mut joined = |items: &[ConstValue]| {
-        let items: Vec<String> = items
-            .iter()
-            .map(|item| repr_of(item, visiting, stack))
-            .collect();
-        items.join(", ")
+        stack_check().map_err(|_| RECURSION_ERROR.to_string())?;
+        let items = items.iter().map(|item| repr_of(item, visiting));
+        Ok::<_, String>(items.collect::<Result<Vec<_>, _>>()?.join(", "))
     };
-    match v {
+    Ok(match v {
         ConstValue::Bool(true) => "True".to_string(),
         ConstValue::Bool(false) => "False".to_string(),
         ConstValue::Long(n) => format!("{n}L"),
         ConstValue::Float(bits) => float_repr(f64::from_bits(*bits)),
-        ConstValue::ByteStr(s) => quoted("", s.iter().map(|byte| u32::from(*byte))),
-        ConstValue::UniStr(s) => quoted("u", s.chars().map(u32::from)),
-        ConstValue::UniChar(c) => quoted("u", std::iter::once(*c)),
-        ConstValue::Tuple(items) if items.len() == 1 => format!("({},)", joined(items)),
-        ConstValue::Tuple(items) => format!("({})", joined(items)),
-        ConstValue::List(items) => format!("[{}]", joined(items)),
+        ConstValue::ByteStr(s) => string_repr("", s.iter().map(|byte| u32::from(*byte))),
+        ConstValue::UniStr(s) => string_repr("u", s.chars().map(u32::from)),
+        ConstValue::UniChar(c) => string_repr("u", std::iter::once(*c)),
+        ConstValue::Tuple(items) if items.len() == 1 => format!("({},)", joined(items)?),
+        ConstValue::Tuple(items) => format!("({})", joined(items)?),
+        ConstValue::List(items) => format!("[{}]", joined(items)?),
         ConstValue::Dict(_) | ConstValue::ModuleDict(_) => {
             if visiting.iter().any(|w_dict| w_dict.object_is(v)) {
-                return "{...}".to_string();
+                return Ok("{...}".to_string());
             }
+            stack_check().map_err(|_| RECURSION_ERROR.to_string())?;
             visiting.push(v.clone());
-            let items: Vec<String> = dict_items(v)
-                .iter()
-                .map(|(k, v)| {
-                    let (k, v) = (repr_of(k, visiting, stack), repr_of(v, visiting, stack));
-                    format!("{k}: {v}")
-                })
-                .collect();
+            let mut items = Vec::new();
+            for (k, v) in dict_items(v) {
+                let k = repr_of(&k, visiting)?;
+                items.push(format!("{k}: {}", repr_of(&v, visiting)?));
+            }
             visiting.pop();
             format!("{{{}}}", items.join(", "))
         }
@@ -2739,7 +2723,7 @@ fn repr_of(v: &ConstValue, visiting: &mut Vec<ConstValue>, stack: StackCheck) ->
         ConstValue::AddressAsInt(_address::Fake(ptr)) => format!("<AddressAsInt {ptr}>"),
         ConstValue::AddressAsInt(_address::Null) => "<AddressAsInt None>".to_string(),
         v => v.to_string(),
-    }
+    })
 }
 
 /// `float.__repr__`: the shortest digits that read back as `x`, with an
@@ -2764,17 +2748,20 @@ fn float_repr(x: f64) -> String {
 
 /// The `FlowingError` of `PureOperation.constfold`:
 /// `"%s%r always raises %s: %s" % (self.opname, tuple(args), type(e), e)`.
-/// `reason` is the name of the exception class, `": "` and `str(e)`.
+/// `reason` is the name of the exception class, `": "` and `str(e)`. When the
+/// arguments are too deep for `%r`, the `RuntimeError` of that is what is left.
 fn always_raises(kind: OpKind, args: &[&ConstValue], reason: &str) -> FlowingError {
-    let args = ConstValue::Tuple(args.iter().map(|&arg| arg.clone()).collect());
+    let args = ConstValue::tuple(args.iter().map(|&arg| arg.clone()).collect());
     let (class, message) = reason
         .split_once(": ")
         .expect("an exception class and its message");
-    FlowingError::new(format!(
-        "{}{} always raises <type 'exceptions.{class}'>: {message}",
-        kind.opname(),
-        const_repr(&args)
-    ))
+    FlowingError::new(match const_repr(&args) {
+        Ok(args) => format!(
+            "{}{args} always raises <type 'exceptions.{class}'>: {message}",
+            kind.opname()
+        ),
+        Err(error) => error,
+    })
 }
 
 /// `base ** exp`, or `pow(base, exp, modulus)`, for `exp >= 0`.
@@ -2934,12 +2921,11 @@ fn const_pow(args: &[&ConstValue]) -> PyFuncResult {
 /// comparison is a method of a user class leaves the result open.
 fn lookup_const<'a>(
     w_key: &ConstValue,
-    items: &'a [(ConstValue, ConstValue)],
-    stack: StackCheck,
-) -> Result<Option<&'a ConstValue>, NoResult> {
-    check_hash(w_key, stack)?;
-    for (w_other, w_value) in items {
-        if item_eq_const(w_other, w_key, stack)? {
+    w_dict: &'a ConstValue,
+) -> Result<Option<Cow<'a, ConstValue>>, NoResult> {
+    check_hash(w_key)?;
+    for (w_other, w_value) in dict_items(w_dict) {
+        if item_eq_const(&w_other, w_key)? {
             return Ok(Some(w_value));
         }
     }
@@ -2949,7 +2935,7 @@ fn lookup_const<'a>(
 /// `elem in items`.
 fn const_sequence_contains(items: &[ConstValue], w_elem: &ConstValue) -> Result<bool, NoResult> {
     for item in items {
-        if item_eq_const(item, w_elem, StackCheck::new())? {
+        if item_eq_const(item, w_elem)? {
             return Ok(true);
         }
     }
@@ -2962,10 +2948,9 @@ fn const_getitem(args: &[&ConstValue]) -> PyFuncResult {
         return Ok(None);
     };
     if let ConstValue::Dict(_) | ConstValue::ModuleDict(_) = w_obj {
-        let items = dict_items(w_obj);
-        return match known(lookup_const(w_index, &items, StackCheck::new()))? {
-            Some(Some(w_value)) => Ok(Some(w_value.clone())),
-            Some(None) => Err(format!("KeyError: {}", const_repr(w_index))),
+        return match known(lookup_const(w_index, w_obj))? {
+            Some(Some(w_value)) => Ok(Some(w_value.into_owned())),
+            Some(None) => Err(format!("KeyError: {}", const_repr(w_index)?)),
             None => Ok(None),
         };
     }
@@ -3035,8 +3020,7 @@ fn const_contains(args: &[&ConstValue]) -> PyFuncResult {
     };
     let found = match (w_seq, w_elem) {
         (ConstValue::Dict(_) | ConstValue::ModuleDict(_), _) => {
-            let items = dict_items(w_seq);
-            let found = known(lookup_const(w_elem, &items, StackCheck::new()))?;
+            let found = known(lookup_const(w_elem, w_seq))?;
             return Ok(found.map(|found| ConstValue::Bool(found.is_some())));
         }
         (ConstValue::Tuple(items), _) => {
@@ -4568,7 +4552,7 @@ mod tests {
         };
         assert_eq!(
             defaults_constant.value,
-            ConstValue::Tuple(vec![ConstValue::Int(7)])
+            ConstValue::tuple(vec![ConstValue::Int(7)])
         );
 
         let op_closure = HLOperation::new(OpKind::GetAttr, vec![c(func), cs("__closure__")]);
@@ -4580,7 +4564,7 @@ mod tests {
         };
         assert_eq!(
             closure_constant.value,
-            ConstValue::Tuple(vec![ConstValue::byte_str("cell")])
+            ConstValue::tuple(vec![ConstValue::byte_str("cell")])
         );
     }
 
@@ -5648,8 +5632,8 @@ mod tests {
         // `==` per element, so `(True,) == (1,)` is True (Bool ↔ Int
         // numeric coercion). Pre-fix the variant-strict fallback
         // would return False, mismatching upstream constfold.
-        let t_true = ConstValue::Tuple(vec![ConstValue::Bool(true)]);
-        let t_one = ConstValue::Tuple(vec![ConstValue::Int(1)]);
+        let t_true = ConstValue::tuple(vec![ConstValue::Bool(true)]);
+        let t_one = ConstValue::tuple(vec![ConstValue::Int(1)]);
         assert_eq!(
             fold(OpKind::Eq, vec![c(t_true.clone()), c(t_one.clone())]),
             Some(ConstValue::Bool(true)),
@@ -5660,8 +5644,8 @@ mod tests {
             Some(ConstValue::Bool(false)),
         );
         // Length mismatch always False.
-        let t_two = ConstValue::Tuple(vec![ConstValue::Int(1), ConstValue::Int(2)]);
-        let t_one2 = ConstValue::Tuple(vec![ConstValue::Int(1)]);
+        let t_two = ConstValue::tuple(vec![ConstValue::Int(1), ConstValue::Int(2)]);
+        let t_one2 = ConstValue::tuple(vec![ConstValue::Int(1)]);
         assert_eq!(
             fold(OpKind::Eq, vec![c(t_two), c(t_one2)]),
             Some(ConstValue::Bool(false)),
@@ -5669,14 +5653,14 @@ mod tests {
         // List vs Tuple — distinct container types remain unequal
         // (Python 3: `[1] == (1,)` is False).
         let lst = ConstValue::List(Arc::new(vec![ConstValue::Int(1)]));
-        let tup = ConstValue::Tuple(vec![ConstValue::Int(1)]);
+        let tup = ConstValue::tuple(vec![ConstValue::Int(1)]);
         assert_eq!(
             fold(OpKind::Eq, vec![c(lst), c(tup)]),
             Some(ConstValue::Bool(false)),
         );
         // Nested element-wise — `((True,),)` vs `((1,),)`.
-        let nested_a = ConstValue::Tuple(vec![ConstValue::Tuple(vec![ConstValue::Bool(true)])]);
-        let nested_b = ConstValue::Tuple(vec![ConstValue::Tuple(vec![ConstValue::Int(1)])]);
+        let nested_a = ConstValue::tuple(vec![ConstValue::tuple(vec![ConstValue::Bool(true)])]);
+        let nested_b = ConstValue::tuple(vec![ConstValue::tuple(vec![ConstValue::Int(1)])]);
         assert_eq!(
             fold(OpKind::Eq, vec![c(nested_a), c(nested_b)]),
             Some(ConstValue::Bool(true)),
@@ -6024,14 +6008,14 @@ mod tests {
             fold(
                 OpKind::Add,
                 vec![
-                    c(ConstValue::Tuple(vec![ConstValue::Int(1)])),
-                    c(ConstValue::Tuple(vec![
+                    c(ConstValue::tuple(vec![ConstValue::Int(1)])),
+                    c(ConstValue::tuple(vec![
                         ConstValue::Int(2),
                         ConstValue::Int(3)
                     ])),
                 ],
             ),
-            Some(ConstValue::Tuple(vec![
+            Some(ConstValue::tuple(vec![
                 ConstValue::Int(1),
                 ConstValue::Int(2),
                 ConstValue::Int(3),
@@ -6089,7 +6073,7 @@ mod tests {
         assert_eq!(eq(&nan(), &nan()), f);
         for of_nan in [
             plain_dict(vec![(nan(), nan())]),
-            ConstValue::Tuple(vec![nan()]),
+            ConstValue::tuple(vec![nan()]),
             ConstValue::List(std::sync::Arc::new(vec![nan()])),
         ] {
             assert_eq!(eq(&of_nan, &of_nan), t);
@@ -6102,7 +6086,7 @@ mod tests {
         assert_eq!(
             fold(
                 OpKind::Len,
-                vec![c(ConstValue::Tuple(vec![
+                vec![c(ConstValue::tuple(vec![
                     ConstValue::Int(1),
                     ConstValue::Int(2)
                 ]))],
@@ -6133,7 +6117,7 @@ mod tests {
         // (operation.py:542-548).
         assert_eq!(
             fold(OpKind::NewTuple, vec![ci(1), ci(2), cs("x")]),
-            Some(ConstValue::Tuple(vec![
+            Some(ConstValue::tuple(vec![
                 ConstValue::Int(1),
                 ConstValue::Int(2),
                 ConstValue::byte_str("x"),
@@ -6142,7 +6126,7 @@ mod tests {
         // empty tuple.
         assert_eq!(
             fold(OpKind::NewTuple, vec![]),
-            Some(ConstValue::Tuple(Vec::new()))
+            Some(ConstValue::tuple(Vec::new()))
         );
     }
 
@@ -6220,7 +6204,7 @@ mod tests {
             Some(ConstValue::UniStr("é".to_string()))
         );
         assert_eq!(
-            getitem(c(ConstValue::Tuple(items())), cb(true)),
+            getitem(c(ConstValue::tuple(items())), cb(true)),
             Some(ConstValue::byte_str("x"))
         );
         assert_eq!(
@@ -6236,13 +6220,13 @@ mod tests {
         for (obj, index, exception) in [
             (cs("abc"), ci(3), "IndexError"),
             (cs("abc"), ci(-4), "IndexError"),
-            (c(ConstValue::Tuple(items())), cs("x"), "TypeError"),
+            (c(ConstValue::tuple(items())), cs("x"), "TypeError"),
             (ci(1), ci(0), "TypeError"),
             (c(ConstValue::None), ci(0), "TypeError"),
             (dict(), ci(5), "KeyError: 5"),
             (dict(), cs("it's\n"), "KeyError: \"it's\\n\""),
             (
-                c(ConstValue::Tuple(items())),
+                c(ConstValue::tuple(items())),
                 cf(1.0),
                 "TypeError: tuple indices must be integers, not float",
             ),
@@ -6266,8 +6250,8 @@ mod tests {
         assert!(contains(cs("abc"), cs("bc")));
         assert!(contains(cs("abc"), cs("")));
         assert!(!contains(cs("abc"), cs("cb")));
-        assert!(contains(c(ConstValue::Tuple(items())), cf(1.0)));
-        assert!(!contains(c(ConstValue::Tuple(items())), ci(2)));
+        assert!(contains(c(ConstValue::tuple(items())), cf(1.0)));
+        assert!(!contains(c(ConstValue::tuple(items())), ci(2)));
         assert!(contains(c(ConstValue::List(Arc::new(items()))), cs("x")));
         assert!(contains(dict(), cb(true)));
         assert!(!contains(dict(), cs("x")));
@@ -6279,10 +6263,10 @@ mod tests {
         let latin = || c(ConstValue::ByteStr(vec![0xff]));
         assert!(contains(cu("abc"), cs("bc")));
         assert!(contains(cs("abc"), cu("bc")));
-        assert!(contains(c(ConstValue::Tuple(items())), cu("x")));
-        assert!(!contains(c(ConstValue::Tuple(items())), cu("é")));
+        assert!(contains(c(ConstValue::tuple(items())), cu("x")));
+        assert!(!contains(c(ConstValue::tuple(items())), cu("é")));
         assert!(!contains(
-            c(ConstValue::Tuple(vec![ConstValue::ByteStr(vec![0xff])])),
+            c(ConstValue::tuple(vec![ConstValue::ByteStr(vec![0xff])])),
             cu("ÿ")
         ));
         assert_always_raises(
@@ -6324,7 +6308,7 @@ mod tests {
             let cls = HostObject::new_class_with_members("pkg.C", vec![], members.collect());
             ConstValue::HostObject(HostObject::new_instance(cls, vec![]))
         };
-        let tuple = |item: &ConstValue| ConstValue::Tuple(vec![item.clone()]);
+        let tuple = |item: &ConstValue| ConstValue::tuple(vec![item.clone()]);
         let int = ConstValue::Int(1);
         let dict = |entries: &[(&ConstValue, i64)]| {
             let entries = entries
@@ -6367,7 +6351,7 @@ mod tests {
                 assert_eq!(pyfunc_or_fold(kind, args), None, "{kind:?} with {name}");
             }
             let pair =
-                |a: &ConstValue, b: &ConstValue| ConstValue::Tuple(vec![a.clone(), b.clone()]);
+                |a: &ConstValue, b: &ConstValue| ConstValue::tuple(vec![a.clone(), b.clone()]);
             for (kind, args, expected) in [
                 // `x is y` comes first.
                 (OpKind::Contains, [&tuple(&custom), &custom], true),
@@ -6404,9 +6388,9 @@ mod tests {
         assert_eq!(pyfunc_or_fold(OpKind::Contains, [&entries, &hashed]), None);
         // The items of a tuple are hashed in order.
         let list = ConstValue::List(Arc::new(vec![]));
-        let key = ConstValue::Tuple(vec![hashed.clone(), list.clone()]);
+        let key = ConstValue::tuple(vec![hashed.clone(), list.clone()]);
         assert_eq!(pyfunc_or_fold(OpKind::Contains, [&entries, &key]), None);
-        let key = ConstValue::Tuple(vec![list, hashed.clone()]);
+        let key = ConstValue::tuple(vec![list, hashed.clone()]);
         assert_eq!(
             const_contains(&[&entries, &key]),
             Err("TypeError: unhashable type: 'list'".to_string())
@@ -6437,7 +6421,7 @@ mod tests {
         let cyclic = || {
             let dict = ModuleDict::default();
             let items = vec![ConstValue::ModuleDict(dict.clone())];
-            dict.set("me", ConstValue::Tuple(items));
+            dict.set("me", ConstValue::tuple(items));
             ConstValue::ModuleDict(dict)
         };
         let (a, b) = (cyclic(), cyclic());
@@ -6449,7 +6433,7 @@ mod tests {
         let recursion = "RuntimeError: maximum recursion depth exceeded";
         assert_eq!(const_eq(&[&a, &b]), Err(recursion.to_string()));
         assert_eq!(const_ne(&[&a, &b]), Err(recursion.to_string()));
-        assert_eq!(const_repr(&a), "{'me': ({...},)}");
+        assert_eq!(const_repr(&a).as_deref(), Ok("{'me': ({...},)}"));
         let missing = HLOperation::new(OpKind::GetItem, vec![c(a), cs("x")]);
         assert_eq!(
             missing.constfold().expect_err("no such key").message,
@@ -6458,7 +6442,7 @@ mod tests {
 
         // Containers deeper than the stack raise too. They have no `Drop` that
         // ends, so they are leaked.
-        let deep_tuple = |leaf| (0..100_000).fold(leaf, |item, _| ConstValue::Tuple(vec![item]));
+        let deep_tuple = |leaf| (0..100_000).fold(leaf, |item, _| ConstValue::tuple(vec![item]));
         let deep_dict = |leaf| {
             (0..100_000).fold(leaf, |item, _| {
                 ConstValue::Dict(Arc::new([(ConstValue::Int(1), item)].into_iter().collect()))
@@ -6468,11 +6452,19 @@ mod tests {
             let operands = [deep(ConstValue::Int(1)), deep(ConstValue::Bool(true))];
             let operands = operands.map(|operand| &*Box::leak(Box::new(operand)));
             assert_eq!(const_eq(&operands), Err(recursion.to_string()));
-            assert!(const_repr(operands[0]).contains("..."));
+            assert_eq!(const_repr(operands[0]), Err(recursion.to_string()));
+            // An item that is the same object is not compared, and a lookup
+            // does not read the values.
+            let t = ConstValue::Bool(true);
+            let holder = ConstValue::tuple(vec![operands[0].clone()]);
+            assert_eq!(const_contains(&[&holder, operands[0]]), Ok(Some(t.clone())));
+            let entries = [(ConstValue::Int(1), operands[0].clone())];
+            let holder = ConstValue::Dict(Arc::new(entries.into_iter().collect()));
+            assert_eq!(const_contains(&[&holder, &ConstValue::Int(1)]), Ok(Some(t)));
         }
 
         // Otherwise a comparison ends with its operands.
-        let nested = |leaf| (0..300).fold(leaf, |item, _| ConstValue::Tuple(vec![item]));
+        let nested = |leaf| (0..300).fold(leaf, |item, _| ConstValue::tuple(vec![item]));
         let (int, bool_) = (nested(ConstValue::Int(1)), nested(ConstValue::Bool(true)));
         assert_eq!(
             pyfunc_or_fold(OpKind::Eq, [&int, &bool_]),
@@ -6543,14 +6535,14 @@ mod tests {
                 r#"u'\'"\xe9\uac00\U0001f600'"#,
             ),
             (ConstValue::UniChar(0xd800), r"u'\ud800'"),
-            (ConstValue::Tuple(vec![ConstValue::Int(1)]), "(1,)"),
-            (ConstValue::Tuple(vec![]), "()"),
+            (ConstValue::tuple(vec![ConstValue::Int(1)]), "(1,)"),
+            (ConstValue::tuple(vec![]), "()"),
             (
                 ConstValue::List(Arc::new(vec![ConstValue::Int(1), ConstValue::Int(2)])),
                 "[1, 2]",
             ),
         ] {
-            assert_eq!(const_repr(&value), expected);
+            assert_eq!(const_repr(&value).as_deref(), Ok(expected));
         }
     }
 

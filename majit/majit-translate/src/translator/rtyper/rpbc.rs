@@ -6234,7 +6234,7 @@ pub fn adjust_shape(
             )));
         }
     };
-    let new_shape = ConstValue::Tuple(vec![bumped_cnt, items[1].clone(), items[2].clone()]);
+    let new_shape = ConstValue::tuple(vec![bumped_cnt, items[1].clone(), items[2].clone()]);
     // upstream: `c_shape = Constant(new_shape)` — Void-typed constant
     // (matches the encoding `bookkeeper::call_shape_from_const` reads).
     let c_shape = Hlvalue::Constant(FlowConstant::with_concretetype(

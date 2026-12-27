@@ -7186,9 +7186,9 @@ pub(crate) mod tests {
 
         // Position 1: the shape constant — SomeTuple of
         // (Int(shape_cnt), Tuple(Str(...)), Bool(shape_star)).
-        let shape_const = ConstValue::Tuple(vec![
+        let shape_const = ConstValue::tuple(vec![
             ConstValue::Int(shape_cnt as i64),
-            ConstValue::Tuple(
+            ConstValue::tuple(
                 shape_keys
                     .iter()
                     .map(|k| ConstValue::byte_str(*k))

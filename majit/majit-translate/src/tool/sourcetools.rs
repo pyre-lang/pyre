@@ -273,7 +273,7 @@ impl SourceModule {
                             _ => Err("a default value is not a constant"),
                         })
                         .collect::<Result<_, _>>()?;
-                    stack.push(Value::Const(ConstValue::Tuple(items)));
+                    stack.push(Value::Const(ConstValue::tuple(items)));
                 }
                 Instruction::MakeFunction => match stack.pop() {
                     Some(Value::Code(code)) => stack.push(Value::Function(code, Vec::new())),
@@ -290,7 +290,7 @@ impl SourceModule {
                     let ConstValue::Tuple(defaults) = defaults else {
                         return Err("__defaults__ is not a tuple".to_string());
                     };
-                    let defaults = defaults.into_iter().map(Constant::new).collect();
+                    let defaults = defaults.iter().cloned().map(Constant::new).collect();
                     stack.push(Value::Function(code, defaults));
                 }
                 Instruction::StoreName { .. } => match stack.pop() {

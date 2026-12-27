@@ -372,9 +372,9 @@ fn import_name_name_index(oparg: u32) -> usize {
 }
 
 fn build_call_shape_constant(shape: &CallShape) -> Hlvalue {
-    Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+    Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
         ConstValue::Int(shape.shape_cnt as i64),
-        ConstValue::Tuple(shape.shape_keys.iter().map(ConstValue::byte_str).collect()),
+        ConstValue::tuple(shape.shape_keys.iter().map(ConstValue::byte_str).collect()),
         ConstValue::Bool(shape.shape_star),
     ])))
 }
@@ -1670,7 +1670,7 @@ impl FlowContext {
                 value: ConstValue::Tuple(items),
                 ..
             }) => items
-                .into_iter()
+                .iter()
                 .map(|item| {
                     item.as_text().map(str::to_owned).ok_or_else(|| {
                         FlowContextError::Flowing(FlowingError::new(format!(
@@ -1707,7 +1707,7 @@ impl FlowContext {
                 for element in elements {
                     out.push(Self::host_const_value(element)?);
                 }
-                Ok(ConstValue::Tuple(out))
+                Ok(ConstValue::tuple(out))
             }
             ConstantData::Code { code } => {
                 Ok(ConstValue::Code(Box::new(HostCode::from_code(code))))
@@ -2194,7 +2194,7 @@ impl FlowContext {
         // RuntimeError, so `except StackOverflow:` is handled directly by the
         // simple-class branch above). No substitute is needed.
         if let ConstValue::Tuple(elements) = check_value {
-            for klass in elements {
+            for klass in elements.iter() {
                 let w_klass = Hlvalue::Constant(Constant::new(klass.clone()));
                 if self.exception_match(w_exc_type, &w_klass)? {
                     return Ok(true);
@@ -2491,9 +2491,7 @@ impl FlowContext {
                                 Hlvalue::Constant(Constant {
                                     value: ConstValue::List(items),
                                     ..
-                                }) => Hlvalue::Constant(Constant::new(ConstValue::Tuple(
-                                    items.as_ref().clone(),
-                                ))),
+                                }) => Hlvalue::Constant(Constant::new(ConstValue::tuple(items.as_ref().clone()))),
                                 other => self.record_pure_op("list_to_tuple", vec![other])?,
                             }
                         }
@@ -2610,7 +2608,7 @@ impl FlowContext {
                                 Hlvalue::Variable(_) => unreachable!(),
                             })
                             .collect();
-                        Hlvalue::Constant(Constant::new(ConstValue::Tuple(elements)))
+                        Hlvalue::Constant(Constant::new(ConstValue::tuple(elements)))
                     } else {
                         self.record_pure_op("newtuple", items)?
                     };
@@ -3277,8 +3275,8 @@ impl FlowContext {
                                 Hlvalue::Constant(Constant {
                                     value: ConstValue::Tuple(items),
                                     ..
-                                }) => items.into_iter().map(Constant::new).collect(),
-                                Hlvalue::Constant(Constant {
+                                })
+                                | Hlvalue::Constant(Constant {
                                     value: ConstValue::List(items),
                                     ..
                                 }) => items.iter().cloned().map(Constant::new).collect(),
@@ -3749,7 +3747,7 @@ mod test {
                 .unwrap()
         );
         assert!(
-            !ctx.guessbool(Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![]))))
+            !ctx.guessbool(Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![]))))
                 .unwrap()
         );
     }
@@ -3790,7 +3788,7 @@ mod test {
         assert!(
             ctx.exception_match(
                 &exception_class_value("ValueError"),
-                &Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+                &Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
                     ConstValue::HostObject(HOST_ENV.lookup_builtin("ImportError").unwrap()),
                     ConstValue::HostObject(HOST_ENV.lookup_builtin("ValueError").unwrap()),
                 ]))),
@@ -3892,7 +3890,7 @@ mod test {
         let mut ctx = flow_context("def f():\n    return 1\n");
         let err = ctx
             .unpack_sequence(
-                Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![ConstValue::Int(1)]))),
+                Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![ConstValue::Int(1)]))),
                 2,
             )
             .unwrap_err();
@@ -3950,7 +3948,7 @@ mod test {
         let link = return_links[0].borrow();
         assert_eq!(
             link.args[0],
-            Some(Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![
+            Some(Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![
                 ConstValue::Int(1),
                 ConstValue::Int(2),
             ]))))
@@ -4433,7 +4431,7 @@ mod test {
             .expect("pow(2, 3)");
         assert_eq!(result, iconst(8));
         // `pow(2, *(3,))`: a constant `*args` is expanded.
-        let star = Hlvalue::Constant(Constant::new(ConstValue::Tuple(vec![ConstValue::Int(3)])));
+        let star = Hlvalue::Constant(Constant::new(ConstValue::tuple(vec![ConstValue::Int(3)])));
         let result = ctx
             .call_function(pow, vec![iconst(2)], HashMap::new(), Some(star), None)
             .expect("pow(2, *(3,))");

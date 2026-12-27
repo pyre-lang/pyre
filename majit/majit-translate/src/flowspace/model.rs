@@ -1173,7 +1173,7 @@ fn host_object_own_getattr(pyobj: &HostObject, name: &str) -> Option<ConstValue>
                 if graph_func.defaults.is_empty() {
                     Some(ConstValue::None)
                 } else {
-                    Some(ConstValue::Tuple(
+                    Some(ConstValue::tuple(
                         graph_func
                             .defaults
                             .iter()
@@ -1189,7 +1189,7 @@ fn host_object_own_getattr(pyobj: &HostObject, name: &str) -> Option<ConstValue>
                 if graph_func.closure.is_empty() {
                     Some(ConstValue::None)
                 } else {
-                    Some(ConstValue::Tuple(
+                    Some(ConstValue::tuple(
                         graph_func
                             .closure
                             .iter()
@@ -1486,7 +1486,7 @@ pub(crate) fn const_runtime_getattr(
                 if func.defaults.is_empty() {
                     Ok(Some(ConstValue::None))
                 } else {
-                    Ok(Some(ConstValue::Tuple(
+                    Ok(Some(ConstValue::tuple(
                         func.defaults
                             .iter()
                             .map(|constant| constant.value.clone())
@@ -1498,7 +1498,7 @@ pub(crate) fn const_runtime_getattr(
                 if func.closure.is_empty() {
                     Ok(Some(ConstValue::None))
                 } else {
-                    Ok(Some(ConstValue::Tuple(
+                    Ok(Some(ConstValue::tuple(
                         func.closure
                             .iter()
                             .map(|constant| constant.value.clone())
@@ -3520,8 +3520,9 @@ pub enum ConstValue {
     /// surrogate, so the carrier is `u32`.
     UniChar(u32),
     /// Python tuple constant. Used by `CallSpec.as_list()` to unpack
-    /// `*args` exactly like upstream's `w_stararg.value`.
-    Tuple(Vec<ConstValue>),
+    /// `*args` exactly like upstream's `w_stararg.value`. `Arc` is the
+    /// shared handle for one host tuple object, as in `List`.
+    Tuple(Arc<Vec<ConstValue>>),
     /// Python list constant. Flowspace treats tuple/list starred args
     /// identically at this phase: each element is rewrapped into an
     /// individual `Constant`. `Arc` is the shared handle for one host
@@ -4915,10 +4916,14 @@ impl ConstValue {
     ///
     /// HostObject / Opaque / SpecTag already compare by identity in
     /// `PartialEq`. RInt compares by value there (`Hashable.key`);
-    /// identity is the token minted at construction. A list or a dict is
-    /// the object its handle refers to.
+    /// identity is the token minted at construction. A tuple, a list or a
+    /// dict is the object its handle refers to; empty tuples are
+    /// unique-ified (`W_AbstractTupleObject.is_w`).
     pub fn object_is(&self, other: &Self) -> bool {
         match (self, other) {
+            (ConstValue::Tuple(a), ConstValue::Tuple(b)) => {
+                Arc::ptr_eq(a, b) || (a.is_empty() && b.is_empty())
+            }
             (ConstValue::List(a), ConstValue::List(b)) => Arc::ptr_eq(a, b),
             (ConstValue::Dict(a), ConstValue::Dict(b)) => Arc::ptr_eq(a, b),
             (ConstValue::RInt(_, _, a), ConstValue::RInt(_, _, b)) => a.is_same(*b),
@@ -4991,6 +4996,11 @@ impl ConstValue {
             }),
             _ => None,
         }
+    }
+
+    /// Construct a tuple constant: a new tuple object.
+    pub fn tuple(items: Vec<ConstValue>) -> Self {
+        ConstValue::Tuple(Arc::new(items))
     }
 
     /// Construct a Python 2 byte string (`str`) constant.
@@ -5194,8 +5204,7 @@ impl ConstValue {
     /// iteration matches Python semantics), dict (iteration over keys).
     pub fn iter_items(&self) -> Option<Vec<ConstValue>> {
         match self {
-            ConstValue::Tuple(items) => Some(items.clone()),
-            ConstValue::List(items) => Some(items.as_ref().clone()),
+            ConstValue::Tuple(items) | ConstValue::List(items) => Some(items.as_ref().clone()),
             ConstValue::ByteStr(value) => Some(
                 value
                     .iter()
@@ -7730,10 +7739,10 @@ mod tests {
 
     #[test]
     fn tuple_with_unhashable_item_uses_hashable_identity_fallback() {
-        let a = Constant::new(ConstValue::Tuple(vec![ConstValue::List(Arc::new(vec![
+        let a = Constant::new(ConstValue::tuple(vec![ConstValue::List(Arc::new(vec![
             ConstValue::Int(1),
         ]))]));
-        let b = Constant::new(ConstValue::Tuple(vec![ConstValue::List(Arc::new(vec![
+        let b = Constant::new(ConstValue::tuple(vec![ConstValue::List(Arc::new(vec![
             ConstValue::Int(1),
         ]))]));
         let c = a.clone();
@@ -7775,10 +7784,10 @@ mod tests {
     #[test]
     fn tuple_with_function_item_uses_element_hashable_identity() {
         let globals = Constant::new(ConstValue::Dict(Default::default()));
-        let a = Constant::new(ConstValue::Tuple(vec![ConstValue::Function(Box::new(
+        let a = Constant::new(ConstValue::tuple(vec![ConstValue::Function(Box::new(
             GraphFunc::new("f", globals.clone()),
         ))]));
-        let b = Constant::new(ConstValue::Tuple(vec![ConstValue::Function(Box::new(
+        let b = Constant::new(ConstValue::tuple(vec![ConstValue::Function(Box::new(
             GraphFunc::new("f", globals),
         ))]));
         let c = a.clone();
@@ -8157,7 +8166,7 @@ mod tests {
     #[test]
     fn python_eq_compares_tuple_and_list_items_by_python_eq() {
         // `(True, 1.0) == (1, 1)`; `[u'a'] == ['a']`; lengths must agree.
-        let t = |v: Vec<ConstValue>| ConstValue::Tuple(v);
+        let t = |v: Vec<ConstValue>| ConstValue::tuple(v);
         assert!(
             t(vec![ConstValue::Bool(true), ConstValue::float(1.0)])
                 .python_eq(&t(vec![ConstValue::Int(1), ConstValue::Int(1)]))
@@ -9164,12 +9173,12 @@ mod tests {
         let func = HostObject::new_user_function(graph_func);
 
         let defaults = host_getattr(&func, "__defaults__").expect("function.__defaults__");
-        assert_eq!(defaults, ConstValue::Tuple(vec![ConstValue::Int(7)]));
+        assert_eq!(defaults, ConstValue::tuple(vec![ConstValue::Int(7)]));
 
         let closure = host_getattr(&func, "__closure__").expect("function.__closure__");
         assert_eq!(
             closure,
-            ConstValue::Tuple(vec![ConstValue::byte_str("cell")])
+            ConstValue::tuple(vec![ConstValue::byte_str("cell")])
         );
     }
 

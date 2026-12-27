@@ -8820,9 +8820,9 @@ mod tests {
             ("a", ConstValue::Float(1.0f64.to_bits())),
             (
                 "b",
-                ConstValue::Tuple(vec![ConstValue::byte_str("x"), list]),
+                ConstValue::tuple(vec![ConstValue::byte_str("x"), list]),
             ),
-            ("c", ConstValue::Tuple(vec![ConstValue::UInt(2)])),
+            ("c", ConstValue::tuple(vec![ConstValue::UInt(2)])),
             ("d", ConstValue::ModuleDict(module_dict)),
             ("e", ConstValue::Repr(string_repr)),
         ];

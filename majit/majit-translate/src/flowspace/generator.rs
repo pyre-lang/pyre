@@ -62,7 +62,7 @@ fn get_variable_names_from_hlvalues(
 }
 
 fn tuple_of_strings(items: &[String]) -> ConstValue {
-    ConstValue::Tuple(items.iter().map(ConstValue::byte_str).collect())
+    ConstValue::tuple(items.iter().map(ConstValue::byte_str).collect())
 }
 
 pub fn make_generatoriterator_class(func: &GraphFunc, var_names: &[String]) -> HostObject {
@@ -91,7 +91,7 @@ fn entry_varnames(entry: &HostObject) -> Result<Vec<String>, FlowContextError> {
     match entry.class_get("varnames") {
         Some(ConstValue::Tuple(items)) => {
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
+            for item in items.iter() {
                 let Some(value) = item.as_text().map(str::to_owned) else {
                     return Err(FlowContextError::Flowing(FlowingError::new(
                         "generator Entry.varnames must be a tuple of strings",
