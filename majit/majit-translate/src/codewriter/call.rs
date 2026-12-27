@@ -48517,7 +48517,7 @@ mod tests {
     /// adaptation for generic *trait* receivers with no RPython
     /// counterpart — would bind every closure invocation to whichever
     /// unrelated graph happens to be the only registered `call`. Observed
-    /// in pyre: `longobject::jit_bigint_is_zero`'s `($body)(value)` bound
+    /// in pyre: `majit_rlib::rbigint::jit_bigint_is_zero`'s `($body)(value)` bound
     /// to `<default methods of OpcodeStepExecutor>::call`, grafting the
     /// whole opcode dispatcher onto a function that only reads a bigint.
     ///

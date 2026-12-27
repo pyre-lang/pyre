@@ -150,8 +150,8 @@ fn rlim_w(obj: pyre_object::PyObjectRef) -> Result<libc::rlim_t, pyre_interprete
             Some(pyre_object::intobject::w_int_get_value(w))
         } else if pyre_object::pyobject::is_long(w) {
             let big = pyre_object::w_long_get_value(w);
-            if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-                Some(pyre_object::longobject::jit_bigint_to_i64_value(big))
+            if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+                Some(majit_rlib::rbigint::jit_bigint_to_i64_value(big))
             } else {
                 None
             }

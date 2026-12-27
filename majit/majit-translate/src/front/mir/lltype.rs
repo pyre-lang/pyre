@@ -25581,7 +25581,7 @@ pub(in crate::front::mir) fn render_adt_payload_type_args(
 /// `#[elidable_cannot_raise]` helper that does:
 ///
 /// ```text
-/// getcalldescr: pyre_object::longobject::jit_bigint_is_zero is marked
+/// getcalldescr: majit_rlib::rbigint::jit_bigint_is_zero is marked
 /// elidable but got extraeffect=RandomEffects
 /// ```
 ///

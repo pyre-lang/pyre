@@ -7,7 +7,7 @@
 //! returning `*mut RBigInt`, exactly like the arithmetic residuals in
 //! [`crate::front::bigint_binop`].
 
-const RESIDUAL_MODULE: [&str; 2] = [crate::runtime_names::crates::OBJECT, "longobject"];
+const RESIDUAL_MODULE: [&str; 2] = ["majit_rlib", "rbigint"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScalarResult {
@@ -86,14 +86,10 @@ pub(crate) fn clone_residual_for_method(leaf: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(
-        [
-            crate::runtime_names::crates::OBJECT,
-            "longobject",
-            "jit_bigint_clone",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        ["majit_rlib", "rbigint", "jit_bigint_clone"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
 }
 
@@ -202,15 +198,10 @@ pub(crate) fn int_binop_residual_for_method(leaf: &str) -> Option<Vec<String>> {
         _ => return None,
     };
     Some(
-        [
-            crate::runtime_names::crates::INTERPRETER,
-            "objspace",
-            "descroperation",
-            residual,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        ["majit_rlib", "rbigint", residual]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
 }
 
@@ -308,15 +299,10 @@ pub(crate) fn int_comparison_residual_for_method(leaf: &str) -> Option<Vec<Strin
         _ => return None,
     };
     Some(
-        [
-            crate::runtime_names::crates::INTERPRETER,
-            "objspace",
-            "descroperation",
-            residual,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        ["majit_rlib", "rbigint", residual]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
 }
 
@@ -344,15 +330,10 @@ pub(crate) fn bigint_add_residual_path(segments: &[String]) -> Option<Vec<String
         return None;
     }
     Some(
-        [
-            crate::runtime_names::crates::INTERPRETER,
-            "objspace",
-            "descroperation",
-            residual,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        ["majit_rlib", "rbigint", residual]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
 }
 
@@ -377,15 +358,10 @@ pub(crate) fn bigint_int_payload_residual_path(segments: &[String]) -> Option<Ve
         return None;
     }
     Some(
-        [
-            crate::runtime_names::crates::INTERPRETER,
-            "objspace",
-            "descroperation",
-            residual,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        ["majit_rlib", "rbigint", residual]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
 }
 
@@ -511,15 +487,10 @@ pub(crate) fn ovf2long_residual_path(segments: &[String]) -> Option<Vec<String>>
         return None;
     }
     Some(
-        [
-            crate::runtime_names::crates::INTERPRETER,
-            "objspace",
-            "descroperation",
-            residual,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
+        ["majit_rlib", "rbigint", residual]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
     )
 }
 
@@ -569,7 +540,7 @@ pub(crate) fn unop_wrapper_residual_path(segments: &[String]) -> Option<Vec<Stri
         return None;
     }
     Some(
-        ["pyre_interpreter", "objspace", "descroperation", residual]
+        ["majit_rlib", "rbigint", residual]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -599,9 +570,8 @@ pub(crate) fn divrem_lhs_remainder_residual_path(segments: &[String]) -> Option<
     }
     Some(
         [
-            crate::runtime_names::crates::INTERPRETER,
-            "objspace",
-            "descroperation",
+            "majit_rlib",
+            "rbigint",
             "jit_bigint_divrem_returns_lhs_remainder",
         ]
         .into_iter()
@@ -624,9 +594,8 @@ mod tests {
                 "bigint_divrem_returns_lhs_remainder",
             ])),
             Some(segs(&[
-                crate::runtime_names::crates::INTERPRETER,
-                "objspace",
-                "descroperation",
+                "majit_rlib",
+                "rbigint",
                 "jit_bigint_divrem_returns_lhs_remainder",
             ])),
         );
@@ -668,12 +637,7 @@ mod tests {
                     "descroperation",
                     wrapper,
                 ])),
-                Some(segs(&[
-                    "pyre_interpreter",
-                    "objspace",
-                    "descroperation",
-                    residual,
-                ])),
+                Some(segs(&["majit_rlib", "rbigint", residual,])),
             );
         }
         // The owner is load-bearing: a same-named function anywhere else is
@@ -697,35 +661,19 @@ mod tests {
     fn maps_signed_and_unsigned_word_constructors() {
         assert_eq!(
             constructor_residual_path(&segs(&["rbigint", "RBigInt", "fromint"]), false),
-            Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
-                "jit_bigint_from_i64"
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_from_i64"]))
         );
         assert_eq!(
             constructor_residual_path(&segs(&["rbigint", "RBigInt", "from"]), true),
-            Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
-                "jit_bigint_from_u64"
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_from_u64"]))
         );
         assert_eq!(
             constructor_residual_path(&segs(&["rbigint", "RBigInt", "fromrarith_int"]), false),
-            Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
-                "jit_bigint_from_i64"
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_from_i64"]))
         );
         assert_eq!(
             constructor_residual_path(&segs(&["rbigint", "RBigInt", "fromrarith_uint"]), true),
-            Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
-                "jit_bigint_from_u64"
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_from_u64"]))
         );
     }
 
@@ -734,8 +682,8 @@ mod tests {
         assert_eq!(
             fromfloat_finite_residual_path(&segs(&["rbigint", "RBigInt", "_fromfloat_finite"])),
             Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
+                "majit_rlib",
+                "rbigint",
                 "jit_bigint_fromfloat_finite"
             ]))
         );
@@ -766,11 +714,7 @@ mod tests {
         // atom was not classified as unsigned.
         assert_eq!(
             constructor_residual_path(&segs(&["rbigint", "RBigInt", "fromrarith_uint"]), false),
-            Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
-                "jit_bigint_from_u64"
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_from_u64"]))
         );
     }
 
@@ -778,11 +722,7 @@ mod tests {
     fn maps_only_the_exact_clone_method() {
         assert_eq!(
             clone_residual_for_method("clone"),
-            Some(segs(&[
-                crate::runtime_names::crates::OBJECT,
-                "longobject",
-                "jit_bigint_clone"
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_clone"]))
         );
         assert!(clone_residual_for_method("clone_from").is_none());
     }
@@ -827,22 +767,14 @@ mod tests {
         assert_eq!(
             scalar_residual_for_method("get_sign"),
             Some((
-                segs(&[
-                    crate::runtime_names::crates::OBJECT,
-                    "longobject",
-                    "jit_bigint_sign_i64"
-                ]),
+                segs(&["majit_rlib", "rbigint", "jit_bigint_sign_i64"]),
                 ScalarResult::Int
             ))
         );
         assert_eq!(
             scalar_residual_for_method("is_zero"),
             Some((
-                segs(&[
-                    crate::runtime_names::crates::OBJECT,
-                    "longobject",
-                    "jit_bigint_is_zero"
-                ]),
+                segs(&["majit_rlib", "rbigint", "jit_bigint_is_zero"]),
                 ScalarResult::Bool
             ))
         );
@@ -866,12 +798,7 @@ mod tests {
         ] {
             assert_eq!(
                 int_binop_residual_for_method(method),
-                Some(segs(&[
-                    crate::runtime_names::crates::INTERPRETER,
-                    "objspace",
-                    "descroperation",
-                    residual,
-                ]))
+                Some(segs(&["majit_rlib", "rbigint", residual,]))
             );
         }
         assert!(int_binop_residual_for_method("add").is_none());
@@ -890,12 +817,7 @@ mod tests {
         ] {
             assert_eq!(
                 int_comparison_residual_for_method(method),
-                Some(segs(&[
-                    crate::runtime_names::crates::INTERPRETER,
-                    "objspace",
-                    "descroperation",
-                    residual,
-                ]))
+                Some(segs(&["majit_rlib", "rbigint", residual,]))
             );
         }
         assert!(int_comparison_residual_for_method("lt").is_none());
@@ -911,12 +833,7 @@ mod tests {
                 "descroperation",
                 "bigint_add",
             ])),
-            Some(segs(&[
-                crate::runtime_names::crates::INTERPRETER,
-                "objspace",
-                "descroperation",
-                "jit_bigint_add",
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_add",]))
         );
         assert!(
             bigint_add_residual_path(&segs(&["majit_rlib", "rbigint", "RBigInt", "add"])).is_none()
@@ -928,12 +845,7 @@ mod tests {
                 "descroperation",
                 "bigint_sub",
             ])),
-            Some(segs(&[
-                crate::runtime_names::crates::INTERPRETER,
-                "objspace",
-                "descroperation",
-                "jit_bigint_sub",
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_sub",]))
         );
         assert_eq!(
             bigint_add_residual_path(&segs(&[
@@ -942,12 +854,7 @@ mod tests {
                 "descroperation",
                 "bigint_mul",
             ])),
-            Some(segs(&[
-                crate::runtime_names::crates::INTERPRETER,
-                "objspace",
-                "descroperation",
-                "jit_bigint_mul",
-            ]))
+            Some(segs(&["majit_rlib", "rbigint", "jit_bigint_mul",]))
         );
         assert!(
             bigint_add_residual_path(&segs(&[
@@ -1038,12 +945,7 @@ mod tests {
                     "descroperation",
                     source,
                 ])),
-                Some(segs(&[
-                    crate::runtime_names::crates::INTERPRETER,
-                    "objspace",
-                    "descroperation",
-                    residual,
-                ]))
+                Some(segs(&["majit_rlib", "rbigint", residual,]))
             );
         }
         assert!(
@@ -1185,12 +1087,7 @@ mod tests {
                     "descroperation",
                     source,
                 ])),
-                Some(segs(&[
-                    crate::runtime_names::crates::INTERPRETER,
-                    "objspace",
-                    "descroperation",
-                    residual,
-                ]))
+                Some(segs(&["majit_rlib", "rbigint", residual,]))
             );
         }
         // The owner is load-bearing, as it is for the unary wrappers.

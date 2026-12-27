@@ -8,7 +8,7 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC,
+    INTERPRETER_LLBC, MODULE_LLBC, RLIB_LLBC,
     build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc, lower_named,
     rbigint_llbcs,
 };
@@ -923,12 +923,12 @@ fn rbigint_impl_methods_preserve_upstream_elidable_markers() {
         "missing upstream @jit.dont_look_inside marker for rbigint::_AsDouble: {hints:?}"
     );
     for (path, effect) in [
-        ("longobject::jit_bigint_from_i64", "elidable_or_memerror"),
+        ("rbigint::jit_bigint_from_i64", "elidable_or_memerror"),
         (
-            "longobject::jit_bigint_fromfloat_finite",
+            "rbigint::jit_bigint_fromfloat_finite",
             "elidable_or_memerror",
         ),
-        ("longobject::jit_bigint_eq", "elidable_cannot_raise"),
+        ("rbigint::jit_bigint_eq", "elidable_cannot_raise"),
     ] {
         let values = hints
             .get(path)
@@ -1528,7 +1528,7 @@ fn check_rbigint_inherent_constructors_keep_their_owner_and_graph(program: &Sema
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
                 } if segments
-                    == &["pyre_object", "longobject", "jit_bigint_lt"]
+                    == &["majit_rlib", "rbigint", "jit_bigint_lt"]
             )),
         "the local Method-form `other.lt(self)` must become a scalar residual"
     );
@@ -1553,7 +1553,7 @@ fn check_rbigint_inherent_constructors_keep_their_owner_and_graph(program: &Sema
                     target: CallTarget::FunctionPath { segments, .. },
                     ..
                 } if segments
-                    == &["pyre_object", "longobject", "jit_bigint_sign_i64"]
+                    == &["majit_rlib", "rbigint", "jit_bigint_sign_i64"]
             )),
         "the local Method-form `get_sign()` must become a scalar residual"
     );
@@ -1678,16 +1678,16 @@ fn asserted_graph_names() -> Vec<&'static str> {
 #[test]
 fn dependent_crate_rbigint_identity_retargets_opaque_llbc_declaration() {
     let interpreter = load_llbc(INTERPRETER_LLBC);
-    let llbcs: Vec<&Llbc> = vec![interpreter, load_llbc(MODULE_LLBC)];
+    let llbcs: Vec<&Llbc> = vec![load_llbc(RLIB_LLBC), interpreter, load_llbc(MODULE_LLBC)];
     let hints = harvest_hints_from_llbcs(&llbcs);
     for path in [
-        "objspace::descroperation::jit_bigint_add",
-        "objspace::descroperation::jit_bigint_int_add",
-        "objspace::descroperation::jit_bigint_int_sub",
-        "objspace::descroperation::jit_bigint_int_mul",
-        "objspace::descroperation::jit_bigint_int_and",
-        "objspace::descroperation::jit_bigint_int_or",
-        "objspace::descroperation::jit_bigint_int_xor",
+        "rbigint::jit_bigint_add",
+        "rbigint::jit_bigint_int_add",
+        "rbigint::jit_bigint_int_sub",
+        "rbigint::jit_bigint_int_mul",
+        "rbigint::jit_bigint_int_and",
+        "rbigint::jit_bigint_int_or",
+        "rbigint::jit_bigint_int_xor",
         "objspace::descroperation::jit_bigint_shl",
         "objspace::descroperation::jit_bigint_pow_nomod",
         "objspace::descroperation::jit_bigint_lshift_int_int_result",
@@ -1730,13 +1730,13 @@ fn dependent_crate_rbigint_identity_retargets_opaque_llbc_declaration() {
     // returns a bool.  These wrappers are elidable and cannot raise, not the
     // allocation-only arithmetic contract above.
     for path in [
-        "objspace::descroperation::jit_bigint_int_eq",
-        "objspace::descroperation::jit_bigint_int_ne",
-        "objspace::descroperation::jit_bigint_int_lt",
-        "objspace::descroperation::jit_bigint_int_le",
-        "objspace::descroperation::jit_bigint_int_gt",
-        "objspace::descroperation::jit_bigint_int_ge",
-        "objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder",
+        "rbigint::jit_bigint_int_eq",
+        "rbigint::jit_bigint_int_ne",
+        "rbigint::jit_bigint_int_lt",
+        "rbigint::jit_bigint_int_le",
+        "rbigint::jit_bigint_int_gt",
+        "rbigint::jit_bigint_int_ge",
+        "rbigint::jit_bigint_divrem_returns_lhs_remainder",
     ] {
         let values = hints
             .get(path)
@@ -1807,15 +1807,7 @@ fn dependent_crate_rbigint_identity_retargets_opaque_llbc_declaration() {
         .collect();
     let residuals = calls
         .iter()
-        .filter(|segments| {
-            segments.as_slice()
-                == [
-                    "pyre_interpreter",
-                    "objspace",
-                    "descroperation",
-                    "jit_bigint_and",
-                ]
-        })
+        .filter(|segments| segments.as_slice() == ["majit_rlib", "rbigint", "jit_bigint_and"])
         .count();
     assert_eq!(
         residuals, 1,
@@ -2006,13 +1998,9 @@ fn dependent_crate_rbigint_identity_retargets_opaque_llbc_declaration() {
         })
         .collect();
     assert!(
-        add_calls.iter().any(|segments| segments
-            == &[
-                "pyre_interpreter",
-                "objspace",
-                "descroperation",
-                "jit_bigint_add",
-            ]),
+        add_calls
+            .iter()
+            .any(|segments| segments == &["majit_rlib", "rbigint", "jit_bigint_add",]),
         "long_add must retarget bigint_add to the elidable pointer ABI: {add_calls:?}"
     );
     assert!(
@@ -2279,18 +2267,13 @@ fn check_rbigint_add_residual_calls_the_rbigint_add_body_once(program: &Semantic
     let wrapper = program
         .functions
         .iter()
-        .find(|function| function.name == "jit_bigint_add" && function.module_path == "longobject")
-        .expect("longobject::jit_bigint_add graph");
+        .find(|function| function.name == "jit_bigint_add" && function.module_path == "rbigint")
+        .expect("majit_rlib::rbigint::jit_bigint_add graph");
     // `rbigint.add` is `@jit.elidable`: the front retargets the inherent
     // call on two exact `RBigInt` operands to its pointer-ABI residual
     // (`bigint_binop_residual_for_method`), so the wrapper enters the
     // residual once and never the Rust by-value `impl Add` shim.
-    let add_residual = [
-        "pyre_interpreter",
-        "objspace",
-        "descroperation",
-        "jit_bigint_add",
-    ];
+    let add_residual = ["majit_rlib", "rbigint", "jit_bigint_add"];
     let mut add_residual_calls = 0;
     let mut calls = Vec::new();
     for block in &wrapper.graph().blocks {
@@ -2344,8 +2327,8 @@ fn check_rbigint_add_residual_calls_the_rbigint_add_body_once(program: &Semantic
                     ..
                 } if segments
                     == &[
-                        "pyre_object",
-                        "longobject",
+                        "majit_rlib",
+                        "rbigint",
                         "jit_bigint_from_i64",
                     ]
             )

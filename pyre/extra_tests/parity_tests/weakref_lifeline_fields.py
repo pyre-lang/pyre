@@ -217,3 +217,62 @@ expect_type_error(lambda: {})
 expect_type_error(lambda: ())
 
 print("OK")
+
+
+# A proxy's own fields are not attributes, and `object`'s setattr / delattr act
+# on the proxy itself, never on its referent.
+class Target:
+    def __call__(self):
+        return 1
+
+
+class Plain:
+    pass
+
+
+def own_attribute(function, *args):
+    try:
+        function(*args)
+    except AttributeError as error:
+        return str(error)
+    return "no error"
+
+
+for referent in (Plain(), Target()):
+    proxy = weakref.proxy(referent)
+    for name in ("x", "w_obj_weak"):
+        print(own_attribute(object.__setattr__, proxy, name, 1))
+        print(own_attribute(object.__delattr__, proxy, name))
+        print(own_attribute(object.__getattribute__, proxy, name))
+    print(vars(referent))
+    proxy.y = 2
+    print(referent.y, vars(referent))
+    del proxy.y
+    print(vars(referent))
+    setattr(proxy, "\udc80", 3)
+    print(len(vars(referent)))
+    delattr(proxy, "\udc80")
+    print(len(vars(referent)))
+
+
+class GenericSetattr:
+    __slots__ = ()
+
+
+class OwnSetattr:
+    __slots__ = ()
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+
+
+class OwnDelattr:
+    __slots__ = ()
+
+    def __delattr__(self, name):
+        object.__delattr__(self, name)
+
+
+for cls in (GenericSetattr, OwnSetattr, OwnDelattr):
+    print(own_attribute(setattr, cls(), "x", 1))
+    print(own_attribute(delattr, cls(), "x"))

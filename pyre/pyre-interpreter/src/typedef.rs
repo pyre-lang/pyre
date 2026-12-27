@@ -26574,8 +26574,8 @@ fn float_descr_as_integer_ratio(args: &[PyObjectRef]) -> Result<PyObjectRef, cra
     // Boxing `numer` collects.
     let denom = RBigIntGcRoot::new(denom);
     let to_pyint = |b: BigInt| {
-        if pyre_object::jit_bigint_to_i64_fits(&b) != 0 {
-            pyre_object::w_int_new(pyre_object::jit_bigint_to_i64_value(&b))
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(&b) != 0 {
+            pyre_object::w_int_new(majit_rlib::rbigint::jit_bigint_to_i64_value(&b))
         } else {
             pyre_object::w_long_new(b)
         }
@@ -26681,9 +26681,9 @@ pub fn float_to_pyint(v: f64, mode: FloatToIntMode) -> Result<PyObjectRef, crate
     }
     use num_traits::FromPrimitive;
     let big = BigInt::from_f64(reduced).expect("finite already checked");
-    if pyre_object::jit_bigint_to_i64_fits(&big) != 0 {
+    if majit_rlib::rbigint::jit_bigint_to_i64_fits(&big) != 0 {
         Ok(pyre_object::w_int_new(
-            pyre_object::jit_bigint_to_i64_value(&big),
+            majit_rlib::rbigint::jit_bigint_to_i64_value(&big),
         ))
     } else {
         Ok(pyre_object::w_long_new(big))

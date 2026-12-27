@@ -4867,7 +4867,7 @@ fn iter_setstate_index(state: PyObjectRef) -> Result<i64, PyError> {
     }
     if unsafe { pyre_object::is_long(state) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(state) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) == 0 {
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) == 0 {
             return Err(PyError::overflow_error(
                 "Python int too large to convert to C ssize_t",
             ));
@@ -11786,8 +11786,8 @@ pub fn int_w_allow_conversion(obj: PyObjectRef, allow_conversion: bool) -> Resul
     // OverflowError if the bigint does not fit in a machine word. Fast path.
     if unsafe { pyre_object::pyobject::is_long(obj) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(obj) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-            return Ok(pyre_object::longobject::jit_bigint_to_i64_value(big));
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+            return Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big));
         }
         return Err(PyError::overflow_error("int too large to convert to int"));
     }
@@ -11807,8 +11807,8 @@ pub fn int_w_allow_conversion(obj: PyObjectRef, allow_conversion: bool) -> Resul
     }
     if unsafe { pyre_object::pyobject::is_long(w_obj) } {
         let big = unsafe { pyre_object::longobject::w_long_get_value(w_obj) };
-        if pyre_object::longobject::jit_bigint_to_i64_fits(big) != 0 {
-            return Ok(pyre_object::longobject::jit_bigint_to_i64_value(big));
+        if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) != 0 {
+            return Ok(majit_rlib::rbigint::jit_bigint_to_i64_value(big));
         }
         return Err(PyError::overflow_error("int too large to convert to int"));
     }
@@ -11857,8 +11857,8 @@ pub fn uint_w(obj: PyObjectRef) -> Result<u64, PyError> {
                 "cannot convert negative integer to unsigned int",
             ));
         }
-        if pyre_object::longobject::jit_bigint_to_u64_fits(big) != 0 {
-            return Ok(pyre_object::longobject::jit_bigint_to_u64_value(big));
+        if majit_rlib::rbigint::jit_bigint_to_u64_fits(big) != 0 {
+            return Ok(majit_rlib::rbigint::jit_bigint_to_u64_value(big));
         }
         return Err(PyError::overflow_error(
             "int too large to convert to unsigned int",
@@ -20097,7 +20097,7 @@ pub fn float_w(mut obj: PyObjectRef) -> Result<f64, PyError> {
                 // longobject.py `tofloat` — `rbigint.tofloat()` raises
                 // OverflowError "int too large to convert to float" when the
                 // value does not fit a C double.
-                let f = pyre_object::longobject::jit_bigint_to_f64_or_inf(
+                let f = majit_rlib::rbigint::jit_bigint_to_f64_or_inf(
                     pyre_object::longobject::w_long_get_value(obj),
                 );
                 if !f.is_finite() {
@@ -20218,10 +20218,10 @@ pub fn index_c_int_w(obj: PyObjectRef) -> Result<i32, PyError> {
     let value = unsafe {
         if pyre_object::is_long(w_index) {
             let big = pyre_object::w_long_get_value(w_index);
-            if pyre_object::longobject::jit_bigint_to_i64_fits(big) == 0 {
+            if majit_rlib::rbigint::jit_bigint_to_i64_fits(big) == 0 {
                 return Err(too_large());
             }
-            pyre_object::longobject::jit_bigint_to_i64_value(big)
+            majit_rlib::rbigint::jit_bigint_to_i64_value(big)
         } else {
             int_w(w_index)?
         }

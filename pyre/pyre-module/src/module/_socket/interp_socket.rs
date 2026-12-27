@@ -1986,7 +1986,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                         Some(index) => index < 0,
                         // Only a long fails to fit a machine word.
                         None => unsafe {
-                            pyre_object::longobject::jit_bigint_sign_i64(
+                            majit_rlib::rbigint::jit_bigint_sign_i64(
                                 pyre_object::longobject::w_long_get_value(w_index),
                             ) < 0
                         },

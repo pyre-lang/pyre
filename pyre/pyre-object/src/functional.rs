@@ -1303,8 +1303,8 @@ pub unsafe fn range_obj_to_bigint(obj: PyObjectRef) -> BigInt {
 /// Wrap a `BigInt` as a machine int when it fits, otherwise a long.
 pub fn range_bigint_to_obj(value: BigInt) -> PyObjectRef {
     let value = RBigIntGcRoot::new(value);
-    if crate::longobject::jit_bigint_to_i64_fits(&value) != 0 {
-        crate::intobject::w_int_new(crate::longobject::jit_bigint_to_i64_value(&value))
+    if majit_rlib::rbigint::jit_bigint_to_i64_fits(&value) != 0 {
+        crate::intobject::w_int_new(majit_rlib::rbigint::jit_bigint_to_i64_value(&value))
     } else {
         crate::longobject::w_long_new(value.translated_alias())
     }
@@ -1324,8 +1324,8 @@ pub unsafe fn range_obj_as_i64(obj: PyObjectRef) -> Option<i64> {
             Some(crate::intobject::w_int_get_value(obj))
         } else {
             let value = crate::longobject::w_long_get_value(obj);
-            if crate::longobject::jit_bigint_to_i64_fits(value) != 0 {
-                Some(crate::longobject::jit_bigint_to_i64_value(value))
+            if majit_rlib::rbigint::jit_bigint_to_i64_fits(value) != 0 {
+                Some(majit_rlib::rbigint::jit_bigint_to_i64_value(value))
             } else {
                 None
             }
