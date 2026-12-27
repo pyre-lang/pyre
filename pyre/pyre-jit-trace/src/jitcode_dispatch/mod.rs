@@ -12209,6 +12209,9 @@ unsafe fn resolve_type_call_builtin_new(
         return None;
     }
     let tp_new = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(callable, "__new__") }?;
+    if unsafe { pyre_interpreter::call::which_new_to_call_reads_cell(callable, tp_new) } {
+        return None;
+    }
     // `typeobject.py descr_call`: `hack_which_new_to_call`.
     let tp_new = unsafe { pyre_interpreter::call::which_new_to_call(callable, tp_new) };
     let obj_new = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_object, "__new__") };

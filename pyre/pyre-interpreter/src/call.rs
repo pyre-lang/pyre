@@ -5789,11 +5789,38 @@ pub unsafe fn which_new_to_call(w_type: PyObjectRef, w_newdescr: PyObjectRef) ->
     {
         return w_newdescr;
     }
-    let version_tag = unsafe { crate::baseobjspace::w_type_version_tag(w_type) };
-    if version_tag == 0 {
-        return find_which_tp_new_to_call(w_type, w_newdescr);
+    find_which_tp_new_to_call(w_type, w_newdescr)
+}
+
+/// Whether [`which_new_to_call`] may have read a `MutableCell` of a best base.
+/// `write_cell` replaces the payload without a new version tag, so the answer
+/// must not be baked under the tag of `w_type`.
+///
+/// # Safety
+/// Same as [`which_new_to_call`].
+pub unsafe fn which_new_to_call_reads_cell(w_type: PyObjectRef, w_newdescr: PyObjectRef) -> bool {
+    let w_newtype = tp_new_wrapper_type(w_newdescr);
+    if w_newtype.is_null() || inherits_by_best_base(w_type, w_newtype) {
+        return false;
     }
-    pure_find_which_tp_new_to_call(w_type, w_newdescr, version_tag)
+    let roots = pyre_object::gc_roots::push_roots();
+    let cur_slot = roots.pin_roots(&[w_type]);
+    loop {
+        let w_bestbase = unsafe { pyre_object::w_type_get_best_base(roots.get(cur_slot)) };
+        if w_bestbase.is_null() {
+            return false;
+        }
+        roots.set(cur_slot, w_bestbase);
+        let cell = unsafe {
+            crate::baseobjspace::type_attr_object_cell(
+                roots.get(cur_slot),
+                rustpython_wtf8::Wtf8::new("__new__"),
+            )
+        };
+        if !cell.is_null() {
+            return true;
+        }
+    }
 }
 
 /// The type a builtin `__new__` belongs to (`is_tp_new_wrapper`), or null for
@@ -5839,23 +5866,11 @@ pub(crate) fn static_new_base(w_type: PyObjectRef) -> PyObjectRef {
     roots.get(static_slot)
 }
 
-/// [`find_which_tp_new_to_call`] for a `w_type` with a version tag. Changes of
-/// `__new__` or `__bases__` anywhere on the MRO change the tag.
-#[inline(never)]
-#[majit_macros::elidable]
-fn pure_find_which_tp_new_to_call(
-    w_type: PyObjectRef,
-    w_newdescr: PyObjectRef,
-    _version_tag: u64,
-) -> PyObjectRef {
-    find_which_tp_new_to_call(w_type, w_newdescr)
-}
-
 /// Whether `w_base` is on the `__base__` chain of `w_type`.
 fn inherits_by_best_base(w_type: PyObjectRef, w_base: PyObjectRef) -> bool {
     let roots = pyre_object::gc_roots::push_roots();
-    let base_slot = roots.pin_roots(&[w_base]);
-    let mut cur = w_type;
+    let base_slot = roots.pin_roots(&[w_base, w_type]);
+    let mut cur = roots.get(base_slot + 1);
     while !cur.is_null() {
         if std::ptr::eq(cur, roots.get(base_slot)) {
             return true;
@@ -5884,7 +5899,7 @@ fn find_which_tp_new_to_call(w_type: PyObjectRef, w_newdescr: PyObjectRef) -> Py
             break;
         }
         roots.set(type_slot, w_bestbase);
-        let found = unsafe { crate::baseobjspace::lookup_in_type(w_bestbase, "__new__") };
+        let found = unsafe { crate::baseobjspace::lookup_in_type(roots.get(type_slot), "__new__") };
         let Some(w_new) = found else { break };
         let w_newtype = tp_new_wrapper_type(w_new);
         // Do not follow if the best base only has `object.__new__`.
