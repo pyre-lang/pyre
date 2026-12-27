@@ -283,6 +283,12 @@ fn collect_pending(graph: &FunctionGraph, entrymap: &EntryMap) -> Vec<(BlockId, 
     pending
 }
 
+/// Whether every block reads only variables it creates, so that
+/// [`ssa_to_ssi`] has nothing to thread.
+pub(crate) fn is_ssi(graph: &FunctionGraph) -> bool {
+    collect_pending(graph, &build_entrymap(graph)).is_empty()
+}
+
 /// RPython `SSA_to_SSI(graph)` (`ssa.py`) against the codewriter
 /// model graph.  Threads every used-but-not-created variable up its
 /// incoming links until it reaches a block that already defines a value

@@ -3275,6 +3275,18 @@ impl InstanceRepr {
         _classcallhop: Option<&crate::translator::rtyper::rtyper::HighLevelOp>,
         nonmovable: bool,
     ) -> Result<Hlvalue, TyperError> {
+        self.new_instance_of_flavor(llops, self.gcflavor, nonmovable)
+    }
+
+    /// [`Self::new_instance`] with the flavor of the allocation. A Rust
+    /// allocation site names its flavor (`Box::new`, `lltype::malloc_raw`);
+    /// upstream reads it off the class (`self.gcflavor`).
+    fn new_instance_of_flavor(
+        self: &Arc<Self>,
+        llops: &mut LowLevelOpList,
+        flavor: Flavor,
+        nonmovable: bool,
+    ) -> Result<Hlvalue, TyperError> {
         if self.is_enum_base() {
             let name = self.classname();
             return Err(TyperError::message(format!(
@@ -3297,12 +3309,12 @@ impl InstanceRepr {
             ConstValue::LowLevelType(Box::new(object_lltype.clone())),
             LowLevelType::Void,
         );
-        // `InstanceRepr.new_instance`: `flags = {'flavor': self.gcflavor}`;
+        // `InstanceRepr.new_instance`: `flags = {'flavor': flavor}`;
         // `flags['nonmovable'] = True` when `nonmovable`; then
         // `cflags = inputconst(Void, flags)`.
         let mut flags = IndexMap::from([(
             ConstValue::byte_str("flavor"),
-            ConstValue::byte_str(self.gcflavor.llflavor()),
+            ConstValue::byte_str(flavor.llflavor()),
         )]);
         if nonmovable {
             flags.insert(ConstValue::byte_str("nonmovable"), ConstValue::Bool(true));
@@ -4744,13 +4756,22 @@ impl RecordRepr {
         llops: &mut LowLevelOpList,
         nonmovable: bool,
     ) -> Result<Hlvalue, TyperError> {
+        self.new_instance_of_flavor(llops, self.gcflavor, nonmovable)
+    }
+
+    fn new_instance_of_flavor(
+        &self,
+        llops: &mut LowLevelOpList,
+        flavor: Flavor,
+        nonmovable: bool,
+    ) -> Result<Hlvalue, TyperError> {
         let ctype = Hlvalue::Constant(Constant::with_concretetype(
             ConstValue::LowLevelType(Box::new(self.object_type.become_container())),
             LowLevelType::Void,
         ));
         let mut flags = IndexMap::from([(
             ConstValue::byte_str("flavor"),
-            ConstValue::byte_str(self.gcflavor.llflavor()),
+            ConstValue::byte_str(flavor.llflavor()),
         )]);
         if nonmovable {
             flags.insert(ConstValue::byte_str("nonmovable"), ConstValue::Bool(true));
@@ -6857,16 +6878,20 @@ pub fn rtype_new_instance(
 
 /// `malloc` of the class of `vvalue`, then a copy of each of its fields.
 /// `vvalue` is a constructed struct value; upstream allocates first and
-/// `__init__` stores the fields.
-pub fn rtype_new_instance_of_value(
+/// `__init__` stores the fields. `flavor` is the one the allocation site
+/// names; `None` takes the flavor of the class.
+pub(crate) fn rtype_new_instance_of_value(
     rtyper: &Rc<RPythonTyper>,
     classdef: &Rc<RefCell<ClassDef>>,
     vvalue: Hlvalue,
     llops: &mut LowLevelOpList,
+    flavor: Option<Flavor>,
     nonmovable: bool,
 ) -> Result<Hlvalue, TyperError> {
-    let vptr = rtype_new_instance(rtyper, Some(classdef), llops, None, nonmovable)?;
     if let Some(record) = getrecordrepr(rtyper, classdef)? {
+        Repr::setup(record.as_ref())?;
+        let vptr =
+            record.new_instance_of_flavor(llops, flavor.unwrap_or(record.gcflavor), nonmovable)?;
         let names: Vec<String> = record
             .fields
             .borrow()
@@ -6881,6 +6906,12 @@ pub fn rtype_new_instance_of_value(
         return Ok(vptr);
     }
     let r_instance = getinstancerepr(rtyper, Some(classdef), Flavor::Gc)?;
+    Repr::setup(r_instance.as_ref())?;
+    let vptr = r_instance.new_instance_of_flavor(
+        llops,
+        flavor.unwrap_or(r_instance.gcflavor),
+        nonmovable,
+    )?;
     let mut names: Vec<String> = r_instance
         .allinstancefields()
         .iter()

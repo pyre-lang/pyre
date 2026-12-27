@@ -4681,7 +4681,7 @@ impl<'a> Transformer<'a> {
         // `transform_dead_code`; this sweep still runs for unit tests
         // that call `Transformer::transform` without that cut, and for
         // constants introduced during rewriting.
-        let _ = crate::model::fold_constant_exitswitch(&mut rewritten);
+        let _ = crate::model_constfold::fold_constant_exitswitch(&mut rewritten);
         crate::model::clear_unreachable_blocks(&mut rewritten);
         // `backendopt/all.py` `remove_obvious_noops` always runs
         // `simplify.transform_dead_op_vars` after rtyping. A pre-rtype
