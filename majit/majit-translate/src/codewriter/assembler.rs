@@ -8150,7 +8150,7 @@ pub(crate) fn fielddescrof(
         let fat_layout = crate::fat_ptr_layout::probe();
         let word = crate::layout::target_word_size();
         let (add, ty, flag, suffix) = match part {
-            crate::model::VecFieldPart::Cap => (
+            crate::model::VecFieldPart::Cap | crate::model::VecFieldPart::OptionCap => (
                 vec_layout.cap_offset,
                 majit_ir::value::Type::Int,
                 majit_ir::descr::ArrayFlag::Unsigned,
@@ -9708,6 +9708,7 @@ mod tests {
                     VecFieldPart::FatData | VecFieldPart::FatVtable => ValueType::Ref(None),
                     VecFieldPart::Buf
                     | VecFieldPart::Cap
+                    | VecFieldPart::OptionCap
                     | VecFieldPart::Len
                     | VecFieldPart::FatLen
                     | VecFieldPart::FatMeta
@@ -9729,7 +9730,7 @@ mod tests {
             };
             let fat = crate::fat_ptr_layout::probe();
             let add = match part {
-                VecFieldPart::Cap => layout.cap_offset,
+                VecFieldPart::Cap | VecFieldPart::OptionCap => layout.cap_offset,
                 VecFieldPart::Buf => layout.ptr_offset,
                 VecFieldPart::Len => layout.len_offset,
                 VecFieldPart::FatData => fat.data_offset,
@@ -9744,6 +9745,7 @@ mod tests {
                 VecFieldPart::FatData | VecFieldPart::FatVtable => ArrayFlag::Pointer,
                 VecFieldPart::Buf
                 | VecFieldPart::Cap
+                | VecFieldPart::OptionCap
                 | VecFieldPart::Len
                 | VecFieldPart::FatLen
                 | VecFieldPart::FatMeta
@@ -9752,7 +9754,7 @@ mod tests {
             assert_eq!(flag, expect_flag);
             assert!(!signed, "{field} {part:?} must load unsigned");
             assert!(name.ends_with(match part {
-                VecFieldPart::Cap => ".cap",
+                VecFieldPart::Cap | VecFieldPart::OptionCap => ".cap",
                 VecFieldPart::Buf => ".buf",
                 VecFieldPart::Len | VecFieldPart::FatLen | VecFieldPart::FatMeta => ".len",
                 VecFieldPart::FatData => ".data",
@@ -9800,6 +9802,7 @@ mod tests {
             }
         };
         check("bytes", 0, VecFieldPart::Cap, "Vec<u8>", 1);
+        check("bytes", 0, VecFieldPart::OptionCap, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Buf, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Len, "Vec<u8>", 1);
         check("words", 3 * word, VecFieldPart::Buf, "Vec<i64>", word);
@@ -13818,6 +13821,10 @@ mod tests {
             crate::jitcode::BhCallDescr::from_arg_classes("i".to_string(), 'i', effect.clone());
         let signed_int_repeat =
             crate::jitcode::BhCallDescr::from_arg_classes("i".to_string(), 'i', effect.clone());
+        let through_stub = crate::jitcode::BhCallDescr {
+            fn_ptr_stub: 0x5150,
+            ..signed_int.clone()
+        };
         let single_float =
             crate::jitcode::BhCallDescr::from_arg_classes("i".to_string(), 'S', effect.clone());
         let unsigned_int = crate::jitcode::BhCallDescr {
@@ -13829,6 +13836,7 @@ mod tests {
             void_word_abi: false,
             extra_info: effect.clone(),
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
         let raw_address = crate::jitcode::BhCallDescr {
@@ -13840,6 +13848,7 @@ mod tests {
             void_word_abi: false,
             extra_info: effect,
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
 
@@ -13867,11 +13876,16 @@ mod tests {
             calldescr: raw_address,
         });
 
+        let stub_idx = asm.emit_ready_descr(crate::jitcode::BhDescr::Call {
+            calldescr: through_stub,
+        });
+
         assert_eq!(signed_idx, signed_repeat_idx);
+        assert_ne!(signed_idx, stub_idx, "a call stub is part of the descr");
         assert_ne!(signed_idx, single_idx);
         assert_ne!(signed_idx, unsigned_idx);
         assert_ne!(unsigned_idx, address_idx);
-        assert_eq!(asm.snapshot_descrs().len(), 4);
+        assert_eq!(asm.snapshot_descrs().len(), 5);
     }
 
     #[test]

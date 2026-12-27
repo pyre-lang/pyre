@@ -5465,28 +5465,34 @@ fn residual_fnaddr_is_not_executable(addr: usize) -> bool {
 /// Constant too. `handle_residual_indirect_call` leaves the pointer red: the
 /// compiled call may meet another function than the traced one, so the
 /// conversion is recorded.
-fn read_funcptr_reg<Sym: WalkSym>(
-    code: &[u8],
-    op: &DecodedOp,
+///
+/// A descr with a call stub passes the pointer itself to the stub
+/// ([`fn_ptr_stub_subst`]). The word-ABI entry then only keys
+/// `bytecode_for_address`, which looks at a Constant.
+fn word_funcptr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-) -> Result<OpRef, DispatchError> {
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    descr_index: usize,
+    funcptr: OpRef,
+) -> OpRef {
     let traced = match ctx.trace_ctx.box_value(funcptr) {
         Some(majit_ir::Value::Int(addr)) => Some((addr, majit_ir::helper_fnaddr::word_entry(addr))),
         _ => None,
     };
     if funcptr.is_constant() {
-        return Ok(match traced {
+        return match traced {
             Some((addr, word)) if word != addr => ctx.trace_ctx.const_int(word),
             _ => funcptr,
-        });
+        };
+    }
+    if ctx.raw_descrs.fn_ptr_stub_at(descr_index).is_some() {
+        return funcptr;
     }
     let convert = majit_ir::helper_fnaddr::word_entry as *const ();
     let effect = majit_ir::EffectInfo::new(
         majit_ir::ExtraEffect::ElidableCannotRaise,
         majit_ir::OopSpecIndex::None,
     );
-    Ok(match traced {
+    match traced {
         Some((addr, word)) => ctx.trace_ctx.call_typed_with_effect_pure(
             OpCode::CallI,
             convert,
@@ -5503,7 +5509,7 @@ fn read_funcptr_reg<Sym: WalkSym>(
         None => ctx
             .trace_ctx
             .call_int_typed_with_effect(convert, &[funcptr], &[Type::Int], effect),
-    })
+    }
 }
 
 /// Write the traced frame's locals region out before a residual that reads it
@@ -11265,6 +11271,29 @@ fn try_do_residual_or_indirect_call<Sym: WalkSym>(
     )
 }
 
+/// `descr.py CallDescr.create_call_stub`: after a `bytecode_for_address` miss
+/// the call runs `stub(funcbox, args...)` when the funcptr's native ABI is not
+/// the calldescr's words. The recorded op names the stub, so compiled code
+/// calls a word function. `funcptr` is the function's own entry.
+fn fn_ptr_stub_subst<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    descr_index: usize,
+    funcptr: OpRef,
+    allboxes: &[OpRef],
+) -> Option<DirectResidualSubst> {
+    let (stub, descr) = ctx.raw_descrs.fn_ptr_stub_at(descr_index)?;
+    let stub = ctx.trace_ctx.const_int(stub);
+    let mut through = Vec::with_capacity(allboxes.len() + 1);
+    through.push(stub);
+    through.push(funcptr);
+    through.extend_from_slice(&allboxes[1..]);
+    Some(DirectResidualSubst {
+        funcptr: stub,
+        descr,
+        allboxes: through,
+    })
+}
+
 /// `pyopcode.py PyFrame._load_global` is an ordinary interpreter call.
 /// The legacy opcode lowering carries code/name-index operands instead of
 /// its `varname` STR. Bind those immutable operands to the generated
@@ -12110,11 +12139,12 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // Clear at the arm entry so declined/folded paths uphold the same
     // invariant as the concrete-execution success arm.
     ctx.clear_last_exc_value();
-    let funcptr = read_funcptr_reg(code, op, ctx)?;
+    let native_funcptr = read_int_reg(code, op, 0, ctx)?;
     let (mut r_args, arg_width) = read_ref_var_list(code, op, 1, ctx)?;
     let descr_offset = 1 + arg_width;
     let descr_index = decode_descr_index(code, op, descr_offset);
     let descr = read_descr(code, op, descr_offset, ctx)?;
+    let funcptr = word_funcptr(ctx, descr_index, native_funcptr);
     // RPython `do_residual_or_indirect_call` always receives a
     // CallDescr (pyjitpl.py). Codewriter emits only CallDescrs
     // for residual_call slots; surface a typed error if a test fixture
@@ -13215,14 +13245,13 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
         None => (funcptr, descr, allboxes),
     };
-    let call_descr = descr
+    let ei = descr
         .as_call_descr()
         .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
             pc: op.pc,
             descr_index,
-        })?;
-    let descr_key = descr.index();
-    let ei = call_descr.get_extra_info();
+        })?
+        .get_extra_info();
     // `do_residual_or_indirect_call` (`pyjitpl.py`) before `do_residual_call`.
     if !skip_indirect
         && let Some(outcome) = try_do_residual_or_indirect_call(
@@ -13240,6 +13269,27 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     {
         return Ok(outcome);
     }
+
+    // `descr.py CallDescr.create_call_stub`: `do_residual_call` runs the
+    // stub of the funcptr's type, not the raw pointer. A substituted funcptr
+    // is a word function already, called with its own descr.
+    let through_stub = if skip_indirect {
+        None
+    } else {
+        fn_ptr_stub_subst(ctx, descr_index, native_funcptr, &allboxes)
+    };
+    let (funcptr, descr, allboxes) = match through_stub {
+        Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
+        None => (funcptr, descr, allboxes),
+    };
+    let call_descr = descr
+        .as_call_descr()
+        .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
+            pc: op.pc,
+            descr_index,
+        })?;
+    let descr_key = descr.index();
+    let ei = call_descr.get_extra_info();
 
     // pyjitpl.py forces-branch sub-case: when the descr's
     // `call_release_gil_target` is a non-NULL `(realfuncaddr, saveerr)`
@@ -13436,12 +13486,13 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     if !preserve_last_exc_for_handler {
         clear_walk_exception(ctx);
     }
-    let funcptr = read_funcptr_reg(code, op, ctx)?;
+    let native_funcptr = read_int_reg(code, op, 0, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (mut r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let descr_offset = 1 + i_width + r_width;
     let descr_index = decode_descr_index(code, op, descr_offset);
     let descr = read_descr(code, op, descr_offset, ctx)?;
+    let funcptr = word_funcptr(ctx, descr_index, native_funcptr);
     let original_call_descr =
         descr
             .as_call_descr()
@@ -13449,7 +13500,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 pc: op.pc,
                 descr_index,
             })?;
-    let descr_key = descr.index();
     // Copy the recognition tag out of the descr borrow now: the DELETE_ATTR
     // fold gate below runs after the StoreAttr arm's `descr = specialized_
     // descr` reassignment, which the live `original_call_descr` borrow would
@@ -14636,6 +14686,22 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
         return Ok(outcome);
     }
 
+    // `descr.py CallDescr.create_call_stub`: `do_residual_call` runs the
+    // stub of the funcptr's type, not the raw pointer.
+    let (funcptr, descr, allboxes) =
+        match fn_ptr_stub_subst(ctx, descr_index, native_funcptr, &allboxes) {
+            Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
+            None => (funcptr, descr, allboxes),
+        };
+    let call_descr = descr
+        .as_call_descr()
+        .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
+            pc: op.pc,
+            descr_index,
+        })?;
+    let descr_key = descr.index();
+    let ei = call_descr.get_extra_info();
+
     // pyjitpl.py forces-branch sub-case: route release-gil through
     // `direct_call_release_gil`.  Mirrors `dispatch_residual_call_iRd_kind`.
     // pyjitpl.py forces-branch sub-case, ahead of the release-gil one:
@@ -14798,20 +14864,20 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     // execute_varargs (pyjitpl.py) clear_exception at every
     // residual-call entry; see dispatch_residual_call_iRd_kind.
     ctx.clear_last_exc_value();
-    let funcptr = read_funcptr_reg(code, op, ctx)?;
+    let native_funcptr = read_int_reg(code, op, 0, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let (f_args, f_width) = read_float_var_list(code, op, 1 + i_width + r_width, ctx)?;
     let descr_offset = 1 + i_width + r_width + f_width;
     let descr_index = decode_descr_index(code, op, descr_offset);
     let descr = read_descr(code, op, descr_offset, ctx)?;
+    let funcptr = word_funcptr(ctx, descr_index, native_funcptr);
     let call_descr = descr
         .as_call_descr()
         .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
             pc: op.pc,
             descr_index,
         })?;
-    let descr_key = descr.index();
     // Void shape `_irf_v/iIRFd` (`pyjitpl.py opimpl_residual_call_irf_v =
     // _opimpl_residual_call3`) has no `>X` dst byte; see
     // `dispatch_residual_call_iRd_kind` for the void operand-layout note.
@@ -14862,6 +14928,22 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     )? {
         return Ok(outcome);
     }
+
+    // `descr.py CallDescr.create_call_stub`: `do_residual_call` runs the
+    // stub of the funcptr's type, not the raw pointer.
+    let (funcptr, descr, allboxes) =
+        match fn_ptr_stub_subst(ctx, descr_index, native_funcptr, &allboxes) {
+            Some(subst) => (subst.funcptr, subst.descr, subst.allboxes),
+            None => (funcptr, descr, allboxes),
+        };
+    let call_descr = descr
+        .as_call_descr()
+        .ok_or(DispatchError::ResidualCallDescrNotCallDescr {
+            pc: op.pc,
+            descr_index,
+        })?;
+    let descr_key = descr.index();
+    let ei = call_descr.get_extra_info();
 
     // pyjitpl.py forces-branch sub-case, ahead of the release-gil one:
     //     if effectinfo.oopspecindex == effectinfo.OS_LIBFFI_CALL:

@@ -4,6 +4,7 @@
 # must keep its Python context alive after the original connection is gone.
 import gc
 import os
+import socket
 import ssl
 import weakref
 
@@ -199,5 +200,69 @@ for assign in (
 ):
     assert raised(assign) == (
         ValueError, "Cannot set session for server-side SSLSocket.")
+
+# The socket argument is a real socket. A collected socket and a closed one
+# are both gone.
+for value, name in ((1, "int"), (None, "None"), (Owner(), "Owner")):
+    assert raised(lambda: client_context._wrap_socket(value, False)) == (
+        TypeError,
+        f"_wrap_socket() argument 'sock' must be _socket.socket, not {name}")
+    assert raised(lambda: client_context._wrap_bio(value, value, False)) == (
+        TypeError,
+        f"_wrap_bio() argument 'incoming' must be _ssl.MemoryBIO, not {name}")
+for close in (False, True):
+    transport, peer = socket.socketpair()
+    connection = client_context._wrap_socket(transport, False)
+    if close:
+        transport.close()
+    else:
+        del transport
+        gc.collect()
+    for operation in (
+        connection.do_handshake,
+        lambda: connection.read(0),
+        lambda: connection.read(1),
+        lambda: connection.write(b"x"),
+        connection.shutdown,
+    ):
+        try:
+            operation()
+        except ssl.SSLError as error:
+            assert error.errno == 0
+            assert error.strerror.startswith("Underlying socket connection gone")
+        else:
+            raise AssertionError("the socket is gone")
+    peer.close()
+
+# An operation looks at the socket first, so a finished connection sees that it
+# was closed. The message callback keeps each record in Python.
+both._msg_callback = lambda *args: None
+transport, peer = socket.socketpair()
+transport.setblocking(False)
+peer.setblocking(False)
+client = both._wrap_socket(transport, False)
+server = both._wrap_socket(peer, True)
+for steps in (
+    [client.do_handshake, server.do_handshake],
+    [client.shutdown, server.shutdown],
+):
+    while steps:
+        for step in steps[:]:
+            try:
+                step()
+            except ssl.SSLWantReadError:
+                continue
+            steps.remove(step)
+assert client.shutdown() is transport
+assert server.shutdown() is peer
+transport.close()
+for operation in (client.do_handshake, lambda: client.read(0), client.shutdown):
+    try:
+        operation()
+    except ssl.SSLError as error:
+        assert error.strerror.startswith("Underlying socket connection gone")
+    else:
+        raise AssertionError("the socket is closed")
+peer.close()
 
 print("OK")

@@ -2792,7 +2792,7 @@ fn init_socket_getaddrinfo(mut ns: pyre_object::PyObjectRef) {
 // `_timeout` (float or None).  Methods read/write via baseobjspace.
 
 #[cfg(any(unix, windows))]
-fn socket_type() -> pyre_object::PyObjectRef {
+pub(crate) fn socket_type() -> pyre_object::PyObjectRef {
     // Process-global immortal type object (see `make_builtin_type`).
     static SOCKET_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
         pyre_object::gc_roots::RootedOnceRef::new();
@@ -3606,6 +3606,11 @@ fn socket_timeout_w(w_timeout: pyre_object::PyObjectRef) -> Result<f64, pyre_int
 #[cfg(any(unix, windows))]
 fn socket_apply_timeout(fd: rffi::Socket, timeout: f64) -> Result<(), pyre_interpreter::PyError> {
     rffi::apply_timeout(fd, timeout).map_err(socket_io_err)
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn socket_is_closed(obj: pyre_object::PyObjectRef) -> bool {
+    rffi::is_invalid(rffi::socket_from_i64(socket_get_attr_i64(obj, "_fd")))
 }
 
 #[cfg(any(unix, windows))]

@@ -1203,6 +1203,13 @@ pub struct FieldDescriptor {
     /// the offset is the access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scalar_word: Option<ScalarFieldWord>,
+    /// The field's declared type is a function pointer or `Option<fn>`
+    /// (`Ptr(FuncType)`). `history.getkind` of that pointer is `'int'`.
+    /// Set from the field's Charon type at the FieldRead
+    /// (`tyref_is_declared_fn_ptr`). Excluded from `PartialEq` / `Hash`
+    /// like `owner_declared_gc`.
+    #[serde(default)]
+    pub declared_fn_ptr: bool,
 }
 
 /// One word of an inline aggregate the field read does not load whole.
@@ -1221,6 +1228,10 @@ pub struct FieldDescriptor {
 /// jtransform loads that word as `GETFIELD_RAW_I` then compares it to
 /// the target-width None word (`layout::target_host_niche_none_word`,
 /// `usize::MAX - 1` in the guest pointer).
+///
+/// `OptionCap` is the same for an `Option<Vec<T>>` field: `getattr` +
+/// `is None` to the annotator, and to jtransform the `cap` word compared
+/// with its None value (`vec_layout::option_none_cap_niche`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VecFieldPart {
     Buf,
@@ -1230,6 +1241,7 @@ pub enum VecFieldPart {
     FatMeta,
     FatVtable,
     HostNicheWord,
+    OptionCap,
     Cap,
 }
 
@@ -1267,6 +1279,7 @@ impl FieldDescriptor {
             owner_typeptr_hint: false,
             host_index: None,
             scalar_word: None,
+            declared_fn_ptr: false,
         }
     }
 
@@ -1338,6 +1351,13 @@ impl FieldDescriptor {
     /// Record the layout word of an opaque scalar field.
     pub fn with_scalar_word(mut self, word: ScalarFieldWord) -> Self {
         self.scalar_word = Some(word);
+        self
+    }
+
+    /// The field's declared type is a function pointer or `Option<fn>`.
+    /// `history.getkind` of `Ptr(FuncType)` is `'int'`.
+    pub fn with_declared_fn_ptr(mut self, declared_fn_ptr: bool) -> Self {
+        self.declared_fn_ptr = declared_fn_ptr;
         self
     }
 
@@ -2146,6 +2166,12 @@ pub enum OpKind {
         /// `FunctionReprBase.call`, then clears it. Ordinary stored
         /// function pointers with no closed family have no such key.
         family_key: Option<IndirectFamilyKey>,
+        /// Declared `FUNC` of the pointer. `policy.py`
+        /// `contains_unsupported_variable_type` runs `getkind` over the
+        /// funcptr too; there every `FUNC` has one C ABI, here the
+        /// declared one decides whether a word call can reach the
+        /// pointer. `None` when the source type could not be read.
+        signature: Option<Box<crate::pipeline::FnPtrSignature>>,
         result_ty: ValueType,
     },
     /// Virtualizable field read → reads from boxes, no heap op.
@@ -16227,6 +16253,7 @@ mod tests {
             args: Vec::new(),
             graphs: Some(vec![pure_path]),
             family_key: None,
+            signature: None,
             result_ty: ValueType::Int,
         };
         let unknown = OpKind::IndirectCall {
@@ -16234,6 +16261,7 @@ mod tests {
             args: Vec::new(),
             graphs: None,
             family_key: None,
+            signature: None,
             result_ty: ValueType::Int,
         };
 

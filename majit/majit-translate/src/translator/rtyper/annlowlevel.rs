@@ -111,7 +111,7 @@ use super::rtyper::{GenopResult, HighLevelOp, RPythonTyper};
 use crate::tool::sourcetools::valid_identifier;
 
 fn already_annotation_sigarg(s_value: SomeValue) -> SigArgType {
-    SigArgType::Spec(AnnotationSpec::Already(Box::new(s_value)))
+    SigArgType::Spec(AnnotationSpec::Already(Rc::new(s_value)))
 }
 
 fn signature_error(msg: impl Into<String>) -> SignatureError {
@@ -2179,7 +2179,7 @@ mod tests {
         let SigArgType::Spec(AnnotationSpec::Already(s_value)) = sigarg else {
             panic!("expected AnnotationSpec::Already");
         };
-        *s_value
+        s_value.as_ref().clone()
     }
 
     #[test]

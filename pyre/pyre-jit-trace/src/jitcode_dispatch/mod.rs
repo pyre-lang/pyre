@@ -420,6 +420,15 @@ impl<'a> RawDescrPool<'a> {
         }
     }
 
+    /// `descr.py CallDescr.create_call_stub`: address and calldescr of the
+    /// stub that calls the funcptr of the calldescr at `idx`.
+    fn fn_ptr_stub_at(self, idx: usize) -> Option<(i64, DescrRef)> {
+        match self {
+            Self::Global => crate::jitcode_runtime::fn_ptr_stub_at(idx),
+            Self::PerFn(descrs) => crate::jitcode_runtime::fn_ptr_stub_of(descrs.get(idx)?),
+        }
+    }
+
     fn len(self) -> usize {
         match self {
             Self::Global => crate::jitcode_runtime::descr_table().len(),

@@ -737,9 +737,10 @@ fn rewire_discarded_vec_pop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{ExitCase, FieldDescriptor, LinkArg, UnknownKind, ValueType};
+    use majit_charon_reader::Llbc;
 
     fn pop_target() -> CallTarget {
         CallTarget::function_path(["vec", "Vec", "pop"].iter().map(|s| s.to_string()))
@@ -2020,22 +2021,7 @@ mod tests {
         );
     }
 
-    /// Production `FunctionDesc.cachedgraph` demand: `GraphBodyProvider`
-    /// declares the funcobj with `LazyGraph::deferred`, and the first
-    /// `lazy_graph().get()` runs `CrateLowering::build_decl_body` — the
-    /// FunDecl lower `source_template` / `StoredBody::graph` use. The
-    /// stand-alone `lower_fun_decl_id_with_static_addrs` path is a
-    /// different entry (`LowerContext`).
-    /// The real `engine::<Impl>::pop_discard` graph (`Marks::pop_discard`:
-    /// `self.marks_stack.pop();`) via the lazy `FunctionDesc.cachedgraph`
-    /// source lift.  The discarded Option owns a `Vec` payload; its drop is
-    /// erased, but the lowered graph still threads the Option on the pop
-    /// block's goto into a successor inputarg nothing reads.
-    #[test]
-    fn rewrite_lifts_lazy_source_lift_sre_engine_marks() {
-        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        let llbc = majit_charon_reader::Llbc::load(path)
-            .unwrap_or_else(|err| panic!("load {path}: {err}"));
+    pub(crate) fn sre_match_ids(llbc: &Llbc) -> Vec<u64> {
         let mut match_ids: Vec<u64> = llbc
             .iter_fun_decls()
             .filter(|fd| {
@@ -2049,16 +2035,25 @@ mod tests {
             !match_ids.is_empty(),
             "no rustpython_sre_engine::engine::_match body"
         );
+        match_ids
+    }
 
-        let mut provider = crate::front::graph_body::GraphBodyProvider::new(
-            crate::HostStaticAddrs::default(),
-            &[],
-            std::collections::HashMap::new(),
-            crate::codewriter::call::FuncObjDeclarations::default(),
-            Default::default(),
-        );
-        let program = provider.lower_named_for_test(llbc, &["pop", "pop_discard", "_match"]);
-
+    /// Production `FunctionDesc.cachedgraph` demand: `GraphBodyProvider`
+    /// declares the funcobj with `LazyGraph::deferred`, and the first
+    /// `lazy_graph().get()` runs `CrateLowering::build_decl_body` — the
+    /// FunDecl lower `source_template` / `StoredBody::graph` use. The
+    /// stand-alone `lower_fun_decl_id_with_static_addrs` path is a
+    /// different entry (`LowerContext`).
+    /// The real `engine::<Impl>::pop_discard` graph (`Marks::pop_discard`:
+    /// `self.marks_stack.pop();`) via the lazy `FunctionDesc.cachedgraph`
+    /// source lift.  The discarded Option owns a `Vec` payload; its drop is
+    /// erased, but the lowered graph still threads the Option on the pop
+    /// block's goto into a successor inputarg nothing reads.
+    pub(crate) fn check_rewrite_lifts_lazy_source_lift_sre_engine_marks(
+        provider: &crate::front::graph_body::GraphBodyProvider,
+        program: &crate::front::semantic::SemanticProgram,
+        match_ids: Vec<u64>,
+    ) {
         let demand = |name_path: &str| -> &crate::model::FunctionGraph {
             let src = provider.source_for_name_path(name_path).unwrap_or_else(|| {
                 let names: Vec<_> = program
@@ -2139,7 +2134,7 @@ mod tests {
         for def_id in match_ids {
             let function = provider
                 .build(crate::front::graph_body::GraphBodySource {
-                    llbc_index: 0,
+                    llbc_index: 1,
                     def_id,
                 })
                 .unwrap_or_else(|err| panic!("_match def_id={def_id}: {err}"));

@@ -2552,6 +2552,8 @@ impl LLFrame {
             "cast_ptr_to_adr" => self.op_cast_ptr_to_adr(vals),
             "adr_add" => self.op_adr_add(vals),
             "raw_memclear" => self.op_raw_memclear(vals),
+            "raw_memcopy" => self.op_raw_memcopy(vals),
+            "shrink_array" => self.op_shrink_array(vals),
             "debug_assert" => {
                 if !vals[0].truth() {
                     let msg = vals
@@ -2732,6 +2734,42 @@ impl LLFrame {
         };
         llmemory::raw_memclear(addr, size).map_err(|e| TaskError { message: e })?;
         Ok(LLValue::Void)
+    }
+
+    /// `LLFrame.op_raw_memcopy` (`llinterp.py`): `checkadr` of both addresses,
+    /// then `llmemory.raw_memcopy(fromaddr, toaddr, size)`.
+    fn op_raw_memcopy(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        const OP: &str = "raw_memcopy";
+        let [fromaddr, toaddr, size] = vals else {
+            return Err(TaskError {
+                message: format!("{OP}: expected 3 arguments, got {}", vals.len()),
+            });
+        };
+        checkadr_ll(fromaddr, OP)?;
+        checkadr_ll(toaddr, OP)?;
+        let LLValue::Const(ConstValue::AddressOffset(size)) = size else {
+            return Err(TaskError {
+                message: format!("llmemory.raw_memcopy: {size:?} has no raw_memcopy"),
+            });
+        };
+        llmemory::raw_memcopy(fromaddr.as_address(OP)?, toaddr.as_address(OP)?, size)
+            .map_err(|message| TaskError { message })?;
+        Ok(LLValue::Void)
+    }
+
+    /// `LLFrame.op_shrink_array` (`llinterp.py`):
+    /// `self.heap.shrink_array(obj, smallersize)`.
+    fn op_shrink_array(&self, vals: &[LLValue]) -> Result<LLValue, TaskError> {
+        const OP: &str = "shrink_array";
+        let [obj, smallersize] = vals else {
+            return Err(TaskError {
+                message: format!("{OP}: expected 2 arguments, got {}", vals.len()),
+            });
+        };
+        let smallersize = smallersize.as_i64(OP)?;
+        Ok(LLValue::Bool(
+            self.heap.shrink_array(obj.as_ptr(OP)?, smallersize),
+        ))
     }
 
     /// `op_getarraysize` (`opimpl.py`): `len(array)`.
@@ -4333,6 +4371,10 @@ mod tests {
             ) -> Result<(), String> {
                 self.0.borrow_mut().push("setarrayitem");
                 LLHeap.setarrayitem(p, index, newvalue)
+            }
+            fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool {
+                self.0.borrow_mut().push("shrink_array");
+                LLHeap.shrink_array(p, smallersize)
             }
         }
 

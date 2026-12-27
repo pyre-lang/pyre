@@ -225,6 +225,37 @@ mod typedef_identity_tests {
     }
 
     #[test]
+    fn layouts_of_one_typedef_share_its_type_object() {
+        use pyre_object::specialisedtupleobject::*;
+
+        super::init_typeobjects();
+        for (typedef, layouts) in [
+            (
+                &pyre_object::TUPLE_TYPE,
+                &[
+                    &SPECIALISED_TUPLE_II_TYPE,
+                    &SPECIALISED_TUPLE_FF_TYPE,
+                    &SPECIALISED_TUPLE_OO_TYPE,
+                ][..],
+            ),
+            (
+                &pyre_object::DICT_TYPE,
+                &[&pyre_object::dictmultiobject::MODULE_DICT_TYPE][..],
+            ),
+            (
+                &pyre_object::INT_TYPE,
+                &[&pyre_object::pyobject::LONG_TYPE][..],
+            ),
+        ] {
+            let w_type = super::gettypefor(typedef);
+            assert!(w_type.is_some());
+            for &layout in layouts {
+                assert_eq!(super::gettypefor(layout), w_type, "{}", layout.name);
+            }
+        }
+    }
+
+    #[test]
     fn registry_type_terminators_match_hasdict_and_not_typedef_hasdict() {
         use crate::objspace::std::mapdict::{MapRef, TerminatorKind};
         use pyre_object::*;
@@ -34041,9 +34072,9 @@ fn set_method_le(
         "set.issubset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    // `setobject.py W_BaseSetObject.descr_issubset` — identity short-circuits
-    // to True.
-    if std::ptr::eq(args[0], args[1]) {
+    // `setobject.py W_BaseSetObject.descr_issubset` — `space.is_w`
+    // short-circuits to True.
+    if crate::baseobjspace::is_w(args[0], args[1]) {
         return Ok(pyre_object::w_bool_from(true));
     }
     let is_subset = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
@@ -34119,9 +34150,9 @@ fn set_method_ge(
         "set.issuperset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
-    // `setobject.py W_BaseSetObject.descr_issuperset` — identity
+    // `setobject.py W_BaseSetObject.descr_issuperset` — `space.is_w`
     // short-circuits to True.
-    if std::ptr::eq(args[0], args[1]) {
+    if crate::baseobjspace::is_w(args[0], args[1]) {
         return Ok(pyre_object::w_bool_from(true));
     }
     let contains_all = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {

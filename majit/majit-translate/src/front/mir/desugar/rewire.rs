@@ -456,12 +456,12 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     pub(in crate::front::mir) scalar_niche: bool,
     /// The combinator's result is that same nullable pointer.
     pub(in crate::front::mir) result_niche: bool,
-    /// The combinator's result is an `Option<NonZero*>` word, or an
-    /// `Option<Vec<T>>` overlay (`None` is integer 0, `Some` the header).
+    /// The combinator's result is an `Option<NonZero*>` word.
     pub(in crate::front::mir) result_scalar_niche: bool,
-    /// Dest is `Option<Vec<T>>`: the Some arm stores the mapped Vec as a
-    /// Signed header address (`option_rust_vec_store_operand`).
-    pub(in crate::front::mir) result_option_of_rust_vec: bool,
+    /// `RustVecRepr.lowleveltype` of an `Option<Vec<T>>` result: both arms
+    /// and their continuation hold that nullable header.
+    pub(in crate::front::mir) result_rust_vec_lltype:
+        Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     /// `None` narrowed to the payload class, when the null must share it
     /// (`option_niche_null_cast`).
     pub(in crate::front::mir) niche_null_cast: Option<(String, ValueType)>,
@@ -670,8 +670,8 @@ pub(in crate::front::mir) struct AggregateField {
     pub(in crate::front::mir) by_value_struct: Option<String>,
     /// `Option<Vec<T>>` of a one-word item: the nullable `RustVec` header
     /// address (`rrustvec.rs rust_vec_lltype`). Stored as
-    /// `FLAG_UNSIGNED` / `ValueType::Unsigned`.
-    pub(in crate::front::mir) option_of_rust_vec: bool,
+    /// `FLAG_UNSIGNED` / `ValueType::Unsigned`; the value is its null.
+    pub(in crate::front::mir) rust_vec_null: Option<crate::model::NicheIntNull>,
     /// Declared field register class from the Charon field TyRef
     /// (`raw_field_address_value_type` then `value_type_of`, the same stamp
     /// `emit_resolved_adt_field_write` uses; `tuple_field_value_type` of the
@@ -742,6 +742,7 @@ fn ctor_plain_field_desc(
         owner_typeptr_hint: false,
         host_index: None,
         scalar_word: None,
+        declared_fn_ptr: false,
     }
 }
 
@@ -1001,7 +1002,7 @@ fn emit_two_word_tuple(
         cell_address: false,
         peeled_shared_primitive: false,
         by_value_struct: None,
-        option_of_rust_vec: false,
+        rust_vec_null: None,
         declared_value_type: None,
         ty,
         skip_signed_paint: false,
@@ -1864,13 +1865,16 @@ fn ctor_ccharp_field_store(
         // Raw cell address. `history.getkind` of a raw Ptr is `'int'`.
         return Ok((value.clone(), ValueType::Int));
     }
-    if field.option_of_rust_vec {
-        // Nullable `RustVec` header address. `history.getkind` of that
-        // raw Ptr is `'int'`; `None` is integer 0.
-        return Ok((
-            option_rust_vec_store_operand(graph, block, value),
-            ValueType::Unsigned,
-        ));
+    if let Some(null) = &field.rust_vec_null {
+        // Nullable `RustVec` header. `history.getkind` of that raw Ptr
+        // is `'int'`, and `hop.inputarg` converts the Void `None` to its
+        // null.
+        let stored = if value_is_void(value) {
+            null.push(graph, block)
+        } else {
+            value.clone()
+        };
+        return Ok((stored, ValueType::Unsigned));
     }
     if field.list_of_str {
         // The operand stays the moved rust-heap header.
@@ -1966,12 +1970,11 @@ fn ctor_ccharp_field_store(
     ))
 }
 
-/// Store operand of `Option<Vec<T>>`: the header address as Signed, or 0.
+/// A raw pointer as the Signed word a word cell or a `usize` formal holds.
 ///
-/// `rbuiltin.py rtype_cast_ptr_to_int` of a nullptr is 0. A header that
-/// is already int-banked (`rust_vec_lltype`) stays that word so
-/// `rewrite_op_setfield` sees `'i'` and does not emit `setfield_raw_r`.
-pub(in crate::front::mir) fn option_rust_vec_store_operand(
+/// `rbuiltin.py rtype_cast_ptr_to_int` of a nullptr is 0. An operand that
+/// is already an integer stays that word.
+pub(in crate::front::mir) fn raw_pointer_word(
     graph: &mut FunctionGraph,
     block: BlockId,
     value: &Variable,
@@ -1980,8 +1983,8 @@ pub(in crate::front::mir) fn option_rust_vec_store_operand(
         // `try_getkind` maps raw pointers (including `Ptr(Struct(raw) "RustVec")`
         // stamped by `stamp_rust_vec_header`) to `Signed`, but the annotator
         // types those as `SomeRustVec` rather than `SomeInteger`. Emit
-        // `cast_ptr_to_int` for any pointer so `Some(vec)` and `None` (`0`)
-        // unify as `SomeInteger` (`rbuiltin.py rtype_cast_ptr_to_int`).
+        // `cast_ptr_to_int` for any pointer (`rbuiltin.py
+        // rtype_cast_ptr_to_int`).
         if !matches!(
             ct,
             crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(_)
@@ -1998,6 +2001,11 @@ pub(in crate::front::mir) fn option_rust_vec_store_operand(
         }
     }
     crate::front::mir::push_cast_ptr_to_int(graph, block, value.clone())
+}
+
+/// `value` is the Void constant `None` (`rnone.py` `NoneRepr`).
+pub(in crate::front::mir) fn value_is_void(value: &Variable) -> bool {
+    crate::model::FunctionGraph::concretetype_of(value) == crate::model::ConcreteType::Void
 }
 
 /// Untyped (`concretetype` missing) or int-kind (`history.py` `getkind` int).
@@ -3079,8 +3087,6 @@ pub(in crate::front::mir) fn build_disc_arm(
             let mapped = emit_narrow(graph, block, mapped, &site.call_result_class);
             if site.kind == DiscCombinator::OptionAndThen {
                 Ok(mapped)
-            } else if site.result_option_of_rust_vec {
-                Ok(option_rust_vec_store_operand(graph, block, &mapped))
             } else if site.result_niche || site.result_scalar_niche {
                 Ok(mapped)
             } else {
@@ -3888,9 +3894,10 @@ pub(in crate::front::mir) fn option_recv_payload(
     }
 }
 
-/// Overlay `Option<Vec<T>>` / `Option<NonZero*>` dest is one Signed word.
-/// Stamp the arm value and the continuation phi so flatten copies `int`,
-/// not an unwritten ref (`flatten.py` `insert_renamings` is same-kind).
+/// `Option<NonZero*>` dest is one Signed word; `Option<Vec<T>>` dest is one
+/// `RustVec` header pointer. Stamp the arm value and the continuation phi
+/// so flatten copies `int`, not an unwritten ref (`flatten.py`
+/// `insert_renamings` is same-kind).
 fn stamp_scalar_overlay_dest(
     graph: &FunctionGraph,
     site: &DiscCombinatorSite,
@@ -3936,17 +3943,24 @@ fn stamp_scalar_overlay_dest(
         }
         return;
     }
-    if !site.result_scalar_niche && !site.result_option_of_rust_vec {
+    let stamp = |var: &Variable| {
+        if let Some(header) = &site.result_rust_vec_lltype {
+            var.set_concretetype(Some(header.clone()));
+        } else {
+            FunctionGraph::set_concretetype_of_inline(var, crate::model::ConcreteType::Signed);
+        }
+    };
+    if !site.result_scalar_niche && site.result_rust_vec_lltype.is_none() {
         return;
     }
-    FunctionGraph::set_concretetype_of_inline(overlay, crate::model::ConcreteType::Signed);
+    stamp(overlay);
     let block = graph.block(target);
     for (arg, input) in args.iter().zip(block.inputargs.iter()) {
         if arg
             .as_variable()
             .is_some_and(|var| var.id() == overlay.id())
         {
-            FunctionGraph::set_concretetype_of_inline(input, crate::model::ConcreteType::Signed);
+            stamp(input);
         }
     }
 }
@@ -4062,6 +4076,7 @@ pub(in crate::front::mir) fn emit_enum_disc_read(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty: ValueType::Int,
             pure: true,
@@ -4096,6 +4111,7 @@ pub(in crate::front::mir) fn emit_payload_read(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty: ty.clone(),
             pure: true,
@@ -4137,6 +4153,7 @@ pub(in crate::front::mir) fn emit_payload_addr(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty,
             pure: true,
@@ -4333,6 +4350,7 @@ pub(in crate::front::mir) fn push_enum_field_read(
                 owner_typeptr_hint: false,
                 host_index: None,
                 scalar_word: None,
+                declared_fn_ptr: false,
             },
             ty: ty.clone(),
             pure: true,

@@ -41,6 +41,8 @@ pub trait Heap {
         index: usize,
         newvalue: LowLevelValue,
     ) -> Result<(), String>;
+
+    fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool;
 }
 
 /// This module as the [`Heap`] of an `LLInterpreter`.
@@ -78,6 +80,10 @@ impl Heap for LLHeap {
         newvalue: LowLevelValue,
     ) -> Result<(), String> {
         setarrayitem(p, index, newvalue)
+    }
+
+    fn shrink_array(&self, p: &_ptr, smallersize: i64) -> bool {
+        shrink_array(p, smallersize)
     }
 }
 
@@ -138,7 +144,7 @@ where
 }
 
 /// RPython `shrink_array(p, smallersize)` (`llheap.py`).
-pub fn shrink_array(_p: &_ptr, _smallersize: usize) -> bool {
+pub fn shrink_array(_p: &_ptr, _smallersize: i64) -> bool {
     false
 }
 

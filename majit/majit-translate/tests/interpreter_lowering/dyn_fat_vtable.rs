@@ -10,6 +10,7 @@ use common::{
 };
 use majit_charon_reader::Llbc;
 use majit_translate::HostStaticAddrs;
+use majit_translate::SemanticProgram;
 use majit_translate::call::CallControl;
 use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer};
 use majit_translate::flowspace::model::Variable;
@@ -751,6 +752,7 @@ fn transform_indirect_vtable_residual_graph(
             args,
             graphs: Some(family),
             family_key: None,
+            signature: None,
             result_ty: ValueType::Ref(None),
         },
     });
@@ -1058,20 +1060,14 @@ fn family_covers_impl(family: &[majit_translate::CallPath], impl_leaf: &str) -> 
 /// Empty, Object, and the four unwrapped monomorphized impl graphs.
 /// `jtransform.rs Transformer::lower_indirect_call_op` then emits
 /// `int_guard_value` plus `IndirectCallTargets` (`guess_call_kind` Regular).
-#[test]
-fn set_strategy_add_family_has_six_impls_and_regular_ict() {
+pub(crate) fn check_set_strategy_add_family_has_six_impls_and_regular_ict(
+    program: &SemanticProgram,
+) {
     let llbc = object_llbc();
     let mut graph = lower_function(llbc, "w_set_add_checked").expect("lower w_set_add_checked");
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["setobject"],
-        &["add", "w_set_add_checked"],
-    )
-    .expect("build SetStrategy::add graphs");
 
     let mut cc = CallControl::new();
-    let registered = register_production_set_strategy_add_family(&mut cc, &program);
+    let registered = register_production_set_strategy_add_family(&mut cc, program);
     let family = cc.all_impls_for_indirect("SetStrategy", "add");
     let names = family_member_names(&family);
     let missing: Vec<&str> = SET_STRATEGY_ADD_IMPLS

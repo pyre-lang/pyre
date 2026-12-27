@@ -1538,7 +1538,7 @@ fn abort_latch_image_after_a_pop_publishes_the_vable_depth() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -10306,7 +10306,7 @@ fn setarrayitem_vable_r_unreconstructable(own_frame: bool) {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -10943,7 +10943,7 @@ fn null_live_vable_slot_reads_null_not_the_shadow() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -14055,6 +14055,27 @@ fn assembled_pycode_w_globals_quasi_descr_is_the_group_mutate_row() {
 }
 
 #[test]
+fn a_builtin_new_carrier_admits_only_a_subtype_of_its_type() {
+    pyre_interpreter::typedef::init_typeobjects();
+    let w_dict = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::DICT_TYPE);
+    let w_list = pyre_interpreter::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE);
+    let carrier = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_dict, "__new__") }
+        .expect("dict.__new__");
+    let carrier = if unsafe { pyre_object::function::is_staticmethod(carrier) } {
+        unsafe { pyre_object::function::w_staticmethod_get_func(carrier) }
+    } else {
+        carrier
+    };
+    let code = unsafe { pyre_interpreter::function_get_code(carrier) } as pyre_object::PyObjectRef;
+    let admitted = |first| super::inline_call::builtin_first_arg_is_admitted(code, first);
+    assert!(admitted(Some(w_dict)));
+    assert!(!admitted(Some(w_list)), "not a subtype");
+    assert!(!admitted(Some(pyre_object::w_int_new(5))), "not a type");
+    assert!(!admitted(Some(pyre_object::PY_NULL)), "unknown concrete");
+    assert!(!admitted(None), "no positional argument");
+}
+
+#[test]
 fn walker_pin_type_version_tag_records_quasiimmut_from_mutate_descr() {
     // `typeobject.py W_TypeObject._immutable_fields_` `_version_tag?`.
     // `walker_pin_type_version_tag` must pass `mutate_version_tag` so
@@ -15181,7 +15202,9 @@ fn load_deref_unbound_cell_records_the_raise() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            pyre_interpreter::ConstantData::Code { code } => Some((**code).clone()),
+            pyre_interpreter::ConstantData::Code { code } => {
+                Some(pyre_interpreter::nested_code(code).clone())
+            }
             _ => None,
         })
         .expect("code of f");
@@ -25737,6 +25760,81 @@ fn residual_call_r_r_can_raise_writes_dst_before_guard_no_exception() {
     );
 }
 
+/// `descr.py CallDescr.create_call_stub`: the recorded call is
+/// `stub(funcbox, args...)`.
+#[test]
+fn residual_call_through_a_rust_pointer_records_its_call_stub() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in insns table");
+    // funcptr=regs_i[0], R args [regs_r[5]], descr=0, dst=3.
+    let code = [residual_byte, 0x00, 0x01, 0x05, 0x00, 0x00, 0x03];
+    let mut tc = fresh_trace_ctx();
+    // The stub takes a red pointer as it is, without the word-ABI conversion.
+    let regs_i = [dummy_int_add_box(&mut tc)];
+    let regs_r = distinct_const_refs(&mut tc, 8);
+    let (funcptr, arg) = (regs_i[0], regs_r[5]);
+    const STUB: i64 = 0x5150;
+    let descr_pool = vec![make_call_descr(
+        1,
+        vec![Type::Ref],
+        Type::Ref,
+        majit_ir::ExtraEffect::CanRaise,
+    )];
+    let mut calldescr = majit_jitcode::jitcode::BhCallDescr::from_call_descr(
+        descr_pool[0].as_call_descr().expect("call descr"),
+    );
+    calldescr.fn_ptr_stub = STUB;
+    let raw_pool = [majit_metainterp::jitcode::RuntimeBhDescr::Descr(Box::new(
+        majit_jitcode::jitcode::BhDescr::Call { calldescr },
+    ))];
+    done_descr_ref_for_tests();
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::PerFn(&raw_pool),
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        metainterp: None,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+
+        pending_guard_snapshot_error: None,
+
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    wc.outer_jitcode_index = test_outer_resume_jitcode_index();
+    wc.outer_resume_marker_jit_pc = Some(0);
+    let _ = step(&code, 0, &mut wc).expect("residual_call_r_r/iRd>r must dispatch");
+    drop(wc);
+    let call = tc.ops()[ops_before].clone();
+    assert_eq!(call.opcode, OpCode::CallR);
+    let args: Vec<_> = call.getarglist().iter().map(|a| a.to_opref()).collect();
+    assert_eq!(args.len(), 3);
+    assert_eq!(tc.box_value(args[0]), Some(majit_ir::Value::Int(STUB)));
+    assert_eq!(args[1..], [opt(&tc, funcptr), opt(&tc, arg)]);
+}
+
 #[test]
 fn residual_call_ir_r_can_raise_writes_dst_before_guard_no_exception() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -32346,7 +32444,7 @@ fn with_carrier_abort_ctx<R>(
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -32498,7 +32596,7 @@ fn carrier_abort_tail_publishes_shadow_when_a_helper_image_is_latched() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -32853,7 +32951,7 @@ fn carrier_abort_tail_declines_a_clean_rewind_refuse() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -36135,7 +36233,7 @@ fn inlined_should_unroll_one_iteration_follows_once_then_cuts() {
             .constants
             .iter()
             .find_map(|c| match c {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
                 _ => None,
             })
             .expect("source should contain a function")
@@ -37647,7 +37745,7 @@ fn publish_callee_locals_region_accepts_an_alias_register_of_the_same_frame() {
         .iter()
         .find_map(|constant| match constant {
             pyre_interpreter::ConstantData::Code { code } if code.obj_name.as_str() == "f" => {
-                Some((**code).clone())
+                Some(pyre_interpreter::nested_code(code).clone())
             }
             _ => None,
         })
@@ -37715,7 +37813,7 @@ fn residual_preflight_declines_when_callee_locals_cannot_publish() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39488,7 +39586,7 @@ fn setfield_and_setarrayitem_vable_land_on_heap_ptr_without_flush() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39626,7 +39724,7 @@ fn setarrayitem_vable_standard_writes_heap_ptr_once() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39786,7 +39884,7 @@ fn own_frame_array_store_target_skips_foreign_generator_vable() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39857,7 +39955,7 @@ fn own_frame_array_store_target_skips_standard_caller_vable_during_generator_res
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -39936,7 +40034,7 @@ fn walk_start_undo_restores_value_stack_slot_above_nlocals() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");
@@ -40872,7 +40970,7 @@ fn helper_reached_funccall_ignores_function_first_ref_on_non_funccall_jitcode() 
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41073,7 +41171,7 @@ fn helper_reached_get_and_call_function_nonempty_args_w_declines_1param() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41181,7 +41279,7 @@ fn helper_reached_get_and_call_function_empty_args_w_admits_1param() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41267,7 +41365,7 @@ fn helper_reached_get_and_call_function_zero_word_args_w_admits_1param() {
         .constants
         .iter()
         .find_map(|constant| match constant {
-            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("nested function code");
@@ -41343,7 +41441,7 @@ fn portal_finish_forces_virtualizable_onto_live_frame() {
         .constants
         .iter()
         .find_map(|c| match c {
-            ConstantData::Code { code } => Some((**code).clone()),
+            ConstantData::Code { code } => Some(pyre_interpreter::nested_code(code).clone()),
             _ => None,
         })
         .expect("source should contain a function body");

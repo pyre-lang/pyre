@@ -4517,7 +4517,9 @@ fn declaration_order_instantiation_layout(
 /// `InstanceRepr._setup_repr` builds one field list per class from
 /// resolved attribute reprs; an unresolved list is not that field
 /// list (`heaptracker.py` `all_fielddescrs`).
-fn field_rows_are_unresolved_template(rows: &[crate::front::semantic::FieldRow]) -> bool {
+pub(crate) fn field_rows_are_unresolved_template(
+    rows: &[crate::front::semantic::FieldRow],
+) -> bool {
     rows.iter().any(|row| row.ty.contains("??"))
 }
 
@@ -6863,7 +6865,7 @@ fn fun_decl_name_path_is_host_env(fd: &FunDecl) -> bool {
     crate::flowspace::model::host_env_callable(&dotted).is_some()
 }
 
-fn decl_module_path_and_name(fd: &FunDecl) -> (String, String) {
+pub(crate) fn decl_module_path_and_name(fd: &FunDecl) -> (String, String) {
     let stripped = fd.item_meta.name_path_stripped();
     match stripped.rsplit_once("::") {
         Some((module, leaf)) => (module.to_string(), leaf.to_string()),
@@ -7284,7 +7286,7 @@ impl SemanticFunctionHeader {
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`). Keep
         // `return_class_root` as the rust-heap header so that conversion
         // can tell native `String` from an already-STR `Utf8Str*` residual.
-        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+        if !return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd, error_carrier) {
             return_is_str = true;
         }
         // The funcobj's own `_jit_*_` attributes: `graph.func` carries them
@@ -10322,8 +10324,8 @@ pub(in crate::front::mir) fn derive_program_metadata(
                         exact_layout_from_charon(row_fields, &layout, llbc, &[]),
                     );
                 }
-                // `bytecode::CodeObject` is `repr(Rust)` and Charon leaves
-                // its offsets unresolved. A real layout, even an empty
+                // `bytecode::UnverifiedCodeObject` is `repr(Rust)` and Charon
+                // leaves its offsets unresolved. A real layout, even an empty
                 // one from a later extraction, wins; the probe fills only
                 // a missing entry. Host `offset_of` is not applied when
                 // the target word disagrees with this process.
@@ -13310,6 +13312,7 @@ pub use self::gcroot::{
     mark_foreign_scope_owners, pin_roots_published_locals, scope_owner_identity,
     shadow_stack_erase_status,
 };
+pub(crate) use self::lltype::fieldless_enum_path;
 #[cfg(test)]
 pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
 pub(crate) use self::lltype::is_refcount_header_instantiation;
@@ -13837,7 +13840,9 @@ fn lower_unstructured_body(
         // later residual. `GraphStamp::apply` overwrites this from the
         // header. Keep `return_class_root` so residual conversion can
         // prove the native ABI is rust-heap `String`.
-        if !lo.graph.return_is_str && fun_decl_string_return_is_ll_str_identity(llbc, fd) {
+        if !lo.graph.return_is_str
+            && fun_decl_string_return_is_ll_str_identity(llbc, fd, static_addrs.error_carrier)
+        {
             lo.graph.return_is_str = true;
         }
         lo.graph.return_container_root = dont_look_inside_return_container_root(

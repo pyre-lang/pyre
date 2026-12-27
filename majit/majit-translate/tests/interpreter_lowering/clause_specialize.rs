@@ -13,7 +13,7 @@ use common::{
 };
 use majit_charon_reader::Llbc;
 use majit_translate::{
-    CallPath, HostStaticAddrs,
+    CallPath, HostStaticAddrs, SemanticProgram,
     codewriter::{
         call::{CallControl, CallKind},
         policy::{DefaultJitPolicy, JitPolicy, contains_unsupported_variable_type},
@@ -22,20 +22,90 @@ use majit_translate::{
     model::{CallTarget, ConcreteType, FunctionGraph, OpKind, SpaceOperation, ValueType},
 };
 
+/// The dict functions of `pyre_object`, lowered once and checked by the
+/// helpers it calls.
 #[test]
-fn rdict_string_and_objectkey_instantiations_resolve_distinct_eq() {
+fn dict_program_graphs() {
     let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         std::slice::from_ref(llbc),
         HostStaticAddrs::default(),
-        &["celldict", "dictmultiobject", "rordereddict"],
         &[
-            "_orig_module_dict_entries_get",
+            "celldict",
+            "dictmultiobject",
+            "identitydict",
+            "lowlevel_string",
+            "rordereddict",
+            "rordereddict_entries",
+        ],
+        &[
+            "_orig_dict_entries_insert_hashed",
             "_orig_dict_entries_probe_object",
+            "_orig_module_dict_entries_get",
+            "_orig_w_dict_lookup_identity_strategy",
+            "dict_entries_insert_hashed",
+            "dict_entries_value_set_at",
+            "get_value",
+            "get_value_with_hash",
+            "hash",
+            "hash_of",
+            "ll_dict_hash_of",
+            "ll_dict_lookup",
+            "ll_dict_lookup_orig",
+            "ll_dict_lookup_trampoline",
+            "ll_dict_setitem",
+            "ll_dict_setitem_lookup_done",
+            "ll_dict_setitem_lookup_done_orig",
+            "module_dict_entries_insert_block",
+            "nth_key",
+            "w_dict_delitem_int_strategy",
+            "w_dict_lookup_checked",
+            "w_dict_lookup_int_strategy",
+            "w_dict_store_bytes_strategy",
+            "w_dict_store_int_strategy",
+            "w_dict_store_object_strategy",
+            "write_i64",
         ],
     )
-    .expect("lower the two RDict callers");
+    .expect("lower the dict program");
+    check_rdict_string_and_objectkey_instantiations_resolve_distinct_eq(&program);
+    check_object_key_eqv_spec_has_no_borrow_trait_call_and_calls_object_key_eq(&program);
+    check_dict_entries_value_set_at_writes_the_entry_value_in_place(&program);
+    check_identitykey_get_slot_does_not_cast_objectkey_entry(&program);
+    check_identitykey_get_slot_does_not_recast_monomorph_entry(&program);
+    check_int_dict_lookup_orig_is_unroll_safe(&program);
+    check_int_strategy_getitem_calls_hash_of_and_lookup(&program);
+    check_lookup_int_strategy_is_looked_inside_from_checked(&program);
+    check_integer_repr_hash_hash_is_int_inout(&program);
+    check_intkeyhasher_write_i64_is_setfield_not_raw_store(&program);
+    check_copy_struct_item_of_str_key_entry_has_a_graph(&program);
+    check_dict_get_set_graphs_drop_interior_malloc(&program);
+    crate::rdict_len_field::check_identity_and_module_lookup_residualize_distinct_instantiations(
+        &program,
+    );
+    crate::calldescr_kinds_mir::check_int_dict_keys_are_int(&program);
+    // It clears the annotations of the graphs it reads, so it is last.
+    check_objectkey_setitem_lookup_done_orig_resolves_concretetype(&program);
+}
 
+/// The set functions of `pyre_object`, lowered once and checked by the
+/// helpers it calls.
+#[test]
+fn set_program_graphs() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["setobject", "rordereddict", "rordereddict_entries"],
+        &["add", "key_at", "w_set_add_checked"],
+    )
+    .expect("lower the set program");
+    check_objectkey_unit_entries_item_ptr_is_interior_ptr(&program);
+    check_setitem_void_residual_has_a_concrete_graph(&program);
+    crate::dyn_fat_vtable::check_set_strategy_add_family_has_six_impls_and_regular_ict(&program);
+}
+
+fn check_rdict_string_and_objectkey_instantiations_resolve_distinct_eq(program: &SemanticProgram) {
     let specialized: Vec<_> = program
         .functions
         .iter()
@@ -119,19 +189,9 @@ fn mk_i64_and_string_spec_graphs_have_int_and_ref_returns() {
 /// blanket `Equivalent` instance: reflexive `Borrow<T> for T`) does not
 /// call the `Borrow::borrow` trait method, and compares with
 /// `ObjectKey::eq`. The identity borrow is not a residual call.
-#[test]
-fn object_key_eqv_spec_has_no_borrow_trait_call_and_calls_object_key_eq() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["celldict", "dictmultiobject", "rordereddict"],
-        &[
-            "_orig_module_dict_entries_get",
-            "_orig_dict_entries_probe_object",
-        ],
-    )
-    .expect("lower the two RDict callers");
+fn check_object_key_eqv_spec_has_no_borrow_trait_call_and_calls_object_key_eq(
+    program: &SemanticProgram,
+) {
     let eqv: Vec<_> = program
         .functions
         .iter()
@@ -293,17 +353,7 @@ fn monomorphic_caller_specializes_by_value_type_only_generic() {
 /// `InteriorPtrRepr`, so the entry address is formed inside this body:
 /// the graph calls neither `entry_at_mut` nor `entries_item_ptr`. The
 /// barrier comes before the store.
-#[test]
-fn dict_entries_value_set_at_writes_the_entry_value_in_place() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict", "rordereddict_entries"],
-        &["dict_entries_value_set_at"],
-    )
-    .expect("lower dict_entries_value_set_at");
-
+fn check_dict_entries_value_set_at_writes_the_entry_value_in_place(program: &SemanticProgram) {
     let setter = program
         .functions
         .iter()
@@ -386,17 +436,7 @@ fn dict_entries_value_set_at_writes_the_entry_value_in_place() {
 /// raw-only). A leftover `__cast_instance_intrinsic` onto unsuffixed
 /// `GcEntries` then getattr `items` is the annotator skip (`Array` has
 /// no named `items`).
-#[test]
-fn objectkey_unit_entries_item_ptr_is_interior_ptr() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["setobject", "rordereddict", "rordereddict_entries"],
-        &["key_at"],
-    )
-    .expect("lower setobject key_at");
-
+fn check_objectkey_unit_entries_item_ptr_is_interior_ptr(program: &SemanticProgram) {
     let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let unit_ptrs: Vec<_> = program
         .functions
@@ -465,18 +505,8 @@ fn objectkey_unit_entries_item_ptr_is_interior_ptr() {
 /// Identity-key `get_slot` must not recast the inlined `DICTENTRY` onto
 /// `Entry<ObjectKey, …>`. That ClassDef leaking into another-K spec is
 /// `mergeinputargs` UnionError (`lltype.py` `Struct` is not a class).
-#[test]
-fn identitykey_get_slot_does_not_cast_objectkey_entry() {
+fn check_identitykey_get_slot_does_not_cast_objectkey_entry(program: &SemanticProgram) {
     use majit_translate::model::cast_instance_root;
-
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["identitydict", "rordereddict", "rordereddict_entries"],
-        &["nth_key"],
-    )
-    .expect("lower identitydict nth_key");
 
     let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let slots: Vec<_> = program
@@ -526,18 +556,8 @@ fn identitykey_get_slot_does_not_cast_objectkey_entry() {
 /// `mergeinputargs` UnionError of two monomorph ClassDefs.
 /// IdentityKey `get_slot` and `entries_item_ptr` (via `entry_valid` /
 /// `entry_ptr`) must not recast the ITEM.
-#[test]
-fn identitykey_get_slot_does_not_recast_monomorph_entry() {
+fn check_identitykey_get_slot_does_not_recast_monomorph_entry(program: &SemanticProgram) {
     use majit_translate::model::cast_instance_root;
-
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["identitydict", "rordereddict", "rordereddict_entries"],
-        &["nth_key"],
-    )
-    .expect("lower identitydict nth_key");
 
     let names: Vec<_> = program.functions.iter().map(|f| f.name.as_str()).collect();
     assert!(
@@ -734,21 +754,7 @@ fn spec_copy_keeps_bare_lltype_malloc_typed() {
 /// from a `BuildHasher` spec copy. `look_inside_graph` declines a loopy copy
 /// that dropped `_jit_unroll_safe_`, and the call then residualizes at a
 /// symbolic fnaddr.
-#[test]
-fn int_dict_lookup_orig_is_unroll_safe() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict"],
-        &[
-            "ll_dict_lookup_orig",
-            "ll_dict_lookup_trampoline",
-            "w_dict_store_int_strategy",
-            "w_dict_delitem_int_strategy",
-        ],
-    )
-    .expect("lower int-strategy store and ll_dict_lookup_orig");
+fn check_int_dict_lookup_orig_is_unroll_safe(program: &SemanticProgram) {
     let lookups: Vec<_> = program
         .functions
         .iter()
@@ -769,8 +775,7 @@ fn int_dict_lookup_orig_is_unroll_safe() {
 /// `ll_dict_lookup` (or the look_inside_iff trampoline). `fnkeyhash`
 /// for `IntDictStrategy` is `ll_hash_int` (`rint.py`); the trampoline
 /// is `OS_DICT_LOOKUP`.
-#[test]
-fn int_strategy_getitem_calls_hash_of_and_lookup() {
+fn check_int_strategy_getitem_calls_hash_of_and_lookup(program: &SemanticProgram) {
     let llbc = load_llbc(OBJECT_LLBC);
     let harvested = harvest_hints_from_llbcs(std::slice::from_ref(llbc));
     let trampoline_rows: Vec<_> = harvested
@@ -787,22 +792,6 @@ fn int_strategy_getitem_calls_hash_of_and_lookup() {
         }),
         "trampoline harvest missing ordereddict.lookup argnames: {trampoline_rows:?}"
     );
-
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict"],
-        &[
-            "w_dict_lookup_int_strategy",
-            "get_value",
-            "get_value_with_hash",
-            "ll_dict_hash_of",
-            "ll_dict_lookup",
-            "ll_dict_lookup_orig",
-            "ll_dict_lookup_trampoline",
-        ],
-    )
-    .expect("lower int-strategy getitem");
 
     let mut calls = Vec::new();
     for f in &program.functions {
@@ -859,26 +848,7 @@ fn call_target_debug(op: &SpaceOperation) -> Option<String> {
 /// `w_dict_lookup_checked` must Regular-call `w_dict_lookup_int_strategy`,
 /// and that callee must be looked inside so the trampoline residual is
 /// `OS_DICT_LOOKUP` (`rordereddict.py` `ll_dict_lookup`).
-#[test]
-fn lookup_int_strategy_is_looked_inside_from_checked() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict"],
-        &[
-            "w_dict_lookup_checked",
-            "w_dict_lookup_int_strategy",
-            "get_value",
-            "get_value_with_hash",
-            "ll_dict_hash_of",
-            "ll_dict_lookup",
-            "ll_dict_lookup_orig",
-            "ll_dict_lookup_trampoline",
-        ],
-    )
-    .expect("lower checked/int-strategy");
-
+fn check_lookup_int_strategy_is_looked_inside_from_checked(program: &SemanticProgram) {
     let mut cc = CallControl::new();
     cc.set_struct_fields(program.struct_fields.clone());
     let mut checked_path = None;
@@ -976,6 +946,10 @@ fn lookup_int_strategy_is_looked_inside_from_checked() {
 /// `ll_hash_int` (`rint.py` `intmask`), `RDictKeyHash<i64> for IntKeyHash`.
 /// Other keys look inside `ll_dict_hash_of` so `Hash::hash` /
 /// `Hasher::finish` / `BuildHasher::build_hasher` run from their bodies.
+///
+/// It has its own program: a lookup by an `i64` key does call
+/// `ll_dict_hash_of` (`RDict::hash_of`), so the functions of
+/// [`dict_program_graphs`] hold that instantiation.
 #[test]
 fn rdict_hash_of_is_looked_inside() {
     let llbc = load_llbc(OBJECT_LLBC);
@@ -1109,24 +1083,7 @@ fn rdict_hash_of_is_looked_inside() {
 /// IntegerRepr `Hash::hash` (`rint.py` `ll_hash_int`): `&mut H` is the
 /// hasher word in and the hasher word out. Integer keys lower to the
 /// hasher's `write_*` (`core::hash`); identity is what that body does.
-#[test]
-fn integer_repr_hash_hash_is_int_inout() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict", "lowlevel_string"],
-        &[
-            "w_dict_store_int_strategy",
-            "w_dict_store_object_strategy",
-            "w_dict_store_bytes_strategy",
-            "ll_dict_setitem_lookup_done_orig",
-            "ll_dict_hash_of",
-            "hash",
-            "write_i64",
-        ],
-    )
-    .expect("lower IntegerRepr Hash::hash");
+fn check_integer_repr_hash_hash_is_int_inout(program: &SemanticProgram) {
     let start_inputs = |f: &majit_translate::SemanticFunction| -> Vec<ValueType> {
         let graph = f.graph();
         graph
@@ -1268,16 +1225,7 @@ fn integer_repr_hash_hash_is_int_inout() {
 /// has no field (`rint.py` `ll_hash_int`): `(*self).0 = v` rebinds the
 /// hasher word. `raw_store` / `setfield` of the Int-bank word would treat
 /// the hash value as an address.
-#[test]
-fn intkeyhasher_write_i64_is_setfield_not_raw_store() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject"],
-        &["write_i64"],
-    )
-    .expect("lower IntKeyHasher::write_i64");
+fn check_intkeyhasher_write_i64_is_setfield_not_raw_store(program: &SemanticProgram) {
     let writes: Vec<_> = program
         .functions
         .iter()
@@ -1354,16 +1302,7 @@ fn intkeyhasher_write_i64_is_setfield_not_raw_store() {
 /// `FunctionDesc.cachedgraph` keeps the argument specialization of a
 /// Void residual. `GraphAnalyzer.analyze` must see its concrete fields,
 /// including the set table's `num_live_items` after an insertion.
-#[test]
-fn setitem_void_residual_has_a_concrete_graph() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["setobject", "rordereddict", "rordereddict_entries"],
-        &["add"],
-    )
-    .expect("lower set strategy add");
+fn check_setitem_void_residual_has_a_concrete_graph(program: &SemanticProgram) {
     let residuals: Vec<_> = program
         .functions
         .iter()
@@ -1431,28 +1370,15 @@ fn setitem_void_residual_has_a_concrete_graph() {
 /// aggregate malloc. The Skip arm then clears annotations and runs
 /// `legacy_annotator::annotate` then `resolve_types`
 /// (`rtyper.py` `setconcretetype`).
-#[test]
-fn objectkey_setitem_lookup_done_orig_resolves_concretetype() {
+fn check_objectkey_setitem_lookup_done_orig_resolves_concretetype(program: &SemanticProgram) {
     use majit_translate::translator::rtyper::legacy_annotator::annotate;
     use majit_translate::translator::rtyper::legacy_resolve::resolve_types;
 
-    let llbc = load_llbc(OBJECT_LLBC);
     // `dict_entries_insert_hashed` is the look-inside caller whose
     // `_orig_` body does `entries.insert(ObjectKey { .. }, value)`.
     // `FunctionDesc.cachedgraph` then builds
     // `ll_dict_setitem_lookup_done_orig__spec_ObjectKey_…`. The
     // display leaf of that copy is `SemanticFunction.name`.
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict"],
-        &[
-            "dict_entries_insert_hashed",
-            "_orig_dict_entries_insert_hashed",
-            "ll_dict_setitem_lookup_done_orig",
-        ],
-    )
-    .expect("lower object-key insert");
     let graphs: Vec<_> = program
         .functions
         .iter()
@@ -1516,16 +1442,7 @@ fn objectkey_setitem_lookup_done_orig_resolves_concretetype() {
 /// tests `K::GC_REF_OFFSETS.is_empty()`, which borrows the associated slice
 /// through `&*s`; only its length is known. Without this graph every caller
 /// up to `insert_with_hash` has no annotation.
-#[test]
-fn copy_struct_item_of_str_key_entry_has_a_graph() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["celldict", "rordereddict", "rordereddict_entries"],
-        &["module_dict_entries_insert_block"],
-    )
-    .expect("lower module_dict_entries_insert_block");
+fn check_copy_struct_item_of_str_key_entry_has_a_graph(program: &SemanticProgram) {
     let copy = program
         .functions
         .iter()
@@ -1565,25 +1482,7 @@ fn copy_struct_item_of_str_key_entry_has_a_graph() {
 /// returns the pointer (`entries_item_ptr`) escapes that graph and is
 /// excluded. Every other `ll_dict_lookup` / `ll_dict_setitem` graph
 /// drops the word.
-#[test]
-fn dict_get_set_graphs_drop_interior_malloc() {
-    let llbc = load_llbc(OBJECT_LLBC);
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict"],
-        &[
-            "ll_dict_lookup",
-            "ll_dict_lookup_orig",
-            "ll_dict_lookup_trampoline",
-            "ll_dict_setitem",
-            "ll_dict_setitem_lookup_done",
-            "ll_dict_setitem_lookup_done_orig",
-            "dict_entries_insert_hashed",
-            "_orig_dict_entries_insert_hashed",
-        ],
-    )
-    .expect("lower dict get/set");
+fn check_dict_get_set_graphs_drop_interior_malloc(program: &SemanticProgram) {
     let graphs: Vec<_> = program
         .functions
         .iter()

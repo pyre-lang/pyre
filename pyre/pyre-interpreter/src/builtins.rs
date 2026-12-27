@@ -8256,6 +8256,45 @@ fn builtin_issubclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 // they are space-level semantics shared between the builtin module,
 // weakproxy wrappers, and any future opcode dispatch.
 
+/// Whether the `__new__` of `kind`'s canonical class allocates the layout of
+/// `cls`. The class itself is the common argument and needs no layout walk.
+fn exc_new_allocates(kind: pyre_object::interp_exceptions::ExcKind, cls: PyObjectRef) -> bool {
+    std::ptr::eq(
+        cls,
+        pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind),
+    ) || pyre_object::interp_exceptions::exc_layout_owner(kind, cls).is_null()
+}
+
+/// `cls.__new__(cls, *args)` for a `cls` whose instance fields come from a
+/// base other than the one whose `__new__` was looked up.
+#[cold]
+#[majit_macros::dont_look_inside]
+fn exc_new_by_layout_owner(
+    kind: pyre_object::interp_exceptions::ExcKind,
+    cls: PyObjectRef,
+    args: &[PyObjectRef],
+) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let mut flat = Vec::with_capacity(1 + args.len());
+    flat.push(cls);
+    flat.extend_from_slice(args);
+    let base = pyre_object::gc_roots::pin_roots(&flat);
+    let owner = pyre_object::interp_exceptions::exc_layout_owner(
+        kind,
+        pyre_object::gc_roots::shadow_stack_get(base),
+    );
+    let Some(new_descr) = (unsafe { crate::baseobjspace::lookup_in_type(owner, "__new__") }) else {
+        let name = unsafe { pyre_object::w_type_get_name(owner) };
+        return Err(crate::PyError::type_error(format!(
+            "cannot create '{name}' instances"
+        )));
+    };
+    let flat: Vec<PyObjectRef> = (0..flat.len())
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
+        .collect();
+    crate::call::call_function_impl_result(new_descr, &flat)
+}
+
 /// Exception type constructor — called as e.g. `ValueError("msg")`.
 ///
 /// `W_BaseException.descr_init` stores the constructor positional
@@ -8270,6 +8309,11 @@ macro_rules! exc_constructor {
             cls: Option<PyObjectRef>,
             args: &[PyObjectRef],
         ) -> Result<PyObjectRef, crate::PyError> {
+            if let Some(cls) = cls
+                && !exc_new_allocates($kind, cls)
+            {
+                return exc_new_by_layout_owner($kind, cls, args);
+            }
             // `interp_exceptions.py W_BaseException.descr_init`:
             // `self.args_w = args_w`.  The string form of the exception
             // is derived from `args_w` on demand (`descr_str`), so the
@@ -8538,7 +8582,10 @@ crate::builtin_wrapper_descriptor!(
 pub fn __majit_wrap_exc_value_error_descr_new(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() == 2 && !args[0].is_null() {
+    if args.len() == 2
+        && !args[0].is_null()
+        && exc_new_allocates(pyre_object::interp_exceptions::ExcKind::ValueError, args[0])
+    {
         return Ok(value_error_one_arg(args[0], args[1]));
     }
     // The four-word residual cannot see a longer tail, and a bare exception
@@ -18337,6 +18384,14 @@ fn compile_err_to_syntax_error_maybe_incomplete(
     // Slice the same string here, or a `\r\n` input reports a line that still
     // carries its carriage return and a lone-`\r` one finds no line at all.
     let source = &*crate::compile::universal_newline(source);
+    if let crate::compile::CompileError::Codegen(codegen) = &e
+        && matches!(
+            codegen.error,
+            crate::compile::codegen::error::CodegenErrorType::MemoryError
+        )
+    {
+        return crate::PyError::memory_error("");
+    }
     use rustpython_compiler::parser::{
         InterpolatedStringErrorType, LexicalErrorType, ParseErrorType,
     };
@@ -31082,6 +31137,31 @@ mod tests {
     }
 
     #[test]
+    fn exc_layout_owner_is_the_class_that_adds_the_fields() {
+        use pyre_object::interp_exceptions::{ExcKind, exc_layout_owner};
+        let _ = new_builtin_module_dict();
+        let class = |name| lookup_exc_class(name).unwrap();
+        for (kind, cls, owner) in [
+            (ExcKind::ValueError, "StopIteration", "StopIteration"),
+            (ExcKind::Exception, "FileNotFoundError", "OSError"),
+            (
+                ExcKind::BaseException,
+                "ExceptionGroup",
+                "BaseExceptionGroup",
+            ),
+        ] {
+            assert_eq!(exc_layout_owner(kind, class(cls)), class(owner), "{cls}");
+        }
+        for (kind, cls) in [
+            (ExcKind::ValueError, "ValueError"),
+            (ExcKind::Exception, "ValueError"),
+            (ExcKind::OSError, "FileNotFoundError"),
+        ] {
+            assert!(exc_layout_owner(kind, class(cls)).is_null(), "{cls}");
+        }
+    }
+
+    #[test]
     fn exception_layout_kind_follows_best_base_not_new_gateway() {
         let _ = new_builtin_module_dict();
         let value_error = lookup_exc_class("ValueError").unwrap();
@@ -31123,8 +31203,10 @@ mod tests {
     fn return_yield_reports_invalid_syntax_at_the_yield_token() {
         let _ = new_builtin_module_dict();
         let source = "def f():\n    return yield 42\n";
-        let err = crate::pyparser::pyparse::compile_source(source, crate::compile::Mode::Exec)
-            .expect_err("return yield 42 must fail to compile");
+        let Err(err) = crate::pyparser::pyparse::compile_source(source, crate::compile::Mode::Exec)
+        else {
+            panic!("return yield 42 must fail to compile");
+        };
         let mut pyerr = compile_err_to_syntax_error(err, source, crate::compile::Mode::Exec);
         let exc = pyerr.to_exc_object();
         let msg = crate::baseobjspace::syntax_error_attr(exc, "msg");
@@ -31221,8 +31303,9 @@ mod tests {
                 10,
             ),
         ] {
-            let err = crate::pyparser::pyparse::compile_source(source, mode)
-                .expect_err("yield before comprehension must fail to compile");
+            let Err(err) = crate::pyparser::pyparse::compile_source(source, mode) else {
+                panic!("yield before comprehension must fail to compile");
+            };
             let mut pyerr = compile_err_to_syntax_error(err, source, mode);
             let exc = pyerr.to_exc_object();
             let msg = crate::baseobjspace::syntax_error_attr(exc, "msg");
@@ -31420,8 +31503,10 @@ mod tests {
                 "global x",
             ),
         ] {
-            let error =
-                crate::compile::compile_source(source, crate::compile::Mode::Exec).unwrap_err();
+            let Err(error) = crate::compile::compile_source(source, crate::compile::Mode::Exec)
+            else {
+                panic!("global/nonlocal conflict must fail to compile");
+            };
             let start = source.find(declaration).unwrap();
             assert_eq!(
                 global_nonlocal_conflict_span(&error, source),
@@ -31434,7 +31519,9 @@ mod tests {
         }
 
         let source = "def f():\n  global x\n  def g():\n    nonlocal x";
-        let error = crate::compile::compile_source(source, crate::compile::Mode::Exec).unwrap_err();
+        let Err(error) = crate::compile::compile_source(source, crate::compile::Mode::Exec) else {
+            panic!("nested nonlocal must fail to compile");
+        };
         assert_eq!(global_nonlocal_conflict_span(&error, source), None);
     }
 

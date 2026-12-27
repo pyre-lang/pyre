@@ -4099,25 +4099,18 @@ impl<'a> Lowering<'a> {
         // A native None initializes only the niche word. Do not read its
         // inactive buffer/length payload, especially not as a GC reference.
         let local_tag = if let Some((base, field)) = &native_src {
-            let bb = self.emit_bb(mir_bb);
-            let cap = self
+            let is_some = self
                 .graph
-                .push_op_var(
-                    bb,
-                    OpKind::FieldRead {
-                        base: base.clone(),
-                        field: field
-                            .clone()
-                            .with_taken_by_address(false)
-                            .with_inline_vec(false)
-                            .with_vec_part(crate::model::VecFieldPart::Cap),
-                        ty: ValueType::Int,
-                        pure: false,
-                    },
-                    true,
-                )
-                .expect("native Option cap");
-            self.emit_host_variant_index(mir_bb, cap, &tag)
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            self.emit_option_field_is_some(
+                mir_bb,
+                base.clone(),
+                field.clone(),
+                crate::model::VecFieldPart::OptionCap,
+                false,
+                is_some.clone(),
+            );
+            is_some
         } else {
             self.emit_local_option_vec_tag(mir_bb, src.clone(), field_ty)
         };
@@ -6621,7 +6614,11 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         list: Variable,
     ) -> Variable {
-        if list.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+        if list
+            .concretetype()
+            .as_ref()
+            .is_some_and(lltype_is_raw_char_array_ptr)
+        {
             // Already the items address (`rffi.py` `CCHARP`). A second
             // `nonmoving_raw_ptr_for_resizable_list` would annotate the
             // CCHARP as a list (`rgc.py` `_check_resizable_list_of_chars`).
@@ -6678,7 +6675,11 @@ impl<'a> Lowering<'a> {
         // `VEC_CAP_WORD`. A CCHARP items word is already that
         // window; pairing it again reads `{cap, ptr, len}` from the
         // payload.
-        if list.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+        if list
+            .concretetype()
+            .as_ref()
+            .is_some_and(lltype_is_raw_char_array_ptr)
+        {
             return Err(LowerError::Unsupported(
                 "emit_list_to_window: window data word without a length".to_string(),
             ));
@@ -7453,7 +7454,11 @@ impl<'a> Lowering<'a> {
         if let Some(len) = self.window_len_companion(&var) {
             return Ok((self.ensure_window_ccharp(mir_bb, var), len));
         }
-        if var.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+        if var
+            .concretetype()
+            .as_ref()
+            .is_some_and(lltype_is_raw_char_array_ptr)
+        {
             return Err(LowerError::Unsupported(
                 "owner_to_window: window data word without a length".to_string(),
             ));
@@ -8195,8 +8200,9 @@ impl<'a> Lowering<'a> {
         // yields Unicode scalars (`Utf8StringIterator`), so it is not a
         // byte view and keeps the ordinary call.
         // `<String as AsRef<[u8]>>::as_ref` is `as_bytes`.
-        // A Rust-heap `String` receiver is converted to `STR` first
-        // ([`Self::str_of_heap_string_receiver`]).
+        // A Rust-heap `String` receiver keeps the pre-existing `as_bytes`
+        // identity for len / eq / iteration consumers; its window conversion
+        // is a separate follow-up.
         let byte_view = leaf == Some("as_bytes")
             || (leaf == Some("bytes") && path.contains("str"))
             || is_as_ref_byte_view(leaf, dest_ty, self.llbc);
@@ -11419,6 +11425,7 @@ impl<'a> Lowering<'a> {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: crate::model::LinkArg::Value(value),
                     ty,
@@ -12555,20 +12562,20 @@ impl<'a> Lowering<'a> {
     /// the buffer address, not the GcArray, so it is not this dest.
     ///
     /// Storage is the `FLAG_UNSIGNED` overlay (`rrustvec.rs
-    /// rust_vec_lltype`): one word, the header address, 0 = `None`.
+    /// rust_vec_lltype`): one word, the nullable header.
     /// `as_deref` takes `&self`. A Signed receiver is that word: a
     /// FieldRead of the overlay on a GC owner is getfield of the value
     /// (`rewrite_op_getfield`; `taken_by_address` still yields the
     /// field's value). A remaining Ref receiver whose producer is that
     /// FieldRead is the same overlay word. Any other Ref is the address
     /// of the overlay (`RawLoad` of `WORD` bytes). Disc is
-    /// `ne(header, 0)` (`rint.py` `IntegerRepr.rtype_bool`). On a GC
+    /// `header is not None` (`rnone.py` `rtype_is_None`). On a GC
     /// parent's inline field `finish_gc_header_views` rewrites it to
     /// the cap-niche test, as for `__discriminant`. A tagged
     /// `__discriminant` / `__pos_0` diamond would read a two-word Option
     /// the overlay does not store.
     ///
-    /// Header 0 is the common `Arguments::new` keyword-names path. The
+    /// A null header is the common `Arguments::new` keyword-names path. The
     /// diamond keeps that arm off the `dont_look_inside` helper.
     pub(in crate::front::mir) fn try_lower_option_of_rust_vec_as_deref(
         &mut self,
@@ -12622,42 +12629,33 @@ impl<'a> Lowering<'a> {
         let Some(list_root) = object_pointer_gcarray_list_root(&payload, self.llbc) else {
             return Ok(false);
         };
+        let (Some(null), Some(header_ty)) = (
+            option_of_rust_vec_null(&receiver_ty, self.llbc),
+            tyref_option_of_rust_vec_projection(&receiver_ty, self.llbc),
+        ) else {
+            return Ok(false);
+        };
         let null_cast = self.option_niche_null_cast(dest_ty);
         let bb_id = self.emit_bb(mir_bb);
         let kind = crate::model::FunctionGraph::concretetype_of(&recv);
-        let header = match kind {
-            crate::model::ConcreteType::Signed => recv,
-            crate::model::ConcreteType::Void => self
-                .graph
-                .push_op_var(bb_id, OpKind::ConstInt(0), true)
-                .expect("ConstInt"),
-            _ if self.recv_is_gc_overlay_field_value(&recv) => {
-                push_cast_ptr_to_int(&mut self.graph, bb_id, recv)
-            }
-            // `&Option<Vec>` Input is the field address (`RawLoad`).
-            // An unstamped phi is the overlay SSA word (`Option::map` dest);
-            // loading it as a pointer leaves the ref register unwritten on
-            // the None arm (`flatten.py` `insert_renamings` same-kind copy).
-            _ if self.recv_is_ref_input(&recv) => {
-                let offset = self
-                    .graph
-                    .push_op_var(bb_id, OpKind::ConstInt(0), true)
-                    .expect("ConstInt");
-                self.emit_raw_tag_load(mir_bb, recv, offset, crate::layout::target_word_size())
-            }
-            crate::model::ConcreteType::Unknown => {
-                crate::model::FunctionGraph::set_concretetype_of_inline(
-                    &recv,
-                    crate::model::ConcreteType::Signed,
-                );
+        let word = match kind {
+            crate::model::ConcreteType::Signed
+            | crate::model::ConcreteType::GcRef
+            | crate::model::ConcreteType::Unknown
+                if !self.recv_is_ref_input(&recv) || self.recv_is_gc_overlay_field_value(&recv) =>
+            {
+                // An unstamped phi is the header its arms hold (`flatten.py`
+                // `insert_renamings` copies within one kind).
+                if kind == crate::model::ConcreteType::Unknown {
+                    recv.set_concretetype(Some(rust_vec_header_lltype(
+                        header_ty.kind,
+                        Some(&header_ty.annotation_item),
+                    )));
+                }
                 recv
             }
-            // Residual `Option::map` dest is a GC Option until the
-            // combinator post-pass rewrites it to the overlay word.
-            // `cast_ptr_to_int` keeps the same SSA in the int bank so
-            // flatten does not `ref_copy` a register the None arm never
-            // wrote (`flatten.py` `insert_renamings`).
-            crate::model::ConcreteType::GcRef => push_cast_ptr_to_int(&mut self.graph, bb_id, recv),
+            crate::model::ConcreteType::Void => null.push(&mut self.graph, bb_id),
+            // `&Option<Vec>` Input is the field address (`RawLoad`).
             _ => {
                 let offset = self
                     .graph
@@ -12666,28 +12664,13 @@ impl<'a> Lowering<'a> {
                 self.emit_raw_tag_load(mir_bb, recv, offset, crate::layout::target_word_size())
             }
         };
-        let disc = self.graph.alloc_value_var();
-        let zero = self.graph.alloc_value_var();
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(zero.clone()),
-            kind: OpKind::ConstInt(0),
-        });
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(disc.clone()),
-            kind: OpKind::BinOp {
-                op: "ne".to_string(),
-                lhs: header.clone(),
-                rhs: zero,
-                result_ty: ValueType::Int,
-            },
-        });
+        let header = self
+            .recast_option_vec_word(mir_bb, word, &receiver_ty)
+            .expect("the receiver's items are one word");
         // A GC parent's inline `Option<Vec>` stores the host cap-niched header;
-        // `finish_gc_header_views` rewrites this disc to `cap != None niche`
+        // `finish_gc_header_views` rewrites this tag to `cap != None niche`
         // (`rptr.py` `InteriorPtrRepr`: the field follows its parent's storage).
-        if tyref_is_option_of_inline_vec(&receiver_ty, self.llbc) {
-            self.native_header_tag_sites
-                .push((disc.clone(), clone_tyref(&receiver_ty)));
-        }
+        let disc = self.emit_local_option_vec_tag(mir_bb, header.clone(), &receiver_ty);
         self.close_call_diamond(
             mir_bb,
             target,
@@ -13799,46 +13782,32 @@ impl<'a> Lowering<'a> {
     ) {
         let dest_is_str =
             tyref_strips_to_str(dest_ty, self.llbc) || tyref_is_string_value(dest_ty, self.llbc);
-        if dest_is_str && let Some(res) = self.str_of_heap_string_receiver(bb_id, &arg, arg_ty) {
+        let typed_heap_string = arg_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, self.llbc))
+            && arg.concretetype().as_ref()
+                != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
+        if dest_is_str
+            && (typed_heap_string
+                || crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg)
+                || self.copied_input_is_rust_heap_string(&arg))
+        {
+            let res = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+            stamp_as_rstr_str(&res);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(res.clone()),
+                kind: OpKind::UnaryOp {
+                    op: "str".to_string(),
+                    operand: arg,
+                    result_ty: ValueType::Str,
+                },
+            });
             self.string_byte_view_locals
                 .retain(|&local| local != dest_local);
             self.local_var[dest_local] = Some(LocalValue::One(res));
         } else {
             self.alias_dest_to_arg0_inherit(dest_local, arg, arg_locals);
         }
-    }
-
-    /// `str(arg)` when `arg` is a rust-heap `String` header: `Repr.rtype_str`
-    /// copies `{cap, ptr, len}` into a fresh `STR`. `None` when `arg` is
-    /// already an `STR`.
-    pub(in crate::front::mir) fn str_of_heap_string_receiver(
-        &mut self,
-        bb_id: crate::model::BlockId,
-        arg: &Variable,
-        arg_ty: Option<&TyRef>,
-    ) -> Option<Variable> {
-        let typed_heap_string = arg_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, self.llbc))
-            && arg.concretetype().as_ref()
-                != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
-        if !typed_heap_string
-            && !crate::front::mir::interpolant_is_rust_heap_string(&self.graph, arg)
-            && !self.copied_input_is_rust_heap_string(arg)
-        {
-            return None;
-        }
-        let res = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
-        stamp_as_rstr_str(&res);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(res.clone()),
-            kind: OpKind::UnaryOp {
-                op: "str".to_string(),
-                operand: arg.clone(),
-                result_ty: ValueType::Str,
-            },
-        });
-        Some(res)
     }
 
     /// Follow `FrameState.copy` identities (`input_copied_from`) to a

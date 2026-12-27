@@ -202,11 +202,11 @@ impl<'a> Lowering<'a> {
                 // `rust_vec_header_to_raw_owned(word: usize)` expects `r_uint`
                 // (`SomeInteger(unsigned=true)`). `args[i]` may be `Ptr(RustVec)`
                 // (`SomeRustVec`) or `Signed`; cast pointer -> `Signed` via
-                // `lltype.cast_ptr_to_int` (`option_rust_vec_store_operand`) and
+                // `lltype.cast_ptr_to_int` (`raw_pointer_word`) and
                 // wrap in `r_uint` (`rarithmetic_mask`) so `mergeinputargs`
                 // matches `word: usize` without `RustVec ∪ Integer` or `int ∪ r_uint`.
                 let bb_id = self.emit_bb(mir_bb);
-                let signed = option_rust_vec_store_operand(&mut self.graph, bb_id, &args[i]);
+                let signed = raw_pointer_word(&mut self.graph, bb_id, &args[i]);
                 let word = if matches!(
                     signed.concretetype(),
                     Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Unsigned)
@@ -232,24 +232,38 @@ impl<'a> Lowering<'a> {
                     args[i].clone(),
                 )
             };
-            let mut copied = self.emit_path_call(mir_bb, helper, vec![arg], ValueType::Int);
-            // Both marshal helpers return `usize` (`SomeInteger(unsigned=true)`).
-            // Recast the header word back to `SomeRustVec` for both the real
-            // annotator and the legacy pipeline so callees see a `Vec` rather
-            // than failing `len(v)` with `'int' has no length`.
-            if let Some(proj) = tyref_rust_vec_projection(&inputs[i], self.llbc) {
-                let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
-                let root = format!("Vec<{}>", proj.annotation_item);
-                let cast = self.cast_ref_word(mir_bb, copied, &root);
-                cast.set_concretetype(Some(ptr_ty));
-                copied = cast;
-            } else {
-                stamp_rust_vec_header(&copied, &inputs[i], self.llbc);
-            }
-            self.note_object_vec_header(&copied);
-            args[i] = copied;
+            let copied = self.emit_path_call(mir_bb, helper, vec![arg], ValueType::Int);
+            args[i] = self.object_vec_header_of_word(mir_bb, copied, &inputs[i]);
         }
         keep
+    }
+
+    /// The `usize` header address a native copy helper returns, as the
+    /// `Vec` it is (`lltype.py` `cast_int_to_ptr`). A callee formal is
+    /// `SomeRustVec`; the integer has no `len`.
+    fn object_vec_header_of_word(
+        &mut self,
+        mir_bb: usize,
+        word: Variable,
+        vec_ty: &TyRef,
+    ) -> Variable {
+        let header = match tyref_rust_vec_projection(vec_ty, self.llbc) {
+            Some(proj) => {
+                let root = format!("Vec<{}>", proj.annotation_item);
+                let cast = self.cast_ref_word(mir_bb, word, &root);
+                cast.set_concretetype(Some(rust_vec_header_lltype(
+                    proj.kind,
+                    Some(&proj.annotation_item),
+                )));
+                cast
+            }
+            None => {
+                stamp_rust_vec_header(&word, vec_ty, self.llbc);
+                word
+            }
+        };
+        self.note_object_vec_header(&header);
+        header
     }
 
     /// `TO.OF` of `<*T>::add` (`lltype.py` `direct_ptradd`). A GcArray-item
@@ -620,8 +634,15 @@ impl<'a> Lowering<'a> {
         // whether or not the JIT enters. Residual native ABI is still
         // rust-heap `String`; `handle_residual_call` converts once
         // (`lowlevel_string.rs` `jit_ll_str_from_rust_string`).
-        let string_return_is_ll_str = tyref_is_rust_heap_string(dest_class_ty, self.llbc)
-            && callee_fd.is_some_and(|fd| fun_decl_string_return_is_ll_str_identity(self.llbc, fd));
+        let callee_returns_ll_str = callee_fd.is_some_and(|fd| {
+            fun_decl_string_return_is_ll_str_identity(
+                self.llbc,
+                fd,
+                self.static_addrs.error_carrier,
+            )
+        });
+        let string_return_is_ll_str =
+            callee_returns_ll_str && tyref_is_rust_heap_string(dest_class_ty, self.llbc);
         // Declared `&str` / `Option<&str>` is one `Ptr(STR)` word
         // (`rstr.py` `StringRepr.lowleveltype`). Stamp from the dest
         // type, not from whether the Call later inlines: `InlineCall`
@@ -1352,8 +1373,6 @@ impl<'a> Lowering<'a> {
             }
             _ => Vec::new(),
         };
-        // The bytes of a formatted string, whose result is already an `STR`.
-        let format_str_view = call_dest_is_format_str_view(&call, self.llbc, &self.accum);
         for (mir_i, op) in call.args.into_iter().enumerate() {
             let index = mir_i;
             let ref_to_window = operand_tyref(&op)
@@ -1870,14 +1889,13 @@ impl<'a> Lowering<'a> {
             {
                 // Preserve the native copy and its ownership contract;
                 // `Transformer.handle_residual_call` supplies its fnaddr.
-                let result = self.emit_path_call(
+                let word = self.emit_path_call(
                     mir_bb,
                     "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header",
                     vec![src],
-                    self.value_type_of(&call.dest.ty),
+                    ValueType::Int,
                 );
-                stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
-                self.note_object_vec_header(&result);
+                let result = self.object_vec_header_of_word(mir_bb, word, &call.dest.ty);
                 let bb_id = self.emit_bb(mir_bb);
                 self.local_var[dest_local] = Some(LocalValue::One(result));
                 let target_bb = self.block_id[target];
@@ -3281,10 +3299,7 @@ impl<'a> Lowering<'a> {
                     // (`AbstractStringBuilderRepr.rtype_method_build`).
                     let arg = match self.builder_identity_string(mir_bb, &arg_locals)? {
                         Some(built) => built,
-                        None if format_str_view => args[0].clone(),
-                        None => self
-                            .str_of_heap_string_receiver(bb_id, &args[0], first_arg_ty.as_ref())
-                            .unwrap_or_else(|| args[0].clone()),
+                        None => args[0].clone(),
                     };
                     self.bind_str_source_to_dest(mir_bb, dest_local, arg);
                     let target_bb = self.block_id[target];
@@ -6981,7 +6996,7 @@ impl<'a> Lowering<'a> {
                     && !args[0]
                         .concretetype()
                         .as_ref()
-                        .is_some_and(lltype_is_ccharp)
+                        .is_some_and(lltype_is_raw_char_array_ptr)
                 {
                     if (first_arg_is_string_byte_view || self.var_is_str_repr(&args[0]))
                         && self.mir_target_is_const_eq_iter_position(target)
@@ -9707,6 +9722,7 @@ impl<'a> Lowering<'a> {
                                 owner_typeptr_hint: false,
                                 host_index: None,
                                 scalar_word: None,
+                                declared_fn_ptr: false,
                             },
                             ty: ValueType::Int,
                             pure: true,
@@ -9869,6 +9885,14 @@ impl<'a> Lowering<'a> {
                                 &method_name,
                             );
                             self.keep_dyn_call_receiver(mir_bb, &mut args);
+                            let signature = crate::dyn_method_signature_of(
+                                &call_arg_tys,
+                                &call.dest.ty,
+                                self.llbc,
+                                self.gc_struct_ids,
+                                self.static_addrs.error_carrier,
+                            )
+                            .map(Box::new);
                             OpKind::IndirectCall {
                                 funcptr,
                                 args,
@@ -9877,6 +9901,7 @@ impl<'a> Lowering<'a> {
                                     trait_root,
                                     method_name,
                                 )),
+                                signature,
                                 result_ty,
                             }
                         }
@@ -10282,6 +10307,22 @@ impl<'a> Lowering<'a> {
                     .or_else(|| fnptr_field_under_use(self.llbc, self.body, &dyn_operand))
                     .unwrap_or_else(|| dyn_operand.clone());
                 let indirect = self.dyn_indirect_target(&vtable_slot)?;
+                let signature = operand_place(&dyn_operand)
+                    .and_then(|place| {
+                        crate::fn_ptr_signature_of(
+                            &place.ty,
+                            self.llbc,
+                            self.gc_struct_ids,
+                            self.static_addrs.error_carrier,
+                        )
+                    })
+                    .map(|signature| {
+                        Box::new(if indirect.is_some() {
+                            crate::with_thin_receiver(signature)
+                        } else {
+                            signature
+                        })
+                    });
                 let harvested_fnptr_field = self.fnptr_struct_field_target(&vtable_slot);
                 // A stored `Ptr(FuncType)` call site in RPython writes
                 // `cast_instance_to_base_ptr` or `cast_instance_to_gcref`
@@ -10387,6 +10428,7 @@ impl<'a> Lowering<'a> {
                                 trait_root,
                                 method_name,
                             )),
+                            signature,
                             result_ty,
                         }
                     }
@@ -10422,6 +10464,7 @@ impl<'a> Lowering<'a> {
                         args,
                         graphs: Some(graphs),
                         family_key: None,
+                        signature,
                         result_ty,
                     }
                 } else if let Some((struct_path, field_name)) =
@@ -10442,6 +10485,7 @@ impl<'a> Lowering<'a> {
                             struct_path,
                             field_name,
                         )),
+                        signature,
                         result_ty,
                     }
                 } else if let Some(family) = fn_ptr_family {
@@ -10463,6 +10507,7 @@ impl<'a> Lowering<'a> {
                         args,
                         graphs,
                         family_key,
+                        signature,
                         result_ty,
                     }
                 } else if passes_pairs {
@@ -11715,12 +11760,19 @@ impl<'a> Lowering<'a> {
         // `?`-diamond rewiring pass (`front::result_exc`) that runs
         // after the body lowering completes.
         //
-        // A dyn vtable slot is `OpKind::IndirectCall` with `family_key`
-        // set. Trait methods stamp FUNC.RESULT as the Ok payload
-        // (`dont_look_inside_return_token`). A scalar payload lives in
-        // a different bank from the Result shell, so the same capture
-        // unwraps that call. A reference payload already shares the
-        // shell's Ref bank.
+        // A dyn vtable slot and a harvested struct FnPtr field are
+        // `OpKind::IndirectCall` with `family_key` set. Dest that
+        // `tyref_lowers_as_result_exc` accepts is the Result shell;
+        // `exceptiontransform.py` `create_exception_handling` gives
+        // the call an exception edge and the continue edge carries T.
+        // `remint_call_as_payload` mints a fresh variable for that T
+        // so the shell identity does not mix with the payload at phis.
+        // Sharing the Ref bank between a PyObject payload and the
+        // Result shell is why remint exists, not a reason to skip the
+        // site: skipping left a tail-forwarded IndirectCall with no
+        // LastException, and the callee rule then declined "no
+        // rewritable returns" (`has_tail_forwarded_call_result`
+        // matches only `Call`).
         let indirect_family_call = matches!(
             &op_kind,
             OpKind::IndirectCall {
@@ -11776,6 +11828,11 @@ impl<'a> Lowering<'a> {
                     ValueType::Void
                 } else if self.result_pair_slice_kind(&call.dest.ty).is_some() {
                     ValueType::Unsigned
+                } else if callee_returns_ll_str {
+                    // The payload the callee returns is already `Ptr(STR)`
+                    // (`rstr.py` `StringRepr.lowleveltype`), not the
+                    // rust-heap header the declared `Ok` type spells.
+                    ValueType::Str
                 } else {
                     ok_ty
                         .as_ref()
@@ -11791,38 +11848,32 @@ impl<'a> Lowering<'a> {
                         })
                         .unwrap_or(ValueType::Ref(None))
                 };
-            let payload_shares_shell_bank = matches!(
-                payload_ty,
-                ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder
-            );
-            if !indirect_family_call || !payload_shares_shell_bank {
-                // The Ok payload of a `SomePtr.call` is the low-level
-                // pointer. `result_exc` erases the Result shell, so its
-                // `cast_base_ptr_to_instance` goes on the normal edge
-                // (`apply_payload_recasts`).
-                if lowlevel_call_result && let ValueType::Ref(Some(root)) = &payload_ty {
-                    self.lowlevel_payload_recasts.push(
-                        crate::front::result_exc::LowLevelPayloadRecast {
-                            result: result_var.clone(),
-                            root: root.clone(),
-                        },
-                    );
-                }
-                self.result_exc_call_results
-                    .push(crate::front::result_exc::ResultExcCall {
+            // The Ok payload of a `SomePtr.call` is the low-level pointer.
+            // `result_exc` erases the Result shell, so its
+            // `cast_base_ptr_to_instance` goes on the normal edge
+            // (`apply_payload_recasts`).
+            if lowlevel_call_result && let ValueType::Ref(Some(root)) = &payload_ty {
+                self.lowlevel_payload_recasts.push(
+                    crate::front::result_exc::LowLevelPayloadRecast {
                         result: result_var.clone(),
-                        suffix,
-                        payload_ty,
-                        sum: crate::front::result_exc::exception_sum_of_result(
-                            &call.dest.ty,
-                            self.llbc,
-                            self.static_addrs.error_carrier,
-                        ),
-                        ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok")?,
-                        err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err")?,
-                        ok_len: None,
-                    });
+                        root: root.clone(),
+                    },
+                );
             }
+            self.result_exc_call_results
+                .push(crate::front::result_exc::ResultExcCall {
+                    result: result_var.clone(),
+                    suffix,
+                    payload_ty,
+                    sum: crate::front::result_exc::exception_sum_of_result(
+                        &call.dest.ty,
+                        self.llbc,
+                        self.static_addrs.error_carrier,
+                    ),
+                    ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok")?,
+                    err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err")?,
+                    ok_len: None,
+                });
         }
         // Capture `Iterator::next()` results (`Option<T>`-typed) for the
         // `next`-diamond rewiring pass (`front::iter_next`).  Recognition

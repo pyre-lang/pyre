@@ -5,8 +5,8 @@
 //! Vec header (`tyref_is_niche_option` is false;
 //! `vec_layout::option_none_cap_niche`). The predicates lower as a
 //! registered tag read and `as_mut` as a tagged diamond;
-//! `finish_gc_header_views` rewrites the tag to `cap != None niche`
-//! (`rptr.py` `InteriorPtrRepr`).
+//! `finish_gc_header_views` rewrites the tag to `getattr` + `is None`
+//! (`rnone.py` `rtype_is_None`), which jtransform compares on `cap`.
 
 use crate::common;
 
@@ -84,41 +84,20 @@ fn option_call_paths(graph: &FunctionGraph, leaf: &str) -> Vec<String> {
     paths
 }
 
-fn pending_bytes_cap_ne_none_niche(graph: &FunctionGraph) -> bool {
-    let niche = majit_translate::vec_layout::option_none_cap_niche(
-        majit_translate::layout::target_word_size(),
-    ) as u64;
-    let mut cap_results = Vec::new();
-    let mut niche_results = Vec::new();
-    let mut ne_pairs = Vec::new();
-    for block in &graph.blocks {
-        for op in &block.operations {
-            match &op.kind {
-                OpKind::FieldRead { field, .. }
-                    if field.name == "pending_bytes"
-                        && field.vec_part == Some(VecFieldPart::Cap) =>
-                {
-                    if let Some(result) = op.result.as_ref() {
-                        cap_results.push(result.clone());
-                    }
-                }
-                OpKind::ConstUInt(value) if *value == niche => {
-                    if let Some(result) = op.result.as_ref() {
-                        niche_results.push(result.clone());
-                    }
-                }
-                OpKind::BinOp {
-                    op: name, lhs, rhs, ..
-                } if name == "ne" => {
-                    ne_pairs.push((lhs.clone(), rhs.clone()));
-                }
-                _ => {}
-            }
-        }
-    }
-    ne_pairs
-        .iter()
-        .any(|(lhs, rhs)| cap_results.contains(lhs) && niche_results.contains(rhs))
+/// `getattr(pending_bytes) is None` whose niche word is `cap`.
+fn pending_bytes_is_none_test(graph: &FunctionGraph) -> bool {
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    ops().any(|op| {
+        let OpKind::FieldRead { field, .. } = &op.kind else {
+            return false;
+        };
+        field.name == "pending_bytes"
+            && field.vec_part == Some(VecFieldPart::OptionCap)
+            && ops().any(|test| {
+                matches!(&test.kind, OpKind::BinOp { op: name, lhs, .. }
+                    if name == "is_" && op.result.as_ref() == Some(lhs))
+            })
+    })
 }
 
 fn pending_bytes_raw_disc(graph: &FunctionGraph) -> bool {
@@ -138,7 +117,7 @@ fn pending_bytes_raw_disc(graph: &FunctionGraph) -> bool {
 }
 
 #[test]
-fn textio_pending_bytes_option_calls_read_the_cap_niche() {
+fn textio_pending_bytes_option_calls_are_none_tests() {
     let llbc = interpreter_llbc();
     for (method, option_call) in [
         ("write", "as_mut"),
@@ -156,8 +135,8 @@ fn textio_pending_bytes_option_calls_read_the_cap_niche() {
             "{method}: pending_bytes must not keep a raw __discriminant FieldRead on W_TextIOWrapper"
         );
         assert!(
-            pending_bytes_cap_ne_none_niche(&graph),
-            "{method}: {option_call} must be pending_bytes cap != option_none_cap_niche"
+            pending_bytes_is_none_test(&graph),
+            "{method}: {option_call} must be `pending_bytes is None` on the cap word"
         );
     }
 }

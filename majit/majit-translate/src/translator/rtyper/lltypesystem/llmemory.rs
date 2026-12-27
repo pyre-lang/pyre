@@ -201,8 +201,9 @@ pub fn ann_raw_memclear() -> Result<(), TyperError> {
     Err(deferred("ann_raw_memclear"))
 }
 
-pub fn raw_memcopy() -> Result<(), TyperError> {
-    Err(deferred("raw_memcopy"))
+/// `raw_memcopy(source, dest, size)` (llmemory.py): `size` does the copy.
+pub fn raw_memcopy(source: &_address, dest: &_address, size: &AddressOffset) -> Result<(), String> {
+    size.raw_memcopy(source, dest)
 }
 
 pub fn raw_memmove() -> Result<(), TyperError> {

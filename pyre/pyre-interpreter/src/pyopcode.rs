@@ -1,6 +1,7 @@
+use crate::CodeObject;
 use crate::bytecode::{
-    BinaryOperator, BuildSliceArgCount, CodeObject, CodeUnit, CommonConstant, ComparisonOperator,
-    ConstantData, ConvertValueOparg, Instruction, IntrinsicFunction1, IntrinsicFunction2, Invert,
+    BinaryOperator, BuildSliceArgCount, CodeUnit, CommonConstant, ComparisonOperator, ConstantData,
+    ConvertValueOparg, Instruction, IntrinsicFunction1, IntrinsicFunction2, Invert,
     MakeFunctionFlag, OpArg, OpArgState, RaiseKind, SpecialMethod,
 };
 
@@ -821,7 +822,7 @@ fn load_const_value<H: ConstantOpcodeHandler + ?Sized>(
             let items = load_const_rooted_items(handler, elements)?;
             handler.build_tuple(&items.take())
         }
-        ConstantData::Code { code } => handler.code_constant(code),
+        ConstantData::Code { code } => handler.code_constant(crate::nested_code(code)),
         ConstantData::None => handler.none_constant(),
         ConstantData::Ellipsis => handler.ellipsis_constant(),
         ConstantData::Bytes { value } => handler.bytes_constant(value),
@@ -4313,7 +4314,8 @@ mod tests {
         decode_instruction_forward_dispatch, decode_instruction_forward_packed,
         decode_instruction_forward_pc, dispatch_pc_past_caches,
     };
-    use crate::bytecode::{CodeObject, CodeUnit, CodeUnits, Instruction, OpArgByte};
+    use crate::CodeObject;
+    use crate::bytecode::{CodeUnit, CodeUnits, Instruction, OpArgByte};
     use crate::{OpArgState, compile_exec};
 
     #[test]

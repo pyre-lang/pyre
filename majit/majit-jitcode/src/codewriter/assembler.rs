@@ -1167,6 +1167,7 @@ pub enum AssemblerDescrKey {
         result_size: usize,
         result_erased: crate::jitcode::CallResultErasedKey,
         void_word_abi: bool,
+        fn_ptr_stub: i64,
         effect: EffectInfoKey,
     },
     /// RPython uses the JitCode object itself as an AbstractDescr for
@@ -1182,6 +1183,7 @@ pub enum AssemblerDescrKey {
         result_size: usize,
         result_erased: crate::jitcode::CallResultErasedKey,
         void_word_abi: bool,
+        fn_ptr_stub: i64,
         effect: EffectInfoKey,
     },
     Switch(Vec<(i64, usize)>),
@@ -1297,6 +1299,7 @@ impl AssemblerDescrKey {
                 result_size: calldescr.result_size,
                 result_erased: calldescr.result_erased,
                 void_word_abi: calldescr.void_word_abi,
+                fn_ptr_stub: calldescr.fn_ptr_stub,
                 effect: EffectInfoKey::from_effect_info(&calldescr.extra_info),
             },
             crate::jitcode::BhDescr::JitCode {
@@ -1312,6 +1315,7 @@ impl AssemblerDescrKey {
                 result_size: calldescr.result_size,
                 result_erased: calldescr.result_erased,
                 void_word_abi: calldescr.void_word_abi,
+                fn_ptr_stub: calldescr.fn_ptr_stub,
                 effect: EffectInfoKey::from_effect_info(&calldescr.extra_info),
             },
             crate::jitcode::BhDescr::Switch { dict, .. } => {

@@ -235,12 +235,24 @@ pub fn rust_vec_item_kind_for_spelling(ty: &str, word: usize) -> Option<VecItemK
 /// A borrow or raw pointer of that Option is the GCREF word
 /// (`rtuple.py` `TUPLE_TYPE`), not the header: `option_payload_spelling`
 /// peels `&option::Option<…>` via `class_root_leaf`.
+///
+/// A raw pointer payload, or a reference to one, can be null under `Some`, so
+/// its Option has a tag and is not this word.
 pub fn option_of_rust_vec_item_kind_for_spelling(ty: &str, word: usize) -> Option<VecItemKind> {
     let ty = ty.trim();
     if ty.starts_with('&') || ty.starts_with('*') {
         return None;
     }
-    rust_vec_item_kind_for_spelling(crate::descr::option_payload_spelling(ty)?, word)
+    let payload = crate::descr::option_payload_spelling(ty)?.trim();
+    let mut referent = payload;
+    while let Some(rest) = referent.strip_prefix('&') {
+        let rest = rest.trim_start();
+        referent = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+    }
+    if referent.starts_with('*') {
+        return None;
+    }
+    rust_vec_item_kind_for_spelling(payload, word)
 }
 
 /// The item spelling of a slice spelling `[item]`, behind any `&` / `&mut `
@@ -960,6 +972,24 @@ mod tests {
             option_of_rust_vec_item_kind_for_spelling("Option<*mut PyObject>", 8),
             None
         );
+    }
+
+    /// The payload value is a raw pointer, which can be null under `Some`.
+    #[test]
+    fn option_of_a_raw_vec_pointer_is_not_the_nullable_header() {
+        for (ty, kind) in [
+            ("Option<&Vec<i64>>", Some(VecItemKind::Int)),
+            ("Option<*mut Vec<i64>>", None),
+            ("Option<*const Vec<i64>>", None),
+            ("Option<&*mut Vec<i64>>", None),
+            ("Option<&mut *mut Vec<i64>>", None),
+        ] {
+            assert_eq!(
+                option_of_rust_vec_item_kind_for_spelling(ty, 8),
+                kind,
+                "{ty}"
+            );
+        }
     }
 
     #[test]

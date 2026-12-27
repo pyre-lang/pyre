@@ -151,6 +151,18 @@ pub use crate::codewriter::AllJitCodes;
 /// `parse_source`; here every entry carries its real module path.
 const JIT_GRAPH_MODULES: &[&str] = &["pyopcode", "eval", "pyframe", "shared_opcode", "eval"];
 
+/// The interpreter raises through `Result<T, PyError>`. Undeclared, the
+/// `Result` stays an aggregate that no function pointer call can return, and
+/// policy refuses the calling graph.
+pub(crate) const INTERPRETER_ERROR_CARRIER: crate::ErrorCarrierSpec<'static> =
+    crate::ErrorCarrierSpec {
+        carrier_path: "pyre_interpreter::error::PyError",
+        carrier_class: "error::PyErrorObject",
+        carrier_wrappers: &[],
+        to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
+        from_exc_object: Some(("PyError", "from_exc_object")),
+    };
+
 thread_local! {
     /// Per-thread cache for the pyre-interpreter JitCode registry.
     ///
@@ -287,6 +299,7 @@ fn build() -> AllJitCodes {
                 ("interp_exceptions::EXC_OVERFLOW_ERROR_TYPE", 2),
                 ("interp_exceptions::EXC_ZERO_DIVISION_ERROR_TYPE", 3),
             ],
+            error_carrier: INTERPRETER_ERROR_CARRIER,
             ..crate::HostStaticAddrs::default()
         },
     );

@@ -190,7 +190,7 @@ fn tuple_pos_field(name: &str) -> super::super::AggregateField {
         peeled_shared_primitive: false,
         skip_signed_paint: false,
         by_value_struct: None,
-        option_of_rust_vec: false,
+        rust_vec_null: None,
         tagged_raw_option: false,
         tagged_int_option: None,
         declared_value_type: None,

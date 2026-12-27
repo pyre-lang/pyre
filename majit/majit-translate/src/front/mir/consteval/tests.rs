@@ -2493,13 +2493,13 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
 
 #[test]
 fn align_of_codeobject_uses_the_layout_probe() {
-    // `w_code_const` calls `align_of::<CodeObject<ConstantData>>()`.
+    // `w_code_const` calls `align_of::<UnverifiedCodeObject<ConstantData>>()`.
     // Charon leaves that struct's `chosen` layout null and a field
     // is `C::Name` (`TraitType`). The probe is `llmemory.sizeof`.
     let llbc = size_align_probe_llbc(serde_json::json!([{
         "def_id": 0,
         "item_meta": item_meta_json(
-            &["rustpython_compiler_core", "bytecode", "CodeObject"],
+            &["rustpython_compiler_core", "bytecode", "UnverifiedCodeObject"],
             "",
             false
         ),
@@ -2522,16 +2522,16 @@ fn align_of_codeobject_uses_the_layout_probe() {
         "builtin": null,
         "generics": empty_generics()
     }});
-    let expected = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject")
+    let expected = crate::codeobject_layout::exact_layout_for("bytecode::UnverifiedCodeObject")
         .and_then(|layout| layout.align)
-        .expect("host CodeObject layout");
+        .expect("host UnverifiedCodeObject layout");
     assert_eq!(
         super::size_align_of_tyexpr(&llbc, true, &ty),
         Some(expected)
     );
     assert!(
         super::size_align_of_tyexpr(&llbc, false, &ty).is_some(),
-        "size_of::<CodeObject>() must fold"
+        "size_of::<UnverifiedCodeObject>() must fold"
     );
 }
 
@@ -2556,7 +2556,7 @@ fn size_of_empty_struct_is_zero() {
 #[test]
 fn w_code_const_align_of_codeobject_does_not_residualize() {
     use crate::model::{CallTarget, OpKind};
-    // Real `w_code_const` shape: `align_of::<CodeObject<ConstantData>>()`,
+    // Real `w_code_const` shape: `align_of::<UnverifiedCodeObject<ConstantData>>()`,
     // FunDecl still `core::mem::align_of`, T on the call generics.
     let codeobject = serde_json::json!({"Adt": {
         "id": 0,
@@ -2623,7 +2623,7 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
                 {
                     "def_id": 0,
                     "item_meta": item_meta_json(
-                        &["rustpython_compiler_core", "bytecode", "CodeObject"],
+                        &["rustpython_compiler_core", "bytecode", "UnverifiedCodeObject"],
                         "",
                         false
                     ),
@@ -2648,9 +2648,9 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
     let graph = super::lower_function(&llbc, "w_code_const").expect("lower w_code_const");
-    let expected = crate::codeobject_layout::exact_layout_for("bytecode::CodeObject")
+    let expected = crate::codeobject_layout::exact_layout_for("bytecode::UnverifiedCodeObject")
         .and_then(|layout| layout.align)
-        .expect("host CodeObject layout") as u64;
+        .expect("host UnverifiedCodeObject layout") as u64;
     let ops: Vec<_> = graph
         .blocks
         .iter()
@@ -2659,7 +2659,7 @@ fn w_code_const_align_of_codeobject_does_not_residualize() {
     assert!(
         ops.iter()
             .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == expected)),
-        "w_code_const align_of::<CodeObject<_>>() must fold, ops={ops:?}"
+        "w_code_const align_of::<UnverifiedCodeObject<_>>() must fold, ops={ops:?}"
     );
     assert!(
         !ops.iter().any(|op| matches!(

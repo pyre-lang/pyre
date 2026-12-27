@@ -178,6 +178,7 @@ fn build_indirect_caller_graph(name: &str, trait_root: &str, method_name: &str) 
                 args: vec![receiver],
                 graphs: None,
                 family_key: Some(IndirectFamilyKey::dyn_trait(trait_root, method_name)),
+                signature: None,
                 result_ty: ValueType::Int,
             },
         });

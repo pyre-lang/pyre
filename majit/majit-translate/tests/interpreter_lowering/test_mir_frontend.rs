@@ -4975,6 +4975,12 @@ fn colliding_fundecl_groups_occupy_distinct_graphs() {
         "_ast::convert colliding closures",
     );
 
+    // The `_#k` group lives in `pyre_interpreter::cpyext`, which is compiled
+    // for macOS and Linux only.
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return;
+    }
+
     // Every `bitflags!` invocation declares its private flag type under an
     // anonymous const, so two invocations in one file differ by `_#k` alone.
     let flag_empties: Vec<&FunDecl> = interpreter

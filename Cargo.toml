@@ -149,20 +149,22 @@ pyre-jit-trace = { version = "0.0.2", path = "pyre/pyre-jit-trace", default-feat
 # cd0a3400c (#10267).
 # Then RustPython/RustPython 7d7fe4f7d (main): ruff fork 0.17.7
 # 9b0a8c64b (#10293).
+# Then RustPython/RustPython 674a64c6d (main): code object verification splits
+# CodeObject from UnverifiedCodeObject; #10455 reads the sre charset bitmap by index.
 #
-rustpython-common = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945", features = ["binascii", "bz2", "cjk-codecs", "inet", "json", "lzma", "zlib"] }
-rustpython-literal = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
-rustpython-compiler = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
-rustpython-compiler-core = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
+rustpython-common = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad", features = ["binascii", "bz2", "cjk-codecs", "inet", "json", "lzma", "zlib"] }
+rustpython-literal = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
+rustpython-compiler = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
+rustpython-compiler-core = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
 # #10226 made compiler/common BigInt selectable; RustPython's own default is
 # malachite. Enable it here so ConstantBag / hash_bigint stay malachite_bigint.
-rustpython-bigint = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945", features = ["malachite-bigint"] }
+rustpython-bigint = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad", features = ["malachite-bigint"] }
 ruff-text-size = { package = "rustpython-ruff_text_size", git = "https://github.com/RustPython/ruff.git", rev = "9b0a8c64be56884f80416a8b5eccc0ab8c3afecf" }
 num-complex = "0.4"
-rustpython-host_env = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
-rustpython-wtf8 = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
-rustpython-unicode = { git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
-sre-engine = { package = "rustpython-sre_engine", git = "https://github.com/RustPython/RustPython.git", rev = "7d7fe4f7d0467442fa9d4c87923dfa64f4da4945" }
+rustpython-host_env = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
+rustpython-wtf8 = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
+rustpython-unicode = { git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
+sre-engine = { package = "rustpython-sre_engine", git = "https://github.com/RustPython/RustPython.git", rev = "674a64c6d77590491670806d2a91dfca4d8c0cad" }
 
 # majit JIT framework
 # Defaults off although that manifest declares none: backend selection there is
@@ -287,30 +289,7 @@ tempfile = "3"
 walkdir = "2"
 insta = "1"
 
-# xz-core 0.1.0-rc.0 as published carries two defects.
-#
-# It files its `lzma12_optmap` static initializer in the MSVC `.CRT$XIB`
-# group.  `_initterm_e` walks that table as `int (__cdecl *)(void)` and
-# `__scrt_common_main_seh` returns 255 when an entry reports non-zero, but the
-# initializer's Rust signature returns `()`, so nothing defines the value that
-# is read: every pyre invocation on windows-latest exited 255 with empty stdout
-# and stderr.
-#
-# And `alone_decoder.rs` validates a picky LZMA-alone dictionary size by
-# smearing `dict_size - 1` down and then adding 1 back.  When the smear
-# saturates to `0xFFFF_FFFF` -- `dict_size == 0` is the reachable case -- that
-# `+ 1` overflows.  The C it ports from wraps, and so does a release build, but
-# a debug build panics "attempt to add with overflow" and takes the whole
-# process down: `test.test_tarfile` dies before its first Lzma test on a debug
-# `pyre`, identically with the JIT on and off.  Release CI never sees it.
-#
-# simnalamburt/xz-rs#21 fixes both -- the option map is now a compile-time
-# constant, so there is no runtime initializer to place, and the add is
-# spelled wrapping -- and is merged, so the pin follows upstream main until a
-# release carrying it reaches crates.io.
 [patch.crates-io]
-xz-core = { git = "https://github.com/simnalamburt/xz-rs", rev = "5bf95411d0307e052ca2aeb06f0d75565c9a7362" }
-
 # serde_json's `Map<String, Value>` is a `BTreeMap`, whose leaf node costs about
 # 600 bytes even for a one-key object. The translation prepass keeps Charon type
 # bodies, trait rows and layouts as `Value` trees, nearly all of them objects of

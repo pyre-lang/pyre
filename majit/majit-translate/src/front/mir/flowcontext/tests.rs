@@ -2986,6 +2986,7 @@ fn aggregate_passed_by_value_to_an_indirect_call() {
             args: vec![result],
             graphs: None,
             family_key: None,
+            signature: None,
             result_ty: ValueType::Int,
         },
         true,
@@ -3079,6 +3080,7 @@ fn aggregate_passed_twice_to_an_indirect_call_shares_one_copy() {
             args: vec![first.clone(), first, second],
             graphs: None,
             family_key: None,
+            signature: None,
             result_ty: ValueType::Int,
         },
         true,
@@ -3511,7 +3513,7 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,
-        result_option_of_rust_vec: false,
+        result_rust_vec_lltype: None,
         niche_null_cast: None,
         int_null: None,
         result_int_null: None,
@@ -9985,8 +9987,19 @@ fn module_dict_strategy_getitem_str_self_names_class_root() {
         !fds.is_empty(),
         "celldict getitem_str FunDecls in pyre-object LLBC"
     );
-    let context = super::LowerContext::new(&llbc);
-    let registry = context.struct_field_registry();
+    let (registry, graphs): (_, Vec<_>) =
+        crate::test_support::with_shared_lowering(llbc, |context| {
+            let graphs = fds
+                .iter()
+                .map(|fd| {
+                    let path = fd.item_meta.name_path();
+                    let graph = super::lower_fun_decl(context, fd)
+                        .unwrap_or_else(|err| panic!("lower {path}: {err}"));
+                    (path, graph)
+                })
+                .collect();
+            (context.struct_field_registry(), graphs)
+        });
     let keys: Vec<_> = registry
         .fields
         .keys()
@@ -10001,10 +10014,7 @@ fn module_dict_strategy_getitem_str_self_names_class_root() {
     );
     let bk = Rc::new(Bookkeeper::new());
     bk.set_struct_fields(Rc::new(registry));
-    for fd in fds {
-        let path = fd.item_meta.name_path();
-        let graph =
-            super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
+    for (path, graph) in graphs {
         let inputs: Vec<_> = graph
             .blocks
             .iter()
@@ -10067,11 +10077,17 @@ fn w_module_dict_get_strategy_names_return_class_root() {
         !fds.is_empty(),
         "w_module_dict_get_strategy FunDecl in pyre-object LLBC"
     );
-    let context = super::LowerContext::new(&llbc);
-    for fd in fds {
-        let path = fd.item_meta.name_path();
-        let graph =
-            super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
+    let graphs: Vec<_> = crate::test_support::with_shared_lowering(llbc, |context| {
+        fds.iter()
+            .map(|fd| {
+                let path = fd.item_meta.name_path();
+                let graph = super::lower_fun_decl(context, fd)
+                    .unwrap_or_else(|err| panic!("lower {path}: {err}"));
+                (path, graph)
+            })
+            .collect()
+    });
+    for (path, graph) in graphs {
         eprintln!(
             "get_strategy path={path} return_type={:?} return_class_root={:?} return_can_be_none={}",
             graph.return_type, graph.return_class_root, graph.return_can_be_none
@@ -10101,7 +10117,7 @@ fn executioncontext_clone_for_thread_cell_set_is_field_write() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_interpreter::executioncontext::<Impl>::clone_for_thread",
     )
@@ -10134,7 +10150,7 @@ fn cellfamily_set_ever_mutated_writes_the_cell_field() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_object::nestedscope::<Impl>::set_ever_mutated",
     )
@@ -10177,7 +10193,7 @@ fn cell_set_of_a_call_result_writes_the_cell_field() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_module::module::_ssl::ssl_socket_methods::<Impl>::set_owner",
     )
@@ -10213,7 +10229,7 @@ fn binary_value_from_tag_inner_add_is_not_direct_ptradd() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
         return;
     };
-    let graph = crate::front::mir::lower_function(
+    let graph = crate::test_support::lower_function(
         llbc,
         "pyre_interpreter::opcode_ops::binary_value_from_tag_inner",
     )
@@ -10276,15 +10292,21 @@ fn liveiter_entry_at_lowers_ptr_add_as_interior_ptr() {
         !fds.is_empty(),
         "rordereddict entry_at FunDecls in pyre-object LLBC"
     );
-    let context = super::LowerContext::new(&llbc);
+    let graphs: Vec<_> = crate::test_support::with_shared_lowering(llbc, |context| {
+        fds.iter()
+            .map(|fd| {
+                let path = fd.item_meta.name_path();
+                let graph = super::lower_fun_decl(context, fd)
+                    .unwrap_or_else(|err| panic!("lower {path}: {err}"));
+                (path, graph)
+            })
+            .collect()
+    });
     let mut saw_f_valid = false;
     let mut saw_key = false;
     let mut saw_value = false;
     let mut reports = Vec::new();
-    for fd in fds {
-        let path = fd.item_meta.name_path();
-        let graph =
-            super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
+    for (path, graph) in graphs {
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(
             !calls_leaf(&graph, "add"),
@@ -13580,10 +13602,10 @@ fn option_object_ptr_none_aggregate_is_niche_null_not_void() {
     }
 }
 
-/// `Option<Vec<PyObjectRef>>` is the FLAG_UNSIGNED overlay word
-/// (`rrustvec.rs rust_vec_lltype`): None is integer 0, Some is the Vec
-/// header. A tagged Option instance would make `as_deref`'s `ne(header, 0)`
-/// treat the GC object as a live header.
+/// `Option<Vec<PyObjectRef>>` is the nullable `RustVec` header
+/// (`rrustvec.rs rust_vec_lltype`): None is its null, Some the header. A
+/// tagged Option instance would make `as_deref` treat the GC object as a
+/// live header.
 fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::AggregateShape {
     let objptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
     let vec_ty = serde_json::json!({
@@ -13625,11 +13647,11 @@ fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::Aggreg
 }
 
 #[test]
-fn option_of_rust_vec_none_is_int_zero_some_is_header() {
+fn option_of_rust_vec_none_is_null_some_is_header() {
     let none = classify_option_of_rust_vec(0, 0);
     assert!(
-        matches!(none, super::AggregateShape::Discriminant(0)),
-        "Option<Vec>::None is ConstInt(0), got {none:?}"
+        matches!(none, super::AggregateShape::NicheNull),
+        "Option<Vec>::None is the null header, got {none:?}"
     );
     let some = classify_option_of_rust_vec(1, 1);
     assert!(
@@ -13644,8 +13666,8 @@ fn option_of_rust_vec_none_is_int_zero_some_is_header() {
     );
 }
 
-/// Proven-`Some` payload of `Option<Vec<i64>>` annotates `SomeRustVec`;
-/// the wrapper overlay stays Integer (`option_rust_vec_store_operand`).
+/// `Option<Vec<i64>>` and its proven-`Some` payload are one `SomeRustVec`
+/// (`SomeList.can_be_none`).
 #[test]
 fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     use crate::annotator::annrpython::RPythonAnnotator;
@@ -13703,13 +13725,14 @@ fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     let lifted = function_graph_to_flowspace(&graph, &registry).expect("lift take_payload");
     crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
     let start = lifted.graph.borrow().startblock.clone();
-    let n_inputs = start.borrow().inputargs.len();
-    assert!(
-        n_inputs >= 1,
-        "Option<Vec> wrapper is the function input; n_inputs={n_inputs}"
-    );
-    let cells: Vec<Option<SomeValue>> = (0..n_inputs)
-        .map(|_| Some(crate::annotator::model::s_int()))
+    let cells: Vec<Option<SomeValue>> =
+        crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+            &graph,
+            Some(&ann.bookkeeper),
+        )
+        .expect("parameter cells")
+        .into_iter()
+        .map(Some)
         .collect();
     ann.addpendingblock(&lifted.graph, &start, &cells);
     ann.complete_pending_blocks()
@@ -13717,8 +13740,8 @@ fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     let args = lifted.graph.borrow().getargs();
     let s_wrapper = ann.binding(&args[0]);
     assert!(
-        matches!(s_wrapper, SomeValue::Integer(_)),
-        "Option<Vec> wrapper stays Integer, got {s_wrapper:?}"
+        matches!(s_wrapper, SomeValue::RustVec(_)),
+        "Option<Vec> parameter is the nullable SomeRustVec, got {s_wrapper:?}"
     );
     let s_ret = ann.binding(&lifted.graph.borrow().getreturnvar());
     assert!(
@@ -14353,12 +14376,50 @@ fn bytecode_only_trace_raises_only_through_its_exception_exits() {
     });
 }
 
+/// Interpreter helpers harvested once and checked by the functions it calls.
+#[test]
+fn harvested_helper_graphs() {
+    let program = harvest_functions(
+        &[
+            "call",
+            "dictmultiobject",
+            "eval",
+            "executioncontext",
+            "pyframe",
+        ],
+        &[
+            "cached_root_raw",
+            "charge_recursive_frame",
+            "dispatch_frame",
+            "enter",
+            "enter_recursive_frame",
+            "eval_frame_plain_with_resume",
+            "execute_frame",
+            "index_of",
+            "new_malloc_typed",
+            "object_key_for_checked",
+            "recursion_accounted_activation",
+            "recursion_saved_depth",
+            "restore_recursive_frame",
+            "root_stack_slot_raw",
+            "w_dict_delitem_object_strategy_checked",
+            "w_module_dict_is_object_strategy",
+        ],
+    );
+    check_harvested_frame_helpers_have_no_cast_ptr_to_int(&program);
+    check_harvested_raw_static_without_a_host_address_is_int_kinded(&program);
+    check_harvested_recursion_helpers_are_dont_look_inside(&program);
+    check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(&program);
+    check_harvested_w_dict_delitem_index_of_keeps_object_key_pointer(&program);
+}
+
 /// A heap frame stays a GCREF through these look-inside bodies.
 /// `frame as usize` is `cast_ptr_to_int/r>i`, and `blackhole.py`
 /// `bhimpl_cast_ptr_to_int` asserts a tagged immediate. The root-stack
 /// slot is a plain int field read of the context.
-#[test]
-fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
+fn check_harvested_frame_helpers_have_no_cast_ptr_to_int(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{OpKind, ValueType};
 
     // `enter` compares two untyped frame pointers, which `jtransform` only
@@ -14369,13 +14430,9 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
         ("executioncontext", "cached_root_raw", true),
         ("executioncontext", "root_stack_slot_raw", true),
     ];
-    let program = harvest_functions(
-        &["pyframe", "executioncontext"],
-        &rows.map(|(_, leaf, _)| leaf),
-    );
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = harvested_callcontrol(&program);
+    let mut cc = harvested_callcontrol(program);
     for func in &program.functions {
         if let Some(graph) = func.lazy_graph().get() {
             let module = Some(func.module_path.as_str()).filter(|module| !module.is_empty());
@@ -14441,9 +14498,9 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
 /// A raw-flavored class table is a raw pointer whether or not the host
 /// lists its address (`rclass.py getgcflavor`): the class comparison pairs
 /// two int-kinded words, not a word and an object.
-#[test]
-fn harvested_raw_static_without_a_host_address_is_int_kinded() {
-    let program = harvest_functions(&["dictmultiobject"], &["w_module_dict_is_object_strategy"]);
+fn check_harvested_raw_static_without_a_host_address_is_int_kinded(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let func = program
         .functions
         .iter()
@@ -14469,8 +14526,9 @@ fn harvested_raw_static_without_a_host_address_is_int_kinded() {
 /// a heap frame. The residual result banks are `>i` for the depth word
 /// and `>r` for the claimed frame; a depth stamped `ref` would be walked
 /// as an object.
-#[test]
-fn harvested_recursion_helpers_are_dont_look_inside() {
+fn check_harvested_recursion_helpers_are_dont_look_inside(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let int = ["u64", "i64", "usize", "uSize"].as_slice();
     let frame = ["PyFrame", "ref", "Ref"].as_slice();
     let rows = [
@@ -14480,7 +14538,6 @@ fn harvested_recursion_helpers_are_dont_look_inside() {
         ("charge_recursive_frame", &[]),
         ("restore_recursive_frame", &[]),
     ];
-    let program = harvest_functions(&["call"], &rows.map(|(leaf, _)| leaf));
     let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
     for (leaf, results) in rows {
         let funcs: Vec<_> = program
@@ -14509,21 +14566,14 @@ fn harvested_recursion_helpers_are_dont_look_inside() {
 /// `enter_recursive_frame`. That body is `pyframe.py execute_frame` after
 /// `ec.enter` and is not `dont_look_inside`: a residual of the call has
 /// no bound address and aborts the walk.
-#[test]
-fn harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame() {
+fn check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{CallFuncPtr, OpKind};
 
-    let program = harvest_functions(
-        &["eval", "pyframe"],
-        &[
-            "eval_frame_plain_with_resume",
-            "dispatch_frame",
-            "execute_frame",
-        ],
-    );
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = harvested_callcontrol(&program);
+    let mut cc = harvested_callcontrol(program);
     crate::local_crates::with_local_crate_root("pyre_interpreter", || {
         let mut portal = None;
         for func in &program.functions {
@@ -19908,16 +19958,9 @@ fn harvested_call_target_is_index_of(target: &CallTarget) -> bool {
 /// `w_dict_delitem_object_strategy_checked` leftover `index_of` keeps the
 /// `ObjectKey` pointer (`backendopt/malloc.py`: a malloc whose pointer is
 /// a call argument is not removed). Callee inputargs are entries + key.
-#[test]
-fn harvested_w_dict_delitem_index_of_keeps_object_key_pointer() {
-    let program = harvest_functions(
-        &["dictmultiobject"],
-        &[
-            "w_dict_delitem_object_strategy_checked",
-            "index_of",
-            "object_key_for_checked",
-        ],
-    );
+fn check_harvested_w_dict_delitem_index_of_keeps_object_key_pointer(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let graphs = |leaf: &str| {
         let leaf = leaf.to_string();
         program.functions.iter().filter_map(move |func| {

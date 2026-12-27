@@ -1504,6 +1504,10 @@ fn transduce_op(
                     args,
                     graphs,
                     family_key: None,
+                    signature: hlvalue_concretetype(&op.args[0])
+                        .as_ref()
+                        .and_then(word_abi_signature)
+                        .map(Box::new),
                     result_ty,
                 },
                 result,
@@ -2112,6 +2116,34 @@ fn non_void_args(args: &[Hlvalue]) -> impl Iterator<Item = &Hlvalue> {
     args.iter().filter(|hlv| match hlv {
         Hlvalue::Variable(v) => !matches!(v.concretetype(), Some(LowLevelType::Void)),
         Hlvalue::Constant(c) => !matches!(c.concretetype, Some(LowLevelType::Void)),
+    })
+}
+
+/// Declared `FUNC` of a rtyped function pointer. `getfunctionptr(graph)` of a
+/// low-level graph is its calldescr adapter, which takes and returns words.
+fn word_abi_signature(ty: &LowLevelType) -> Option<crate::pipeline::FnPtrSignature> {
+    use crate::pipeline::{FnPtrSignature, TyShape};
+    let LowLevelType::Ptr(ptr) = ty else {
+        return None;
+    };
+    let PtrTarget::Func(func) = &ptr.TO else {
+        return None;
+    };
+    let shape = |ty: &LowLevelType| match ty {
+        LowLevelType::Void => TyShape::Unit,
+        LowLevelType::Float => TyShape::Float { bits: 64 },
+        _ => TyShape::Int {
+            signed: true,
+            bits: 64,
+            pointer_sized: false,
+        },
+    };
+    Some(FnPtrSignature {
+        abi: "C".to_string(),
+        is_unsafe: false,
+        inputs: func.args.iter().map(shape).collect(),
+        output: shape(&func.result),
+        exception_transformed: false,
     })
 }
 
@@ -3448,10 +3480,11 @@ fn emit_gc_load_indexed(
     );
 }
 
-/// Whether an operand is the null pointer constant (`ConstValue::None`),
-/// the second operand of the builder `ll_bool` `ptr_ne(builder, NULL)`.
+/// Whether an operand is the null pointer constant, as the
+/// `isinstance(arg, Constant) and not arg.value` test of
+/// `Transformer._rewrite_equality`.
 fn is_null_const(hlv: &Hlvalue) -> bool {
-    matches!(hlv, Hlvalue::Constant(c) if c.value == ConstValue::None)
+    matches!(hlv, Hlvalue::Constant(c) if c.value == ConstValue::None) || is_null_llptr_const(hlv)
 }
 
 /// `lltype.nullptr(T)` as a typed pointer constant.
@@ -3784,7 +3817,7 @@ mod tests {
     };
     use crate::translator::rtyper::rmodel::{gc_flavor_const, lowlevel_type_const};
     use crate::translator::rtyper::rtyper::{
-        RPythonTyper, constant_with_lltype, variable_with_lltype,
+        RPythonTyper, constant_with_lltype, null_ptr_constant, variable_with_lltype,
     };
     use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
 
@@ -9761,8 +9794,14 @@ mod tests {
         let raw_ptr_ty = LowLevelType::Ptr(Box::new(
             Ptr::from_container_type(container).expect("Ptr(RawStruct)"),
         ));
-        let null_const = constant_with_lltype(ConstValue::None, raw_ptr_ty.clone());
-        for (opname, expected) in [("ptr_ne", "int_is_true"), ("ptr_eq", "int_is_zero")] {
+        let none = constant_with_lltype(ConstValue::None, raw_ptr_ty.clone());
+        let nullptr = null_ptr_constant(raw_ptr_ty.clone());
+        for (opname, expected, null_const) in [
+            ("ptr_ne", "int_is_true", &none),
+            ("ptr_eq", "int_is_zero", &none),
+            ("ptr_ne", "int_is_true", &nullptr),
+            ("ptr_eq", "int_is_zero", &nullptr),
+        ] {
             let p = variable_with_lltype("p", raw_ptr_ty.clone());
             let out = variable_with_lltype("b", LowLevelType::Bool);
             let start = Block::shared(vec![Hlvalue::Variable(p.clone())]);

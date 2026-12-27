@@ -322,6 +322,9 @@ pub fn compile_object(
                 crate::compile::codegen::error::CodegenErrorType::MixedAstLocationProvenance => {
                     crate::PyError::system_error("mixed AST location provenance")
                 }
+                crate::compile::codegen::error::CodegenErrorType::MemoryError => {
+                    crate::PyError::memory_error("")
+                }
                 error => crate::PyError::syntax_error(error.to_string()),
             },
             error => crate::PyError::syntax_error(error.to_string()),
@@ -5058,16 +5061,17 @@ mod tests {
     }
 
     fn compile_err(object: PyObjectRef) -> String {
-        super::compile_object(
+        let Err(err) = super::compile_object(
             object,
             "x",
             Wtf8::new("x"),
             crate::compile::Mode::Exec,
             crate::compile::CompileOpts::default(),
             PY_NULL,
-        )
-        .expect_err("compile should fail")
-        .message_text()
+        ) else {
+            panic!("compile should fail");
+        };
+        err.message_text()
     }
 
     #[test]

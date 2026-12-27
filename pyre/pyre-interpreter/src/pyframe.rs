@@ -7720,10 +7720,12 @@ pub fn pyobject_from_constant(constant: &crate::bytecode::ConstantData) -> PyObj
         // too.  Either way the compiler does not emit a code object inside a
         // container, so the copy is defensive; `box_code_constant` records why
         // it is kept rather than removed.
-        ConstantData::Code { code } => match crate::pycode::box_code_constant(code) {
-            Ok(obj) => obj,
-            Err(error) => crate::runtime_ops::jit_publish_residual_error_ref(error),
-        },
+        ConstantData::Code { code } => {
+            match crate::pycode::box_code_constant(crate::nested_code(code)) {
+                Ok(obj) => obj,
+                Err(error) => crate::runtime_ops::jit_publish_residual_error_ref(error),
+            }
+        }
         // `eval.rs` `none_constant`.
         ConstantData::None => pyre_object::w_none(),
         // `eval.rs` `ellipsis_constant`.
@@ -8293,7 +8295,7 @@ mod tests {
         let code = super::code_constants(&outer)
             .iter()
             .find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref()),
+                crate::bytecode::ConstantData::Code { code } => Some(crate::nested_code(code)),
                 _ => None,
             })
             .expect("nested function code");
@@ -8332,7 +8334,7 @@ mod tests {
         let code = super::code_constants(&outer)
             .iter()
             .find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref()),
+                crate::bytecode::ConstantData::Code { code } => Some(crate::nested_code(code)),
                 _ => None,
             })
             .expect("nested function code");
@@ -8383,7 +8385,7 @@ mod tests {
         let code = super::code_constants(&outer)
             .iter()
             .find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref()),
+                crate::bytecode::ConstantData::Code { code } => Some(crate::nested_code(code)),
                 _ => None,
             })
             .expect("nested function code");
@@ -8559,7 +8561,7 @@ x = 7
         let code = super::code_constants(&outer)
             .iter()
             .find_map(|constant| match constant {
-                crate::bytecode::ConstantData::Code { code } => Some(code.as_ref()),
+                crate::bytecode::ConstantData::Code { code } => Some(crate::nested_code(code)),
                 _ => None,
             })
             .expect("nested function code");

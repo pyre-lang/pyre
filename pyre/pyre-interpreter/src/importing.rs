@@ -142,6 +142,13 @@ pub mod host {
 
         #[cfg(any(not(unix), feature = "sandbox"))]
         pub use rustpython_host_env::os::*;
+        /// The host layer fills a buffer; callers here take the bytes.
+        #[cfg(any(not(unix), feature = "sandbox"))]
+        pub fn urandom(size: usize) -> std::io::Result<Vec<u8>> {
+            let mut buf = vec![0u8; size];
+            rustpython_host_env::os::urandom(&mut buf)?;
+            Ok(buf)
+        }
         // `replace` lives in the host layer's `posix`, which is only built for
         // unix, wasi and windows. Unix has no caller; `rposix.replace` serves
         // posix there. Targets without it have no replace-specific platform

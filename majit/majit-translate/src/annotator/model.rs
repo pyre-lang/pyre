@@ -1168,8 +1168,10 @@ impl SomeObjectTrait for SomeRustVec {
     fn is_constant(&self) -> bool {
         self.base.const_box.is_some()
     }
+    /// The header address is null for `Option<Vec<T>>::None`; like
+    /// `SomeList`, the annotation does not say whether that can happen.
     fn can_be_none(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -2586,6 +2588,7 @@ impl SomeValue {
             ))),
             SomeValue::List(s) => Ok(SomeValue::List(SomeList::new(s.listdef.clone()))),
             SomeValue::Dict(s) => Ok(SomeValue::Dict(SomeDict::new(s.dictdef.clone()))),
+            SomeValue::RustVec(s) => Ok(SomeValue::RustVec(SomeRustVec::new((*s.s_item).clone()))),
             // `SomeInstance.noneify` reconstructs as
             // `SomeInstance(self.classdef, can_be_None=True)`, taking the
             // `flags={}` default: the flags do NOT survive. Carrying them
@@ -2801,9 +2804,8 @@ impl SomeValue {
                 //     for key, s_value in kwds.items():
                 //         kwds_s['s_'+key] = s_value
                 //     return self.analyser(*args_s, **kwds_s)
-                let bk = super::bookkeeper::getbookkeeper().ok_or_else(|| {
-                    AnnotatorError::new("SomeBuiltin.call() called without an active bookkeeper")
-                })?;
+                // An analyser that reads no bookkeeper runs without one.
+                let bk = super::bookkeeper::getbookkeeper();
                 let (args_s_opt, kwds) = args
                     .unpack()
                     .map_err(|err| AnnotatorError::new(err.getmsg()))?;
@@ -2870,11 +2872,11 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::AssertNotNone
                     ) {
                         return entry
-                            .compute_result_annotation(Some(&bk), &args_s_opt, &kwds_s)
+                            .compute_result_annotation(bk.as_ref(), &args_s_opt, &kwds_s)
                             .map(Some);
                     }
                 }
-                super::builtin::call_builtin(Some(&bk), &sb.analyser_name, &args_s_opt, &kwds_s)
+                super::builtin::call_builtin(bk.as_ref(), &sb.analyser_name, &args_s_opt, &kwds_s)
             }
             // Upstream raises the bare message; the callee's lattice tag is
             // added because pyre's panic path drops the graph/block context
@@ -4490,6 +4492,9 @@ mod tests {
         )))));
         assert!(union(&b, &list).is_err());
         assert!(union(&list, &b).is_err());
+        // Nullable like `SomeList`: None leaves the annotation unchanged.
+        assert!(b.can_be_none());
+        assert_eq!(union(&b, &s_none()).expect("RustVec ∪ None"), b);
         for kind in VecItemKind::ALL {
             assert_eq!(SomeRustVec::for_kind(kind).item_kind(), Some(kind));
         }

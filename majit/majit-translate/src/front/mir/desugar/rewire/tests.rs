@@ -769,17 +769,40 @@ fn stored_scoped_result_constructor_is_not_rewrapped() {
     assert_eq!(transparent_ctor_count(&graph, "Err"), 0);
 }
 
-/// `Option<Vec<T>>::map` dest is the overlay word: Some is the mapped
-/// header as Signed (`cast_ptr_to_int`), None is integer 0.
+fn path_call_count(graph: &FunctionGraph, leaf: &str) -> usize {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(&op.kind, OpKind::Call { target, .. }
+                if target.path_segments().is_some_and(|path| path.last() == Some(&leaf)))
+        })
+        .count()
+}
+
+/// `Option<Vec<usize>>` result: `RustVecRepr.lowleveltype` and its null.
+fn set_rust_vec_result(site: &mut super::DiscCombinatorSite) {
+    site.result_niche = true;
+    site.result_int_null = Some(crate::model::NicheIntNull::RawAddress(Some(
+        "Vec<usize>".into(),
+    )));
+    site.result_rust_vec_lltype = Some(super::rust_vec_header_lltype(
+        majit_ir::rvec::VecItemKind::Int,
+        Some("usize"),
+    ));
+}
+
+/// `Option<Vec<T>>::map` dest is the nullable header: Some is the mapped
+/// header itself, None its typed null.
 #[test]
-fn option_map_option_of_rust_vec_dest_is_header_or_zero() {
+fn option_map_option_of_rust_vec_dest_is_nullable_header() {
     let (mut graph, result) = build_two_arg_combinator("map");
     let mut site = option_disc_site(super::DiscCombinator::OptionMap, result);
     site.call_once_owner = String::new();
     site.fn_item_segments = Some(["test", "copy"].map(str::to_string).to_vec());
     site.call_result_ty = ValueType::Ref(None);
-    site.result_scalar_niche = true;
-    site.result_option_of_rust_vec = true;
+    set_rust_vec_result(&mut site);
     let rewritten = super::rewire_disc_combinator_sites(
         &mut graph,
         &[site],
@@ -788,24 +811,8 @@ fn option_map_option_of_rust_vec_dest_is_header_or_zero() {
     assert_eq!(rewritten, 1);
     let (built, _) = some_ctor_ops(&graph);
     assert_eq!(built, 0, "overlay dest must not rebuild a GC Some");
-    let mut saw_cast = false;
-    let mut saw_int_zero = false;
-    for block in &graph.blocks {
-        for op in &block.operations {
-            match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments.last().map(String::as_str) == Some("cast_ptr_to_int") => {
-                    saw_cast = true;
-                }
-                OpKind::ConstInt(0) => saw_int_zero = true,
-                _ => {}
-            }
-        }
-    }
-    assert!(saw_cast, "Some arm stores the Vec header as Signed");
-    assert!(saw_int_zero, "None of Option<Vec> is ConstInt(0)");
+    assert_eq!(path_call_count(&graph, "cast_ptr_to_int"), 0);
+    assert_eq!(path_call_count(&graph, "null_raw"), 1, "typed null of None");
     // FunctionGraph::new already has returnblock with one inputarg.
     // The map dest joins at the continuation that is not start/return/except.
     let join_phi = graph
@@ -872,8 +879,7 @@ fn specialized_option_map_fn_item_result_is_int_banked() {
     site.call_once_owner = String::new();
     site.fn_item_segments = Some(["test", "copy"].map(str::to_string).to_vec());
     site.call_result_ty = ValueType::Ref(None);
-    site.result_scalar_niche = true;
-    site.result_option_of_rust_vec = true;
+    set_rust_vec_result(&mut site);
     assert_eq!(
         super::rewire_disc_combinator_sites(
             &mut graph,
@@ -883,23 +889,8 @@ fn specialized_option_map_fn_item_result_is_int_banked() {
         1
     );
 
-    let mut saw_zero = false;
-    let mut saw_header = false;
-    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-        match &op.kind {
-            OpKind::ConstInt(0) => saw_zero = true,
-            OpKind::Call { target, .. }
-                if target
-                    .path_segments()
-                    .is_some_and(|segments| segments.last() == Some(&"cast_ptr_to_int")) =>
-            {
-                saw_header = true;
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_zero, "None arm is integer zero");
-    assert!(saw_header, "Some arm is the integer header word");
+    assert_eq!(path_call_count(&graph, "cast_ptr_to_int"), 0);
+    assert_eq!(path_call_count(&graph, "null_raw"), 1, "typed null of None");
     let join_phi = graph
         .blocks
         .iter()
@@ -2610,7 +2601,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         cell_address: false,
         peeled_shared_primitive: false,
         by_value_struct: None,
-        option_of_rust_vec: false,
+        rust_vec_null: None,
         declared_value_type: None,
         ty: ValueType::Int,
         skip_signed_paint: false,
@@ -3527,7 +3518,7 @@ fn f1_field_store_nonempty_without_supplied_length_errors() {
 }
 
 /// `Option<Vec<T>>` of a one-word item is the nullable `RustVec` header
-/// address (`rrustvec.rs rust_vec_lltype`). `None` is integer 0 so
+/// address (`rrustvec.rs rust_vec_lltype`). `None` is its null so
 /// `rewrite_op_setfield` sees `'i'` and does not emit `setfield_raw_r`.
 #[test]
 fn emit_aggregate_ctor_stores_option_of_rust_vec_as_unsigned() {
@@ -3538,11 +3529,11 @@ fn emit_aggregate_ctor_stores_option_of_rust_vec_as_unsigned() {
     let args_w = graph
         .push_op_var(block, OpKind::ConstNone, true)
         .expect("arguments_w");
-    let none = graph
-        .push_op_var(block, OpKind::ConstNone, true)
-        .expect("keyword_names_w");
+    let none = graph.push_const_none(block);
     let mut names = scalar_aggregate_field("keyword_names_w");
-    names.option_of_rust_vec = true;
+    names.rust_vec_null = Some(crate::model::NicheIntNull::RawAddress(Some(
+        "Vec<*mut PyObject>".into(),
+    )));
     let ctor = super::AggregateCtor {
         target: CallTarget::synthetic_transparent_struct_ctor(vec!["argument".into()], "Arguments"),
         result_owner: "argument::Arguments".into(),
@@ -3586,7 +3577,7 @@ fn emit_aggregate_ctor_stores_option_of_rust_vec_as_unsigned() {
 }
 
 #[test]
-fn option_rust_vec_store_operand_casts_raw_rustvec_ptr_to_int() {
+fn raw_pointer_word_casts_raw_rustvec_ptr_to_int() {
     use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
     let mut graph = FunctionGraph::new("option_rust_vec_cast_ptr");
     let block = graph.startblock;
@@ -3597,11 +3588,11 @@ fn option_rust_vec_store_operand_casts_raw_rustvec_ptr_to_int() {
         .push_op_var(block, OpKind::ConstInt(0x1234), true)
         .expect("ptr_var");
     ptr_var.set_concretetype(Some(rust_vec_ty));
-    let casted = super::option_rust_vec_store_operand(&mut graph, block, &ptr_var);
+    let casted = super::raw_pointer_word(&mut graph, block, &ptr_var);
     assert_ne!(
         casted.id(),
         ptr_var.id(),
-        "Ptr(RustVec) must be cast_ptr_to_int so Option<Vec> joins Integer without UnionError"
+        "a word cell holds the cast_ptr_to_int of a raw Ptr"
     );
     assert!(
         graph.blocks[block.0].operations.iter().any(|op| matches!(
@@ -3611,14 +3602,14 @@ fn option_rust_vec_store_operand_casts_raw_rustvec_ptr_to_int() {
                 ..
             } if segments.last().map(String::as_str) == Some("cast_ptr_to_int")
         )),
-        "expected cast_ptr_to_int op for Ptr(RustVec) Option<Vec> payload"
+        "expected cast_ptr_to_int op for Ptr(RustVec)"
     );
 
     let int_var = graph
         .push_op_var(block, OpKind::ConstInt(42), true)
         .expect("int_var");
     int_var.set_concretetype(Some(LowLevelType::Signed));
-    let kept = super::option_rust_vec_store_operand(&mut graph, block, &int_var);
+    let kept = super::raw_pointer_word(&mut graph, block, &int_var);
     assert_eq!(kept.id(), int_var.id());
 }
 
@@ -3641,7 +3632,7 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         cell_address: false,
         peeled_shared_primitive: false,
         by_value_struct: None,
-        option_of_rust_vec: false,
+        rust_vec_null: None,
         fat_struct: false,
         list_ref: false,
         declared_value_type: Some(ty.clone()),
@@ -4255,7 +4246,7 @@ fn result_exc_ok_payload_write_uses_declared_str() {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
-            option_of_rust_vec: false,
+            rust_vec_null: None,
             declared_value_type: Some(ValueType::Str),
             ty: ValueType::Str,
             skip_signed_paint: false,

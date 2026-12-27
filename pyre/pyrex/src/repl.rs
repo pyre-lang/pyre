@@ -668,7 +668,7 @@ fn compile_repl_input(
     match pyre_interpreter::rp_compile(source, Mode::Single, "<stdin>", Default::default()) {
         Ok(code) => {
             if empty_line_given || !continuing_block {
-                ShellCompileAction::Execute(code)
+                ShellCompileAction::Execute(code.into_unverified())
             } else {
                 ShellCompileAction::Ignore
             }

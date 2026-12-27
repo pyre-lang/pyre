@@ -9,9 +9,12 @@ pub use rustpython_compiler::compile as rp_compile;
 pub use rustpython_compiler::compile_with_syntax_warning_handler as rp_compile_with_syntax_warning_handler;
 pub use rustpython_compiler::core::SourceLocation;
 pub use rustpython_compiler::parser;
+// `CodeObject` names the struct that has the fields: `code.replace()` and the
+// marshal reader build and change a code object field by field.
 pub use rustpython_compiler_core::bytecode::{
-    self, BinaryOperator, CodeFlags, CodeObject, ComparisonOperator, ConstantData, Instruction,
-    MakeFunctionFlags, OpArg, OpArgState, SpecialMethod,
+    self, BinaryOperator, CodeFlags, CodeObject as VerifiedCodeObject, ComparisonOperator,
+    ConstantData, Instruction, MakeFunctionFlags, OpArg, OpArgState, SpecialMethod,
+    UnverifiedCodeObject as CodeObject,
 };
 
 pub(crate) use crate::pyparser::pyparse::retry_named_escape_parse;

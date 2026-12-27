@@ -296,7 +296,7 @@ mod tests {
             .constants
             .iter()
             .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
+                ConstantData::Code { code } => Some(crate::nested_code(code).clone()),
                 _ => None,
             })
             .expect("expected nested function code object")

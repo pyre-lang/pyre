@@ -3872,6 +3872,15 @@ pub(crate) fn constant_with_lltype(value: ConstValue, lltype: LowLevelType) -> H
     Hlvalue::Constant(Constant::with_concretetype(value, lltype))
 }
 
+/// `inputconst(ptr_lltype, lltype.nullptr(ptr_lltype.TO))`.
+pub(crate) fn null_ptr_constant(ptr_lltype: LowLevelType) -> Hlvalue {
+    let LowLevelType::Ptr(ptr) = &ptr_lltype else {
+        panic!("null_ptr_constant: {ptr_lltype:?} is not a pointer type");
+    };
+    let null = ConstValue::LLPtr(Box::new(ptr._defl()));
+    constant_with_lltype(null, ptr_lltype)
+}
+
 pub(crate) fn helper_pygraph_from_graph(
     graph: FunctionGraph,
     argnames: Vec<String>,
@@ -4339,13 +4348,7 @@ fn emit_signed_enum_discriminant(
 }
 
 fn classtype_null_constant() -> Hlvalue {
-    let LowLevelType::Ptr(class_ptr) = CLASSTYPE.clone() else {
-        unreachable!("CLASSTYPE is a pointer")
-    };
-    constant_with_lltype(
-        ConstValue::LLPtr(Box::new(class_ptr.as_ref().clone()._defl())),
-        CLASSTYPE.clone(),
-    )
+    null_ptr_constant(CLASSTYPE.clone())
 }
 
 /// rtagged `ll_unboxed_getclass_canbenone` analog: a nullable enum-mode

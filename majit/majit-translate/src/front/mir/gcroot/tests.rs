@@ -6604,7 +6604,7 @@ fn root_bracket_erasure_option_wrapped_allocate_exception_lowers() {
     for guard in guards {
         assert!(!plan.scopes.contains(guard), "local {guard}");
     }
-    crate::front::mir::lower_function(&object, "allocate_exception")
+    crate::test_support::lower_function(object, "allocate_exception")
         .unwrap_or_else(|e| panic!("allocate_exception LOWER ERR {e}"));
 }
 

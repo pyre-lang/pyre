@@ -3644,8 +3644,8 @@ fn raw_guard_constructor_return_uses_the_declared_int_kind() {
         "the transparent RootScope value is already its usize word: {}",
         graph.dump()
     );
-    let llbc = Llbc::load(crate::runtime_names::artifacts::OBJECT_ULLBC).expect("object LLBC");
-    let program = super::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         &[llbc],
         crate::HostStaticAddrs::default(),
         &["gc_roots"],
@@ -4648,46 +4648,6 @@ pub(in crate::front::mir) fn window_call_leafs(graph: &crate::model::FunctionGra
             _ => None,
         })
         .collect()
-}
-
-/// The bytes of a heap `String` read by `leaf` are the window of the `STR`
-/// that `str(s)` returns.
-fn assert_heap_string_bytes_window(graph: &crate::model::FunctionGraph, leaf: &str) {
-    use crate::model::{CallTarget, OpKind};
-    let leafs = window_call_leafs(graph);
-    assert!(
-        !leafs.iter().any(|name| name == leaf),
-        "String::{leaf} is lowered; leafs={leafs:?} graph={}",
-        graph.dump()
-    );
-    let ops = window_graph_ops(graph);
-    let converted = ops
-        .iter()
-        .filter(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "str"))
-        .filter_map(|op| op.result.as_ref().map(|result| result.id()))
-        .collect();
-    let converted = ids_flowing_from(graph, &converted);
-    let addressed: Vec<_> = ops
-        .iter()
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if segments.last().is_some_and(|name| {
-                name == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING
-            }) =>
-            {
-                args.first()?.as_variable().cloned()
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !addressed.is_empty() && addressed.iter().all(|arg| converted.contains(&arg.id())),
-        "the window address is taken of str(s); graph={}",
-        graph.dump()
-    );
 }
 
 fn window_has_join_chars(graph: &crate::model::FunctionGraph) -> bool {
@@ -14286,10 +14246,9 @@ fn as_star_into_option_dest_is_not_a_view_noop() {
 }
 
 /// Heap `String::as_bytes` / `String::as_ref` into a shared `&[u8]`
-/// parameter is the window of `str(s)`: the receiver is a `{cap, ptr, len}`
-/// header, not an `STR`.
+/// parameter keeps the residual call; the receiver is not a W1 STR.
 #[test]
-fn heap_string_bytes_into_window_param_is_the_window_of_its_str() {
+fn heap_string_bytes_into_window_param_keeps_call() {
     for (name, method) in [
         ("string_as_bytes_window_param", "as_bytes"),
         ("string_as_ref_window_param", "as_ref"),
@@ -14369,77 +14328,20 @@ fn heap_string_bytes_into_window_param_is_the_window_of_its_str() {
         let graph = crate::test_support::lower_function(&llbc, name).unwrap_or_else(|err| {
             panic!("{name}: lower String::{method} into window param: {err}")
         });
-        assert_heap_string_bytes_window(&graph, method);
+        let leafs = window_call_leafs(&graph);
+        assert!(
+            leafs.iter().any(|leaf| leaf == method),
+            "{name}: heap String::{method} keeps the residual call; leafs={leafs:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
+            "{name}: heap String::{method} is not get_raw_address_of_string; leafs={leafs:?} graph={}",
+            graph.dump()
+        );
     }
-}
-
-/// `fn f(s: &String) -> &[u8] { s.as_bytes() }` returns the bytes of `s`
-/// itself: the caller does not hold the `STR` that `str(s)` would make.
-#[test]
-fn returned_heap_string_bytes_keep_the_string_call() {
-    let string_adt = serde_json::json!({
-        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
-    });
-    let string_ref = serde_json::json!({"Ref": ["Erased", string_adt, "Shared"]});
-    let shared = window_shared_slice();
-    let string_td = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["alloc", "string", "String"], true),
-        "kind": {"Struct": [
-            {"name": "ptr", "ty": window_usize(), "attr_info": null},
-            {"name": "len", "ty": window_usize(), "attr_info": null},
-            {"name": "cap", "ty": window_usize(), "attr_info": null}
-        ]}
-    });
-    let as_bytes = window_opaque_fun(
-        1,
-        &["alloc", "string", "<Impl>", "as_bytes"],
-        vec![string_ref.clone()],
-        shared.clone(),
-    );
-    let (unwind, ret) = window_unwind_and_return_blocks();
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["fixture", "returned_string_bytes"], true),
-        "signature": {"is_unsafe": false, "inputs": [string_ref.clone()], "output": shared.clone()},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &shared),
-                window_local(1, &string_ref)
-            ]},
-            "body": [
-                {
-                    "statements": [],
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &string_ref)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &shared), "target": 2, "on_unwind": 1}}}
-                },
-                unwind,
-                ret
-            ]
-        }}
-    });
-    let llbc = window_llbc(vec![string_td], vec![caller, as_bytes]);
-    let graph = crate::test_support::lower_function(&llbc, "returned_string_bytes")
-        .expect("lower returned String::as_bytes");
-    assert!(
-        window_call_leafs(&graph)
-            .iter()
-            .any(|leaf| leaf == "as_bytes"),
-        "graph={}",
-        graph.dump()
-    );
-    assert!(
-        !window_graph_ops(&graph)
-            .iter()
-            .any(|op| matches!(&op.kind, crate::model::OpKind::UnaryOp { op, .. } if op == "str")),
-        "graph={}",
-        graph.dump()
-    );
 }
 
 /// Keep-gain: `FmtArg::Bytes(qualname.as_bytes())` writes a window
@@ -37149,6 +37051,28 @@ fn object_gcarray_to_vec_calls_native_copy() {
                 && args.len() == 1)),
         "native copy missing: {ops:?}"
     );
+    // The helper returns the header address; the `Vec` value is its cast.
+    let word = ops
+        .iter()
+        .find(|op| call_is_leaf(op, "object_gcarray_to_raw_vec_header"))
+        .and_then(|op| op.result.as_ref())
+        .expect("copy result");
+    let header = ops
+        .iter()
+        .find(|op| {
+            call_is_leaf(op, "__cast_instance_intrinsic")
+                && matches!(&op.kind, OpKind::Call { args, .. }
+                    if args.first().and_then(|a| a.as_variable()) == Some(word))
+        })
+        .and_then(|op| op.result.as_ref())
+        .unwrap_or_else(|| panic!("the copied word is cast to the Vec header: {ops:?}"));
+    assert_eq!(
+        header.concretetype(),
+        Some(crate::front::mir::rust_vec_header_lltype(
+            majit_ir::rvec::VecItemKind::Ref,
+            Some("*mut PyObject")
+        ))
+    );
     assert!(
         !ops.iter()
             .any(|op| call_is_leaf(op, "ll_vec_newemptylist_r")
@@ -37416,7 +37340,7 @@ fn by_value_object_vec_arg_casts_rust_vec_ptr_to_r_uint() {
 
 /// `Option<Vec<PyObjectRef>>::as_deref` is the nullable object GcArray
 /// `Vec::as_slice` already copies into (`gcarray_from_pyobject_vec`).
-/// Header 0 is None (`convert_const(None)` on `FixedSizeListRepr`); a
+/// A null header is None (`convert_const(None)` on `FixedSizeListRepr`); a
 /// live header is the Some arm. `ll_vec_items_r` is the buffer address
 /// and must not be the dest word.
 #[test]
@@ -37489,10 +37413,10 @@ fn option_of_object_vec_as_deref_is_items_or_null_gcarray() {
         ops.iter().any(|op| {
             matches!(
                 &op.kind,
-                OpKind::BinOp { op, .. } if op == "ne"
+                OpKind::BinOp { op, .. } if op == "is_"
             )
         }),
-        "FLAG_UNSIGNED overlay disc is ne(header, 0); ops={ops:?}"
+        "the disc is `header is not None`; ops={ops:?}"
     );
     assert!(
         !ops.iter().any(|op| {
@@ -48097,11 +48021,11 @@ fn map_or_niche_raw_address_some_payload_is_cast_int_to_ptr() {
     }
 }
 
-/// `Rvalue::Discriminant` on a local one-word `Option<Vec<i64>>` lowers to
-/// the nullable header word zero-test (`ne`, 0), not a synthetic
-/// `__discriminant` field read on the `SomeInteger` overlay.
+/// `Rvalue::Discriminant` on a local one-word `Option<Vec<i64>>` is
+/// `x is not None` of the nullable header (`rnone.py` `rtype_is_None`), not
+/// a `__discriminant` field read.
 #[test]
-fn option_rust_vec_local_discriminant_uses_zero_test_not_field_read() {
+fn option_rust_vec_local_discriminant_is_a_none_test_not_field_read() {
     let payload_ty = interior_vec_of(&interior_i64());
     let opt_ty = option_adt_node(0, payload_ty.clone());
     let take = interior_opaque(
@@ -48129,21 +48053,20 @@ fn option_rust_vec_local_discriminant_uses_zero_test_not_field_read() {
         !has_disc_field_read,
         "one-word Option<Vec<i64>> discriminant must not emit FieldRead(\"__discriminant\"); ops={ops:?}"
     );
-    let has_ne_zero = ops.iter().any(|op| {
+    let has_none_test = ops.iter().any(|op| {
         matches!(
             &op.kind,
-            OpKind::BinOp { op: name, .. } if name == "ne"
+            OpKind::BinOp { op: name, .. } if name == "is_"
         )
     });
     assert!(
-        has_ne_zero,
-        "one-word Option<Vec<i64>> discriminant must lower to a nonzero test; ops={ops:?}"
+        has_none_test,
+        "one-word Option<Vec<i64>> discriminant must lower to a None test; ops={ops:?}"
     );
 }
 
-/// `Some.__pos_0` of `Option<Vec<i64>>` recasts the overlay integer as
-/// `Ptr(Struct(raw) "RustVec")` then `__cast_instance_intrinsic` onto
-/// the Vec root (`option_rust_vec_store_operand` inverse).
+/// `Some.__pos_0` of `Option<Vec<i64>>` is the Option value itself, the
+/// `Ptr(Struct(raw) "RustVec")` header narrowed to the Vec root.
 #[test]
 fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
@@ -48165,92 +48088,31 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
     );
     let body = lower_map_or_core_body(&llbc);
     let ops = graph_ops(&body);
-    let casts: Vec<&SpaceOperation> = ops
-        .iter()
-        .copied()
-        .filter(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str) == Some("cast_int_to_ptr"),
-            _ => false,
-        })
-        .collect();
-    assert_eq!(
-        casts.len(),
-        1,
-        "Some.__pos_0 retypes the overlay as Ptr(RustVec); ops={ops:?}"
-    );
-    let cast = casts[0];
-    let OpKind::Call {
-        args, result_ty, ..
-    } = &cast.kind
-    else {
-        panic!("cast_int_to_ptr is a Call");
-    };
-    assert_eq!(
-        args.len(),
-        2,
-        "cast_int_to_ptr(PTRTYPE, int); args={args:?}"
-    );
-    assert!(
-        matches!(
-            &args[0],
-            crate::model::LinkArg::Const(c)
-                if matches!(c.value, crate::flowspace::model::ConstValue::LowLevelType(_))
-        ),
-        "PtrT is the raw Ptr constant, got {:?}",
-        args[0]
-    );
-    assert_eq!(
-        result_ty,
-        &ValueType::Int,
-        "raw Ptr getkind is int; ops={ops:?}"
-    );
-    let ptr = cast
-        .result
-        .as_ref()
-        .expect("cast_int_to_ptr writes a result");
-    let overlay = args
-        .get(1)
-        .and_then(crate::model::LinkArg::as_variable)
-        .expect("cast_int_to_ptr int operand");
-    assert_ne!(
-        ptr.id(),
-        overlay.id(),
-        "payload is not a bare alias of the overlay integer; ops={ops:?}"
-    );
-    let ct = ptr.concretetype.borrow();
-    let Some(LowLevelType::Ptr(ptr_ty)) = ct.as_ref() else {
-        panic!("cast concretetype is Ptr(RustVec), got {ct:?}");
-    };
-    let PtrTarget::Struct(st) = &ptr_ty.TO else {
-        panic!("cast Ptr of the RustVec header, got {:?}", ptr_ty.TO);
-    };
-    assert_eq!(st._name, "RustVec");
-    assert_eq!(st._gckind, GcKind::Raw);
     let vec_cast = ops
         .iter()
         .copied()
-        .find(|op| crate::model::cast_instance_of(&op.kind, ptr).is_some())
-        .unwrap_or_else(|| {
-            panic!("Vec-root __cast_instance_intrinsic of the header ptr; ops={ops:?}")
-        });
-    let root = crate::model::cast_instance_root(&vec_cast.kind).expect("Vec-root name");
-    assert!(
-        root.starts_with("Vec<"),
-        "Vec-root cast names the payload Vec, got {root}; ops={ops:?}"
-    );
-    // The tag is the truth of the same word, not a field of a shell.
-    let tag = ops
+        .find(|op| {
+            crate::model::cast_instance_root(&op.kind).is_some_and(|root| root.starts_with("Vec<"))
+        })
+        .unwrap_or_else(|| panic!("the payload is the Vec-root narrow; ops={ops:?}"));
+    let header = vec_cast.result.as_ref().expect("the narrow has a result");
+    let ct = header.concretetype.borrow();
+    let Some(LowLevelType::Ptr(ptr_ty)) = ct.as_ref() else {
+        panic!("payload concretetype is Ptr(RustVec), got {ct:?}");
+    };
+    let PtrTarget::Struct(st) = &ptr_ty.TO else {
+        panic!("payload is the RustVec header, got {:?}", ptr_ty.TO);
+    };
+    assert_eq!(st._name, "RustVec");
+    assert_eq!(st._gckind, GcKind::Raw);
+    // The tag is `x is not None` of the same word, not a field of a shell.
+    let is_none = ops
         .iter()
         .find_map(|op| match &op.kind {
-            OpKind::BinOp { op: name, lhs, .. } if name == "ne" => {
-                Some((lhs, op.result.as_ref().expect("ne writes a result")))
-            }
+            OpKind::BinOp { op: name, .. } if name == "is_" => op.result.as_ref(),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("the tag is ne(word, 0); ops={ops:?}"));
+        .unwrap_or_else(|| panic!("the tag tests the header for None; ops={ops:?}"));
     assert!(
         !ops.iter().any(|op| matches!(
             &op.kind,
@@ -48263,10 +48125,10 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
         .find_map(|op| match &op.kind {
             OpKind::UnaryOp {
                 op: name, operand, ..
-            } if name == "bool" && operand == tag.1 => op.result.as_ref(),
+            } if name == "bool" && operand == is_none => op.result.as_ref(),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("bool(tag) precedes the switch; ops={ops:?}"));
+        .unwrap_or_else(|| panic!("bool(is_none) precedes the switch; ops={ops:?}"));
     let head = body
         .blocks
         .iter()
@@ -48286,17 +48148,15 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
     );
 }
 
-/// `Some.__pos_0` of `Option<Vec<&str>>` recasts the overlay as the
+/// `Some.__pos_0` of `Option<Vec<&str>>` is the Option value as the
 /// `RustVec` header of `GCREF` items. The cast root is the canonical
 /// `Vec<GCREF>` spelling `project_rust_vec` accepts.
 #[test]
 fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
-    use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::bookkeeper::Bookkeeper;
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::{GCREF, GcKind, LowLevelType, PtrTarget};
     use crate::translator::rtyper::rrustvec::rust_vec_item_lltype;
-    use crate::translator::rtyper::rtyper::RPythonTyper;
 
     let str_ty = serde_json::json!({"Adt": {"builtin": "Str"}});
     let payload_ty = interior_vec_of(&interior_shared(str_ty));
@@ -48322,61 +48182,14 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
 
     let body = lower_map_or_core_body(&llbc);
     let ops = graph_ops(&body);
-    let casts: Vec<&SpaceOperation> = ops
+    let vec_cast = ops
         .iter()
         .copied()
-        .filter(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => segments.last().map(String::as_str) == Some("cast_int_to_ptr"),
-            _ => false,
+        .find(|op| {
+            crate::model::cast_instance_root(&op.kind).is_some_and(|root| root.starts_with("Vec<"))
         })
-        .collect();
-    assert_eq!(
-        casts.len(),
-        1,
-        "Some.__pos_0 retypes the overlay as Ptr(RustVec); ops={ops:?}"
-    );
-    let cast = casts[0];
-    let OpKind::Call {
-        args, result_ty, ..
-    } = &cast.kind
-    else {
-        panic!("cast_int_to_ptr is a Call");
-    };
-    assert_eq!(
-        args.len(),
-        2,
-        "cast_int_to_ptr(PTRTYPE, int); args={args:?}"
-    );
-    assert!(
-        matches!(
-            &args[0],
-            crate::model::LinkArg::Const(c)
-                if matches!(c.value, crate::flowspace::model::ConstValue::LowLevelType(_))
-        ),
-        "PtrT is the raw Ptr constant, got {:?}",
-        args[0]
-    );
-    assert_eq!(
-        result_ty,
-        &ValueType::Int,
-        "raw Ptr getkind is int; ops={ops:?}"
-    );
-    let ptr = cast
-        .result
-        .as_ref()
-        .expect("cast_int_to_ptr writes a result");
-    let overlay = args
-        .get(1)
-        .and_then(crate::model::LinkArg::as_variable)
-        .expect("cast_int_to_ptr int operand");
-    assert_ne!(
-        ptr.id(),
-        overlay.id(),
-        "payload is not a bare alias of the overlay integer; ops={ops:?}"
-    );
+        .unwrap_or_else(|| panic!("the payload is the Vec-root narrow; ops={ops:?}"));
+    let ptr = vec_cast.result.as_ref().expect("the narrow has a result");
     let ct = ptr.concretetype.borrow();
     let Some(header_ty) = ct.as_ref() else {
         panic!("cast concretetype is Ptr(RustVec), got {ct:?}");
@@ -48389,13 +48202,8 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     };
     assert_eq!(st._name, "RustVec");
     assert_eq!(st._gckind, GcKind::Raw);
-    let vec_cast = ops
-        .iter()
-        .copied()
-        .find(|op| crate::model::cast_instance_of(&op.kind, ptr).is_some())
-        .unwrap_or_else(|| {
-            panic!("Vec-root __cast_instance_intrinsic of the header ptr; ops={ops:?}")
-        });
+    let item = rust_vec_item_lltype(header_ty).expect("RustVec item");
+    assert_eq!(item, &*GCREF, "string-view header items are GCREF");
     let root = crate::model::cast_instance_root(&vec_cast.kind).expect("Vec-root name");
     let word = crate::layout::target_word_size();
     assert_eq!(
@@ -48415,28 +48223,10 @@ fn option_rust_vec_str_view_some_payload_is_cast_back_to_the_vec() {
     let s_root = bk
         .project_rust_vec(root)
         .expect("canonical Vec<GCREF> projects");
-    // `rtype_cast_instance_intrinsic` returns the operand unchanged only when
-    // both reprs share one lowleveltype.
-    let ann = RPythonAnnotator::new(None, None, None, false);
-    let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-    rtyper
-        .initialize_exceptiondata()
-        .expect("initialize_exceptiondata");
-    let r_root = rtyper.getrepr(&s_root).expect("RustVecRepr");
-    assert_eq!(
-        header_ty,
-        r_root.lowleveltype(),
-        "PTRTYPE is the RustVecRepr of the Vec-root cast"
-    );
-    let stamped = vec_cast
-        .result
-        .as_ref()
-        .and_then(|var| var.concretetype())
-        .expect("the Vec-root cast is stamped");
-    assert_eq!(
-        rust_vec_item_lltype(&stamped),
-        Some(&*GCREF),
-        "string-view header items are GCREF"
+    // The Option value is the header, so no integer is cast to a pointer.
+    assert!(
+        !ops.iter().any(|op| call_is_leaf(op, "cast_int_to_ptr")),
+        "the payload has no cast_int_to_ptr; ops={ops:?}"
     );
     assert!(
         matches!(s_root, SomeValue::RustVec(_)),
@@ -62736,9 +62526,9 @@ fn format_string_as_bytes_into_window_param_binds_the_str() {
 }
 
 /// The `String` local is also defined by `String::new` on another
-/// `If` arm, so it is not a format_str local: `as_bytes` converts it.
+/// `If` arm, so it is not a format_str local and `as_bytes` stays.
 #[test]
-fn mixed_format_and_heap_string_as_bytes_is_the_window_of_its_str() {
+fn mixed_format_and_heap_string_as_bytes_keeps_call() {
     let string = string_adt();
     let args_ty = fmt_arguments_adt();
     let unit = unit_ty();
@@ -62832,7 +62622,17 @@ fn mixed_format_and_heap_string_as_bytes_is_the_window_of_its_str() {
             fmt_format_decl(5),
         ],
     );
-    assert_heap_string_bytes_window(&graph, "as_bytes");
+    assert!(
+        has_path_leaf(&graph, "as_bytes"),
+        "mixed format/new String::as_bytes keeps the residual call: {graph:#?}"
+    );
+    assert!(
+        !has_path_leaf(
+            &graph,
+            crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING
+        ),
+        "mixed format/new as_bytes is not get_raw_address_of_string: {graph:#?}"
+    );
 }
 
 fn shadowed_builder_as_bytes_graph(
@@ -65592,7 +65392,7 @@ fn look_inside_unit_signature_stamps_void_result() {
         "/../../target/llbc/pyre-object.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = super::lower_function(&llbc, "_setitem_str_cell_known")
+    let graph = crate::test_support::lower_function(llbc, "_setitem_str_cell_known")
         .expect("lower _setitem_str_cell_known");
     assert_eq!(graph.return_type.as_deref(), Some("()"));
 
@@ -66434,11 +66234,10 @@ fn oefmt_decode_utf8_err_arm_is_assert_raise(graph: &crate::model::FunctionGraph
     );
 }
 
-/// Checked `Wtf8::from_bytes` is `rutf8.py check_utf8` plus the
-/// Option Some/None wrap (`unicodehelper.py str_decode_utf8` fast arm).
+/// Interpreter functions lowered once with the `PyError` carrier and checked
+/// by the helpers it calls.
 #[test]
-fn oefmt_wtf8_from_bytes_lowers_to_check_utf8_option() {
-    use crate::model::{CallTarget, OpKind};
+fn error_carrier_program_graphs() {
     let interpreter =
         crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
     let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
@@ -66457,11 +66256,30 @@ fn oefmt_wtf8_from_bytes_lowers_to_check_utf8_option() {
                 },
                 ..Default::default()
             },
-            &["error"],
-            &["oefmt"],
+            &["error", "rsocket_rffi"],
+            &[
+                "gai_strerror",
+                "oefmt",
+                "sys_displayhook",
+                "unwrap_or_else",
+                "w_none",
+            ],
         )
     })
-    .expect("lower oefmt");
+    .expect("lower the error-carrier program");
+    check_oefmt_wtf8_from_bytes_lowers_to_check_utf8_option(&program);
+    check_oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace(&program);
+    #[cfg(unix)]
+    check_gai_strerror_lowers_cstr_lossy_to_charp2str(&program);
+    check_real_unwrap_or_else_fn_item_input_starts_at_bottom(&program);
+}
+
+/// Checked `Wtf8::from_bytes` is `rutf8.py check_utf8` plus the
+/// Option Some/None wrap (`unicodehelper.py str_decode_utf8` fast arm).
+fn check_oefmt_wtf8_from_bytes_lowers_to_check_utf8_option(
+    program: &crate::front::semantic::SemanticProgram,
+) {
+    use crate::model::{CallTarget, OpKind};
     let graph = program
         .functions
         .iter()
@@ -66529,27 +66347,9 @@ fn oefmt_wtf8_from_bytes_lowers_to_check_utf8_option() {
 /// (`rtyper/debug.py ll_assert`), never a fabricated `""`.
 /// `decode_utf8_with_errors`'s `&[u8]` is a CCHARP window, so the call
 /// takes `{data, len, "replace"}` (`rutf8.py check_utf8` ABI).
-#[test]
-fn oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace() {
-    let interpreter =
-        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter, object],
-        crate::HostStaticAddrs {
-            error_carrier: crate::ErrorCarrierSpec {
-                carrier_path: "pyre_interpreter::error::PyError",
-                carrier_class: "",
-                carrier_wrappers: &[],
-                to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
-                from_exc_object: Some(("PyError", "from_exc_object")),
-            },
-            ..Default::default()
-        },
-        &["error"],
-        &["oefmt"],
-    )
-    .expect("lower oefmt");
+fn check_oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let graph = program
         .functions
         .iter()
@@ -66603,34 +66403,9 @@ fn oefmt_from_utf8_lossy_lowers_to_decode_utf8_replace() {
 /// `decode_utf8_with_errors(data, len, "replace")`, never a residual Cow
 /// or a byte copy (`rffi.charp2str`).
 #[cfg(unix)]
-#[test]
-fn gai_strerror_lowers_cstr_lossy_to_charp2str() {
-    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
-    let Some(object) =
-        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
-    else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter, object],
-        crate::HostStaticAddrs {
-            error_carrier: crate::ErrorCarrierSpec {
-                carrier_path: "pyre_interpreter::error::PyError",
-                carrier_class: "",
-                carrier_wrappers: &[],
-                to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
-                from_exc_object: Some(("PyError", "from_exc_object")),
-            },
-            ..Default::default()
-        },
-        &["rsocket_rffi"],
-        &["gai_strerror"],
-    )
-    .expect("lower gai_strerror");
+fn check_gai_strerror_lowers_cstr_lossy_to_charp2str(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let names: Vec<_> = program
         .functions
         .iter()
@@ -67490,6 +67265,27 @@ fn window_fat_data_ccharp_is_stamped_without_a_cast() {
             lowering.graph.dump()
         );
     });
+}
+
+/// `VOIDP` and `CONST_CCHARP` are not `CCHARP` (`rffi.py`): the coercion is
+/// one `rffi.cast` and the operand keeps its own type.
+#[test]
+fn other_raw_char_pointer_is_cast_to_ccharp() {
+    use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, CONST_CCHARP, VOIDP};
+    for source in [&*VOIDP, &*CONST_CCHARP] {
+        with_mut_fixture_lowering(|lowering| {
+            let bb = lowering.graph.startblock;
+            let ptr = lowering
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            ptr.set_concretetype(Some(source.clone()));
+            let coerced = lowering.coerce_ccharp_in_block(bb, ptr.clone());
+            assert_ne!(coerced, ptr);
+            assert_eq!(ptr.concretetype().as_ref(), Some(source));
+            assert_eq!(coerced.concretetype().as_ref(), Some(&*CCHARP));
+            assert_eq!(ccharp_cast_leafs(&lowering.graph), ["cast"]);
+        });
+    }
 }
 
 /// GC-reference FatData (`fat_part_value_type` Ref unless
@@ -70747,7 +70543,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
     let _lock = specialize_test_lock();
     let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
     let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-    let (mut struct_fields, enum_variant, raw_alloc_flavor_structs) =
+    let (struct_fields, enum_variant, raw_alloc_flavor_structs) =
         crate::test_support::with_shared_lowering(llbc, |field_ctx| {
             (
                 field_ctx.struct_field_registry(),
@@ -70755,27 +70551,6 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                 field_ctx.raw_alloc_flavor_structs.clone(),
             )
         });
-    // Production `CrateLoweringState::new` (no function filter) walks
-    // `ObjSpace.fromcache` and `register_ref_enum_instantiation_rows`
-    // of that crate's instantiations. `LowerContext::new` does not;
-    // leftover MixLevel of `InternalSpaceCache.getorbuild` getattr's
-    // the memo `getorbuild` Result dest.
-    let tombstones = super::tombstoned_leaves_of(llbc);
-    let ref_enum_insts = super::collect_ref_enum_instantiations(llbc, &gc, None, None, tombstones);
-    let mut struct_ids = std::collections::HashMap::new();
-    super::register_ref_enum_instantiation_rows(
-        llbc,
-        &ref_enum_insts,
-        &enum_variant,
-        &mut struct_fields,
-        &mut struct_ids,
-        &gc,
-        super::lltype::llbc_exception_class_hints(llbc),
-        &mut std::collections::HashMap::new(),
-        &mut Vec::new(),
-        tombstones,
-        &raw_alloc_flavor_structs,
-    );
     let struct_fields = std::rc::Rc::new(struct_fields);
     ann.bookkeeper.set_struct_fields(struct_fields.clone());
     ann.bookkeeper
@@ -72514,7 +72289,7 @@ pub(in crate::front::mir) fn disc_site(
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,
-        result_option_of_rust_vec: false,
+        result_rust_vec_lltype: None,
         niche_null_cast: None,
         int_null: None,
         result_int_null: None,
@@ -73005,7 +72780,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
-            option_of_rust_vec: false,
+            rust_vec_null: None,
             declared_value_type: None,
             ty: ValueType::Int,
             skip_signed_paint: false,
@@ -73071,7 +72846,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             cell_address: false,
             peeled_shared_primitive: false,
             by_value_struct: None,
-            option_of_rust_vec: false,
+            rust_vec_null: None,
             declared_value_type: None,
             ty: ValueType::Int,
             skip_signed_paint: false,
@@ -77771,9 +77546,31 @@ fn sre_engine_marks_clear_truncates_int_marks() {
     }
 }
 
-/// `SreOpcode::try_from_primitive` stores a `TryFromPrimitiveError<SreOpcode>` into the `Err` payload; the payload projection interns that instantiation, not the bare template (`bookkeeper.py` `getuniqueclassdef`).
+/// Interpreter functions lowered once with the default addresses and checked
+/// by the helpers it calls.
 #[test]
-fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
+fn default_address_program_graphs() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        crate::HostStaticAddrs::default(),
+        &["executioncontext", "rustpython_sre_engine"],
+        &["_trace", "try_from_primitive"],
+    )
+    .expect("lower the default-address program");
+    check_sre_try_from_primitive_err_payload_keeps_specialized_error_class(&program);
+    check_try_from_primitive_error_instantiation_resolves_primitive_field(&program);
+    check_trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin(&program);
+}
+
+/// `SreOpcode::try_from_primitive` stores a `TryFromPrimitiveError<SreOpcode>` into the `Err` payload; the payload projection interns that instantiation, not the bare template (`bookkeeper.py` `getuniqueclassdef`).
+fn check_sre_try_from_primitive_err_payload_keeps_specialized_error_class(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::classdesc::ClassDef;
     use crate::annotator::model::SomeValue;
@@ -77797,13 +77594,6 @@ fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
     fds.sort_by_key(|fd| fd.def_id);
     assert!(!fds.is_empty(), "no {path} body for SreOpcode");
 
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &["rustpython_sre_engine"],
-        &["try_from_primitive"],
-    )
-    .expect("build constants try_from_primitive graphs");
     let fields = Rc::new(program.struct_fields.clone());
     let enums = Rc::new(program.enum_variant_by_discriminant.clone());
 
@@ -78113,25 +77903,13 @@ fn sre_string_underscore_named_const_harvests_to_95() {
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).
-#[test]
-fn try_from_primitive_error_instantiation_resolves_primitive_field() {
+fn check_try_from_primitive_error_instantiation_resolves_primitive_field(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::classdesc::ClassDef;
     use crate::annotator::model::SomeValue;
     use std::rc::Rc;
-
-    let Some(llbc) = crate::test_support::load_ullbc_if_present(
-        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
-    ) else {
-        return;
-    };
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc],
-        crate::HostStaticAddrs::default(),
-        &["rustpython_sre_engine"],
-        &["try_from_primitive"],
-    )
-    .expect("build constants try_from_primitive graphs");
 
     let matching: Vec<_> = program
         .struct_fields
@@ -91545,13 +91323,11 @@ fn exception_trace_option_mut_ref_preserves_nullable_cell_abi() {
 /// `PyError::pin` is a translator residual. The closure's `(x,)` item stays the
 /// `MutRef` cell, and the residual call reads the cell's `value`; `_trace`'s
 /// by-value receiver is passed unwrapped.
-#[test]
-fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
+fn check_trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
 
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[llbc], crate::HostStaticAddrs::default(), &["executioncontext"], &["_trace"],
-    ).expect("lower _trace and its Option::map specialization");
     let mut checked_map_tuple = false;
     for function in &program.functions {
         if !function.name.starts_with("map__spec_") {
@@ -109093,35 +108869,13 @@ fn builtin_array_index_mut_join_reassignment_keeps_capture() {
 /// `tyref_fn_def_input_class_root` names it with the `"fn"` root so the
 /// `Option::unwrap_or_else` template does not seed its `f` argument as a
 /// classdef-less instance before `FunctionDesc.pycall` propagates that PBC.
-#[test]
-fn real_unwrap_or_else_fn_item_input_starts_at_bottom() {
+fn check_real_unwrap_or_else_fn_item_input_starts_at_bottom(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::annotator::model::SomeValue;
     use crate::model::OpKind;
     use crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells;
 
-    let interpreter =
-        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[interpreter, object],
-        crate::HostStaticAddrs {
-            error_carrier: crate::ErrorCarrierSpec {
-                carrier_path: "pyre_interpreter::error::PyError",
-                carrier_class: "",
-                carrier_wrappers: &[],
-                to_exc_object: Some(&[
-                    "pyre_interpreter",
-                    "error",
-                    "pyerror_to_exc_object",
-                ]),
-                from_exc_object: Some(("PyError", "from_exc_object")),
-            },
-            ..Default::default()
-        },
-        &[],
-        &["sys_displayhook", "unwrap_or_else", "w_none"],
-    )
-    .expect("lower the real Option::unwrap_or_else<w_none> specialization");
     let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
     let function = program
         .functions

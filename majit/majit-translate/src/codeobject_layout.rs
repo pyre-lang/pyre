@@ -1,4 +1,4 @@
-//! Byte layout of `rustpython_compiler_core::bytecode::CodeObject`.
+//! Byte layout of `rustpython_compiler_core::bytecode::UnverifiedCodeObject`.
 //!
 //! Charon's `field_offsets` for this struct stay unresolved (`chosen`
 //! null), so `layout_for_target` records nothing and the heuristic sizes
@@ -13,9 +13,11 @@ use crate::front::semantic::{ExactFieldMap, ExactLayout};
 
 pub fn exact_layout_for(canonical_name: &str) -> Option<ExactLayout> {
     // `descr.py get_field_descr` / `llmemory.offsetof` read the real
-    // STRUCT. A generic instantiation (`CodeObject<ConstantData>`) is
+    // STRUCT. A generic instantiation (`UnverifiedCodeObject<ConstantData>`) is
     // that same host layout; the bare leaf is not this type.
-    if majit_ir::descr::strip_generic_args(canonical_name).as_ref() != "bytecode::CodeObject" {
+    if majit_ir::descr::strip_generic_args(canonical_name).as_ref()
+        != "bytecode::UnverifiedCodeObject"
+    {
         return None;
     }
     let word = crate::layout::target_word_size();
@@ -30,54 +32,87 @@ pub fn exact_layout_for(canonical_name: &str) -> Option<ExactLayout> {
 }
 
 fn host_layout() -> ExactLayout {
-    use rustpython_compiler_core::bytecode::CodeObject;
+    use rustpython_compiler_core::bytecode::UnverifiedCodeObject;
     use std::mem::{align_of, offset_of, size_of};
     layout_from(
-        size_of::<CodeObject>() as u64,
-        align_of::<CodeObject>() as u64,
+        size_of::<UnverifiedCodeObject>() as u64,
+        align_of::<UnverifiedCodeObject>() as u64,
         &[
-            ("instructions", offset_of!(CodeObject, instructions) as u64),
-            ("locations", offset_of!(CodeObject, locations) as u64),
-            ("flags", offset_of!(CodeObject, flags) as u64),
+            (
+                "instructions",
+                offset_of!(UnverifiedCodeObject, instructions) as u64,
+            ),
+            (
+                "locations",
+                offset_of!(UnverifiedCodeObject, locations) as u64,
+            ),
+            ("flags", offset_of!(UnverifiedCodeObject, flags) as u64),
             (
                 "posonlyarg_count",
-                offset_of!(CodeObject, posonlyarg_count) as u64,
+                offset_of!(UnverifiedCodeObject, posonlyarg_count) as u64,
             ),
-            ("arg_count", offset_of!(CodeObject, arg_count) as u64),
+            (
+                "arg_count",
+                offset_of!(UnverifiedCodeObject, arg_count) as u64,
+            ),
             (
                 "kwonlyarg_count",
-                offset_of!(CodeObject, kwonlyarg_count) as u64,
+                offset_of!(UnverifiedCodeObject, kwonlyarg_count) as u64,
             ),
-            ("source_path", offset_of!(CodeObject, source_path) as u64),
+            (
+                "source_path",
+                offset_of!(UnverifiedCodeObject, source_path) as u64,
+            ),
             (
                 "first_line_number",
-                offset_of!(CodeObject, first_line_number) as u64,
+                offset_of!(UnverifiedCodeObject, first_line_number) as u64,
             ),
             (
                 "max_stackdepth",
-                offset_of!(CodeObject, max_stackdepth) as u64,
+                offset_of!(UnverifiedCodeObject, max_stackdepth) as u64,
             ),
-            ("obj_name", offset_of!(CodeObject, obj_name) as u64),
-            ("qualname", offset_of!(CodeObject, qualname) as u64),
-            ("constants", offset_of!(CodeObject, constants) as u64),
-            ("names", offset_of!(CodeObject, names) as u64),
-            ("varnames", offset_of!(CodeObject, varnames) as u64),
-            ("cellvars", offset_of!(CodeObject, cellvars) as u64),
-            ("freevars", offset_of!(CodeObject, freevars) as u64),
+            (
+                "obj_name",
+                offset_of!(UnverifiedCodeObject, obj_name) as u64,
+            ),
+            (
+                "qualname",
+                offset_of!(UnverifiedCodeObject, qualname) as u64,
+            ),
+            (
+                "constants",
+                offset_of!(UnverifiedCodeObject, constants) as u64,
+            ),
+            ("names", offset_of!(UnverifiedCodeObject, names) as u64),
+            (
+                "varnames",
+                offset_of!(UnverifiedCodeObject, varnames) as u64,
+            ),
+            (
+                "cellvars",
+                offset_of!(UnverifiedCodeObject, cellvars) as u64,
+            ),
+            (
+                "freevars",
+                offset_of!(UnverifiedCodeObject, freevars) as u64,
+            ),
             (
                 "localspluskinds",
-                offset_of!(CodeObject, localspluskinds) as u64,
+                offset_of!(UnverifiedCodeObject, localspluskinds) as u64,
             ),
-            ("linetable", offset_of!(CodeObject, linetable) as u64),
+            (
+                "linetable",
+                offset_of!(UnverifiedCodeObject, linetable) as u64,
+            ),
             (
                 "exceptiontable",
-                offset_of!(CodeObject, exceptiontable) as u64,
+                offset_of!(UnverifiedCodeObject, exceptiontable) as u64,
             ),
         ],
     )
 }
 
-/// wasm32-wasip1 `offset_of` of `CodeObject` at compiler-core
+/// wasm32-wasip1 `offset_of` of `UnverifiedCodeObject` at compiler-core
 /// `86c7fa20c4dd`. Used only when this process's pointer is wider than
 /// the target. `first_line_number` follows the `u32` counts here and
 /// precedes `flags` on a 64-bit host, so the table is not a scaled copy.
@@ -124,24 +159,24 @@ fn layout_from(size: u64, align: u64, fields: &[(&str, u64)]) -> ExactLayout {
 #[cfg(test)]
 mod tests {
     use super::exact_layout_for;
-    use rustpython_compiler_core::bytecode::CodeObject;
+    use rustpython_compiler_core::bytecode::UnverifiedCodeObject;
     use std::mem::{offset_of, size_of};
 
     #[test]
     fn host_codeobject_offsets_match_offset_of() {
-        let Some(layout) = exact_layout_for("bytecode::CodeObject") else {
-            panic!("native word must record CodeObject");
+        let Some(layout) = exact_layout_for("bytecode::UnverifiedCodeObject") else {
+            panic!("native word must record UnverifiedCodeObject");
         };
-        assert_eq!(layout.size, Some(size_of::<CodeObject>() as u64));
+        assert_eq!(layout.size, Some(size_of::<UnverifiedCodeObject>() as u64));
         let varnames = layout.field_offsets["varnames"];
-        assert_eq!(varnames, offset_of!(CodeObject, varnames) as u64);
+        assert_eq!(varnames, offset_of!(UnverifiedCodeObject, varnames) as u64);
         assert_eq!(
             layout.field_offsets["localspluskinds"],
-            offset_of!(CodeObject, localspluskinds) as u64
+            offset_of!(UnverifiedCodeObject, localspluskinds) as u64
         );
         assert_eq!(
             layout.field_offsets["freevars"],
-            offset_of!(CodeObject, freevars) as u64
+            offset_of!(UnverifiedCodeObject, freevars) as u64
         );
         let size = layout.size.unwrap();
         let mut seen = std::collections::HashSet::new();
@@ -174,7 +209,7 @@ mod tests {
             assert!(seen.insert(*offset), "duplicate offset {offset} ({name})");
         }
         if size_of::<usize>() == 8 {
-            let host_line = offset_of!(CodeObject, first_line_number) as u64;
+            let host_line = offset_of!(UnverifiedCodeObject, first_line_number) as u64;
             assert_ne!(
                 layout.field_offsets["first_line_number"],
                 host_line / 2,
@@ -187,9 +222,9 @@ mod tests {
     fn other_structs_are_not_this_probe() {
         assert!(exact_layout_for("CodeObject").is_none());
         assert!(exact_layout_for("bytecode::CodeFlags").is_none());
-        let instantiated = exact_layout_for("bytecode::CodeObject<ConstantData>")
+        let instantiated = exact_layout_for("bytecode::UnverifiedCodeObject<ConstantData>")
             .expect("instantiation is the probed STRUCT");
-        let template = exact_layout_for("bytecode::CodeObject").expect("template");
+        let template = exact_layout_for("bytecode::UnverifiedCodeObject").expect("template");
         assert_eq!(instantiated.size, template.size);
         assert_eq!(
             instantiated.field_offsets["localspluskinds"],

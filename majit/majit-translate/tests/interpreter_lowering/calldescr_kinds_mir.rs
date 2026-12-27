@@ -10,14 +10,10 @@
 
 use crate::common;
 
-use common::{
-    INTERPRETER_LLBC, OBJECT_LLBC,
-    build_semantic_program_from_llbcs_with_static_addrs_and_module_paths, jit_llbc, load_llbc,
-    lower_function,
-};
+use common::{INTERPRETER_LLBC, OBJECT_LLBC, jit_llbc, load_llbc, lower_function};
 use majit_charon_reader::Llbc;
 use majit_translate::{
-    HostStaticAddrs,
+    SemanticProgram,
     model::{CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType},
 };
 
@@ -255,13 +251,10 @@ fn scalar_pointer_params_match_int_callers() {
         Some(OpKind::RawMalloc { .. }) => {}
         other => panic!("caller must pass hash_out as the spill pointer, producer {other:?}"),
     }
+}
 
-    let program = build_semantic_program_from_llbcs_with_static_addrs_and_module_paths(
-        std::slice::from_ref(llbc),
-        HostStaticAddrs::default(),
-        &["dictmultiobject", "rordereddict"],
-    )
-    .expect("lower dict modules");
+/// The key of an `i64` dict is an int word in `hash_of` and `ll_dict_lookup_orig`.
+pub(crate) fn check_int_dict_keys_are_int(program: &SemanticProgram) {
     let hash_of: Vec<_> = program
         .functions
         .iter()

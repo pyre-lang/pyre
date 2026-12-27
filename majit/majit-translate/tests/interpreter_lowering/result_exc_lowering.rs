@@ -4208,7 +4208,7 @@ fn readinto_impl_closure_writable_buffer_capture_is_ptr() {
 
 /// `bare_super_frame_layout` captures `&CodeObject`. `_alloc_flavor_CodeObject`
 /// / `rclass.py getgcflavor` makes that pointer a raw-flavored `Ptr`.
-/// Front FieldWrite ty stays `Ref(Some("bytecode::CodeObject<ConstantData>"))`;
+/// Front FieldWrite ty stays `Ref(Some("bytecode::UnverifiedCodeObject<ConstantData>"))`;
 /// `rewrite_op_setfield` banks Int.
 #[test]
 fn bare_super_frame_layout_closure_code_capture_is_raw_ptr_int_kind() {
@@ -4251,12 +4251,12 @@ fn bare_super_frame_layout_closure_code_capture_is_raw_ptr_int_kind() {
     assert!(
         writes.iter().any(|(_, _, ty, _)| matches!(
             ty,
-            ValueType::Ref(Some(root)) if root == "bytecode::CodeObject<ConstantData>"
+            ValueType::Ref(Some(root)) if root == "bytecode::UnverifiedCodeObject<ConstantData>"
         )),
         "{path}: expected a raw-Ptr CodeObject capture; writes={writes:?}"
     );
     for (owner, name, ty, value_kind) in &writes {
-        if !matches!(ty, ValueType::Ref(Some(root)) if root == "bytecode::CodeObject<ConstantData>")
+        if !matches!(ty, ValueType::Ref(Some(root)) if root == "bytecode::UnverifiedCodeObject<ConstantData>")
         {
             continue;
         }
@@ -4273,7 +4273,7 @@ fn bare_super_frame_layout_closure_code_capture_is_raw_ptr_int_kind() {
     let config = GraphTransformConfig::default();
     let mut cc = CallControl::new();
     cc.raw_alloc_flavor_structs
-        .insert("bytecode::CodeObject".to_string());
+        .insert("bytecode::UnverifiedCodeObject".to_string());
     let transformed = Transformer::new(&config)
         .with_callcontrol(&mut cc)
         .transform(&graph)
@@ -4734,7 +4734,8 @@ fn stack_base_production_callcontrol_harvest_contains_codeobject() {
     let mut cc = CallControl::new();
     cc.raw_alloc_flavor_structs = harvest;
     assert!(
-        cc.raw_alloc_flavor_structs.contains("bytecode::CodeObject"),
+        cc.raw_alloc_flavor_structs
+            .contains("bytecode::UnverifiedCodeObject"),
         "lib.rs clone of production harvest must contain intern key; keys={:?}",
         cc.raw_alloc_flavor_structs
     );
@@ -4746,7 +4747,8 @@ fn stack_base_production_callcontrol_harvest_contains_codeobject() {
         .with_callcontrol(&mut cc)
         .transform(&stack);
     assert!(
-        cc.raw_alloc_flavor_structs.contains("bytecode::CodeObject"),
+        cc.raw_alloc_flavor_structs
+            .contains("bytecode::UnverifiedCodeObject"),
         "harvest remains on CallControl through stack_base transform"
     );
 }
@@ -4772,7 +4774,7 @@ fn stack_base_code_call_result_is_raw_ptr_int_kind() {
     let llbc = interp();
     let harvest = harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
     assert!(
-        harvest.contains("bytecode::CodeObject"),
+        harvest.contains("bytecode::UnverifiedCodeObject"),
         "harvest keys={harvest:?}"
     );
 
@@ -4799,7 +4801,7 @@ fn stack_base_code_call_result_is_raw_ptr_int_kind() {
             panic!("{stack_path} call {target} result_ty={result_ty:?}");
         };
         assert_eq!(
-            name, "bytecode::CodeObject<ConstantData>",
+            name, "bytecode::UnverifiedCodeObject<ConstantData>",
             "{stack_path} call {target} result_ty={result_ty:?}"
         );
         assert!(
@@ -5286,4 +5288,23 @@ fn string_iter_next_passes_the_instance_to_its_getitem_fn() {
         })
         .count();
     assert_eq!(casts, 0, "a function-set call takes instance arguments");
+}
+
+#[test]
+fn a_string_builder_attribute_is_one_field() {
+    // `rutf8.py` `Utf8StringBuilder.__init__`: `self._s = StringBuilder(size)`.
+    let graph = lower_function(load_llbc(OBJECT_LLBC), "pyre_object::rutf8::<Impl>::new")
+        .expect("lower Utf8StringBuilder::new");
+    let fields: Vec<&str> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fields, ["_s", "_lgt"], "the builder is stored whole");
 }

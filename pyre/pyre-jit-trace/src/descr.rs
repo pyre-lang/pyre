@@ -13774,6 +13774,7 @@ mod tests {
             void_word_abi: false,
             extra_info: extra.clone(),
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
         let bh_l = BhCallDescr {
@@ -13785,6 +13786,7 @@ mod tests {
             void_word_abi: false,
             extra_info: extra,
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
         let s = make_call_descr_from_bh(&bh_s);
@@ -13816,6 +13818,7 @@ mod tests {
             void_word_abi: false,
             extra_info: extra.clone(),
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
         let bh_a = BhCallDescr {
@@ -13827,6 +13830,7 @@ mod tests {
             void_word_abi: false,
             extra_info: extra,
             translated_effect_info_id: None,
+            fn_ptr_stub: 0,
             call_stub: std::sync::OnceLock::new(),
         };
         let u = make_call_descr_from_bh(&bh_u);
