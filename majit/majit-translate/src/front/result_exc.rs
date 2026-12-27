@@ -963,6 +963,7 @@ fn raise_merged_err_ctor(
     let finally_cleanups = finally_cleanups_to_returnblock(graph, block, shell).map_err(|e| {
         format!("{name}: merged continue Err in block {block} cannot replay closes ({e})")
     })?;
+    take_producer_tail_cleanups(graph, block, shell);
     let block_id = BlockId(block);
     for close in finally_cleanups {
         push_tail_close(graph, block_id, close);
@@ -4198,6 +4199,11 @@ fn lower_result_exc_returns_inner(
             continue;
         }
 
+        // Behind the shell stores, so the ctor indices stay valid.
+        if is_err {
+            take_producer_tail_cleanups(graph, bi, &ctor_var);
+        }
+
         // An exception sum's `Err(S::Variant(e))` raises `e`. The sum
         // shell is not a value. Shift Result indices when the shell was
         // built in this block, then delete it before the Result shell.
@@ -5167,7 +5173,11 @@ fn split_result_shell_into_join(
         return Err(mix_err);
     };
     let closes = match finally_cleanups_to_returnblock(graph, pred, &shell_var) {
-        Ok(closes) => closes,
+        // `pred` keeps its own cleanups and runs them before the split.
+        Ok(mut closes) => {
+            closes.drain(..producer_tail_cleanups(&graph.blocks[pred], &shell_var).len());
+            closes
+        }
         Err(_) => {
             // A Mix phi whose join is not a cleanup/empty forward (a
             // loop header) has no close to replay. Decline only when
@@ -9285,6 +9295,7 @@ fn raise_returned_from_residual(
         .iter()
         .position(|op| op.result.as_ref() == Some(r))
         .ok_or_else(|| format!("{name}: from_residual producer vanished"))?;
+    take_producer_tail_cleanups(graph, block, r);
     let residual = match &graph.blocks[block].operations[op_idx].kind {
         OpKind::Call { args, .. } if args.len() == 1 => match &args[0] {
             LinkArg::Value(arg) => arg.clone(),
@@ -19832,6 +19843,56 @@ fn is_result_shell_ctor_rest(ops: &[SpaceOperation], idx: usize, tracked: &Varia
     }
 }
 
+/// The index behind the producer of the Result `var` in `block`.
+///
+/// The Result ctor's result is the shell; `__pos_0` / `__discriminant`
+/// FieldWrites against that shell, and the discriminant Constant those
+/// writes read (`rclass.py` `getinstancerepr`), are the rest of the
+/// producer. A trailing finally starts after those stores.
+fn result_producer_end(block: &Block, var: &Variable) -> Option<usize> {
+    let producer = block
+        .operations
+        .iter()
+        .rposition(|op| op.result.as_ref() == Some(var))?;
+    let mut end = producer + 1;
+    while end < block.operations.len() && is_result_shell_ctor_rest(&block.operations, end, var) {
+        end += 1;
+    }
+    Some(end)
+}
+
+/// The finally-cleanups behind the producer of `var` in the same block.
+/// [`finally_cleanups_to_returnblock`] returns these first.
+fn producer_tail_cleanups(block: &Block, var: &Variable) -> Vec<usize> {
+    let Some(end) = result_producer_end(block, var) else {
+        return Vec::new();
+    };
+    (end..block.operations.len())
+        .filter(|&idx| {
+            let kind = &block.operations[idx].kind;
+            !(matches!(kind, OpKind::ConstNone)
+                || is_mem_forget(kind)
+                || is_recast_narrow(kind)
+                || is_gc_root_reload(kind)
+                || op_is_keepalive_until_here(kind)
+                || is_guard_field_read(block, idx))
+        })
+        .collect()
+}
+
+/// Delete the cleanups [`producer_tail_cleanups`] names, with their
+/// guard-field reads. A block that becomes the raise block itself replays
+/// them at its end; `FinallyBlock.handle` runs each cleanup once.
+fn take_producer_tail_cleanups(graph: &mut FunctionGraph, block: usize, var: &Variable) {
+    let block = &mut graph.blocks[block];
+    for idx in producer_tail_cleanups(block, var).into_iter().rev() {
+        let guarded = idx
+            .checked_sub(1)
+            .is_some_and(|read| is_guard_field_read(block, read));
+        block.operations.drain(idx - usize::from(guarded)..=idx);
+    }
+}
+
 fn forwards_to_returnblock_inner(
     graph: &FunctionGraph,
     block: usize,
@@ -19861,22 +19922,7 @@ fn forwards_to_returnblock_inner(
         // `create_exception_handling`).
         if current == block && past_bracket_closes {
             let b = &graph.blocks[current];
-            if let Some(prod_idx) = b
-                .operations
-                .iter()
-                .rposition(|op| op.result.as_ref() == Some(&tracked))
-            {
-                // The Result ctor's result is the shell; `__pos_0` /
-                // `__discriminant` FieldWrites against that shell, and the
-                // discriminant Constant those writes read (`rclass.py`
-                // `getinstancerepr`), are the rest of the producer.
-                // Trailing finally starts after those stores.
-                let mut producer_end = prod_idx + 1;
-                while producer_end < b.operations.len()
-                    && is_result_shell_ctor_rest(&b.operations, producer_end, &tracked)
-                {
-                    producer_end += 1;
-                }
+            if let Some(producer_end) = result_producer_end(b, &tracked) {
                 let trailing = &b.operations[producer_end..];
                 if !trailing.iter().enumerate().all(|(i, op)| {
                     is_exception_tail_cleanup(&op.kind)
@@ -19892,20 +19938,10 @@ fn forwards_to_returnblock_inner(
                         truncated_kind(&trailing[0].kind),
                     ));
                 }
-                for (i, op) in trailing.iter().enumerate() {
-                    if matches!(op.kind, OpKind::ConstNone) || is_mem_forget(&op.kind) {
-                        continue;
-                    }
-                    if is_recast_narrow(&op.kind)
-                        || is_gc_root_reload(&op.kind)
-                        || op_is_keepalive_until_here(&op.kind)
-                        || is_guard_field_read(b, producer_end + i)
-                    {
-                        continue;
-                    }
+                for idx in producer_tail_cleanups(b, &tracked) {
                     closes.push(remap_tail_close_through_links(
                         graph,
-                        &TailClose::at(b, producer_end + i),
+                        &TailClose::at(b, idx),
                         &[],
                         "return close",
                     )?);
@@ -27672,6 +27708,66 @@ mod exception_tail_cleanup_tests {
             },
             None,
         )
+    }
+
+    /// Nested guards dropped behind the `Err` shell in the shell's own block:
+    /// the raise block runs each close once, inner first.
+    #[test]
+    fn return_err_with_same_block_closes_runs_each_once() {
+        let mut graph = FunctionGraph::new("err_same_block_closes");
+        let start = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let owner = graph.alloc_value_var();
+        let outer = graph.alloc_value_var();
+        graph.block_mut(start).inputargs = vec![payload.clone(), owner.clone(), outer.clone()];
+        let shell = push_result_shell(&mut graph, start, "Err", payload);
+        let word = graph
+            .push_op_var(
+                start,
+                OpKind::FieldRead {
+                    base: owner.clone(),
+                    field: FieldDescriptor::new("_roots", Some("gateway::FsEncodedPath".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("guard word");
+        for word in [word, outer.clone()] {
+            graph.push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["gc_roots", "root_scope_close_word"]),
+                    args: crate::model::call_args(vec![word]),
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+        }
+        graph.set_return(start, Some(shell));
+
+        assert_eq!(lower_pyerror_returns(&mut graph), Ok(1));
+        let block = graph.block(start);
+        assert!(
+            block
+                .exits
+                .iter()
+                .all(|link| link.target == graph.exceptblock)
+        );
+        let closed: Vec<Variable> = block
+            .operations
+            .iter()
+            .filter(|op| crate::front::mir::is_root_scope_drop_glue_call(&op.kind))
+            .map(|op| close_value_vars(&op.kind, "test").unwrap()[0].clone())
+            .collect();
+        let reads: Vec<Variable> = block
+            .operations
+            .iter()
+            .filter(|op| matches!(&op.kind, OpKind::FieldRead { base, .. } if *base == owner))
+            .filter_map(|op| op.result.clone())
+            .collect();
+        assert_eq!(reads.len(), 1, "one guard word read");
+        assert_eq!(closed, [reads[0].clone(), outer]);
     }
 
     /// `FinallyBlock.handle` runs each cleanup once: a reraise arm that closes
