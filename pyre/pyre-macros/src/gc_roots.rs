@@ -10,8 +10,9 @@
 //! sorted and joined with `,`. Every fn / impl method the attribute is on
 //! also gets `#[doc = " gc_roots"]`, whether or not a row applied.
 
-use proc_macro2::{Span, TokenStream, TokenTree};
+use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
+use syn::ext::IdentExt;
 use syn::parse_quote;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
@@ -93,7 +94,7 @@ pub struct TableRow {
     /// GC locals live after the call (`livevars_after_op` / moving-GC
     /// `get_livevars_for_roots`), including arguments still used later.
     pub live: Vec<String>,
-    /// Which of the file's `fn <fn_ident>` headers is this fn's, from 0.
+    /// Which of the fns the file names `fn_ident` this is, from 0.
     #[serde(default)]
     pub fn_index: usize,
     /// How many of them the file had. The table names both only when there is
@@ -148,7 +149,7 @@ pub fn rewrite_impl(imp: ItemImpl, rows: &[TableRow]) -> syn::Result<TokenStream
 }
 
 fn expand_fn(mut func: ItemFn, rows: &[TableRow], wrap: bool) -> syn::Result<TokenStream> {
-    let ident = func.sig.ident.to_string();
+    let ident = func.sig.ident.unraw().to_string();
     let loc = fn_loc_of(&func.sig);
     let err_span = func.sig.ident.span();
     let applied = select_and_decide(&func.sig, &func.block, rows, &ident, None, &loc, err_span)?;
@@ -168,7 +169,7 @@ fn expand_impl(imp: ItemImpl, rows: &[TableRow], wrap: bool) -> syn::Result<Toke
         let ImplItem::Fn(method) = item else {
             continue;
         };
-        let ident = method.sig.ident.to_string();
+        let ident = method.sig.ident.unraw().to_string();
         let loc = fn_loc_of(&method.sig);
         let err_span = method.sig.ident.span();
         let applied = select_and_decide(
@@ -193,8 +194,8 @@ struct FnLoc {
     local_file: Option<String>,
     /// Text of `local_file`.
     source: Option<String>,
-    /// Line of the fn's name.
-    line: u32,
+    /// Start of the fn's name.
+    at: LineColumn,
 }
 
 fn fn_loc_of(sig: &Signature) -> FnLoc {
@@ -208,7 +209,7 @@ fn fn_loc_of(sig: &Signature) -> FnLoc {
     FnLoc {
         local_file: local_file.map(|path| path.replace('\\', "/")),
         source,
-        line: span_start_line(span),
+        at: span.start(),
     }
 }
 
@@ -273,16 +274,26 @@ fn matched_rows<'a>(
     if named.is_empty() {
         return Ok(named);
     }
-    let headers = loc
-        .source
-        .as_ref()
-        .map_or_else(Vec::new, |source| fn_header_lines(source, fn_ident));
-    let count = headers.len().max(1);
-    let here: Vec<usize> = match count {
-        1 => vec![0],
-        _ => (0..count).filter(|&i| headers[i] == loc.line).collect(),
+    let names = match &loc.source {
+        Some(source) => fn_names(source).ok_or_else(|| {
+            syn::Error::new(
+                err_span,
+                "gc_roots: the file of this fn does not lex as Rust",
+            )
+        })?,
+        None => Vec::new(),
     };
-    if let [index] = here[..]
+    let same: Vec<LineColumn> = names
+        .into_iter()
+        .filter(|(name, _)| name == fn_ident)
+        .map(|(_, at)| at)
+        .collect();
+    let count = same.len().max(1);
+    let index = match count {
+        1 => Some(0),
+        _ => same.iter().position(|at| *at == loc.at),
+    };
+    if let Some(index) = index
         && named.iter().all(|row| row.fn_count == count)
     {
         let owned: Vec<&TableRow> = named
@@ -305,47 +316,37 @@ fn matched_rows<'a>(
     ))
 }
 
-/// The line of the name in each `fn <ident>` header of `source`, in any module,
-/// impl or `cfg`. `fn_header_lines` of `scripts/check-gc-root-brackets.py`
-/// writes `fn_index` and `fn_count` from the same list.
-fn fn_header_lines(source: &str, ident: &str) -> Vec<u32> {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut lines = Vec::new();
-    for (at, _) in source.match_indices("fn") {
-        let before = &source[..at];
-        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
-        if before.ends_with(is_ident) || before[line_start..].contains("//") {
-            continue;
-        }
-        let after = &source[at + "fn".len()..];
-        let name = skip_trivia(after);
-        if name.len() < after.len()
-            && name
-                .strip_prefix(ident)
-                .is_some_and(|rest| !rest.starts_with(is_ident))
-        {
-            let name_at = source.len() - name.len();
-            lines.push(source[..name_at].matches('\n').count() as u32 + 1);
+/// The name of every fn in `source`, in any module, impl, body or `cfg`, and
+/// where it starts. `fn_names` of `liveness.rs` in majit-translate reads the
+/// same list for the table's `fn_index` and `fn_count`.
+fn fn_names(source: &str) -> Option<Vec<(String, LineColumn)>> {
+    struct CompilerSpans;
+    impl Drop for CompilerSpans {
+        fn drop(&mut self) {
+            proc_macro2::fallback::unforce();
         }
     }
-    lines
+    // The compiler gives every token of a parsed string the span of the
+    // attribute; proc-macro2's own lexer keeps the position in the string.
+    proc_macro2::fallback::force();
+    let _compiler_spans = CompilerSpans;
+    let mut names = Vec::new();
+    push_fn_names(source.parse().ok()?, &mut names);
+    Some(names)
 }
 
-/// `text` without the whitespace and comments it starts with.
-fn skip_trivia(text: &str) -> &str {
-    let mut text = text.trim_start();
-    loop {
-        let end = if text.starts_with("//") {
-            text.find('\n')
-        } else if text.starts_with("/*") {
-            text.find("*/").map(|at| at + "*/".len())
-        } else {
-            None
-        };
-        let Some(end) = end else {
-            return text;
-        };
-        text = text[end..].trim_start();
+fn push_fn_names(tokens: TokenStream, names: &mut Vec<(String, LineColumn)>) {
+    let mut after_fn = false;
+    for token in tokens {
+        let is_fn = matches!(&token, TokenTree::Ident(word) if word == "fn");
+        match token {
+            TokenTree::Ident(name) if after_fn => {
+                names.push((name.unraw().to_string(), name.span().start()));
+            }
+            TokenTree::Group(group) => push_fn_names(group.stream(), names),
+            _ => {}
+        }
+        after_fn = is_fn;
     }
 }
 
@@ -797,14 +798,6 @@ fn last_token_span(node: &impl ToTokens) -> Span {
     }
 }
 
-fn span_start_line(span: Span) -> u32 {
-    if proc_macro::is_available() {
-        span.unwrap().line() as u32
-    } else {
-        span.start().line as u32
-    }
-}
-
 fn span_line_col(span: Span) -> (u32, u32) {
     if proc_macro::is_available() {
         let span = span.unwrap();
@@ -946,11 +939,11 @@ mod tests {
         );
     }
 
-    /// The segments selected for the fn named `f` on `line` of `source`, from
-    /// `(func_key, segment, fn_index, fn_count)` rows.
+    /// The segments selected for the fn named `f` at `(line, column)` of
+    /// `source`, from `(func_key, segment, fn_index, fn_count)` rows.
     fn select(
         source: &str,
-        line: u32,
+        (line, column): (usize, usize),
         rows: &[(&str, &str, usize, usize)],
     ) -> Result<Vec<String>, String> {
         let rows: Vec<TableRow> = rows
@@ -966,7 +959,7 @@ mod tests {
         let loc = FnLoc {
             local_file: None,
             source: Some(source.to_string()),
-            line,
+            at: LineColumn { line, column },
         };
         matched_rows(&rows, "f", None, &loc, Span::call_site())
             .map(|rows| rows.iter().map(|row| row.segment.clone()).collect())
@@ -981,10 +974,26 @@ mod tests {
             ("m::b::f", "bar", 1, 3),
             ("m::b::f", "baz", 1, 3),
         ];
-        assert_eq!(select(source, 1, &rows).unwrap(), ["foo"]);
-        assert_eq!(select(source, 4, &rows).unwrap(), ["bar", "baz"]);
+        assert_eq!(select(source, (1, 11), &rows).unwrap(), ["foo"]);
+        assert_eq!(select(source, (4, 4), &rows).unwrap(), ["bar", "baz"]);
         // No collecting call in the third one.
-        assert!(select(source, 6, &rows).unwrap().is_empty());
+        assert!(select(source, (6, 3), &rows).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fns_that_share_a_name_and_a_line_are_told_apart() {
+        let source = "impl A { fn f() {} } impl B { fn f() {} }\n";
+        let rows = [("m::A::f", "foo", 0, 2), ("m::B::f", "bar", 1, 2)];
+        assert_eq!(select(source, (1, 12), &rows).unwrap(), ["foo"]);
+        assert_eq!(select(source, (1, 33), &rows).unwrap(), ["bar"]);
+    }
+
+    #[test]
+    fn a_nested_fn_does_not_own_the_rows_of_the_outer_one() {
+        let source = "fn f(a: T) {\n    fn f() {}\n    foo(a);\n}\n";
+        let rows = [("m::f", "foo", 0, 2)];
+        assert_eq!(select(source, (1, 3), &rows).unwrap(), ["foo"]);
+        assert!(select(source, (2, 7), &rows).unwrap().is_empty());
     }
 
     #[test]
@@ -1002,24 +1011,35 @@ mod tests {
             ),
         ] {
             assert!(
-                select(source, 1, &rows)
+                select(source, (1, 3), &rows)
                     .unwrap_err()
                     .contains("which fn of that name owns them"),
                 "{source:?} {rows:?}"
             );
         }
-        // The fn's own header is not in the list.
-        assert!(select(two, 7, &[("m::f", "foo", 0, 2)]).is_err());
+        // The fn is not in the list, or there is no list.
+        assert!(select(two, (7, 3), &[("m::f", "foo", 0, 2)]).is_err());
+        assert!(select("fn f() {", (1, 3), &[("m::f", "foo", 0, 1)]).is_err());
     }
 
     #[test]
-    fn fn_headers_are_found_by_whole_name() {
-        let source = "fn f() {}\npub unsafe fn f<T>() {}\nfn ff() {}\nxfn f() {}\n\
-                      // fn f()\nfn g() { f(); }\nfn\tf() {}\nfn\nf() {}\n\
-                      fn /* c */ // d\n f() {}\nlet x: fn(f);\n";
-        assert_eq!(fn_header_lines(source, "f"), [1, 2, 7, 9, 11]);
-        assert_eq!(fn_header_lines(source, "ff"), [3]);
-        assert!(fn_header_lines(source, "h").is_empty());
+    fn fn_names_reads_tokens() {
+        let source = "fn f() {}\npub unsafe fn f<T>() {}\nfn ff() {}\nxfn!(f);\n\
+                      // fn f()\nfn g() { f(); }\nfn\tr#f() {}\nfn\nf() {}\n\
+                      fn /* c */ // d\n f() {}\ntype X = fn(f);\n\
+                      /* fn f() {} /* fn f() {} */ fn f() {} */\n\
+                      const S: [&str; 2] = [\"fn f() {}\", r#\"\" fn f() {}\"#];\n";
+        let at = |ident: &str| -> Vec<(usize, usize)> {
+            fn_names(source)
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == ident)
+                .map(|(_, at)| (at.line, at.column))
+                .collect()
+        };
+        assert_eq!(at("f"), [(1, 3), (2, 14), (7, 3), (9, 0), (11, 1)]);
+        assert_eq!(at("ff"), [(3, 3)]);
+        assert!(at("h").is_empty());
     }
 
     #[test]

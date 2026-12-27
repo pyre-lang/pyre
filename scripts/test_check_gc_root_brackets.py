@@ -419,26 +419,14 @@ def table_src(**overrides: object) -> dict:
     return row
 
 
-class FnHeaderTests(unittest.TestCase):
-    def test_fn_headers_are_found_by_whole_name(self) -> None:
-        source = (
-            "fn f() {}\npub unsafe fn f<T>() {}\nfn ff() {}\nxfn f() {}\n"
-            "// fn f()\nfn g() { f(); }\nfn\tf() {}\nfn\nf() {}\n"
-            "fn /* c */ // d\n f() {}\nlet x: fn(f);\n"
-        )
-        self.assertEqual(CHECKER.fn_header_lines(source, "f"), [1, 2, 7, 9, 11])
-        self.assertEqual(CHECKER.fn_header_lines(source, "ff"), [3])
-        self.assertEqual(CHECKER.fn_header_lines(source, "h"), [])
-
-    def test_a_shared_name_records_its_position(self) -> None:
-        row = {"file": "a.rs", "fn_ident": "f", "line": 12}
-        self.assertEqual(CHECKER.shared_name_position([3], row), {})
-        self.assertEqual(
-            CHECKER.shared_name_position([3, 9, 20], row),
-            {"fn_index": 1, "fn_count": 3},
-        )
-        with self.assertRaises(SystemExit):
-            CHECKER.shared_name_position([13, 20], row)
+class SharedNameTests(unittest.TestCase):
+    def test_only_a_shared_name_records_which_fn_it_is(self) -> None:
+        row = {"file": "a.rs", "func": "m::f", "callee": "m::g", "line": 12}
+        for place in ({}, {"fn_index": None, "fn_count": None}, {"fn_index": 0, "fn_count": 1}):
+            self.assertNotIn("fn_index", CHECKER.table_row(row | place))
+            self.assertNotIn("fn_count", CHECKER.table_row(row | place))
+        shared = CHECKER.table_row(row | {"fn_index": 1, "fn_count": 3})
+        self.assertEqual((shared["fn_index"], shared["fn_count"]), (1, 3))
 
 
 class TableLiveSetTests(unittest.TestCase):
