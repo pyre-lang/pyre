@@ -8256,45 +8256,6 @@ fn builtin_issubclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 // they are space-level semantics shared between the builtin module,
 // weakproxy wrappers, and any future opcode dispatch.
 
-/// Whether the `__new__` of `kind`'s canonical class allocates the layout of
-/// `cls`. The class itself is the common argument and needs no layout walk.
-fn exc_new_allocates(kind: pyre_object::interp_exceptions::ExcKind, cls: PyObjectRef) -> bool {
-    std::ptr::eq(
-        cls,
-        pyre_object::interp_exceptions::lookup_exc_class_for_kind(kind),
-    ) || pyre_object::interp_exceptions::exc_layout_owner(kind, cls).is_null()
-}
-
-/// `cls.__new__(cls, *args)` for a `cls` whose instance fields come from a
-/// base other than the one whose `__new__` was looked up.
-#[cold]
-#[majit_macros::dont_look_inside]
-fn exc_new_by_layout_owner(
-    kind: pyre_object::interp_exceptions::ExcKind,
-    cls: PyObjectRef,
-    args: &[PyObjectRef],
-) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let mut flat = Vec::with_capacity(1 + args.len());
-    flat.push(cls);
-    flat.extend_from_slice(args);
-    let base = pyre_object::gc_roots::pin_roots(&flat);
-    let owner = pyre_object::interp_exceptions::exc_layout_owner(
-        kind,
-        pyre_object::gc_roots::shadow_stack_get(base),
-    );
-    let Some(new_descr) = (unsafe { crate::baseobjspace::lookup_in_type(owner, "__new__") }) else {
-        let name = unsafe { pyre_object::w_type_get_name(owner) };
-        return Err(crate::PyError::type_error(format!(
-            "cannot create '{name}' instances"
-        )));
-    };
-    let flat: Vec<PyObjectRef> = (0..flat.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
-        .collect();
-    crate::call::call_function_impl_result(new_descr, &flat)
-}
-
 /// Exception type constructor — called as e.g. `ValueError("msg")`.
 ///
 /// `W_BaseException.descr_init` stores the constructor positional
@@ -8309,11 +8270,6 @@ macro_rules! exc_constructor {
             cls: Option<PyObjectRef>,
             args: &[PyObjectRef],
         ) -> Result<PyObjectRef, crate::PyError> {
-            if let Some(cls) = cls
-                && !exc_new_allocates($kind, cls)
-            {
-                return exc_new_by_layout_owner($kind, cls, args);
-            }
             // `interp_exceptions.py W_BaseException.descr_init`:
             // `self.args_w = args_w`.  The string form of the exception
             // is derived from `args_w` on demand (`descr_str`), so the
@@ -8332,11 +8288,18 @@ macro_rules! exc_constructor {
             // `exc = space.allocate_instance(cls, w_subtype)` then
             // `exc.args_w = args_w`. [`w_exception_setup_empty`] is that
             // `allocate_instance` (`objspace.py StdObjSpace.allocate_instance`).
+            // A `cls` that shares `tp_new` but not the layout, as in
+            // `ValueError.__new__(StopIterationSubclass)`, is allocated by its
+            // own layout.
             let exc = match cls_slot {
-                Some(slot) => pyre_object::interp_exceptions::w_exception_setup_empty(
-                    $kind,
-                    pyre_object::gc_roots::shadow_stack_get(slot),
-                ),
+                Some(slot) => {
+                    let cls = pyre_object::gc_roots::shadow_stack_get(slot);
+                    if pyre_object::interp_exceptions::exc_shares_layout($kind, cls) {
+                        pyre_object::interp_exceptions::w_exception_setup_empty($kind, cls)
+                    } else {
+                        pyre_object::interp_exceptions::w_exception_new_empty_for_class($kind, cls)
+                    }
+                }
                 None => pyre_object::interp_exceptions::w_exception_new_empty($kind),
             };
             let exc_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -8582,10 +8545,7 @@ crate::builtin_wrapper_descriptor!(
 pub fn __majit_wrap_exc_value_error_descr_new(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() == 2
-        && !args[0].is_null()
-        && exc_new_allocates(pyre_object::interp_exceptions::ExcKind::ValueError, args[0])
-    {
+    if args.len() == 2 && !args[0].is_null() {
         return Ok(value_error_one_arg(args[0], args[1]));
     }
     // The four-word residual cannot see a longer tail, and a bare exception
@@ -31139,27 +31099,22 @@ mod tests {
     }
 
     #[test]
-    fn exc_layout_owner_is_the_class_that_adds_the_fields() {
-        use pyre_object::interp_exceptions::{ExcKind, exc_layout_owner};
+    fn exc_shares_tp_new_follows_the_defining_class() {
         let _ = new_builtin_module_dict();
         let class = |name| lookup_exc_class(name).unwrap();
-        for (kind, cls, owner) in [
-            (ExcKind::ValueError, "StopIteration", "StopIteration"),
-            (ExcKind::Exception, "FileNotFoundError", "OSError"),
-            (
-                ExcKind::BaseException,
-                "ExceptionGroup",
-                "BaseExceptionGroup",
-            ),
+        for (owner, cls, shares) in [
+            ("Exception", "ValueError", true),
+            ("Exception", "StopIteration", true),
+            ("Exception", "MemoryError", false),
+            ("Exception", "FileNotFoundError", false),
+            ("BaseException", "ExceptionGroup", false),
+            ("OSError", "FileNotFoundError", true),
         ] {
-            assert_eq!(exc_layout_owner(kind, class(cls)), class(owner), "{cls}");
-        }
-        for (kind, cls) in [
-            (ExcKind::ValueError, "ValueError"),
-            (ExcKind::Exception, "ValueError"),
-            (ExcKind::OSError, "FileNotFoundError"),
-        ] {
-            assert!(exc_layout_owner(kind, class(cls)).is_null(), "{cls}");
+            assert_eq!(
+                pyre_object::interp_exceptions::exc_shares_tp_new(class(owner), class(cls)),
+                shares,
+                "{owner}.__new__({cls})"
+            );
         }
     }
 

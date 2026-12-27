@@ -1806,9 +1806,10 @@ pub unsafe fn builtin_code_set_new_self(obj: PyObjectRef, w_type: PyObjectRef) {
 /// The layout test that closes `object.__new__(dict)` is deliberately not run
 /// here.  `type_call` reaches `type->tp_new` directly rather than through the
 /// `__new__` descriptor, so an ordinary `T(...)` never meets it, and pyre
-/// routes construction through this very carrier: applying it would refuse
-/// `class VS(ValueError, StopIteration)` at `VS('done')`.  The constructors
-/// that need it keep calling `check_user_subclass` themselves.
+/// routes construction through this very carrier.  The constructors that need
+/// it keep calling `check_user_subclass` themselves.  The exceptions are tested
+/// here, by `tp_new` instead of the layout: `which_new_to_call` has selected
+/// the `__new__` that an ordinary `T(...)` runs, so the test accepts it.
 ///
 /// `dont_look_inside` because the caller is descended into: the message
 /// formatting, the MRO walk and the layout reads all belong on the cold side
@@ -1825,7 +1826,26 @@ fn tp_new_wrapper_check(
             "{name}.__new__(): not enough arguments"
         )));
     }
+    if unsafe { pyre_object::is_type(cls) }
+        && pyre_object::interp_exceptions::inherits_tp_new_directly(new_self, cls)
+    {
+        return Ok(pyre_object::PY_NULL);
+    }
     crate::typedef::check_new_subtype(new_self, cls)?;
+    let base_exception = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+        pyre_object::interp_exceptions::ExcKind::BaseException,
+    );
+    if unsafe { crate::baseobjspace::type_issubtype(new_self, base_exception) }
+        && !pyre_object::interp_exceptions::exc_shares_tp_new(new_self, cls)
+    {
+        let self_name = unsafe { pyre_object::w_type_get_name(new_self) };
+        let name = unsafe { pyre_object::w_type_get_name(cls) };
+        let static_base = crate::call::static_new_base(cls);
+        let static_name = unsafe { pyre_object::w_type_get_name(static_base) };
+        return Err(crate::PyError::type_error(format!(
+            "{self_name}.__new__({name}) is not safe, use {static_name}.__new__()"
+        )));
+    }
     Ok(pyre_object::PY_NULL)
 }
 

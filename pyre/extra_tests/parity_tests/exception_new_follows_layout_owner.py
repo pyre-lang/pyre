@@ -73,6 +73,68 @@ def explicit_new():
         assert type(BaseException.__new__(second, 1)) is second
 
 
+def super_new_refused():
+    # `super()` finds `ValueError.__new__`, which is another constructor.
+    class V(ValueError, OSError):
+        def __new__(cls, *args):
+            return super().__new__(cls, *args)
+
+    try:
+        V(2, "m")
+    except TypeError as e:
+        assert str(e) == "ValueError.__new__(V) is not safe, use OSError.__new__()", str(e)
+    else:
+        raise AssertionError("super().__new__ was not refused")
+
+    # The class inherits the Python `__new__` of `P`, which `V.__new__` hides.
+    class P(OSError):
+        def __new__(cls, *args):
+            return super().__new__(cls, *args)
+
+    cls = make(ValueError, P)
+    try:
+        cls(2, "m")
+    except TypeError as e:
+        assert str(e) == "ValueError.__new__(V) is not safe, use OSError.__new__()", str(e)
+    else:
+        raise AssertionError("ValueError.__new__ was not refused")
+    assert make(P, ValueError)(2, "m").errno == 2
+
+    # A builtin `__new__` in the class body does not replace the constructor.
+    class X(ValueError, OSError):
+        __new__ = ValueError.__new__
+
+    assert X(2, "m").errno == 2
+
+
+def memory_error_new():
+    for owner, cls in (
+        (Exception, MemoryError),
+        (Exception, make(MemoryError, ValueError)),
+        (ValueError, make(MemoryError, ValueError)),
+        (MemoryError, make(ValueError, MemoryError)),
+        (MemoryError, make(MemoryError, StopIteration)),
+    ):
+        try:
+            owner.__new__(cls, 1)
+        except TypeError as e:
+            assert "is not safe" in str(e), str(e)
+        else:
+            raise AssertionError((owner, cls.__mro__))
+    assert MemoryError.__new__(make(MemoryError, ValueError), 1).args == (1,)
+    assert ValueError.__new__(make(ValueError, MemoryError), 1).args == (1,)
+    assert make(MemoryError, StopIteration)(1).value == 1
+
+    # `E` comes first and brings the constructor of `Exception`, although the
+    # MRO reaches `MemoryError.__new__` before `Exception.__new__`.
+    class E(Exception):
+        pass
+
+    cls = make(E, MemoryError)
+    assert cls(1).args == Exception.__new__(cls, 1).args == (1,)
+    assert make(type("F", (MemoryError,), {}), ValueError)(1).args == (1,)
+
+
 def hot():
     class V(ValueError, StopIteration):
         pass
@@ -93,4 +155,6 @@ groups()
 user_new_delegates()
 hot()
 explicit_new()
+super_new_refused()
+memory_error_new()
 print("OK")
