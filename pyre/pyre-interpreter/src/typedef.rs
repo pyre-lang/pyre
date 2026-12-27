@@ -6431,7 +6431,8 @@ fn filter_descr_new_from(
     for (slot, &arg) in arg_slots.iter_mut().zip(args_w) {
         *slot = pyre_object::gc_roots::publish_roots(&[arg]);
     }
-    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + args_w.len());
+    let pinned = args_w.len().min(arg_slots.len());
+    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + pinned);
     let cls = unsafe { pyre_object::gc_roots::shadow_stack_get(cls_slot) };
     let filter_type = gettypefor(&pyre_object::functional::FILTER_TYPE)
         .map_or(pyre_object::PY_NULL, |p| p.as_ptr());

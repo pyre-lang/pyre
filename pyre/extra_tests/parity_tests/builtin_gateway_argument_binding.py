@@ -392,6 +392,41 @@ def contextvar_missing_name_is_exact_arity():
     )
 
 
+def positional_only_signatures_word_the_count():
+    import _random
+    import _thread
+    import binascii
+    from collections import deque
+
+    reject(lambda: _thread.get_ident(1), "_thread.get_ident() takes no arguments (1 given)")
+    reject(lambda: _thread.get_ident(x=1), "_thread.get_ident() takes no keyword arguments")
+    reject(
+        lambda: _thread.get_ident(1, x=1),
+        "_thread.get_ident() takes no keyword arguments",
+    )
+    random = _random.Random()
+    reject(lambda: random.getstate(1), "Random.getstate() takes no arguments (1 given)")
+    items = deque()
+    reject(lambda: bin(), "bin() takes exactly one argument (0 given)")
+    reject(lambda: bin(1, 2), "bin() takes exactly one argument (2 given)")
+    reject(lambda: items.clear(1), "deque.clear() takes no arguments (1 given)")
+    reject(lambda: items.__len__(1), "expected 0 arguments, got 1")
+    reject(lambda: binascii.crc_hqx(b""), "crc_hqx expected 2 arguments, got 1")
+    reject(lambda: binascii.crc32(), "crc32 expected at least 1 argument, got 0")
+    reject(lambda: binascii.crc32(b"", 0, 0), "crc32 expected at most 2 arguments, got 3")
+    view = memoryview(bytearray(1))
+    reject(
+        lambda: view.__release_buffer__(),
+        "__release_buffer__ expected 1 argument, got 0",
+    )
+    reject(lambda: view.__delitem__(), "expected 1 argument, got 0")
+    for count in (0, 1, 3, 12):
+        reject(
+            lambda: filter(*[None] * count),
+            f"filter expected 2 arguments, got {count}",
+        )
+
+
 missing_sre_compile_names_pattern()
 code_replace_explicit_none_is_supplied()
 code_replace_rejects_positionals()
@@ -424,4 +459,5 @@ structseq_omitted_dict_and_function_name()
 omitted_sys_exit_defaults_to_none()
 omitted_set_asyncgen_hooks()
 contextvar_missing_name_is_exact_arity()
+positional_only_signatures_word_the_count()
 print("OK")
