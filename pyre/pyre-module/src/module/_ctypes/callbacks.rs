@@ -61,7 +61,7 @@ mod imp {
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, callable]);
         let current_obj = || pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        let argtypes = funcptr::resolve_argtypes(current_obj()).unwrap_or_default();
+        let argtypes = funcptr::resolve_argtypes(current_obj())?.unwrap_or_default();
         let argtypes_slot = pyre_object::gc_roots::pin_roots(&argtypes);
         let ffi_arg_types = (0..argtypes.len())
             .map(|i| ffi_type_for_arg(pyre_object::gc_roots::shadow_stack_get(argtypes_slot + i)))

@@ -2473,6 +2473,9 @@ fn sre_template(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     }
     let n_pairs = n / 2;
     let Some(literal) = (unsafe { pyre_object::w_list_getitem(w_list(), 0) }) else {
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         return Err(crate::PyError::type_error("invalid template"));
     };
     let literal_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2485,6 +2488,9 @@ fn sre_template(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         let Some(index_obj) =
             (unsafe { pyre_object::w_list_getitem(w_list(), (2 * i + 1) as i64) })
         else {
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             return Err(crate::PyError::type_error("invalid template"));
         };
         let index = template_group_index(index_obj)?;
@@ -2493,6 +2499,9 @@ fn sre_template(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         }
         let Some(lit) = (unsafe { pyre_object::w_list_getitem(w_list(), (2 * i + 2) as i64) })
         else {
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             return Err(crate::PyError::type_error("invalid template"));
         };
         let stored = if template_literal_is_empty(lit) {

@@ -175,6 +175,9 @@ fn collect_parameters_one(
                 } else {
                     w_list_getitem(t(), i as i64)
                 };
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
                 if let Some(x) = x {
                     collect_parameters_one(x, param_slots)?;
                 }
@@ -747,6 +750,9 @@ pub(crate) fn subs_parameters(
         } else {
             unsafe { w_list_getitem(args_now, i as i64) }
         };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let Some(old_arg) = old_arg else {
             continue;
         };
@@ -1761,8 +1767,11 @@ unsafe fn repr_items_list(list: PyObjectRef) -> Result<rustpython_wtf8::Wtf8Buf,
     let n = w_list_len(list());
     let mut parts = Vec::with_capacity(n);
     for i in 0..n {
-        let item = w_list_getitem(list(), i as i64)
-            .ok_or_else(|| crate::PyError::index_error("list index out of range"))?;
+        let item = w_list_getitem(list(), i as i64);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let item = item.ok_or_else(|| crate::PyError::index_error("list index out of range"))?;
         parts.push(repr_item(item)?);
     }
     Ok(crate::display::wtf8_format!(

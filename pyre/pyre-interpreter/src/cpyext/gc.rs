@@ -16,8 +16,8 @@
 //!
 //! [`c_edges`] is where every reference of that kind is collected. Besides
 //! `tp_traverse`, the sources are [`super::pyobject::borrowed_edges`], the
-//! fields `methodobject.py cfunction_attach` owns, the items of a tuple's block,
-//! and type-mirror fields.
+//! fields `methodobject.py cfunction_attach` owns, the items of a tuple's or
+//! a list's block, and type-mirror fields.
 
 use super::pyobject::CPyObject;
 use super::typeobject::{CPyTypeObject, TpFlags};
@@ -269,7 +269,8 @@ pub unsafe extern "C" fn PyObject_GC_UnTrack(object: *mut CPyObject) {
 /// A `tp_traverse` is not the only place a reference from one mirror to another
 /// lives, so [`super::pyobject::borrowed_edges`] and
 /// [`super::pyobject::item_array_edges`] add the ones this layer holds on C's
-/// behalf, [`super::tupleobject::mirror_edges`] a tuple's items and
+/// behalf, [`super::tupleobject::mirror_edges`] and
+/// [`super::listobject::mirror_edges`] the items of a tuple and a list, and
 /// [`super::typeobject::type_mirror_edges`] the ones a type mirror keeps in its
 /// own fields.
 ///
@@ -295,6 +296,7 @@ pub(super) fn c_edges(linked: &[usize]) -> Vec<(usize, Vec<usize>)> {
     super::pyobject::item_array_edges(&mut edges);
     super::methodobject::mirror_edges(linked, &mut edges);
     super::tupleobject::mirror_edges(linked, &mut edges);
+    super::listobject::mirror_edges(linked, &mut edges);
     super::typeobject::type_mirror_edges(&mut edges);
     edges
 }

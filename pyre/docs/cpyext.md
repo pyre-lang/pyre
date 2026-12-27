@@ -452,8 +452,12 @@ header declaring it wrongly.
   `PyTuple_Pack` is variadic, so it is a `static inline` in `Python.h` built
   from `PyTuple_New` and `PyTuple_SetItem`; `PySequence_Fast_GET_ITEM` and
   `PySequence_Fast_GET_SIZE` are functions rather than the macros the
-  reference header spells, because a mirror carries no item array of its own
-  and the length and items have to come from the interpreter object.
+  reference header spells, because a list's mirror has an item array only
+  once C has read or written a slot. From then on the list is under
+  `CPyListStrategy` (`cpyext/sequence.py`): its items are the references in
+  that array, which is what `PySequence_Fast_ITEMS` hands out, and any
+  operation other than a length, a read or a write of one item takes them back
+  into the interpreter object.
   `PySlice_GetIndicesEx` is both, matching the reference header: a macro over
   `PySlice_Unpack` and `PySlice_AdjustIndices` plus an export that is the same
   composition;
@@ -488,7 +492,7 @@ header declaring it wrongly.
   alive. What survives neither test is a cycle, and `clear_garbage` runs the
   `tp_clear` that breaks it apart, the references being C fields no other layer
   can drop. `tp_traverse` is one of two sources of such a reference; the other
-  is the borrow the layer owns on a container's behalf for `PyList_GetItem` and
+  is the borrow the layer owns on a container's behalf for `PyDict_GetItem` and
   friends, which lives in a side table no traverse can reach and is reported
   alongside. Upstream has none of this; the shape follows CPython's
   `gcmodule.c`, and the one pypy precedent for calling a user traverse from a
@@ -524,10 +528,12 @@ Known divergences, each documented at its definition:
   from the `PyMem_*` family is a different allocator's and must go back to
   `PyMem_Free`. A request smaller than a `PyObject` header is rounded up to
   one, because freeing a block clears that header;
-- `PyList_New(n)` fills the slots with `None` rather than NULL. `PyTuple_New(n)`
-  leaves them NULL as CPython does, and has no interpreter object until the
-  tuple is first read as a value. `PyTuple_SetItem` raises `SystemError` from
-  then on;
+- `PyTuple_New(n)` has no interpreter object until the tuple is first read as
+  a value, and `PyTuple_SetItem` raises `SystemError` from then on;
+- the array `PyListObject.ob_item` names is NULL until C has read or written a
+  slot, and so is for the runtime's own use. `CPyListStorage` is an object of
+  its own upstream, which a copy of the list can take a clone of; here it is
+  part of the mirror, so a copy is an ordinary list;
 - the locale codec converts as UTF-8 rather than as whatever `LC_CTYPE`
   names: pyre reads no locale, and the filesystem encoding it does have is
   UTF-8 on the platforms this builds for. A process started under a non-UTF-8
@@ -660,13 +666,6 @@ address: pyre has no heap-type struct, and a spec type is leaked deliberately,
 so the key is stable for the life of the process. The module is held there as
 an owned mirror reference, and it is that reference — a count above the link
 share — that roots it, not the table.
-
-`PySequence_Fast_ITEMS` is absent rather than pending: it hands out a
-`PyObject **` into the sequence's own storage, which requires a list whose
-items are a contiguous array of mirrors. Upstream converts the list to a
-CPython-backed strategy for exactly this (`cpyext/listobject.py`
-`get_list_storage`); pyre has no such strategy, so there is no array to point
-at.
 
 The public suffix uses `pyre315`, not `cpython-315`: accepting a CPython-tagged
 binary would falsely claim that CPython's private object layouts and symbols

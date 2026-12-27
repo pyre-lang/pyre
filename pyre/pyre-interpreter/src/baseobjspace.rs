@@ -2886,6 +2886,9 @@ pub(crate) fn base_exception_add_note(exc: PyObjectRef, note: PyObjectRef) -> Re
             pyre_object::gc_roots::shadow_stack_get(note_slot),
         );
     }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     Ok(())
 }
 
@@ -6502,6 +6505,14 @@ pub(crate) fn list_base_setslice(
     mut w_other: PyObjectRef,
 ) -> Result<(), PyError> {
     unsafe {
+        // `CPyListStrategy.setslice` switches the receiver to Object first.
+        // Its `setitem` gives back a C reference, whose deallocator could
+        // change the list between two stores.
+        if !pyre_object::with_roots!(obj, w_other => {
+            pyre_object::listobject::take_back_cpy_items(obj)
+        }) {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let len2 = w_list_len(w_other) as i64;
         if len2 == slicelength {
             if step < 0 && std::ptr::eq(obj, w_other) {
@@ -12642,7 +12653,7 @@ fn buffer_bytes(
         let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         let mut itemsize = 1;
         if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)
+            && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)?
         {
             itemsize = c_itemsize as i64;
         }
@@ -22601,6 +22612,9 @@ pub(crate) fn reverse_seq_iter_descr_next(obj: PyObjectRef) -> PyResult {
                 );
                 return Ok(item);
             }
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             pyre_object::w_list_reverse_iter_set_index(
                 pyre_object::gc_roots::shadow_stack_get(base),
                 -1,
@@ -22761,6 +22775,9 @@ pub(crate) fn seq_iter_descr_next(obj: PyObjectRef) -> PyResult {
                 pyre_object::gc_roots::shadow_stack_get(obj_slot + 1),
                 pyre_object::seq_index_to_i64(idx),
             );
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             let p = pyre_object::gc_roots::shadow_stack_get(obj_slot)
                 as *mut pyre_object::W_SeqIterObject;
             if let Some(v) = got {
@@ -25014,6 +25031,9 @@ pub(crate) fn enumerate_descr_next(obj: PyObjectRef) -> PyResult {
                     return Err(PyError::stop_iteration());
                 }
                 let w_item = pyre_object::w_list_getitem(w_iter_or_list, index).unwrap_or(PY_NULL);
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
                 let _ = pyre_object::gc_roots::pin_root(w_item);
                 result_item_slot = Some(pyre_object::gc_roots::shadow_stack_len() - 1);
                 eo::w_enumerate_set_index(
@@ -28728,6 +28748,9 @@ pub(crate) fn list_descr_delitem(obj: PyObjectRef, index: PyObjectRef) -> Result
             // `W_ListObject.descr_delitem` → `self.deleteslice` for every
             // slice, including `step == 1`.
             pyre_object::listobject::w_list_deleteslice(obj, start, step, slicelength);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             return Ok(());
         }
         // `descr_delitem`: getindex_w(idx, IndexError, "list") coerces a
@@ -28753,6 +28776,9 @@ pub(crate) fn list_descr_delitem(obj: PyObjectRef, index: PyObjectRef) -> Result
         let idx = if i < 0 { len + i } else { i };
         if idx >= 0 && idx < len {
             pyre_object::listobject::w_list_pop(obj, idx, false);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             return Ok(());
         }
         return Err(PyError::index_error("list index out of range"));

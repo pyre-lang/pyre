@@ -389,8 +389,8 @@ mod imp {
         }
     }
 
-    fn seq_getitem(o: PyObjectRef, index: usize) -> Option<PyObjectRef> {
-        unsafe {
+    fn seq_getitem(o: PyObjectRef, index: usize) -> Result<Option<PyObjectRef>, PyError> {
+        let item = unsafe {
             if is_list(o) {
                 w_list_getitem(o, index as i64)
             } else if is_tuple(o) {
@@ -398,7 +398,11 @@ mod imp {
             } else {
                 None
             }
+        };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
         }
+        Ok(item)
     }
 
     fn seq_items(o: PyObjectRef, what: &str) -> Result<Vec<PyObjectRef>, PyError> {
@@ -409,7 +413,7 @@ mod imp {
         let item_base = pyre_object::gc_roots::shadow_stack_len();
         let mut count = 0;
         for i in 0..n {
-            let item = match seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i) {
+            let item = match seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i)? {
                 Some(item) => item,
                 None => continue,
             };
@@ -447,7 +451,7 @@ mod imp {
         let n = seq_len(pyre_object::gc_roots::shadow_stack_get(seq_slot), what)?;
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let item = match seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i) {
+            let item = match seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i)? {
                 Some(item) => item,
                 None => continue,
             };
@@ -477,7 +481,7 @@ mod imp {
         let n = seq_len(pyre_object::gc_roots::shadow_stack_get(seq_slot), what)?;
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let item = match seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i) {
+            let item = match seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i)? {
                 Some(item) => item,
                 None => continue,
             };
@@ -563,7 +567,7 @@ mod imp {
         }
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let Some(x) = seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i) else {
+            let Some(x) = seq_getitem(pyre_object::gc_roots::shadow_stack_get(seq_slot), i)? else {
                 continue;
             };
             // PyPy `fork_exec` converts supplementary groups separately

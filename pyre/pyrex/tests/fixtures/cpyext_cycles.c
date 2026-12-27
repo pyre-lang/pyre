@@ -240,6 +240,18 @@ static PyObject *m_hold_item(PyObject *self, PyObject *sequence)
     Py_RETURN_NONE;
 }
 
+static PyObject *m_hold_value(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *mapping;
+    PyObject *key;
+    if (!PyArg_ParseTuple(args, "OO", &mapping, &key)) {
+        return NULL;
+    }
+    held = PyDict_GetItem(mapping, key);
+    return PyBool_FromLong(held != NULL);
+}
+
 static PyObject *m_held_item(PyObject *self, PyObject *unused)
 {
     (void)self;
@@ -255,6 +267,7 @@ static PyMethodDef methods[] = {
     {"peek_tuple", m_peek_tuple, METH_O, "take a borrow on a tuple's first item"},
     {"peek_dict", m_peek_dict, METH_VARARGS, "take a borrow on a dict value"},
     {"hold_item", m_hold_item, METH_O, "keep the borrow on a list's first item"},
+    {"hold_value", m_hold_value, METH_VARARGS, "keep the borrow on a dict value"},
     {"held_item", m_held_item, METH_NOARGS, "read the kept borrow back"},
     {NULL, NULL, 0, NULL},
 };

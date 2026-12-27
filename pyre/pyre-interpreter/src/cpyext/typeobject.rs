@@ -7490,6 +7490,7 @@ pub unsafe extern "C" fn PyObject_Init(
     let instance = pyre_object::w_instance_new(pyre_object::gc_roots::shadow_stack_get(type_slot));
     pyobject::link_allocated(instance, object, REFCNT_FROM_PYPY + 1);
     super::tupleobject::mark_realized(object);
+    super::listobject::init_block(object);
     object
 }
 

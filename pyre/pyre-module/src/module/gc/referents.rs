@@ -207,12 +207,18 @@ fn pin_cpython_tracked_object(object: majit_ir::GcRef) {
 /// Object-strategy entries remain the collector's responsibility: rebuilding
 /// all of them here would both duplicate results and lose the identity of
 /// direct referents.
-fn pin_unboxed_container_referents(source_slot: usize) {
+///
+/// `unmade` gets the exception of a `CPy` list item whose object cannot be
+/// made. The walk goes on when it answers `Ok`.
+fn pin_unboxed_container_referents(
+    source_slot: usize,
+    unmade: fn(pyre_interpreter::PyError) -> Result<(), pyre_interpreter::PyError>,
+) -> Result<(), pyre_interpreter::PyError> {
     let w_obj = pyre_object::gc_roots::shadow_stack_get(source_slot);
     if w_obj.is_null()
         || (pyre_object::tagged_int::CAN_BE_TAGGED && tagged_int::is_tagged_int(w_obj))
     {
-        return;
+        return Ok(());
     }
     unsafe {
         if pyre_object::is_list(w_obj) {
@@ -223,12 +229,15 @@ fn pin_unboxed_container_referents(source_slot: usize) {
                     | listobject::ListStrategy::Size
                     | listobject::ListStrategy::Object
             ) {
-                return;
+                return Ok(());
             }
             let len = listobject::w_list_len(w_obj);
             for index in 0..len {
                 let list = pyre_object::gc_roots::shadow_stack_get(source_slot);
-                if let Some(item) = listobject::w_list_getitem(list, index as i64) {
+                let item = listobject::w_list_getitem(list, index as i64);
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    unmade(pyre_interpreter::runtime_ops::fetch_memory_error())?;
+                } else if let Some(item) = item {
                     let _ = pyre_object::gc_roots::pin_root(item);
                 }
             }
@@ -238,7 +247,7 @@ fn pin_unboxed_container_referents(source_slot: usize) {
                 kind,
                 dictmultiobject::StrategyKind::Int | dictmultiobject::StrategyKind::Bytes
             ) {
-                return;
+                return Ok(());
             }
             let len = dictmultiobject::w_dict_len(w_obj);
             // A slot walk: a deleted entry leaves a tombstone the count of
@@ -269,6 +278,7 @@ fn pin_unboxed_container_referents(source_slot: usize) {
             }
         }
     }
+    Ok(())
 }
 
 /// Remove one temporary root while retaining every result appended after it.
@@ -302,14 +312,18 @@ fn remove_root_slot_preserving_tail(slot: usize) {
 /// outside the collector's ranges, and a slot such as `ob_type` can hold a
 /// static that has no header at all, so there is no address the walk could
 /// safely widen to.
-fn pin_referents(w_obj: PyObjectRef) {
+fn pin_referents(
+    w_obj: PyObjectRef,
+    unmade: fn(pyre_interpreter::PyError) -> Result<(), pyre_interpreter::PyError>,
+) -> Result<(), pyre_interpreter::PyError> {
     let source_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_obj);
     let source = pyre_object::gc_roots::shadow_stack_get(source_slot);
     majit_gc::get_referents(majit_ir::GcRef(source as usize), pin_object);
-    pin_unboxed_container_referents(source_slot);
+    pin_unboxed_container_referents(source_slot, unmade)?;
     pin_heaptype_referent(source_slot);
     remove_root_slot_preserving_tail(source_slot);
+    Ok(())
 }
 
 /// `subtype_traverse` visits an object's own type when that type is a heap
@@ -521,7 +535,8 @@ pub(super) fn get_referrers(
         let w_obj = pyre_object::gc_roots::shadow_stack_get(slot);
         let _refs = pyre_object::gc_roots::push_roots();
         let refs_first = pyre_object::gc_roots::shadow_stack_len();
-        pin_referents(w_obj);
+        // An item without an object is none of the objects looked for.
+        pin_referents(w_obj, |_| Ok(()))?;
         let refs_last = pyre_object::gc_roots::shadow_stack_len();
         for index in 0..args.len() {
             let w_arg = pyre_object::gc_roots::shadow_stack_get(args_base + index);
@@ -546,7 +561,7 @@ pub(super) fn get_referents(
     let first = pyre_object::gc_roots::shadow_stack_len();
     for index in 0..args.len() {
         let w_obj = pyre_object::gc_roots::shadow_stack_get(args_base + index);
-        pin_referents(w_obj);
+        pin_referents(w_obj, Err)?;
     }
     Ok(list_from_roots(first))
 }

@@ -1451,11 +1451,13 @@ unsafe fn list_object_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit
         pyre_object::listobject::ListStrategy::Size
             | pyre_object::listobject::ListStrategy::SimpleRange
             | pyre_object::listobject::ListStrategy::Range
+            | pyre_object::listobject::ListStrategy::CPy
     ) && !list.items.is_null()
     {
         // SizeListStrategy is an ordinary shared RPython strategy instance;
-        // the range strategies share their immutable erased tuple. Pyre keeps
-        // either state box in the otherwise inactive `items` edge.
+        // the range strategies share their immutable erased tuple, and
+        // CPyListStrategy has a storage object. Pyre keeps any of these state
+        // boxes in the otherwise inactive `items` edge.
         let items_slot = unsafe { std::ptr::addr_of_mut!((*list_ptr).items) };
         if pyre_object::gc_hook::try_gc_owns_object(
             unsafe { *items_slot } as pyre_object::gc_hook::GCREF

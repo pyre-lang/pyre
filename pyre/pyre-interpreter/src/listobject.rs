@@ -113,7 +113,12 @@ pub fn w_list_find_or_count(
             pyre_object::w_list_getitem(pyre_object::gc_roots::shadow_stack_get(obj_slot), i)
         } {
             Some(v) => v,
-            None => break,
+            None => {
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                break;
+            }
         };
         let _item_roots = pyre_object::gc_roots::push_roots();
         let w_curr = pyre_object::gc_roots::pin_root(w_curr);
@@ -162,6 +167,9 @@ pub fn w_list_remove(obj: PyObjectRef, w_value: PyObjectRef) -> Result<(), PyErr
     if i < length {
         unsafe {
             pyre_object::listobject::w_list_pop(obj, i, true);
+        }
+        if pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
     }
     Ok(())

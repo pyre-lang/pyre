@@ -409,6 +409,146 @@ static PyObject *call_beside_buffers(PyObject *self, PyObject *callback)
     return PyLong_FromLong(changed);
 }
 
+/* Slot `index` of a list, after every way to read it answered alike. */
+static PyObject *list_slot(PyObject *self, PyObject *args)
+{
+    PyObject *list, *item;
+    Py_ssize_t index;
+
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &list, &index)) {
+        return NULL;
+    }
+    item = PyList_GetItem(list, index);
+    if (item == NULL) {
+        return NULL;
+    }
+    if (item != PyList_GetItem(list, index) || item != PyList_GET_ITEM(list, index)
+        || item != PySequence_Fast_GET_ITEM(list, index)
+        || item != PySequence_Fast_ITEMS(list)[index]) {
+        PyErr_SetString(PyExc_AssertionError, "two reads of a slot differ");
+        return NULL;
+    }
+    return Py_NewRef(item);
+}
+
+/* `PyList_SetItem` of a slot of a list. */
+static PyObject *list_store(PyObject *self, PyObject *args)
+{
+    PyObject *list, *item;
+    Py_ssize_t index;
+
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OnO", &list, &index, &item)) {
+        return NULL;
+    }
+    if (PyList_SetItem(list, index, Py_NewRef(item)) < 0) {
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+/* A new list of `size` slots, `item` in the first and the rest as they are. */
+static PyObject *list_partly(PyObject *self, PyObject *args)
+{
+    PyObject *list, *item;
+    Py_ssize_t size, i;
+
+    (void)self;
+    if (!PyArg_ParseTuple(args, "On", &item, &size)) {
+        return NULL;
+    }
+    list = PyList_New(size);
+    if (list == NULL) {
+        return NULL;
+    }
+    if (Py_SIZE(list) != size) {
+        Py_DECREF(list);
+        PyErr_SetString(PyExc_AssertionError, "a new list has another ob_size");
+        return NULL;
+    }
+    for (i = 0; i < size; i++) {
+        if (PyList_GET_ITEM(list, i) != NULL || PyErr_Occurred()) {
+            Py_DECREF(list);
+            PyErr_SetString(PyExc_AssertionError, "a new slot is not NULL");
+            return NULL;
+        }
+    }
+    if (size > 0) {
+        PyList_SET_ITEM(list, 0, Py_NewRef(item));
+    }
+    return list;
+}
+
+/* Whether the array C took from a list is still its array after `callback`. */
+static PyObject *array_kept(PyObject *self, PyObject *args)
+{
+    PyObject *list, *callback, *result, *first, **array;
+
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OO", &list, &callback)) {
+        return NULL;
+    }
+    array = PySequence_Fast_ITEMS(list);
+    first = array[0];
+    result = PyObject_CallNoArgs(callback);
+    if (result == NULL) {
+        return NULL;
+    }
+    Py_DECREF(result);
+    return PyBool_FromLong(array == PySequence_Fast_ITEMS(list) && array[0] == first);
+}
+
+/* A tuple that calls `mourner` when it dies. */
+static PyObject *mourner = NULL;
+
+static void mourned_dealloc(PyObject *self)
+{
+    PyObject *callback = mourner;
+
+    mourner = NULL;
+    if (callback != NULL) {
+        PyObject *result = PyObject_CallNoArgs(callback);
+
+        if (result == NULL) {
+            PyErr_WriteUnraisable(callback);
+        }
+        Py_XDECREF(result);
+        Py_DECREF(callback);
+    }
+    Py_TYPE(self)->tp_free(self);
+}
+
+static PyTypeObject MournedType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "cpyext_tuple_items.Mourned",
+    .tp_itemsize = sizeof(PyObject *),
+    .tp_base = &PyTuple_Type,
+    .tp_dealloc = mourned_dealloc,
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+};
+
+/* Put one of those in slot 0 of a list. */
+static PyObject *store_mourned(PyObject *self, PyObject *args)
+{
+    PyObject *list, *callback, *item;
+
+    (void)self;
+    if (!PyArg_ParseTuple(args, "OO", &list, &callback)) {
+        return NULL;
+    }
+    item = MournedType.tp_alloc(&MournedType, 1);
+    if (item == NULL) {
+        return NULL;
+    }
+    PyTuple_SET_ITEM(item, 0, Py_NewRef(Py_None));
+    if (PyList_SetItem(list, 0, item) < 0) {
+        return NULL;
+    }
+    mourner = Py_NewRef(callback);
+    Py_RETURN_NONE;
+}
+
 /* A tuple of `size` slots that nothing but this call ever sees. */
 static PyObject *drop_tuple(PyObject *self, PyObject *size)
 {
@@ -447,6 +587,11 @@ static PyObject *tagged_size(PyObject *self, PyObject *size)
 }
 
 static PyMethodDef methods[] = {
+    {"list_slot", list_slot, METH_VARARGS, NULL},
+    {"list_store", list_store, METH_VARARGS, NULL},
+    {"list_partly", list_partly, METH_VARARGS, NULL},
+    {"array_kept", array_kept, METH_VARARGS, NULL},
+    {"store_mourned", store_mourned, METH_VARARGS, NULL},
     {"own_args", own_args, METH_VARARGS, NULL},
     {"unwritten", unwritten, METH_NOARGS, NULL},
     {"build_and_drop", build_and_drop, METH_O, NULL},
@@ -479,7 +624,7 @@ PyMODINIT_FUNC PyInit_cpyext_tuple_items(void)
     if (PyType_Ready(&TaggedType) < 0) {
         return NULL;
     }
-    if (PyType_Ready(&WideType) < 0) {
+    if (PyType_Ready(&WideType) < 0 || PyType_Ready(&MournedType) < 0) {
         return NULL;
     }
     return PyModule_Create(&module);

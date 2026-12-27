@@ -651,6 +651,11 @@ fn py2reg(mut value: PyObjectRef, typ: u32) -> Result<Vec<u8>, Py2RegError> {
             let mut out = Vec::new();
             for i in 0..len {
                 let item = unsafe { w_list_getitem(value, i as i64) };
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(Py2RegError::Raised(
+                        pyre_interpreter::runtime_ops::fetch_memory_error(),
+                    ));
+                }
                 let Some(item) = item else { continue };
                 if unsafe { !is_str(item) } {
                     return Err(Py2RegError::Unconvertible);

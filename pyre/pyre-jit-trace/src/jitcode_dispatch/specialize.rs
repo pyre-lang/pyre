@@ -5147,7 +5147,8 @@ pub(crate) fn try_walker_specialize_newlist<Sym: WalkSym>(
         ListStrategy::Empty
         | ListStrategy::Size
         | ListStrategy::SimpleRange
-        | ListStrategy::Range => return Ok(None),
+        | ListStrategy::Range
+        | ListStrategy::CPy => return Ok(None),
     };
 
     // Concrete shadow: a fresh list built from the element shadows

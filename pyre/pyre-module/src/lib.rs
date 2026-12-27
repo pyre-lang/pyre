@@ -292,14 +292,17 @@ fn hook_close_cffi_fileobj(obj: pyre_object::PyObjectRef) {
 
 fn hook_ctypes_buffer_view(
     obj: pyre_object::PyObjectRef,
-) -> Option<(
-    pyre_object::PyObjectRef,
-    usize,
-    usize,
-    String,
-    usize,
-    Vec<usize>,
-)> {
+) -> Result<
+    Option<(
+        pyre_object::PyObjectRef,
+        usize,
+        usize,
+        String,
+        usize,
+        Vec<usize>,
+    )>,
+    pyre_interpreter::PyError,
+> {
     #[cfg(all(any(unix, windows), feature = "host_env", not(feature = "sandbox")))]
     {
         module::_ctypes::cdata::cdata_buffer_view(obj)
@@ -307,7 +310,7 @@ fn hook_ctypes_buffer_view(
     #[cfg(not(all(any(unix, windows), feature = "host_env", not(feature = "sandbox"))))]
     {
         let _ = obj;
-        None
+        Ok(None)
     }
 }
 

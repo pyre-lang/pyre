@@ -811,7 +811,7 @@ fn anonymous_names(cls: PyObjectRef) -> Result<Vec<String>, pyre_interpreter::Py
     let Some(value) = pyre_interpreter::type_dict_lookup(cls, "_anonymous_") else {
         return Ok(Vec::new());
     };
-    let items = seq_items(value)
+    let items = seq_items(value)?
         .ok_or_else(|| pyre_interpreter::PyError::type_error("_anonymous_ must be a sequence"))?;
     items
         .into_iter()
@@ -912,7 +912,7 @@ struct FieldEntry {
 /// Parse `_fields_` into the same `(name, ctype[, bits])` records consumed by
 /// CPython/PyPy's aggregate layout builder.
 fn field_entries(fields: PyObjectRef) -> Result<Vec<FieldEntry>, pyre_interpreter::PyError> {
-    let items = seq_items(fields).ok_or_else(|| {
+    let items = seq_items(fields)?.ok_or_else(|| {
         pyre_interpreter::PyError::type_error("_fields_ must be a sequence of 2-tuples")
     })?;
     let mut out = Vec::with_capacity(items.len());
@@ -988,24 +988,25 @@ fn field_entries(fields: PyObjectRef) -> Result<Vec<FieldEntry>, pyre_interprete
     Ok(out)
 }
 
-fn seq_items(obj: PyObjectRef) -> Option<Vec<PyObjectRef>> {
-    if unsafe { pyre_object::is_tuple(obj) } {
-        let n = unsafe { pyre_object::w_tuple_len(obj) } as i64;
-        Some(
-            (0..n)
-                .filter_map(|i| unsafe { pyre_object::w_tuple_getitem(obj, i) })
-                .collect(),
-        )
+/// The items of a tuple or a list, or `None` for another object.
+pub(super) fn seq_items(
+    obj: PyObjectRef,
+) -> Result<Option<Vec<PyObjectRef>>, pyre_interpreter::PyError> {
+    let mut items = if unsafe { pyre_object::is_tuple(obj) } {
+        Some(unsafe { pyre_object::w_tuple_items_copy_as_vec(obj) })
     } else if unsafe { pyre_object::is_list(obj) } {
-        let n = unsafe { pyre_object::w_list_len(obj) } as i64;
-        Some(
-            (0..n)
-                .filter_map(|i| unsafe { pyre_object::w_list_getitem(obj, i) })
-                .collect(),
-        )
+        Some(unsafe { pyre_object::w_list_items_copy_as_vec(obj) })
     } else {
         None
+    };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(pyre_interpreter::runtime_ops::fetch_memory_error());
     }
+    // A slot C has not filled holds no item.
+    if let Some(items) = &mut items {
+        items.retain(|item: &PyObjectRef| !item.is_null());
+    }
+    Ok(items)
 }
 
 /// Mark a field type's `StgInfo` FINAL (creating a minimal one if absent), so
@@ -1980,7 +1981,7 @@ fn cfield_set(args: &[PyObjectRef]) -> PyResult {
                     } {
                         value
                     } else if unsafe { pyre_object::is_tuple(value) } {
-                        let values = seq_items(value).unwrap_or_default();
+                        let values = seq_items(value)?.unwrap_or_default();
                         pyre_object::with_roots!(obj => pyre_interpreter::call::type_call_instantiate(proto, &values).map_err(
                             |error| pyre_interpreter::PyError::runtime_error(error.message_wtf8()),
                         ))?
@@ -3096,7 +3097,7 @@ fn pointer_init_stginfo(mut cls: PyObjectRef) -> PyResult {
                 "&{prefix}{}",
                 pyre_object::with_roots!(cls => {
                     cdata::ctype_pep3118_format(roots.get(proto_slot), None)
-                })
+                })?
             )
         } else {
             "&B".to_string()

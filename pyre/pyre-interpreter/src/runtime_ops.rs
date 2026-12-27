@@ -2124,8 +2124,11 @@ pub fn sequence_getitem(seq: PyObjectRef, index: usize) -> Result<PyObjectRef, P
                 .ok_or_else(|| PyError::index_error("tuple index out of range"));
         }
         if is_list(seq) {
-            return w_list_getitem(seq, index as i64)
-                .ok_or_else(|| PyError::index_error("list index out of range"));
+            let item = w_list_getitem(seq, index as i64);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(fetch_memory_error());
+            }
+            return item.ok_or_else(|| PyError::index_error("list index out of range"));
         }
         if is_str(seq) {
             // `_getitem_result` (`unicodeobject.py`): `_index_to_byte` +

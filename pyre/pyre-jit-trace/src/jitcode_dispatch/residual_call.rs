@@ -6193,9 +6193,9 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
     }
 }
 
-/// `dont_look_inside_cannot_raise` helpers whose descr stays
-/// `EF_RANDOM_EFFECTS`. Recording the call inside a transparent helper
-/// is sound: they do not call Python, so `GUARD_NOT_FORCED` does not fail.
+/// Helpers that do not call Python, whose descr stays `EF_RANDOM_EFFECTS`.
+/// Recording the call inside a transparent helper is sound: their
+/// `GUARD_NOT_FORCED` does not fail.
 /// `module_spec_get_initializing` answers `-1` instead of running `__eq__`,
 /// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
 /// `default_importlib_import_word` are the same kind of lookup: a miss is

@@ -236,6 +236,7 @@ pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     let size = match super::bytesobject::mirror_size(w_obj, ob_type)
         .or_else(|| super::unicodeobject::mirror_size(w_obj, ob_type))
         .or_else(|| super::tupleobject::mirror_size(w_obj, ob_type))
+        .or_else(|| super::listobject::mirror_size(w_obj, ob_type))
     {
         Some(size) => size,
         None => mirror_size(ob_type),
@@ -799,6 +800,7 @@ unsafe fn dealloc(raw: *mut CPyObject) {
     // What a block carries in its own fields is there whether or not a table
     // keyed anything under its address.
     super::tupleobject::forget_block(raw);
+    super::listobject::forget_block(raw);
     super::frameobject::forget_block(raw);
     super::sliceobject::forget_block(raw);
     super::methodobject::forget_block(raw);
@@ -1000,21 +1002,19 @@ pub fn drain_dead() {
 
 /// References a container mirror owns on behalf of C.
 ///
-/// `PyTuple_GetItem` and friends return a *borrowed* reference, which needs an
-/// owner that outlives the call.  Upstream gives the container mirror an
-/// `ob_item` array of owned references (`tupleobject.py:tuple_attach`); pyre
-/// records the same ownership here, keyed by the container's mirror, and
-/// releases it when that mirror is deallocated.
+/// `PyDict_GetItem` and friends return a *borrowed* reference, which needs an
+/// owner that outlives the call.  A tuple and a list have an `ob_item` array of
+/// owned references for one; for a container without such an array the
+/// ownership is recorded here, keyed by the container's mirror, and released
+/// when that mirror is deallocated.
 ///
-/// The ownership is per *item*, where upstream's is per *slot*: a mutable
-/// container that has held many different items over its life keeps one
-/// reference to each of them until the container itself dies, so an item
-/// removed from a long-lived list is held here after the list stopped naming
-/// it.  Indexing this by slot the way `ob_item` does is what removes that
-/// retention, and needs the mutators to drop the slot's old entry.
+/// The ownership is per *item*: a mutable container that has held many
+/// different items over its life keeps one reference to each of them until the
+/// container itself dies, so an item removed from a long-lived `dict` is held
+/// here after the `dict` stopped naming it.
 ///
 /// A set, not a list: the membership test below runs once per item read, so a
-/// C loop over `PyTuple_GetItem` for every item of an n-item container would
+/// C loop over `PyDict_GetItem` for every item of an n-item container would
 /// otherwise scan n/2 entries per step.
 ///
 /// Each entry roots the item's object, and a collection is told which container
@@ -1110,7 +1110,7 @@ static ITEM_ARRAYS: AddressTable<ItemCache> =
 /// on another thread that is still holding the first.  Replacing the array is
 /// the reallocation upstream documents, which is why a caller may only read one
 /// while the sequence does not change.
-pub(super) fn publish_items(raw: *mut CPyObject, items: Vec<usize>) -> *mut *mut CPyObject {
+fn publish_items(raw: *mut CPyObject, items: Vec<usize>) -> *mut *mut CPyObject {
     let (address, spare) = {
         let mut cache = ITEM_ARRAYS.lock();
         let unchanged = cache
@@ -1249,6 +1249,7 @@ pub(super) fn init_rawrefcount() {
     majit_gc::gc_rawrefcount_set_light_free(free_light_mirror);
     majit_gc::gc_rawrefcount_set_c_edge_census(super::gc::c_edges);
     majit_gc::gc_rawrefcount_set_finalizer_claim(super::gc::claim_finalizer);
+    super::listobject::init_strategy();
 }
 
 /// `incminimark.py _rrc_free`'s raw release for a LIGHT link, routed through

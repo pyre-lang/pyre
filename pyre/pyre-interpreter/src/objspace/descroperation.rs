@@ -2839,6 +2839,12 @@ pub(crate) unsafe fn list_inplace_repeat(list: PyObjectRef, n: PyObjectRef) -> R
         pyre_object::gc_roots::shadow_stack_get(list_slot),
     );
     pyre_object::gc_roots::shadow_stack_set(list_slot, list);
+    // So does `CPyListStrategy.inplace_mul`, to the Object strategy.
+    if !pyre_object::listobject::w_list_take_back_cpy_items(
+        pyre_object::gc_roots::shadow_stack_get(list_slot),
+    ) {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     if pyre_object::listobject::w_list_sizehint(pyre_object::gc_roots::shadow_stack_get(list_slot))
         .is_some()
     {
@@ -7766,6 +7772,9 @@ fn compare_slot_rest(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> P
                     )
                     .unwrap_or(PY_NULL),
                 );
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
                 if !crate::baseobjspace::eq_w(elem_roots.get(pair), elem_roots.get(pair + 1))? {
                     break;
                 }
@@ -7806,6 +7815,9 @@ fn compare_slot_rest(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> P
                 )
                 .unwrap_or(PY_NULL),
             );
+            if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             return compare(elem_roots.get(pair), elem_roots.get(pair + 1), op);
         }
         // range value comparison — functional.py W_Range.descr_eq:
