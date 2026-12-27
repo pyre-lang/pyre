@@ -8070,13 +8070,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::gateway::Signature::argname_at,
     );
 
-    // `_match_signature` residualizes `Option<Vec>` length as one word.
-    pa1!(
-        &mut entries,
-        "pyre_interpreter::argument::option_vec_len",
-        "argument::option_vec_len",
-        crate::argument::option_vec_len,
-    );
     pa1!(
         &mut entries,
         "pyre_interpreter::argument::arguments_keyword_count",

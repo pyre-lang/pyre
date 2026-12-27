@@ -3101,8 +3101,7 @@ mod tests {
     /// FnAddr / Vtable reloc slots are left to the fnaddr oracle: a patched
     /// function address can equal some other static's build address, and a
     /// value scan would then replace `getfunctionptr(graph)` with that
-    /// static (`EXC_REFERENCE_ERROR_TYPE` colliding with
-    /// `argument::Arguments::freeze_gc_arrays`).
+    /// static (`EXC_REFERENCE_ERROR_TYPE` colliding with another residual).
     fn old_value_based_patch_static_addr_constants(jitcodes: &mut [Arc<JitCode>]) {
         let correspondence = &*STATIC_ADDR_CORRESPONDENCE;
         old_value_based_disarm_unpaired_build_addrs(jitcodes);

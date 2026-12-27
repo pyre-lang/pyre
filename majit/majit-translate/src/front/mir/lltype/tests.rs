@@ -126,19 +126,14 @@ fn field(name: Option<&str>, ty: serde_json::Value) -> serde_json::Value {
 fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
     let decl = llbc
-        .iter_type_decls()
-        .find(|td| {
-            td.item_meta
+        .iter_fun_decls()
+        .find(|fd| {
+            fd.item_meta
                 .name_path_str()
-                .ends_with("argument::Arguments")
+                .ends_with("call::function_defaults_vec")
         })
-        .expect("Arguments");
-    let fields = crate::front::mir::type_decl_struct_fields(decl, llbc).expect("Arguments fields");
-    let ty = &fields
-        .iter()
-        .find(|f| f.name.as_deref() == Some("keyword_names_w"))
-        .expect("keyword_names_w")
-        .ty;
+        .expect("function_defaults_vec");
+    let ty = &decl.signature.output;
     assert_eq!(
         super::option_nonzero_word_kind(ty, llbc),
         Some(crate::model::ValueType::Int)

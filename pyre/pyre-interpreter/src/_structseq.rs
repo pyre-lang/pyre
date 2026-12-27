@@ -98,7 +98,7 @@ fn structseq_replace_args(
     inst: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
-    if !args.arguments_w.is_empty() {
+    if !args.args_slice().is_empty() {
         return Err(PyError::type_error(
             "__replace__() takes no positional arguments",
         ));

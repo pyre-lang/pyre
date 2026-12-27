@@ -174,24 +174,35 @@ pub(super) fn residual_call(
 pub(super) fn residual_call_args(
     args: &pyre_interpreter::argument::Arguments,
 ) -> Result<pyre_object::PyObjectRef, pyre_interpreter::PyError> {
-    if let Some((&callable, pos_rest)) = args.arguments_w.split_first() {
+    if let Some((&callable, pos_rest)) = args.args_slice().split_first() {
         let roots = pyre_object::gc_roots::push_roots();
         let callable_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(callable);
-        let rest = pyre_interpreter::argument::Arguments::from_owned_vecs(
-            pos_rest.to_vec(),
-            args.keyword_names_w.clone(),
-            args.keywords_w.clone(),
-            args.jit_few_keywords,
+        let n_rest = pos_rest.len();
+        let rest_base = pyre_object::gc_roots::publish_roots(pos_rest);
+        let kw_base = pyre_object::gc_roots::publish_roots(&[
+            args.keyword_names_w as pyre_object::PyObjectRef,
+            args.keywords_w as pyre_object::PyObjectRef,
+        ]);
+        pyre_object::gc_roots::normalize_roots(callable_slot, 1 + n_rest + 2);
+        let rest_arr = pyre_interpreter::argument::array_from_roots(rest_base, n_rest)?;
+        let rest = pyre_interpreter::argument::Arguments::new(
+            rest_arr,
+            pyre_object::gc_roots::shadow_stack_get(kw_base) as *mut pyre_object::FixedObjectArray,
+            pyre_object::gc_roots::shadow_stack_get(kw_base + 1)
+                as *mut pyre_object::FixedObjectArray,
+            None,
+            None,
             false,
+            None,
         )?;
+        let rest = pyre_interpreter::rooted_arguments!(rest);
         let callable = pyre_object::gc_roots::shadow_stack_get(callable_slot);
-        drop(roots);
         return pyre_interpreter::baseobjspace::call_args(callable, &rest);
     }
 
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names = args.keyword_names_slice();
+    let values = args.keywords_slice();
     let found = names.iter().position(|&k| {
         !k.is_null()
             && unsafe { pyre_object::is_str(k) }
@@ -211,23 +222,16 @@ pub(super) fn residual_call_args(
             rem_vals.push(v);
         }
     }
-    let (kw_names, kw_vals) = if rem_names.is_empty() {
-        (None, None)
-    } else {
-        (Some(rem_names), Some(rem_vals))
-    };
     let roots = pyre_object::gc_roots::push_roots();
     let callable_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(callable);
-    let rest = pyre_interpreter::argument::Arguments::from_owned_vecs(
-        Vec::new(),
-        kw_names,
-        kw_vals,
-        true,
-        false,
-    )?;
+    let rest = if rem_names.is_empty() {
+        pyre_interpreter::argument::Arguments::positional_only(&[])?
+    } else {
+        pyre_interpreter::argument::Arguments::with_kw(&[], &rem_names, &rem_vals)?
+    };
+    let rest = pyre_interpreter::rooted_arguments!(rest);
     let callable = pyre_object::gc_roots::shadow_stack_get(callable_slot);
-    drop(roots);
     pyre_interpreter::baseobjspace::call_args(callable, &rest)
 }
 
@@ -585,14 +589,9 @@ mod tests {
         let kw_val = pyre_object::w_int_new(99);
         let pos_arg = pyre_object::w_int_new(7);
 
-        let args = pyre_interpreter::argument::Arguments::from_owned_vecs(
-            vec![f, pos_arg],
-            Some(vec![kw_name]),
-            Some(vec![kw_val]),
-            true,
-            false,
-        )
-        .unwrap();
+        let args =
+            pyre_interpreter::argument::Arguments::with_kw(&[f, pos_arg], &[kw_name], &[kw_val])
+                .unwrap();
         let res = residual_call_args(&args).unwrap();
         unsafe {
             assert_eq!(pyre_object::w_tuple_len(res), 2);
@@ -606,14 +605,8 @@ mod tests {
             assert_eq!(pyre_object::intobject::w_int_get_value(got_kw), 99);
         }
 
-        let kw_only = pyre_interpreter::argument::Arguments::from_owned_vecs(
-            vec![],
-            Some(vec![kw_name]),
-            Some(vec![f]),
-            true,
-            false,
-        )
-        .unwrap();
+        let kw_only =
+            pyre_interpreter::argument::Arguments::with_kw(&[], &[kw_name], &[f]).unwrap();
         let res2 = residual_call_args(&kw_only).unwrap();
         unsafe {
             assert_eq!(pyre_object::w_tuple_len(res2), 2);
@@ -671,12 +664,10 @@ mod tests {
         .unwrap();
         assert_eq!(ret, wrapper);
 
-        let kw_args = pyre_interpreter::argument::Arguments::from_owned_vecs(
-            vec![pyre_object::w_int_new(1)],
-            Some(vec![pyre_object::w_str_new_managed("k")]),
-            Some(vec![pyre_object::w_int_new(2)]),
-            true,
-            false,
+        let kw_args = pyre_interpreter::argument::Arguments::with_kw(
+            &[pyre_object::w_int_new(1)],
+            &[pyre_object::w_str_new_managed("k")],
+            &[pyre_object::w_int_new(2)],
         )
         .unwrap();
         let ret_kw = not_from_assembler::not_from_assembler_call_args(wrapper, &kw_args).unwrap();

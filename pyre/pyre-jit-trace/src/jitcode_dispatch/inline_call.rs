@@ -8446,7 +8446,7 @@ fn call_kw_recorded_default_items<Sym: WalkSym>(
 }
 
 /// Seed heapcache GETFIELD of the `const_ref` `Arguments` box so the
-/// helper's GETFIELD of the `make_sure_not_resized` GcArray twins returns
+/// helper's GETFIELD of the `make_sure_not_resized` GcArray fields returns
 /// the live NEW_ARRAY of red CALL_KW operands, and GETFIELD of
 /// `_jit_few_keywords` / `methodcall` returns the recording-time constants.
 /// `run_orthodox_helper_subwalk` installs the global descr table for the
@@ -8482,13 +8482,11 @@ fn seed_match_signature_argument_fields<Sym: WalkSym>(
             {
                 let name = fd.field_name();
                 let key = fd.field_key();
-                let live = if name.contains("keyword_names_w_gc")
-                    || key.contains("keyword_names_w_gc")
-                {
+                let live = if name.contains("keyword_names_w") || key.contains("keyword_names_w") {
                     Some(names_array)
-                } else if name.contains("keywords_w_gc") || key.contains("keywords_w_gc") {
+                } else if name.contains("keywords_w") || key.contains("keywords_w") {
                     Some(kw_array)
-                } else if name.contains("arguments_w_gc") || key.contains("arguments_w_gc") {
+                } else if name.contains("arguments_w") || key.contains("arguments_w") {
                     Some(pos_array)
                 } else if name.contains("jit_few_keywords") || key.contains("jit_few_keywords") {
                     Some(few_kw_op)
@@ -8514,7 +8512,7 @@ fn seed_match_signature_argument_fields<Sym: WalkSym>(
 /// `Rc<Arguments>` ConstPtr) as an operand or fail-arg.
 ///
 /// `seed_match_signature_argument_fields` serves `_match_signature`
-/// GETFIELDs of `arguments_w_gc` / `keyword_names_w_gc` / `keywords_w_gc`
+/// GETFIELDs of `arguments_w` / `keyword_names_w` / `keywords_w`
 /// from the heapcache, so a successful descent should leave no GETFIELD
 /// of that native box in the trace. Upstream `argument.py Arguments` is
 /// GC-managed; this native box is dropped after the walk when that holds.
@@ -8630,9 +8628,9 @@ struct MatchSignatureRefs {
     /// The scope vector `_match_signature` fills (`argument.py` `scope_w`).
     scope_block: pyre_object::PyObjectRef,
     /// The arrays `Arguments` points to. Its fields do not root them.
-    arguments_w_gc: pyre_object::PyObjectRef,
-    keyword_names_w_gc: pyre_object::PyObjectRef,
-    keywords_w_gc: pyre_object::PyObjectRef,
+    arguments_w: pyre_object::PyObjectRef,
+    keyword_names_w: pyre_object::PyObjectRef,
+    keywords_w: pyre_object::PyObjectRef,
     arg_concretes: Vec<ConcreteValue>,
     bound_method: Option<BoundMethodInline>,
     instance_call_pin: Option<ExceptionInlineReceiverGuard>,
@@ -8647,9 +8645,9 @@ impl MatchSignatureRefs {
             &mut self.callable,
             &mut self.w_code,
             &mut self.scope_block,
-            &mut self.arguments_w_gc,
-            &mut self.keyword_names_w_gc,
-            &mut self.keywords_w_gc,
+            &mut self.arguments_w,
+            &mut self.keyword_names_w,
+            &mut self.keywords_w,
         ];
         for concrete in &mut self.arg_concretes {
             if let ConcreteValue::Ref(obj) = concrete {
@@ -8950,7 +8948,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         };
         arguments_w.push(obj);
     }
-    let mut keyword_names_w = Vec::with_capacity(nkw);
+    let mut keyword_name_objs = Vec::with_capacity(nkw);
     let mut keywords_w = Vec::with_capacity(nkw);
     for i in 0..nkw {
         let Some(name) = (unsafe { pyre_object::w_tuple_getitem(kwnames, i as i64) }) else {
@@ -8961,15 +8959,13 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         else {
             return Ok(None);
         };
-        keyword_names_w.push(name);
+        keyword_name_objs.push(name);
         keywords_w.push(value);
     }
-    let mut keyword_name_objs = keyword_names_w.clone();
-    // `from_owned_vecs` runs `freeze_gc_arrays`, which allocates three GC
-    // arrays. `shadowstack.py` `push_roots` before that collecting call;
-    // `pop_roots` reloads the native copies after it. One `pin_roots` for
-    // this group; a second `push_roots` scope must not close before the
-    // reloaded values are used.
+    // Slice constructors allocate the three GC arrays. `shadowstack.py`
+    // `push_roots` before that collecting call; `pop_roots` reloads the
+    // objects after it. One `pin_roots` for this group; a second
+    // `push_roots` scope must not close before the reloaded values are used.
     let _bind_roots = pyre_object::gc_roots::push_roots();
     let recv_in_args = usize::from(receiver_obj.is_some());
     let mut early =
@@ -9013,28 +9009,49 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     early.extend_from_slice(&keyword_name_objs);
     let early_base = _bind_roots.pin_roots(&early);
 
-    let parsed = match pyre_interpreter::argument::Arguments::from_owned_vecs(
-        arguments_w,
-        Some(keyword_names_w),
-        Some(keywords_w),
-        true,
-        false,
-    ) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            crate::trace::set_walk_end_propagated_exception(err);
-            return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
-        }
-    };
-    let args_box = std::rc::Rc::new(parsed);
+    let mut live_pos = Vec::with_capacity(recv_in_args + n_pos);
+    if let Some(off) = receiver_pin {
+        live_pos.push(pyre_object::gc_roots::shadow_stack_get(early_base + off));
+    }
+    for i in 0..n_pos {
+        live_pos.push(pyre_object::gc_roots::shadow_stack_get(
+            early_base + pos_pin + i,
+        ));
+    }
+    let mut live_names = Vec::with_capacity(nkw);
+    let mut live_vals = Vec::with_capacity(nkw);
+    for i in 0..nkw {
+        live_vals.push(pyre_object::gc_roots::shadow_stack_get(
+            early_base + kw_val_pin + i,
+        ));
+        live_names.push(pyre_object::gc_roots::shadow_stack_get(
+            early_base + kw_name_pin + i,
+        ));
+    }
+    // The keyword arrays are present also when they are empty: the trace seeds
+    // these fields with recorded arrays, never with a null.
+    let parsed =
+        match pyre_interpreter::argument::Arguments::with_kw(&live_pos, &live_names, &live_vals) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                crate::trace::set_walk_end_propagated_exception(err);
+                return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+            }
+        };
+    // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`:
+    // the length comes from the constant names tuple of this CALL_KW.
+    let args_box = std::rc::Rc::new(pyre_interpreter::argument::Arguments {
+        jit_few_keywords: true,
+        ..parsed
+    });
     let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
-    // One `pin_roots` for the three `make_sure_not_resized` twins
+    // One `pin_roots` for the three `make_sure_not_resized` arrays
     // (`framework.py push_roots`); sequential `pin_root` would query
-    // after the first write and leave later twins invisible.
-    let twins_base = _bind_roots.pin_roots(&[
-        args_box.arguments_w_gc as pyre_object::PyObjectRef,
-        args_box.keyword_names_w_gc as pyre_object::PyObjectRef,
-        args_box.keywords_w_gc as pyre_object::PyObjectRef,
+    // after the first write and leave later arrays invisible.
+    let arrays_base = _bind_roots.pin_roots(&[
+        args_box.arguments_w as pyre_object::PyObjectRef,
+        args_box.keyword_names_w as pyre_object::PyObjectRef,
+        args_box.keywords_w as pyre_object::PyObjectRef,
     ]);
 
     let resolved_callable = pyre_object::gc_roots::shadow_stack_get(early_base + 1);
@@ -9165,7 +9182,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     pre.extend_from_slice(&keyword_name_objs);
     let args_w_off = pre.len();
     pre.extend_from_slice(&live_arguments_w);
-    pre.extend_from_slice(args_box.keyword_names_w.as_deref().unwrap_or(&[]));
+    pre.extend_from_slice(args_box.keyword_names_slice());
     let keywords_w_off = pre.len();
     pre.extend_from_slice(&live_keywords_w);
     let pre_base = _bind_roots.pin_roots(&pre);
@@ -9529,12 +9546,12 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let ref_concrete_pins = residual_call::owner_roots_for_concretes(&ref_concretes);
     let mut pos_ops = Vec::new();
     if receiver_obj.is_some() {
-        // The recorded array is the matcher's `arguments_w_gc`; it must
+        // The recorded array is the matcher's `arguments_w`; it must
         // carry the same receiver `arguments_w` already prepended
         // (`Method.call_args` / `descroperation.py call_args` /
         // `arguments_from_call_kw`). Decline rather than seed a null
         // `self_or_null` sentinel, which would shift every later slot.
-        let gc = pyre_object::gc_roots::shadow_stack_get(twins_base)
+        let gc = pyre_object::gc_roots::shadow_stack_get(arrays_base)
             as *mut pyre_object::FixedObjectArray;
         if gc.is_null() {
             cut_declined_subwalk(ctx, saved_pos);
@@ -9659,9 +9676,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         callable: pyre_object::gc_roots::shadow_stack_get(pre_base + callable_off),
         w_code: pyre_object::gc_roots::shadow_stack_get(pin_code_globals),
         scope_block: pyre_object::gc_roots::shadow_stack_get(scope_slot),
-        arguments_w_gc: pyre_object::gc_roots::shadow_stack_get(twins_base),
-        keyword_names_w_gc: pyre_object::gc_roots::shadow_stack_get(twins_base + 1),
-        keywords_w_gc: pyre_object::gc_roots::shadow_stack_get(twins_base + 2),
+        arguments_w: pyre_object::gc_roots::shadow_stack_get(arrays_base),
+        keyword_names_w: pyre_object::gc_roots::shadow_stack_get(arrays_base + 1),
+        keywords_w: pyre_object::gc_roots::shadow_stack_get(arrays_base + 2),
         arg_concretes,
         bound_method,
         instance_call_pin,
@@ -11617,12 +11634,11 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
             early_base + kw_name_pin_start + i,
         ));
     }
-    let parsed = match pyre_interpreter::argument::Arguments::from_owned_vecs(
-        arguments_w,
-        Some(keyword_names_w),
-        Some(keywords_w),
-        true,
-        false,
+    // Present also when empty, like the recorded arrays seeded below.
+    let parsed = match pyre_interpreter::argument::Arguments::with_kw(
+        &arguments_w,
+        &keyword_names_w,
+        &keywords_w,
     ) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -11631,12 +11647,17 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
             return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
         }
     };
-    let args_box = std::rc::Rc::new(parsed);
+    // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`:
+    // the length comes from the constant names tuple of this CALL_KW.
+    let args_box = std::rc::Rc::new(pyre_interpreter::argument::Arguments {
+        jit_few_keywords: true,
+        ..parsed
+    });
     let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
-    let twins_base = _bind_roots.pin_roots(&[
-        args_box.arguments_w_gc as pyre_object::PyObjectRef,
-        args_box.keyword_names_w_gc as pyre_object::PyObjectRef,
-        args_box.keywords_w_gc as pyre_object::PyObjectRef,
+    let arrays_base = _bind_roots.pin_roots(&[
+        args_box.arguments_w as pyre_object::PyObjectRef,
+        args_box.keyword_names_w as pyre_object::PyObjectRef,
+        args_box.keywords_w as pyre_object::PyObjectRef,
     ]);
 
     let func = pyre_object::gc_roots::shadow_stack_get(early_base);
@@ -11871,7 +11892,7 @@ fn try_walker_descend_builtin_funcrun_obj<Sym: WalkSym>(
     // caller). Its guards and aborts resume at the CALL entry; every store up
     // to there is into the arrays this trace allocated.
     residual_call::refresh_pinned_concretes(&mut ref_concretes, &ref_concrete_pins);
-    let arguments_pins = [twins_base, twins_base + 1, twins_base + 2].map(|slot| {
+    let arguments_pins = [arrays_base, arrays_base + 1, arrays_base + 2].map(|slot| {
         residual_call::owner_root_if_gc(pyre_object::gc_roots::shadow_stack_get(slot) as usize)
     });
     let scope_block = pyre_object::gc_roots::shadow_stack_get(scope_slot);

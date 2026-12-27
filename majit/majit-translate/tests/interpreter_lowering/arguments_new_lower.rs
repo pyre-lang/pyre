@@ -1,6 +1,6 @@
 //! `Arguments::new` after Option::map(fn item) of `copy_object_slice`.
 //!
-//! Overlay `Option<Vec<PyObjectRef>>` dest is the header word (Signed / 0).
+//! Overlay of a null keyword-array pointer is the header word (Signed / 0).
 //! A join phi left as GcRef would make flatten emit `ref_copy` from an
 //! arm that only wrote int 0 — walker `read_ref_reg` uninitialized.
 
@@ -12,14 +12,15 @@ use majit_translate::front::mir::{LowerContext, lower_fun_decl_with_static_addrs
 use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg, OpKind};
 use majit_translate::{ErrorCarrierSpec, HostStaticAddrs};
 
-fn lower_arguments_new(llbc: &Llbc, context: &LowerContext<'_>) -> FunctionGraph {
+fn lower_arguments_method(llbc: &Llbc, context: &LowerContext<'_>, method: &str) -> FunctionGraph {
+    let suffix = format!("::{method}");
     let fd = llbc
         .iter_local_fns()
         .find(|fd| {
             let p = fd.item_meta.name_path_str();
-            p.contains("argument") && p.ends_with("::new") && !p.contains("new_unchecked")
+            p.contains("argument") && p.ends_with(&suffix)
         })
-        .unwrap_or_else(|| panic!("Arguments::new present in the shipped LLBC"));
+        .unwrap_or_else(|| panic!("Arguments::{method} present in the shipped LLBC"));
     let static_addrs = HostStaticAddrs {
         error_carrier: ErrorCarrierSpec {
             carrier_path: "pyre_interpreter::error::PyError",
@@ -31,7 +32,7 @@ fn lower_arguments_new(llbc: &Llbc, context: &LowerContext<'_>) -> FunctionGraph
         ..Default::default()
     };
     lower_fun_decl_with_static_addrs(context, fd, static_addrs)
-        .unwrap_or_else(|e| panic!("lower Arguments::new: {e:?}"))
+        .unwrap_or_else(|e| panic!("lower Arguments::{method}: {e:?}"))
 }
 
 fn assert_defined_link_args(graph: &FunctionGraph) {
@@ -101,7 +102,7 @@ fn assert_signed_joins_stay_signed(graph: &FunctionGraph) {
 fn arguments_new_option_vec_map_join_is_signed() {
     let llbc = interpreter_llbc();
     with_shared_lowering(llbc, |context| {
-        let graph = lower_arguments_new(llbc, context);
+        let graph = lower_arguments_method(llbc, context, "new");
         assert!(
             graph.blocks.iter().flat_map(|b| &b.operations).all(|op| {
                 !matches!(
@@ -117,28 +118,17 @@ fn arguments_new_option_vec_map_join_is_signed() {
         );
         assert_defined_link_args(&graph);
         assert_signed_joins_stay_signed(&graph);
-        let combine_calls: Vec<_> = graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .filter_map(|op| match &op.kind {
-                OpKind::Call { target, args, .. }
-                    if target
-                        .path_segments()
-                        .is_some_and(|s| s.last().copied() == Some("_combine_wrapped")) =>
-                {
-                    Some((format!("{target:?}"), args.len()))
-                }
-                _ => None,
-            })
-            .collect();
-        let combine_args = combine_calls.first().map(|(_, n)| *n);
-        if let Some(n) = combine_args {
-            assert!(
-                n >= 6,
-                "residual tagged Option<*mut T> formals are two words; got {n} calls={combine_calls:?}"
-            );
-        }
+        // `_combine_wrapped` is looked inside, so an `Option` formal stays one
+        // value; the tag+payload split belongs to `dont_look_inside` callees
+        // (`receiver_mismatch_call_arity_matches_split_formals`).
+        let combine = lower_arguments_method(llbc, context, "_combine_wrapped");
+        let formals = startblock_input_count(&combine);
+        assert_eq!(
+            call_arg_counts(&graph, "_combine_wrapped"),
+            [formals],
+            "Arguments::new calls _combine_wrapped once with one word per formal\n{}",
+            combine.dump()
+        );
         let copy_calls: Vec<_> = graph
             .blocks
             .iter()
@@ -158,8 +148,8 @@ fn arguments_new_option_vec_map_join_is_signed() {
             })
             .collect();
         // argument.py `Arguments.__init__`: `self.arguments_w = args_w`
-        // (and the keywords lists). `Arguments::new` takes owned `Vec`s
-        // and stores them; it does not call `copy_object_slice`.
+        // (and the keywords lists). `Arguments::new` stores the array
+        // pointers; it does not call `copy_object_slice`.
         assert!(
             copy_calls.is_empty(),
             "Arguments::new does not call copy_object_slice; argument.py Arguments.__init__ assigns the lists"

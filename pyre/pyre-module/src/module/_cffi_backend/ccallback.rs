@@ -501,14 +501,16 @@ unsafe fn do_invoke(
                 return handle_applevel_exception(roots.get(base), error, ll_res, "");
             }
         };
+    let arguments = pyre_interpreter::rooted_arguments!(arguments);
     let w_res = match pyre_interpreter::baseobjspace::call_args(roots.get(base + 2), &arguments) {
         Ok(result) => result,
         Err(error) => {
             return handle_applevel_exception(roots.get(base), error, ll_res, "");
         }
     };
+    let result_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_res);
-    if let Err(error) = unsafe { convert_result(roots.get(base), ll_res, roots.get(base + 3)) } {
+    if let Err(error) = unsafe { convert_result(roots.get(base), ll_res, roots.get(result_slot)) } {
         handle_applevel_exception(
             roots.get(base),
             error,

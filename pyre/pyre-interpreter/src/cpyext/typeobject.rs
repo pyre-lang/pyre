@@ -4175,16 +4175,11 @@ fn split_call(args: &[PyObjectRef]) -> (Vec<PyObjectRef>, Vec<(PyObjectRef, PyOb
 fn keyword_pairs_from_arguments(
     args: &crate::argument::Arguments,
 ) -> Result<Vec<(PyObjectRef, PyObjectRef)>, crate::PyError> {
-    if args
-        .keyword_names_w
-        .as_ref()
-        .map(|s| s.is_empty())
-        .unwrap_or(true)
-    {
+    if args.keyword_names_slice().is_empty() {
         return Ok(Vec::new());
     }
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names = args.keyword_names_slice();
+    let values = args.keywords_slice();
     let roots = pyre_object::gc_roots::push_roots();
     let names_base = roots.pin_roots(names);
     let values_base = if values.is_empty() {
@@ -4223,8 +4218,8 @@ fn slot_new_args(
     // Positionals stay livevars across `keyword_pairs_from_arguments`
     // (`framework.py` `push_roots` / `pop_roots`): its `pin_roots` is a
     // safepoint. A helper that copies then pops would hand back pre-move words.
-    let pos_base = roots.pin_roots(&args.arguments_w);
-    let npos = args.arguments_w.len();
+    let pos_base = roots.pin_roots(args.args_slice());
+    let npos = args.args_slice().len();
     let keywords = keyword_pairs_from_arguments(args)?;
     let positional: Vec<PyObjectRef> = (0..npos)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
@@ -4275,8 +4270,8 @@ fn slot_init_args(
     // Positionals stay livevars across `keyword_pairs_from_arguments`
     // (`framework.py` `push_roots` / `pop_roots`): its `pin_roots` is a
     // safepoint. A helper that copies then pops would hand back pre-move words.
-    let pos_base = roots.pin_roots(&args.arguments_w);
-    let npos = args.arguments_w.len();
+    let pos_base = roots.pin_roots(args.args_slice());
+    let npos = args.args_slice().len();
     let keywords = keyword_pairs_from_arguments(args)?;
     let positional: Vec<PyObjectRef> = (0..npos)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
@@ -4340,8 +4335,8 @@ fn slot_call_args(
     // Positionals stay livevars across `keyword_pairs_from_arguments`
     // (`framework.py` `push_roots` / `pop_roots`): its `pin_roots` is a
     // safepoint. A helper that copies then pops would hand back pre-move words.
-    let pos_base = roots.pin_roots(&args.arguments_w);
-    let npos = args.arguments_w.len();
+    let pos_base = roots.pin_roots(args.args_slice());
+    let npos = args.args_slice().len();
     let keywords = keyword_pairs_from_arguments(args)?;
     let positional: Vec<PyObjectRef> = (0..npos)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))

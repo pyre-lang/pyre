@@ -1202,20 +1202,18 @@ mod tests {
         assert_eq!(op_data.offset, -1);
         assert_eq!(unsafe { w_str_get_wtf8(op_data.w_repr) }, "");
 
-        let kw = Arguments::from_owned_vecs(
-            vec![],
-            Some(vec![
+        let kw = Arguments::with_kw(
+            &[],
+            &[
                 w_str_new_managed("name"),
                 w_str_new_managed("offset"),
                 w_str_new_managed("repr"),
-            ]),
-            Some(vec![
+            ],
+            &[
                 w_str_new_managed("int_sub"),
                 w_int_new(4),
                 w_str_new_managed("r"),
-            ]),
-            true,
-            false,
+            ],
         )
         .unwrap();
         let op2 = baseobjspace::call_args(resop_ty, &kw).unwrap();
@@ -1517,12 +1515,10 @@ mod tests {
         assert!(hooks::are_hooks_enabled());
         assert!(hooks::wants_compile_ops());
         // Keyword operations=False.
-        let kw = Arguments::from_owned_vecs(
-            vec![hook_fn],
-            Some(vec![w_str_new_managed("operations")]),
-            Some(vec![w_bool_from(false)]),
-            true,
-            false,
+        let kw = Arguments::with_kw(
+            &[hook_fn],
+            &[w_str_new_managed("operations")],
+            &[w_bool_from(false)],
         )
         .unwrap();
         baseobjspace::call_args(set_compile, &kw).unwrap();

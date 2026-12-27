@@ -21315,8 +21315,7 @@ impl CallControl {
             // `bh_all_field_specs_for_struct_into`, `jtransform.rs`
             // `rewrite_native_vec_store` / `rewrite_native_vec_read`). Record
             // those three word fields so `OptHeap` invalidates cached word
-            // loads across residual calls that rewrite the field (such as
-            // `Arguments::freeze_gc_arrays`).
+            // loads across residual calls that rewrite the field.
             let vec = crate::vec_layout::layout_for_word(crate::layout::target_word_size());
             let mut result = ReadWriteEffects::bottom_result();
             for part in [vec.cap_offset, vec.ptr_offset, vec.len_offset] {
