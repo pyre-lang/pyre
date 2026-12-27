@@ -15566,6 +15566,29 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                         {
                             return Err(DispatchError::callee_inline_unsupported(op.pc));
                         }
+                        // `if not space.is_w(w_result, space.w_None)`: only a
+                        // constant result keeps that answer. The guard resumes
+                        // in `descr_call`'s tail with the result, which raises
+                        // the TypeError.
+                        if !value.is_constant() {
+                            let w_none = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
+                            let is_none = ctx.trace_ctx.record_op(OpCode::PtrEq, &[value, w_none]);
+                            ctx.trace_ctx
+                                .set_opref_concrete(is_none, majit_ir::Value::Int(1));
+                            ctx.trace_ctx.record_guard(OpCode::GuardTrue, &[is_none]);
+                            walker_capture_snapshot_for_last_guard_scoped(
+                                ctx,
+                                op.pc,
+                                GuardCaptureScope {
+                                    constructor_assembler: Some((
+                                        instance_op,
+                                        value,
+                                        constructor_assembler_caller.clone(),
+                                    )),
+                                    ..GuardCaptureScope::default()
+                                },
+                            )?;
+                        }
                         let live = if let Some(pin) = &state.constructor_pin {
                             ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef)
                         } else {
