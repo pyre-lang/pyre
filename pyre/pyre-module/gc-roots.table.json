@@ -331,7 +331,9 @@
         "w_filename"
       ],
       "line": 846,
-      "col": 40
+      "col": 40,
+      "fn_index": 0,
+      "fn_count": 2
     },
     {
       "file": "pyre/pyre-module/src/module/_csv/mod.rs",
@@ -2341,13 +2343,13 @@
         "exc",
         "w_strerror"
       ],
-      "line": 213,
+      "line": 214,
       "col": 20
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@748",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::__new__@743",
       "fn_ident": "__new__",
       "impl_self": "W_SSLContext",
       "segment": "map_err",
@@ -2356,13 +2358,15 @@
       "live": [
         "cls"
       ],
-      "line": 755,
-      "col": 27
+      "line": 750,
+      "col": 27,
+      "fn_index": 0,
+      "fn_count": 5
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
       "func": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename",
-      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@920",
+      "func_key": "pyre_module::module::_ssl::context_methods::<Impl>::set_keylog_filename@915",
       "fn_ident": "set_keylog_filename",
       "impl_self": "W_SSLContext",
       "segment": "isinstance_str_w",
@@ -2371,7 +2375,7 @@
       "live": [
         "value"
       ],
-      "line": 937,
+      "line": 932,
       "col": 25
     },
     {
@@ -2387,7 +2391,9 @@
         "cls"
       ],
       "line": 1682,
-      "col": 12
+      "col": 12,
+      "fn_index": 1,
+      "fn_count": 5
     },
     {
       "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
@@ -2402,7 +2408,40 @@
         "cls"
       ],
       "line": 1683,
-      "col": 22
+      "col": 22,
+      "fn_index": 1,
+      "fn_count": 5
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
+      "func": "pyre_module::module::_ssl::ssl_socket_methods::run_message_callbacks",
+      "func_key": "pyre_module::module::_ssl::ssl_socket_methods::run_message_callbacks",
+      "fn_ident": "run_message_callbacks",
+      "impl_self": null,
+      "segment": "callback_connection",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "msg_callback"
+      ],
+      "line": 1874,
+      "col": 33
+    },
+    {
+      "file": "pyre/pyre-module/src/module/_ssl/mod.rs",
+      "func": "pyre_module::module::_ssl::ssl_socket_methods::configure_accepted_server",
+      "func_key": "pyre_module::module::_ssl::ssl_socket_methods::configure_accepted_server",
+      "fn_ident": "configure_accepted_server",
+      "impl_self": null,
+      "segment": "callback_connection",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "callback",
+        "initial_context"
+      ],
+      "line": 2347,
+      "col": 24
     },
     {
       "file": "pyre/pyre-module/src/module/array/mod.rs",
@@ -2635,7 +2674,9 @@
         "obj"
       ],
       "line": 763,
-      "col": 7
+      "col": 7,
+      "fn_index": 0,
+      "fn_count": 2
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
@@ -2816,7 +2857,9 @@
         "cls"
       ],
       "line": 2338,
-      "col": 16
+      "col": 16,
+      "fn_index": 0,
+      "fn_count": 2
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
@@ -2831,7 +2874,9 @@
         "cls"
       ],
       "line": 2355,
-      "col": 13
+      "col": 13,
+      "fn_index": 0,
+      "fn_count": 2
     },
     {
       "file": "pyre/pyre-module/src/module/mmap/interp_mmap.rs",
@@ -2846,7 +2891,9 @@
         "cls"
       ],
       "line": 2403,
-      "col": 21
+      "col": 21,
+      "fn_index": 0,
+      "fn_count": 2
     },
     {
       "file": "pyre/pyre-module/src/module/pyexpat/mod.rs",
