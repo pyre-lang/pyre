@@ -100,6 +100,9 @@ impl<'a> LogOperationsFormatter<'a> {
                 majit_ir::Value::Void => "?".to_string(),
             };
         }
+        if arg.is_vector() {
+            return format!("v{mv}");
+        }
         match arg.type_() {
             majit_ir::Type::Int => format!("i{mv}"),
             majit_ir::Type::Ref => format!("p{mv}"),
@@ -113,6 +116,9 @@ impl<'a> LogOperationsFormatter<'a> {
         // matches `Operand::from_bound_op(&op_rc).identity_key()`.
         let key = op as *const majit_ir::Op as u64;
         let mv = self.memo_num(key);
+        if op.is_vector() {
+            return format!("v{mv}");
+        }
         let tp = op.pos().get().ty().unwrap_or(op.type_);
         match tp {
             majit_ir::Type::Int => format!("i{mv}"),
@@ -297,5 +303,46 @@ mod tests {
         // Verify void op omits assignment prefix.
         let void_op = OpRc::new(Op::new(OpCode::Jump, &[]));
         assert_eq!(fmt.repr_of_resop(&void_op, None), "jump()");
+    }
+
+    #[test]
+    fn log_operations_formatter_uses_vector_prefix() {
+        let arena = majit_ir::CompileArena::new();
+        let vadd = OpRc::new(Op::new(OpCode::VecIntAdd, &[]));
+        let vadd_opnd = Operand::from_bound_op(&vadd);
+        let vsub = OpRc::new(Op::new(OpCode::VecIntSub, &[vadd_opnd, vadd_opnd]));
+        let unpack_1 = OpRc::new(Op::new(
+            OpCode::VecUnpackI,
+            &[
+                vadd_opnd,
+                arena.mint_const(Value::Int(0)),
+                arena.mint_const(Value::Int(1)),
+            ],
+        ));
+        let unpack_2 = OpRc::new(Op::new(
+            OpCode::VecUnpackI,
+            &[
+                vadd_opnd,
+                arena.mint_const(Value::Int(0)),
+                arena.mint_const(Value::Int(2)),
+            ],
+        ));
+        let vguard = OpRc::new(Op::new(OpCode::VecGuardTrue, &[vadd_opnd]));
+
+        let loc = |_jd: usize, _hash: u64| String::new();
+        let mut fmt = LogOperationsFormatter::new(true, &loc);
+        assert_eq!(fmt.repr_of_resop(&vadd, None), "v0 = vec_int_add()");
+        assert_eq!(fmt.repr_of_resop(&vsub, None), "v1 = vec_int_sub(v0, v0)");
+        let r_u1 = fmt.repr_of_resop(&unpack_1, None);
+        assert!(
+            r_u1.starts_with("i") && r_u1.contains("= vec_unpack_i(v0, 0, 1)"),
+            "{r_u1}"
+        );
+        let r_u2 = fmt.repr_of_resop(&unpack_2, None);
+        assert!(
+            r_u2.starts_with("v") && r_u2.contains("= vec_unpack_i(v0, 0, 2)"),
+            "{r_u2}"
+        );
+        assert_eq!(fmt.repr_of_resop(&vguard, None), "vec_guard_true(v0)");
     }
 }

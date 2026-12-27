@@ -26,8 +26,8 @@ use crate::optimizeopt::{OptContext, Optimization, OptimizationResult};
 pub use crate::jitexc::{NotAProfitableLoop, NotAVectorizeableLoop};
 pub use crate::optimizeopt::dependency::Node;
 pub use crate::optimizeopt::schedule::{
-    AccumEntry, AccumPack, GuardAnalysis, Pack, VecScheduleState, VectorizeError, turn_into_vector,
-    unpack_from_vector,
+    AccumEntry, AccumPack, GuardAnalysis, Pack, Scheduler, SchedulerState, VecScheduleState,
+    VectorizeError, turn_into_vector, unpack_from_vector,
 };
 
 /// Cost model for deciding whether vectorization is profitable.
@@ -346,6 +346,39 @@ impl PackSet {
     /// Check if an op index is already in some pack.
     fn already_packed(&self, idx: usize) -> bool {
         self.packs.iter().any(|p| p.members.contains(&idx))
+    }
+
+    /// `vector.py` `PackSet.split_overloaded_packs`.
+    pub fn split_overloaded_packs(
+        &mut self,
+        vec_reg_size: i32,
+        graph: &mut DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) {
+        let mut newpacks = Vec::new();
+        let mut kept = Vec::with_capacity(self.packs.len());
+        for mut pack in self.packs.drain(..) {
+            let load = pack.pack_load(vec_reg_size, graph, state, ops);
+            if load > Pack::FULL {
+                pack.split(&mut newpacks, vec_reg_size, graph, state, ops);
+                kept.push(pack);
+                continue;
+            }
+            if load < Pack::FULL {
+                for &node_idx in &pack.members {
+                    graph.nodes[node_idx].priority = -100;
+                }
+                pack.clear(graph);
+                continue;
+            }
+            kept.push(pack);
+        }
+        kept.extend(newpacks);
+        for (pi, pack) in kept.iter().enumerate() {
+            pack.update_pack_of_nodes(pi, graph);
+        }
+        self.packs = kept;
     }
 
     /// vector.py: combine_packset()
@@ -1241,16 +1274,17 @@ impl VectorizingOptimizerState {
         // INT_SIGNEXT bytesize and adjacent-ref index detection.
         let constant_of = |b: &Operand| -> Option<i64> { b.const_int() };
         if let Some(graph) = self.analyse_index_calculations(loop_, &constant_of) {
-            let schedule = schedule_operations(&graph);
-            if schedule.len() == loop_.operations.len() {
-                // Reorder by cheaply cloning the `OpRc`s — identity preserved
-                // (same producer boxes, new order), no op deep-clone.
-                let scheduled: Vec<OpRc> = schedule
-                    .iter()
-                    .map(|&i| loop_.operations[i].clone())
-                    .collect();
-                loop_.operations = scheduled;
-            }
+            let start_pos = loop_
+                .operations
+                .iter()
+                .map(|op| op.pos().get())
+                .filter(|r| !r.is_none())
+                .map(|r| r.raw())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let mut state = SchedulerState::new(graph, start_pos);
+            state.schedule(loop_, arena);
         }
 
         // vector.py:243-247: unroll.
@@ -1265,7 +1299,7 @@ impl VectorizingOptimizerState {
         loop_.unroll_loop_iterations(self.unroll_count, align_unroll, arena);
 
         // vector.py:250-253: vectorize — build graph, find adjacent memory refs
-        let graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
+        let mut graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
         // VecScheduleState is created before find_adjacent_memory_refs/
         // extend_packset because PackSet::can_be_packed now consults it via
         // isomorphic (vector.py: packset.can_be_packed reaches
@@ -1297,7 +1331,7 @@ impl VectorizingOptimizerState {
         // vector.py: extend and combine — combine_packset raises
         // NotAVectorizeableLoop on an empty packset (vector.py).
         self.extend_packset(&graph, &mut sched_state);
-        self.combine_packset()?;
+        self.combine_packset(&mut graph, &mut sched_state, &loop_.operations)?;
 
         // vector.py: schedule with cost model
         let packset = self.packset.take().unwrap_or_default();
@@ -1521,9 +1555,19 @@ impl VectorizingOptimizerState {
 
         // vector.py: re-schedule the trace to drop pure operations left
         // dead by guard strengthening (graph = DependencyGraph(loop);
-        // state = SchedulerState(cpu, graph); state.schedule()). TODO: the base
-        // SchedulerState walk_and_emit is not yet ported; the cleanup reschedule
-        // is deferred. The body is still correct without it, only less optimal.
+        // state = SchedulerState(cpu, graph); state.schedule()).
+        let cleanup_graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
+        let cleanup_start_pos = loop_
+            .operations
+            .iter()
+            .map(|op| op.pos().get())
+            .filter(|r| !r.is_none())
+            .map(|r| r.raw())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut cleanup_state = SchedulerState::new(cleanup_graph, cleanup_start_pos);
+        cleanup_state.schedule(loop_, arena);
 
         // vector.py:267-269: extra_before_label = loop.align_operations;
         // for op in loop.align_operations: op.set_forwarded(None).
@@ -1774,7 +1818,12 @@ impl VectorizingOptimizerState {
 
     /// vector.py: combine_packset — merge adjacent 2-packs into
     /// larger packs, then split overloaded packs.
-    pub fn combine_packset(&mut self) -> Result<(), NotAVectorizeableLoop> {
+    pub fn combine_packset(
+        &mut self,
+        graph: &mut DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) -> Result<(), NotAVectorizeableLoop> {
         let packset = match self.packset.as_mut() {
             Some(ps) => ps,
             None => return Err(NotAVectorizeableLoop),
@@ -1794,12 +1843,8 @@ impl VectorizingOptimizerState {
             }
         }
 
-        // vector.py: self.packset.split_overloaded_packs(self.cpu.vector_ext)
-        // TODO: split_overloaded_packs not yet ported.
-        // RPython splits packs that exceed the vector register size and
-        // removes packs that are too small (< FULL load). This requires
-        // pack_load() and Pack.FULL which depend on vectorization info
-        // infrastructure not yet available in Rust.
+        // `vector.py` `PackSet.split_overloaded_packs`.
+        packset.split_overloaded_packs(self.vec_size as i32, graph, state, ops);
         Ok(())
     }
 
@@ -3415,14 +3460,14 @@ mod tests {
         // function of the fixture built above, so this is determined end to end
         // rather than sampled — measured, not derived.
         //
-        // The four membership checks this replaces asserted only that VecLoadI,
-        // VecIntAdd, Label and Jump each appear somewhere. They could not see
-        // the ten-op pack/expand preamble at all, and they hid a drift from the
-        // prose beside them: the body emits THREE VecLoadI and TWO VecIntAdd,
-        // not the "two packed loads and a VEC_INT_ADD" the old comment claimed.
-        // VecIntAdd exists at all only because `to_vector()` maps the memory
-        // loads (resoperation.py:1746). Label first and Jump last is the
-        // preserved loop structure.
+        // With `PackSet::split_overloaded_packs` and cleanup
+        // `SchedulerState::schedule` ported:
+        // - The preamble holds two clean 2-wide packs (8 ops) with no
+        //   overloaded 4-pack.
+        // - Both dead `IntAdd` ops left behind by guard strengthening are
+        //   dropped.
+        // - The loop emits 4 valid 2-wide `VecLoadI`s, 2 `VecIntAdd`s (one per
+        //   pair, with no duplicate emission), and the 3 live `VecUnpackI`s.
         assert_eq!(
             ops.iter().map(|op| op.opcode).collect::<Vec<_>>(),
             [
@@ -3434,16 +3479,13 @@ mod tests {
                 OpCode::VecI,
                 OpCode::VecPackI,
                 OpCode::VecPackI,
-                OpCode::VecPackI,
-                OpCode::VecPackI,
                 OpCode::Label,
-                OpCode::IntAdd,
                 OpCode::VecLoadI,
                 OpCode::VecLoadI,
-                OpCode::IntAdd,
                 OpCode::VecIntAdd,
-                OpCode::VecLoadI,
                 OpCode::VecUnpackI,
+                OpCode::VecLoadI,
+                OpCode::VecLoadI,
                 OpCode::VecIntAdd,
                 OpCode::VecUnpackI,
                 OpCode::VecUnpackI,
@@ -4157,6 +4199,79 @@ mod tests {
         ps.try_merge_packs();
         assert_eq!(ps.num_packs(), 1);
         assert_eq!(ps.total_ops(), 3);
+    }
+
+    #[test]
+    fn test_split_overloaded_packs() {
+        use majit_ir::InputArg;
+
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(majit_ir::Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c1 = arena.mint_const(majit_ir::Value::Int(1));
+        let make_add = |p: u32| {
+            let op = Op::new(OpCode::IntAdd, &[i0_opnd, c1]);
+            op.pos().set(OpRef::int_op(p));
+            let rc = OpRc::new_in(&arena, op);
+            arena.adopt_op(&rc);
+            rc
+        };
+        let ops = vec![make_add(1), make_add(2), make_add(3), make_add(4)];
+        let raw_ops: Vec<Op> = ops.iter().map(|rc| (**rc).clone()).collect();
+        let mut graph = DependencyGraph::build(&raw_ops, &|b| b.const_int());
+        let mut state = VecScheduleState::new(100);
+        for op in &ops {
+            state.set_op_forwarded_vecinfo(op, &|b| b.const_int());
+        }
+
+        // 4-pack of 8-byte ops splits into two 2-packs on vec_size = 16.
+        let mut ps = PackSet::new();
+        ps.add_pack(Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![0, 1, 2, 3],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        });
+        ps.split_overloaded_packs(16, &mut graph, &mut state, &ops);
+        assert_eq!(ps.packs.len(), 2);
+        assert_eq!(ps.packs[0].members, vec![0, 1]);
+        assert_eq!(ps.packs[1].members, vec![2, 3]);
+        assert_eq!(graph.nodes[0].pack, Some(0));
+        assert_eq!(graph.nodes[2].pack, Some(1));
+
+        // 3-pack of 8-byte ops drops underfull tail [2].
+        let mut graph3 = DependencyGraph::build(&raw_ops[..3], &|b| b.const_int());
+        let mut ps3 = PackSet::new();
+        ps3.add_pack(Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![0, 1, 2],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        });
+        ps3.split_overloaded_packs(16, &mut graph3, &mut state, &ops[..3]);
+        assert_eq!(ps3.packs.len(), 1);
+        assert_eq!(ps3.packs[0].members, vec![0, 1]);
+        assert_eq!(graph3.nodes[2].pack, None);
+
+        // Underfull pack is dropped and its members get priority -100.
+        let mut graph_small = DependencyGraph::build(&raw_ops[..1], &|b| b.const_int());
+        let mut ps_small = PackSet::new();
+        ps_small.add_pack(Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![0],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        });
+        ps_small.split_overloaded_packs(16, &mut graph_small, &mut state, &ops[..1]);
+        assert!(ps_small.packs.is_empty());
+        assert_eq!(graph_small.nodes[0].pack, None);
+        assert_eq!(graph_small.nodes[0].priority, -100);
     }
 
     #[test]

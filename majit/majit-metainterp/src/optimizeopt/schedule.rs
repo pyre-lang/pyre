@@ -7,7 +7,10 @@ use majit_ir::operand::Operand;
 use majit_ir::{CompileArena, Op, OpCode, OpRc, OpRef, Type};
 
 use crate::jitexc::{NotAProfitableLoop, NotAVectorizeableLoop};
-use crate::optimizeopt::vector::CostModel;
+use crate::optimizeopt::dependency::DependencyGraph;
+use crate::optimizeopt::renamer::Renamer;
+use crate::optimizeopt::vector::{CostModel, VectorLoop};
+use indexmap::IndexSet;
 
 /// Resolve an `OpRef` to a producer-bound `Operand` against the supplied
 /// producer buffers. A hit binds to the canonical producer `OpRc`
@@ -51,6 +54,238 @@ pub struct Pack {
     pub position: i32,
     /// schedule.py: AccumPack.operator — '+' for INT_ADD, 'g' for guard, None for normal.
     pub operator: Option<char>,
+}
+
+impl Pack {
+    /// `schedule.py` `Pack.FULL`.
+    pub const FULL: i32 = 0;
+
+    /// `schedule.py` `Pack.clone`.
+    pub fn clone_with_members(&self, members: Vec<usize>) -> Pack {
+        Pack {
+            scalar_opcode: self.scalar_opcode,
+            vector_opcode: self.vector_opcode,
+            members,
+            is_accumulating: self.is_accumulating,
+            position: self.position,
+            operator: self.operator,
+        }
+    }
+
+    fn typecast_bytesizes(
+        left: &Op,
+        vec_reg_size: i32,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) -> (i32, i32, i32) {
+        if matches!(left.opcode, OpCode::IntSignext | OpCode::VecIntSignext) {
+            let from_bytesize = state
+                .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
+                .getbytesize() as i32;
+            let to_bytesize = if left.num_args() > 1 {
+                left.arg(1).const_int().map(|v| v as i32)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| state.forwarded_vecinfo(left).getbytesize() as i32);
+            // `resoperation.py` `SignExtOp.cast_input_bytesize`.
+            (from_bytesize, to_bytesize, vec_reg_size)
+        } else {
+            let from_bytesize = left.opcode.cast_from_bytesize_static().unwrap_or(8);
+            let to_bytesize = left.opcode.cast_to_bytesize_static().unwrap_or(8);
+            let input_bytesize = from_bytesize * left.opcode.cast_count_static();
+            (from_bytesize, to_bytesize, input_bytesize)
+        }
+    }
+
+    /// `schedule.py` `Pack.pack_load`.
+    /// Returns `< 0` underfull, `== 0` full (`Pack::FULL`), `> 0` overloaded.
+    pub fn pack_load(
+        &self,
+        vec_reg_size: i32,
+        graph: &DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) -> i32 {
+        if self.members.is_empty() {
+            return -1;
+        }
+        let numops = self.members.len() as i32;
+        let left = graph.nodes[self.members[0]].op();
+        if left.opcode.result_type() == Type::Void {
+            if left.opcode.is_primitive_store() {
+                let bytesize = left
+                    .getdescr()
+                    .and_then(majit_ir::descr::descr_arc_as_array_descr)
+                    .map(|arr| arr.item_size() as i32)
+                    .unwrap_or_else(|| {
+                        state
+                            .forwarded_vecinfo_for_ref(left.arg(2).to_opref(), ops)
+                            .getbytesize() as i32
+                    });
+                return bytesize * numops - vec_reg_size;
+            } else if left.opcode.is_guard()
+                && matches!(left.opcode, OpCode::GuardTrue | OpCode::GuardFalse)
+            {
+                let bytesize = state
+                    .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
+                    .getbytesize() as i32;
+                return bytesize * numops - vec_reg_size;
+            }
+            return 0;
+        }
+        if left.opcode.is_typecast() {
+            let (from_bytesize, to_bytesize, input_bytesize) =
+                Self::typecast_bytesizes(left, vec_reg_size, state, ops);
+            if to_bytesize <= from_bytesize {
+                return from_bytesize * numops - input_bytesize;
+            }
+            return to_bytesize * numops - vec_reg_size;
+        }
+        let bytesize = state.forwarded_vecinfo(left).getbytesize() as i32;
+        bytesize * numops - vec_reg_size
+    }
+
+    /// `schedule.py` `Pack.is_full`.
+    pub fn is_full(
+        &self,
+        vec_reg_size: i32,
+        graph: &DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) -> bool {
+        self.pack_load(vec_reg_size, graph, state, ops) == Pack::FULL
+    }
+
+    /// `schedule.py` `Pack.clear`.
+    pub fn clear(&self, graph: &mut DependencyGraph) {
+        for &node_idx in &self.members {
+            graph.nodes[node_idx].pack = None;
+            graph.nodes[node_idx].pack_position = -1;
+        }
+    }
+
+    /// `schedule.py` `Pack.update_pack_of_nodes`.
+    pub fn update_pack_of_nodes(&self, pack_idx: usize, graph: &mut DependencyGraph) {
+        for (i, &node_idx) in self.members.iter().enumerate() {
+            graph.nodes[node_idx].pack = Some(pack_idx);
+            graph.nodes[node_idx].pack_position = i as i32;
+        }
+    }
+
+    /// `schedule.py` `Pack.opcount_filling_vector_register` dispatching to
+    /// `vector_ext.py` `{OpRestrict,GuardRestrict,LoadRestrict,StoreRestrict}`.
+    pub fn opcount_filling_vector_register(
+        &self,
+        vec_reg_size: i32,
+        graph: &DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) -> usize {
+        let left = graph.nodes[self.members[0]].op();
+        if left.opcode.is_primitive_load() {
+            let bytesize = left
+                .getdescr()
+                .and_then(majit_ir::descr::descr_arc_as_array_descr)
+                .map(|arr| arr.item_size() as i32)
+                .unwrap_or_else(|| state.forwarded_vecinfo(left).getbytesize() as i32);
+            return (vec_reg_size / bytesize.max(1)) as usize;
+        }
+        if left.opcode.is_primitive_store() {
+            let bytesize = left
+                .getdescr()
+                .and_then(majit_ir::descr::descr_arc_as_array_descr)
+                .map(|arr| arr.item_size() as i32)
+                .unwrap_or_else(|| {
+                    state
+                        .forwarded_vecinfo_for_ref(left.arg(2).to_opref(), ops)
+                        .getbytesize() as i32
+                });
+            return (vec_reg_size / bytesize.max(1)) as usize;
+        }
+        if left.opcode.is_guard() && matches!(left.opcode, OpCode::GuardTrue | OpCode::GuardFalse) {
+            let bytesize = state
+                .forwarded_vecinfo_for_ref(left.arg(0).to_opref(), ops)
+                .getbytesize() as i32;
+            return (vec_reg_size / bytesize.max(1)) as usize;
+        }
+        if left.opcode.is_typecast() {
+            let (from_bytesize, to_bytesize, input_bytesize) =
+                Self::typecast_bytesizes(left, vec_reg_size, state, ops);
+            if to_bytesize <= from_bytesize {
+                return (input_bytesize / from_bytesize.max(1)) as usize;
+            }
+            return (vec_reg_size / to_bytesize.max(1)) as usize;
+        }
+        let bytesize = state.forwarded_vecinfo(left).getbytesize() as i32;
+        (vec_reg_size / bytesize.max(1)) as usize
+    }
+
+    /// `schedule.py` `Pack.slice_operations`.
+    pub fn slice_operations(
+        &self,
+        vec_reg_size: i32,
+        graph: &DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let count = self.opcount_filling_vector_register(vec_reg_size, graph, state, ops);
+        assert!(count > 0);
+        let oplist = self.members[..count].to_vec();
+        let newoplist = self.members[count..].to_vec();
+        assert_eq!(newoplist.len() + oplist.len(), self.members.len());
+        assert!(!newoplist.is_empty());
+        (oplist, newoplist)
+    }
+
+    /// `schedule.py` `Pack.split`.
+    pub fn split(
+        &mut self,
+        packlist: &mut Vec<Pack>,
+        vec_reg_size: i32,
+        graph: &mut DependencyGraph,
+        state: &mut VecScheduleState,
+        ops: &[OpRc],
+    ) {
+        let mut current_idx: Option<usize> = None;
+        loop {
+            let load = match current_idx {
+                None => self.pack_load(vec_reg_size, graph, state, ops),
+                Some(idx) => packlist[idx].pack_load(vec_reg_size, graph, state, ops),
+            };
+            if load <= Pack::FULL {
+                break;
+            }
+            let newpack = {
+                let pack = match current_idx {
+                    None => &mut *self,
+                    Some(idx) => &mut packlist[idx],
+                };
+                pack.clear(graph);
+                let (oplist, newoplist) = pack.slice_operations(vec_reg_size, graph, state, ops);
+                pack.members = oplist;
+                pack.update_pack_of_nodes(current_idx.unwrap_or(0), graph);
+                let left_is_typecast = graph.nodes[pack.members[0]].op().opcode.is_typecast();
+                if !left_is_typecast {
+                    assert!(pack.is_full(vec_reg_size, graph, state, ops));
+                }
+                pack.clone_with_members(newoplist)
+            };
+            let new_load = newpack.pack_load(vec_reg_size, graph, state, ops);
+            if new_load >= Pack::FULL {
+                packlist.push(newpack);
+                current_idx = Some(packlist.len() - 1);
+            } else {
+                newpack.clear(graph);
+                break;
+            }
+        }
+        let pack = match current_idx {
+            None => &*self,
+            Some(idx) => &packlist[idx],
+        };
+        pack.update_pack_of_nodes(current_idx.unwrap_or(0), graph);
+    }
 }
 
 /// vector.py: Accumulation pack — tracks reduction operations
@@ -484,7 +719,7 @@ impl VecScheduleState {
     /// survives for an arg whose producer is in a buffer. Args with no buffer
     /// producer (inputargs / constants) are left as the renamer set them.
     /// Uses `Op::setarg` interior mutability (`&self`).
-    fn rebind_op_args_in(op: &Op, buffers: &[&[OpRc]]) {
+    pub(crate) fn rebind_op_args_in(op: &Op, buffers: &[&[OpRc]]) {
         for i in 0..op.num_args() {
             let r = op.arg(i).to_opref();
             if r.is_constant() || r.is_none() {
@@ -1380,4 +1615,751 @@ pub fn turn_into_vector(
 
     state.append_to_oplist(vecop, arena);
     assert!(count >= 1); // schedule.py
+}
+
+/// `schedule.py` `SchedulerState` — base dependency-graph scheduler that
+/// delays pure operations until a consumer (or the closing `JUMP`) requires
+/// them, dropping pure operations left dead by guard strengthening.
+pub struct SchedulerState {
+    pub renamer: Renamer,
+    pub graph: DependencyGraph,
+    pub oplist: Vec<OpRc>,
+    pub worklist: Vec<usize>,
+    pub invariant_oplist: Vec<OpRc>,
+    pub invariant_vector_vars: Vec<OpRef>,
+    pub seen: IndexSet<OpRef>,
+    pub delayed: Vec<usize>,
+    next_pos: u32,
+}
+
+impl SchedulerState {
+    /// `schedule.py` `SchedulerState.__init__`.
+    pub fn new(graph: DependencyGraph, start_pos: u32) -> Self {
+        SchedulerState {
+            renamer: Renamer::new(),
+            graph,
+            oplist: Vec::new(),
+            worklist: Vec::new(),
+            invariant_oplist: Vec::new(),
+            invariant_vector_vars: Vec::new(),
+            seen: IndexSet::new(),
+            delayed: Vec::new(),
+            next_pos: start_pos,
+        }
+    }
+
+    /// `schedule.py` `SchedulerState.resolve_delayed`.
+    pub fn resolve_delayed(
+        &mut self,
+        needs_resolving: &mut IndexSet<OpRef>,
+        delayed: &mut Vec<usize>,
+        op: &Op,
+        arena: &CompileArena,
+    ) {
+        if delayed.is_empty() {
+            return;
+        }
+        let mut args: Vec<OpRef> = op.getarglist().iter().map(|a| a.to_opref()).collect();
+        if op.opcode.is_guard()
+            && let Some(failargs) = op.getfailargs()
+        {
+            args.extend(failargs.iter().map(|a| a.to_opref()));
+        }
+        for arg in args {
+            if arg.is_none() || arg.is_constant() || arg.is_input_arg() {
+                continue;
+            }
+            if !self.seen.contains(&arg) {
+                let renamed = self.renamer.rename_box(arg);
+                needs_resolving.insert(renamed);
+            }
+        }
+
+        let mut i: isize = delayed.len() as isize - 1;
+        while i >= 0 {
+            let idx = i as usize;
+            let node_idx = delayed[idx];
+            let Some(node_op) = self.graph.nodes[node_idx].getoperation().cloned() else {
+                i -= 1;
+                if delayed.len() as isize <= i {
+                    i = delayed.len() as isize - 1;
+                }
+                continue;
+            };
+            let op_pos = node_op.pos().get();
+            if needs_resolving.contains(&op_pos) {
+                needs_resolving.swap_remove(&op_pos);
+                if !self.seen.contains(&op_pos) {
+                    if let Some(opindexvar) = self.graph.index_vars.get(&op_pos).cloned() {
+                        let reuse = self
+                            .graph
+                            .index_vars
+                            .iter()
+                            .find(|(var, iv)| *iv == &opindexvar && self.seen.contains(*var))
+                            .map(|(var, _)| *var);
+                        if let Some(var) = reuse {
+                            self.renamer.start_renaming(op_pos, var, arena);
+                        } else if opindexvar.calculated_by(&node_op) {
+                            self.seen.insert(op_pos);
+                            self.append_to_oplist(node_op, arena);
+                        } else {
+                            let mut last = op_pos;
+                            let mut next_pos = self.next_pos;
+                            let new_ops = opindexvar.get_operations_with_pos(
+                                OpRef::const_int,
+                                || {
+                                    let p = OpRef::op_typed(next_pos, Type::Int);
+                                    next_pos += 1;
+                                    p
+                                },
+                                arena,
+                            );
+                            self.next_pos = next_pos;
+                            for operation in new_ops {
+                                last = operation.pos().get();
+                                self.append_to_oplist(operation, arena);
+                            }
+                            self.graph.index_vars.insert(last, opindexvar);
+                            self.renamer.start_renaming(op_pos, last, arena);
+                            self.seen.insert(op_pos);
+                            self.seen.insert(last);
+                        }
+                    } else {
+                        self.resolve_delayed(needs_resolving, delayed, &node_op, arena);
+                        self.append_to_oplist(node_op, arena);
+                        self.seen.insert(op_pos);
+                    }
+                }
+                if let Some(pos) = delayed.iter().position(|&n| n == node_idx) {
+                    delayed.remove(pos);
+                }
+            }
+            i -= 1;
+            if delayed.len() as isize <= i {
+                i = delayed.len() as isize - 1;
+            }
+        }
+    }
+
+    /// `schedule.py` `SchedulerState.append_to_oplist`.
+    pub fn append_to_oplist(&mut self, mut op: Op, arena: &CompileArena) {
+        self.renamer.rename(&mut op);
+        VecScheduleState::rebind_op_args_in(&op, &[&self.oplist, &self.invariant_oplist]);
+        let rc = OpRc::new_in(arena, op);
+        arena.adopt_op(&rc);
+        self.oplist.push(rc);
+    }
+
+    /// `schedule.py` `SchedulerState.schedule`.
+    pub fn schedule(&mut self, loop_: &mut VectorLoop, arena: &CompileArena) {
+        self.prepare();
+        Scheduler::new().walk_and_emit(self, arena);
+        self.post_schedule(loop_, arena);
+    }
+
+    /// `schedule.py` `SchedulerState.post_schedule`.
+    pub fn post_schedule(&mut self, loop_: &mut VectorLoop, arena: &CompileArena) {
+        if !self.delayed.is_empty() {
+            let mut delayed = std::mem::take(&mut self.delayed);
+            let mut needs_resolving = IndexSet::new();
+            let jump = loop_.jump.clone();
+            self.resolve_delayed(&mut needs_resolving, &mut delayed, &jump, arena);
+            self.delayed = delayed;
+        }
+        self.renamer.rename(&mut loop_.jump);
+        VecScheduleState::rebind_op_args_in(&loop_.jump, &[&self.oplist, &self.invariant_oplist]);
+        loop_.operations = std::mem::take(&mut self.oplist);
+    }
+
+    /// `schedule.py` `SchedulerState.profitable`.
+    pub fn profitable(&self) -> bool {
+        true
+    }
+
+    /// `schedule.py` `SchedulerState.prepare`.
+    pub fn prepare(&mut self) {
+        for (idx, node) in self.graph.nodes.iter().enumerate() {
+            if node.depends_count() == 0 {
+                self.worklist.insert(0, idx);
+            }
+        }
+    }
+
+    /// `schedule.py` `SchedulerState.try_emit_or_delay`.
+    pub fn try_emit_or_delay(&mut self, node_idx: usize, arena: &CompileArena) {
+        let is_imaginary = self.graph.nodes[node_idx].is_imaginary();
+        if !is_imaginary && self.graph.nodes[node_idx].is_pure() {
+            self.delay_emit(node_idx);
+            return;
+        }
+        self.pre_emit(node_idx, true, arena);
+        self.mark_emitted(node_idx);
+        if !is_imaginary {
+            let op = self.graph.nodes[node_idx].op().clone();
+            self.seen.insert(op.pos().get());
+            self.append_to_oplist(op, arena);
+        }
+    }
+
+    /// `schedule.py` `SchedulerState.delay_emit`.
+    pub fn delay_emit(&mut self, node_idx: usize) {
+        let mut delayed = self.graph.nodes[node_idx]
+            .delayed
+            .take()
+            .unwrap_or_default();
+        if !delayed.contains(&node_idx) {
+            delayed.push(node_idx);
+        }
+        let provides: Vec<usize> = self.graph.nodes[node_idx]
+            .provides()
+            .iter()
+            .map(|dep| dep.to_idx)
+            .collect();
+        if provides.is_empty() {
+            for d in delayed {
+                if !self.delayed.contains(&d) {
+                    self.delayed.push(d);
+                }
+            }
+        } else {
+            for target_idx in provides {
+                self.delegate_delay(target_idx, &delayed);
+            }
+        }
+        self.mark_emitted(node_idx);
+    }
+
+    /// `schedule.py` `SchedulerState.delegate_delay`.
+    pub fn delegate_delay(&mut self, node_idx: usize, delayed: &[usize]) {
+        if let Some(delayedlist) = self.graph.nodes[node_idx].delayed.as_mut() {
+            for &d in delayed {
+                if !delayedlist.contains(&d) {
+                    delayedlist.push(d);
+                }
+            }
+        } else {
+            self.graph.nodes[node_idx].delayed = Some(delayed.to_vec());
+        }
+    }
+
+    /// `schedule.py` `SchedulerState.mark_emitted`.
+    pub fn mark_emitted(&mut self, node_idx: usize) {
+        let provides: Vec<usize> = self.graph.nodes[node_idx]
+            .provides()
+            .iter()
+            .map(|dep| dep.to_idx)
+            .collect();
+        for target_idx in provides {
+            self.graph.remove_edge_to(node_idx, target_idx);
+            if !self.graph.nodes[target_idx].emitted
+                && self.graph.nodes[target_idx].depends_count() == 0
+            {
+                let target_priority = self.graph.nodes[target_idx].priority;
+                let target_index = self.graph.nodes[target_idx].getindex();
+                let mut inserted = false;
+                let mut i: isize = self.worklist.len() as isize - 1;
+                while i >= 0 {
+                    let cur_idx = self.worklist[i as usize];
+                    let c = self.graph.nodes[cur_idx].priority - target_priority;
+                    if c < 0 || (c == 0 && target_index < self.graph.nodes[cur_idx].getindex()) {
+                        self.worklist.insert(i as usize + 1, target_idx);
+                        inserted = true;
+                        break;
+                    }
+                    i -= 1;
+                }
+                if !inserted {
+                    self.worklist.insert(0, target_idx);
+                }
+            }
+        }
+        self.graph.clear_dependencies(node_idx);
+        self.graph.nodes[node_idx].emitted = true;
+        if let Some(op) = self.graph.nodes[node_idx].op.as_mut() {
+            self.renamer.rename(op);
+        }
+    }
+
+    /// `schedule.py` `SchedulerState.delay`.
+    pub fn delay(&self, _node_idx: usize) -> bool {
+        false
+    }
+
+    /// `schedule.py` `SchedulerState.has_more`.
+    pub fn has_more(&self) -> bool {
+        !self.worklist.is_empty()
+    }
+
+    /// `schedule.py` `SchedulerState.pre_emit`.
+    pub fn pre_emit(&mut self, orignode_idx: usize, pack_first: bool, arena: &CompileArena) {
+        let Some(mut delayed) = self.graph.nodes[orignode_idx].delayed.take() else {
+            return;
+        };
+        if pack_first && let Some(op) = self.graph.nodes[orignode_idx].getoperation().cloned() {
+            let mut needs_resolving = IndexSet::new();
+            self.resolve_delayed(&mut needs_resolving, &mut delayed, &op, arena);
+        }
+        for node_idx in delayed {
+            let Some(op_pos) = self.graph.nodes[node_idx]
+                .getoperation()
+                .map(|op| op.pos().get())
+            else {
+                continue;
+            };
+            if self.seen.contains(&op_pos) {
+                continue;
+            }
+            let provides: Vec<usize> = self.graph.nodes[node_idx]
+                .provides()
+                .iter()
+                .map(|dep| dep.to_idx)
+                .collect();
+            if provides.is_empty() {
+                if !self.delayed.contains(&node_idx) {
+                    self.delayed.push(node_idx);
+                }
+            } else {
+                for target_idx in provides {
+                    self.delegate_delay(target_idx, &[node_idx]);
+                }
+            }
+        }
+    }
+}
+
+/// `schedule.py` `Scheduler`.
+#[derive(Default)]
+pub struct Scheduler;
+
+impl Scheduler {
+    pub fn new() -> Self {
+        Scheduler
+    }
+
+    /// `schedule.py` `Scheduler.next`.
+    pub fn next(&self, state: &mut SchedulerState) -> Option<usize> {
+        let mut visited = 0;
+        while !state.worklist.is_empty() {
+            if visited == state.worklist.len() {
+                return None;
+            }
+            let node_idx = state.worklist.pop().unwrap();
+            if state.graph.nodes[node_idx].emitted {
+                continue;
+            }
+            if !self.delay(node_idx, state) {
+                return Some(node_idx);
+            }
+            state.worklist.insert(0, node_idx);
+            visited += 1;
+        }
+        None
+    }
+
+    /// `schedule.py` `Scheduler.try_to_trash_pack`.
+    pub fn try_to_trash_pack(&self, state: &mut SchedulerState) -> bool {
+        if state.worklist.is_empty() {
+            return false;
+        }
+        let mut i = 0;
+        let mut node_idx = state.worklist[i];
+        i += 1;
+        while i < state.worklist.len() && state.graph.nodes[node_idx].pack.is_none() {
+            node_idx = state.worklist[i];
+            i += 1;
+        }
+        let Some(pack_id) = state.graph.nodes[node_idx].pack else {
+            return false;
+        };
+        let pack_members: Vec<usize> = state
+            .graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| (n.pack == Some(pack_id)).then_some(idx))
+            .collect();
+        if pack_members
+            .iter()
+            .any(|&idx| state.graph.nodes[idx].depends_count() > 0)
+        {
+            for idx in pack_members {
+                state.graph.nodes[idx].pack = None;
+                state.graph.nodes[idx].pack_position = -1;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// `schedule.py` `Scheduler.delay`.
+    pub fn delay(&self, node_idx: usize, state: &SchedulerState) -> bool {
+        if state.delay(node_idx) {
+            return true;
+        }
+        state.graph.nodes[node_idx].depends_count() != 0
+    }
+
+    /// `schedule.py` `Scheduler.walk_and_emit`.
+    pub fn walk_and_emit(&self, state: &mut SchedulerState, arena: &CompileArena) {
+        while state.has_more() {
+            if let Some(node_idx) = self.next(state) {
+                state.try_emit_or_delay(node_idx, arena);
+                continue;
+            }
+            if !state.has_more() {
+                break;
+            }
+            if self.try_to_trash_pack(state) {
+                continue;
+            }
+            panic!("schedule failed cannot continue. possible reason: cycle");
+        }
+        for node in &state.graph.nodes {
+            debug_assert!(node.emitted);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimizeopt::dependency::{DependencyGraph, IndexVar};
+    use majit_ir::operand::Operand;
+    use majit_ir::{CompileArena, InputArg, Op, OpCode, OpRc, OpRef, Type, Value};
+
+    fn make_op_rc(opcode: OpCode, args: &[Operand], pos: OpRef, arena: &CompileArena) -> OpRc {
+        let op = Op::new(opcode, args);
+        op.pos().set(pos);
+        let rc = OpRc::new_in(arena, op);
+        arena.adopt_op(&rc);
+        rc
+    }
+
+    #[test]
+    fn test_pack_load_variants() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let f0 = InputArg::from_type_rc(Type::Float, 1);
+        let f0_opnd = Operand::from_bound_inputarg(&f0);
+        let p0 = InputArg::from_type_rc(Type::Ref, 2);
+        let p0_opnd = Operand::from_bound_inputarg(&p0);
+        let c1 = arena.mint_const(Value::Int(1));
+        let c4 = arena.mint_const(Value::Int(4));
+        let empty = Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        let mut state = VecScheduleState::new(100);
+        let empty_graph = DependencyGraph::build(&[], &|b| b.const_int());
+        assert_eq!(empty.pack_load(16, &empty_graph, &mut state, &[]), -1);
+
+        let add0 = make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(1), &arena);
+        let add1 = make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(2), &arena);
+        let cast_f2i = make_op_rc(OpCode::CastFloatToInt, &[f0_opnd], OpRef::int_op(3), &arena);
+        let cast_f2s = make_op_rc(
+            OpCode::CastFloatToSinglefloat,
+            &[f0_opnd],
+            OpRef::int_op(4),
+            &arena,
+        );
+        let cast_s2f = make_op_rc(
+            OpCode::CastSinglefloatToFloat,
+            &[cast_f2s.pos().get()].map(|_| Operand::from_bound_op(&cast_f2s)),
+            OpRef::float_op(5),
+            &arena,
+        );
+        let signext = make_op_rc(OpCode::IntSignext, &[i0_opnd, c4], OpRef::int_op(6), &arena);
+        let guard0 = make_op_rc(OpCode::GuardTrue, &[i0_opnd], OpRef::void_op(7), &arena);
+        let store_descr = majit_ir::descr::make_array_descr_full(0, 8, 4, 1, Type::Int);
+        let store0 = Op::with_descr(OpCode::SetarrayitemGc, &[p0_opnd, c1, i0_opnd], store_descr);
+        store0.pos().set(OpRef::void_op(8));
+        let store0 = OpRc::new_in(&arena, store0);
+        arena.adopt_op(&store0);
+
+        let ops = vec![
+            add0, add1, cast_f2i, cast_f2s, cast_s2f, signext, guard0, store0,
+        ];
+        let raw_ops: Vec<Op> = ops.iter().map(|rc| (**rc).clone()).collect();
+        let graph = DependencyGraph::build(&raw_ops, &|b| b.const_int());
+        for op in &ops {
+            state.set_op_forwarded_vecinfo(op, &|b| b.const_int());
+        }
+
+        let pack_int_1 = Pack {
+            scalar_opcode: OpCode::IntAdd,
+            vector_opcode: OpCode::VecIntAdd,
+            members: vec![0],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        let pack_int_2 = pack_int_1.clone_with_members(vec![0, 1]);
+        assert!(pack_int_1.pack_load(16, &graph, &mut state, &ops) < Pack::FULL);
+        assert_eq!(
+            pack_int_2.pack_load(16, &graph, &mut state, &ops),
+            Pack::FULL
+        );
+        assert!(pack_int_2.pack_load(8, &graph, &mut state, &ops) > Pack::FULL);
+
+        let pack_f2i = Pack {
+            scalar_opcode: OpCode::CastFloatToInt,
+            vector_opcode: OpCode::VecCastFloatToInt,
+            members: vec![2, 2],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        // CastFloatToInt casts down (8 -> 4 on x86, 8 -> 8 on aarch64); input_bytesize = 8 * 2 = 16.
+        assert_eq!(pack_f2i.pack_load(16, &graph, &mut state, &ops), Pack::FULL);
+
+        let pack_f2s = Pack {
+            scalar_opcode: OpCode::CastFloatToSinglefloat,
+            vector_opcode: OpCode::VecCastFloatToSinglefloat,
+            members: vec![3, 3],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        assert_eq!(pack_f2s.pack_load(16, &graph, &mut state, &ops), Pack::FULL);
+
+        let pack_s2f = Pack {
+            scalar_opcode: OpCode::CastSinglefloatToFloat,
+            vector_opcode: OpCode::VecCastSinglefloatToFloat,
+            members: vec![4, 4],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        assert_eq!(pack_s2f.pack_load(16, &graph, &mut state, &ops), Pack::FULL);
+
+        let pack_sext = Pack {
+            scalar_opcode: OpCode::IntSignext,
+            vector_opcode: OpCode::VecIntSignext,
+            members: vec![5, 5],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        assert_eq!(
+            pack_sext.pack_load(16, &graph, &mut state, &ops),
+            Pack::FULL
+        );
+
+        let pack_guard = Pack {
+            scalar_opcode: OpCode::GuardTrue,
+            vector_opcode: OpCode::VecGuardTrue,
+            members: vec![6, 6],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        assert_eq!(
+            pack_guard.pack_load(16, &graph, &mut state, &ops),
+            Pack::FULL
+        );
+
+        let pack_store = Pack {
+            scalar_opcode: OpCode::SetarrayitemGc,
+            vector_opcode: OpCode::VecStore,
+            members: vec![7, 7],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        assert_eq!(pack_store.pack_load(16, &graph, &mut state, &ops), -8);
+        assert_eq!(
+            pack_store
+                .clone_with_members(vec![7, 7, 7, 7])
+                .pack_load(16, &graph, &mut state, &ops),
+            Pack::FULL
+        );
+    }
+
+    #[test]
+    fn test_scheduler_state_drops_dead_pure_and_keeps_live_pure() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c1 = arena.mint_const(Value::Int(1));
+        let c2 = arena.mint_const(Value::Int(2));
+        let c3 = arena.mint_const(Value::Int(3));
+
+        let label = Op::new(OpCode::Label, &[i0_opnd]);
+        label.pos().set(OpRef::void_op(0));
+        let dead_add = make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(1), &arena);
+        let live_add = make_op_rc(OpCode::IntAdd, &[i0_opnd, c2], OpRef::int_op(2), &arena);
+        let live_opnd = Operand::from_bound_op(&live_add);
+        let cmp = make_op_rc(OpCode::IntLt, &[live_opnd, c3], OpRef::int_op(3), &arena);
+        let cmp_opnd = Operand::from_bound_op(&cmp);
+        let guard = make_op_rc(OpCode::GuardTrue, &[cmp_opnd], OpRef::void_op(4), &arena);
+        let jump = Op::new(OpCode::Jump, &[live_opnd]);
+        jump.pos().set(OpRef::void_op(5));
+
+        let mut vloop = VectorLoop::new_rc(label, vec![dead_add, live_add, cmp, guard], jump);
+        let raw_ops: Vec<Op> = vloop.operations.iter().map(|rc| (**rc).clone()).collect();
+        let graph = DependencyGraph::build(&raw_ops, &|b| b.const_int());
+        let mut state = SchedulerState::new(graph, 100);
+        state.schedule(&mut vloop, &arena);
+
+        let emitted: Vec<OpRef> = vloop.operations.iter().map(|op| op.pos().get()).collect();
+        assert!(!emitted.contains(&OpRef::int_op(1)), "dead pure op dropped");
+        assert!(emitted.contains(&OpRef::int_op(2)), "live pure op kept");
+        assert!(emitted.contains(&OpRef::int_op(3)), "guard condition kept");
+        assert!(emitted.contains(&OpRef::void_op(4)), "guard kept");
+    }
+
+    #[test]
+    fn test_scheduler_state_reuses_equal_index_var_and_skips_imaginary() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c1 = arena.mint_const(Value::Int(1));
+
+        let label = Op::new(OpCode::Label, &[i0_opnd]);
+        label.pos().set(OpRef::void_op(0));
+        let add1 = make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(1), &arena);
+        let add2 = make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(2), &arena);
+        let add1_opnd = Operand::from_bound_op(&add1);
+        let add2_opnd = Operand::from_bound_op(&add2);
+        let guard1 = make_op_rc(OpCode::GuardTrue, &[add1_opnd], OpRef::void_op(3), &arena);
+        let guard2 = make_op_rc(OpCode::GuardTrue, &[add2_opnd], OpRef::void_op(4), &arena);
+        let jump = Op::new(OpCode::Jump, &[add2_opnd]);
+        jump.pos().set(OpRef::void_op(5));
+
+        let mut vloop = VectorLoop::new_rc(label, vec![add1, add2, guard1, guard2], jump);
+        let raw_ops: Vec<Op> = vloop.operations.iter().map(|rc| (**rc).clone()).collect();
+        let mut graph = DependencyGraph::build(&raw_ops, &|b| b.const_int());
+        let imag = graph.add_imaginary_node("early exit");
+        graph.edge_to(2, imag, None, false);
+        let iv = IndexVar {
+            var: i0_opnd.to_opref(),
+            var_box: Some(i0_opnd),
+            var_const: None,
+            coefficient_mul: 1,
+            coefficient_div: 1,
+            constant: 1,
+        };
+        graph.index_vars.insert(OpRef::int_op(1), iv.clone());
+        graph.index_vars.insert(OpRef::int_op(2), iv);
+
+        let mut state = SchedulerState::new(graph, 100);
+        state.schedule(&mut vloop, &arena);
+
+        let emitted_adds: Vec<OpRef> = vloop
+            .operations
+            .iter()
+            .filter(|op| op.opcode == OpCode::IntAdd)
+            .map(|op| op.pos().get())
+            .collect();
+        assert_eq!(
+            emitted_adds.len(),
+            1,
+            "second equal IndexVar must be reused"
+        );
+        assert_eq!(vloop.jump.arg(0).to_opref(), emitted_adds[0]);
+    }
+
+    #[test]
+    fn test_scheduler_try_to_trash_pack_breaks_deadlock() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c1 = arena.mint_const(Value::Int(1));
+
+        let op0 = make_op_rc(OpCode::IntAdd, &[i0_opnd, c1], OpRef::int_op(1), &arena);
+        let op1 = make_op_rc(
+            OpCode::IntAdd,
+            &[Operand::from_bound_op(&op0), c1],
+            OpRef::int_op(2),
+            &arena,
+        );
+        let raw_ops = vec![(*op0).clone(), (*op1).clone()];
+        let mut graph = DependencyGraph::build(&raw_ops, &|b| b.const_int());
+        graph.nodes[0].pack = Some(0);
+        graph.nodes[0].pack_position = 0;
+        graph.nodes[1].pack = Some(0);
+        graph.nodes[1].pack_position = 1;
+
+        let mut state = SchedulerState::new(graph, 100);
+        state.worklist.push(0);
+        let scheduler = Scheduler::new();
+        assert!(scheduler.try_to_trash_pack(&mut state));
+        assert!(state.graph.nodes[0].pack.is_none());
+        assert_eq!(state.graph.nodes[0].pack_position, -1);
+        assert!(state.graph.nodes[1].pack.is_none());
+        assert_eq!(state.graph.nodes[1].pack_position, -1);
+    }
+
+    #[test]
+    fn test_scheduler_state_emits_shared_delayed_pure_op_once() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+        let c0 = arena.mint_const(Value::Int(0));
+        let c1 = arena.mint_const(Value::Int(1));
+
+        let label = Op::new(OpCode::Label, &[i0_opnd]);
+        label.pos().set(OpRef::void_op(0));
+        let vadd = make_op_rc(
+            OpCode::VecIntAdd,
+            &[i0_opnd, i0_opnd],
+            OpRef::int_op(1),
+            &arena,
+        );
+        let vadd_opnd = Operand::from_bound_op(&vadd);
+        let unpack0 = make_op_rc(
+            OpCode::VecUnpackI,
+            &[vadd_opnd, c0, c1],
+            OpRef::int_op(2),
+            &arena,
+        );
+        let unpack1 = make_op_rc(
+            OpCode::VecUnpackI,
+            &[vadd_opnd, c1, c1],
+            OpRef::int_op(3),
+            &arena,
+        );
+        let jump = Op::new(
+            OpCode::Jump,
+            &[
+                Operand::from_bound_op(&unpack0),
+                Operand::from_bound_op(&unpack1),
+            ],
+        );
+        jump.pos().set(OpRef::void_op(4));
+
+        let mut vloop = VectorLoop::new_rc(label, vec![vadd, unpack0, unpack1], jump);
+        let raw_ops: Vec<Op> = vloop.operations.iter().map(|rc| (**rc).clone()).collect();
+        let graph = DependencyGraph::build(&raw_ops, &|b| b.const_int());
+        let mut state = SchedulerState::new(graph, 100);
+        state.schedule(&mut vloop, &arena);
+
+        let vadd_positions: Vec<usize> = vloop
+            .operations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| (op.opcode == OpCode::VecIntAdd).then_some(i))
+            .collect();
+        assert_eq!(
+            vadd_positions.len(),
+            1,
+            "shared delayed VecIntAdd must be emitted once: {:?}",
+            vloop
+                .operations
+                .iter()
+                .map(|op| op.opcode)
+                .collect::<Vec<_>>()
+        );
+        let vadd_idx = vadd_positions[0];
+        for (i, op) in vloop.operations.iter().enumerate() {
+            if op.opcode == OpCode::VecUnpackI {
+                assert!(vadd_idx < i, "VecIntAdd must precede VecUnpackI");
+            }
+        }
+    }
 }
