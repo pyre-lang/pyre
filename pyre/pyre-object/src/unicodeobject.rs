@@ -106,6 +106,32 @@ pub fn alloc_utf8_payload(bytes: &[u8], managed: bool) -> *mut UnicodeValueStora
     }
 }
 
+/// Collectable rstr `STR` at an address that never changes, for a string a GC
+/// node keeps in a field while Rust code borrows its characters
+/// (`PlainAttribute.name`). The allocation does not collect. The caller keeps
+/// the string reachable for as long as it holds a borrow. Null when the
+/// allocation failed with a pending MemoryError.
+pub fn alloc_utf8_payload_stable(bytes: &[u8]) -> *mut UnicodeValueStorage {
+    let tid = lowlevel_str_gc_type_id();
+    let total = LOWLEVEL_STR_BASE_SIZE.checked_add(bytes.len());
+    let (true, Some(total)) = (tid != 0, total) else {
+        return alloc_utf8_payload_immortal(bytes);
+    };
+    let p = crate::gc_hook::try_gc_alloc_stable_raw(tid, total);
+    if p.is_null() {
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return std::ptr::null_mut();
+        }
+        return alloc_utf8_payload_immortal(bytes);
+    }
+    // The payload is cleared: `hash` and the trailing NUL are already 0.
+    unsafe {
+        ((p as *mut u8).add(crate::lowlevel_string::LOWLEVEL_STRING_LEN_OFFSET) as *mut usize)
+            .write(bytes.len());
+    }
+    fill_utf8_payload_chars(p, bytes)
+}
+
 /// `rutf8.codepoints_in_utf8` over a whole buffer (`objspace.py` `newtext`).
 fn utf8_codepoint_len(value: &Wtf8) -> usize {
     crate::rutf8::codepoints_in_utf8(value, 0, value.len())

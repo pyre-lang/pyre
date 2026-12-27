@@ -5402,6 +5402,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::jit_portal_call_3",
         crate::importing::jit_portal_call_3,
     );
+    // `support.py` `build_ll_0_alloc_with_del` for `PlainAttribute`.
+    pa0!(
+        &mut entries,
+        "pyre_interpreter::objspace::std::mapdict::plain_attribute_alloc_with_del",
+        "pyre_interpreter::plain_attribute_alloc_with_del",
+        crate::objspace::std::mapdict::plain_attribute_alloc_with_del,
+    );
     // `mapdict.py getdictvalue` is `dont_look_inside`. Publish the word
     // stub `create_call_stub` would emit: rstr name in, nullable object
     // out. The raw `Result<Option<PyObjectRef>, PyError>` target is sret
@@ -11259,6 +11266,8 @@ mod tests {
             "pyre_object::w_module_new_aliasing_dict",
             "pyre_interpreter::function::function_new_impl",
             "pyre_interpreter::function_new_impl",
+            "pyre_interpreter::objspace::std::mapdict::plain_attribute_alloc_with_del",
+            "pyre_interpreter::plain_attribute_alloc_with_del",
             "pyre_object::longobject::w_long_from_raw",
             "pyre_object::w_long_from_raw",
         ] {

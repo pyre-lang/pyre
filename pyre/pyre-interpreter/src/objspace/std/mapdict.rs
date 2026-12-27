@@ -13,6 +13,7 @@
 use crate::PyError;
 use pyre_object::PyObjectRef;
 use pyre_object::quasiimmut::{null_mutate_lock, null_mutate_word};
+use pyre_object::unicodeobject::{UnicodeValueStorage, utf8_payload_wtf8};
 
 use parking_lot::Mutex;
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
@@ -1017,45 +1018,64 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
     })
 }
 
-/// mapdict.py `PlainAttribute.__init__`.
+/// `support.py` `build_ll_0_alloc_with_del` for `PlainAttribute`: the STRUCT
+/// has a type word (`class`) and a destructor, so `jtransform.py`
+/// `rewrite_op_malloc` allocates it with the `alloc_with_del` call instead of
+/// `new`, which would not register the destructor. The call sets the type
+/// word; every other field is empty and the caller stores it.
+///
+/// The allocation does not collect (`malloc_typed_managed`). Null when it
+/// failed with a pending MemoryError.
+#[majit_macros::dont_look_inside]
+pub(crate) fn plain_attribute_alloc_with_del() -> *mut PlainAttribute {
+    pyre_object::lltype::malloc_typed_managed(PlainAttribute {
+        base: AbstractAttribute {
+            class: MapClass::PlainAttribute,
+            terminator: std::ptr::null(),
+            cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
+        },
+        name: std::ptr::null_mut(),
+        attrkind: 0,
+        storageindex: 0,
+        num_attributes: 0,
+        back: std::ptr::null(),
+        ever_mutated: Cell::new(false),
+        mutate_ever_mutated: null_mutate_word(),
+        mutate_ever_mutated_lock: null_mutate_lock(),
+        order: 0,
+    })
+}
+
+/// mapdict.py `PlainAttribute.__init__`. Null when the allocation failed with
+/// a pending MemoryError.
 ///
 /// # Safety
-/// `back` must point to a live map node.
+/// `name` must be a live `STR` and `back` must point to a live map node.
 pub unsafe fn new_plain_attribute(
-    name: Wtf8Buf,
+    name: *mut UnicodeValueStorage,
     attrkind: u16,
     back: MapRef,
     order: usize,
 ) -> MapRef {
-    // mapdict.py `PlainAttribute.__init__`: `AbstractAttribute.__init__(self,
-    // back.space, back.terminator)` then `storageindex = back.storage_needed()`.
-    let back_node = unsafe { &*back };
-    // `gct_fv_gc_malloc` on the host is `malloc_typed_managed` /
-    // `try_gc_alloc`: old-gen fallback, no collection. GC fields stay in
-    // the payload `ptr::write` copies; the allocator write-barriers an
-    // old-gen birth that already holds nursery references.
-    // mapdict.py `PlainAttribute.__init__`: `lltype.malloc` failure raises
-    // MemoryError (`incminimark.py` `external_malloc`) before field stores.
-    let raw = pyre_object::lltype::malloc_typed_managed(PlainAttribute {
-        base: AbstractAttribute {
-            class: MapClass::PlainAttribute,
-            terminator: back_node.terminator,
-            cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
-        },
-        name,
-        attrkind,
-        storageindex: back_node.storage_needed(),
-        num_attributes: back_node.num_attributes() + 1,
-        back,
-        ever_mutated: Cell::new(false),
-        mutate_ever_mutated: null_mutate_word(),
-        mutate_ever_mutated_lock: null_mutate_lock(),
-        order,
-    });
-    if raw.is_null() {
+    let attr = plain_attribute_alloc_with_del();
+    if attr.is_null() {
         return std::ptr::null();
     }
-    raw as MapRef
+    // `AbstractAttribute.__init__(self, back.space, back.terminator)`, then
+    // `storageindex = back.storage_needed()`.
+    unsafe {
+        let back_node = &*back;
+        (*attr).base.terminator = back_node.terminator;
+        (*attr).name = name;
+        (*attr).attrkind = attrkind;
+        (*attr).storageindex = back_node.storage_needed();
+        (*attr).num_attributes = back_node.num_attributes() + 1;
+        (*attr).back = back;
+        (*attr).order = order;
+    }
+    // A nursery-full birth is old-gen: remember the pointers just stored.
+    pyre_object::gc_hook::try_gc_write_barrier(attr as pyre_object::gc_hook::GCREF);
+    attr as MapRef
 }
 
 /// mapdict.py `UnboxedPlainAttribute.__init__` +
@@ -1069,7 +1089,7 @@ pub unsafe fn new_plain_attribute(
 /// # Safety
 /// `back` must point to a live map node.
 pub unsafe fn new_unboxed_plain_attribute(
-    name: Wtf8Buf,
+    name: *mut UnicodeValueStorage,
     attrkind: u16,
     back: MapRef,
     order: usize,
@@ -1137,7 +1157,7 @@ unsafe fn map_node_repr_wtf8(node: &AbstractAttribute) -> rustpython_wtf8::Wtf8B
         if node.is_unboxed_plain() {
             let u = node.as_unboxed_plain();
             out.push_str("<UnboxedPlainAttribute ");
-            out.push_wtf8(&p.name);
+            out.push_wtf8(unsafe { p.name_wtf8() });
             out.push_str(&format!(
                 " {} {} {}{} ",
                 attrkind_name(p.attrkind),
@@ -1151,7 +1171,7 @@ unsafe fn map_node_repr_wtf8(node: &AbstractAttribute) -> rustpython_wtf8::Wtf8B
             ));
         } else {
             out.push_str("<PlainAttribute ");
-            out.push_wtf8(&p.name);
+            out.push_wtf8(unsafe { p.name_wtf8() });
             out.push_str(&format!(
                 " {} {}{} ",
                 attrkind_name(p.attrkind),
@@ -1276,7 +1296,7 @@ pub unsafe fn node_search(node: MapRef, attrtype: u16) -> Option<MapRef> {
 pub unsafe fn find_map_attr_chain(mut node: MapRef, name: &Wtf8, attrkind: u16) -> Option<MapRef> {
     while unsafe { (*node).is_plain() } {
         let p = unsafe { (*node).as_plain() };
-        if attrkind == p.attrkind && name == &*p.name {
+        if attrkind == p.attrkind && name == unsafe { p.name_wtf8() } {
             return Some(node);
         }
         node = p.back;
@@ -4673,6 +4693,16 @@ impl Object {
             storage: Vec::new(),
         }
     }
+
+    /// `publish_roots` over the storage items. Returns the first slot. It
+    /// queries the GC for nothing, so the caller normalizes the run.
+    fn publish_storage(&self) -> usize {
+        let base = pyre_object::gc_roots::shadow_stack_len();
+        for i in 0..self.storage.len() {
+            pyre_object::gc_roots::publish_roots(&[self.storage[i]]);
+        }
+        base
+    }
 }
 
 impl MapdictObject for Object {
@@ -4715,7 +4745,7 @@ impl MapdictObject for Object {
                 let _roots = pyre_object::gc_roots::push_roots();
                 let n_storage = self.storage.len();
                 let map_slot = pyre_object::gc_roots::publish_roots(&[map as PyObjectRef]);
-                pyre_object::gc_roots::publish_roots(&self.storage);
+                self.publish_storage();
                 pyre_object::gc_roots::normalize_roots(map_slot, 1 + n_storage);
                 let unboxed = erase_unboxed(&new_list);
                 if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
@@ -4761,7 +4791,7 @@ impl MapdictObject for Object {
         // move during erase_unboxed, before the storage-length comparison.
         // Publish every field before normalizing any of them.
         let base = pyre_object::gc_roots::publish_roots(&[self.map as PyObjectRef]);
-        pyre_object::gc_roots::publish_roots(&self.storage);
+        self.publish_storage();
         let n = 1 + self.storage.len();
         pyre_object::gc_roots::normalize_roots(base, n);
         Some((base, n))
@@ -5172,10 +5202,29 @@ pub unsafe fn plain_direct_write<O: MapdictObject>(
             // `UnboxedPlainAttribute._direct_write` — type change. Freeze
             // unboxing for the terminator, then convert the instance to boxed
             // storage and rewrite `(name, attrkind)` through the now-boxed map.
-            unsafe { (*u.base.base.terminator).as_terminator() }.set_allow_unboxing(false);
-            let name = u.base.name.clone();
+            // `set_allow_unboxing` can wait for a collection: read the node
+            // first and root what is used afterwards.
             let attrkind = u.base.attrkind;
-            unsafe { convert_to_boxed_and_write(obj, &name, attrkind, w_value) };
+            let with = [
+                w_value,
+                u.base.name as PyObjectRef,
+                u.base.base.terminator as PyObjectRef,
+            ];
+            let _roots = pyre_object::gc_roots::push_roots();
+            let (obj_ptr, owner_slot, extra, value_slot) =
+                unsafe { mapdict_pin_source_with(obj, &with) };
+            let terminator = pyre_object::gc_roots::shadow_stack_get(value_slot + 2) as MapRef;
+            unsafe { (*terminator).as_terminator() }.set_allow_unboxing(false);
+            let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+            let name = pyre_object::gc_roots::shadow_stack_get(value_slot + 1);
+            unsafe {
+                convert_to_boxed_and_write(
+                    obj,
+                    utf8_payload_wtf8(name as *const UnicodeValueStorage),
+                    attrkind,
+                    pyre_object::gc_roots::shadow_stack_get(value_slot),
+                )
+            };
         }
     } else {
         let p = unsafe { (*attr).as_plain() };
@@ -5321,7 +5370,9 @@ unsafe fn copy_attr<O: MapdictObject>(
     let mut with = Vec::with_capacity(2 + n_storage);
     with.push(attr_node as PyObjectRef);
     with.push(new_obj._get_mapdict_map() as PyObjectRef);
-    with.extend(new_obj.storage.iter().copied());
+    for i in 0..n_storage {
+        with.push(new_obj.storage[i]);
+    }
     let (obj_ptr, owner_slot, extra, attr_slot) = unsafe { mapdict_pin_source_with(obj, &with) };
     let map_slot = attr_slot + 1;
     let extra_new = Some((map_slot, 1 + n_storage));
@@ -5341,13 +5392,13 @@ unsafe fn copy_attr<O: MapdictObject>(
     let (name, attrkind) = {
         let p =
             unsafe { (*(pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef)).as_plain() };
-        (p.name.clone(), p.attrkind)
+        (unsafe { p.name_wtf8() }, p.attrkind)
     };
     unsafe {
         add_attr(
             pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
             new_obj,
-            &name,
+            name,
             attrkind,
             pyre_object::gc_roots::shadow_stack_get(value_slot),
         )
@@ -5488,7 +5539,7 @@ unsafe fn node_delete<O: MapdictObject>(
     let self_node = pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef;
     if unsafe { (*self_node).is_plain() } {
         let p = unsafe { (*self_node).as_plain() };
-        if attrkind == p.attrkind && &*p.name == name {
+        if attrkind == p.attrkind && unsafe { p.name_wtf8() } == name {
             // `PlainAttribute.delete` — attribute found; drop it by rebuilding
             // from `back` (which excludes this node).
             p.set_ever_mutated(true);
@@ -5659,7 +5710,7 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
         let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
         let (attrkind, name) = {
             let p = unsafe { (*self_node).as_plain() };
-            (p.attrkind, p.name.clone())
+            (p.attrkind, unsafe { p.name_wtf8() })
         };
         if attrkind == DICT {
             // Move the DICT attribute into the materialised dict
@@ -5670,13 +5721,15 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
             // The carrier the recursion returned holds every lower node's value
             // in a plain `Vec` the collector does not update, and nothing
             // touches it here, so the run copies back index for index.
-            let map_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(new_obj.map as PyObjectRef);
-            let storage_slot = pyre_object::gc_roots::pin_roots(&new_obj.storage);
+            // Publish every word before the normalize, which can collect.
+            let map_slot = pyre_object::gc_roots::publish_roots(&[new_obj.map as PyObjectRef]);
+            let storage_slot = new_obj.publish_storage();
+            pyre_object::gc_roots::normalize_roots(map_slot, 1 + new_obj.storage.len());
             let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+            let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
             let value_slot =
                 pyre_object::gc_roots::pin_roots(&[unsafe { prim_direct_read(self_node, obj) }]);
-            let w_attr = pyre_object::unicodeobject::box_str_constant(&name);
+            let w_attr = pyre_object::unicodeobject::box_str_constant(name);
             unsafe {
                 pyre_object::w_dict_store(
                     pyre_object::gc_roots::shadow_stack_get(dict_slot),
@@ -5763,7 +5816,7 @@ unsafe fn materialize_dict(obj: PyObjectRef, w_dict: PyObjectRef) {
 /// # Safety
 /// `back` must point to a live map node.
 unsafe fn new_cached_attribute_holder(
-    name: Wtf8Buf,
+    name: *mut UnicodeValueStorage,
     attrkind: u16,
     back: MapRef,
     unbox_type: Option<UnboxType>,
@@ -5834,13 +5887,11 @@ unsafe fn holder_pick_attr(
         p.base.terminator as PyObjectRef,
     ]);
     let term_slot = back_slot + 1;
-    // `pin_roots` is a safepoint (`framework.py` `get_livevars_for_roots`).
-    // mapdict.py `CachedAttributeHolder.pick_attr` reads `self.attr.name`
-    // after taking `self.attr.back`; reload `attr` from the rooted slot.
-    let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-    let name = unsafe { (*attr).as_plain() }.name.clone();
     unsafe { (*(pyre_object::gc_roots::shadow_stack_get(term_slot) as MapRef)).as_terminator() }
         .set_allow_unboxing(false);
+    // `set_allow_unboxing` can wait for a collection, like `set_typ` above.
+    let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
+    let name = unsafe { (*attr).as_plain() }.name;
     let new_attr = unsafe {
         new_plain_attribute(
             name,
@@ -5893,8 +5944,12 @@ unsafe fn get_new_attr(
             return holder;
         }
     }
-    let holder =
-        unsafe { new_cached_attribute_holder(name.to_owned(), attrkind, self_node, unbox_type, 0) };
+    // Neither this allocation nor the ones below collect.
+    let name = pyre_object::unicodeobject::alloc_utf8_payload_stable(name.as_bytes());
+    if name.is_null() {
+        return std::ptr::null();
+    }
+    let holder = unsafe { new_cached_attribute_holder(name, attrkind, self_node, unbox_type, 0) };
     // mapdict.py `AbstractAttribute._get_new_attr`: `CachedAttributeHolder`
     // construction raises MemoryError.
     if holder.is_null() {
@@ -6493,7 +6548,7 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         let next_map = pyre_object::gc_roots::shadow_stack_get(next_map_slot) as MapRef;
         let (name, attrkind) = {
             let p = unsafe { (*next_map).as_plain() };
-            (p.name.clone(), p.attrkind)
+            (unsafe { p.name_wtf8() }, p.attrkind)
         };
         pyre_object::gc_roots::shadow_stack_set(self_slot, unsafe {
             let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
@@ -6509,7 +6564,7 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         let (n, holder) = unsafe {
             find_branch_to_move_into(
                 pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                &name,
+                name,
                 attrkind,
                 unbox_type,
             )
@@ -6821,11 +6876,11 @@ pub unsafe fn instance_node_dict_keys(obj: PyObjectRef) -> Vec<PyObjectRef> {
         let mut i: usize = 0;
         while i < node_count {
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let name = (*node).as_plain().name.clone();
+            let name = (*node).as_plain().name_wtf8();
             // baseobjspace.py:new_interned_str / mapdict.py attribute names:
             // materialising an instance dictionary must return the canonical
             // interned name object, not a fresh equal string on every iteration.
-            keys.push(pyre_object::unicodeobject::box_str_constant(&name));
+            keys.push(pyre_object::unicodeobject::box_str_constant(name));
             i += 1;
         }
         keys
@@ -6871,6 +6926,7 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
         let mut i: usize = 0;
         while i < node_count {
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+            let inst = mapdict_carrier(roots.get(obj_slot));
             let w_value = prim_direct_read(node, &inst);
             let w_value = roots.pin_root(w_value);
             vals.push(w_value);
@@ -6915,9 +6971,10 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
         let mut i: usize = 0;
         while i < node_count {
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let name = (*node).as_plain().name.clone();
-            let w_key = pyre_object::unicodeobject::box_str_constant(&name);
+            let name = (*node).as_plain().name_wtf8();
+            let w_key = pyre_object::unicodeobject::box_str_constant(name);
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+            let inst = mapdict_carrier(roots.get(obj_slot));
             let w_value = prim_direct_read(node, &inst);
             let w_value = roots.pin_root(w_value);
             out.push((w_key, w_value));
@@ -7332,7 +7389,7 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         let Some(curr) = node_search(map, DICT) else {
             return None;
         };
-        let key = &(*curr).as_plain().name;
+        let key = (*curr).as_plain().name_wtf8();
         // mapdict.py reads the value with `getitem_str(w_dict, key)`, but
         // the trait's `getitem_str` takes a one-word rstr `STR` and a node name is WTF-8:
         // `setitem` stores the full name (mapdict.py), so a lone surrogate
@@ -7417,7 +7474,7 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             let Some(node) = nodes.get(index).copied() else {
                 return pyre_object::PY_NULL;
             };
-            pyre_object::unicodeobject::box_str_constant(&(*node).as_plain().name)
+            pyre_object::unicodeobject::box_str_constant((*node).as_plain().name_wtf8())
         })
     }
 
@@ -7454,15 +7511,26 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             // survival, so the walk's own allocations can sweep one collected
             // earlier.  Pin each value at its read and copy the run back once the
             // walk is over; the names are immortal interned constants.
-            let values_base = pyre_object::gc_roots::shadow_stack_len();
-            let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
+            let mut nodes: Vec<MapRef> = Vec::new();
             let mut curr = node_search(inst._get_mapdict_map(), DICT);
             while let Some(node) = curr {
-                let w_key = pyre_object::unicodeobject::box_str_constant(&(*node).as_plain().name);
+                nodes.push(node);
+                curr = node_search((*node).as_plain().back, DICT);
+            }
+            let node_count = nodes.len();
+            let node_base = pin_dict_node_snapshot(&nodes);
+            let values_base = pyre_object::gc_roots::shadow_stack_len();
+            let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
+            let mut i: usize = 0;
+            while i < node_count {
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let w_key = pyre_object::unicodeobject::box_str_constant((*node).as_plain().name_wtf8());
+                let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
+                let inst = mapdict_carrier(roots.get(obj_slot));
                 let w_value = prim_direct_read(node, &inst);
                 let w_value = roots.pin_root(w_value);
                 items.push((w_key, w_value));
-                curr = node_search((*node).as_plain().back, DICT);
+                i += 1;
             }
             for (i, entry) in items.iter_mut().enumerate() {
                 entry.1 = roots.get(values_base + i);
@@ -7881,15 +7949,15 @@ mod tests {
 
     // Node names are WTF-8; the test fixtures spell them with plain UTF-8
     // string literals. `wn` borrows a `&Wtf8` view for the lookup/read/write
-    // helpers, `wb` produces an owned `Wtf8Buf` for `new_plain_attribute`.
+    // helpers, `wb` the `STR` for `new_plain_attribute`.
     fn wn(s: &str) -> &Wtf8 {
         Wtf8::new(s)
     }
     fn sk(s: &str) -> *mut pyre_object::unicodeobject::Utf8Str {
         pyre_object::unicodeobject::prebuilt_str_storage(s)
     }
-    fn wb(s: &str) -> Wtf8Buf {
-        Wtf8::new(s).to_owned()
+    fn wb(s: &str) -> *mut UnicodeValueStorage {
+        pyre_object::unicodeobject::prebuilt_str_storage(s)
     }
 
     // A map chain is `terminator <- "a"(DICT) <- "b"(DICT)`. The w_cls is a
@@ -8923,7 +8991,7 @@ mod tests {
             // The class flag defaults false. `setweakref` gates the SPECIAL
             // slot on `TypeDef.weakrefable`, which this slots layout sets.
             pyre_object::w_type_set_weakrefable(w_class, true);
-            let obj = pyre_object::w_str_subclass_from_wtf8(wb("abc"), w_class);
+            let obj = pyre_object::w_str_subclass_from_wtf8(wn("abc").to_owned(), w_class);
 
             // Auto-assigned type ids are registered by the JIT driver. Unit
             // tests run without it, so stamp the declared user-layout id while

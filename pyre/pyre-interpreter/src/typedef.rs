@@ -15730,6 +15730,18 @@ fn type_descr_prepare_args(
     Ok(pyre_object::w_module_dict_new())
 }
 
+/// [`check_set_special_type_attr`] for the attribute `$name`.
+macro_rules! check_set_special_type_attr {
+    ($w_type:expr, $w_value:expr, $name:literal) => {
+        check_set_special_type_attr(
+            $w_type,
+            $w_value,
+            concat!("cannot delete '", $name, "' attribute of type '"),
+            concat!("cannot set '", $name, "' attribute of immutable type '"),
+        )
+    };
+}
+
 fn init_type_type(ns: PyObjectRef) {
     let _root_scope = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -16639,7 +16651,7 @@ fn init_type_type(ns: PyObjectRef) {
             let mut cls = args[1];
             let mut value = args[2];
             pyre_object::with_roots!(cls, value => {
-                check_set_special_type_attr(cls, value, "__module__")
+                check_set_special_type_attr!(cls, value, "__module__")
             })?;
             unsafe {
                 if pyre_object::is_type(cls) {
@@ -16746,7 +16758,7 @@ fn init_type_type(ns: PyObjectRef) {
             let mut w_type = args[1];
             let mut value = args[2];
             pyre_object::with_roots!(w_type, value => {
-                check_set_special_type_attr(w_type, value, "__qualname__")
+                check_set_special_type_attr!(w_type, value, "__qualname__")
             })?;
             if !unsafe { crate::baseobjspace::isinstance_str_w(value) } {
                 return Err(crate::PyError::type_error(format!(
@@ -16931,33 +16943,40 @@ unsafe fn type_in_mro(w_base: PyObjectRef, w_type: PyObjectRef) -> bool {
 /// only when the type carries `Py_TPFLAGS_IMMUTABLETYPE`.  `type_setattro`
 /// still reports the immutable-type wording first on `del` of a static type,
 /// because it checks that flag before the getset runs.
+///
+/// Called through [`check_set_special_type_attr!`]. As in `typeobject.py`
+/// `descr_set__name__` (`oefmt(space.w_TypeError, "can't set %N.__name__",
+/// w_type)`), the attribute name is part of the format literal and the type is
+/// the one operand: `cannot_delete` and `cannot_set` are the literals up to
+/// `%s`, and both end in `'` after it.
 fn check_set_special_type_attr(
     w_type: PyObjectRef,
     w_value: PyObjectRef,
-    name: &str,
+    cannot_delete: &'static str,
+    cannot_set: &'static str,
 ) -> Result<(), crate::PyError> {
-    let valuefmt: &'static str = if w_value.is_null() {
-        "cannot delete '%s' attribute of type '%s'"
+    let xstring0 = if w_value.is_null() {
+        cannot_delete
     } else if unsafe { pyre_object::w_type_is_cpython_immutabletype(w_type) } {
         // [3.15-spec] check_set_special_type_attr IMMUTABLETYPE <->
         // typeobject.py descr_set__name__ is_heaptype — freeze of a heap
         // type refuses `__name__`; evidence: Objects/typeobject.c
         // check_set_special_type_attr / type_set_name.
-        "cannot set '%s' attribute of immutable type '%s'"
+        cannot_set
     } else {
         return Ok(());
     };
     let w_te = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
         pyre_object::interp_exceptions::ExcKind::TypeError,
     );
-    let type_name = unsafe { pyre_object::w_type_get_name(w_type) };
-    Err(crate::error::oefmt(
+    let name = unsafe { (*(w_type as *const pyre_object::typeobject::W_TypeObject)).name };
+    Err(crate::error::oefmt_one(
+        crate::PyErrorKind::TypeError,
         w_te,
-        valuefmt,
-        &[
-            crate::error::FmtArg::Text(name),
-            crate::error::FmtArg::Text(type_name),
-        ],
+        name as pyre_object::gc_hook::GCREF,
+        b's',
+        xstring0,
+        "'",
     ))
 }
 
@@ -16967,9 +16986,9 @@ fn check_set_special_type_attr(
 /// `AttributeError` (typedef.py:404) instead.
 fn special_type_attr_delete(
     args: &[PyObjectRef],
-    name: &str,
+    cannot_delete: &'static str,
 ) -> Result<PyObjectRef, crate::PyError> {
-    check_set_special_type_attr(args[1], pyre_object::PY_NULL, name)?;
+    check_set_special_type_attr(args[1], pyre_object::PY_NULL, cannot_delete, "")?;
     Ok(pyre_object::w_none())
 }
 
@@ -16983,7 +17002,7 @@ pub fn __majit_wrap_type_descr_set_name(
     let mut w_type = args[1];
     let mut w_value = args[2];
     pyre_object::with_roots!(w_type, w_value => {
-        check_set_special_type_attr(w_type, w_value, "__name__")
+        check_set_special_type_attr!(w_type, w_value, "__name__")
     })?;
     // typeobject.py descr_set__name__ `space.isinstance_w(w_value, space.w_text)`
     // accepts str and any str subclass, not only the exact type.
@@ -17024,23 +17043,23 @@ crate::builtin_wrapper_descriptor!(
 );
 
 fn type_del_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    special_type_attr_delete(args, "__name__")
+    special_type_attr_delete(args, "cannot delete '__name__' attribute of type '")
 }
 
 fn type_del_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    special_type_attr_delete(args, "__qualname__")
+    special_type_attr_delete(args, "cannot delete '__qualname__' attribute of type '")
 }
 
 fn type_del_module(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    special_type_attr_delete(args, "__module__")
+    special_type_attr_delete(args, "cannot delete '__module__' attribute of type '")
 }
 
 fn type_del_bases(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    special_type_attr_delete(args, "__bases__")
+    special_type_attr_delete(args, "cannot delete '__bases__' attribute of type '")
 }
 
 fn type_del_type_params(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    special_type_attr_delete(args, "__type_params__")
+    special_type_attr_delete(args, "cannot delete '__type_params__' attribute of type '")
 }
 
 /// `type.__bases__` setter (typeobject.py:1064-1105 `descr_set__bases__`).
@@ -17053,7 +17072,7 @@ fn type_set_bases(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         let mut w_type = args[1];
         let mut w_value = args.get(2).copied().unwrap_or(pyre_object::PY_NULL);
         pyre_object::with_roots!(w_type, w_value => {
-            check_set_special_type_attr(w_type, w_value, "__bases__")
+            check_set_special_type_attr!(w_type, w_value, "__bases__")
         })?;
         if w_value.is_null() || !pyre_object::is_tuple(w_value) {
             return Err(crate::PyError::type_error(format!(

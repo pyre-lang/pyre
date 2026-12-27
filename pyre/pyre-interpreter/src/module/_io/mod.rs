@@ -1699,8 +1699,8 @@ fn new_io_base_type() -> PyObjectRef {
         init_iobase_type,
         crate::typedef::w_object(),
     );
-    // CPython 3.14 Modules/_io/_iomodule.c:ADD_TYPE creates the immutable
-    // iobase_spec through PyType_FromModuleAndSpec.
+    // `_iomodule.c` `ADD_TYPE` creates the immutable `iobase_spec` through
+    // `PyType_FromModuleAndSpec`.
     crate::typedef::mark_cpython_heap_type(tp, true);
     unsafe {
         pyre_object::w_type_set_acceptable_as_base_class(tp, true);

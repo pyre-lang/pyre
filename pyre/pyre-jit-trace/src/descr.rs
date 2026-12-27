@@ -13366,7 +13366,6 @@ mod tests {
             AbstractAttribute, CachedAttributeHolder, MapClass, PlainAttribute, Terminator,
             TerminatorKind, UnboxType, UnboxedPlainAttribute,
         };
-        use rustpython_wtf8::Wtf8Buf;
         use std::cell::Cell;
         use std::sync::atomic::AtomicPtr;
 
@@ -13395,7 +13394,7 @@ mod tests {
                 terminator: std::ptr::null(),
                 cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
             },
-            name: Wtf8Buf::from("x"),
+            name: pyre_object::unicodeobject::prebuilt_str_storage("x"),
             attrkind: 0,
             storageindex: 0,
             num_attributes: 1,
@@ -13418,7 +13417,7 @@ mod tests {
                     terminator: std::ptr::null(),
                     cache_attrs: AtomicPtr::new(std::ptr::null_mut()),
                 },
-                name: Wtf8Buf::from("x"),
+                name: pyre_object::unicodeobject::prebuilt_str_storage("x"),
                 attrkind: 0,
                 storageindex: 0,
                 num_attributes: 1,

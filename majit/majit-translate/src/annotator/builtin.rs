@@ -2809,8 +2809,12 @@ fn cast_instance_intrinsic(
         // non-constant `projected` SomePtr), including `SomeNone`
         // (`erase(None)`). `nullptr(GCREF.TO)` is `_rtype_erase`'s Void
         // arm (`rbuiltin.rs` `rtype_cast_instance_intrinsic`).
+        //
+        // `SomeChar` is `SomeString` (`annmodel.py`): a one-character
+        // literal annotates as `SomeChar` until another string joins it.
         return match operand {
             SomeValue::String(_)
+            | SomeValue::Char(_)
             | SomeValue::Instance(_)
             | SomeValue::List(_)
             | SomeValue::Ptr(_)
@@ -5267,6 +5271,23 @@ mod tests {
             matches!(out, SomeValue::Ptr(_)),
             "GCREF must project dest as SomePtr, got {out:?}"
         );
+    }
+
+    /// A one-character string literal is a `SomeChar`, which is a
+    /// `SomeString`: its GCREF cast has the same annotation.
+    #[test]
+    fn cast_instance_gcref_of_a_one_character_string_is_someptr() {
+        let bk = bk();
+        let literal = |s: &str| {
+            bk.immutablevalue(&crate::flowspace::model::ConstValue::byte_str(s))
+                .expect("string literal")
+        };
+        let quote = literal("'");
+        assert!(matches!(quote, SomeValue::Char(_)), "got {quote:?}");
+        let out =
+            cast_instance_intrinsic(&bk, &[Some(quote), Some(literal("GCREF"))], &HashMap::new())
+                .expect("GCREF cast of a one-character string");
+        assert!(matches!(out, SomeValue::Ptr(_)), "got {out:?}");
     }
 
     /// FieldRead of `__pos_0` recasts the receiver to the FieldRead owner.

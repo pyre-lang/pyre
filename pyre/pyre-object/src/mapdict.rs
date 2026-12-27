@@ -9,6 +9,7 @@
 use crate::lltype::{GcType, TypeIdCell};
 use crate::pyobject::PyObjectRef;
 use crate::quasiimmut::{QuasiImmut, QuasiImmutLock};
+use crate::unicodeobject::UnicodeValueStorage;
 use parking_lot::Mutex;
 use rustpython_wtf8::Wtf8Buf;
 use std::cell::Cell;
@@ -240,8 +241,9 @@ pub enum UnboxType {
 pub struct PlainAttribute {
     /// `AbstractAttribute` prefix. Same address as the PlainAttribute object.
     pub base: AbstractAttribute,
-    /// mapdict.py `PlainAttribute.name` (utf8-encoded).
-    pub name: Wtf8Buf,
+    /// mapdict.py `PlainAttribute.name` — the utf8-encoded name, an rstr `STR`
+    /// (`alloc_utf8_payload_stable`). Read through [`Self::name_wtf8`].
+    pub name: *mut UnicodeValueStorage,
     /// mapdict.py `PlainAttribute.attrkind`.
     pub attrkind: u16,
     /// mapdict.py `storageindex` (= `back.storage_needed()`).
@@ -282,6 +284,16 @@ impl Drop for PlainAttribute {
 }
 
 impl PlainAttribute {
+    /// The characters of `name`.
+    ///
+    /// # Safety
+    /// The `STR` must stay reachable, from this node or from a root, for as
+    /// long as the returned borrow is used.
+    #[inline]
+    pub unsafe fn name_wtf8<'a>(&self) -> &'a rustpython_wtf8::Wtf8 {
+        unsafe { crate::unicodeobject::utf8_payload_wtf8(self.name) }
+    }
+
     #[inline]
     pub fn mutate_ever_mutated(&self) -> crate::quasiimmut::QuasiImmutField<'_> {
         crate::quasiimmut::QuasiImmutField::new(
@@ -1319,8 +1331,8 @@ pub unsafe fn terminator_destructor(obj_addr: usize) {
     unsafe { std::ptr::drop_in_place(t) };
 }
 
-/// Sweep destructor for [`PlainAttribute`]: reclaim `QuasiImmutField`, drop
-/// `cache_attrs` and `name`. Map/Python refs are GC-owned.
+/// Sweep destructor for [`PlainAttribute`]: reclaim `QuasiImmutField` and drop
+/// `cache_attrs`. `name` and the map/Python refs are GC-owned.
 ///
 /// # Safety
 /// `obj_addr` must point at a swept [`PlainAttribute`].
@@ -1390,7 +1402,7 @@ mod first_field_inheritance_tests {
     fn dummy_plain() -> PlainAttribute {
         PlainAttribute {
             base: dummy_base(MapClass::PlainAttribute),
-            name: Wtf8Buf::from("x"),
+            name: crate::unicodeobject::prebuilt_str_storage("x"),
             attrkind: 0,
             storageindex: 0,
             num_attributes: 1,
@@ -1406,7 +1418,7 @@ mod first_field_inheritance_tests {
         UnboxedPlainAttribute {
             base: PlainAttribute {
                 base: dummy_base(MapClass::UnboxedPlainAttribute),
-                name: Wtf8Buf::from("x"),
+                name: crate::unicodeobject::prebuilt_str_storage("x"),
                 attrkind: 0,
                 storageindex: 0,
                 num_attributes: 1,

@@ -15792,7 +15792,7 @@ fn walker_pin_plain_ever_mutated_records_quasiimmut_from_mutate_descr() {
     );
     let map = unsafe {
         pyre_interpreter::objspace::std::mapdict::new_plain_attribute(
-            rustpython_wtf8::Wtf8Buf::from("x"),
+            pyre_object::unicodeobject::prebuilt_str_storage("x"),
             0,
             back,
             0,

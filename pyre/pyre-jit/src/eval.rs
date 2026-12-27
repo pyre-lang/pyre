@@ -6158,6 +6158,7 @@ fn build_gc() -> Box<MiniMarkGC> {
             vec![
                 std::mem::offset_of!(PlainAttribute, base)
                     + std::mem::offset_of!(AbstractAttribute, terminator),
+                std::mem::offset_of!(PlainAttribute, name),
                 std::mem::offset_of!(PlainAttribute, back),
             ],
         )
@@ -6174,6 +6175,8 @@ fn build_gc() -> Box<MiniMarkGC> {
                 std::mem::offset_of!(UnboxedPlainAttribute, base)
                     + std::mem::offset_of!(PlainAttribute, base)
                     + std::mem::offset_of!(AbstractAttribute, terminator),
+                std::mem::offset_of!(UnboxedPlainAttribute, base)
+                    + std::mem::offset_of!(PlainAttribute, name),
                 std::mem::offset_of!(UnboxedPlainAttribute, base)
                     + std::mem::offset_of!(PlainAttribute, back),
             ],

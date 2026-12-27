@@ -6290,6 +6290,16 @@ pub fn rtype_cast_instance_intrinsic(
             r_arg0.repr_string()
         )));
     }
+    // A `Char` is not a pointer. A one-character string reaches its `STR`
+    // through `pairtype(AbstractCharRepr, AbstractStringRepr).convert_from_to`
+    // (`rstr.py`), or `convert_const` when it is a literal.
+    let r_arg0: Arc<dyn Repr> = if r_arg0.repr_class_id() == ReprClassId::CharRepr
+        && matches!(result_lltype, LowLevelType::Ptr(_))
+    {
+        crate::translator::rtyper::rstr::string_repr()
+    } else {
+        r_arg0
+    };
     let v_ptr = hop.inputarg(&r_arg0, 0)?;
     // `TupleRepr.convert_from_to` (`rtuple.py`) returns the value
     // unchanged when the two tuple reprs have the same lowleveltype.
@@ -11312,6 +11322,58 @@ pub(crate) mod tests {
         let err = rtype_cast_instance_intrinsic(&hop, &HashMap::new())
             .expect_err("an empty tuple is not a null pointer");
         assert!(err.to_string().contains("not a pointer"), "{err}");
+    }
+
+    /// A one-character string is a `Char` value. Its GCREF is that of the
+    /// one-character `STR`: `ll_chr2str` for a variable, the prebuilt string
+    /// for a literal.
+    #[test]
+    fn rtype_cast_instance_intrinsic_converts_a_char_to_str_before_gcref() {
+        use crate::annotator::bookkeeper::gcref_ptr_annotation;
+        use crate::annotator::model::SomeChar;
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        for literal in [false, true] {
+            let (_ann, hop) = get_raw_address_of_string_hop(Hlvalue::Variable(Variable::new()));
+            let mut s_char = SomeValue::Char(SomeChar::new(true));
+            let r_char = hop.rtyper.getrepr(&s_char).expect("CharRepr");
+            let arg = if literal {
+                let quote = Constant::new(ConstValue::byte_str("'"));
+                s_char.set_const_box(quote.clone());
+                Hlvalue::Constant(quote)
+            } else {
+                let v = Variable::named("c");
+                v.set_concretetype(Some(LowLevelType::Char));
+                Hlvalue::Variable(v)
+            };
+            *hop.args_v.borrow_mut() = vec![arg];
+            *hop.args_s.borrow_mut() = vec![s_char];
+            *hop.args_r.borrow_mut() = vec![Some(r_char)];
+            *hop.r_result.borrow_mut() = Some(
+                hop.rtyper
+                    .getrepr(&gcref_ptr_annotation())
+                    .expect("PtrRepr GCREF"),
+            );
+
+            rtype_cast_instance_intrinsic(&hop, &HashMap::new())
+                .expect("Char to GCREF")
+                .expect("a GCREF value");
+            let ops = hop.llops.borrow();
+            let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
+            let expected: &[&str] = if literal {
+                &["cast_opaque_ptr"]
+            } else {
+                &["direct_call", "cast_opaque_ptr"]
+            };
+            assert_eq!(opnames, expected, "literal={literal}");
+            let cast = ops.ops.last().expect("cast_opaque_ptr");
+            let source = match &cast.args[0] {
+                Hlvalue::Variable(v) => v.concretetype(),
+                Hlvalue::Constant(c) => c.concretetype.clone(),
+            };
+            assert_eq!(source.as_ref(), Some(&*STRPTR), "literal={literal}");
+        }
     }
 
     #[test]
