@@ -2430,9 +2430,6 @@ fn build_gc() -> Box<MiniMarkGC> {
     // interpreter without the module hooks keeps the same ids for its own.
     let module_hooks = pyre_interpreter::importing::optional_module_hooks();
     let module_gc_types = pyre_interpreter::module_gc_types();
-    let module_immortal_w_class_only_descriptors = module_hooks
-        .map(|hooks| (hooks.immortal_w_class_only_descriptors)())
-        .unwrap_or_default();
     let register_module_gc_types =
         |gc: &mut MiniMarkGC, pytype_to_tid: &mut HashMap<usize, u32>| {
             for ty in &module_gc_types {
@@ -4422,18 +4419,6 @@ fn build_gc() -> Box<MiniMarkGC> {
     // last so every automatic type id assigned above stays put.
     for descriptor in pyre_interpreter::all_w_class_only_descriptors() {
         register_pyre_class(&mut gc, &mut pytype_to_tid, descriptor);
-    }
-    // Their immortal counterparts take no type id — the collector never walks
-    // an `allocate`d object — so only the immortal-root walker's offset
-    // registry learns the edge.
-    for descriptor in pyre_interpreter::all_immortal_w_class_only_descriptors()
-        .into_iter()
-        .chain(module_immortal_w_class_only_descriptors)
-    {
-        pyre_object::gc_hook::register_pyre_class_offsets(
-            descriptor.pytype_ptr as usize,
-            descriptor.ptr_offsets,
-        );
     }
     // `__pypy__.Bufferable`: an `allocate_stable` type with no inline object
     // payload, so the header `w_class` is the only edge its marker forwards.

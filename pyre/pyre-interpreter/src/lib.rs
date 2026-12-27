@@ -1397,18 +1397,6 @@ pub fn all_w_class_only_descriptors() -> Vec<&'static pyre_object::lltype::PyreC
     ]
 }
 
-/// The same edge for `#[pyre_class]` types allocated through the immortal
-/// `allocate`: the collector never walks them, so their `w_class` is reached
-/// by the interpreter's immortal-root walker instead of a type id, and they
-/// take no place in the type-id censuses.  Each is behind a target/feature
-/// gate this crate spells exactly.
-pub fn all_immortal_w_class_only_descriptors()
--> Vec<&'static pyre_object::lltype::PyreClassDescriptor> {
-    // `select.poll` / `kevent` live on the optional-module
-    // crate; `pyre_module::all_immortal_w_class_only_descriptors` lists them.
-    vec![]
-}
-
 /// Interpreter-owned PyType aliases in the shared GC inheritance census.
 /// `pyre-object::pyobject::all_subclass_range_aliases` supplies the object
 /// layer; `init_typeobjects` passes both slices to the common numbering

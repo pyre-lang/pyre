@@ -3517,58 +3517,12 @@ fn socket_set_attr(mut obj: pyre_object::PyObjectRef, key: &str, mut v: pyre_obj
 /// A 3.15.0 run reports each of these, `settimeout(1e-10)` reading back
 /// `1e-09` and `-1e300` raising OverflowError.  No JIT hint covers either
 /// wrapper.
-#[pyre_macros::gc_roots]
 fn socket_timeout_w(w_timeout: pyre_object::PyObjectRef) -> Result<f64, pyre_interpreter::PyError> {
-    const SEC_TO_NS: i64 = 1_000_000_000;
-    let pytime_overflow =
-        || pyre_interpreter::PyError::overflow_error("timestamp out of range for C PyTime_t");
+    use pyre_interpreter::module::time::timeutils;
     if unsafe { pyre_object::is_none(w_timeout) } {
         return Ok(-1.0);
     }
-    // `pytime_from_object`: `PyIndex_Check(obj)` → `PyLong_AsLongLong`.
-    let index_sec = |w_int: pyre_object::PyObjectRef| -> Option<Option<i64>> {
-        unsafe {
-            if pyre_object::pyobject::is_bool(w_int) {
-                Some(Some(pyre_object::boolobject::w_bool_get_value(w_int) as i64))
-            } else if pyre_object::pyobject::is_int(w_int) {
-                Some(Some(pyre_object::intobject::w_int_get_value(w_int)))
-            } else if pyre_object::pyobject::is_long(w_int) {
-                Some(num_traits::ToPrimitive::to_i64(
-                    pyre_object::longobject::w_long_get_value(w_int),
-                ))
-            } else {
-                None
-            }
-        }
-    };
-    let ns_from_sec = |sec: Option<i64>| {
-        sec.and_then(|sec| sec.checked_mul(SEC_TO_NS))
-            .ok_or_else(pytime_overflow)
-    };
-    let ns: i64 = if let Some(sec) = index_sec(w_timeout) {
-        ns_from_sec(sec)?
-    } else if unsafe { pyre_interpreter::baseobjspace::lookup(w_timeout, "__index__") }
-        .is_some()
-    {
-        // `space.index` returns an `int`; `w_timeout` is not read again.
-        let w_index = pyre_interpreter::baseobjspace::space_index(w_timeout)?;
-        ns_from_sec(index_sec(w_index).unwrap_or(None))?
-    } else {
-        let d = pyre_interpreter::baseobjspace::float_w(w_timeout)?;
-        if d.is_nan() {
-            return Err(pyre_interpreter::PyError::value_error(
-                "Invalid value NaN (not a number)",
-            ));
-        }
-        // `pytime_from_double` with `_PyTime_ROUND_TIMEOUT` (round away
-        // from zero), then the `[PyTime_MIN, -PyTime_MIN)` range check.
-        let d = d * SEC_TO_NS as f64;
-        let d = if d >= 0.0 { d.ceil() } else { d.floor() };
-        if !((i64::MIN as f64) <= d && d < -(i64::MIN as f64)) {
-            return Err(pytime_overflow());
-        }
-        d as i64
-    };
+    let ns = timeutils::timestamp_w(w_timeout, timeutils::Round::Timeout)?;
     if ns < 0 {
         return Err(pyre_interpreter::PyError::value_error(
             "Timeout value out of range",
@@ -3578,7 +3532,11 @@ fn socket_timeout_w(w_timeout: pyre_object::PyObjectRef) -> Result<f64, pyre_int
     {
         // `_PyTime_AsMilliseconds(timeout, _PyTime_ROUND_TIMEOUT) > INT_MAX`;
         // the `_PyTime_AsTimeval` bound is wider than this one.
-        let ms = ns / 1_000_000 + i64::from(ns % 1_000_000 != 0);
+        let ms = timeutils::timestamp_divide(
+            ns,
+            timeutils::MS_TO_NS,
+            timeutils::Round::Timeout,
+        );
         if ms > i64::from(i32::MAX) {
             return Err(pyre_interpreter::PyError::overflow_error(
                 "timeout doesn't fit into C timeval",
@@ -3586,8 +3544,8 @@ fn socket_timeout_w(w_timeout: pyre_object::PyObjectRef) -> Result<f64, pyre_int
         }
     }
     // `_PyTime_AsSecondsDouble`.
-    Ok(if ns % SEC_TO_NS == 0 {
-        (ns / SEC_TO_NS) as f64
+    Ok(if ns % timeutils::SECS_TO_NS == 0 {
+        (ns / timeutils::SECS_TO_NS) as f64
     } else {
         ns as f64 / 1e9
     })

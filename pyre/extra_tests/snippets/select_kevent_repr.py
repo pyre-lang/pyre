@@ -4,16 +4,18 @@
 # `__repr__`, so pypy3 prints the default `<select.kevent object at 0x...>`.
 # CPython-suite gap: nothing in test_kqueue reprs a kevent, passes an integer
 # wider than a C int, gives `control` two bad arguments at once, interrupts it
-# after a slow changelist, drops a kqueue without closing it, or gives the type
-# a `__del__`.
+# after a slow changelist, drops a kqueue without closing it, gives the type a
+# `__del__`, or measures the memory of dropped kevent and poll objects.
 # parity-tests reason: pyre's `select.kevent` had no `__repr__` at all, so the
 # six fields a caller sets were invisible in any log line or test failure that
 # printed the object.
 
 import gc
 import os
+import resource
 import select
 import signal
+import sys
 import time
 
 default = select.kevent(0)
@@ -198,5 +200,34 @@ class CollectingTimeout:
 
 
 assert select.kqueue().control([], 1, CollectingTimeout()) == []
+r, w = os.pipe()
+os.write(w, b"x")
+
+
+# The same for the map of a `poll` object.
+def ready(timeout):
+    poll = select.poll()
+    poll.register(r, select.POLLIN)
+    return poll.poll(timeout)
+
+
+assert ready(CollectingTimeout()) == [(r, select.POLLIN)]
+
+
+# The descriptors registered with a dropped `poll` object are freed with it.
+# The first rounds grow the heap to its working size.
+def drop_registered_polls(count):
+    for _ in range(count):
+        poll = select.poll()
+        for fd in range(64):
+            poll.register(fd)
+    gc.collect()
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+
+maxrss_unit = 1 if sys.platform == "darwin" else 1024
+before = drop_registered_polls(5_000)
+grown = (drop_registered_polls(20_000) - before) * maxrss_unit
+assert grown < 8 << 20, grown
 
 print("OK")

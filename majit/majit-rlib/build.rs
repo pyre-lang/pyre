@@ -53,6 +53,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rtime_have_gettimeofday)");
     println!("cargo:rustc-check-cfg=cfg(rtime_gettimeofday_no_tz)");
     println!("cargo:rustc-check-cfg=cfg(rtime_have_ftime)");
+    println!("cargo:rustc-check-cfg=cfg(rtime_have_clock_nanosleep)");
+    println!("cargo:rustc-check-cfg=cfg(rpoll_have_ppoll)");
     println!("cargo:rustc-check-cfg=cfg(rposix_have_utimes)");
     println!("cargo:rustc-check-cfg=cfg(rposix_have_d_type)");
     println!("cargo:rustc-check-cfg=cfg(rposix_getpgrp_have_arg)");
@@ -92,9 +94,11 @@ fn main() {
     } else {
         RposixHaves::default()
     };
-    if std::env::var("CARGO_CFG_UNIX").is_ok() {
-        write_rtime_cconfig();
-    }
+    let have_clock_nanosleep = std::env::var("CARGO_CFG_UNIX").is_ok() && write_rtime_cconfig();
+    println!(
+        "cargo::metadata=HAVE_CLOCK_NANOSLEEP={}",
+        have_clock_nanosleep as u8
+    );
     let rsocket_haves = if target_is_unix_or_windows() {
         write_rsocket_cconfig()
     } else {
@@ -120,6 +124,7 @@ fn main() {
         haves.memfd_create as u8
     );
     println!("cargo::metadata=HAVE_UNSHARE={}", haves.unshare as u8);
+    println!("cargo::metadata=HAVE_PPOLL={}", rsocket_haves.ppoll as u8);
     println!(
         "cargo::metadata=HAVE_SOCKADDR_QRTR={}",
         rsocket_haves.sockaddr_qrtr as u8
@@ -1448,7 +1453,7 @@ const RTIME_CONSTANT_NAMES: &[&str] = &[
 
 /// `rtime.py` `CConfig` / `configure(CConfig)`, then `CConfigForFTime` when
 /// `HAVE_FTIME` and `CConfigForClockGetTime` when `HAS_CLOCK_GETTIME_RUNTIME`.
-fn write_rtime_cconfig() {
+fn write_rtime_cconfig() -> bool {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_vendor = std::env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
     let mut includes = vec![
@@ -1582,6 +1587,13 @@ fn write_rtime_cconfig() {
     if gettimeofday_no_tz {
         println!("cargo:rustc-cfg=rtime_gettimeofday_no_tz");
     }
+    let have_clock_nanosleep = match cconfig_lookup(&results, "HAVE_CLOCK_NANOSLEEP") {
+        ConfigValue::Bool(v) => *v,
+        other => panic!("HAVE_CLOCK_NANOSLEEP: {other:?}"),
+    };
+    if have_clock_nanosleep {
+        println!("cargo:rustc-cfg=rtime_have_clock_nanosleep");
+    }
     if have_ftime {
         println!("cargo:rustc-cfg=rtime_have_ftime");
         let libraries = rtime_libraries(&target_os);
@@ -1671,6 +1683,7 @@ fn write_rtime_cconfig() {
     let path = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"))
         .join("rtime_cconfig.rs");
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    have_clock_nanosleep
 }
 
 /// `rtime.py` `libraries` for `CConfigForFTime` / `CConfigForClockGetTime`.
@@ -2377,6 +2390,7 @@ fn rsocket_intmask(name: &str, value: i128) -> i64 {
 /// The `rsocket` probe results `main` re-publishes as cfgs and `cargo::metadata`.
 #[derive(Default)]
 struct RsocketHaves {
+    ppoll: bool,
     sockaddr_qrtr: bool,
     sockaddr_alg: bool,
 }
@@ -2455,7 +2469,7 @@ fn write_rsocket_cconfig() -> RsocketHaves {
     let cconfig = CConfig {
         compilation_info: rsocket_eci(),
         entries,
-        single_entries: vec![],
+        single_entries: vec![("HAVE_PPOLL".into(), CConfigSingleEntry::Has("ppoll".into()))],
     };
     let results = configure(&cconfig, false).unwrap_or_else(|err| panic!("{err}"));
 
@@ -2517,7 +2531,16 @@ fn write_rsocket_cconfig() -> RsocketHaves {
     let path = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"))
         .join("rsocket_cconfig.rs");
     std::fs::write(&path, text).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    // `pyconfig.h` `HAVE_PPOLL`, which `select.poll` reads.
+    let have_ppoll = match cconfig_lookup(&results, "HAVE_PPOLL") {
+        ConfigValue::Bool(v) => *v,
+        other => panic!("HAVE_PPOLL: {other:?}"),
+    };
+    if have_ppoll {
+        println!("cargo:rustc-cfg=rpoll_have_ppoll");
+    }
     RsocketHaves {
+        ppoll: have_ppoll,
         sockaddr_qrtr: have_sockaddr_qrtr,
         sockaddr_alg: have_sockaddr_alg,
     }

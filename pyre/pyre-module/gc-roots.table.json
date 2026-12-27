@@ -2300,21 +2300,6 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
-      "func": "pyre_module::module::_socket::interp_socket::socket_timeout_w",
-      "func_key": "pyre_module::module::_socket::interp_socket::socket_timeout_w",
-      "fn_ident": "socket_timeout_w",
-      "impl_self": null,
-      "segment": "lookup",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "w_timeout"
-      ],
-      "line": 3550,
-      "col": 23
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_socket/interp_socket.rs",
       "func": "pyre_module::module::_socket::interp_socket::socket_descr_new",
       "func_key": "pyre_module::module::_socket::interp_socket::socket_descr_new",
       "fn_ident": "socket_descr_new",

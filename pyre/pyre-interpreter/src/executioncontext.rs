@@ -4286,11 +4286,20 @@ impl UserDelAction {
             let _ = pyre_object::gc_roots::pin_root(w_del);
             let del_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             let del = || pyre_object::gc_roots::shadow_stack_get(del_slot);
-            // pyre's combined helper cannot distinguish get-vs-call errors;
-            // report through the call arm of `_call_finalizer`.
-            if let Err(error) = unsafe {
-                crate::baseobjspace::get_and_call_function(del(), current(), w_type(), &[])
-            } {
+            // [3.15-spec] an error of `__get__` is dropped ↔ PyPy
+            // `_call_finalizer` reports it as "method __del__ of" — the
+            // unraisable hook is not called; evidence: v3.15.0
+            // `Objects/typeobject.c` `slot_tp_finalize` calls nothing when
+            // `lookup_maybe_method` fails, and puts the exception saved on
+            // entry back over the error.
+            let w_impl = match unsafe { crate::baseobjspace::get(del(), current(), w_type()) } {
+                Ok(Some(w_impl)) => Some(w_impl),
+                Ok(None) => Some(del()),
+                Err(_) => None,
+            };
+            if let Some(w_impl) = w_impl
+                && let Err(error) = crate::call::call_function_impl_result(w_impl, &[])
+            {
                 let mut error = error;
                 let err_slot = error.pin(&_roots);
                 // PyPy `_call_finalizer` passes an empty `where` and

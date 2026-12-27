@@ -101,6 +101,15 @@ mod posix {
         save_err = RFFI_SAVE_ERRNO
     );
 
+    #[cfg(rpoll_have_ppoll)]
+    crate::rffi::llexternal!(
+        pub ppoll = "ppoll",
+        [*mut libc::pollfd, libc::nfds_t, *const libc::timespec, *const libc::sigset_t],
+        INT,
+        compilation_info = ECI,
+        save_err = RFFI_SAVE_ERRNO
+    );
+
     // `external_c` `FD_CLR` / `FD_ISSET` / `FD_SET` / `FD_ZERO` is `macro=True`
     // (`rffi.py generate_macro_wrapper`).
     crate::rffi::llexternal!(

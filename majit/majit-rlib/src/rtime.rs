@@ -265,6 +265,17 @@ crate::rffi::llexternal!(
     save_err = RFFI_SAVE_ERRNO
 );
 
+// `interp_time.clock_nanosleep` / `py_clock_nanosleep`, which returns the error
+// number. `releasegil=False` for the reason given at `c_nanosleep`.
+#[cfg(rtime_have_clock_nanosleep)]
+crate::rffi::llexternal!(
+    pub c_clock_nanosleep = "clock_nanosleep",
+    [libc::clockid_t, INT, *mut TIMESPEC, *mut TIMESPEC],
+    INT,
+    compilation_info = CLOCK_ECI,
+    releasegil = false
+);
+
 /// `rtime.decode_timeval`.
 pub fn decode_timeval(t: &TIMEVAL) -> f64 {
     t.c_tv_sec as f64 + t.c_tv_usec as f64 * 0.000001

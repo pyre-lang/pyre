@@ -3,6 +3,7 @@
 //! `moduledef.py` publishes only `Profiler`; the stats entry objects are
 //! returned by `Profiler.getstats()` but are not bound in the module namespace.
 
+use pyre_interpreter::module::time::timeutils;
 use pyre_object::gc_hook::GCREF;
 use pyre_object::identitydict::{IdentityDictStrategy, IdentityKey};
 use pyre_object::*;
@@ -196,11 +197,18 @@ fn profiler_as_object(p: *mut W_Profiler) -> PyObjectRef {
     p as PyObjectRef
 }
 
+/// The seconds one unit of an external timer stands for.
+///
+/// [3.15-spec] with `timeunit=0` the timer's results are seconds, kept as
+/// nanoseconds ↔ PyPy `timer_factor_for_external_timer` divides by the largest
+/// word; evidence: v3.15.0 `Modules/_lsprof.c`
+/// `_lsprof_Profiler_getstats_impl` sets `collect.factor` to one nanosecond,
+/// or to `externalTimerUnit` when that is not zero.
 fn timer_factor_for_external_timer(time_unit: f64) -> f64 {
-    if time_unit > 0.0 {
-        time_unit
+    if time_unit == 0.0 {
+        1.0 / timeutils::SECS_TO_NS as f64
     } else {
-        1.0 / i64::MAX as f64
+        time_unit
     }
 }
 
@@ -817,12 +825,36 @@ fn ll_timer(w_self: PyObjectRef) -> i64 {
 }
 
 /// `W_Profiler.ll_timer` callable arm: `space.call_function` + `int_w`.
+///
+/// [3.15-spec] `int_w` applies only with a positive `timeunit`; otherwise the
+/// result is a number of seconds, so `Profile(time.perf_counter)` works ↔ PyPy
+/// `W_Profiler.ll_timer` takes an integer always; evidence: v3.15.0
+/// `Modules/_lsprof.c` `CallExternalTimer` calls `_PyTime_FromSecondsObject`
+/// with `_PyTime_ROUND_FLOOR` there.
 #[majit_macros::dont_look_inside]
 fn ll_timer_from_callable(w_self: PyObjectRef) -> i64 {
     let mut w_callable = unsafe { profiler(w_self).w_callable };
+    let time_unit = unsafe { profiler(w_self).time_unit };
     match pyre_object::with_roots!(w_callable => {
         pyre_interpreter::call::call_function_impl_result(w_callable, &[])
-            .and_then(pyre_interpreter::baseobjspace::int_w)
+            .and_then(|w_result| {
+                if time_unit > 0.0 {
+                    // `PyLong_AsInt64`.
+                    pyre_interpreter::baseobjspace::space_index(w_result)
+                        .and_then(pyre_interpreter::baseobjspace::int_w)
+                        .map_err(|err| {
+                            if err.kind == pyre_interpreter::PyErrorKind::OverflowError {
+                                pyre_interpreter::PyError::overflow_error(
+                                    "Python int too large to convert to C int64_t",
+                                )
+                            } else {
+                                err
+                            }
+                        })
+                } else {
+                    timeutils::timestamp_w(w_result, timeutils::Round::Floor)
+                }
+            })
     }) {
         Ok(value) => value,
         Err(err) => {
