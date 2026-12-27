@@ -956,7 +956,7 @@ pub fn emit_instance_inline(
 /// iteration escapes nowhere and the optimizer removes it, its storage block,
 /// and the value box along with it.
 ///
-/// The old block is left to the collector.  `grow_instance_items_block` frees
+/// The old block is left to the collector.  `_set_mapdict_increase_storage1` frees
 /// the block it replaces, but that free is a no-op for a GC-owned block, which
 /// `store_attr_add_fast_path` requires.
 ///

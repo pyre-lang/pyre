@@ -59306,60 +59306,88 @@ mod tests {
         );
     }
 
-    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a mutable
-    /// Ref load is `getfield_gc_r`, not `getfield_raw_r`.
+    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a Ref load
+    /// from a GC aggregate is `getfield_gc_r`, not `getfield_raw_r`. A tuple
+    /// item is immutable (`rtuple.py TUPLE_TYPE`), so its load is pure; an
+    /// enum variant's payload is mutable.
     #[test]
     fn rewrite_op_getfield_gc_tuple_ref_is_kept() {
-        use crate::call::CallControl;
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
 
-        let owner = "Tuple<*mut PyObject,i64>";
-        let mut cc = CallControl::new();
-        let mut graph = FunctionGraph::new("tuple_load");
-        let bb = graph.startblock;
-        let base =
-            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
-        graph.block_mut(bb).inputargs.push(base.clone());
-        let result = graph
-            .push_op_var(
-                bb,
-                OpKind::FieldRead {
-                    base,
-                    field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
-                    ty: ValueType::Ref(None),
-                    pure: false,
+        let variant = "cellread_fixture::CellRead::Object";
+        let variant_id = majit_ir::descr::StructId::from_canonical(variant);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (variant.to_string(), Some(variant_id)),
+            ]));
+        let word = crate::layout::target_word_size();
+        for (owner, expected_pure) in [("Tuple<*mut PyObject,i64>", true), (variant, false)] {
+            let mut cc = CallControl::new();
+            cc.set_struct_layout(
+                variant_id,
+                StructLayout {
+                    size: word,
+                    align: word,
+                    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                    repr_transparent: false,
+                    fields: vec![StructFieldLayout {
+                        name: "__pos_0".to_string(),
+                        offset: 0,
+                        size: word,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    }],
+                    host: None,
+                    ll_struct: std::cell::RefCell::new(None),
+                    ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
                 },
-                true,
-            )
-            .unwrap();
-        FunctionGraph::set_concretetype_of_inline(
-            &result,
-            crate::codewriter::type_state::ConcreteType::GcRef,
-        );
-        graph.set_return(bb, Some(result));
-        let transformed = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .transform(&graph);
-        assert!(
-            transformed.graph.blocks.iter().all(|block| {
-                block
-                    .operations
-                    .iter()
-                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
-            }),
-            "a GC tuple Ref load must not abort"
-        );
-        assert!(
-            transformed.graph.blocks.iter().any(|block| {
-                block.operations.iter().any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: false, .. }
-                            if field.name == "__pos_0"
-                    )
-                })
-            }),
-            "a GC tuple Ref load must stay a FieldRead"
-        );
+            );
+            let mut graph = FunctionGraph::new("gc_ref_load");
+            let bb = graph.startblock;
+            let base =
+                graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+            graph.block_mut(bb).inputargs.push(base.clone());
+            let result = graph
+                .push_op_var(
+                    bb,
+                    OpKind::FieldRead {
+                        base,
+                        field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                        ty: ValueType::Ref(None),
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            FunctionGraph::set_concretetype_of_inline(
+                &result,
+                crate::codewriter::type_state::ConcreteType::GcRef,
+            );
+            graph.set_return(bb, Some(result));
+            let transformed = Transformer::new(&GraphTransformConfig::default())
+                .with_callcontrol(&mut cc)
+                .transform(&graph);
+            let ops: Vec<_> = transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .map(|op| &op.kind)
+                .collect();
+            assert!(
+                !ops.iter().any(|kind| matches!(kind, OpKind::Abort { .. })),
+                "{owner}: a GC Ref load must not abort: {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|kind| matches!(
+                    kind,
+                    OpKind::FieldRead { field, ty: ValueType::Ref(_), pure, .. }
+                        if field.name == "__pos_0" && *pure == expected_pure
+                )),
+                "{owner}: expected a FieldRead with pure={expected_pure}: {ops:?}"
+            );
+        }
     }
 
     /// An enum variant that holds a Ref payload is a GC owner even when

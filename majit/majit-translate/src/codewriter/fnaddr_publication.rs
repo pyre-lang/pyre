@@ -779,15 +779,15 @@ fn intern_arg_spelling(ty: &TyShape) -> Option<String> {
         TyShape::Float { bits: 64 } => Some("f64".to_string()),
         TyShape::Float { bits: 32 } => Some("f32".to_string()),
         TyShape::RawPtr {
+            mutable,
             sized: true,
             pointee,
-            ..
-        }
-        | TyShape::Ref {
+        } => intern_ptr_spelling(if *mutable { "*mut " } else { "*const " }, pointee),
+        TyShape::Ref {
+            mutable,
             sized: true,
             pointee,
-            ..
-        } => intern_ptr_spelling(pointee),
+        } => intern_ptr_spelling(if *mutable { "&mut " } else { "&" }, pointee),
         TyShape::Tuple { elems } => intern_paren_tuple_spelling(elems),
         TyShape::Adt { path, args, .. } if path == OPTION_PATH && args.len() == 1 => {
             Some(format!("Option<{}>", intern_arg_spelling(&args[0])?))
@@ -822,12 +822,15 @@ fn intern_paren_tuple_spelling(elems: &[TyShape]) -> Option<String> {
     }
 }
 
-fn intern_ptr_spelling(pointee: &TyShape) -> Option<String> {
+/// `prefix` is the declared pointer spelling, the one
+/// `pointer_wrapper_spelling_prefixes` gives the same type in an interned
+/// class key.
+fn intern_ptr_spelling(prefix: &str, pointee: &TyShape) -> Option<String> {
     match pointee {
         TyShape::Adt { path, args, .. } if args.is_empty() => {
-            Some(format!("*mut {}", adt_leaf(path)))
+            Some(format!("{prefix}{}", adt_leaf(path)))
         }
-        other => Some(format!("*mut {}", intern_arg_spelling(other)?)),
+        other => Some(format!("{prefix}{}", intern_arg_spelling(other)?)),
     }
 }
 
@@ -3095,7 +3098,8 @@ fn relative_item_path(
     Ok(out)
 }
 
-fn is_unsized_spelling(ty: &str) -> bool {
+/// Whether a pointer to the type spelled `ty` has two words.
+pub fn is_unsized_spelling(ty: &str) -> bool {
     let t = ty.trim();
     if t == "str" || t.starts_with("dyn ") {
         return true;
@@ -5848,11 +5852,11 @@ mod tests {
             },
             false,
         ))
-        .expect("mixed (usize, *mut T) tuple is an interned Tuple instance");
+        .expect("mixed (usize, *const T) tuple is an interned Tuple instance");
         assert_eq!(
             plan.result,
             ResultConversion::RtypedInstance {
-                intern_owner: "Tuple<usize,*mut AbstractAttribute>".to_string(),
+                intern_owner: "Tuple<usize,*const AbstractAttribute>".to_string(),
                 shape: RtypedShape::Tuple {
                     elems: vec![ResultConversion::Word, ResultConversion::GcRef],
                 },

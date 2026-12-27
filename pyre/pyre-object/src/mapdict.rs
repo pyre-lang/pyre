@@ -228,17 +228,9 @@ pub unsafe fn terminator_force_allow_unboxing_qmut(terminator: *const Terminator
     unsafe { (*terminator).force_allow_unboxing_qmut() };
 }
 
-/// The unbox type of an `UnboxedPlainAttribute` (`UnboxedPlainAttribute.typ`,
-/// `space.IntObjectCls` / `space.FloatObjectCls`). pyre exposes no per-type
-/// impl-class object, so the int/float distinction is captured by this enum
-/// and resolved through `is_int`/`is_float`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum UnboxType {
-    /// `space.IntObjectCls`.
-    Int,
-    /// `space.FloatObjectCls`.
-    Float,
-}
+/// `UnboxedPlainAttribute.typ`: the address of `INT_TYPE` (`space.IntObjectCls`)
+/// or of `FLOAT_TYPE` (`space.FloatObjectCls`); null is None.
+pub type UnboxType = *const crate::pyobject::PyType;
 
 /// mapdict.py `PlainAttribute(AbstractAttribute)` — one stored attribute.
 ///
@@ -567,9 +559,9 @@ pub struct CachedAttributeHolder {
     pub mutate_attr: std::sync::atomic::AtomicPtr<QuasiImmut>,
     pub mutate_attr_lock: std::sync::atomic::AtomicPtr<QuasiImmutLock>,
     /// mapdict.py:669 `_immutable_fields_` declares `typ?`; mapdict.py:676
-    /// `typ` is the unbox type (`None` means boxed). [`Self::set_typ`]
+    /// `typ` is the unbox type (null means boxed). [`Self::set_typ`]
     /// invalidates watchers before changing it.
-    pub typ: Cell<Option<UnboxType>>,
+    pub typ: Cell<UnboxType>,
     /// Hidden `mutate_typ` field (`quasiimmut.py get_mutate_field_name` of
     /// pyre `typ`; `mapdict.py CachedAttributeHolder._immutable_fields_ =
     /// ['attr?', 'typ?']`). The owner is a GC [`CachedAttributeHolder`].
@@ -650,7 +642,7 @@ impl CachedAttributeHolder {
 
     /// Change mapdict.py:676 `typ` using the ordering, fast path, and
     /// repeated-value guard documented on [`Terminator::set_allow_unboxing`].
-    pub fn set_typ(&self, t: Option<UnboxType>) {
+    pub fn set_typ(&self, t: UnboxType) {
         if self.typ.get() == t {
             return;
         }
@@ -1448,7 +1440,7 @@ mod first_field_inheritance_tests {
                 mutate_ever_mutated_lock: null_mutate_lock(),
                 order: 0,
             },
-            typ: UnboxType::Int,
+            typ: &crate::pyobject::INT_TYPE as *const _,
             listindex: 0,
             firstunwrapped: true,
         }
@@ -1542,7 +1534,7 @@ mod first_field_inheritance_tests {
             attr: Cell::new(std::ptr::null()),
             mutate_attr: null_mutate_word(),
             mutate_attr_lock: null_mutate_lock(),
-            typ: Cell::new(None),
+            typ: Cell::new(std::ptr::null()),
             mutate_typ: null_mutate_word(),
             mutate_typ_lock: null_mutate_lock(),
         };

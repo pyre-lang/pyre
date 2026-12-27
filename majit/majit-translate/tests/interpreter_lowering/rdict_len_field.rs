@@ -463,7 +463,7 @@ fn object_keyed_empty_storage_jitcode_stores_a_single_callback_pair() {
 /// would be a `UnionError` on the helper's inputs.
 #[test]
 fn items_block_copy_passes_signed_addresses() {
-    assert_raw_memcopy_addresses("object_array::grow_instance_items_block", "intmask");
+    assert_raw_memcopy_addresses("object_array::try_grow_items_block", "intmask");
 }
 
 /// A `*const u8` that `<*const u8>::add` produced is a `Ptr`

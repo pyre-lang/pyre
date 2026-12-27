@@ -352,8 +352,7 @@ pub unsafe fn set_type_hasdict(w_type: PyObjectRef, v: bool) {
 pub unsafe fn user_setup(obj: PyObjectRef, w_subtype: PyObjectRef) {
     let term = unsafe { ensure_type_terminator(w_subtype) };
     // mapdict.py `_mapdict_init_empty` → `_set_mapdict_map`.
-    let mut inst = unsafe { mapdict_carrier(obj) };
-    inst._set_mapdict_map(term);
+    unsafe { _set_mapdict_map(obj, term) };
 }
 
 /// `_mapdict_init_empty` for a carrier whose `map` is still null
@@ -376,13 +375,12 @@ pub unsafe fn ensure_mapdict_initialized(obj: PyObjectRef) -> PyObjectRef {
     if obj.is_null() {
         return obj;
     }
-    let mut inst = unsafe { mapdict_carrier(obj) };
-    if !inst._get_mapdict_map().is_null() {
+    if !unsafe { _get_mapdict_map(obj) }.is_null() {
         return obj;
     }
     let w_type = instance_getclass(obj);
     let term = ensure_type_terminator(w_type);
-    inst._set_mapdict_map(term);
+    unsafe { _set_mapdict_map(obj, term) };
     obj
 }
 
@@ -449,7 +447,7 @@ pub unsafe fn instance_map_word(obj: PyObjectRef) -> MapRef {
     if !unsafe { has_mapdict_layout(obj) } {
         return std::ptr::null();
     }
-    unsafe { mapdict_carrier(obj)._get_mapdict_map() }
+    unsafe { _get_mapdict_map(obj) }
 }
 
 /// `mapdict.py` `BaseUserClassMapdict.getclass`:
@@ -536,7 +534,7 @@ pub unsafe fn stamp_mapdict_layout_header(mut obj: PyObjectRef) {
     if obj.is_null() {
         return;
     }
-    let map = unsafe { mapdict_carrier(obj)._get_mapdict_map() };
+    let map = unsafe { _get_mapdict_map(obj) };
     let current = unsafe { (*obj).w_class };
     let mut header = unsafe { pyre_object::layout_header_class((*obj).ob_type, current, map) };
     if std::ptr::eq(current, header) {
@@ -560,7 +558,7 @@ pub unsafe fn stamp_mapdict_layout_header(mut obj: PyObjectRef) {
 /// mapdict.py `BaseUserClassMapdict.setclass` — re-root `obj`'s map chain
 /// onto `w_cls`'s terminator and transplant the rebuilt storage+map. Called from
 /// `objectobject.py` `descr_set___class__`. The Python class after this is
-/// `new_obj.map.terminator.w_cls`. The header `w_class` word is restamped
+/// `new_obj`'s map terminator `w_cls`. The header `w_class` word is restamped
 /// to the `gettypefor(typeptr)` analog so it does not retain the previous
 /// class.
 ///
@@ -585,16 +583,18 @@ pub unsafe fn instance_setclass(obj: PyObjectRef, w_cls: PyObjectRef) {
     let w_cls = pyre_object::gc_roots::shadow_stack_get(base + 1);
     let new_term = unsafe { ensure_type_terminator(w_cls) };
     let obj = pyre_object::gc_roots::shadow_stack_get(base);
-    let mut inst = unsafe { mapdict_carrier(obj) };
-    let map = inst._get_mapdict_map();
-    let new_obj = match unsafe { node_set_terminator(map, &mut inst, new_term) } {
+    let map = unsafe { _get_mapdict_map(obj) };
+    let new_obj = match unsafe { node_set_terminator(map, obj, new_term) } {
         Ok(new_obj) => new_obj,
         Err(()) => return,
     };
-    let new_map = new_obj.map;
+    let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(new_obj);
     let obj = pyre_object::gc_roots::shadow_stack_get(base);
-    let mut inst = unsafe { mapdict_carrier(obj) };
-    inst._set_mapdict_storage_and_map(new_obj.storage, new_map);
+    let new_obj = pyre_object::gc_roots::shadow_stack_get(new_obj_slot);
+    unsafe {
+        _set_mapdict_storage_and_map(obj, _mapdict_storage(new_obj), _get_mapdict_map(new_obj))
+    };
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return;
     }
@@ -626,9 +626,8 @@ pub unsafe fn instance_node_setdictvalue(
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         let value = pyre_object::gc_roots::shadow_stack_get(base + 1);
         ensure_mapdict_initialized(obj);
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
-        node_write(map, &mut inst, name, DICT, value)
+        let map = unsafe { _get_mapdict_map(obj) };
+        node_write(map, obj, name, DICT, value)
     })
 }
 
@@ -676,8 +675,7 @@ pub unsafe fn mapdict_boxed_dict_attr(obj: PyObjectRef, name: &Wtf8) -> Option<P
     let mut obj = pyre_object::gc_roots::shadow_stack_get(base);
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
-        let inst = unsafe { mapdict_carrier(obj) };
-        let map = inst._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         if map.is_null() || unsafe { map_is_devolved(map) } {
             return None;
         }
@@ -688,7 +686,7 @@ pub unsafe fn mapdict_boxed_dict_attr(obj: PyObjectRef, name: &Wtf8) -> Option<P
         if unsafe { (*attr).is_unboxed_plain() } {
             return None;
         }
-        Some(unsafe { inst._mapdict_read_storage(plain.storageindex) })
+        Some(unsafe { _mapdict_read_storage(obj, plain.storageindex) })
     })
 }
 
@@ -722,7 +720,7 @@ pub unsafe fn instance_node_getdictvalue_checked(
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let map = mapdict_carrier(obj)._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         // mapdict.py getdictvalue → read → _direct_read (592-598): the read
         // and its lazy migrate-to-boxed tail, off one resolved node.
         match unsafe { node_read_converting(map, obj, name, DICT) } {
@@ -754,15 +752,16 @@ pub unsafe fn instance_node_deldictvalue(obj: PyObjectRef, name: &Wtf8) -> bool 
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
-        match node_delete(map, &mut inst, name, DICT) {
+        let map = unsafe { _get_mapdict_map(obj) };
+        match node_delete(map, obj, name, DICT) {
             Ok(None) => false,
             Ok(Some(new_obj)) => {
                 // Reload after `PlainAttribute.delete` (`collectanalyzer`).
+                let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(new_obj);
                 let obj = pyre_object::gc_roots::shadow_stack_get(base);
-                let mut inst = mapdict_carrier(obj);
-                inst._set_mapdict_storage_and_map(new_obj.storage, new_obj.map);
+                let new_obj = pyre_object::gc_roots::shadow_stack_get(new_obj_slot);
+                unsafe { _set_mapdict_storage_and_map(obj, _mapdict_storage(new_obj), _get_mapdict_map(new_obj)) };
                 !pyre_object::gc_hook::gc_alloc_failed_pending()
             }
             Err(()) => false,
@@ -790,9 +789,8 @@ pub unsafe fn instance_get_dict_slot(obj: PyObjectRef) -> Option<PyObjectRef> {
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
-        node_read(map, &inst, Wtf8::new("dict"), SPECIAL).filter(|w_dict| !w_dict.is_null())
+        let map = unsafe { _get_mapdict_map(obj) };
+        node_read(map, obj, Wtf8::new("dict"), SPECIAL).filter(|w_dict| !w_dict.is_null())
     })
 }
 
@@ -816,9 +814,8 @@ pub unsafe fn instance_set_dict_slot(obj: PyObjectRef, w_dict: PyObjectRef) -> b
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         let w_dict = pyre_object::gc_roots::shadow_stack_get(base + 1);
         ensure_mapdict_initialized(obj);
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
-        node_write(map, &mut inst, Wtf8::new("dict"), SPECIAL, w_dict)
+        let map = unsafe { _get_mapdict_map(obj) };
+        node_write(map, obj, Wtf8::new("dict"), SPECIAL, w_dict)
     })
 }
 
@@ -835,12 +832,11 @@ pub unsafe fn instance_get_weakref_slot(obj: PyObjectRef) -> Option<PyObjectRef>
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         // A cleared lifeline (mapdict.py delweakref writes `None` = null into the retained
         // node) reads back as a null slot; report it as absent rather than
         // `Some(null)`.
-        node_read(map, &inst, Wtf8::new("weakref"), SPECIAL).filter(|w| !w.is_null())
+        node_read(map, obj, Wtf8::new("weakref"), SPECIAL).filter(|w| !w.is_null())
     })
 }
 
@@ -858,9 +854,8 @@ pub unsafe fn instance_set_weakref_slot(obj: PyObjectRef, lifeline: PyObjectRef)
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         let lifeline = pyre_object::gc_roots::shadow_stack_get(base + 1);
         ensure_mapdict_initialized(obj);
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
-        node_write(map, &mut inst, Wtf8::new("weakref"), SPECIAL, lifeline)
+        let map = unsafe { _get_mapdict_map(obj) };
+        node_write(map, obj, Wtf8::new("weakref"), SPECIAL, lifeline)
     })
 }
 
@@ -877,11 +872,10 @@ pub unsafe fn instance_del_weakref_slot(obj: PyObjectRef) {
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         let _ = node_write(
             map,
-            &mut inst,
+            obj,
             Wtf8::new("weakref"),
             SPECIAL,
             pyre_object::PY_NULL,
@@ -918,7 +912,7 @@ pub unsafe fn getslotvalue(obj: PyObjectRef, slotindex: u32) -> Option<PyObjectR
     let mut obj = pyre_object::gc_roots::shadow_stack_get(base);
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = ensure_mapdict_initialized(pyre_object::gc_roots::shadow_stack_get(base));
-        let map = mapdict_carrier(obj)._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         let attrkind = SLOTS_STARTING_FROM + slotindex as u16;
         // read → _direct_read (mapdict.py) lazily migrates an unboxed
         // attribute to boxed storage, as in `instance_node_getdictvalue`; both come
@@ -930,14 +924,10 @@ pub unsafe fn getslotvalue(obj: PyObjectRef, slotindex: u32) -> Option<PyObjectR
 /// mapdict.py `MapdictSlotsSupport.setslotvalue` —
 /// `map.write(self, "slot", SLOTS_STARTING_FROM + slotindex, w_value)`.
 ///
-/// `dont_look_inside` — same residual-call rationale as
-/// [`instance_node_setdictvalue`].
-///
 /// # Safety
 /// `obj` must be a live object reference. A non-`W_ObjectObject`
 /// receiver hits the `W_Root.setslotvalue` default — NotImplementedError
 /// (baseobjspace.py) — as a panic.
-#[majit_macros::dont_look_inside]
 pub unsafe fn setslotvalue(obj: PyObjectRef, slotindex: u32, w_value: PyObjectRef) {
     assert!(
         unsafe { has_mapdict_layout(obj) },
@@ -955,10 +945,9 @@ pub unsafe fn setslotvalue(obj: PyObjectRef, slotindex: u32, w_value: PyObjectRe
             pyre_object::gc_roots::shadow_stack_get(base),
             pyre_object::gc_roots::shadow_stack_get(base + 1),
         );
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         let attrkind = SLOTS_STARTING_FROM + slotindex as u16;
-        let flag = node_write(map, &mut inst, Wtf8::new("slot"), attrkind, w_value);
+        let flag = node_write(map, obj, Wtf8::new("slot"), attrkind, w_value);
         debug_assert!(flag, "node_write returned false for a slot attribute");
     })
 }
@@ -991,15 +980,16 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
     let mut obj = pyre_object::gc_roots::shadow_stack_get(base);
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = ensure_mapdict_initialized(pyre_object::gc_roots::shadow_stack_get(base));
-        let mut inst = mapdict_carrier(obj);
-        let map = inst._get_mapdict_map();
+        let map = unsafe { _get_mapdict_map(obj) };
         let attrkind = SLOTS_STARTING_FROM + slotindex as u16;
-        match node_delete(map, &mut inst, Wtf8::new("slot"), attrkind) {
+        match node_delete(map, obj, Wtf8::new("slot"), attrkind) {
             Ok(None) => false,
             Ok(Some(new_obj)) => {
+                let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(new_obj);
                 let obj = pyre_object::gc_roots::shadow_stack_get(base);
-                let mut inst = mapdict_carrier(obj);
-                inst._set_mapdict_storage_and_map(new_obj.storage, new_obj.map);
+                let new_obj = pyre_object::gc_roots::shadow_stack_get(new_obj_slot);
+                unsafe { _set_mapdict_storage_and_map(obj, _mapdict_storage(new_obj), _get_mapdict_map(new_obj)) };
                 !pyre_object::gc_hook::gc_alloc_failed_pending()
             }
             Err(()) => false,
@@ -1251,7 +1241,7 @@ pub unsafe fn mapdict_strategy_repr(obj: PyObjectRef) -> Option<rustpython_wtf8:
     // instance, so an object carrying the mixin never holds a null map and
     // `strategy()` always has one to describe.
     let obj = unsafe { ensure_mapdict_initialized(obj) };
-    let map = unsafe { mapdict_carrier(obj) }._get_mapdict_map();
+    let map = unsafe { _get_mapdict_map(obj) };
     if map.is_null() {
         None
     } else {
@@ -1604,8 +1594,7 @@ pub(crate) unsafe fn mapdict_map_or_null(w_obj: PyObjectRef) -> MapRef {
         return std::ptr::null();
     }
     let w_obj = unsafe { ensure_mapdict_initialized(w_obj) };
-    let inst = unsafe { mapdict_carrier(w_obj) };
-    inst._get_mapdict_map()
+    unsafe { _get_mapdict_map(w_obj) }
 }
 
 /// mapdict.py `PlainAttribute._direct_read` and mapdict.py
@@ -1644,8 +1633,7 @@ unsafe fn direct_read(attr: MapRef, obj: PyObjectRef) -> PyObjectRef {
     // by nothing else — publish it and take it back from the slot.
     let value_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_res);
-    let mut inst = unsafe { mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(base + 1)) };
-    unsafe { convert_to_boxed(&mut inst) };
+    unsafe { convert_to_boxed(pyre_object::gc_roots::shadow_stack_get(base + 1)) };
     pyre_object::gc_roots::shadow_stack_get(value_slot)
 }
 
@@ -1880,15 +1868,11 @@ pub unsafe fn load_attr_caching(
                     && live_method.is_null()
                     && !live_attr.is_null()
                 {
+                    let w_inst = pyre_object::gc_roots::shadow_stack_get(base + 1);
                     // `PlainAttribute._direct_read` may `_convert_to_boxed` through
                     // `PlainAttribute.copy` / `_copy_attr`; fetch that allocation
                     // exception rather than returning the value as success.
-                    let w = unsafe {
-                        direct_read(
-                            live_attr,
-                            pyre_object::gc_roots::shadow_stack_get(base + 1),
-                        )
-                    };
+                    let w = unsafe { direct_read(live_attr, w_inst) };
                     if let Err(err) = memory_error_if_pending() {
                         return Err(err);
                     }
@@ -1990,14 +1974,10 @@ unsafe fn load_attr_slowpath(
                                     attr_slot,
                                     attr as PyObjectRef,
                                 );
+                                let w_inst = pyre_object::gc_roots::shadow_stack_get(base + 1);
                                 // `PlainAttribute._direct_read` may `_convert_to_boxed`
                                 // through `PlainAttribute.copy` / `_copy_attr`.
-                                let w = unsafe {
-                                    direct_read(
-                                        attr,
-                                        pyre_object::gc_roots::shadow_stack_get(base + 1),
-                                    )
-                                };
+                                let w = unsafe { direct_read(attr, w_inst) };
                                 pyre_object::gc_roots::shadow_stack_set(value_slot, w);
                                 true
                             } else {
@@ -2603,7 +2583,7 @@ pub unsafe fn instance_dict_attr_fast_path(
     if carrier.is_null() {
         return None;
     }
-    let map = unsafe { mapdict_carrier(carrier) }._get_mapdict_map();
+    let map = unsafe { _get_mapdict_map(carrier) };
     if map.is_null() || unsafe { map_is_devolved(map) } {
         return None;
     }
@@ -3308,15 +3288,15 @@ pub struct StoreAttrAdd {
     /// `new_map.storageindex`, which is also `map.storage_needed()`: the
     /// transition appends exactly one slot, and the value lands in it.
     pub storageindex: usize,
-    /// `Some` for a fresh-slot unboxed transition: the new slot holds a
-    /// one-element longlong list. Only `Int` today; a float pick stays on
+    /// Non-null for a fresh-slot unboxed transition: the new slot holds a
+    /// one-element longlong list. Only `INT_TYPE` today; a float pick stays on
     /// the residual.
-    pub unbox_type: Option<UnboxType>,
+    pub unbox_type: UnboxType,
     /// The value returned by `pick_unbox_type`. This is distinct from
-    /// `unbox_type`, which is `None` when a cached boxed transition serves an
-    /// unboxable value. `picked_unbox.is_some()` means the pick read the
+    /// `unbox_type`, which is null when a cached boxed transition serves an
+    /// unboxable value. A non-null `picked_unbox` means the pick read the
     /// terminator's `allow_unboxing` flag as true.
-    pub picked_unbox: Option<UnboxType>,
+    pub picked_unbox: UnboxType,
     _roots: pyre_object::gc_roots::RootScope,
 }
 
@@ -3352,8 +3332,8 @@ impl StoreAttrAdd {
 /// terminator that routes the write elsewhere, the `_reorder_and_add` case
 /// (mapdict.py), the `LIMIT_MAP_ATTRIBUTES` devolve, and a storage
 /// block the collector does not own (whose replacement the interpreter would
-/// have to free).  A fresh-slot unboxed int add resolves with `unbox_type =
-/// Some(Int)` and grows storage by one exactly like the boxed add.
+/// have to free).  A fresh-slot unboxed int add resolves with `unbox_type`
+/// pointing at `INT_TYPE` and grows storage by one exactly like the boxed add.
 ///
 /// Resolving interns the transition through `_find_branch_to_move_into`, which
 /// `add_attr` would do anyway on this very store; it is idempotent and the
@@ -3421,7 +3401,7 @@ pub unsafe fn store_attr_add_fast_path(
     // The int unboxed shape is emittable — the trace builds the same int
     // GcArray `erase_unboxed` allocates; a float pick stays on the residual.
     let unbox = unsafe { pick_unbox_type(map, w_value) };
-    if unbox == Some(UnboxType::Float) {
+    if std::ptr::eq(unbox, &pyre_object::pyobject::FLOAT_TYPE) {
         return None;
     }
     // The emitted transition copies the live slots into the wider block with
@@ -3478,12 +3458,12 @@ pub unsafe fn store_attr_add_fast_path(
         if !u.firstunwrapped || u.listindex != 0 {
             return None;
         }
-        debug_assert_eq!(Some(u.typ), unbox);
-        Some(u.typ)
+        debug_assert_eq!(u.typ, unbox);
+        u.typ
     } else {
         // A cached boxed transition serves an unboxable value too; the write
         // stays boxed.
-        None
+        std::ptr::null()
     };
     // mapdict.py — a DICT add that reaches the attribute limit devolves
     // the instance's `__dict__` into a text-strategy dict.
@@ -3498,11 +3478,11 @@ pub unsafe fn store_attr_add_fast_path(
     {
         return None;
     }
-    // `grow_instance_items_block` frees the block it replaces, which is a no-op
+    // `_set_mapdict_increase_storage1` frees the block it replaces, a no-op
     // only for a collector-owned block.  A `std::alloc` fallback block (no GC
     // hook) would leak once the emitted allocation replaces it without a free.
-    let inst = unsafe { mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot)) };
-    let storage = unsafe { inst.storage() };
+    let w_inst = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+    let storage = unsafe { _mapdict_storage(w_inst) };
     if !storage.is_null()
         && !pyre_object::gc_hook::try_gc_owns_object(storage as pyre_object::gc_hook::GCREF)
     {
@@ -3513,7 +3493,8 @@ pub unsafe fn store_attr_add_fast_path(
     // `_set_mapdict_storage_and_map` refuses to do. An instance that has had an
     // attribute deleted therefore keeps the interpreter's add path, which fills
     // the spare tail in place.
-    if unsafe { pyre_object::object_array::items_block_capacity(inst.storage()) } != storage_needed
+    if unsafe { pyre_object::object_array::items_block_capacity(_mapdict_storage(w_inst)) }
+        != storage_needed
     {
         return None;
     }
@@ -3555,37 +3536,33 @@ pub unsafe fn store_attr_add_commit(
         debug_assert!({
             let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
             std::ptr::eq(
-                unsafe { mapdict_carrier(w_obj) }._get_mapdict_map(),
+                unsafe { _get_mapdict_map(w_obj) },
                 resolved.map(),
             )
         });
         // mapdict.py with `storage_needed() > _mapdict_storage_length()`,
         // which `store_attr_add_fast_path` proved by construction.
-        match resolved.unbox_type {
-            None => {
-                let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
-                let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                let mut inst = unsafe { mapdict_carrier(w_obj) };
-                inst._set_mapdict_increase_storage1(resolved.new_map(), w_value)
-            }
+        if resolved.unbox_type.is_null() {
+            let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            unsafe { _set_mapdict_increase_storage1(w_obj, resolved.new_map(), w_value) }
+        } else {
             // `switch_map_and_write_increase_storage1`'s `firstunwrapped` arm: a
             // fresh one-element longlong list occupies the new slot.
             // `erase_unboxed` returns a block nothing references yet
             // (`alloc_typed_items_block`); PyPy keeps that `unboxed` local as a
             // livevar across `_set_mapdict_increase_storage1`. The instance is a
             // nursery `w_instance_new`, so it is re-read after the allocating call.
-            Some(typ) => {
-                let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                let val = unsafe { unbox_value(typ, w_value) };
-                let unboxed = erase_unboxed(&[val]);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
-                    return false;
-                }
-                let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-                let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
-                let mut inst = unsafe { mapdict_carrier(w_obj) };
-                inst._set_mapdict_increase_storage1(resolved.new_map(), unboxed)
+            let typ = resolved.unbox_type;
+            let w_value = pyre_object::gc_roots::shadow_stack_get(base + 1);
+            let val = unsafe { unbox_value(typ, w_value) };
+            let unboxed = erase_unboxed_single(val);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
+                return false;
             }
+            let unboxed = pyre_object::gc_roots::pin_root(unboxed);
+            let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
+            unsafe { _set_mapdict_increase_storage1(w_obj, resolved.new_map(), unboxed) }
         }
     })
 }
@@ -3614,8 +3591,7 @@ pub unsafe fn read_boxed_storage(w_obj: PyObjectRef, storageindex: usize) -> PyO
 /// `w_obj` must be a live `W_ObjectObject` whose guarded map owns the supplied
 /// boxed storage index.
 pub unsafe fn write_boxed_storage(w_obj: PyObjectRef, storageindex: usize, value: PyObjectRef) {
-    let mut inst = unsafe { mapdict_carrier(w_obj) };
-    inst._mapdict_write_storage(storageindex, value);
+    unsafe { _mapdict_write_storage(w_obj, storageindex, value) };
 }
 
 /// Write a raw longlong to an unboxed attribute's `(storageindex,
@@ -3723,12 +3699,11 @@ pub unsafe fn store_attr_caching(
                 // mapdict.py `if not attr.ever_mutated: attr.ever_mutated = True`.
                 p.set_ever_mutated(true);
                 // mapdict.py `attr._direct_write(w_obj, w_value)`.
-                let mut inst =
-                    unsafe { mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(base + 1)) };
+                let w_inst = pyre_object::gc_roots::shadow_stack_get(base + 1);
                 unsafe {
                     plain_direct_write(
                         attr,
-                        &mut inst,
+                        w_inst,
                         pyre_object::gc_roots::shadow_stack_get(base + 2),
                     )
                 };
@@ -3843,15 +3818,11 @@ unsafe fn store_attr_slowpath(
                             };
                             if std::ptr::eq(current_map, map) {
                                 // `PlainAttribute._switch_map_and_write_increase_storage1`.
-                                let mut inst = unsafe {
-                                    mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(
-                                        base + 1,
-                                    ))
-                                };
+                                let w_inst = pyre_object::gc_roots::shadow_stack_get(base + 1);
                                 Some(unsafe {
                                     switch_map_and_write_increase_storage1(
                                         attr_to_add,
-                                        &mut inst,
+                                        w_inst,
                                         pyre_object::gc_roots::shadow_stack_get(base + 3),
                                     )
                                 })
@@ -3927,15 +3898,11 @@ unsafe fn store_attr_slowpath(
                                 // `if not attr.ever_mutated: ...`.
                                 p.set_ever_mutated(true);
                                 // mapdict.py `attr._direct_write(...)`.
-                                let mut inst = unsafe {
-                                    mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(
-                                        base + 1,
-                                    ))
-                                };
+                                let w_inst = pyre_object::gc_roots::shadow_stack_get(base + 1);
                                 unsafe {
                                     plain_direct_write(
                                         attr,
-                                        &mut inst,
+                                        w_inst,
                                         pyre_object::gc_roots::shadow_stack_get(base + 3),
                                     )
                                 };
@@ -4004,17 +3971,13 @@ unsafe fn store_attr_slowpath(
                                     if !std::ptr::eq(current_map, map) {
                                         std::ptr::null()
                                     } else {
-                                        let mut inst = unsafe {
-                                            mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(
-                                                base + 1,
-                                            ))
-                                        };
+                                        let w_inst = pyre_object::gc_roots::shadow_stack_get(base + 1);
                                         // mapdict.py STORE_ATTR_slowpath
                                         // `map.terminator._write_terminator(...)`.
                                         unsafe {
                                             write_terminator(
                                                 term,
-                                                &mut inst,
+                                                w_inst,
                                                 Wtf8::new(name),
                                                 attrkind,
                                                 pyre_object::gc_roots::shadow_stack_get(base + 3),
@@ -4022,7 +3985,11 @@ unsafe fn store_attr_slowpath(
                                         };
                                         // mapdict.py STORE_ATTR_slowpath
                                         // `mapnew = w_obj._get_mapdict_map()`.
-                                        inst._get_mapdict_map()
+                                        unsafe {
+                                            _get_mapdict_map(
+                                                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                                            )
+                                        }
                                     }
                                 })
                             };
@@ -4074,82 +4041,12 @@ unsafe fn store_attr_slowpath(
 
 // ── obj storage protocol (mapdict.py MapdictStorageMixin) ──────
 //
-// The map-node layer reads and writes attribute values through this trait.
-// PyPy mixes `MapdictStorageMixin` into the instance class; pyre's instance
-// (W_ObjectObject) implements this trait instead. Storage holds
+// The map-node layer reads and writes attribute values through these
+// functions. PyPy mixes `MapdictStorageMixin` into the instance class;
+// here every function takes the live instance as `obj`. Storage holds
 // `PyObjectRef`, so PyPy's `erase_item`/`unerase_item` (rerased boxing of a
 // W_Root into the untyped storage list) are the identity here.
 
-pub trait MapdictObject {
-    /// mapdict.py `_get_mapdict_map` (`jit.promote(self.map)`).
-    fn _get_mapdict_map(&self) -> MapRef;
-    /// mapdict.py `_set_mapdict_map`.
-    fn _set_mapdict_map(&mut self, map: MapRef);
-    /// mapdict.py `_mapdict_read_storage`.
-    fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef;
-    /// mapdict.py `_mapdict_write_storage`.
-    fn _mapdict_write_storage(&mut self, storageindex: usize, value: PyObjectRef);
-    /// mapdict.py `_mapdict_storage_length` (= `self.map.storage_needed()`).
-    fn _mapdict_storage_length(&self) -> usize;
-    /// mapdict.py `_mapdict_pop_attribute`.
-    fn _mapdict_pop_attribute(&mut self, map: MapRef) -> bool;
-    /// `MapdictStorageMixin._set_mapdict_increase_storage1`. False only when
-    /// the grow allocation fails with a pending collector exception; true
-    /// after the map and storage are published.
-    fn _set_mapdict_increase_storage1(&mut self, map: MapRef, value: PyObjectRef) -> bool;
-    /// mapdict.py `_set_mapdict_storage_and_map` — install a complete
-    /// replacement storage list and map (used by `delete`/`copy`). `storage`
-    /// is null for `None`.
-    fn _set_mapdict_storage_and_map(
-        &mut self,
-        storage: *mut pyre_object::object_array::ItemsBlock,
-        map: MapRef,
-    );
-    /// mapdict.py `MapdictDictSupport.getdict` → `_obj_getdict`
-    /// (mapdict.py) — the instance's `__dict__`. Only the live instance
-    /// carrier provides this; the transient `Object` (mapdict.py,
-    /// copy/materialize result) lacks `MapdictDictSupport`, so its impl is
-    /// unreachable. Used by `DevolvedDictTerminator`'s read/write/delete
-    /// (mapdict.py), which only ever run on the live instance.
-    fn getdict(&self) -> PyObjectRef;
-    /// Heap identity of a live instance, or null for the transient `Object`
-    /// (mapdict.py `Object`). A nursery instance moves; an allocating step
-    /// pins this word and continues through [`mapdict_after_move`].
-    fn mapdict_gc_owner(&self) -> PyObjectRef {
-        std::ptr::null_mut()
-    }
-    /// Write the forwarded instance pointer back into a stack carrier.
-    fn mapdict_set_gc_owner(&mut self, _owner: PyObjectRef) {}
-    /// After a collection, continue with the carrier at `owner`.
-    ///
-    /// `this` is a raw pointer so the `&mut Self` borrow ends before the
-    /// allocating call. A stack carrier (`MapdictCarrier`, `Object`) is
-    /// updated in place; a heap `W_ObjectObject` is the forwarded `owner`.
-    ///
-    /// # Safety
-    /// `owner` is the forwarded identity of a heap instance, or unused when
-    /// `this` is a stack carrier that did not move.
-    unsafe fn mapdict_after_move(this: *mut Self, owner: PyObjectRef) -> *mut Self {
-        unsafe {
-            (*this).mapdict_set_gc_owner(owner);
-            this
-        }
-    }
-    /// Extra GC words a stack carrier holds that the collector does not
-    /// trace (the transient `Object` map and storage). Heap carriers
-    /// return `None`; their fields are reached through the pinned instance.
-    /// Refresh this snapshot after replacing the map or storage.
-    fn mapdict_pin_extra(&self) -> Option<(usize, usize)> {
-        None
-    }
-    fn mapdict_reload_extra(&mut self, _base: usize, _n: usize) {}
-}
-
-/// `W_ObjectObject` (`pyre-object`) is pyre's `MapdictStorageMixin`
-/// carrier (`mapdict.py`): PyPy mixes the mixin into the instance
-/// class, here the instance implements the trait. `map` is the erased
-/// `MapRef`; `storage` is a heap `Vec<PyObjectRef>` (null =
-/// `None`, the `_mapdict_init_empty` empty state, mapdict.py).
 /// Remember an instance that may now hold a young attribute value, mirroring
 /// `dict_write_barrier` (dictmultiobject.rs). The storage block is remembered
 /// separately by [`mapdict_storage_write_barrier`], which every caller runs
@@ -4159,28 +4056,139 @@ pub trait MapdictObject {
 /// too — otherwise the block stays TRACK-set and a non-moving major's
 /// `debug_check_not_white` sees black storage → white nursery values.
 fn instance_write_barrier(obj: PyObjectRef) {
-    pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+    pyre_object::gc_hook::gc_store_write_barrier(obj as pyre_object::gc_hook::GCREF);
 }
 
 fn mapdict_storage_write_barrier(storage: *mut pyre_object::object_array::ItemsBlock) {
-    if !storage.is_null()
-        && pyre_object::gc_hook::try_gc_owns_object(storage as pyre_object::gc_hook::GCREF)
-    {
-        pyre_object::gc_hook::try_gc_write_barrier(storage as pyre_object::gc_hook::GCREF);
+    if !storage.is_null() {
+        pyre_object::gc_hook::gc_store_write_barrier_if_owned(
+            storage as pyre_object::gc_hook::GCREF,
+        );
     }
+}
+
+/// mapdict.py `_get_mapdict_map` (`jit.promote(self.map)`).
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier.
+unsafe fn _get_mapdict_map(obj: PyObjectRef) -> MapRef {
+    // MapdictStorageMixin._get_mapdict_map lives on the type slot
+    // (`return jit.promote(self.map)`); the slot body already promotes.
+    unsafe { pyre_object::mapdict::mapdict_typed_load_map(obj) }
+}
+
+/// mapdict.py `_set_mapdict_map`.
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier.
+unsafe fn _set_mapdict_map(obj: PyObjectRef, map: MapRef) {
+    unsafe {
+        pyre_object::mapdict::mapdict_typed_store_map(obj, map);
+    }
+}
+
+/// The instance's storage block (`MapdictStorageMixin.storage`).
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier.
+unsafe fn _mapdict_storage(obj: PyObjectRef) -> *mut pyre_object::object_array::ItemsBlock {
+    unsafe { pyre_object::mapdict::mapdict_typed_load_storage(obj) }
+}
+
+/// mapdict.py `_mapdict_read_storage`.
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier whose storage holds `storageindex`.
+unsafe fn _mapdict_read_storage(obj: PyObjectRef, storageindex: usize) -> PyObjectRef {
+    unsafe { read_boxed_storage(obj, storageindex) }
+}
+
+/// mapdict.py `_mapdict_write_storage`.
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier whose storage holds `storageindex`.
+unsafe fn _mapdict_write_storage(obj: PyObjectRef, storageindex: usize, value: PyObjectRef) {
+    instance_write_barrier(obj);
+    unsafe {
+        mapdict_storage_write_barrier(_mapdict_storage(obj));
+        let base = pyre_object::object_array::items_block_items_base(_mapdict_storage(obj));
+        *base.add(storageindex) = value;
+    }
+}
+
+/// mapdict.py `_mapdict_storage_length` (= `self.map.storage_needed()`).
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier with a non-null map.
+unsafe fn _mapdict_storage_length(obj: PyObjectRef) -> usize {
+    unsafe { (*_get_mapdict_map(obj)).storage_needed() }
+}
+
+/// mapdict.py `_mapdict_pop_attribute`.
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier; `map` its parent map node.
+unsafe fn _mapdict_pop_attribute(obj: PyObjectRef, map: MapRef) -> bool {
+    let current_map = unsafe { _get_mapdict_map(obj) };
+    let unboxed_slot: Option<(usize, usize)> = unsafe {
+        if (*current_map).is_unboxed_plain() {
+            let u = (*current_map).as_unboxed_plain();
+            match u.firstunwrapped {
+                true => None,
+                false => Some((u.base.storageindex, u.listindex)),
+            }
+        } else {
+            None
+        }
+    };
+    match unboxed_slot {
+        Some((storageindex, listindex)) => {
+            let slot = unsafe { _mapdict_read_storage(obj, storageindex) };
+            let new_list = unsafe { unboxed_items(slot)[..listindex].to_vec() };
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[obj, map as PyObjectRef]);
+            let unboxed = erase_unboxed(&new_list);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
+                return false;
+            }
+            let unboxed_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(unboxed);
+            unsafe {
+                _mapdict_write_storage(
+                    pyre_object::gc_roots::shadow_stack_get(base),
+                    storageindex,
+                    pyre_object::gc_roots::shadow_stack_get(unboxed_slot),
+                );
+                _set_mapdict_map(
+                    pyre_object::gc_roots::shadow_stack_get(base),
+                    pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef,
+                );
+            }
+            return true;
+        }
+        None => unsafe {
+            let storage = _mapdict_storage(obj);
+            let storage_needed = (*map).storage_needed();
+            let cap = pyre_object::object_array::items_block_capacity(storage);
+            if cap > storage_needed {
+                let items = pyre_object::object_array::items_block_items_base(storage);
+                for i in storage_needed..cap {
+                    *items.add(i) = pyre_object::PY_NULL;
+                }
+            }
+        },
+    }
+    unsafe { _set_mapdict_map(obj, map) };
+    true
 }
 
 /// `MapdictStorageMixin._set_mapdict_increase_storage1`:
 /// `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`.
-fn w_object_set_mapdict_increase_storage1_iff(
-    _obj: &mut pyre_object::W_ObjectObject,
-    map: MapRef,
-    _value: PyObjectRef,
-) -> bool {
+fn set_mapdict_increase_storage1_iff(_obj: PyObjectRef, map: MapRef, _value: PyObjectRef) -> bool {
     majit_rlib::jit::isconstant(&map)
 }
 
-/// Grow `W_ObjectObject` storage by one and append `value`.
+/// Grow a live mapdict carrier's storage by one and append `value`.
 ///
 /// `MapdictStorageMixin._set_mapdict_increase_storage1`. The first grow
 /// allocates the storage block (was `None`). The new attribute's index
@@ -4188,726 +4196,159 @@ fn w_object_set_mapdict_increase_storage1_iff(
 /// capacity above `storage_needed()` (see `_set_mapdict_storage_and_map`),
 /// and that spare tail is where this write lands, so no block is allocated
 /// until the map outgrows it.
-///
-/// A trait impl cannot host the sibling `_orig_*` / trampoline items
-/// `look_inside_iff` emits, so the mixin body lives here.
-#[majit_macros::look_inside_iff(w_object_set_mapdict_increase_storage1_iff)]
-fn w_object_set_mapdict_increase_storage1(
-    obj: &mut pyre_object::W_ObjectObject,
-    map: MapRef,
-    value: PyObjectRef,
-) -> bool {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let livevars = vec![
-        obj as *const pyre_object::W_ObjectObject as PyObjectRef,
-        value,
-        map as PyObjectRef,
-    ];
-    let self_slot = pyre_object::gc_roots::pin_roots(&livevars);
-    let value_slot = self_slot + 1;
-    let map_slot = self_slot + 2;
-    let map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
-    let needed = unsafe { (*map).storage_needed() };
-    unsafe {
-        let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot)
-            as *mut pyre_object::W_ObjectObject);
-        let old = owner.storage;
-        let old_slot = pyre_object::gc_roots::shadow_stack_len();
-        if !old.is_null() {
-            let _ = pyre_object::gc_roots::pin_root(old as PyObjectRef);
-        }
-        // `pin_root` is a safepoint. mapdict.py re-reads storage after an
-        // allocating call; capacity and the in-place write use that block.
-        let old = if old.is_null() {
-            old
-        } else {
-            pyre_object::gc_roots::shadow_stack_get(old_slot)
-                as *mut pyre_object::object_array::ItemsBlock
-        };
-        let old_cap = pyre_object::object_array::items_block_capacity(old);
-        let block = if needed <= old_cap {
-            old
-        } else {
-            let grown = pyre_object::object_array::grow_instance_items_block(old, needed, old_cap);
-            if pyre_object::gc_hook::gc_alloc_failed_pending() && grown.is_null() {
-                return false;
-            }
-            let _ = pyre_object::gc_roots::pin_root(grown as PyObjectRef);
-            let block_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-            pyre_object::gc_roots::shadow_stack_get(block_slot)
-                as *mut pyre_object::object_array::ItemsBlock
-        };
-        let base = pyre_object::object_array::items_block_items_base(block);
-        *base.add(needed - 1) = pyre_object::gc_roots::shadow_stack_get(value_slot);
-        let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot)
-            as *mut pyre_object::W_ObjectObject);
-        owner.storage = block;
-        owner.map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
-        instance_write_barrier(owner as *mut pyre_object::W_ObjectObject as PyObjectRef);
-        let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot)
-            as *mut pyre_object::W_ObjectObject);
-        mapdict_storage_write_barrier(owner.storage);
-        let old = if old.is_null() {
-            old
-        } else {
-            pyre_object::gc_roots::shadow_stack_get(old_slot)
-                as *mut pyre_object::object_array::ItemsBlock
-        };
-        if !std::ptr::eq(block, old) {
-            pyre_object::object_array::dealloc_instance_items_block(old);
-        }
-    }
-    true
-}
-
-/// The block `_set_mapdict_storage_and_map` stores into a live instance
-/// whose current block has `old_cap` slots: `storage` itself, or a copy with
-/// `old_cap` slots when `storage` is shorter.
-///
-/// A delete arrives with fewer values than the instance already holds, but
-/// the block of a live instance never shrinks. `_mapdict_read_storage`
-/// indexes without a bounds check, and the JIT folds an attribute access to
-/// that bare `storage[storageindex]` load with its map guard checked *before*
-/// it — so with no process GIL a concurrent shrink could leave a
-/// just-validated index past the new block's capacity. A monotone capacity
-/// keeps every index the guard ever accepted in range; the reader's worst
-/// case becomes a stale slot value, which is what an unsynchronised attribute
-/// read means anyway. The spare tail is NULL, so the dropped attributes'
-/// values are still released.
-///
-/// The copy allocates, so the caller reloads its GC pointers after the call.
-/// Null with a pending MemoryError when that allocation failed.
-///
-/// # Safety
-/// `storage` must be null or a live `ItemsBlock`.
-unsafe fn mapdict_storage_for_transplant(
-    storage: *mut pyre_object::object_array::ItemsBlock,
-    old_cap: usize,
-) -> *mut pyre_object::object_array::ItemsBlock {
-    unsafe {
-        let cap = pyre_object::object_array::items_block_capacity(storage);
-        if cap >= old_cap {
-            return storage;
-        }
-        let _roots = pyre_object::gc_roots::push_roots();
-        let storage_slot = pyre_object::gc_roots::pin_roots(&[storage as PyObjectRef]);
-        let grown = pyre_object::object_array::grow_instance_items_block(
-            pyre_object::gc_roots::shadow_stack_get(storage_slot)
-                as *mut pyre_object::object_array::ItemsBlock,
-            old_cap,
-            cap,
-        );
-        pyre_object::object_array::dealloc_instance_items_block(
-            pyre_object::gc_roots::shadow_stack_get(storage_slot)
-                as *mut pyre_object::object_array::ItemsBlock,
-        );
-        grown
-    }
-}
-
-impl MapdictObject for pyre_object::W_ObjectObject {
-    fn _get_mapdict_map(&self) -> MapRef {
-        // `jit.promote(self.map)` (mapdict.py `_get_mapdict_map`).
-        majit_ir::jit::promote(self.map)
-    }
-    fn _set_mapdict_map(&mut self, map: MapRef) {
-        // mapdict.py `MapdictStorageMixin._set_mapdict_map`. The host
-        // write barrier records the container; it does not collect.
-        pyre_object::gc_hook::gc_store_write_barrier(
-            self as *const Self as pyre_object::gc_hook::GCREF,
-        );
-        self.map = map;
-    }
-    fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef {
-        // mapdict.py. A read is always preceded by the
-        // `_set_mapdict_increase_storage1` that made `storage` non-null; the
-        // block is exact-size (capacity == map.storage_needed()), so
-        // `storageindex` (from this instance's map) is always in range.
-        unsafe {
-            let base = pyre_object::object_array::items_block_items_base(self.storage);
-            *base.add(storageindex)
-        }
-    }
-    fn _mapdict_write_storage(&mut self, storageindex: usize, value: PyObjectRef) {
-        // mapdict.py `MapdictStorageMixin._mapdict_write_storage`. The
-        // instance is the remembered-set root: the collector reaches the
-        // storage block only through `object_object_custom_trace`. RPython's
-        // GC transform emits `gc_write_barrier` before the pointer store.
-        instance_write_barrier(self as *const Self as PyObjectRef);
-        mapdict_storage_write_barrier(self.storage);
-        unsafe {
-            let base = pyre_object::object_array::items_block_items_base(self.storage);
-            *base.add(storageindex) = value;
-        }
-    }
-    fn _mapdict_storage_length(&self) -> usize {
-        // mapdict.py (= self.map.storage_needed()).
-        unsafe { (*self.map).storage_needed() }
-    }
-    fn _mapdict_pop_attribute(&mut self, map: MapRef) -> bool {
-        // mapdict.py `MapdictStorageMixin._mapdict_pop_attribute`.
-        // The boxed arm NULLs spare slots without reallocating.
-        let current_map = self.map;
-        let unboxed_slot: Option<(usize, usize)> = unsafe {
-            if (*current_map).is_unboxed_plain() {
-                let u = (*current_map).as_unboxed_plain();
-                match u.firstunwrapped {
-                    true => None,
-                    false => Some((u.base.storageindex, u.listindex)),
-                }
-            } else {
-                None
-            }
-        };
-        match unboxed_slot {
-            // mapdict.py: drop the last entry of the shared longlong list
-            // (the slot itself stays). `erase_unboxed` is `malloc_varsize`.
-            Some((storageindex, listindex)) => {
-                let slot = self._mapdict_read_storage(storageindex);
-                let new_list: Vec<i64> = unsafe { unboxed_items(slot)[..listindex].to_vec() };
-                let _roots = pyre_object::gc_roots::push_roots();
-                let self_slot = pyre_object::gc_roots::pin_roots(&[
-                    self as *const Self as PyObjectRef,
-                    map as PyObjectRef,
-                ]);
-                let unboxed = erase_unboxed(&new_list);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
-                    return false;
-                }
-                let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-                let owner = unsafe {
-                    &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot) as *mut Self)
-                };
-                owner._mapdict_write_storage(storageindex, unboxed);
-                owner._set_mapdict_map(
-                    pyre_object::gc_roots::shadow_stack_get(self_slot + 1) as MapRef
-                );
-                return true;
-            }
-            // mapdict.py: truncate storage to the parent map's size.
-            // The block itself keeps its capacity (see
-            // `_set_mapdict_storage_and_map`); NULL the slots the parent map no
-            // longer names so their values are released.
-            None => {
-                let storage_needed = unsafe { (*map).storage_needed() };
-                unsafe {
-                    let cap = pyre_object::object_array::items_block_capacity(self.storage);
-                    if cap > storage_needed {
-                        let base = pyre_object::object_array::items_block_items_base(self.storage);
-                        for i in storage_needed..cap {
-                            *base.add(i) = pyre_object::PY_NULL;
-                        }
-                    }
-                }
-            }
-        }
-        self._set_mapdict_map(map);
-        true
-    }
-    #[majit_macros::always_inline]
-    fn _set_mapdict_increase_storage1(&mut self, map: MapRef, value: PyObjectRef) -> bool {
-        w_object_set_mapdict_increase_storage1(self, map, value)
-    }
-    fn _set_mapdict_storage_and_map(
-        &mut self,
-        storage: *mut pyre_object::object_array::ItemsBlock,
-        map: MapRef,
-    ) {
-        // mapdict.py _set_mapdict_storage_and_map.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let self_slot = pyre_object::gc_roots::pin_roots(&[
-            self as *const Self as PyObjectRef,
-            map as PyObjectRef,
-            storage as PyObjectRef,
-        ]);
-        unsafe {
-            let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot) as *mut Self);
-            let old_cap = pyre_object::object_array::items_block_capacity(owner.storage);
-            let fresh = mapdict_storage_for_transplant(
-                pyre_object::gc_roots::shadow_stack_get(self_slot + 2)
-                    as *mut pyre_object::object_array::ItemsBlock,
-                old_cap,
-            );
-            if pyre_object::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
-                return;
-            }
-            let fresh_slot = pyre_object::gc_roots::pin_roots(&[fresh as PyObjectRef]);
-            let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot) as *mut Self);
-            let old_slot = pyre_object::gc_roots::pin_roots(&[owner.storage as PyObjectRef]);
-            let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot) as *mut Self);
-            owner.storage = pyre_object::gc_roots::shadow_stack_get(fresh_slot) as *mut _;
-            owner.map = pyre_object::gc_roots::shadow_stack_get(self_slot + 1) as MapRef;
-            instance_write_barrier(owner as *mut Self as PyObjectRef);
-            let owner = &mut *(pyre_object::gc_roots::shadow_stack_get(self_slot) as *mut Self);
-            mapdict_storage_write_barrier(owner.storage);
-            pyre_object::object_array::dealloc_instance_items_block(
-                pyre_object::gc_roots::shadow_stack_get(old_slot)
-                    as *mut pyre_object::object_array::ItemsBlock,
-            );
-        }
-    }
-    fn getdict(&self) -> PyObjectRef {
-        // mapdict.py MapdictDictSupport.getdict → _obj_getdict
-        // (mapdict.py). The instance header is at offset 0
-        // (`#[repr(C)]`), so the carrier pointer is the instance PyObjectRef.
-        _obj_getdict(self as *const Self as PyObjectRef)
-    }
-    fn mapdict_gc_owner(&self) -> PyObjectRef {
-        self as *const Self as PyObjectRef
-    }
-    unsafe fn mapdict_after_move(_this: *mut Self, owner: PyObjectRef) -> *mut Self {
-        owner as *mut Self
-    }
-}
-
-/// A live view of an object's `MapdictStorageMixin` slots. `map` is the
-/// carrier's own typed field (`mapdict.py` `import_from_mixin`,
-/// `typedef.py` `_getusercls`), reached through the type's
-/// `mapdict_access` slot (`rclass` `getclsfield`).
-#[derive(Clone, Copy)]
-struct MapdictCarrier {
+#[majit_macros::look_inside_iff(set_mapdict_increase_storage1_iff)]
+unsafe fn _set_mapdict_increase_storage1(
     obj: PyObjectRef,
-}
-
-unsafe fn mapdict_carrier(obj: PyObjectRef) -> MapdictCarrier {
-    debug_assert!(unsafe { has_mapdict_layout(obj) });
-    MapdictCarrier { obj }
-}
-
-impl MapdictCarrier {
-    unsafe fn storage(&self) -> *mut pyre_object::object_array::ItemsBlock {
-        unsafe { pyre_object::mapdict::mapdict_typed_load_storage(self.obj) }
-    }
-
-    unsafe fn set_storage(&mut self, storage: *mut pyre_object::object_array::ItemsBlock) {
-        unsafe { pyre_object::mapdict::mapdict_typed_store_storage(self.obj, storage) };
-    }
-}
-
-/// `MapdictStorageMixin._set_mapdict_increase_storage1`:
-/// `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`.
-fn mapdict_carrier_set_mapdict_increase_storage1_iff(
-    _obj: &mut MapdictCarrier,
-    map: MapRef,
-    _value: PyObjectRef,
-) -> bool {
-    majit_rlib::jit::isconstant(&map)
-}
-
-/// Grow a live mapdict carrier's storage by one and append `value`.
-///
-/// `MapdictStorageMixin._set_mapdict_increase_storage1`. Same look_inside_iff
-/// as the `W_ObjectObject` body: a trait impl cannot host the sibling items
-/// the macro emits.
-#[majit_macros::look_inside_iff(mapdict_carrier_set_mapdict_increase_storage1_iff)]
-fn mapdict_carrier_set_mapdict_increase_storage1(
-    obj: &mut MapdictCarrier,
     map: MapRef,
     value: PyObjectRef,
 ) -> bool {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::pin_roots(&[obj.obj, value, map as PyObjectRef]);
-    let value_slot = self_slot + 1;
-    let map_slot = self_slot + 2;
+    let base = pyre_object::gc_roots::pin_roots(&[obj, value, map as PyObjectRef]);
     let needed = unsafe {
-        (*(pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef)).storage_needed()
+        (*(pyre_object::gc_roots::shadow_stack_get(base + 2) as MapRef)).storage_needed()
     };
     unsafe {
-        let owner = pyre_object::gc_roots::shadow_stack_get(self_slot);
-        let mut carrier = mapdict_carrier(owner);
-        let old = carrier.storage();
+        let owner = pyre_object::gc_roots::shadow_stack_get(base);
+        let old = _mapdict_storage(owner);
         let old_slot = pyre_object::gc_roots::shadow_stack_len();
-        if !old.is_null() {
-            let _ = pyre_object::gc_roots::pin_root(old as PyObjectRef);
-        }
+        let _ = pyre_object::gc_roots::pin_root(old as PyObjectRef);
         // `pin_root` is a safepoint. mapdict.py re-reads storage after an
         // allocating call; capacity and the in-place write use that block.
-        let old = if old.is_null() {
-            old
-        } else {
-            pyre_object::gc_roots::shadow_stack_get(old_slot)
-                as *mut pyre_object::object_array::ItemsBlock
-        };
+        let old = pyre_object::gc_roots::shadow_stack_get(old_slot)
+            as *mut pyre_object::object_array::ItemsBlock;
         let old_cap = pyre_object::object_array::items_block_capacity(old);
         let block = if needed <= old_cap {
             old
         } else {
-            let grown = pyre_object::object_array::grow_instance_items_block(old, needed, old_cap);
+            let grown = pyre_object::object_array::grow_list_items_block_gc(old, needed, old_cap);
             if pyre_object::gc_hook::gc_alloc_failed_pending() && grown.is_null() {
                 return false;
             }
+            let grown_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(grown as PyObjectRef);
-            pyre_object::gc_roots::shadow_stack_get(pyre_object::gc_roots::shadow_stack_len() - 1)
+            pyre_object::gc_roots::shadow_stack_get(grown_slot)
                 as *mut pyre_object::object_array::ItemsBlock
         };
-        let base = pyre_object::object_array::items_block_items_base(block);
-        *base.add(needed - 1) = pyre_object::gc_roots::shadow_stack_get(value_slot);
-        let owner = pyre_object::gc_roots::shadow_stack_get(self_slot);
-        carrier = mapdict_carrier(owner);
-        carrier.set_storage(block);
-        carrier._set_mapdict_map(pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef);
+        let items = pyre_object::object_array::items_block_items_base(block);
+        *items.add(needed - 1) = pyre_object::gc_roots::shadow_stack_get(base + 1);
+        let owner = pyre_object::gc_roots::shadow_stack_get(base);
+        pyre_object::mapdict::mapdict_typed_store_storage(owner, block);
+        _set_mapdict_map(
+            owner,
+            pyre_object::gc_roots::shadow_stack_get(base + 2) as MapRef,
+        );
         instance_write_barrier(owner);
-        let owner = pyre_object::gc_roots::shadow_stack_get(self_slot);
-        carrier = mapdict_carrier(owner);
-        mapdict_storage_write_barrier(carrier.storage());
-        let old = if old.is_null() {
-            old
-        } else {
-            pyre_object::gc_roots::shadow_stack_get(old_slot)
-                as *mut pyre_object::object_array::ItemsBlock
-        };
-        if !std::ptr::eq(block, old) {
+        let owner = pyre_object::gc_roots::shadow_stack_get(base);
+        mapdict_storage_write_barrier(_mapdict_storage(owner));
+        let old = pyre_object::gc_roots::shadow_stack_get(old_slot)
+            as *mut pyre_object::object_array::ItemsBlock;
+        // A block outside the collector's heap has no other owner to free it.
+        if !majit_rlib::jit::we_are_jitted() && !std::ptr::eq(block, old) {
             pyre_object::object_array::dealloc_instance_items_block(old);
         }
-        obj.obj = owner;
     }
     true
 }
 
-impl MapdictObject for MapdictCarrier {
-    fn _get_mapdict_map(&self) -> MapRef {
-        // MapdictStorageMixin._get_mapdict_map lives on the type slot
-        // (`return jit.promote(self.map)`); the slot body already promotes.
-        unsafe { pyre_object::mapdict::mapdict_typed_load_map(self.obj) }
-    }
-
-    fn _set_mapdict_map(&mut self, map: MapRef) {
-        unsafe {
-            pyre_object::mapdict::mapdict_typed_store_map(self.obj, map);
-        }
-    }
-
-    fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef {
-        unsafe { read_boxed_storage(self.obj, storageindex) }
-    }
-
-    fn _mapdict_write_storage(&mut self, storageindex: usize, value: PyObjectRef) {
-        instance_write_barrier(self.obj);
-        unsafe {
-            mapdict_storage_write_barrier(self.storage());
-            let base = pyre_object::object_array::items_block_items_base(self.storage());
-            *base.add(storageindex) = value;
-        }
-    }
-
-    fn _mapdict_storage_length(&self) -> usize {
-        unsafe { (*self._get_mapdict_map()).storage_needed() }
-    }
-
-    fn _mapdict_pop_attribute(&mut self, map: MapRef) -> bool {
-        let current_map = self._get_mapdict_map();
-        let unboxed_slot: Option<(usize, usize)> = unsafe {
-            if (*current_map).is_unboxed_plain() {
-                let u = (*current_map).as_unboxed_plain();
-                match u.firstunwrapped {
-                    true => None,
-                    false => Some((u.base.storageindex, u.listindex)),
-                }
+/// mapdict.py `_set_mapdict_storage_and_map` — install a complete
+/// replacement storage list and map (used by `delete`/`copy`).
+///
+/// A delete arrives here with fewer values than the instance already
+/// holds, but the block never shrinks. `_mapdict_read_storage` indexes
+/// without a bounds check, and the JIT folds an attribute access to that
+/// bare `storage[storageindex]` load with its map guard checked *before*
+/// it — so with no process GIL a concurrent shrink could leave a
+/// just-validated index past the new block's capacity. A monotone
+/// capacity keeps every index the guard ever accepted in range; the
+/// reader's worst case becomes a stale slot value, which is what an
+/// unsynchronised attribute read means anyway. The spare tail is NULL,
+/// so the dropped attributes' values are still released.
+///
+/// # Safety
+/// `obj` must be a live mapdict carrier. `storage` is the replacement
+/// block, or null. `map` is a live map node.
+unsafe fn _set_mapdict_storage_and_map(
+    obj: PyObjectRef,
+    storage: *mut pyre_object::object_array::ItemsBlock,
+    map: MapRef,
+) {
+    let old = unsafe { _mapdict_storage(obj) };
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[
+        obj,
+        map as PyObjectRef,
+        storage as PyObjectRef,
+        old as PyObjectRef,
+    ]);
+    unsafe {
+        let storage = pyre_object::gc_roots::shadow_stack_get(base + 2)
+            as *mut pyre_object::object_array::ItemsBlock;
+        let old = pyre_object::gc_roots::shadow_stack_get(base + 3)
+            as *mut pyre_object::object_array::ItemsBlock;
+        let block = if pyre_object::object_array::items_block_capacity(storage)
+            >= pyre_object::object_array::items_block_capacity(old)
+        {
+            storage
+        } else {
+            let cap = pyre_object::object_array::items_block_capacity(old);
+            let map = pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef;
+            let needed = (*map).storage_needed();
+            let values: &[PyObjectRef] = if storage.is_null() || needed == 0 {
+                &[]
             } else {
-                None
-            }
-        };
-        match unboxed_slot {
-            Some((storageindex, listindex)) => {
-                let slot = self._mapdict_read_storage(storageindex);
-                let new_list = unsafe { unboxed_items(slot)[..listindex].to_vec() };
-                let _roots = pyre_object::gc_roots::push_roots();
-                let self_slot = pyre_object::gc_roots::pin_roots(&[self.obj, map as PyObjectRef]);
-                let unboxed = erase_unboxed(&new_list);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
-                    return false;
-                }
-                let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-                self.obj = pyre_object::gc_roots::shadow_stack_get(self_slot);
-                self._mapdict_write_storage(storageindex, unboxed);
-                self._set_mapdict_map(
-                    pyre_object::gc_roots::shadow_stack_get(self_slot + 1) as MapRef
-                );
-                return true;
-            }
-            None => unsafe {
-                let storage = self.storage();
-                let storage_needed = (*map).storage_needed();
-                let cap = pyre_object::object_array::items_block_capacity(storage);
-                if cap > storage_needed {
-                    let base = pyre_object::object_array::items_block_items_base(storage);
-                    for i in storage_needed..cap {
-                        *base.add(i) = pyre_object::PY_NULL;
-                    }
-                }
-            },
-        }
-        self._set_mapdict_map(map);
-        true
-    }
-
-    #[majit_macros::always_inline]
-    fn _set_mapdict_increase_storage1(&mut self, map: MapRef, value: PyObjectRef) -> bool {
-        mapdict_carrier_set_mapdict_increase_storage1(self, map, value)
-    }
-
-    fn _set_mapdict_storage_and_map(
-        &mut self,
-        storage: *mut pyre_object::object_array::ItemsBlock,
-        map: MapRef,
-    ) {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let self_slot = pyre_object::gc_roots::pin_roots(&[
-            self.obj,
-            map as PyObjectRef,
-            storage as PyObjectRef,
-        ]);
-        unsafe {
-            let carrier = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(self_slot));
-            let old_cap = pyre_object::object_array::items_block_capacity(carrier.storage());
-            let fresh = mapdict_storage_for_transplant(
-                pyre_object::gc_roots::shadow_stack_get(self_slot + 2)
-                    as *mut pyre_object::object_array::ItemsBlock,
-                old_cap,
-            );
+                std::slice::from_raw_parts(
+                    pyre_object::object_array::items_block_items_base(storage),
+                    needed,
+                )
+            };
+            let fresh = pyre_object::object_array::alloc_instance_items_block(values, cap);
             if pyre_object::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
                 return;
             }
-            let fresh_slot = pyre_object::gc_roots::pin_roots(&[fresh as PyObjectRef]);
-            let carrier = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(self_slot));
-            let old_slot = pyre_object::gc_roots::pin_roots(&[carrier.storage() as PyObjectRef]);
-            let owner = pyre_object::gc_roots::shadow_stack_get(self_slot);
-            let mut carrier = mapdict_carrier(owner);
-            carrier.set_storage(pyre_object::gc_roots::shadow_stack_get(fresh_slot) as *mut _);
-            carrier
-                ._set_mapdict_map(pyre_object::gc_roots::shadow_stack_get(self_slot + 1) as MapRef);
-            instance_write_barrier(owner);
-            let owner = pyre_object::gc_roots::shadow_stack_get(self_slot);
-            carrier = mapdict_carrier(owner);
-            mapdict_storage_write_barrier(carrier.storage());
-            pyre_object::object_array::dealloc_instance_items_block(
-                pyre_object::gc_roots::shadow_stack_get(old_slot)
-                    as *mut pyre_object::object_array::ItemsBlock,
-            );
-            self.obj = owner;
-        }
-    }
-
-    fn getdict(&self) -> PyObjectRef {
-        _obj_getdict(self.obj)
-    }
-    fn mapdict_gc_owner(&self) -> PyObjectRef {
-        self.obj
-    }
-    fn mapdict_set_gc_owner(&mut self, owner: PyObjectRef) {
-        self.obj = owner;
-    }
-}
-
-/// mapdict.py `Object` — the transient `MapdictStorageMixin` carrier
-/// for the result of `delete`/`copy` (its `storage`/`map` are transplanted
-/// into the real instance by `_set_mapdict_storage_and_map`). A real
-/// `W_ObjectObject` provides the fake-instance-dict-backing role. Both fields
-/// are GC pointers; the carrier itself is a host-stack value, so
-/// [`MapdictObject::mapdict_pin_extra`] publishes them.
-pub(crate) struct Object {
-    map: MapRef,
-    storage: *mut pyre_object::object_array::ItemsBlock,
-}
-
-impl Object {
-    /// mapdict.py `_mapdict_init_empty` — fresh carrier on `map` with
-    /// `storage = None`.
-    fn new_empty(map: MapRef) -> Object {
-        Object {
-            map,
-            storage: std::ptr::null_mut(),
-        }
-    }
-}
-
-/// `MapdictStorageMixin._set_mapdict_increase_storage1`:
-/// `@jit.look_inside_iff(lambda self, map, value: jit.isconstant(map))`.
-fn object_set_mapdict_increase_storage1_iff(
-    _obj: &mut Object,
-    map: MapRef,
-    _value: PyObjectRef,
-) -> bool {
-    majit_rlib::jit::isconstant(&map)
-}
-
-/// Grow a transient carrier's storage by one and append `value`.
-///
-/// `MapdictStorageMixin._set_mapdict_increase_storage1`. Same look_inside_iff
-/// as the `W_ObjectObject` body: a trait impl cannot host the sibling items
-/// the macro emits.
-#[majit_macros::look_inside_iff(object_set_mapdict_increase_storage1_iff)]
-fn object_set_mapdict_increase_storage1(obj: &mut Object, map: MapRef, value: PyObjectRef) -> bool {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let map_slot =
-        pyre_object::gc_roots::pin_roots(&[map as PyObjectRef, value, obj.storage as PyObjectRef]);
-    unsafe {
-        let needed =
-            (*(pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef)).storage_needed();
-        let old = pyre_object::gc_roots::shadow_stack_get(map_slot + 2)
-            as *mut pyre_object::object_array::ItemsBlock;
-        debug_assert_eq!(
-            pyre_object::object_array::items_block_capacity(old),
-            needed - 1
-        );
-        // `[erase_item(None)] * map.storage_needed()`: a new array of the
-        // exact length on every call.
-        let block = pyre_object::object_array::grow_instance_items_block(old, needed, needed - 1);
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
-            return false;
-        }
-        pyre_object::object_array::dealloc_instance_items_block(
-            pyre_object::gc_roots::shadow_stack_get(map_slot + 2)
-                as *mut pyre_object::object_array::ItemsBlock,
-        );
-        let base = pyre_object::object_array::items_block_items_base(block);
-        *base.add(needed - 1) = pyre_object::gc_roots::shadow_stack_get(map_slot + 1);
-        obj.storage = block;
-        obj.map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
-    }
-    true
-}
-
-impl MapdictObject for Object {
-    fn _get_mapdict_map(&self) -> MapRef {
-        // `jit.promote(self.map)` (mapdict.py `_get_mapdict_map`).
-        majit_ir::jit::promote(self.map)
-    }
-    fn _set_mapdict_map(&mut self, map: MapRef) {
-        self.map = map;
-    }
-    fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef {
-        unsafe {
-            let base = pyre_object::object_array::items_block_items_base(self.storage);
-            *base.add(storageindex)
-        }
-    }
-    fn _mapdict_write_storage(&mut self, storageindex: usize, value: PyObjectRef) {
-        mapdict_storage_write_barrier(self.storage);
-        unsafe {
-            let base = pyre_object::object_array::items_block_items_base(self.storage);
-            *base.add(storageindex) = value;
-        }
-    }
-    fn _mapdict_storage_length(&self) -> usize {
-        unsafe { (*self.map).storage_needed() }
-    }
-    fn _mapdict_pop_attribute(&mut self, map: MapRef) -> bool {
-        // mapdict.py. `current_map` is the PlainAttribute being popped;
-        // `map` is its parent. The unboxed-non-firstunwrapped slot to shrink is
-        // a `match` on `firstunwrapped` (not `!firstunwrapped`) so the source
-        // walker can lower it.
-        let current_map = self.map;
-        let unboxed_slot: Option<(usize, usize)> = unsafe {
-            if (*current_map).is_unboxed_plain() {
-                let u = (*current_map).as_unboxed_plain();
-                match u.firstunwrapped {
-                    true => None,
-                    false => Some((u.base.storageindex, u.listindex)),
-                }
-            } else {
-                None
-            }
+            let fresh_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(fresh as PyObjectRef);
+            pyre_object::gc_roots::shadow_stack_get(fresh_slot)
+                as *mut pyre_object::object_array::ItemsBlock
         };
-        match unboxed_slot {
-            Some((storageindex, listindex)) => {
-                let slot = self._mapdict_read_storage(storageindex);
-                let new_list: Vec<i64> = unsafe { unboxed_items(slot)[..listindex].to_vec() };
-                let _roots = pyre_object::gc_roots::push_roots();
-                let map_slot = pyre_object::gc_roots::pin_roots(&[
-                    map as PyObjectRef,
-                    self.storage as PyObjectRef,
-                ]);
-                let unboxed = erase_unboxed(&new_list);
-                if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
-                    return false;
-                }
-                let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-                // `erase_unboxed` / `pin_root` collect. Re-read map and
-                // storage from the snapshot (`MapdictStorageMixin`
-                // `_mapdict_pop_attribute`).
-                self.mapdict_reload_extra(map_slot, 2);
-                self._mapdict_write_storage(storageindex, unboxed);
-                return true;
-            }
-            None => {
-                // `self.storage = self.storage[:storage_needed]`.
-                let _roots = pyre_object::gc_roots::push_roots();
-                let map_slot = pyre_object::gc_roots::pin_roots(&[
-                    map as PyObjectRef,
-                    self.storage as PyObjectRef,
-                ]);
-                unsafe {
-                    let storage_needed = (*(pyre_object::gc_roots::shadow_stack_get(map_slot)
-                        as MapRef))
-                        .storage_needed();
-                    debug_assert_eq!(
-                        storage_needed,
-                        pyre_object::object_array::items_block_capacity(self.storage) - 1
-                    );
-                    let shorter = pyre_object::object_array::grow_instance_items_block(
-                        pyre_object::gc_roots::shadow_stack_get(map_slot + 1)
-                            as *mut pyre_object::object_array::ItemsBlock,
-                        storage_needed,
-                        storage_needed,
-                    );
-                    if pyre_object::gc_hook::gc_alloc_failed_pending() && shorter.is_null() {
-                        return false;
-                    }
-                    pyre_object::object_array::dealloc_instance_items_block(
-                        pyre_object::gc_roots::shadow_stack_get(map_slot + 1)
-                            as *mut pyre_object::object_array::ItemsBlock,
-                    );
-                    self.storage = shorter;
-                }
-                self.map = pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef;
-            }
-        }
-        true
-    }
-    #[majit_macros::always_inline]
-    fn _set_mapdict_increase_storage1(&mut self, map: MapRef, value: PyObjectRef) -> bool {
-        object_set_mapdict_increase_storage1(self, map, value)
-    }
-    fn _set_mapdict_storage_and_map(
-        &mut self,
-        storage: *mut pyre_object::object_array::ItemsBlock,
-        map: MapRef,
-    ) {
-        self.storage = storage;
-        self.map = map;
-    }
-    fn getdict(&self) -> PyObjectRef {
-        // mapdict.py gives `Object` both transient-copy and fake-dict
-        // roles. pyre gives the fake-dict role to `W_ObjectObject`, whose
-        // getdict is implemented, leaving this carrier transient only. The
-        // terminator_read Devolved arm, write_terminator's Devolved and LIMIT
-        // arms, and node_delete's Devolved arm must therefore never reach it.
-        unimplemented!("transient Object carrier has no __dict__")
-    }
-    fn mapdict_pin_extra(&self) -> Option<(usize, usize)> {
-        // mapdict.py Object inherits MapdictStorageMixin: both `map` and
-        // `storage` are GC fields. Even an empty carrier's terminator can
-        // move during erase_unboxed, before the storage-length comparison.
-        let base = pyre_object::gc_roots::pin_roots(&[
-            self.map as PyObjectRef,
-            self.storage as PyObjectRef,
-        ]);
-        Some((base, 2))
-    }
-    fn mapdict_reload_extra(&mut self, base: usize, n: usize) {
-        // `pop_roots` of MapdictStorageMixin's `map` / `storage`. Follow
-        // forwarding in the snapshot first: a collecting `erase_unboxed`
-        // rewrites published slots, but a stub left in `self.map` looks
-        // like a PlainAttribute and `_mapdict_storage_length` then skips
-        // the grow (`PlainAttribute._switch_map_and_write_increase_storage1`).
-        // Callers re-pin after replacing either field.
-        debug_assert_eq!(n, 2, "Object extra is map plus storage");
-        pyre_object::gc_roots::normalize_roots(base, n);
-        self.map = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
-        self.storage = pyre_object::gc_roots::shadow_stack_get(base + 1)
+        let owner = pyre_object::gc_roots::shadow_stack_get(base);
+        pyre_object::mapdict::mapdict_typed_store_storage(owner, block);
+        _set_mapdict_map(
+            owner,
+            pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef,
+        );
+        instance_write_barrier(pyre_object::gc_roots::shadow_stack_get(base));
+        let owner = pyre_object::gc_roots::shadow_stack_get(base);
+        mapdict_storage_write_barrier(_mapdict_storage(owner));
+        let old = pyre_object::gc_roots::shadow_stack_get(base + 3)
             as *mut pyre_object::object_array::ItemsBlock;
+        if !std::ptr::eq(block, old) {
+            pyre_object::object_array::dealloc_instance_items_block(old);
+        }
     }
+}
+
+/// mapdict.py `_mapdict_init_empty` — allocate an instance, store `map`,
+/// leave storage null. Null when the allocation failed
+/// (`gc_alloc_failed_pending()` and null).
+///
+/// # Safety
+/// `map` must be a live map node, or the caller handles a null result.
+unsafe fn _mapdict_init_empty(map: MapRef) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[map as PyObjectRef]);
+    let obj = pyre_object::w_instance_new(pyre_object::PY_NULL);
+    if obj.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return pyre_object::PY_NULL;
+    }
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    unsafe {
+        _set_mapdict_map(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+        );
+    }
+    pyre_object::gc_roots::shadow_stack_get(obj_slot)
 }
 
 /// rerased `erase_unboxed` / `unerase_unboxed` (mapdict.py:38-41) — the
@@ -4945,6 +4386,45 @@ fn erase_unboxed(values: &[i64]) -> PyObjectRef {
             pyre_object::object_array::typed_items_block_items_base(block) as *mut i64,
             values.len(),
         );
+        block as PyObjectRef
+    }
+}
+
+/// `erase_unboxed(debug.make_sure_not_resized([val]))`. Null when the
+/// allocation failed. Can collect.
+fn erase_unboxed_single(val: i64) -> PyObjectRef {
+    unsafe {
+        let block = pyre_object::object_array::ll_new_int_items(1);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return pyre_object::PY_NULL;
+        }
+        *(pyre_object::object_array::typed_items_block_items_base(block) as *mut i64) = val;
+        block as PyObjectRef
+    }
+}
+
+/// `erase_unboxed(unboxed + [val])` (`rlist.py` `ll_concat`), for the
+/// `length` items of `unboxed`. Null when the allocation failed. Can collect.
+///
+/// # Safety
+/// `unboxed` must be a live erased list of `length` items.
+unsafe fn erase_unboxed_append(unboxed: PyObjectRef, length: usize, val: i64) -> PyObjectRef {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[unboxed]);
+    unsafe {
+        let block = pyre_object::object_array::ll_new_int_items(length as i64 + 1);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return pyre_object::PY_NULL;
+        }
+        pyre_object::object_array::ll_arraycopy_int_items_block(
+            unerase_unboxed(pyre_object::gc_roots::shadow_stack_get(base)),
+            block,
+            0,
+            0,
+            length as i64,
+        );
+        let items = pyre_object::object_array::typed_items_block_items_base(block) as *mut i64;
+        *items.add(length) = val;
         block as PyObjectRef
     }
 }
@@ -5005,19 +4485,23 @@ unsafe fn unboxed_setitem(slot: PyObjectRef, listindex: usize, val: i64) {
 /// # Safety
 /// `w_value` must be of the type named by `typ`.
 unsafe fn unbox_value(typ: UnboxType, w_value: PyObjectRef) -> i64 {
-    match typ {
-        UnboxType::Int => unsafe { pyre_object::w_int_get_value(w_value) },
+    if std::ptr::eq(typ, &pyre_object::pyobject::INT_TYPE) {
+        unsafe { pyre_object::w_int_get_value(w_value) }
+    } else {
+        debug_assert!(std::ptr::eq(typ, &pyre_object::pyobject::FLOAT_TYPE));
         // float2longlong (mapdict.py:577).
-        UnboxType::Float => unsafe { pyre_object::w_float_get_value(w_value) }.to_bits() as i64,
+        unsafe { pyre_object::w_float_get_value(w_value) }.to_bits() as i64
     }
 }
 
 /// mapdict.py `UnboxedPlainAttribute._box`.
 fn box_value(typ: UnboxType, val: i64) -> PyObjectRef {
-    match typ {
-        UnboxType::Int => pyre_object::w_int_new(val),
+    if std::ptr::eq(typ, &pyre_object::pyobject::INT_TYPE) {
+        pyre_object::w_int_new(val)
+    } else {
+        debug_assert!(std::ptr::eq(typ, &pyre_object::pyobject::FLOAT_TYPE));
         // longlong2float then `space.newfloat` (mapdict.py `_box`).
-        UnboxType::Float => pyre_object::newfloat(f64::from_bits(val as u64)),
+        pyre_object::newfloat(f64::from_bits(val as u64))
     }
 }
 
@@ -5087,37 +4571,33 @@ pub unsafe fn is_unboxable_float(w_value: PyObjectRef) -> bool {
 /// all boxed.
 ///
 /// # Safety
-/// `obj` must implement the mapdict storage protocol.
-unsafe fn convert_to_boxed<O: MapdictObject>(obj: &mut O) -> MapRef {
+/// `obj` must be a live mapdict carrier.
+unsafe fn convert_to_boxed(obj: PyObjectRef) -> MapRef {
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra) = unsafe { mapdict_pin_source(obj) };
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let map = obj._get_mapdict_map();
-    let new_obj = match unsafe { node_copy(map, obj) } {
+    let base = pyre_object::gc_roots::pin_roots(&[obj]);
+    let map = unsafe { _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base)) };
+    let new_obj = match unsafe { node_copy(map, pyre_object::gc_roots::shadow_stack_get(base)) } {
         Ok(new_obj) => new_obj,
         Err(()) => {
-            let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-            return obj._get_mapdict_map();
+            return unsafe { _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base)) };
         }
     };
-    let map_slot = pyre_object::gc_roots::pin_roots(&[
-        new_obj.map as PyObjectRef,
-        new_obj.storage as PyObjectRef,
-    ]);
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    obj._set_mapdict_storage_and_map(
-        pyre_object::gc_roots::shadow_stack_get(map_slot + 1)
-            as *mut pyre_object::object_array::ItemsBlock,
-        pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
-    );
+    let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(new_obj);
+    unsafe {
+        _set_mapdict_storage_and_map(
+            pyre_object::gc_roots::shadow_stack_get(base),
+            _mapdict_storage(pyre_object::gc_roots::shadow_stack_get(new_obj_slot)),
+            _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(new_obj_slot)),
+        );
+    }
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
-        let obj = unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) };
-        return obj._get_mapdict_map();
+        return unsafe { _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base)) };
     }
     // `_set_mapdict_storage_and_map` allocates (`framework.py` push/pop roots).
     // mapdict.py `UnboxedPlainAttribute._convert_to_boxed` returns `map` after
-    // that call; reload it from the rooted slot.
-    pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef
+    // that call; reload it from the rebuilt instance.
+    unsafe { _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base)) }
 }
 
 /// mapdict.py `UnboxedPlainAttribute._direct_write` type-change tail —
@@ -5126,40 +4606,32 @@ unsafe fn convert_to_boxed<O: MapdictObject>(obj: &mut O) -> MapRef {
 /// `allow_unboxing` was just frozen off).
 ///
 /// # Safety
-/// `obj` must implement the mapdict storage protocol.
-unsafe fn convert_to_boxed_and_write<O: MapdictObject>(
-    obj: &mut O,
+/// `obj` must be a live mapdict carrier.
+unsafe fn convert_to_boxed_and_write(
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
     w_value: PyObjectRef,
 ) {
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, value_slot) =
-        unsafe { mapdict_pin_source_with(obj, &[w_value]) };
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    unsafe { convert_to_boxed(obj) };
+    let base = pyre_object::gc_roots::pin_roots(&[obj, w_value]);
+    unsafe { convert_to_boxed(pyre_object::gc_roots::shadow_stack_get(base)) };
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
         return;
     }
-    // `_convert_to_boxed` replaced the carrier's map and storage. Root its
-    // new fields, rather than restoring the pre-conversion snapshot.
-    let obj = unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) };
-    let extra = obj.mapdict_pin_extra();
-    mapdict_apply_extra(obj, extra);
-    let map = obj._get_mapdict_map();
+    let map = unsafe { _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base)) };
     let map_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(map as PyObjectRef);
     // `convert_to_boxed` (`UnboxedPlainAttribute._convert_to_boxed`) may
     // collect; its returned map lives in this frame's rooted slot for
     // `node_write`. Reload `obj` (`PlainAttribute.copy` livevar).
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
     let _ = unsafe {
         node_write(
             pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
-            obj,
+            pyre_object::gc_roots::shadow_stack_get(base),
             name,
             attrkind,
-            pyre_object::gc_roots::shadow_stack_get(value_slot),
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         )
     };
 }
@@ -5169,9 +4641,11 @@ unsafe fn convert_to_boxed_and_write<O: MapdictObject>(
 /// # Safety
 /// `w_value` must point to a live object.
 unsafe fn value_has_unbox_type(typ: UnboxType, w_value: PyObjectRef) -> bool {
-    match typ {
-        UnboxType::Int => unsafe { is_unboxable_int(w_value) },
-        UnboxType::Float => unsafe { is_unboxable_float(w_value) },
+    if std::ptr::eq(typ, &pyre_object::pyobject::INT_TYPE) {
+        unsafe { is_unboxable_int(w_value) }
+    } else {
+        debug_assert!(std::ptr::eq(typ, &pyre_object::pyobject::FLOAT_TYPE));
+        unsafe { is_unboxable_float(w_value) }
     }
 }
 
@@ -5249,26 +4723,25 @@ pub unsafe fn attribute_read_unboxed(attr: MapRef, obj: PyObjectRef) -> PyObject
 ///
 /// # Safety
 /// `attr` must point to a live `PlainAttribute` map node.
-pub unsafe fn prim_direct_read<O: MapdictObject>(attr: MapRef, obj: &O) -> PyObjectRef {
+pub unsafe fn prim_direct_read(attr: MapRef, obj: PyObjectRef) -> PyObjectRef {
     if unsafe { (*attr).is_unboxed_plain() } {
         let u = unsafe { (*attr).as_unboxed_plain() };
         // `UnboxedPlainAttribute._prim_direct_read`: box the longlong at
         // (storageindex, listindex).
-        let slot = obj._mapdict_read_storage(u.base.storageindex);
+        let slot = unsafe { _mapdict_read_storage(obj, u.base.storageindex) };
         let raw = unsafe { unboxed_getitem(slot, u.listindex) };
         let w_res = box_value(u.typ, raw);
         // This is `_prim_direct_read` (`UnboxedPlainAttribute._prim_direct_read`),
         // the non-converting read shared by node_read / copy_attr /
         // reorder_and_add / materialize. `_direct_read`'s lazy migrate-to-boxed
         // side effect (`UnboxedPlainAttribute._direct_read`, when the class has
-        // frozen unboxing) lives at the getattr boundary in `direct_read`,
-        // which `&mut` access permits there; here `&obj` stays pure.
+        // frozen unboxing) lives at the getattr boundary in `direct_read`.
         w_res
     } else {
         // mapdict.py `PlainAttribute._prim_direct_read` — boxed value
         // straight out of the slot.
         let p = unsafe { (*attr).as_plain() };
-        obj._mapdict_read_storage(p.storageindex)
+        unsafe { _mapdict_read_storage(obj, p.storageindex) }
     }
 }
 
@@ -5277,18 +4750,14 @@ pub unsafe fn prim_direct_read<O: MapdictObject>(attr: MapRef, obj: &O) -> PyObj
 ///
 /// # Safety
 /// `attr` must point to a live `PlainAttribute` map node.
-pub unsafe fn plain_direct_write<O: MapdictObject>(
-    attr: MapRef,
-    obj: &mut O,
-    w_value: PyObjectRef,
-) {
+pub unsafe fn plain_direct_write(attr: MapRef, obj: PyObjectRef, w_value: PyObjectRef) {
     if unsafe { (*attr).is_unboxed_plain() } {
         let u = unsafe { (*attr).as_unboxed_plain() };
         if unsafe { value_has_unbox_type(u.typ, w_value) } {
             // `UnboxedPlainAttribute._direct_write` — same type: update the
             // longlong in place.
             let val = unsafe { unbox_value(u.typ, w_value) };
-            let slot = obj._mapdict_read_storage(u.base.storageindex);
+            let slot = unsafe { _mapdict_read_storage(obj, u.base.storageindex) };
             unsafe {
                 unboxed_setitem(slot, u.listindex, val);
             }
@@ -5299,31 +4768,29 @@ pub unsafe fn plain_direct_write<O: MapdictObject>(
             // `set_allow_unboxing` can wait for a collection: read the node
             // first and root what is used afterwards.
             let attrkind = u.base.attrkind;
-            let with = [
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[
+                obj,
                 w_value,
                 u.base.name as PyObjectRef,
                 u.base.base.terminator as PyObjectRef,
-            ];
-            let _roots = pyre_object::gc_roots::push_roots();
-            let (obj_ptr, owner_slot, extra, value_slot) =
-                unsafe { mapdict_pin_source_with(obj, &with) };
-            let terminator = pyre_object::gc_roots::shadow_stack_get(value_slot + 2) as MapRef;
+            ]);
+            let terminator = pyre_object::gc_roots::shadow_stack_get(base + 3) as MapRef;
             unsafe { (*terminator).as_terminator() }.set_allow_unboxing(false);
-            let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-            let name = pyre_object::gc_roots::shadow_stack_get(value_slot + 1);
+            let name = pyre_object::gc_roots::shadow_stack_get(base + 2);
             unsafe {
                 convert_to_boxed_and_write(
-                    obj,
+                    pyre_object::gc_roots::shadow_stack_get(base),
                     utf8_payload_wtf8(name as *const UnicodeValueStorage),
                     attrkind,
-                    pyre_object::gc_roots::shadow_stack_get(value_slot),
+                    pyre_object::gc_roots::shadow_stack_get(base + 1),
                 )
             };
         }
     } else {
         let p = unsafe { (*attr).as_plain() };
         let storageindex = p.storageindex;
-        obj._mapdict_write_storage(storageindex, w_value);
+        unsafe { _mapdict_write_storage(obj, storageindex, w_value) };
     }
 }
 
@@ -5335,9 +4802,9 @@ pub unsafe fn plain_direct_write<O: MapdictObject>(
 ///
 /// # Safety
 /// `term` must point to a live Terminator map node.
-unsafe fn terminator_read_checked<O: MapdictObject>(
+unsafe fn terminator_read_checked(
     term: MapRef,
-    obj: &O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
 ) -> Result<Option<PyObjectRef>, PyError> {
@@ -5350,8 +4817,14 @@ unsafe fn terminator_read_checked<O: MapdictObject>(
             // probe compares against whatever the bucket holds, so a stored
             // non-string key whose hash collides can reach a user `__eq__`
             // that raises, and that must not read back as a miss.
-            let w_dict = obj.getdict();
-            let backing = crate::type_methods::resolve_dict_backing(w_dict);
+            let _roots = pyre_object::gc_roots::push_roots();
+            let base = pyre_object::gc_roots::pin_roots(&[obj]);
+            let w_dict = _obj_getdict(pyre_object::gc_roots::shadow_stack_get(base));
+            let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_dict);
+            let backing = crate::type_methods::resolve_dict_backing(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+            );
             unsafe { pyre_object::dictmultiobject::w_dict_getitem_wtf8_checked(backing, name) }
                 .map_err(|_| {
                     crate::baseobjspace::take_pending_dict_key_error(
@@ -5368,9 +4841,9 @@ unsafe fn terminator_read_checked<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
-pub unsafe fn node_read<O: MapdictObject>(
+pub unsafe fn node_read(
     self_node: MapRef,
-    obj: &O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
 ) -> Option<PyObjectRef> {
@@ -5402,14 +4875,7 @@ pub unsafe fn node_read_converting(
         // helpers as `node_read_checked`; the non-pure arm is `_direct_read`,
         // whose unboxed conversion tail lives in `direct_read`.
         Some(attr) => Ok(Some(unsafe { direct_read(attr, obj) })),
-        None => unsafe {
-            terminator_read_checked(
-                (*self_node).terminator,
-                &mapdict_carrier(obj),
-                name,
-                attrkind,
-            )
-        },
+        None => unsafe { terminator_read_checked((*self_node).terminator, obj, name, attrkind) },
     }
 }
 
@@ -5418,25 +4884,21 @@ pub unsafe fn node_read_converting(
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
-pub unsafe fn node_read_checked<O: MapdictObject>(
+pub unsafe fn node_read_checked(
     self_node: MapRef,
-    obj: &O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
 ) -> Result<Option<PyObjectRef>, PyError> {
     match unsafe { find_map_attr(self_node, name, attrkind) } {
         // mapdict.py `AbstractAttribute.read` after `find_map_attr`. A live
         // instance shares the boxed / unboxed helper with the jitted LOAD_ATTR
-        // walk; the transient `Object` carrier has no heap identity and keeps
-        // the generic prim read (`isconstant(obj)` is false for that carrier).
+        // walk.
         Some(attr) => {
-            let owner = obj.mapdict_gc_owner();
-            if owner.is_null() {
-                Ok(Some(unsafe { prim_direct_read(attr, obj) }))
-            } else if unsafe { (*attr).is_unboxed_plain() } {
-                Ok(Some(unsafe { attribute_read_unboxed(attr, owner) }))
+            if unsafe { (*attr).is_unboxed_plain() } {
+                Ok(Some(unsafe { attribute_read_unboxed(attr, obj) }))
             } else {
-                Ok(Some(unsafe { attribute_read(attr, owner) }))
+                Ok(Some(unsafe { attribute_read(attr, obj) }))
             }
         }
         None => unsafe { terminator_read_checked((*self_node).terminator, obj, name, attrkind) },
@@ -5456,51 +4918,27 @@ pub unsafe fn node_read_checked<O: MapdictObject>(
 ///
 /// # Safety
 /// `attr_node` must point to a live `PlainAttribute`; `obj` to a live carrier.
-unsafe fn copy_attr<O: MapdictObject>(
-    attr_node: MapRef,
-    obj: &mut O,
-    new_obj: &mut Object,
-) -> bool {
+unsafe fn copy_attr(attr_node: MapRef, obj: PyObjectRef, new_obj: PyObjectRef) -> bool {
     // `PlainAttribute._copy_attr`: `obj` is a GC livevar (`collectanalyzer`).
     // `pin_root` / `box_value` / `add_attr` (`erase_unboxed`, `malloc_varsize`)
     // collect; pin the instance and reload before every use.
     let _roots = pyre_object::gc_roots::push_roots();
-    // Publish `new_obj`'s MapdictStorageMixin fields with the source
-    // instance so the first normalize cannot collect an unrooted terminator.
-    let (obj_ptr, owner_slot, extra, attr_slot) = unsafe {
-        mapdict_pin_source_with(
-            obj,
-            &[
-                attr_node as PyObjectRef,
-                new_obj.map as PyObjectRef,
-                new_obj.storage as PyObjectRef,
-            ],
-        )
-    };
-    let map_slot = attr_slot + 1;
-    let extra_new = Some((map_slot, 2));
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    mapdict_apply_extra(new_obj, extra_new);
-    let value_slot = pyre_object::gc_roots::pin_roots(&[unsafe {
+    let base = pyre_object::gc_roots::pin_roots(&[attr_node as PyObjectRef, obj, new_obj]);
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(unsafe {
         prim_direct_read(
-            pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef,
-            obj,
+            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
         )
-    }]);
-    let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    // `_prim_direct_read` / `pin_roots` collect. Re-read `new_obj` from the
-    // snapshot (`PlainAttribute._copy_attr`) before `add_attr`.
-    pyre_object::gc_roots::normalize_roots(attr_slot, 3);
-    mapdict_apply_extra(new_obj, extra_new);
+    });
     let (name, attrkind) = {
-        let p =
-            unsafe { (*(pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef)).as_plain() };
+        let p = unsafe { (*(pyre_object::gc_roots::shadow_stack_get(base) as MapRef)).as_plain() };
         (unsafe { p.name_wtf8() }, p.attrkind)
     };
     unsafe {
         add_attr(
-            pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
-            new_obj,
+            _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base + 2)),
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
             name,
             attrkind,
             pyre_object::gc_roots::shadow_stack_get(value_slot),
@@ -5508,7 +4946,7 @@ unsafe fn copy_attr<O: MapdictObject>(
     }
 }
 
-/// `Terminator.copy` / `PlainAttribute.copy` — build a fresh `Object` carrier
+/// `Terminator.copy` / `PlainAttribute.copy` — build a fresh carrier
 /// holding the same attributes as `obj` (in canonical order: the back-chain is
 /// copied bottom-up, then the node re-adds itself). `Err(())` when
 /// `PlainAttribute._copy_attr` / `AbstractAttribute.add_attr` fails; the
@@ -5516,44 +4954,46 @@ unsafe fn copy_attr<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node` and its `back` chain must point to live map nodes.
-unsafe fn node_copy<O: MapdictObject>(self_node: MapRef, obj: &mut O) -> Result<Object, ()> {
+unsafe fn node_copy(self_node: MapRef, obj: PyObjectRef) -> Result<PyObjectRef, ()> {
     // `PlainAttribute.copy`: `obj` is a GC livevar (`collectanalyzer`).
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, self_slot) =
-        unsafe { mapdict_pin_source_with(obj, &[self_node as PyObjectRef]) };
-    let self_node = pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef;
+    let base = pyre_object::gc_roots::pin_roots(&[self_node as PyObjectRef, obj]);
+    let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
     if unsafe { (*self_node).is_plain() } {
         let back = unsafe { (*self_node).as_plain() }.back;
         let back_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(back as PyObjectRef);
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-        let mut new_obj = unsafe {
+        let new_obj = unsafe {
             node_copy(
                 pyre_object::gc_roots::shadow_stack_get(back_slot) as MapRef,
-                obj,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
             )?
         };
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+        let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(new_obj);
         if !unsafe {
             copy_attr(
-                pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                obj,
-                &mut new_obj,
+                pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(new_obj_slot),
             )
         } {
             return Err(());
         }
-        Ok(new_obj)
+        Ok(pyre_object::gc_roots::shadow_stack_get(new_obj_slot))
     } else {
         // Terminator.copy: empty carrier on this terminator.
-        Ok(Object::new_empty(
-            pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-        ))
+        let result =
+            unsafe { _mapdict_init_empty(pyre_object::gc_roots::shadow_stack_get(base) as MapRef) };
+        if result.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(());
+        }
+        Ok(result)
     }
 }
 
 /// `Terminator.set_terminator`, `PlainAttribute.set_terminator`,
-/// `DevolvedDictTerminator.set_terminator` — rebuild a fresh `Object` carrier
+/// `DevolvedDictTerminator.set_terminator` — rebuild a fresh carrier
 /// holding `obj`'s attributes (canonical order, like `node_copy`) but rooted
 /// at `new_terminator`. A devolved root re-roots onto `new_terminator`'s paired
 /// devolved terminator so the instance stays devolved. `Err(())` when
@@ -5561,47 +5001,46 @@ unsafe fn node_copy<O: MapdictObject>(self_node: MapRef, obj: &mut O) -> Result<
 ///
 /// # Safety
 /// `self_node`/its `back` chain and `new_terminator` must point to live map nodes.
-unsafe fn node_set_terminator<O: MapdictObject>(
+unsafe fn node_set_terminator(
     self_node: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     new_terminator: MapRef,
-) -> Result<Object, ()> {
+) -> Result<PyObjectRef, ()> {
     // `PlainAttribute.set_terminator` walks `copy`/`_copy_attr`; `obj` is a
     // GC livevar (`collectanalyzer`).
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, base) = unsafe {
-        mapdict_pin_source_with(
-            obj,
-            &[self_node as PyObjectRef, new_terminator as PyObjectRef],
-        )
-    };
+    let base = pyre_object::gc_roots::pin_roots(&[
+        self_node as PyObjectRef,
+        obj,
+        new_terminator as PyObjectRef,
+    ]);
     let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
-    let new_terminator = pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef;
+    let new_terminator = pyre_object::gc_roots::shadow_stack_get(base + 2) as MapRef;
     if unsafe { (*self_node).is_plain() } {
         // `PlainAttribute.set_terminator` — recurse into `back` with the new
         // terminator, then re-add this attribute.
         let back = unsafe { (*self_node).as_plain() }.back;
         let back_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(back as PyObjectRef);
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-        let mut new_obj = unsafe {
+        let new_obj = unsafe {
             node_set_terminator(
                 pyre_object::gc_roots::shadow_stack_get(back_slot) as MapRef,
-                obj,
-                pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(base + 2) as MapRef,
             )?
         };
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+        let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(new_obj);
         if !unsafe {
             copy_attr(
                 pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
-                obj,
-                &mut new_obj,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(new_obj_slot),
             )
         } {
             return Err(());
         }
-        Ok(new_obj)
+        Ok(pyre_object::gc_roots::shadow_stack_get(new_obj_slot))
     } else {
         // `Terminator.set_terminator` — empty carrier on `new_terminator`;
         // `DevolvedDictTerminator.set_terminator` re-targets a devolved root
@@ -5616,7 +5055,11 @@ unsafe fn node_set_terminator<O: MapdictObject>(
             }
             _ => new_terminator,
         };
-        Ok(Object::new_empty(term))
+        let result = unsafe { _mapdict_init_empty(term) };
+        if result.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
+            return Err(());
+        }
+        Ok(result)
     }
 }
 
@@ -5628,18 +5071,16 @@ unsafe fn node_set_terminator<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node` and its `back` chain must point to live map nodes.
-unsafe fn node_delete<O: MapdictObject>(
+unsafe fn node_delete(
     self_node: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
-) -> Result<Option<Object>, ()> {
+) -> Result<Option<PyObjectRef>, ()> {
     // `PlainAttribute.delete`: `obj` is a GC livevar (`collectanalyzer`).
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, self_slot) =
-        unsafe { mapdict_pin_source_with(obj, &[self_node as PyObjectRef]) };
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let self_node = pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef;
+    let base = pyre_object::gc_roots::pin_roots(&[self_node as PyObjectRef, obj]);
+    let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
     if unsafe { (*self_node).is_plain() } {
         let p = unsafe { (*self_node).as_plain() };
         if attrkind == p.attrkind && unsafe { p.name_wtf8() } == name {
@@ -5647,28 +5088,37 @@ unsafe fn node_delete<O: MapdictObject>(
             // from `back` (which excludes this node).
             p.set_ever_mutated(true);
             let back = unsafe {
-                (*(pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef))
+                (*(pyre_object::gc_roots::shadow_stack_get(base) as MapRef))
                     .as_plain()
                     .back
             };
-            return unsafe { node_copy(back, obj) }.map(Some);
+            return unsafe { node_copy(back, pyre_object::gc_roots::shadow_stack_get(base + 1)) }
+                .map(Some);
         }
         // `PlainAttribute.delete` — recurse, then re-add this surviving
         // attribute.
         let back = p.back;
-        match unsafe { node_delete(back, obj, name, attrkind)? } {
-            Some(mut new_obj) => {
-                let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+        match unsafe {
+            node_delete(
+                back,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                name,
+                attrkind,
+            )?
+        } {
+            Some(new_obj) => {
+                let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(new_obj);
                 if !unsafe {
                     copy_attr(
-                        pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                        obj,
-                        &mut new_obj,
+                        pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                        pyre_object::gc_roots::shadow_stack_get(base + 1),
+                        pyre_object::gc_roots::shadow_stack_get(new_obj_slot),
                     )
                 } {
                     return Err(());
                 }
-                Ok(Some(new_obj))
+                Ok(Some(pyre_object::gc_roots::shadow_stack_get(new_obj_slot)))
             }
             None => Ok(None),
         }
@@ -5682,25 +5132,27 @@ unsafe fn node_delete<O: MapdictObject>(
             // `DevolvedDictTerminator.delete` swallows KeyError), then return
             // an empty carrier on this terminator (`Terminator.copy`).
             TerminatorKind::Devolved if attrkind == DICT => {
-                let _roots = pyre_object::gc_roots::push_roots();
-                let w_dict = obj.getdict();
-                let backing_slot =
-                    pyre_object::gc_roots::pin_roots(&[crate::type_methods::resolve_dict_backing(
-                        w_dict,
-                    )]);
+                let w_dict = _obj_getdict(pyre_object::gc_roots::shadow_stack_get(base + 1));
+                let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(w_dict);
+                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(crate::type_methods::resolve_dict_backing(
+                    pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                ));
                 let w_key = pyre_object::w_str_from_wtf8_managed(name.to_owned());
+                let key_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(w_key);
                 unsafe {
                     pyre_object::w_dict_delitem(
                         pyre_object::gc_roots::shadow_stack_get(backing_slot),
-                        w_key,
+                        pyre_object::gc_roots::shadow_stack_get(key_slot),
                     )
                 };
                 // Reload `obj` after `w_dict_delitem` (`PlainAttribute.delete`).
-                let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
                 unsafe {
                     node_copy(
-                        pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                        obj,
+                        pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                        pyre_object::gc_roots::shadow_stack_get(base + 1),
                     )
                 }
                 .map(Some)
@@ -5719,44 +5171,41 @@ unsafe fn node_delete<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node` and its `back` chain must point to live map nodes.
-unsafe fn node_remove_dict_entries<O: MapdictObject>(
-    self_node: MapRef,
-    obj: &mut O,
-) -> Result<Object, ()> {
+unsafe fn node_remove_dict_entries(self_node: MapRef, obj: PyObjectRef) -> Result<PyObjectRef, ()> {
     // `PlainAttribute.remove_dict_entries` / `Terminator.remove_dict_entries`
     // walk `copy`/`_copy_attr`; `obj` is a GC livevar (`collectanalyzer`).
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, self_slot) =
-        unsafe { mapdict_pin_source_with(obj, &[self_node as PyObjectRef]) };
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let self_node = pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef;
+    let base = pyre_object::gc_roots::pin_roots(&[self_node as PyObjectRef, obj]);
+    let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
     if unsafe { (*self_node).is_plain() } {
         let p = unsafe { (*self_node).as_plain() };
         let attrkind = p.attrkind;
         let back = p.back;
         // `PlainAttribute.remove_dict_entries` — recurse into `back` first.
-        let mut new_obj = unsafe { node_remove_dict_entries(back, obj)? };
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+        let new_obj = unsafe {
+            node_remove_dict_entries(back, pyre_object::gc_roots::shadow_stack_get(base + 1))?
+        };
+        let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(new_obj);
         // Re-add this attribute unless it is a DICT entry.
         if attrkind != DICT
             && !unsafe {
                 copy_attr(
-                    pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                    obj,
-                    &mut new_obj,
+                    pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                    pyre_object::gc_roots::shadow_stack_get(base + 1),
+                    pyre_object::gc_roots::shadow_stack_get(new_obj_slot),
                 )
             }
         {
             return Err(());
         }
-        Ok(new_obj)
+        Ok(pyre_object::gc_roots::shadow_stack_get(new_obj_slot))
     } else {
         // `Terminator.remove_dict_entries` = `self.copy(obj)`.
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
         unsafe {
             node_copy(
-                pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                obj,
+                pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
             )
         }
     }
@@ -5780,19 +5229,17 @@ unsafe fn node_remove_dict_entries<O: MapdictObject>(
 /// # Safety
 /// `self_node` and its `back` chain must point to live map nodes; `w_dict` must
 /// be a live `W_DictObject` on its post-switch strategy.
-unsafe fn node_materialize_dict<O: MapdictObject>(
+unsafe fn node_materialize_dict(
     self_node: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     w_dict: PyObjectRef,
-) -> Result<Object, ()> {
+) -> Result<PyObjectRef, ()> {
     // `PlainAttribute.materialize_r_dict` / `materialize_str_dict`: `obj` is a
     // GC livevar (`collectanalyzer`).
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, base) =
-        unsafe { mapdict_pin_source_with(obj, &[self_node as PyObjectRef, w_dict]) };
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+    let base = pyre_object::gc_roots::pin_roots(&[self_node as PyObjectRef, obj, w_dict]);
     let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
-    let dict_slot = base + 1;
+    let dict_slot = base + 2;
     if unsafe { (*self_node).is_plain() } {
         let p = unsafe { (*self_node).as_plain() };
         let back = p.back;
@@ -5802,14 +5249,15 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
         // the dict and the value and read both back at the store.
         // `PlainAttribute.materialize_r_dict` / `materialize_str_dict` —
         // recurse into `back` first.
-        let mut new_obj = unsafe {
+        let new_obj = unsafe {
             node_materialize_dict(
                 back,
-                obj,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
                 pyre_object::gc_roots::shadow_stack_get(dict_slot),
             )?
         };
-        let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+        let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(new_obj);
         let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
         let (attrkind, name) = {
             let p = unsafe { (*self_node).as_plain() };
@@ -5820,33 +5268,35 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
             // (`dict_w[space.newtext(name)] = self._prim_direct_read(obj)`).
             // `prim_direct_read` performs that prim read, boxing the slot
             // when the attribute is unboxed.
-            //
-            // The carrier the recursion returned is a host-stack value the
-            // collector does not update.
-            let extra_new = new_obj.mapdict_pin_extra();
-            let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-            let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
-            let value_slot =
-                pyre_object::gc_roots::pin_roots(&[unsafe { prim_direct_read(self_node, obj) }]);
+            let value_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(unsafe {
+                prim_direct_read(self_node, pyre_object::gc_roots::shadow_stack_get(base + 1))
+            });
             let w_attr = pyre_object::unicodeobject::box_str_constant(name);
+            let attr_name_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_attr);
             unsafe {
                 pyre_object::w_dict_store(
                     pyre_object::gc_roots::shadow_stack_get(dict_slot),
-                    w_attr,
+                    pyre_object::gc_roots::shadow_stack_get(attr_name_slot),
                     pyre_object::gc_roots::shadow_stack_get(value_slot),
                 )
             };
-            // Reload `Object` after `w_dict_store` (`materialize_str_dict`).
-            mapdict_apply_extra(&mut new_obj, extra_new);
             if pyre_object::gc_hook::gc_alloc_failed_pending() {
                 return Err(());
             }
-        } else if !unsafe { copy_attr(self_node, obj, &mut new_obj) } {
+        } else if !unsafe {
+            copy_attr(
+                self_node,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(new_obj_slot),
+            )
+        } {
             // `PlainAttribute.materialize_r_dict` re-adds a non-DICT attribute
             // through `_copy_attr`; stop the walk when that fails.
             return Err(());
         }
-        Ok(new_obj)
+        Ok(pyre_object::gc_roots::shadow_stack_get(new_obj_slot))
     } else {
         // `DictTerminator.materialize_*` → `_make_devolved`: an empty carrier
         // on the paired DevolvedDictTerminator.
@@ -5854,7 +5304,11 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
         match t.kind {
             TerminatorKind::Dict => {
                 let devolved = t.devolved_dict_terminator.get();
-                Ok(Object::new_empty(devolved))
+                let result = unsafe { _mapdict_init_empty(devolved) };
+                if result.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(());
+                }
+                Ok(result)
             }
             // `AbstractAttribute.materialize_r_dict` — the abstract base
             // raises; materialise only ever runs on a not-yet-devolved
@@ -5870,11 +5324,10 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
 /// mapdict.py `materialize_r_dict` / 1310-1313 `materialize_str_dict`
 /// (module-level) — run the chain over `obj`'s map to fill `w_dict`, then
 /// transplant the rebuilt (devolved) storage+map back onto `obj`. The backing
-/// instance is always a `W_ObjectObject` (the only `MapdictDictSupport`
-/// carrier whose `__dict__` adopts `MapDictStrategy`).
+/// instance is the live mapdict carrier whose `__dict__` adopts `MapDictStrategy`.
 ///
 /// # Safety
-/// `obj` must be a live `W_ObjectObject`; `w_dict` a live `W_DictObject` on
+/// `obj` must be a live mapdict carrier; `w_dict` a live `W_DictObject` on
 /// its post-switch strategy.
 unsafe fn materialize_dict(obj: PyObjectRef, w_dict: PyObjectRef) {
     // Filling `w_dict` allocates — boxed attribute names, the dict stores, and
@@ -5889,19 +5342,25 @@ unsafe fn materialize_dict(obj: PyObjectRef, w_dict: PyObjectRef) {
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_dict]);
     let dict_slot = obj_slot + 1;
     let new_obj = unsafe {
-        let mut inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        let map = inst._get_mapdict_map();
+        let map = _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(obj_slot));
         node_materialize_dict(
             map,
-            &mut inst,
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
             pyre_object::gc_roots::shadow_stack_get(dict_slot),
         )
     };
     let Ok(new_obj) = new_obj else {
         return;
     };
-    let mut inst = unsafe { mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot)) };
-    inst._set_mapdict_storage_and_map(new_obj.storage, new_obj.map);
+    let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(new_obj);
+    unsafe {
+        _set_mapdict_storage_and_map(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            _mapdict_storage(pyre_object::gc_roots::shadow_stack_get(new_obj_slot)),
+            _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(new_obj_slot)),
+        );
+    }
 }
 
 // ── write path (mapdict.py, 312-321, 668-691) ──────────────────
@@ -5914,12 +5373,13 @@ unsafe fn new_cached_attribute_holder(
     name: *mut UnicodeValueStorage,
     attrkind: u16,
     back: MapRef,
-    unbox_type: Option<UnboxType>,
+    unbox_type: UnboxType,
     order: usize,
 ) -> *const CachedAttributeHolder {
-    let attr = match unbox_type {
-        None => unsafe { new_plain_attribute(name, attrkind, back, order) },
-        Some(typ) => unsafe { new_unboxed_plain_attribute(name, attrkind, back, order, typ) },
+    let attr = if unbox_type.is_null() {
+        unsafe { new_plain_attribute(name, attrkind, back, order) }
+    } else {
+        unsafe { new_unboxed_plain_attribute(name, attrkind, back, order, unbox_type) }
     };
     // mapdict.py `CachedAttributeHolder.__init__` constructs `PlainAttribute`
     // / `UnboxedPlainAttribute` first; a failed malloc raises MemoryError.
@@ -5948,13 +5408,10 @@ unsafe fn new_cached_attribute_holder(
 ///
 /// # Safety
 /// `holder` must point to a live `CachedAttributeHolder`.
-unsafe fn holder_pick_attr(
-    holder: *const CachedAttributeHolder,
-    unbox_type: Option<UnboxType>,
-) -> MapRef {
+unsafe fn holder_pick_attr(holder: *const CachedAttributeHolder, unbox_type: UnboxType) -> MapRef {
     let h = unsafe { &*holder };
     let typ = h.typ.get();
-    if typ.is_none() || typ == unbox_type {
+    if typ.is_null() || typ == unbox_type {
         return h.attr.get();
     }
     // The cached attribute was unboxed but the new value has a different type;
@@ -5964,7 +5421,7 @@ unsafe fn holder_pick_attr(
     let h = unsafe {
         &*(pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder)
     };
-    h.set_typ(None);
+    h.set_typ(std::ptr::null());
     // `set_typ` may sweep a quasi-immut field and park. Reload the holder
     // before reading `order` / `attr` (`mapdict.py CachedAttributeHolder.pick_attr`).
     let h = unsafe {
@@ -6023,7 +5480,7 @@ unsafe fn get_new_attr(
     self_node: MapRef,
     name: &Wtf8,
     attrkind: u16,
-    unbox_type: Option<UnboxType>,
+    unbox_type: UnboxType,
 ) -> *const CachedAttributeHolder {
     let key = (name.to_owned(), attrkind);
     // PyPy mutates this ordinary per-node dict while holding the GIL
@@ -6081,7 +5538,7 @@ unsafe fn find_branch_to_move_into(
     self_node: MapRef,
     name: &Wtf8,
     attrkind: u16,
-    unbox_type: Option<UnboxType>,
+    unbox_type: UnboxType,
 ) -> (usize, *const CachedAttributeHolder) {
     let mut current = self_node;
     let mut current_order = usize::MAX; // sys.maxint
@@ -6135,7 +5592,7 @@ unsafe fn find_branch_to_move_into_readonly(
     self_node: MapRef,
     name: &Wtf8,
     attrkind: u16,
-    _unbox_type: Option<UnboxType>,
+    _unbox_type: UnboxType,
 ) -> Option<(usize, *const CachedAttributeHolder)> {
     let mut current_order = usize::MAX; // sys.maxint
     let mut number_to_readd = 0usize;
@@ -6240,7 +5697,7 @@ pub unsafe fn setattr_would_force_quasi_immut(
     let (_, holder) =
         unsafe { find_branch_to_move_into_readonly(map, name, attrkind, unbox_type) }?;
     let typ = unsafe { (*holder).typ.get() };
-    if typ.is_some() && typ != unbox_type {
+    if !typ.is_null() && typ != unbox_type {
         Some(MapdictQmutTarget::HolderTyp(holder))
     } else {
         None
@@ -6286,124 +5743,22 @@ pub unsafe fn delattr_would_force_quasi_immut(
 
 /// mapdict.py `AbstractAttribute._pick_unbox_type`.
 ///
-/// Returns the unbox type when the terminator allows unboxing and the value is
-/// an unboxable int (`ALLOW_UNBOXING_INTS`) or float.
+/// Returns `INT_TYPE` or `FLOAT_TYPE` when the terminator allows unboxing and
+/// the value is an unboxable int (`ALLOW_UNBOXING_INTS`) or float; null otherwise.
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes; `w_value` to a live
 /// object.
-unsafe fn pick_unbox_type(self_node: MapRef, w_value: PyObjectRef) -> Option<UnboxType> {
+unsafe fn pick_unbox_type(self_node: MapRef, w_value: PyObjectRef) -> UnboxType {
     let term = unsafe { &*map_terminator(self_node) };
     if term.allow_unboxing.get() {
         if ALLOW_UNBOXING_INTS && unsafe { is_unboxable_int(w_value) } {
-            return Some(UnboxType::Int);
+            return &pyre_object::pyobject::INT_TYPE as *const _;
         } else if unsafe { is_unboxable_float(w_value) } {
-            return Some(UnboxType::Float);
+            return &pyre_object::pyobject::FLOAT_TYPE as *const _;
         }
     }
-    None
-}
-
-/// Publish `owner` and `with` without normalizing.
-///
-/// A later [`MapdictObject::mapdict_pin_extra`] may collect
-/// (`normalize_published_run`). These slots are already PUBLISHED roots for
-/// that collection even before they are normalized (`W_ObjectObject`-style
-/// extra is `self.storage` on a null-owner carrier). Callers normalize this
-/// contiguous run after extra is published (`framework.py` `push_roots`).
-///
-/// Returns `(owner_slot, with_base)`. `with_base` is the first extra slot
-/// when `with` is non-empty.
-#[inline]
-fn mapdict_publish_owner_with(owner: PyObjectRef, with: &[PyObjectRef]) -> (Option<usize>, usize) {
-    let owner_slot = if owner.is_null() {
-        None
-    } else {
-        Some(pyre_object::gc_roots::publish_roots(&[owner]))
-    };
-    let with_base = if with.is_empty() {
-        0
-    } else {
-        pyre_object::gc_roots::publish_roots(with)
-    };
-    (owner_slot, with_base)
-}
-
-/// Reload `obj` from the slot [`mapdict_publish_owner_with`] published.
-///
-/// # Safety
-/// `obj` was the carrier address before the collecting call. `owner_slot`,
-/// when `Some`, is a live shadow-stack index holding the forwarded instance.
-#[inline]
-unsafe fn mapdict_reload_obj<O: MapdictObject>(obj: *mut O, owner_slot: Option<usize>) -> *mut O {
-    match owner_slot {
-        Some(slot) => unsafe {
-            O::mapdict_after_move(obj, pyre_object::gc_roots::shadow_stack_get(slot))
-        },
-        None => obj,
-    }
-}
-
-#[inline]
-fn mapdict_apply_extra<O: MapdictObject>(obj: &mut O, extra: Option<(usize, usize)>) {
-    if let Some((base, n)) = extra {
-        obj.mapdict_reload_extra(base, n);
-    }
-}
-
-/// Pin the source instance for a collecting mapdict walk.
-///
-/// `PlainAttribute.copy` / `PlainAttribute.delete` / `PlainAttribute._copy_attr`
-/// take `obj` as a GC livevar (`collectanalyzer`). Pin before any other
-/// safepoint (`pin_root` normalizes) and reload through
-/// [`mapdict_reload_carrier`].
-#[inline]
-unsafe fn mapdict_pin_source<O: MapdictObject>(
-    obj: &mut O,
-) -> (*mut O, Option<usize>, Option<(usize, usize)>) {
-    let (obj_ptr, owner_slot, extra, _) = unsafe { mapdict_pin_source_with(obj, &[]) };
-    (obj_ptr, owner_slot, extra)
-}
-
-/// [`mapdict_pin_source`] pinning `with` in the same publish as the owner
-/// so a map/attr local is not left unrooted across `pin_root`.
-///
-/// Order: publish owner, publish `with`, `mapdict_pin_extra` (its own
-/// normalize), then `normalize_roots` over the owner+`with` run. Extra's
-/// first normalize must see owner and `with` already published.
-///
-/// Returns `(obj_ptr, owner_slot, extra, with_base)`.
-#[inline]
-unsafe fn mapdict_pin_source_with<O: MapdictObject>(
-    obj: &mut O,
-    with: &[PyObjectRef],
-) -> (*mut O, Option<usize>, Option<(usize, usize)>, usize) {
-    let owner = obj.mapdict_gc_owner();
-    let obj_ptr = obj as *mut O;
-    let (owner_slot, with_base) = mapdict_publish_owner_with(owner, with);
-    let extra = obj.mapdict_pin_extra();
-    let n = usize::from(owner_slot.is_some()) + with.len();
-    if n != 0 {
-        let base = owner_slot.unwrap_or(with_base);
-        pyre_object::gc_roots::normalize_roots(base, n);
-    }
-    (obj_ptr, owner_slot, extra, with_base)
-}
-
-/// Reload `obj` after a collecting call and copy untraced extra words back.
-///
-/// # Safety
-/// `obj_ptr` was the carrier address before the collecting call. `owner_slot`
-/// and `extra` came from [`mapdict_pin_source`] in this root bracket.
-#[inline]
-unsafe fn mapdict_reload_carrier<O: MapdictObject>(
-    obj_ptr: *mut O,
-    owner_slot: Option<usize>,
-    extra: Option<(usize, usize)>,
-) -> *mut O {
-    let obj = unsafe { mapdict_reload_obj(obj_ptr, owner_slot) };
-    mapdict_apply_extra(unsafe { &mut *obj }, extra);
-    obj
+    std::ptr::null()
 }
 
 /// mapdict.py `PlainAttribute._switch_map_and_write_increase_storage1`
@@ -6412,32 +5767,33 @@ unsafe fn mapdict_reload_carrier<O: MapdictObject>(
 ///
 /// # Safety
 /// `attr` must point to a live `PlainAttribute` map node.
-unsafe fn switch_map_and_write_increase_storage1<O: MapdictObject>(
+unsafe fn switch_map_and_write_increase_storage1(
     attr: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     w_value: PyObjectRef,
 ) -> bool {
     let _roots = pyre_object::gc_roots::push_roots();
-    // Publish owner+`attr`+`w_value` before extra (`mapdict_pin_source_with`);
-    // `UnboxedPlainAttribute._switch_map_and_write_increase_storage1`.
-    let (obj_ptr, owner_slot, extra, with_base) =
-        unsafe { mapdict_pin_source_with(obj, &[attr as PyObjectRef, w_value]) };
-    let attr_slot = with_base;
-    let value_slot = with_base + 1;
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-    let w_value = pyre_object::gc_roots::shadow_stack_get(value_slot);
+    let base = pyre_object::gc_roots::pin_roots(&[attr as PyObjectRef, obj, w_value]);
+    let attr = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
+    let obj = pyre_object::gc_roots::shadow_stack_get(base + 1);
+    let w_value = pyre_object::gc_roots::shadow_stack_get(base + 2);
     if !unsafe { (*attr).is_unboxed_plain() } {
         // mapdict.py `PlainAttribute._switch_map_and_write_increase_storage1`
-        let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-        if unsafe { (*attr).storage_needed() } > obj._mapdict_storage_length() {
+        let attr = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
+        if unsafe { (*attr).storage_needed() } > unsafe { _mapdict_storage_length(obj) } {
             // erase_item is identity
-            return obj._set_mapdict_increase_storage1(attr, w_value);
+            return unsafe { _set_mapdict_increase_storage1(obj, attr, w_value) };
         }
         // change the map first, then the storage
-        obj._set_mapdict_map(attr);
-        let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-        unsafe { plain_direct_write(attr, obj, w_value) };
+        unsafe { _set_mapdict_map(obj, attr) };
+        let attr = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
+        unsafe {
+            plain_direct_write(
+                attr,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(base + 2),
+            )
+        };
         return true;
     }
     // mapdict.py `UnboxedPlainAttribute._switch_map_and_write_increase_storage1`
@@ -6447,57 +5803,78 @@ unsafe fn switch_map_and_write_increase_storage1<O: MapdictObject>(
     let val = unsafe { unbox_value(typ, w_value) };
     if firstunwrapped {
         // a fresh longlong list of one element occupies a new slot.
-        let unboxed = erase_unboxed(&[val]);
+        let unboxed = erase_unboxed_single(val);
         if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
             return false;
         }
         // `erase_unboxed` hands back a nursery block nothing references yet.
-        let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-        let obj = unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) };
-        mapdict_apply_extra(obj, extra);
+        let unboxed_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(unboxed);
+        let obj = pyre_object::gc_roots::shadow_stack_get(base + 1);
         // Reload `attr` after `erase_unboxed`
         // (`UnboxedPlainAttribute._switch_map_and_write_increase_storage1`).
-        let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-        if unsafe { (*attr).storage_needed() } > obj._mapdict_storage_length() {
-            return obj._set_mapdict_increase_storage1(attr, unboxed);
+        let attr = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
+        if unsafe { (*attr).storage_needed() } > unsafe { _mapdict_storage_length(obj) } {
+            return unsafe {
+                _set_mapdict_increase_storage1(
+                    obj,
+                    attr,
+                    pyre_object::gc_roots::shadow_stack_get(unboxed_slot),
+                )
+            };
         }
-        obj._set_mapdict_map(attr);
-        let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
+        unsafe { _set_mapdict_map(obj, attr) };
+        let attr = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
         let p = unsafe { (*attr).as_plain() };
-        obj._mapdict_write_storage(p.storageindex, unboxed);
+        unsafe {
+            _mapdict_write_storage(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                p.storageindex,
+                pyre_object::gc_roots::shadow_stack_get(unboxed_slot),
+            )
+        };
         true
     } else {
-        // `UnboxedPlainAttribute._switch_map_and_write_increase_storage1`:
-        // `_set_mapdict_map` before the bank-length check and
-        // `unboxed + [val]`.
-        let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-        let p = unsafe { (*attr).as_plain() };
-        let slot = obj._mapdict_read_storage(p.storageindex);
-        let mut new_list = unsafe { unboxed_items(slot).to_vec() };
-        // `_set_mapdict_map` before `unboxed + [val]`; drop the reborrow
-        // before `erase_unboxed` so no `&mut O` is live across the malloc.
-        let storageindex = {
-            let obj = unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) };
-            mapdict_apply_extra(obj, extra);
-            let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-            obj._set_mapdict_map(attr);
-            let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
-            let u = unsafe { (*attr).as_unboxed_plain() };
-            debug_assert_eq!(new_list.len(), u.listindex);
-            u.base.storageindex
+        // `unboxed = unerase_unboxed(obj._mapdict_read_storage(self.storageindex))`,
+        // the map, then `unboxed + [val]`.
+        let storageindex = u.base.storageindex;
+        let listindex = u.listindex;
+        let old_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(unsafe {
+            _mapdict_read_storage(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                storageindex,
+            )
+        });
+        unsafe {
+            _set_mapdict_map(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+            )
         };
-        // mapdict.py sets the map before allocating the extended bank.
-        // Keep that new map in a transient Object's GC snapshot too.
-        let extra = unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) }.mapdict_pin_extra();
-        new_list.push(val);
-        let unboxed = erase_unboxed(&new_list);
+        debug_assert_eq!(
+            unsafe { unboxed_items(pyre_object::gc_roots::shadow_stack_get(old_slot)) }.len(),
+            listindex
+        );
+        let unboxed = unsafe {
+            erase_unboxed_append(
+                pyre_object::gc_roots::shadow_stack_get(old_slot),
+                listindex,
+                val,
+            )
+        };
         if pyre_object::gc_hook::gc_alloc_failed_pending() && unboxed.is_null() {
             return false;
         }
-        let unboxed = pyre_object::gc_roots::pin_root(unboxed);
-        let obj = unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) };
-        mapdict_apply_extra(obj, extra);
-        obj._mapdict_write_storage(storageindex, unboxed);
+        let unboxed_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(unboxed);
+        unsafe {
+            _mapdict_write_storage(
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                storageindex,
+                pyre_object::gc_roots::shadow_stack_get(unboxed_slot),
+            )
+        };
         true
     }
 }
@@ -6515,9 +5892,9 @@ unsafe fn switch_map_and_write_increase_storage1<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node`/`attr` and their chains must point to live map nodes.
-unsafe fn reorder_and_add<O: MapdictObject>(
+unsafe fn reorder_and_add(
     self_node: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     mut number_to_readd: usize,
     attr: MapRef,
     w_value: PyObjectRef,
@@ -6533,28 +5910,21 @@ unsafe fn reorder_and_add<O: MapdictObject>(
     // index so a moving collection forwards it. Pin the instance for the
     // reorder: a collection inside a pop can move it.
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, mut extra, with_base) = unsafe {
-        mapdict_pin_source_with(
-            obj,
-            &[self_node as PyObjectRef, attr as PyObjectRef, w_value],
-        )
-    };
-    let self_slot = with_base;
-    let attr_slot = with_base + 1;
-    let value_slot = with_base + 2;
-    mapdict_apply_extra(
-        unsafe { &mut *mapdict_reload_obj(obj_ptr, owner_slot) },
-        extra,
-    );
+    let base = pyre_object::gc_roots::pin_roots(&[
+        self_node as PyObjectRef,
+        obj,
+        attr as PyObjectRef,
+        w_value,
+    ]);
     // `AbstractAttribute._reorder_and_add`:
     // `stack = [erase_map(None)] * (self.num_attributes() * 2)`.
     let stack_len = unsafe {
-        (*(pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef)).num_attributes() * 2
+        (*(pyre_object::gc_roots::shadow_stack_get(base) as MapRef)).num_attributes() * 2
     };
     let mut stack = vec![0usize; stack_len];
     let mut stack_index: usize = 0;
     loop {
-        let self_node = pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef;
+        let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
         // we found the attributes further up, need to save the previous
         // values of the attributes we passed
         if number_to_readd != 0 {
@@ -6569,11 +5939,9 @@ unsafe fn reorder_and_add<O: MapdictObject>(
                     current_slot,
                 ));
                 let w_self_value = unsafe {
-                    let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-                    mapdict_apply_extra(obj, extra);
                     prim_direct_read(
                         pyre_object::gc_roots::shadow_stack_get(map_idx) as MapRef,
-                        obj,
+                        pyre_object::gc_roots::shadow_stack_get(base + 1),
                     )
                 };
                 if pyre_object::gc_hook::gc_alloc_failed_pending() && w_self_value.is_null() {
@@ -6592,41 +5960,26 @@ unsafe fn reorder_and_add<O: MapdictObject>(
                 };
                 pyre_object::gc_roots::shadow_stack_set(current_slot, back as PyObjectRef);
                 if !unsafe {
-                    let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-                    mapdict_apply_extra(obj, extra);
-                    obj._mapdict_pop_attribute(
+                    _mapdict_pop_attribute(
+                        pyre_object::gc_roots::shadow_stack_get(base + 1),
                         pyre_object::gc_roots::shadow_stack_get(current_slot) as MapRef,
                     )
                 } {
                     return false;
                 }
-                extra = unsafe {
-                    let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-                    let e = obj.mapdict_pin_extra();
-                    mapdict_apply_extra(obj, e);
-                    e
-                };
             }
         }
         // Reload `attr` after pops (`_reorder_and_add`).
-        let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
+        let attr = pyre_object::gc_roots::shadow_stack_get(base + 2) as MapRef;
         if !unsafe {
-            let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-            mapdict_apply_extra(obj, extra);
             switch_map_and_write_increase_storage1(
                 attr,
-                obj,
-                pyre_object::gc_roots::shadow_stack_get(value_slot),
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(base + 3),
             )
         } {
             return false;
         }
-        extra = unsafe {
-            let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-            let e = obj.mapdict_pin_extra();
-            mapdict_apply_extra(obj, e);
-            e
-        };
 
         // readd the current top of the stack
         // (`AbstractAttribute._reorder_and_add`: empty when `stack_index == 0`)
@@ -6637,7 +5990,7 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         let next_map_slot = stack[stack_index];
         let next_slot = stack[stack_index + 1];
         pyre_object::gc_roots::shadow_stack_set(
-            value_slot,
+            base + 3,
             pyre_object::gc_roots::shadow_stack_get(next_slot),
         );
         let next_map = pyre_object::gc_roots::shadow_stack_get(next_map_slot) as MapRef;
@@ -6645,32 +5998,24 @@ unsafe fn reorder_and_add<O: MapdictObject>(
             let p = unsafe { (*next_map).as_plain() };
             (unsafe { p.name_wtf8() }, p.attrkind)
         };
-        pyre_object::gc_roots::shadow_stack_set(self_slot, unsafe {
-            let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-            mapdict_apply_extra(obj, extra);
-            obj._get_mapdict_map()
+        pyre_object::gc_roots::shadow_stack_set(base, unsafe {
+            _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base + 1))
         } as PyObjectRef);
         let unbox_type = unsafe {
             pick_unbox_type(
-                pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
-                pyre_object::gc_roots::shadow_stack_get(value_slot),
+                pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                pyre_object::gc_roots::shadow_stack_get(base + 3),
             )
         };
         let (n, holder) = unsafe {
             find_branch_to_move_into(
-                pyre_object::gc_roots::shadow_stack_get(self_slot) as MapRef,
+                pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
                 name,
                 attrkind,
                 unbox_type,
             )
         };
         number_to_readd = n;
-        extra = unsafe {
-            let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-            let e = obj.mapdict_pin_extra();
-            mapdict_apply_extra(obj, e);
-            e
-        };
         // mapdict.py `AbstractAttribute._reorder_and_add` intern via
         // `_get_new_attr`; a failed malloc raises MemoryError.
         if holder.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -6678,12 +6023,6 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         }
         let holder_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(holder as PyObjectRef);
-        extra = unsafe {
-            let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
-            let e = obj.mapdict_pin_extra();
-            mapdict_apply_extra(obj, e);
-            e
-        };
         let next_attr = unsafe {
             holder_pick_attr(
                 pyre_object::gc_roots::shadow_stack_get(holder_slot)
@@ -6694,7 +6033,7 @@ unsafe fn reorder_and_add<O: MapdictObject>(
         if next_attr.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
             return false;
         }
-        pyre_object::gc_roots::shadow_stack_set(attr_slot, next_attr as PyObjectRef);
+        pyre_object::gc_roots::shadow_stack_set(base + 2, next_attr as PyObjectRef);
     }
 }
 
@@ -6702,58 +6041,54 @@ unsafe fn reorder_and_add<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
-pub unsafe fn add_attr<O: MapdictObject>(
+pub unsafe fn add_attr(
     self_node: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
     w_value: PyObjectRef,
 ) -> bool {
     let _roots = pyre_object::gc_roots::push_roots();
-    let (obj_ptr, owner_slot, extra, base) =
-        unsafe { mapdict_pin_source_with(obj, &[self_node as PyObjectRef, w_value]) };
-    let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let self_node = pyre_object::gc_roots::shadow_stack_get(base) as MapRef;
-    let unbox_type =
-        unsafe { pick_unbox_type(self_node, pyre_object::gc_roots::shadow_stack_get(base + 1)) };
-    let (number_to_readd, holder) =
-        unsafe { find_branch_to_move_into(self_node, name, attrkind, unbox_type) };
-    let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    // mapdict.py `AbstractAttribute.add_attr` intern via `_get_new_attr`;
-    // a failed malloc raises MemoryError.
-    if holder.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
-        return false;
-    }
-    let holder_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(holder as PyObjectRef);
-    let _ = unsafe { mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let attr = unsafe {
-        holder_pick_attr(
-            pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder,
+    let base = pyre_object::gc_roots::pin_roots(&[self_node as PyObjectRef, obj, w_value]);
+    let unbox_type = unsafe {
+        pick_unbox_type(
+            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+        )
+    };
+    let (number_to_readd, holder) = unsafe {
+        find_branch_to_move_into(
+            pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+            name,
+            attrkind,
             unbox_type,
         )
     };
+    // `_get_new_attr`: a failed malloc raises MemoryError.
+    if holder.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return false;
+    }
+    let attr = unsafe { holder_pick_attr(holder, unbox_type) };
     if attr.is_null() || pyre_object::gc_hook::gc_alloc_failed_pending() {
         return false;
     }
-    let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
     if number_to_readd == 0 {
         unsafe {
             switch_map_and_write_increase_storage1(
                 attr,
-                obj,
                 pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(base + 2),
             )
         }
     } else {
-        // the complicated reorder case
+        // we found the attributes further up, need to save the previous values of the attributes we passed
         unsafe {
             reorder_and_add(
                 pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
-                obj,
+                pyre_object::gc_roots::shadow_stack_get(base + 1),
                 number_to_readd,
                 attr,
-                pyre_object::gc_roots::shadow_stack_get(base + 1),
+                pyre_object::gc_roots::shadow_stack_get(base + 2),
             )
         }
     }
@@ -6764,14 +6099,20 @@ pub unsafe fn add_attr<O: MapdictObject>(
 ///
 /// # Safety
 /// `term` must point to a live Terminator map node.
-unsafe fn write_terminator<O: MapdictObject>(
+unsafe fn write_terminator(
     term: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
     w_value: PyObjectRef,
 ) -> bool {
-    let kind = unsafe { (*term).as_terminator() }.kind;
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[term as PyObjectRef, obj, w_value]);
+    let kind = unsafe {
+        (*(pyre_object::gc_roots::shadow_stack_get(base) as MapRef))
+            .as_terminator()
+            .kind
+    };
     match kind {
         // NoDictTerminator: object without __dict__ rejects DICT writes.
         TerminatorKind::NoDict if attrkind == DICT => return false,
@@ -6781,48 +6122,63 @@ unsafe fn write_terminator<O: MapdictObject>(
             // obj.getdict(space), name, w_value)`).  `getdict` builds the
             // wrapper when the SPECIAL slot is still empty, so the incoming
             // value is published across it and read back at the store.
-            let _roots = pyre_object::gc_roots::push_roots();
-            let value_slot = pyre_object::gc_roots::pin_roots(&[w_value]);
-            let w_dict = obj.getdict();
-            let backing = crate::type_methods::resolve_dict_backing(w_dict);
+            let w_dict = _obj_getdict(pyre_object::gc_roots::shadow_stack_get(base + 1));
+            let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_dict);
+            let backing = crate::type_methods::resolve_dict_backing(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+            );
             unsafe {
                 pyre_object::w_dict_setitem_wtf8(
                     backing,
                     name,
-                    pyre_object::gc_roots::shadow_stack_get(value_slot),
+                    pyre_object::gc_roots::shadow_stack_get(base + 2),
                 )
             };
             return true;
         }
         _ => {}
     }
-    let map = obj._get_mapdict_map();
-    if !unsafe { add_attr(map, obj, name, attrkind, w_value) } {
+    let map = unsafe { _get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base + 1)) };
+    if !unsafe {
+        add_attr(
+            map,
+            pyre_object::gc_roots::shadow_stack_get(base + 1),
+            name,
+            attrkind,
+            pyre_object::gc_roots::shadow_stack_get(base + 2),
+        )
+    } {
         return false;
     }
     if attrkind == DICT
-        && unsafe { (*obj._get_mapdict_map()).num_attributes() } >= LIMIT_MAP_ATTRIBUTES
+        && unsafe {
+            (*_get_mapdict_map(pyre_object::gc_roots::shadow_stack_get(base + 1))).num_attributes()
+        } >= LIMIT_MAP_ATTRIBUTES
     {
         // mapdict.py:317-323: once a non-devolved instance accumulates
         // >= LIMIT_MAP_ATTRIBUTES DICT attributes, devolve its `__dict__` to a
-        // UnicodeDictStrategy r_dict. `obj.getdict()` returns the MapDictStrategy
+        // UnicodeDictStrategy r_dict. `_obj_getdict` returns the MapDictStrategy
         // view installed by the `_obj_getdict` flip (asserted MapDictStrategy at
         // mapdict.py); `switch_to_text_strategy` materialises the DICT
         // attributes into the fresh strategy and rebuilds the map rooted at the
-        // DevolvedDictTerminator. Only reachable for a `W_ObjectObject` carrier:
-        // a devolved instance returns early through the Devolved arm above, and an
-        // `Object` carrier never accrues DICT writes through a Dict terminator.
-        let w_dict = obj.getdict();
+        // DevolvedDictTerminator.
+        let w_dict = _obj_getdict(pyre_object::gc_roots::shadow_stack_get(base + 1));
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(w_dict);
         debug_assert_eq!(
             unsafe {
-                (*(w_dict as *const pyre_object::W_DictObject))
+                (*(pyre_object::gc_roots::shadow_stack_get(dict_slot)
+                    as *const pyre_object::W_DictObject))
                     .dstrategy
                     .strategy_kind()
             },
             pyre_object::dictmultiobject::StrategyKind::Map,
             "LIMIT-devolve expects a MapDictStrategy __dict__ view",
         );
-        unsafe { mapdict_switch_to_text_strategy(w_dict) };
+        unsafe {
+            mapdict_switch_to_text_strategy(pyre_object::gc_roots::shadow_stack_get(dict_slot))
+        };
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return false;
         }
@@ -6834,9 +6190,9 @@ unsafe fn write_terminator<O: MapdictObject>(
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
-pub unsafe fn node_write<O: MapdictObject>(
+pub unsafe fn node_write(
     self_node: MapRef,
-    obj: &mut O,
+    obj: PyObjectRef,
     name: &Wtf8,
     attrkind: u16,
     w_value: PyObjectRef,
@@ -6844,8 +6200,19 @@ pub unsafe fn node_write<O: MapdictObject>(
     match unsafe { find_map_attr(self_node, name, attrkind) } {
         None => unsafe { write_terminator((*self_node).terminator, obj, name, attrkind, w_value) },
         Some(attr) => {
-            let p = unsafe { (*attr).as_plain() };
-            p.set_ever_mutated(true);
+            let (attr, obj, w_value) = if unsafe { (*attr).as_plain() }.ever_mutated.get() {
+                (attr, obj, w_value)
+            } else {
+                // `set_ever_mutated` may sweep a quasi-immut field and park.
+                let _roots = pyre_object::gc_roots::push_roots();
+                let base = pyre_object::gc_roots::pin_roots(&[attr as PyObjectRef, obj, w_value]);
+                unsafe { (*attr).as_plain() }.set_ever_mutated(true);
+                (
+                    pyre_object::gc_roots::shadow_stack_get(base) as MapRef,
+                    pyre_object::gc_roots::shadow_stack_get(base + 1),
+                    pyre_object::gc_roots::shadow_stack_get(base + 2),
+                )
+            };
             unsafe { plain_direct_write(attr, obj, w_value) };
             true
         }
@@ -6869,9 +6236,8 @@ pub unsafe fn instance_node_dict_length(obj: PyObjectRef) -> usize {
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let inst = mapdict_carrier(obj);
         let mut res: usize = 0;
-        let mut curr = node_search(inst._get_mapdict_map(), DICT);
+        let mut curr = node_search(unsafe { _get_mapdict_map(obj) }, DICT);
         while let Some(node) = curr {
             // mapdict.py: advance to `back`, re-search, count.
             let back = (*node).as_plain().back;
@@ -6896,18 +6262,19 @@ pub unsafe fn instance_node_dict_clear(obj: PyObjectRef) {
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let mut inst = mapdict_carrier(obj);
         let map_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(inst._get_mapdict_map() as PyObjectRef);
+        let _ = pyre_object::gc_roots::pin_root(unsafe { _get_mapdict_map(obj) } as PyObjectRef);
         let Ok(new_obj) = node_remove_dict_entries(
             pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
-            &mut inst,
+            pyre_object::gc_roots::shadow_stack_get(base),
         ) else {
             return;
         };
+        let new_obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(new_obj);
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
-        let mut inst = mapdict_carrier(obj);
-        inst._set_mapdict_storage_and_map(new_obj.storage, new_obj.map);
+        let new_obj = pyre_object::gc_roots::shadow_stack_get(new_obj_slot);
+        unsafe { _set_mapdict_storage_and_map(obj, _mapdict_storage(new_obj), _get_mapdict_map(new_obj)) };
     })
 }
 
@@ -6916,10 +6283,10 @@ pub unsafe fn instance_node_dict_clear(obj: PyObjectRef) {
 /// (mapdict.py). Shared by the keys/values/items wrappers.
 ///
 /// # Safety
-/// `inst` must be a live carrier whose map chain is live.
-unsafe fn dict_nodes_in_order<O: MapdictObject>(inst: &O) -> Vec<MapRef> {
+/// `obj` must be a live carrier whose map chain is live.
+unsafe fn dict_nodes_in_order(obj: PyObjectRef) -> Vec<MapRef> {
     let mut newest_first: Vec<MapRef> = Vec::new();
-    let mut curr = node_search(inst._get_mapdict_map(), DICT);
+    let mut curr = node_search(unsafe { _get_mapdict_map(obj) }, DICT);
     while let Some(node) = curr {
         newest_first.push(node);
         let back = (*node).as_plain().back;
@@ -6987,8 +6354,7 @@ pub unsafe fn instance_node_dict_keys(obj: PyObjectRef) -> Vec<PyObjectRef> {
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         ensure_mapdict_initialized(obj);
-        let inst = mapdict_carrier(obj);
-        let nodes = dict_nodes_in_order(&inst);
+        let nodes = dict_nodes_in_order(obj);
         // mapdict.py `IteratorMixin._init` / `MapDictIteratorKeys.next_key_entry`.
         let node_count = nodes.len();
         let name_base = pin_dict_attr_names(&nodes);
@@ -7024,8 +6390,7 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = roots.get(obj_slot);
         ensure_mapdict_initialized(obj);
-        let inst = mapdict_carrier(obj);
-        let nodes = dict_nodes_in_order(&inst);
+        let nodes = dict_nodes_in_order(obj);
         // mapdict.py `IteratorMixin._init` / `MapDictIteratorValues.next_value_entry`.
         let node_count = nodes.len();
         let name_base = pin_dict_attr_names(&nodes);
@@ -7038,9 +6403,8 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
         let mut i: usize = 0;
         while i < node_count {
             let name = pinned_attr_name(name_base + i);
-            let obj = roots.get(obj_slot);
-            let map = mapdict_carrier(obj)._get_mapdict_map();
-            match node_read_converting(map, obj, name, DICT) {
+            let map = _get_mapdict_map(roots.get(obj_slot));
+            match node_read_converting(map, roots.get(obj_slot), name, DICT) {
                 Ok(Some(w_value)) => {
                     let w_value = roots.pin_root(w_value);
                     vals.push(w_value);
@@ -7073,8 +6437,7 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
     pyre_object::with_objlock!(instance_lock; obj => {
         let obj = roots.get(obj_slot);
         ensure_mapdict_initialized(obj);
-        let inst = mapdict_carrier(obj);
-        let nodes = dict_nodes_in_order(&inst);
+        let nodes = dict_nodes_in_order(obj);
         // mapdict.py `IteratorMixin._init` / `MapDictIteratorItems.next_item_entry`.
         let node_count = nodes.len();
         let name_base = pin_dict_attr_names(&nodes);
@@ -7090,9 +6453,8 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
             let name = pinned_attr_name(name_base + i);
             let _ = roots.pin_root(pyre_object::unicodeobject::box_str_constant(name));
             let name = pinned_attr_name(name_base + i);
-            let obj = roots.get(obj_slot);
-            let map = mapdict_carrier(obj)._get_mapdict_map();
-            match node_read_converting(map, obj, name, DICT) {
+            let map = _get_mapdict_map(roots.get(obj_slot));
+            match node_read_converting(map, roots.get(obj_slot), name, DICT) {
                 Ok(Some(w_value)) => {
                     let w_value = roots.pin_root(w_value);
                     out.push((roots.get(pairs_base + 2 * i), w_value));
@@ -7279,14 +6641,9 @@ pub unsafe fn walk_terminator_for_dicts(f: &mut dyn FnMut(*mut PyObjectRef)) {
 /// mapdict.py `make_instance_dict`.
 #[majit_macros::dont_look_inside]
 pub fn make_instance_dict() -> PyObjectRef {
-    let w_fake_object = pyre_object::w_instance_new(pyre_object::PY_NULL);
+    let w_fake_object = unsafe { _mapdict_init_empty(get_terminator_for_dicts()) };
     let _roots = pyre_object::gc_roots::push_roots();
     let fake_slot = pyre_object::gc_roots::pin_roots(&[w_fake_object]);
-    unsafe {
-        (&mut *(pyre_object::gc_roots::shadow_stack_get(fake_slot)
-            as *mut pyre_object::W_ObjectObject))
-            ._set_mapdict_map(get_terminator_for_dicts());
-    }
     _obj_getdict(pyre_object::gc_roots::shadow_stack_get(fake_slot))
 }
 
@@ -7305,16 +6662,11 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
     }
 
     /// mapdict.py `get_empty_storage` — "mainly used for tests": a
-    /// fresh fake `W_ObjectObject` carrier on the shared dict terminator,
-    /// erased. Production dstorage is likewise the backing instance
+    /// fresh fake instance on the shared dict terminator, erased.
+    /// Production dstorage is likewise the backing instance
     /// (mapdict.py).
     fn get_empty_storage(&self) -> pyre_object::gc_hook::GCREF {
-        let w_result = pyre_object::w_instance_new(pyre_object::PY_NULL);
-        unsafe {
-            (&mut *(w_result as *mut pyre_object::W_ObjectObject))
-                ._set_mapdict_map(get_terminator_for_dicts());
-        }
-        w_result as pyre_object::gc_hook::GCREF
+        unsafe { _mapdict_init_empty(get_terminator_for_dicts()) as pyre_object::gc_hook::GCREF }
     }
 
     /// mapdict.py `getitem`.
@@ -7506,8 +6858,8 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         let mut obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         pyre_object::with_objlock!(instance_lock; obj => {
         ensure_mapdict_initialized(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        let inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        let map = inst._get_mapdict_map();
+        let w_inst = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        let map = unsafe { _get_mapdict_map(w_inst) };
         let Some(curr) = node_search(map, DICT) else {
             return None;
         };
@@ -7528,10 +6880,8 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         let key_slot =
             pyre_object::gc_roots::pin_roots(&[pyre_object::unicodeobject::box_str_constant(key)]);
         let curr = pyre_object::gc_roots::shadow_stack_get(curr_slot) as MapRef;
-        let value_slot = pyre_object::gc_roots::pin_roots(&[direct_read(
-            curr,
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-        )]);
+        let w_inst = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        let value_slot = pyre_object::gc_roots::pin_roots(&[direct_read(curr, w_inst)]);
         self.delitem(
             pyre_object::gc_roots::shadow_stack_get(dict_slot),
             pyre_object::gc_roots::shadow_stack_get(key_slot),
@@ -7564,8 +6914,7 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         pyre_object::with_objlock!(instance_lock; obj => {
             let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             ensure_mapdict_initialized(w_obj);
-            let inst = mapdict_carrier(w_obj);
-            let nodes = dict_nodes_in_order(&inst);
+            let nodes = dict_nodes_in_order(w_obj);
             let node_count = nodes.len();
             let node_base = pin_dict_node_snapshot(&nodes);
             let mut i: usize = 0;
@@ -7576,9 +6925,9 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
                     pyre_object::unicodeobject::box_str_constant(name),
                 ]);
                 let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-                let inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
+                let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
                 let value_slot =
-                    pyre_object::gc_roots::pin_roots(&[prim_direct_read(node, &inst)]);
+                    pyre_object::gc_roots::pin_roots(&[prim_direct_read(node, w_obj)]);
                 pyre_object::w_dict_store(
                     pyre_object::gc_roots::shadow_stack_get(copy_slot),
                     pyre_object::gc_roots::shadow_stack_get(key_slot),
@@ -7599,8 +6948,7 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         pyre_object::with_objlock!(instance_lock; obj => {
             let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             ensure_mapdict_initialized(w_obj);
-            let inst = mapdict_carrier(w_obj);
-            let nodes = dict_nodes_in_order(&inst);
+            let nodes = dict_nodes_in_order(w_obj);
             let Some(node) = nodes.get(index).copied() else {
                 return pyre_object::PY_NULL;
             };
@@ -7616,7 +6964,7 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         pyre_object::with_objlock!(instance_lock; obj => {
             let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
             ensure_mapdict_initialized(w_obj);
-            let nodes = dict_nodes_in_order(&mapdict_carrier(w_obj));
+            let nodes = dict_nodes_in_order(w_obj);
             let Some(node) = nodes.get(index).copied() else {
                 return pyre_object::PY_NULL;
             };
@@ -7633,7 +6981,6 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
         pyre_object::with_objlock!(instance_lock; obj => {
             let w_obj = roots.get(obj_slot);
             ensure_mapdict_initialized(w_obj);
-            let inst = mapdict_carrier(w_obj);
             // `MapDictKeyIteratorReversed.__init__` keeps the attribute names,
             // newest first. Reading must not convert the storage.
             // A value the read had to box is named by nothing the collector walks
@@ -7642,32 +6989,26 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
             // collected earlier.  Pin each value at its read and copy the run
             // back once the walk is over; the names are immortal interned
             // constants.
-            let mut nodes: Vec<MapRef> = Vec::new();
-            let mut curr = node_search(inst._get_mapdict_map(), DICT);
-            while let Some(node) = curr {
-                nodes.push(node);
-                curr = node_search((*node).as_plain().back, DICT);
-            }
+            let nodes = dict_nodes_in_order(w_obj);
             let node_count = nodes.len();
             let name_base = pin_dict_attr_names(&nodes);
             let values_base = pyre_object::gc_roots::shadow_stack_len();
             let mut items: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
-            let mut i: usize = 0;
-            while i < node_count {
+            let mut i = node_count;
+            while i > 0 {
+                i -= 1;
                 let name = pinned_attr_name(name_base + i);
                 let w_key = pyre_object::unicodeobject::box_str_constant(name);
                 let name = pinned_attr_name(name_base + i);
-                let inst = mapdict_carrier(roots.get(obj_slot));
-                let map = inst._get_mapdict_map();
-                match find_map_attr(map, name, DICT) {
+                let obj = roots.get(obj_slot);
+                match find_map_attr(_get_mapdict_map(obj), name, DICT) {
                     Some(node) => {
-                        let w_value = prim_direct_read(node, &inst);
+                        let w_value = prim_direct_read(node, obj);
                         let w_value = roots.pin_root(w_value);
                         items.push((w_key, w_value));
                     }
                     None => break,
                 }
-                i += 1;
             }
             for (i, entry) in items.iter_mut().enumerate() {
                 entry.1 = roots.get(values_base + i);
@@ -8240,7 +7581,7 @@ mod tests {
                 map_node_cache_attrs(&*term).is_none(),
                 "_find_branch_to_move_into leaves cache_attrs as None"
             );
-            let _ = get_new_attr(term, Wtf8::new("x"), DICT, None);
+            let _ = get_new_attr(term, Wtf8::new("x"), DICT, std::ptr::null());
             assert!(map_node_cache_attrs(&*term).is_some());
         }
     }
@@ -8262,8 +7603,12 @@ mod tests {
                             .map(|index| {
                                 let name = format!("attr_{index}");
                                 unsafe {
-                                    get_new_attr(term, Wtf8::new(name.as_str()), DICT, None)
-                                        as usize
+                                    get_new_attr(
+                                        term,
+                                        Wtf8::new(name.as_str()),
+                                        DICT,
+                                        std::ptr::null(),
+                                    ) as usize
                                 }
                             })
                             .collect::<Vec<_>>()
@@ -8299,33 +7644,30 @@ mod tests {
         }
     }
 
-    // A minimal MapdictObject for read-path tests. Storage holds sentinel
-    // pointers that are never dereferenced.
-    // mapdict.py `Object` is pyre's production storage carrier; the tests
-    // drive it under the historical `MockObj` name.
-    use super::Object as MockObj;
-
     fn sentinel(n: usize) -> PyObjectRef {
         n as PyObjectRef
     }
 
-    fn storage_block(values: &[PyObjectRef]) -> *mut pyre_object::object_array::ItemsBlock {
-        unsafe {
-            let block = pyre_object::object_array::grow_instance_items_block(
-                std::ptr::null_mut(),
-                values.len(),
-                0,
-            );
-            let base = pyre_object::object_array::items_block_items_base(block);
-            for (i, &value) in values.iter().enumerate() {
-                *base.add(i) = value;
-            }
-            block
+    /// Fresh GC instance on `map` with `slots` installed as storage.
+    unsafe fn gc_obj(map: MapRef, slots: &[PyObjectRef]) -> PyObjectRef {
+        let _roots = pyre_object::gc_roots::push_roots();
+        let obj = _mapdict_init_empty(map);
+        let base = pyre_object::gc_roots::pin_roots(&[obj, map as PyObjectRef]);
+        if slots.is_empty() {
+            return pyre_object::gc_roots::shadow_stack_get(base);
         }
-    }
-
-    fn storage_len(obj: &MockObj) -> usize {
-        unsafe { pyre_object::object_array::items_block_capacity(obj.storage) }
+        let last = slots[slots.len() - 1];
+        assert!(_set_mapdict_increase_storage1(
+            pyre_object::gc_roots::shadow_stack_get(base),
+            pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef,
+            last,
+        ));
+        let mut i = 0usize;
+        while i + 1 < slots.len() {
+            _mapdict_write_storage(pyre_object::gc_roots::shadow_stack_get(base), i, slots[i]);
+            i += 1;
+        }
+        pyre_object::gc_roots::shadow_stack_get(base)
     }
 
     // A DictTerminator whose `allow_unboxing` is off, so writes take the boxed
@@ -8341,18 +7683,27 @@ mod tests {
         unsafe {
             let _roots = pyre_object::gc_roots::push_roots();
             let term = boxed_dict_terminator();
-            let mut obj = MockObj::new_empty(term);
-            let (base, n) = obj.mapdict_pin_extra().expect("Object.map is a GC field");
-            // Model the collector forwarding the empty carrier's terminator.
-            // No storage slot exists yet to keep that map current incidentally.
-            let moved_term = boxed_dict_terminator();
-            pyre_object::gc_roots::shadow_stack_set(base, moved_term as PyObjectRef);
-            obj.mapdict_reload_extra(base, n);
-            assert_eq!(obj._get_mapdict_map(), moved_term);
-            assert!(add_attr(moved_term, &mut obj, wn("n"), DICT, sentinel(11)));
-            assert_eq!(storage_len(&obj), 1);
-            assert_eq!((*obj.map).terminator, moved_term);
-            assert_eq!(node_read(obj.map, &obj, wn("n"), DICT), Some(sentinel(11)));
+            let obj = _mapdict_init_empty(term);
+            assert!(!obj.is_null());
+            let base = pyre_object::gc_roots::pin_roots(&[obj, term as PyObjectRef]);
+            // Force a collection; the instance and its map must survive it.
+            let _ = pyre_object::gc_hook::try_gc_collect(0);
+            let obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let term = pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef;
+            assert_eq!(_get_mapdict_map(obj), term);
+            assert!(_mapdict_storage(obj).is_null());
+            assert!(add_attr(term, obj, wn("n"), DICT, sentinel(11)));
+            let obj = pyre_object::gc_roots::shadow_stack_get(base);
+            let term = pyre_object::gc_roots::shadow_stack_get(base + 1) as MapRef;
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                1
+            );
+            assert_eq!((*_get_mapdict_map(obj)).terminator, term);
+            assert_eq!(
+                node_read(_get_mapdict_map(obj), obj, wn("n"), DICT),
+                Some(sentinel(11))
+            );
         }
     }
 
@@ -8361,16 +7712,13 @@ mod tests {
         unsafe {
             let (_term, _a, b) = build_chain();
             // map b: "a"@storageindex 0, "b"@storageindex 1
-            let obj = MockObj {
-                map: b,
-                storage: storage_block(&[sentinel(0xa), sentinel(0xb)]),
-            };
-            assert_eq!(node_read(b, &obj, wn("a"), DICT), Some(sentinel(0xa)));
-            assert_eq!(node_read(b, &obj, wn("b"), DICT), Some(sentinel(0xb)));
+            let obj = gc_obj(b, &[sentinel(0xa), sentinel(0xb)]);
+            assert_eq!(node_read(b, obj, wn("a"), DICT), Some(sentinel(0xa)));
+            assert_eq!(node_read(b, obj, wn("b"), DICT), Some(sentinel(0xb)));
             // absent attribute falls through to the (Dict) terminator → None
-            assert_eq!(node_read(b, &obj, wn("missing"), DICT), None);
-            assert_eq!(node_read(b, &obj, wn("a"), SPECIAL), None);
-            assert_eq!(obj._mapdict_storage_length(), 2);
+            assert_eq!(node_read(b, obj, wn("missing"), DICT), None);
+            assert_eq!(node_read(b, obj, wn("a"), SPECIAL), None);
+            assert_eq!(_mapdict_storage_length(obj), 2);
         }
     }
 
@@ -8381,25 +7729,24 @@ mod tests {
             let t1 = boxed_dict_terminator();
             let a = new_plain_attribute(wb("a"), DICT, t1, 0);
             let b = new_plain_attribute(wb("b"), DICT, a, 1);
-            let mut obj = MockObj {
-                map: b,
-                storage: storage_block(&[sentinel(0xa), sentinel(0xb)]),
-            };
+            let obj = gc_obj(b, &[sentinel(0xa), sentinel(0xb)]);
             // re-root onto an unrelated terminator t2
             let t2 = boxed_dict_terminator();
-            let new_obj =
-                node_set_terminator(b, &mut obj, t2).expect("PlainAttribute.set_terminator");
+            let new_obj = node_set_terminator(b, obj, t2).expect("PlainAttribute.set_terminator");
             // new chain is rooted at t2 with the same attrs/order/values
-            assert_eq!((*new_obj.map).terminator, t2);
+            assert_eq!((*_get_mapdict_map(new_obj)).terminator, t2);
             assert_eq!(
-                node_read(new_obj.map, &new_obj, wn("a"), DICT),
+                node_read(_get_mapdict_map(new_obj), new_obj, wn("a"), DICT),
                 Some(sentinel(0xa))
             );
             assert_eq!(
-                node_read(new_obj.map, &new_obj, wn("b"), DICT),
+                node_read(_get_mapdict_map(new_obj), new_obj, wn("b"), DICT),
                 Some(sentinel(0xb))
             );
-            assert_eq!(storage_len(&new_obj), 2);
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(new_obj)),
+                2
+            );
         }
     }
 
@@ -8409,16 +7756,13 @@ mod tests {
             // obj's map root is t1's devolved terminator (a devolved instance).
             let t1 = new_dict_terminator(std::ptr::null_mut());
             let dev1 = (*t1).as_terminator().devolved_dict_terminator.get();
-            let mut obj = MockObj {
-                map: dev1,
-                storage: std::ptr::null_mut(),
-            };
+            let obj = gc_obj(dev1, &[]);
             // re-rooting onto t2 lands on t2's devolved pair, not t2 itself.
             let t2 = new_dict_terminator(std::ptr::null_mut());
             let dev2 = (*t2).as_terminator().devolved_dict_terminator.get();
-            let new_obj = node_set_terminator(dev1, &mut obj, t2)
-                .expect("DevolvedDictTerminator.set_terminator");
-            assert_eq!(new_obj.map, dev2);
+            let new_obj =
+                node_set_terminator(dev1, obj, t2).expect("DevolvedDictTerminator.set_terminator");
+            assert_eq!(_get_mapdict_map(new_obj), dev2);
         }
     }
 
@@ -8426,13 +7770,10 @@ mod tests {
     fn plain_direct_write_then_read_roundtrips() {
         unsafe {
             let (_term, a, b) = build_chain();
-            let mut obj = MockObj {
-                map: b,
-                storage: storage_block(&[sentinel(0xa), sentinel(0xb)]),
-            };
-            plain_direct_write(a, &mut obj, sentinel(0x111));
-            assert_eq!(node_read(b, &obj, wn("a"), DICT), Some(sentinel(0x111)));
-            assert_eq!(node_read(b, &obj, wn("b"), DICT), Some(sentinel(0xb)));
+            let obj = gc_obj(b, &[sentinel(0xa), sentinel(0xb)]);
+            plain_direct_write(a, obj, sentinel(0x111));
+            assert_eq!(node_read(b, obj, wn("a"), DICT), Some(sentinel(0x111)));
+            assert_eq!(node_read(b, obj, wn("b"), DICT), Some(sentinel(0xb)));
         }
     }
 
@@ -8441,63 +7782,64 @@ mod tests {
         unsafe {
             // start empty: a DictTerminator, no storage
             let term = boxed_dict_terminator();
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
+            let obj = gc_obj(term, &[]);
             // write two fresh attributes; each takes the common
             // (number_to_readd == 0) append path
-            let m = obj._get_mapdict_map();
-            assert!(node_write(m, &mut obj, wn("x"), DICT, sentinel(0x1)));
-            let m = obj._get_mapdict_map();
-            assert!(node_write(m, &mut obj, wn("y"), DICT, sentinel(0x2)));
+            let m = _get_mapdict_map(obj);
+            assert!(node_write(m, obj, wn("x"), DICT, sentinel(0x1)));
+            let m = _get_mapdict_map(obj);
+            assert!(node_write(m, obj, wn("y"), DICT, sentinel(0x2)));
 
-            assert_eq!(storage_len(&obj), 2);
-            assert_eq!(unsafe { (*obj.map).num_attributes() }, 2);
-            let m = obj._get_mapdict_map();
-            assert_eq!(node_read(m, &obj, wn("x"), DICT), Some(sentinel(0x1)));
-            assert_eq!(node_read(m, &obj, wn("y"), DICT), Some(sentinel(0x2)));
-            assert_eq!(node_read(m, &obj, wn("z"), DICT), None);
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                2
+            );
+            assert_eq!(unsafe { (*_get_mapdict_map(obj)).num_attributes() }, 2);
+            let m = _get_mapdict_map(obj);
+            assert_eq!(node_read(m, obj, wn("x"), DICT), Some(sentinel(0x1)));
+            assert_eq!(node_read(m, obj, wn("y"), DICT), Some(sentinel(0x2)));
+            assert_eq!(node_read(m, obj, wn("z"), DICT), None);
 
             // overwrite an existing attribute → direct write, no growth
-            let m = obj._get_mapdict_map();
-            assert!(node_write(m, &mut obj, wn("x"), DICT, sentinel(0x9)));
-            assert_eq!(storage_len(&obj), 2);
-            let m = obj._get_mapdict_map();
-            assert_eq!(node_read(m, &obj, wn("x"), DICT), Some(sentinel(0x9)));
+            let m = _get_mapdict_map(obj);
+            assert!(node_write(m, obj, wn("x"), DICT, sentinel(0x9)));
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                2
+            );
+            let m = _get_mapdict_map(obj);
+            assert_eq!(node_read(m, obj, wn("x"), DICT), Some(sentinel(0x9)));
         }
     }
 
     #[test]
     fn instance_object_write_grows_map_and_storage() {
         unsafe {
-            // The real W_ObjectObject (pyre-object) is the
-            // MapdictStorageMixin carrier; exercise its trait impl rather
-            // than the MockObj double. `map`/`storage` start null
-            // (_mapdict_init_empty), so the map terminator is installed
-            // here as the mapdict layer would on first attribute access.
+            // The live instance is the MapdictStorageMixin carrier.
+            // `map`/`storage` start null (_mapdict_init_empty), so the map
+            // terminator is installed here as the mapdict layer would on
+            // first attribute access.
             let term = boxed_dict_terminator();
-            let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            let obj = pyre_object::w_instance_new(pyre_object::PY_NULL);
+            _set_mapdict_map(obj, term);
 
-            let m = obj._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
             assert!(node_write(m, obj, wn("x"), DICT, sentinel(0x1)));
-            let m = obj._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
             assert!(node_write(m, obj, wn("y"), DICT, sentinel(0x2)));
 
-            assert_eq!(obj._mapdict_storage_length(), 2);
-            assert_eq!((*obj._get_mapdict_map()).num_attributes(), 2);
-            let m = obj._get_mapdict_map();
+            assert_eq!(_mapdict_storage_length(obj), 2);
+            assert_eq!((*_get_mapdict_map(obj)).num_attributes(), 2);
+            let m = _get_mapdict_map(obj);
             assert_eq!(node_read(m, obj, wn("x"), DICT), Some(sentinel(0x1)));
             assert_eq!(node_read(m, obj, wn("y"), DICT), Some(sentinel(0x2)));
             assert_eq!(node_read(m, obj, wn("z"), DICT), None);
 
             // overwrite an existing attribute → direct write, no growth
-            let m = obj._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
             assert!(node_write(m, obj, wn("x"), DICT, sentinel(0x9)));
-            assert_eq!(obj._mapdict_storage_length(), 2);
-            let m = obj._get_mapdict_map();
+            assert_eq!(_mapdict_storage_length(obj), 2);
+            let m = _get_mapdict_map(obj);
             assert_eq!(node_read(m, obj, wn("x"), DICT), Some(sentinel(0x9)));
         }
     }
@@ -8510,8 +7852,7 @@ mod tests {
             // wrappers the attribute read/write paths call.
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             assert!(instance_node_setdictvalue(obj_ref, wn("x"), sentinel(0x11)));
             assert!(instance_node_setdictvalue(obj_ref, wn("y"), sentinel(0x22)));
@@ -8543,8 +7884,7 @@ mod tests {
             // key — surrogate-bearing included — through getdictvalue.
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             // A '\udc81' lone surrogate, interleaved with a plain-named attr.
             let mut sur = Wtf8Buf::new();
@@ -8590,34 +7930,31 @@ mod tests {
     fn node_delete_rebuilds_without_target() {
         unsafe {
             let term = boxed_dict_terminator();
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
+            let obj = gc_obj(term, &[]);
             for (name, v) in [("a", 0xa), ("b", 0xb), ("c", 0xc)] {
-                let m = obj._get_mapdict_map();
-                assert!(node_write(m, &mut obj, wn(name), DICT, sentinel(v)));
+                let m = _get_mapdict_map(obj);
+                assert!(node_write(m, obj, wn(name), DICT, sentinel(v)));
             }
-            assert_eq!(obj._mapdict_storage_length(), 3);
+            assert_eq!(_mapdict_storage_length(obj), 3);
 
             // delete the middle attribute and transplant the rebuilt carrier
             // (mapdict.py deldictvalue).
-            let m = obj._get_mapdict_map();
-            let new_obj = node_delete(m, &mut obj, wn("b"), DICT)
+            let m = _get_mapdict_map(obj);
+            let new_obj = node_delete(m, obj, wn("b"), DICT)
                 .expect("PlainAttribute.delete")
                 .expect("b present");
-            obj._set_mapdict_storage_and_map(new_obj.storage, new_obj.map);
+            _set_mapdict_storage_and_map(obj, _mapdict_storage(new_obj), _get_mapdict_map(new_obj));
 
-            assert_eq!(obj._mapdict_storage_length(), 2);
-            let m = obj._get_mapdict_map();
-            assert_eq!(node_read(m, &obj, wn("a"), DICT), Some(sentinel(0xa)));
-            assert_eq!(node_read(m, &obj, wn("b"), DICT), None);
-            assert_eq!(node_read(m, &obj, wn("c"), DICT), Some(sentinel(0xc)));
+            assert_eq!(_mapdict_storage_length(obj), 2);
+            let m = _get_mapdict_map(obj);
+            assert_eq!(node_read(m, obj, wn("a"), DICT), Some(sentinel(0xa)));
+            assert_eq!(node_read(m, obj, wn("b"), DICT), None);
+            assert_eq!(node_read(m, obj, wn("c"), DICT), Some(sentinel(0xc)));
 
             // deleting an absent attribute returns None
-            let m = obj._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
             assert!(
-                node_delete(m, &mut obj, wn("zzz"), DICT)
+                node_delete(m, obj, wn("zzz"), DICT)
                     .expect("PlainAttribute.delete")
                     .is_none()
             );
@@ -8629,8 +7966,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             assert!(instance_node_setdictvalue(obj_ref, wn("x"), sentinel(0x1)));
             assert!(instance_node_setdictvalue(obj_ref, wn("y"), sentinel(0x2)));
@@ -8651,7 +7987,7 @@ mod tests {
             let term = new_dict_terminator(std::ptr::null_mut());
             let new_instance = || {
                 let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-                (*(obj_ref as *mut pyre_object::W_ObjectObject))._set_mapdict_map(term);
+                _set_mapdict_map(obj_ref, term);
                 obj_ref
             };
             let set = |obj_ref, name, w_value| {
@@ -8694,8 +8030,7 @@ mod tests {
             // dict's dstorage.
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
             assert!(instance_node_setdictvalue(obj_ref, wn("x"), sentinel(0x11)));
             assert!(instance_node_setdictvalue(obj_ref, wn("y"), sentinel(0x22)));
 
@@ -8791,8 +8126,7 @@ mod tests {
             // preserve that name when materialising the returned key.
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             let mut sur = Wtf8Buf::new();
             sur.push(rustpython_wtf8::CodePoint::from_u32(0xD800).unwrap());
@@ -8894,26 +8228,16 @@ mod tests {
                 pyre_object::w_dict_getitem_str(second, "shared"),
                 Some(second_shared)
             );
-            let first_node = node_search(
-                (&*(first_carrier as *const pyre_object::W_ObjectObject))._get_mapdict_map(),
-                DICT,
-            );
+            let first_node = node_search(_get_mapdict_map(first_carrier), DICT);
             let second_carrier =
                 (*(second as *const pyre_object::W_DictObject)).dstorage as PyObjectRef;
-            let second_node = node_search(
-                (&*(second_carrier as *const pyre_object::W_ObjectObject))._get_mapdict_map(),
-                DICT,
-            );
+            let second_node = node_search(_get_mapdict_map(second_carrier), DICT);
             assert_eq!(first_node, second_node);
 
             // The process-shared terminator preserves mapdict.py:310's true
             // allow_unboxing default, so an int takes the unboxed transition.
             pyre_object::w_dict_setitem_str(first, "number", pyre_object::w_int_new(42));
-            let number_node = node_search(
-                (&*(first_carrier as *const pyre_object::W_ObjectObject))._get_mapdict_map(),
-                DICT,
-            )
-            .unwrap();
+            let number_node = node_search(_get_mapdict_map(first_carrier), DICT).unwrap();
             assert!(
                 (*number_node).is_unboxed_plain(),
                 "int attribute did not use the shared terminator's unboxed transition"
@@ -8982,8 +8306,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
             assert!(instance_node_setdictvalue(obj_ref, wn("x"), sentinel(0x11)));
             assert!(instance_node_setdictvalue(obj_ref, wn("y"), sentinel(0x22)));
 
@@ -9015,7 +8338,7 @@ mod tests {
 
             // The backing instance devolved: its map roots at a
             // DevolvedDictTerminator and the DICT attrs left its storage.
-            let inst_map = obj._get_mapdict_map();
+            let inst_map = _get_mapdict_map(obj_ref);
             assert!(matches!(
                 (*inst_map).as_terminator().kind,
                 TerminatorKind::Devolved
@@ -9031,8 +8354,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
             assert!(instance_node_setdictvalue(obj_ref, wn("a"), sentinel(0x55)));
 
             let w_dict = pyre_object::w_dict_new_with(
@@ -9049,7 +8371,7 @@ mod tests {
                 pyre_object::w_dict_getitem_str(w_dict, "a"),
                 Some(sentinel(0x55))
             );
-            let inst_map = obj._get_mapdict_map();
+            let inst_map = _get_mapdict_map(obj_ref);
             assert!(matches!(
                 (*inst_map).as_terminator().kind,
                 TerminatorKind::Devolved
@@ -9068,8 +8390,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             let v1 = sentinel(0xA1);
             let v2 = sentinel(0xB2);
@@ -9086,7 +8407,7 @@ mod tests {
     #[test]
     fn instance_walk_boxed_storage_visits_terminator_w_cls() {
         // After map nodes are GC objects, the instance tracer visits the map
-        // pointer (`MapdictStorageMixin.map`). `Terminator.w_cls` is traced
+        // pointer (`_get_mapdict_map(MapdictStorageMixin)`). `Terminator.w_cls` is traced
         // from the Terminator type's fixed GC-pointer offsets.
         crate::test_hooks::install_hash_hook();
         unsafe {
@@ -9097,8 +8418,7 @@ mod tests {
             let term_c = new_dict_terminator(cls_c);
             (*term_c).as_terminator().set_allow_unboxing(false);
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term_b);
+            _set_mapdict_map(obj_ref, term_b);
 
             let mut seen: Vec<PyObjectRef> = Vec::new();
             instance_walk_boxed_storage(obj_ref, &mut |slot| seen.push(*slot));
@@ -9107,7 +8427,7 @@ mod tests {
                 "null-storage walk must visit the map slot"
             );
 
-            obj._set_mapdict_map(term_c);
+            _set_mapdict_map(obj_ref, term_c);
             seen.clear();
             instance_walk_boxed_storage(obj_ref, &mut |slot| seen.push(*slot));
             assert!(
@@ -9234,8 +8554,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             let w1 = _obj_getdict(obj_ref);
             assert_eq!(instance_get_dict_slot(obj_ref), Some(w1));
@@ -9279,8 +8598,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             let w1 = _obj_getdict(obj_ref);
             assert!(!w1.is_null());
@@ -9310,8 +8628,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             let w_dict = _obj_getdict(obj_ref);
             let v1 = sentinel(0xC1);
@@ -9342,8 +8659,7 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             for i in 0..LIMIT_MAP_ATTRIBUTES {
                 let name = format!("k{i}");
@@ -9389,8 +8705,7 @@ mod tests {
             // non-devolved instance auto-devolves its `__dict__` to text strategy.
             let term = boxed_dict_terminator();
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
 
             for i in 0..LIMIT_MAP_ATTRIBUTES {
                 let name = format!("k{i}");
@@ -9422,7 +8737,7 @@ mod tests {
             // rebuilt carrier (mapdict.py keeps non-DICT attrs), so the
             // outermost node is that PlainAttribute and the terminator is reached
             // via `.terminator`. Only the SPECIAL slot survives on storage.
-            let inst_map = obj._get_mapdict_map();
+            let inst_map = _get_mapdict_map(obj_ref);
             let inst_term = (*inst_map).terminator;
             assert!(matches!(
                 (*inst_term).as_terminator().kind,
@@ -9439,19 +8754,13 @@ mod tests {
             // two independent objects adding the same attribute from the same
             // map must converge on the same child map (interned transition)
             let term = boxed_dict_terminator();
-            let mut o1 = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let mut o2 = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = o1._get_mapdict_map();
-            node_write(m, &mut o1, wn("p"), DICT, sentinel(1));
-            let m = o2._get_mapdict_map();
-            node_write(m, &mut o2, wn("p"), DICT, sentinel(2));
-            assert_eq!(o1.map, o2.map);
+            let o1 = gc_obj(term, &[]);
+            let o2 = gc_obj(term, &[]);
+            let m = _get_mapdict_map(o1);
+            node_write(m, o1, wn("p"), DICT, sentinel(1));
+            let m = _get_mapdict_map(o2);
+            node_write(m, o2, wn("p"), DICT, sentinel(2));
+            assert_eq!(_get_mapdict_map(o1), _get_mapdict_map(o2));
         }
     }
 
@@ -9460,34 +8769,31 @@ mod tests {
         unsafe {
             let term = boxed_dict_terminator();
             // o1 establishes the canonical insertion order a, b
-            let mut o1 = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = o1._get_mapdict_map();
-            node_write(m, &mut o1, wn("a"), DICT, sentinel(0xa1));
-            let m = o1._get_mapdict_map();
-            node_write(m, &mut o1, wn("b"), DICT, sentinel(0xb1));
+            let o1 = gc_obj(term, &[]);
+            let m = _get_mapdict_map(o1);
+            node_write(m, o1, wn("a"), DICT, sentinel(0xa1));
+            let m = _get_mapdict_map(o1);
+            node_write(m, o1, wn("b"), DICT, sentinel(0xb1));
 
             // o2 inserts b first, then a — adding "a" must trigger
             // _reorder_and_add (a lower-order ancestor already has "a") and
             // converge on the same canonical map as o1
-            let mut o2 = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = o2._get_mapdict_map();
-            node_write(m, &mut o2, wn("b"), DICT, sentinel(0xb2));
-            let m = o2._get_mapdict_map();
-            node_write(m, &mut o2, wn("a"), DICT, sentinel(0xa2));
+            let o2 = gc_obj(term, &[]);
+            let m = _get_mapdict_map(o2);
+            node_write(m, o2, wn("b"), DICT, sentinel(0xb2));
+            let m = _get_mapdict_map(o2);
+            node_write(m, o2, wn("a"), DICT, sentinel(0xa2));
 
             // values preserved through the reorder
-            let m = o2._get_mapdict_map();
-            assert_eq!(node_read(m, &o2, wn("a"), DICT), Some(sentinel(0xa2)));
-            assert_eq!(node_read(m, &o2, wn("b"), DICT), Some(sentinel(0xb2)));
-            assert_eq!(storage_len(&o2), 2);
+            let m = _get_mapdict_map(o2);
+            assert_eq!(node_read(m, o2, wn("a"), DICT), Some(sentinel(0xa2)));
+            assert_eq!(node_read(m, o2, wn("b"), DICT), Some(sentinel(0xb2)));
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(o2)),
+                2
+            );
             // reordered to the canonical (insertion-ordered) map shared with o1
-            assert_eq!(o2.map, o1.map);
+            assert_eq!(_get_mapdict_map(o2), _get_mapdict_map(o1));
         }
     }
 
@@ -9497,29 +8803,29 @@ mod tests {
     fn unboxed_int_attribute_stores_and_reads() {
         unsafe {
             let term = new_dict_terminator(std::ptr::null_mut());
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = obj._get_mapdict_map();
+            let obj = gc_obj(term, &[]);
+            let m = _get_mapdict_map(obj);
             // an int written to an unboxing-allowed map becomes an
             // UnboxedPlainAttribute
             assert!(node_write(
                 m,
-                &mut obj,
+                obj,
                 wn("x"),
                 DICT,
                 pyre_object::w_int_new(42)
             ));
-            assert!((*obj.map).is_unboxed_plain());
-            let u = (*obj.map).as_unboxed_plain();
+            assert!((*_get_mapdict_map(obj)).is_unboxed_plain());
+            let u = (*_get_mapdict_map(obj)).as_unboxed_plain();
             assert!(u.firstunwrapped);
-            assert_eq!(u.typ, UnboxType::Int);
+            assert_eq!(u.typ, &pyre_object::pyobject::INT_TYPE as *const _);
             // a single storage slot holds the erased longlong list (not a box)
-            assert_eq!(storage_len(&obj), 1);
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                1
+            );
             // reading boxes the longlong back into an int of the same value
-            let m = obj._get_mapdict_map();
-            let r = node_read(m, &obj, wn("x"), DICT).unwrap();
+            let m = _get_mapdict_map(obj);
+            let r = node_read(m, obj, wn("x"), DICT).unwrap();
             assert!(pyre_object::is_int(r));
             assert_eq!(pyre_object::w_int_get_value(r), 42);
         }
@@ -9529,28 +8835,28 @@ mod tests {
     fn two_unboxed_ints_share_one_storage_slot() {
         unsafe {
             let term = new_dict_terminator(std::ptr::null_mut());
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("x"), DICT, pyre_object::w_int_new(10));
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("y"), DICT, pyre_object::w_int_new(20));
+            let obj = gc_obj(term, &[]);
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("x"), DICT, pyre_object::w_int_new(10));
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("y"), DICT, pyre_object::w_int_new(20));
             // both pack into a single shared longlong list (storageindex 0,
             // listindex 0 and 1) — storage does not grow for the second one
-            assert_eq!(storage_len(&obj), 1);
-            assert!((*obj.map).is_unboxed_plain());
-            let u = (*obj.map).as_unboxed_plain();
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                1
+            );
+            assert!((*_get_mapdict_map(obj)).is_unboxed_plain());
+            let u = (*_get_mapdict_map(obj)).as_unboxed_plain();
             assert_eq!(u.base.storageindex, 0);
             assert_eq!(u.listindex, 1);
-            let m = obj._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
             assert_eq!(
-                pyre_object::w_int_get_value(node_read(m, &obj, wn("x"), DICT).unwrap()),
+                pyre_object::w_int_get_value(node_read(m, obj, wn("x"), DICT).unwrap()),
                 10
             );
             assert_eq!(
-                pyre_object::w_int_get_value(node_read(m, &obj, wn("y"), DICT).unwrap()),
+                pyre_object::w_int_get_value(node_read(m, obj, wn("y"), DICT).unwrap()),
                 20
             );
         }
@@ -9560,19 +8866,19 @@ mod tests {
     fn unboxed_int_and_float_share_slot_with_correct_boxing() {
         unsafe {
             let term = new_dict_terminator(std::ptr::null_mut());
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("i"), DICT, pyre_object::w_int_new(7));
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("f"), DICT, pyre_object::w_float_new(2.5));
+            let obj = gc_obj(term, &[]);
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("i"), DICT, pyre_object::w_int_new(7));
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("f"), DICT, pyre_object::w_float_new(2.5));
             // int and float pack into one longlong list (the float as its bits)
-            assert_eq!(storage_len(&obj), 1);
-            let m = obj._get_mapdict_map();
-            let ri = node_read(m, &obj, wn("i"), DICT).unwrap();
-            let rf = node_read(m, &obj, wn("f"), DICT).unwrap();
+            assert_eq!(
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                1
+            );
+            let m = _get_mapdict_map(obj);
+            let ri = node_read(m, obj, wn("i"), DICT).unwrap();
+            let rf = node_read(m, obj, wn("f"), DICT).unwrap();
             // each is re-boxed to its own type
             assert!(pyre_object::is_int(ri));
             assert_eq!(pyre_object::w_int_get_value(ri), 7);
@@ -9585,22 +8891,22 @@ mod tests {
     fn unboxed_overwrite_same_type_updates_in_place() {
         unsafe {
             let term = new_dict_terminator(std::ptr::null_mut());
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("x"), DICT, pyre_object::w_int_new(1));
-            let map_after_first = obj.map;
+            let obj = gc_obj(term, &[]);
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("x"), DICT, pyre_object::w_int_new(1));
+            let map_after_first = _get_mapdict_map(obj);
             // a same-typed overwrite updates the longlong in place: no map
             // transition, no storage growth
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("x"), DICT, pyre_object::w_int_new(2));
-            assert_eq!(obj.map, map_after_first);
-            assert_eq!(storage_len(&obj), 1);
-            let m = obj._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("x"), DICT, pyre_object::w_int_new(2));
+            assert_eq!(_get_mapdict_map(obj), map_after_first);
             assert_eq!(
-                pyre_object::w_int_get_value(node_read(m, &obj, wn("x"), DICT).unwrap()),
+                pyre_object::object_array::items_block_capacity(_mapdict_storage(obj)),
+                1
+            );
+            let m = _get_mapdict_map(obj);
+            assert_eq!(
+                pyre_object::w_int_get_value(node_read(m, obj, wn("x"), DICT).unwrap()),
                 2
             );
         }
@@ -9610,15 +8916,12 @@ mod tests {
     fn unboxed_float_preserves_bits() {
         unsafe {
             let term = new_dict_terminator(std::ptr::null_mut());
-            let mut obj = MockObj {
-                map: term,
-                storage: std::ptr::null_mut(),
-            };
+            let obj = gc_obj(term, &[]);
             let v = -3.25_f64;
-            let m = obj._get_mapdict_map();
-            node_write(m, &mut obj, wn("f"), DICT, pyre_object::w_float_new(v));
-            let m = obj._get_mapdict_map();
-            let r = node_read(m, &obj, wn("f"), DICT).unwrap();
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("f"), DICT, pyre_object::w_float_new(v));
+            let m = _get_mapdict_map(obj);
+            let r = node_read(m, obj, wn("f"), DICT).unwrap();
             assert!(pyre_object::is_float(r));
             assert_eq!(pyre_object::w_float_get_value(r), v);
         }
@@ -9629,24 +8932,22 @@ mod tests {
         unsafe {
             // "x" is stored unboxed under a (default unboxing-on) terminator.
             let term = new_dict_terminator(std::ptr::null_mut());
-            let obj = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let mut inst = mapdict_carrier(obj);
-            inst._set_mapdict_map(term);
-            let m = inst._get_mapdict_map();
-            node_write(m, &mut inst, wn("x"), DICT, pyre_object::w_int_new(10));
-            assert!((*inst._get_mapdict_map()).is_unboxed_plain());
+            let obj = gc_obj(term, &[]);
+            let m = _get_mapdict_map(obj);
+            node_write(m, obj, wn("x"), DICT, pyre_object::w_int_new(10));
+            assert!((*_get_mapdict_map(obj)).is_unboxed_plain());
             // the class becomes type-unstable: freeze unboxing for its terminator.
             (*term).as_terminator().set_allow_unboxing(false);
             // mapdict.py — a read now lazily migrates obj to boxed storage.
-            let m = inst._get_mapdict_map();
+            let m = _get_mapdict_map(obj);
             let attr = find_map_attr(m, wn("x"), DICT).unwrap();
             let w_value = direct_read(attr, obj);
             assert_eq!(pyre_object::w_int_get_value(w_value), 10);
             // the rebuilt map's attribute is boxed; the value is preserved.
-            assert!(!(*inst._get_mapdict_map()).is_unboxed_plain());
-            let m = inst._get_mapdict_map();
+            assert!(!(*_get_mapdict_map(obj)).is_unboxed_plain());
+            let m = _get_mapdict_map(obj);
             assert_eq!(
-                pyre_object::w_int_get_value(node_read(m, &inst, wn("x"), DICT).unwrap()),
+                pyre_object::w_int_get_value(node_read(m, obj, wn("x"), DICT).unwrap()),
                 10
             );
         }
@@ -9658,8 +8959,7 @@ mod tests {
             let setup = || {
                 let term = new_dict_terminator(std::ptr::null_mut());
                 let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-                let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-                obj._set_mapdict_map(term);
+                _set_mapdict_map(obj_ref, term);
                 assert!(instance_node_setdictvalue(
                     obj_ref,
                     wn("x"),
@@ -9670,8 +8970,7 @@ mod tests {
                     wn("y"),
                     pyre_object::w_int_new(6)
                 ));
-                let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-                assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+                assert!((*_get_mapdict_map(obj_ref)).is_unboxed_plain());
                 (term, obj_ref)
             };
 
@@ -9681,8 +8980,7 @@ mod tests {
             assert_eq!(values.len(), 2);
             assert_eq!(pyre_object::w_int_get_value(values[0]), 5);
             assert_eq!(pyre_object::w_int_get_value(values[1]), 6);
-            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-            assert!(!(*obj._get_mapdict_map()).is_unboxed_plain());
+            assert!(!(*_get_mapdict_map(obj_ref)).is_unboxed_plain());
             assert_eq!(
                 pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("x")).unwrap()),
                 5
@@ -9700,8 +8998,7 @@ mod tests {
             assert_eq!(pyre_object::w_int_get_value(items[0].1), 5);
             assert_eq!(pyre_object::w_str_get_wtf8(items[1].0), "y");
             assert_eq!(pyre_object::w_int_get_value(items[1].1), 6);
-            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-            assert!(!(*obj._get_mapdict_map()).is_unboxed_plain());
+            assert!(!(*_get_mapdict_map(obj_ref)).is_unboxed_plain());
             assert_eq!(
                 pyre_object::w_int_get_value(instance_node_getdictvalue(obj_ref, wn("x")).unwrap()),
                 5
@@ -9718,8 +9015,7 @@ mod tests {
         unsafe {
             let term = new_dict_terminator(std::ptr::null_mut());
             let obj_ref = pyre_object::w_instance_new(pyre_object::PY_NULL);
-            let obj = &mut *(obj_ref as *mut pyre_object::W_ObjectObject);
-            obj._set_mapdict_map(term);
+            _set_mapdict_map(obj_ref, term);
             assert!(instance_node_setdictvalue(
                 obj_ref,
                 wn("x"),
@@ -9730,8 +9026,7 @@ mod tests {
                 wn("y"),
                 pyre_object::w_int_new(6)
             ));
-            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-            assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+            assert!((*_get_mapdict_map(obj_ref)).is_unboxed_plain());
             (*term).as_terminator().set_allow_unboxing(false);
 
             let w_dict = pyre_object::w_dict_new_with(
@@ -9747,8 +9042,7 @@ mod tests {
             assert_eq!(pyre_object::w_str_get_wtf8(k1), "x");
             let k2 = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
             assert_eq!(pyre_object::w_str_get_wtf8(k2), "y");
-            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-            assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+            assert!((*_get_mapdict_map(obj_ref)).is_unboxed_plain());
 
             let it = pyre_object::dictmultiobject::w_dict_view_reverse_iterator_new(
                 w_dict,
@@ -9758,8 +9052,7 @@ mod tests {
             assert_eq!(pyre_object::w_str_get_wtf8(k1), "y");
             let k2 = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
             assert_eq!(pyre_object::w_str_get_wtf8(k2), "x");
-            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-            assert!((*obj._get_mapdict_map()).is_unboxed_plain());
+            assert!((*_get_mapdict_map(obj_ref)).is_unboxed_plain());
 
             let it = pyre_object::dictmultiobject::w_dict_view_iterator_new(
                 w_dict,
@@ -9767,8 +9060,7 @@ mod tests {
             );
             let v = crate::baseobjspace::dict_iter_descr_next(it).unwrap();
             assert_eq!(pyre_object::w_int_get_value(v), 5);
-            let obj = &*(obj_ref as *const pyre_object::W_ObjectObject);
-            assert!(!(*obj._get_mapdict_map()).is_unboxed_plain());
+            assert!(!(*_get_mapdict_map(obj_ref)).is_unboxed_plain());
         }
     }
 

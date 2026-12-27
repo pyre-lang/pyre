@@ -935,44 +935,37 @@ pub unsafe fn dealloc_list_items_block(block: *mut ItemsBlock) {
 // on the nursery bump (`malloc_varsize`). The instance is already a nursery
 // object; `instance_walk_boxed_storage` rewrites its `storage` slot.
 
-/// Grow (or shrink) an instance storage block to `new_cap`, copying `live_len`
-/// existing items from `old` and NULL-filling any spare tail. The caller keeps
-/// the owning instance rooted, installs and barriers the new block, then
-/// deallocates `old`; dropping it here would introduce a GC operation while the
-/// fresh block is not yet reachable from its owner. `old` may be null.
-/// mapdict.py _set_mapdict_increase_storage1 `_add_attr` grow-by-one.
+/// Allocate a fresh nursery `ItemsBlock` holding `values` in its first slots and
+/// NULL in the rest, tagged `PY_OBJECT_ARRAY_GC_TYPE_ID`. The map is
+/// the length authority (mapdict.py), so `cap` is an allocation bound
+/// rather than a length; a live instance passes the larger of its current
+/// capacity and `values.len()` so the capacity never shrinks. Every slot is
+/// written, so the block is safe to expose to the collector immediately. Falls
+/// back to the `std::alloc` [`alloc_items_block`] when no GC hook is installed
+/// (pure interpreter / early startup). `cap` 0 yields a header-only block.
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
-pub unsafe fn grow_instance_items_block(
-    old: *mut ItemsBlock,
-    new_cap: usize,
-    live_len: usize,
-) -> *mut ItemsBlock {
+pub unsafe fn alloc_instance_items_block(values: &[PyObjectRef], cap: usize) -> *mut ItemsBlock {
+    debug_assert!(cap >= values.len());
+    let _roots = crate::gc_roots::push_roots();
+    let values_base = crate::gc_roots::pin_roots(values);
     unsafe {
-        let _roots = crate::gc_roots::push_roots();
-        // A null `old` is pinned too: the slot holds the null word, which no
-        // collection rewrites, and every path then leaves the bracket at one
-        // depth.
-        let old_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(old as PyObjectRef);
-        let fresh = alloc_mapdict_storage_block(new_cap);
-        if crate::gc_hook::gc_alloc_failed_pending() && fresh.is_null() {
-            return fresh;
+        let block = alloc_mapdict_storage_block(cap);
+        if crate::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return block;
         }
-        let old = crate::gc_roots::shadow_stack_get(old_slot) as *mut ItemsBlock;
-        let new_base = items_block_items_base(fresh);
-        let copy = live_len.min(new_cap);
-        if !old.is_null() && copy > 0 {
-            std::ptr::copy_nonoverlapping(items_block_items_base(old), new_base, copy);
+        let _ = crate::gc_roots::pin_root(block as PyObjectRef);
+        let block =
+            crate::gc_roots::shadow_stack_get(values_base + values.len()) as *mut ItemsBlock;
+        let base = items_block_items_base(block);
+        for i in 0..values.len() {
+            *base.add(i) = crate::gc_roots::shadow_stack_get(values_base + i);
         }
-        for i in copy..new_cap {
-            *new_base.add(i) = PY_NULL;
+        for i in values.len()..cap {
+            *base.add(i) = PY_NULL;
         }
-        // Copied slots can be young. A nursery-full `fresh` block is
-        // old-gen with TRACK_YOUNG_PTRS still set.
-        crate::gc_hook::try_gc_write_barrier_managed(fresh as crate::gc_hook::GCREF);
-        fresh
+        block
     }
 }
 
@@ -1733,7 +1726,7 @@ const _: () = assert!(
 /// follows therefore needs the ordinary GC-pointer remembered-set barrier.
 #[inline(never)]
 #[majit_macros::oopspec("newlist(length)")]
-pub(crate) unsafe fn ll_new_int_items(length: i64) -> *mut TypedItemsBlock {
+pub unsafe fn ll_new_int_items(length: i64) -> *mut TypedItemsBlock {
     unsafe { alloc_typed_items_block(length as usize, gc_int_array_gc_type_id()) }
 }
 

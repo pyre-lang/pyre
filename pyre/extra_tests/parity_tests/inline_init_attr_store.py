@@ -186,4 +186,53 @@ def inline_init_nested_call_deopt():
     assert raised == ROUNDS // RARE, (raised, ROUNDS // RARE)
     assert built == ROUNDS - raised, (built, ROUNDS, raised)
 inline_init_nested_call_deopt()
+
+
+def store_attr_add_then_guard_failure():
+    """A store that adds an int attribute grows the instance's shared int list.
+
+    `mapdict.py` `UnboxedPlainAttribute._switch_map_and_write_increase_storage1`
+    sets the map and then writes the longer list.  `fmt` adds `pending` as the
+    third int of the instance, and `type(o)` right behind it fails its guard
+    each time the operand's type changes.  A guard that resumed at the store
+    would find `pending` on the map and write past the two-item list, so the
+    checks read all three ints back.
+    """
+
+    class Printer:
+        pending = 0
+
+        def __init__(self, indent, width):
+            self.depth = None
+            self.indent = indent
+            self.width = width
+            self.stream = None
+
+        def fmt(self, o, known):
+            before = self.pending
+            self.pending = 0
+            if type(o) in known:
+                return before + 1
+            return before + self.indent + self.width + self.pending
+
+    class Pair(tuple):
+        pass
+
+    known = {int: 1}
+    operands = [(1,), "a", 3, 2.5, Pair((1,)), [1], None]
+    total = 0
+    expected = 0
+    for i in range(4000):
+        printer = Printer(1, 80)
+        for j in range(3):
+            o = operands[(i // 50 + j * (i % 3)) % 7]
+            total += printer.fmt(o, known)
+            expected += 1 if o == 3 else 81
+        assert printer.indent == 1, (i, printer.indent)
+        assert printer.width == 80, (i, printer.width)
+        assert printer.pending == 0, (i, printer.pending)
+    assert total == expected, (total, expected)
+
+
+store_attr_add_then_guard_failure()
 print("OK")

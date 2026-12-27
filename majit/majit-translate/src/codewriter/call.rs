@@ -8393,8 +8393,14 @@ impl CallControl {
         // `STRUCT._immutable_field` is asked of the struct that declares the
         // leaf. A quasi-immutable leaf stays a plain read: its mutate word is
         // not a leaf of the object that holds the struct.
+        // A tuple is the exception: `TUPLE_TYPE` is a GC pointer, so storing a
+        // new tuple in `container` replaces the pointer. The Rust field holds
+        // the items inline and the same store overwrites them.
         let (container, leaf) = field_name.split_once('.')?;
         let inlined = self.struct_fields.field_type(owner, container)?;
+        if majit_ir::descr::is_shaped_tuple_name(inlined) {
+            return None;
+        }
         self.field_immutability(Some(inlined), leaf)
             .filter(|rank| !rank.is_quasi_immutable())
     }
@@ -9126,6 +9132,14 @@ impl CallControl {
             );
             if is_ll_tuple || layout.holds_gc_pointer() {
                 layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
+                // `TUPLE_TYPE` hints the STRUCT `{'immutable': True}`, so
+                // `STRUCT._immutable_field` holds for every item. A Rust
+                // array `[T; N]` is a mutable aggregate and has no hint.
+                if is_ll_tuple || majit_ir::descr::is_shaped_tuple_name(name) {
+                    for field in &mut layout.fields {
+                        field.rank = Some(crate::model::ImmutableRank::Immutable);
+                    }
+                }
             }
             std::rc::Rc::new(layout)
         };
@@ -26279,6 +26293,42 @@ mod tests {
         );
         assert_eq!(cc.field_immutability(Some("m::Holder"), "lock.other"), None);
         assert_eq!(cc.field_immutability(Some("m::Holder"), "count"), None);
+    }
+
+    /// `rtuple.py TUPLE_TYPE` hints the STRUCT `{'immutable': True}`: every
+    /// item of a GC tuple is immutable. A tuple held inline in another
+    /// object is overwritten in place by a store to that field, and an
+    /// array is mutable.
+    #[test]
+    fn field_immutability_of_a_gc_tuple_holds_for_every_item() {
+        use crate::model::ImmutableRank;
+        let tuple = "Tuple<usize,*mut PyObject>";
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "m::Holder".to_string(),
+            vec![("pair".to_string(), tuple.to_string())],
+        );
+        let mut cc = CallControl::new();
+        cc.set_struct_fields(fields);
+        for item in ["__pos_0", "__pos_1"] {
+            assert_eq!(
+                cc.field_immutability(Some(tuple), item),
+                Some(ImmutableRank::Immutable),
+                "{item}"
+            );
+        }
+        assert_eq!(
+            cc.field_immutability(Some("m::Holder"), "pair.__pos_1"),
+            None
+        );
+        assert_eq!(
+            cc.field_immutability(Some("Array<*mut PyObject;2>"), "__pos_0"),
+            None
+        );
+        assert_eq!(
+            cc.field_immutability(Some("tuple2<GCREF,isize>"), "item1"),
+            Some(ImmutableRank::Immutable)
+        );
     }
 
     /// `rclass.py _immutable_fields_` lives on the class object. A suffixed

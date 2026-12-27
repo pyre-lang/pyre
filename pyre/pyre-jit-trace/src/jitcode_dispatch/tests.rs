@@ -15852,7 +15852,7 @@ fn store_attr_add_rereads_receiver_after_terminator_pin_collects() {
         panic!("store_attr_add fast path must accept a fresh instance");
     };
     assert!(
-        add.picked_unbox.is_some(),
+        !add.picked_unbox.is_null(),
         "fresh int store must pick unbox so the terminator pin runs"
     );
     drop(add);
@@ -15979,7 +15979,7 @@ fn walker_pin_holder_attr_records_quasiimmut_from_mutate_descr() {
         attr: std::cell::Cell::new(std::ptr::null()),
         mutate_attr: pyre_object::quasiimmut::null_mutate_word(),
         mutate_attr_lock: pyre_object::quasiimmut::null_mutate_lock(),
-        typ: std::cell::Cell::new(None),
+        typ: std::cell::Cell::new(std::ptr::null()),
         mutate_typ: pyre_object::quasiimmut::null_mutate_word(),
         mutate_typ_lock: pyre_object::quasiimmut::null_mutate_lock(),
     }));
@@ -16003,7 +16003,7 @@ fn walker_pin_holder_typ_records_quasiimmut_from_mutate_descr() {
         attr: std::cell::Cell::new(std::ptr::null()),
         mutate_attr: pyre_object::quasiimmut::null_mutate_word(),
         mutate_attr_lock: pyre_object::quasiimmut::null_mutate_lock(),
-        typ: std::cell::Cell::new(None),
+        typ: std::cell::Cell::new(std::ptr::null()),
         mutate_typ: pyre_object::quasiimmut::null_mutate_word(),
         mutate_typ_lock: pyre_object::quasiimmut::null_mutate_lock(),
     }));
