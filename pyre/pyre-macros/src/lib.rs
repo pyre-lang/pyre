@@ -247,10 +247,14 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         .count();
     let qualifies_fastfunc =
         fastfunc_eligible(has_varargs, has_kw_markers, has_posonly, n_pos, false);
-    let fastfunc_name = format_ident!("__fastfunc_{}", user_name);
-    let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", user_name);
-    let (wrapper, fastfunc_items, run_items) = if qualifies_fastfunc {
-        let ws = w_param_idents(n_pos);
+    let has_activation = activation_applies(has_varargs, false);
+    let unwrap_fn_name = unwrap_fn_ident(qualifies_fastfunc, &user_name);
+    let stamp_code_fn = format_ident!("__pyre_stamp_code_{}", user_name);
+    let (wrapper, unwrap_items, run_items) = if has_activation {
+        // Every parameter owns one `scope_w` slot: the positionals, then the
+        // keyword-only tail, then `**kwargs` (`Signature.scope_length`).
+        let n_slots = param_names.len();
+        let ws = w_param_idents(n_slots);
         let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
         let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
         let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
@@ -271,9 +275,9 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         let fast_params = ws.iter().map(|w| {
             quote! { #w: ::pyre_object::PyObjectRef }
         });
-        let fastfunc_fn = quote! {
+        let unwrap_fn = quote! {
             #[allow(non_snake_case)]
-            fn #fastfunc_name(
+            fn #unwrap_fn_name(
                 #(#fast_params),*
             ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                 #fast_roots_open
@@ -283,31 +287,26 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 #body
             }
         };
-        let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", n_pos);
-        let activation_name = format_ident!("__pyre_activation_{}", user_name);
-        let stamp_code = quote! {
-            #[allow(non_snake_case)]
-            unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
-                ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
-                ::pyre_interpreter::gateway::builtin_code_set_activation(
-                    code,
-                    &#activation_name,
-                );
-            }
-        };
+        let stamp_code = emit_stamp_code(
+            &stamp_code_fn,
+            &user_name,
+            &unwrap_fn_name,
+            qualifies_fastfunc,
+            n_slots,
+        );
         (
             emit_unpack_trampoline(
                 vis,
                 &user_name,
-                &fastfunc_name,
-                n_pos,
+                &unwrap_fn_name,
+                n_slots,
                 quote! {
                     #kwargs_preamble
                     #count_preamble
                 },
             ),
-            quote! { #fastfunc_fn #stamp_code },
-            emit_run_activation(&user_name, &fastfunc_name, n_pos),
+            quote! { #unwrap_fn #stamp_code },
+            emit_run_activation(&user_name, &unwrap_fn_name, n_slots),
         )
     } else {
         let (roots_open, roots_close) = arg_roots_bracket(rooted);
@@ -454,15 +453,16 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     // Companion `<name>_pyre_apply_kwonly_defaults` — `interp2app._getdefaults`
     // → `Function.defs_w` / `Function.w_kw_defs`. Required names stay absent
-    // so `_match_signature` raises `ArgErrMissing`. A qualifying builtin also
-    // stamps `fastfunc_N` here (`BuiltinCode.__init__` `make_fastfunc`),
-    // through the Function's code object.
+    // so `_match_signature` raises `ArgErrMissing`. The activation, and
+    // `fastfunc_N` where the builtin qualifies, are stamped here through the
+    // Function's code object (`BuiltinCode.__init__` `make_activation` /
+    // `make_fastfunc`).
     let apply_kwonly_fn_name = format_ident!("{}_pyre_apply_kwonly_defaults", user_name);
     let apply_kwonly_fn_slot = format_ident!("__pyre_fn_slot");
     let pos_slots = trailing_positional_default_slots(&positional_ty_defaults, ndef);
     let apply_pos_stmts = positional_apply_to_slot(&apply_kwonly_fn_slot, &pos_slots);
     let apply_kwonly_stmts = kwonly_apply_to_slot(&apply_kwonly_fn_slot, &kwonly_default_pairs);
-    let stamped_fn = if qualifies_fastfunc {
+    let stamped_fn = if has_activation {
         stamp_after_make(&stamp_code_fn, quote! { function })
     } else {
         quote! { function }
@@ -497,7 +497,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     Ok(quote! {
         #inner_fn
-        #fastfunc_items
+        #unwrap_items
         #wrapper
         #sig_fn
         #text_sig_fn
@@ -767,7 +767,7 @@ fn w_param_idents(n: usize) -> Vec<syn::Ident> {
     (1..=n).map(|i| format_ident!("w{}", i)).collect()
 }
 
-/// Pin `w1..wN` across collecting unwraps inside `__fastfunc_*`.
+/// Pin `w1..wN` across the collecting unwraps of a named-slot body.
 fn fastfunc_roots_bracket(
     rooted: bool,
     ws: &[syn::Ident],
@@ -806,6 +806,53 @@ fn fastfunc_eligible(
     !is_property && !has_varargs && !has_kw_markers && !has_posonly && n <= 4
 }
 
+/// `UnwrapSpec_EmitRun.make_activation` runs for every unwrap spec:
+/// `visit_kwonly` / `visit_posonly` and any argument count are accepted, and
+/// only `UnwrapSpec_FastFunc_Unwrap` refuses them. A raw `&[PyObjectRef]`
+/// parameter has no `Signature` and so no bound `scope_w`; a property accessor
+/// is a `GetSetProperty` `fget` / `fset`, not a `BuiltinCode`.
+fn activation_applies(has_varargs: bool, is_property: bool) -> bool {
+    !has_varargs && !is_property
+}
+
+/// The function that unwraps the named slots and calls the behaviour. It is
+/// `fastfunc_N` itself when the unwrap spec qualifies.
+fn unwrap_fn_ident(qualifies_fastfunc: bool, name: &syn::Ident) -> syn::Ident {
+    if qualifies_fastfunc {
+        format_ident!("__fastfunc_{}", name)
+    } else {
+        format_ident!("__unwrap_{}", name)
+    }
+}
+
+/// `BuiltinCode.__init__`: `make_activation` for every unwrap spec, and
+/// `fastfunc_N` when `make_fastfunc` does not raise `FastFuncNotSupported`.
+fn emit_stamp_code(
+    stamp_code_fn: &syn::Ident,
+    name: &syn::Ident,
+    unwrap_fn: &syn::Ident,
+    qualifies_fastfunc: bool,
+    n: usize,
+) -> proc_macro2::TokenStream {
+    let activation_name = format_ident!("__pyre_activation_{}", name);
+    let stamp_fastfunc = if qualifies_fastfunc {
+        let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", n);
+        quote! { ::pyre_interpreter::gateway::#stamp_setter(code, #unwrap_fn); }
+    } else {
+        quote! {}
+    };
+    quote! {
+        #[allow(non_snake_case)]
+        unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
+            #stamp_fastfunc
+            ::pyre_interpreter::gateway::builtin_code_set_activation(
+                code,
+                &#activation_name,
+            );
+        }
+    }
+}
+
 /// `BuiltinCodeN.fast_natural_arity = N` when `fastfunc_eligible`, else
 /// `Code.HOPELESS`.
 fn fast_natural_arity_tokens(qualifies: bool, n: usize) -> proc_macro2::TokenStream {
@@ -817,8 +864,8 @@ fn fast_natural_arity_tokens(qualifies: bool, n: usize) -> proc_macro2::TokenStr
     }
 }
 
-/// Unwrap a `__fastfunc_*` parameter from a named `w_i` slot. Through the
-/// trampoline a missing trailing argument arrives as `PY_NULL` and
+/// Unwrap a parameter from a named `w_i` slot. Through the activation and
+/// the trampoline a missing argument arrives as `PY_NULL` and
 /// `#[default]` / `Option<T>` applies; through `fastcall_N` every argument
 /// is present (`BuiltinCode.__init__` `make_fastfunc`).
 fn unwrap_arg_named(
@@ -938,8 +985,8 @@ fn unwrap_arg_named(
 
 /// `UnwrapSpec_EmitRun._make_unwrap_activation_class` / `scopenext`:
 /// `getarrayitem` each slot via `FixedObjectArray` `Index` (`args.get(i)` /
-/// `PY_NULL` when `i >= len`), then `return self.behavior(...)` as
-/// `__fastfunc_*`. `getarrayitem` does not collect, so `__run_*` holds no
+/// `PY_NULL` when `i >= len`), then `return self.behavior(...)` through
+/// `unwrap_fn`. `getarrayitem` does not collect, so `__run_*` holds no
 /// shadow-stack pin of `scope_w`. The host never forms a slice of the
 /// array, and the function returns only `PyObjectRef`.
 ///
@@ -949,7 +996,7 @@ fn unwrap_arg_named(
 /// `icf_identity!` holds them apart under a folding linker.
 fn emit_run_activation(
     name: &syn::Ident,
-    fastfunc: &syn::Ident,
+    unwrap_fn: &syn::Ident,
     n: usize,
 ) -> proc_macro2::TokenStream {
     let run_name = format_ident!("__run_{}", name);
@@ -959,7 +1006,7 @@ fn emit_run_activation(
     let body = if n == 0 {
         quote! {
             let _ = scope_w;
-            #fastfunc()
+            #unwrap_fn()
         }
     } else {
         let loads = ws.iter().enumerate().map(|(i, w)| {
@@ -983,7 +1030,7 @@ fn emit_run_activation(
                 unsafe { (*__pyre_arr).len }
             };
             #(#loads)*
-            #fastfunc(#(#ws),*)
+            #unwrap_fn(#(#ws),*)
         }
     };
     quote! {
@@ -1027,14 +1074,14 @@ fn emit_run_activation(
     }
 }
 
-/// Slice trampoline for a `__fastfunc_*` body. `BuiltinCode.funcrun_obj`
+/// Slice trampoline for a named-slot body. `BuiltinCode.funcrun_obj`
 /// binds through `args.parse_obj` before `BuiltinActivation._run`; a
 /// registration with no signature never takes that path, so the same
 /// guards the non-fastfunc wrapper emits run here before the unpack.
 fn emit_unpack_trampoline(
     vis: &syn::Visibility,
     name: &syn::Ident,
-    fastfunc: &syn::Ident,
+    unwrap_fn: &syn::Ident,
     n: usize,
     guards: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
@@ -1059,13 +1106,13 @@ fn emit_unpack_trampoline(
         ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
             #guards
             #(#copies)*
-            #fastfunc(#(#ws),*)
+            #unwrap_fn(#(#ws),*)
         }
     }
 }
 
-/// Stamp `fastfunc_N` on a just-built Function (`BuiltinCode.__init__`
-/// `make_fastfunc`), after `make_builtin_function_with_arity_and_maybe_sig`.
+/// Stamp the activation and `fastfunc_N` on a just-built Function
+/// (`BuiltinCode.__init__`), after `make_builtin_function_with_arity_and_maybe_sig`.
 fn stamp_after_make(
     stamp_fn: &syn::Ident,
     built: proc_macro2::TokenStream,
@@ -4179,6 +4226,7 @@ fn expand_pyre_methods(
             .filter(|&&positional| positional)
             .count();
         let method_n = first_arg_idx + n_pos_user;
+        let n_slots = first_arg_idx + param_names.len();
         let qualifies_fastfunc = fastfunc_eligible(
             has_varargs,
             has_kw_markers,
@@ -4187,11 +4235,12 @@ fn expand_pyre_methods(
             is_property,
         );
         let method_arity = fast_natural_arity_tokens(qualifies_fastfunc, method_n);
-        let fastfunc_name = format_ident!("__fastfunc_{}", mname);
-        let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", mname);
+        let has_activation = activation_applies(has_varargs, is_property);
+        let unwrap_fn_name = unwrap_fn_ident(qualifies_fastfunc, mname);
+        let stamp_code_fn = format_ident!("__pyre_stamp_code_{}", mname);
         let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
-        if qualifies_fastfunc {
-            let ws = w_param_idents(method_n);
+        if has_activation {
+            let ws = w_param_idents(n_slots);
             let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
             let mut fast_unwrap = Vec::<proc_macro2::TokenStream>::new();
             let mut fast_reread = Vec::<proc_macro2::TokenStream>::new();
@@ -4276,7 +4325,7 @@ fn expand_pyre_methods(
             });
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
-                fn #fastfunc_name(
+                fn #unwrap_fn_name(
                     #(#fast_params),*
                 ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                     #fast_recv_check
@@ -4289,24 +4338,19 @@ fn expand_pyre_methods(
                     #body
                 }
             });
-            let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", method_n);
-            let activation_name = format_ident!("__pyre_activation_{}", mname);
-            wrappers.push(quote! {
-                #[allow(non_snake_case)]
-                unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
-                    ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
-                    ::pyre_interpreter::gateway::builtin_code_set_activation(
-                        code,
-                        &#activation_name,
-                    );
-                }
-            });
+            wrappers.push(emit_stamp_code(
+                &stamp_code_fn,
+                mname,
+                &unwrap_fn_name,
+                qualifies_fastfunc,
+                n_slots,
+            ));
             let pub_vis: syn::Visibility = parse_quote! { pub };
             wrappers.push(emit_unpack_trampoline(
                 &pub_vis,
                 &wrapper_name,
-                &fastfunc_name,
-                method_n,
+                &unwrap_fn_name,
+                n_slots,
                 quote! {
                     #recv_check
                     #kwargs_preamble
@@ -4358,8 +4402,8 @@ fn expand_pyre_methods(
                 );
             }
         });
-        if qualifies_fastfunc {
-            wrappers.push(emit_run_activation(mname, &fastfunc_name, method_n));
+        if has_activation {
+            wrappers.push(emit_run_activation(mname, &unwrap_fn_name, n_slots));
         }
         // The argument `Signature` this method binds keywords against.  An
         // instance method prepends `self` as a positional-only slot (filled by
@@ -4433,7 +4477,7 @@ fn expand_pyre_methods(
                 )
             }
         };
-        let raw_fn = if qualifies_fastfunc {
+        let raw_fn = if has_activation {
             stamp_after_make(&stamp_code_fn, raw_fn)
         } else {
             raw_fn
@@ -4512,7 +4556,7 @@ fn expand_pyre_methods(
                         )
                     }
                 };
-                let descr = if qualifies_fastfunc {
+                let descr = if has_activation {
                     stamp_after_make(&stamp_code_fn, descr)
                 } else {
                     descr
@@ -4860,19 +4904,22 @@ mod tests {
     }
 
     #[test]
-    fn posonly_body_emits_no_fastfunc() {
+    fn posonly_body_emits_an_activation_and_no_fastfunc() {
         let with_posonly = expand_fn("fn add(a: i64, #[posonly] b: i64) -> i64 { a + b }");
         assert!(
             !with_posonly.contains("__fastfunc_"),
             "#[posonly] must not emit __fastfunc_: {with_posonly}"
         );
+        let run = fn_item_until_next(&with_posonly, "__run_add", "add_pyre_apply_kwonly_defaults");
         assert!(
-            !with_posonly.contains("__run_"),
-            "#[posonly] must not emit __run_: {with_posonly}"
+            run.contains("__unwrap_add (w1 , w2)"),
+            "#[posonly] __run_ hands both slots to the unwrap body: {run}"
         );
+        let stamp = fn_item_until_next(&with_posonly, "__pyre_stamp_code_add", "add");
         assert!(
-            !with_posonly.contains("builtin_code_set_activation"),
-            "#[posonly] must not stamp activation: {with_posonly}"
+            stamp.contains("builtin_code_set_activation")
+                && !stamp.contains("builtin_code_set_fastfunc_"),
+            "#[posonly] stamps the activation alone: {stamp}"
         );
         let arity = fn_item_until_next(&with_posonly, "add_pyre_arity", "add_pyre_ndef");
         assert!(
@@ -4889,6 +4936,10 @@ mod tests {
         assert!(
             methods.contains("HOPELESS"),
             "#[posonly] method arity is HOPELESS: {methods}"
+        );
+        assert!(
+            methods.contains("__run_add") && methods.contains("builtin_code_set_activation"),
+            "#[posonly] method stamps an activation: {methods}"
         );
         let without = expand_fn("fn add(a: i64, b: i64) -> i64 { a + b }");
         assert!(
@@ -4917,6 +4968,43 @@ mod tests {
         );
     }
 
+    /// `UnwrapSpec_EmitRun.scopenext` numbers the receiver, the positionals
+    /// and the keyword-only tail in one run; a raw whole-args slice and a
+    /// property accessor have no bound scope.
+    #[test]
+    fn every_signature_emits_an_activation_over_all_scope_slots() {
+        let kwonly = expand_fn(
+            "fn dump(a: PyObjectRef, #[kwonly] b: i64, #[kwonly] #[default(1i64)] c: i64) -> i64 { b }",
+        );
+        let run = fn_item_until_next(&kwonly, "__run_dump", "dump_pyre_apply_kwonly_defaults");
+        assert!(
+            run.contains("__unwrap_dump (w1 , w2 , w3)"),
+            "keyword-only slots follow the positionals: {run}"
+        );
+        assert!(!kwonly.contains("builtin_code_set_fastfunc_"), "{kwonly}");
+
+        let five = expand_fn("fn five(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { a }");
+        let run5 = fn_item_until_next(&five, "__run_five", "five_pyre_apply_kwonly_defaults");
+        assert!(
+            run5.contains("__unwrap_five (w1 , w2 , w3 , w4 , w5)"),
+            "more than four arguments still bind through the activation: {run5}"
+        );
+
+        let method =
+            expand_methods("impl Foo { fn put(&self, a: i64, #[kwonly] b: i64) -> i64 { b } }");
+        let unwrap = fn_item_until_next(&method, "__unwrap_put", "__pyre_stamp_code_put");
+        assert!(
+            unwrap.find("receiver_mismatch").unwrap() < unwrap.find("gateway_int_w").unwrap(),
+            "the receiver is checked before any argument is unwrapped: {unwrap}"
+        );
+        assert!(method.contains("__unwrap_put (w1 , w2 , w3)"), "{method}");
+
+        let raw = expand_fn("fn raw(args: &[PyObjectRef]) -> i64 { 0 }");
+        assert!(!raw.contains("builtin_code_set_activation"), "{raw}");
+        let property = expand_methods("impl Foo { #[getter] fn size(&self) -> i64 { 0 } }");
+        assert!(!property.contains("__run_"), "{property}");
+    }
+
     #[test]
     fn fastfunc_eligible_emits_run_and_activation_stamp() {
         let expanded = expand_fn("fn pair(a: i64, #[default(0i64)] b: i64) -> i64 { a + b }");
@@ -4924,7 +5012,7 @@ mod tests {
             expanded.contains("__run_pair"),
             "defaulted positionals emit __run_: {expanded}"
         );
-        let stamp = fn_item_until_next(&expanded, "__pyre_stamp_fastfunc_code_pair", "pair");
+        let stamp = fn_item_until_next(&expanded, "__pyre_stamp_code_pair", "pair");
         assert!(
             stamp.contains("builtin_code_set_activation"),
             "stamp sets activation next to fastfunc: {stamp}"
@@ -4987,11 +5075,8 @@ mod tests {
             methods.contains("__run_bits"),
             "eligible method emits __run_: {methods}"
         );
-        let method_stamp = fn_item_until_next(
-            &methods,
-            "__pyre_stamp_fastfunc_code_bits",
-            "__majit_wrap_bits",
-        );
+        let method_stamp =
+            fn_item_until_next(&methods, "__pyre_stamp_code_bits", "__majit_wrap_bits");
         assert!(
             method_stamp.contains("builtin_code_set_activation"),
             "method stamp sets activation: {method_stamp}"
@@ -5048,11 +5133,7 @@ mod tests {
     #[test]
     fn fastfunc_instance_method_checks_receiver_before_unwrap() {
         let expanded = expand_methods("impl Foo { fn bits(&self, k: i64) -> i64 { k } }");
-        let fastfunc = fn_item_until_next(
-            &expanded,
-            "__fastfunc_bits",
-            "__pyre_stamp_fastfunc_code_bits",
-        );
+        let fastfunc = fn_item_until_next(&expanded, "__fastfunc_bits", "__pyre_stamp_code_bits");
         let recv = fastfunc
             .find("receiver_mismatch")
             .unwrap_or_else(|| panic!("missing receiver_mismatch in {fastfunc}"));

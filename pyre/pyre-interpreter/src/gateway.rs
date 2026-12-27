@@ -2048,7 +2048,7 @@ unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
 /// host slice of the bound scope (`wrapper.call`, arity-on-slice) and stay
 /// on [`builtin_code_call_scope`]. Receiver / `new_self` checks already ran
 /// on the positional bind path (`builtin_code_check_receiver_present`); a
-/// stamped `__fastfunc_*` runs the owner `descr_check` on named slots. The `run`
+/// generated `run` body does the owner `descr_check` on named slots. The `run`
 /// call sits inside `host_seam::catch_sandbox_stub`, the same closure shape
 /// `builtin_code_fastcall_1` uses around `fastfunc`. Nothing between entry
 /// and `run` / `call_scope` can collect (`BuiltinCode.funcrun_obj` holds no
