@@ -12711,7 +12711,9 @@ pub fn lower_fun_decl_with_root_stack(
     )
 }
 
-fn lower_fun_decl_with_static_addrs_and_root_stack(
+/// [`lower_fun_decl_with_static_addrs`] with the caller's per-program
+/// [`RootStackState`].
+pub fn lower_fun_decl_with_static_addrs_and_root_stack(
     context: &LowerContext<'_>,
     fd: &FunDecl,
     static_addrs: crate::HostStaticAddrs<'_>,

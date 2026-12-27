@@ -42,16 +42,27 @@ use majit_charon_reader::ullbc::{
     TypeDeclKind, Unstructured,
 };
 use majit_translate::CallPath;
-use majit_translate::HostStaticAddrs;
 use majit_translate::call::CallControl;
 use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer};
 use majit_translate::front::mir::{
     LowerContext, RootStackState, apply_published_structs, discover_stack_param_slots_fns,
     erased_root_bracket_guards, harvest_published_structs, lower_fun_decl,
-    lower_fun_decl_with_root_stack, lower_fun_decl_with_static_addrs, shadow_stack_erase_status,
+    lower_fun_decl_with_root_stack, lower_fun_decl_with_static_addrs,
+    lower_fun_decl_with_static_addrs_and_root_stack, shadow_stack_erase_status,
 };
 use majit_translate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
+use majit_translate::{ErrorCarrierSpec, HostStaticAddrs};
 use std::sync::OnceLock;
+
+/// The `PyError` carrier the product prepass configures
+/// (`PYRE_ERROR_CARRIER`).
+const ERROR_CARRIER: ErrorCarrierSpec<'static> = ErrorCarrierSpec {
+    carrier_path: "pyre_interpreter::error::PyError",
+    carrier_class: "error::PyErrorObject",
+    carrier_wrappers: &[],
+    to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
+    from_exc_object: Some(("PyError", "from_exc_object")),
+};
 
 fn fun_decl_named<'a>(llbc: &'a Llbc, leaf: &str) -> &'a majit_charon_reader::FunDecl {
     let suffix = format!("::{leaf}");
@@ -609,6 +620,9 @@ fn ty_is_root_scope(llbc: &Llbc, ty: &TyRef) -> bool {
 /// Both artefacts are counted. The erasure answers most of `pyre-object`'s
 /// brackets, so that crate alone no longer carries a population large enough
 /// for this to prove anything.
+///
+/// Each body lowers with the carrier the product build passes: the `Result`
+/// rewrites that turn an `Err` return into a raise only run in full with it.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -660,8 +674,13 @@ fn nearly_every_dropped_bracket_closes() {
                         let mut short = Vec::new();
                         for &(llbc, context, fd, want) in slice {
                             let state = RootStackState::new(llbc);
-                            let Ok(graph) = lower_fun_decl_with_root_stack(context, fd, &state)
-                            else {
+                            let addrs = HostStaticAddrs {
+                                error_carrier: ERROR_CARRIER,
+                                ..Default::default()
+                            };
+                            let Ok(graph) = lower_fun_decl_with_static_addrs_and_root_stack(
+                                context, fd, addrs, &state,
+                            ) else {
                                 continue;
                             };
                             if reachable_closes(&graph) >= want {
