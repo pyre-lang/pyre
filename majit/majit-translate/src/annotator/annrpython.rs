@@ -6138,7 +6138,7 @@ mod tests {
         use crate::flowspace::model::HOST_ENV;
         let int = AnnotationSpec::Int;
         let s_nonneg = SomeValue::Integer(SomeInteger::new(true, false));
-        let nonneg = AnnotationSpec::Already(Box::new(s_nonneg));
+        let nonneg = AnnotationSpec::Already(Rc::new(s_nonneg));
         let source = crate::tool::sourcetools::SourceModule::new(
             "sig",
             "sig.py",
@@ -6164,7 +6164,7 @@ mod tests {
                 ConstValue::HostObject(int).into(),
                 EnforcedArg::Spec(std::sync::Arc::new(|| {
                     let s_nonneg = SomeValue::Integer(SomeInteger::new(true, false));
-                    AnnotationSpec::Already(Box::new(s_nonneg))
+                    AnnotationSpec::Already(Rc::new(s_nonneg))
                 })),
             ];
             func._annenforceargs_ = Some(types.into());
@@ -6175,7 +6175,7 @@ mod tests {
         // The 2nd argument's annotation becomes the 1st argument's input
         // annotation.
         let first: SigArgFn = std::sync::Arc::new(|inputcells| {
-            Ok(SigArgType::Spec(AnnotationSpec::Already(Box::new(
+            Ok(SigArgType::Spec(AnnotationSpec::Already(Rc::new(
                 inputcells[0].clone(),
             ))))
         });

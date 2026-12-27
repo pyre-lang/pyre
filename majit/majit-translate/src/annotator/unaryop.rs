@@ -3181,12 +3181,12 @@ pub(crate) fn find_method(s_self: &SomeValue, name: &str) -> Option<SomeBuiltinM
         },
         // `class SomeUnicodeCodePoint(SomeUnicodeString)` (`model.py`).
         SomeValue::UnicodeCodePoint(_) => stringish_find_method(name, true)?,
-        // rstring.py — the `StringBuilder` call surface.  Only the
-        // methods the rtyper lowers (`StringBuilderRepr::rtype_method`) are
-        // exposed here: append/append_slice/build/getlength.
+        // rstring.py — the `StringBuilder` call surface.
         SomeValue::StringBuilder(_) => match name {
             "append" => "stringbuilder_method_append",
             "append_slice" => "stringbuilder_method_append_slice",
+            "append_multiple_char" => "stringbuilder_method_append_multiple_char",
+            "append_charpsize" => "stringbuilder_method_append_charpsize",
             "build" => "stringbuilder_method_build",
             "getlength" => "stringbuilder_method_getlength",
             _ => return None,
@@ -3205,11 +3205,12 @@ pub(crate) fn find_method(s_self: &SomeValue, name: &str) -> Option<SomeBuiltinM
             "clone_from" => "rustvec_method_clone_from",
             _ => return None,
         },
-        // rstring.py — the `UnicodeBuilder` call surface, the methods
-        // `UnicodeBuilderRepr::rtype_method` lowers.
+        // rstring.py — the `UnicodeBuilder` call surface.
         SomeValue::UnicodeBuilder(_) => match name {
             "append" => "unicodebuilder_method_append",
             "append_slice" => "unicodebuilder_method_append_slice",
+            "append_multiple_char" => "unicodebuilder_method_append_multiple_char",
+            "append_charpsize" => "unicodebuilder_method_append_charpsize",
             "build" => "unicodebuilder_method_build",
             "getlength" => "unicodebuilder_method_getlength",
             _ => return None,
@@ -4126,6 +4127,38 @@ pub(crate) fn call_builtin_method(
             };
             stringbuilder_method_append_slice(ann, s_self, s_str, s_start, s_end)
         }
+        "stringbuilder_method_append_multiple_char" => {
+            let SomeValue::StringBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_char", "s_times"],
+                None,
+                &method.analyser_name,
+            )?;
+            let [s_char, s_times] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_append_multiple_char(s_char, s_times)
+        }
+        "stringbuilder_method_append_charpsize" => {
+            let SomeValue::StringBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_ptr", "s_size"],
+                None,
+                &method.analyser_name,
+            )?;
+            let [s_ptr, s_size] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_append_charpsize(s_ptr, s_size)
+        }
         "stringbuilder_method_build" => {
             let SomeValue::StringBuilder(s_self) = &*method.s_self else {
                 return Err(builtin_method_receiver_error(method));
@@ -4172,6 +4205,38 @@ pub(crate) fn call_builtin_method(
                 unreachable!();
             };
             s_self.method_append_slice(s_str, s_start, s_end)
+        }
+        "unicodebuilder_method_append_multiple_char" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_char", "s_times"],
+                None,
+                &method.analyser_name,
+            )?;
+            let [s_char, s_times] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_append_multiple_char(s_char, s_times)
+        }
+        "unicodebuilder_method_append_charpsize" => {
+            let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            let scope = bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_ptr", "s_size"],
+                None,
+                &method.analyser_name,
+            )?;
+            let [s_ptr, s_size] = scope.as_slice() else {
+                unreachable!();
+            };
+            s_self.method_append_charpsize(s_ptr, s_size)
         }
         "unicodebuilder_method_build" => {
             let SomeValue::UnicodeBuilder(s_self) = &*method.s_self else {
@@ -7840,6 +7905,11 @@ mod tests {
 
         for (method_name, analyser) in [
             ("append", "stringbuilder_method_append"),
+            (
+                "append_multiple_char",
+                "stringbuilder_method_append_multiple_char",
+            ),
+            ("append_charpsize", "stringbuilder_method_append_charpsize"),
             ("build", "stringbuilder_method_build"),
             ("getlength", "stringbuilder_method_getlength"),
         ] {

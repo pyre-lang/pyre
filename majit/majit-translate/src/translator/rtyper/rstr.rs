@@ -5272,7 +5272,7 @@ mod tests {
                                 chars.borrow_mut().push(int(arg(2)));
                                 Int(0)
                             }
-                            ("ll_build", Some(Builder(chars))) => {
+                            ("ll_build_look_inside_iff", Some(Builder(chars))) => {
                                 Chars(std::rc::Rc::new(chars.borrow().clone()))
                             }
                             _ => {

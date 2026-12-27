@@ -801,23 +801,19 @@ impl ExtRegistryEntry {
                     std::collections::BTreeMap::new(),
                 ),
             )),
-            // The annotation half is served by the
-            // `longlong2float.float2longlong` `BUILTIN_ANALYZERS` entry
-            // (`float2longlong_analyzer`), which `immutablevalue_hostobject`
-            // resolves before the `extregistry.is_registered` fall-through
-            // (bookkeeper.py). This entry only fires on the rtyper
-            // path; returning the same `SomeInteger(r_int64)` result that
-            // `Float2LongLongEntry.compute_result_annotation` produces keeps
-            // it a faithful port for any path that consults it.
-            ExtRegistryEntry::Float2LongLong => Ok(SomeValue::Integer(
-                crate::annotator::model::SomeInteger::new_with_knowntype(
-                    false,
-                    crate::rlib::rarithmetic::r_int64(),
-                ),
-            )),
-            ExtRegistryEntry::LongLong2Float => Ok(SomeValue::Float(
-                crate::annotator::model::SomeFloat::default(),
-            )),
+            // `Float2LongLongEntry` / `LongLong2FloatEntry` have no
+            // `compute_annotation` override either. The call-time
+            // annotation is `compute_result_annotation`.
+            ExtRegistryEntry::Float2LongLong => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "longlong2float.float2longlong",
+                None,
+                Some("float2longlong".to_string()),
+            ))),
+            ExtRegistryEntry::LongLong2Float => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "longlong2float.longlong2float",
+                None,
+                Some("longlong2float".to_string()),
+            ))),
             // `NonConstant` has no `compute_annotation` override upstream, so
             // the base implementation's `SomeBuiltin(compute_result_annotation,
             // methodname=...)` applies.  The call-time annotation is served by
@@ -1028,17 +1024,14 @@ impl ExtRegistryEntry {
             // `Float2LongLongEntry` / `LongLong2FloatEntry`
             // (`rlib/longlong2float.py`).
             ExtRegistryEntry::Float2LongLong | ExtRegistryEntry::LongLong2Float => {
-                let (name, s_expected) = match self {
-                    ExtRegistryEntry::Float2LongLong => {
-                        ("s_float", SomeValue::Float(Default::default()))
-                    }
-                    _ => (
-                        "s_longlong",
-                        SomeValue::Integer(SomeInteger::new_with_knowntype(
-                            false,
-                            crate::rlib::rarithmetic::r_int64(),
-                        )),
-                    ),
+                let s_float = SomeValue::Float(Default::default());
+                let s_longlong = SomeValue::Integer(SomeInteger::new_with_knowntype(
+                    false,
+                    crate::rlib::rarithmetic::r_int64(),
+                ));
+                let (name, s_expected, s_result) = match self {
+                    ExtRegistryEntry::Float2LongLong => ("s_float", s_float, s_longlong),
+                    _ => ("s_longlong", s_longlong, s_float),
                 };
                 let s_arg = one_arg(name)?;
                 if !s_expected.contains(s_arg) {
@@ -1046,7 +1039,7 @@ impl ExtRegistryEntry {
                         "AssertionError: {s_expected:?} does not contain {s_arg:?}"
                     )));
                 }
-                self.compute_annotation()
+                Ok(s_result)
             }
             ExtRegistryEntry::NonConstant => {
                 Ok(crate::annotator::model::not_const(one_arg("s_arg")?))

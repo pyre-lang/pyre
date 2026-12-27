@@ -2804,9 +2804,8 @@ impl SomeValue {
                 //     for key, s_value in kwds.items():
                 //         kwds_s['s_'+key] = s_value
                 //     return self.analyser(*args_s, **kwds_s)
-                let bk = super::bookkeeper::getbookkeeper().ok_or_else(|| {
-                    AnnotatorError::new("SomeBuiltin.call() called without an active bookkeeper")
-                })?;
+                // An analyser that reads no bookkeeper runs without one.
+                let bk = super::bookkeeper::getbookkeeper();
                 let (args_s_opt, kwds) = args
                     .unpack()
                     .map_err(|err| AnnotatorError::new(err.getmsg()))?;
@@ -2873,11 +2872,11 @@ impl SomeValue {
                             | crate::translator::rtyper::extregistry::ExtRegistryEntry::AssertNotNone
                     ) {
                         return entry
-                            .compute_result_annotation(Some(&bk), &args_s_opt, &kwds_s)
+                            .compute_result_annotation(bk.as_ref(), &args_s_opt, &kwds_s)
                             .map(Some);
                     }
                 }
-                super::builtin::call_builtin(Some(&bk), &sb.analyser_name, &args_s_opt, &kwds_s)
+                super::builtin::call_builtin(bk.as_ref(), &sb.analyser_name, &args_s_opt, &kwds_s)
             }
             // Upstream raises the bare message; the callee's lattice tag is
             // added because pyre's panic path drops the graph/block context

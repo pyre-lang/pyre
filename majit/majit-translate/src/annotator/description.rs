@@ -6355,7 +6355,7 @@ mod tests {
         let func = source.def("f", |func| {
             let s_list = || {
                 let listdef = ListDef::new(None, SomeValue::Impossible, false, false);
-                super::super::signature::AnnotationSpec::Already(Box::new(SomeValue::List(
+                super::super::signature::AnnotationSpec::Already(Rc::new(SomeValue::List(
                     SomeList::new(listdef),
                 )))
             };
