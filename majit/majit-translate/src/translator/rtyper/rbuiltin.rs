@@ -1925,6 +1925,27 @@ pub(super) fn rtype_non_constant(
     Ok(Some(hop.inputarg(&r_result, 0)?))
 }
 
+/// `rtyper/debug.py` `Entry(_about_=ll_assert).specialize_call`:
+///
+/// ```python
+/// def specialize_call(self, hop):
+///     vlist = hop.inputargs(lltype.Bool, lltype.Void)
+///     hop.exception_cannot_occur()
+///     hop.genop('debug_assert', vlist)
+/// ```
+pub(super) fn rtype_ll_assert(hop: &HighLevelOp, kwds_i: &HashMap<String, usize>) -> RTypeResult {
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    takes_only_hop("specialize_call", kwds_i)?;
+    let vlist = hop.inputargs(vec![
+        ConvertedTo::LowLevelType(&LowLevelType::Bool),
+        ConvertedTo::LowLevelType(&LowLevelType::Void),
+    ])?;
+    hop.exception_cannot_occur()?;
+    let _ = hop.genop("debug_assert", vlist, GenopResult::Void);
+    Ok(None)
+}
+
 /// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).specialize_call`:
 ///
 /// ```python
@@ -1942,11 +1963,12 @@ pub(super) fn rtype_non_constant(
 /// ```
 pub(super) fn rtype_ll_assert_not_none(
     hop: &HighLevelOp,
-    _kwds_i: &HashMap<String, usize>,
+    kwds_i: &HashMap<String, usize>,
 ) -> RTypeResult {
     use crate::annotator::model::s_none;
     use crate::translator::rtyper::rtyper::GenopResult;
 
+    takes_only_hop("specialize_call", kwds_i)?;
     let s_x = hop.args_s.borrow()[0].clone();
     if s_none().contains(&s_x) {
         return Err(TyperError::message(
@@ -8706,6 +8728,50 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Entry(_about_=ll_assert).specialize_call` genops a void
+    /// `debug_assert` of the condition and the message, and returns None.
+    #[test]
+    fn rtype_ll_assert_emits_debug_assert_and_returns_none() {
+        use crate::annotator::model::{SomeBool, SomeString};
+        use crate::flowspace::model::Variable;
+
+        let hop = dummy_hop();
+        let condition = Variable::named("x");
+        condition.set_concretetype(Some(LowLevelType::Bool));
+        let message = Constant::new(ConstValue::byte_str("msg"));
+        let mut s_message = SomeString::new(false, false);
+        s_message.inner.base.const_box = Some(message.clone());
+        *hop.args_v.borrow_mut() = vec![
+            Hlvalue::Variable(condition.clone()),
+            Hlvalue::Constant(message.clone()),
+        ];
+        *hop.args_s.borrow_mut() = vec![
+            SomeValue::Bool(SomeBool::new()),
+            SomeValue::String(s_message),
+        ];
+        *hop.args_r.borrow_mut() = vec![
+            Some(crate::translator::rtyper::rbool::bool_repr()),
+            Some(crate::translator::rtyper::rstr::string_repr()),
+        ];
+
+        let keyword = HashMap::from([("i_msg".to_string(), 1)]);
+        assert!(rtype_ll_assert(&hop, &keyword).is_err());
+        assert!(rtype_ll_assert_not_none(&hop, &keyword).is_err());
+        assert!(rtype_ll_assert(&hop, &HashMap::new()).unwrap().is_none());
+        let llops = hop.llops.borrow();
+        let [op] = llops.ops.as_slice() else {
+            panic!("one operation, got {:?}", llops.ops);
+        };
+        assert_eq!(op.opname, "debug_assert");
+        assert_eq!(op.args[0], Hlvalue::Variable(condition));
+        let Hlvalue::Constant(c_message) = &op.args[1] else {
+            panic!("the message is a constant");
+        };
+        assert_eq!(c_message.value, message.value);
+        assert_eq!(c_message.concretetype, Some(LowLevelType::Void));
+        assert!(llops._called_exception_is_here_or_cannot_occur);
+    }
+
     #[test]
     fn rtype_ll_assert_not_none_rejects_s_none() {
         let hop = dummy_hop();
@@ -8727,6 +8793,8 @@ pub(crate) mod tests {
             rtype_ll_assert_not_none,
             "majit_rlib.debug.ll_assert_not_none",
         );
+        let host = host_bltin("majit_rlib.debug.ll_assert");
+        assert_findbltintyper(host, rtype_ll_assert, "majit_rlib.debug.ll_assert");
     }
 
     #[test]

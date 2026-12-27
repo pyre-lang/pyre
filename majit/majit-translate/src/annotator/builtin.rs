@@ -197,6 +197,8 @@ fn allowed_kwds(qualname: &str) -> &'static [&'static str] {
         "rpython.rlib.objectmodel.r_dict" | "rpython.rlib.objectmodel.r_ordereddict" => {
             &["s_force_non_null", "s_simple_hash_eq"]
         }
+        // compute_result_annotation(self, s_x, s_msg) of `ll_assert`
+        "majit_rlib.debug.ll_assert" => &["s_x", "s_msg"],
         // ann_typeOf(s_val)
         "lltype.typeOf" => &["s_val"],
         // ann_malloc(s_T, s_n=None, s_flavor=None, ...)
@@ -840,6 +842,8 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "majit_rlib.debug.ll_assert_not_none",
         rtyper_ll_assert_not_none,
     );
+    // `rtyper/debug.py` — `Entry(_about_=ll_assert).compute_result_annotation`.
+    analyzer_for_no_result(&mut reg, "majit_rlib.debug.ll_assert", rtyper_ll_assert);
     // Rust primitive type conversion impls — all return `SomeInteger`.
     analyzer_for(&mut reg, "u32.from", primitive_integer_conversion);
     analyzer_for(&mut reg, "i64.from", primitive_integer_conversion);
@@ -3507,6 +3511,30 @@ fn rlib_check_not_access_directly(
     Ok(s_arg.clone())
 }
 
+/// `rtyper/debug.py` `Entry(_about_=ll_assert).compute_result_annotation`:
+///
+/// ```python
+/// def compute_result_annotation(self, s_x, s_msg):
+///     assert s_msg.is_constant(), ("ll_assert(x, msg): "
+///                                  "the msg must be constant")
+///     return None
+/// ```
+fn rtyper_ll_assert(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds_s: &HashMap<String, Option<SomeValue>>,
+) -> Result<(), AnnotatorError> {
+    use crate::translator::rtyper::extregistry::{bind_args, read_arg};
+
+    let [_s_x, s_msg] = bind_args(["s_x", "s_msg"], args_s, kwds_s)?;
+    if !read_arg("s_msg", s_msg)?.is_constant() {
+        return Err(AnnotatorError::new(
+            "AssertionError: ll_assert(x, msg): the msg must be constant",
+        ));
+    }
+    Ok(())
+}
+
 /// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).compute_result_annotation`:
 ///
 /// ```python
@@ -6069,6 +6097,26 @@ mod tests {
     }
 
     /// `rtyper/debug.py Entry.compute_result_annotation` is `s_x.nonnoneify()`.
+    #[test]
+    fn ll_assert_has_no_result_and_needs_a_constant_message() {
+        let bk = Rc::new(Bookkeeper::new());
+        let s_x = Some(SomeValue::Bool(SomeBool::new()));
+        let s_msg = bk.immutablevalue(&ConstValue::byte_str("msg")).unwrap();
+        let s_variable_msg = SomeValue::String(SomeString::new(false, false));
+        let call = |args_s: &[Option<SomeValue>], kwds_s: &[(&str, &SomeValue)]| {
+            let kwds_s = kwds_s
+                .iter()
+                .map(|(name, s_arg)| (name.to_string(), Some((*s_arg).clone())))
+                .collect();
+            super::call_builtin(Some(&bk), "majit_rlib.debug.ll_assert", args_s, &kwds_s)
+        };
+        assert_eq!(call(&[s_x.clone(), Some(s_msg.clone())], &[]), Ok(None));
+        assert_eq!(call(&[s_x.clone()], &[("s_msg", &s_msg)]), Ok(None));
+        let error = call(&[s_x.clone(), Some(s_variable_msg)], &[]).unwrap_err();
+        assert!(error.to_string().contains("must be constant"), "{error}");
+        assert!(call(&[s_x], &[]).is_err());
+    }
+
     #[test]
     fn rtyper_ll_assert_not_none_nonnoneifies_nullable_instance() {
         let bk = bk();

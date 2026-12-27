@@ -5457,7 +5457,8 @@ fn emit_delslice_resize(
     }
 }
 
-fn emit_debug_assert(block: &BlockRef, cond: Variable, msg: &'static str) {
+/// `ll_assert(cond, msg)` (`rtyper/debug.py`).
+pub(crate) fn emit_debug_assert(block: &BlockRef, cond: Variable, msg: &'static str) {
     block.borrow_mut().operations.push(SpaceOperation::new(
         "debug_assert",
         vec![

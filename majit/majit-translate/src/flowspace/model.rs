@@ -2642,11 +2642,15 @@ impl HostEnv {
         // Registering it as a host callable lets
         // `populate_call_registry_from_call_graphs` skip the lifted body
         // so Layer-3b resolution reaches this entry, whose analyzer
-        // answers `s_x.nonnoneify()`.
+        // answers `s_x.nonnoneify()`. `ll_assert` is an entry of its own too.
         let majit_rlib_debug = HostObject::new_module("majit_rlib.debug");
         majit_rlib_debug.module_set(
             "ll_assert_not_none",
             HostObject::new_builtin_callable("majit_rlib.debug.ll_assert_not_none"),
+        );
+        majit_rlib_debug.module_set(
+            "ll_assert",
+            HostObject::new_builtin_callable("majit_rlib.debug.ll_assert"),
         );
         // The callers live in `majit-rlib` itself, so the front can spell the
         // path crate-qualified or bare. Bind the bare module to the SAME

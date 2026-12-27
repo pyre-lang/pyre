@@ -224,6 +224,23 @@ pub enum ExtRegistryEntry {
     ///         return v0
     /// ```
     AssertNotNone,
+    /// Upstream `rpython/rtyper/debug.py Entry`:
+    ///
+    /// ```python
+    /// class Entry(ExtRegistryEntry):
+    ///     _about_ = ll_assert
+    ///
+    ///     def compute_result_annotation(self, s_x, s_msg):
+    ///         assert s_msg.is_constant(), ("ll_assert(x, msg): "
+    ///                                      "the msg must be constant")
+    ///         return None
+    ///
+    ///     def specialize_call(self, hop):
+    ///         vlist = hop.inputargs(lltype.Bool, lltype.Void)
+    ///         hop.exception_cannot_occur()
+    ///         hop.genop('debug_assert', vlist)
+    /// ```
+    Assert,
     /// Upstream `rpython/rlib/jit.py Entry`:
     ///
     /// ```python
@@ -504,6 +521,8 @@ pub enum ExtRegistryEntryKey {
     /// Singleton key for the `ll_assert_not_none` `_about_` entry
     /// (`rtyper/debug.py`). No per-instance identity.
     AssertNotNone,
+    /// Singleton key for the `ll_assert` `_about_` entry (`rtyper/debug.py`).
+    Assert,
     HintAccessDirectly,
     HintFreshVirtualizable,
     HintNoAccessDirectly,
@@ -588,6 +607,7 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::LongLong2Float => ExtRegistryEntryKey::LongLong2Float,
             ExtRegistryEntry::NonConstant => ExtRegistryEntryKey::NonConstant,
             ExtRegistryEntry::AssertNotNone => ExtRegistryEntryKey::AssertNotNone,
+            ExtRegistryEntry::Assert => ExtRegistryEntryKey::Assert,
             ExtRegistryEntry::HintAccessDirectly => ExtRegistryEntryKey::HintAccessDirectly,
             ExtRegistryEntry::HintFreshVirtualizable => ExtRegistryEntryKey::HintFreshVirtualizable,
             ExtRegistryEntry::HintNoAccessDirectly => ExtRegistryEntryKey::HintNoAccessDirectly,
@@ -833,6 +853,13 @@ impl ExtRegistryEntry {
                 "majit_rlib.debug.ll_assert_not_none",
                 None,
                 Some("ll_assert_not_none".to_string()),
+            ))),
+            // `compute_result_annotation` returns None, which the analyser of
+            // this name reports to `SomeBuiltin.call`.
+            ExtRegistryEntry::Assert => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_rlib.debug.ll_assert",
+                None,
+                Some("ll_assert".to_string()),
             ))),
             // Annotation half is `BUILTIN_ANALYZERS`
             // (`jit_hint_access_directly` / `gc_root_reload_identity`).
@@ -1179,6 +1206,7 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::AssertNotNone => {
                 Ok(super::rbuiltin::rtype_ll_assert_not_none as BuiltinTyperFn)
             }
+            ExtRegistryEntry::Assert => Ok(super::rbuiltin::rtype_ll_assert as BuiltinTyperFn),
             ExtRegistryEntry::JitForceVirtualizable => {
                 Ok(super::rbuiltin::rtype_jit_force_virtualizable as BuiltinTyperFn)
             }
@@ -1691,6 +1719,9 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     // `annotator/builtin.rs` registers for `BUILTIN_ANALYZERS`.
     if host.qualname() == "majit_rlib.debug.ll_assert_not_none" {
         return Some(ExtRegistryEntry::AssertNotNone);
+    }
+    if host.qualname() == "majit_rlib.debug.ll_assert" {
+        return Some(ExtRegistryEntry::Assert);
     }
     if host.qualname() == "majit_metainterp.jit.hint_access_directly" {
         return Some(ExtRegistryEntry::HintAccessDirectly);
