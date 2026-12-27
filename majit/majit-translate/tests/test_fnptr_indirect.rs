@@ -8,6 +8,7 @@
 //! environment at lowering time: a `set_var` inside `test_mir_frontend.rs`
 //! would race the seventeen tests libtest runs alongside it.
 
+#[expect(dead_code, reason = "this binary uses a subset of the shared helpers")]
 mod common;
 
 use common::lower_function;

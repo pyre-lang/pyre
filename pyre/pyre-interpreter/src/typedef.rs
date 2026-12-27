@@ -34041,6 +34041,11 @@ fn set_method_le(
         "set.issubset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
+    // `setobject.py W_BaseSetObject.descr_issubset` — identity short-circuits
+    // to True.
+    if std::ptr::eq(args[0], args[1]) {
+        return Ok(pyre_object::w_bool_from(true));
+    }
     let is_subset = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
         // `setobject.py descr_issubset` — a longer set is no subset, and no
         // element is compared to find that out.
@@ -34114,6 +34119,11 @@ fn set_method_ge(
         "set.issuperset"
     };
     crate::type_methods::arity_exact(args, name, 1)?;
+    // `setobject.py W_BaseSetObject.descr_issuperset` — identity
+    // short-circuits to True.
+    if std::ptr::eq(args[0], args[1]) {
+        return Ok(pyre_object::w_bool_from(true));
+    }
     let contains_all = if unsafe { pyre_object::is_set_or_frozenset(args[1]) } {
         // `setobject.py descr_issuperset` — the lengths are compared first,
         // then the subset test runs the other way round.

@@ -699,6 +699,9 @@ fn lookup_typer_by_qualname(qualname: &str) -> Option<BuiltinTyperFn> {
         | "gc_hook::gc_alloc_failed_pending"
         | "pyre_object::gc_hook::gc_alloc_failed_pending" => Some(rtype_gc_alloc_failed_pending),
         "Box.into_raw" | "boxed.Box.into_raw" => Some(rtype_box_into_raw),
+        // `malloc_raw::<T>` is `Box::into_raw(Box::new(value))` and
+        // `into_raw` is the identity, so both allocate alike.
+        "Box.new" => Some(rtype_malloc_raw),
         "is_possibly_shadowing"
         | "pyre_interpreter.importing.is_possibly_shadowing"
         | "pyre_interpreter::importing::is_possibly_shadowing" => Some(rtype_is_possibly_shadowing),
@@ -6594,6 +6597,7 @@ pub(crate) mod tests {
     fn lookup_typer_by_qualname_resolves_box_into_raw() {
         assert!(lookup_typer_by_qualname("Box.into_raw").is_some());
         assert!(lookup_typer_by_qualname("boxed.Box.into_raw").is_some());
+        assert!(lookup_typer_by_qualname("Box.new").is_some());
         assert!(lookup_typer_by_qualname("is_possibly_shadowing").is_some());
         assert!(lookup_typer_by_qualname("sys_exc_info_code").is_some());
         assert!(lookup_typer_by_qualname("sys_exc_info_direct_fn").is_some());

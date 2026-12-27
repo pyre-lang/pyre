@@ -3407,6 +3407,19 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     if canonical_strip == ["lltype", "malloc_raw"] {
         return Some("skip-malloc-raw-intrinsic");
     }
+    // `Box::new` is the same `lltype.malloc(T, flavor='raw')`. One foreign
+    // decl stands for every `T`, so its declared result names no class. With
+    // no registry entry the callsite reaches the HOST_ENV builtin, whose
+    // analyzer (`box_new`) keeps the payload's class.
+    if matches!(
+        canonical_strip,
+        [module, owner, leaf]
+            if module == "boxed"
+                && owner == "Box"
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "new"
+    ) {
+        return Some(SKIP_BOX_NEW);
+    }
     // `sys_exc_info_code` loads a process-global PyObjectRef. Harvest
     // walks `AtomicPtr::load` and intern of that word is Instance
     // (`project_struct_field_type` of PyObjectRef); a residual GCREF
@@ -3591,6 +3604,9 @@ const SKIP_PTR_WRITE: &str = "skip-ptr-write";
 
 /// [`registration_decline`] reason for `ptr::copy`.
 const SKIP_PTR_COPY: &str = "skip-ptr-copy";
+
+/// [`registration_decline`] reason for `Box::new`.
+const SKIP_BOX_NEW: &str = "skip-box-new-intrinsic";
 
 /// [`registration_decline`] reason for `<*T>::add` / `wrapping_add`.
 const SKIP_PTR_ADD: &str = "skip-ptr-add";
@@ -6409,7 +6425,8 @@ pub(crate) fn register_unsafe_fn_stubs(
                 || reason == SKIP_STD_ALLOC_RAW
                 || reason == SKIP_PTR_WRITE
                 || reason == SKIP_PTR_COPY
-                || reason == SKIP_PTR_ADD)
+                || reason == SKIP_PTR_ADD
+                || reason == SKIP_BOX_NEW)
         {
             crate::decline::record(REGISTRY_GATE, reason, format_args!("{path}"));
             continue;
@@ -14649,6 +14666,41 @@ mod tests {
             ]),
             Some("skip-error-pin")
         );
+    }
+
+    #[test]
+    fn box_new_is_declined_and_resolves_to_the_host_builtin() {
+        let segments: Vec<String> = ["boxed", "Box", "new"].map(str::to_string).into();
+        assert_eq!(registration_decline(&segments), Some(SKIP_BOX_NEW));
+        assert_eq!(
+            registration_decline(&["boxed".into(), "Box".into(), "from_raw".into()]),
+            None
+        );
+        assert_eq!(registration_decline(&["new".into()]), None);
+
+        let registry = CallRegistry::new(std::rc::Rc::new(
+            crate::annotator::bookkeeper::Bookkeeper::new(),
+        ));
+        let specs = vec![(
+            segments.clone(),
+            Signature::new(vec!["x".to_string()], None, None),
+            Some("ref".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )];
+        register_unsafe_fn_stubs(&registry, &specs, None, &[]);
+        assert!(
+            registry
+                .lookup(&FunctionPathKey::from_segments(["boxed", "Box", "new"]))
+                .is_none(),
+            "a residual stub of Box::new would hide the analyzer"
+        );
+        let host = crate::flowspace::model::host_env_callable(&segments)
+            .expect("boxed.Box.new resolves in HOST_ENV");
+        assert_eq!(host.qualname(), "Box.new");
+        assert!(crate::annotator::builtin::is_registered(host.qualname()));
     }
 
     #[test]

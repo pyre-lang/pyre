@@ -77,6 +77,25 @@ impl CannotInline {
     pub fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }
+
+    /// The end of `auto_inlining`: `invalid` lists the graphs with
+    /// `_always_inline_ = True` that `parent` still calls, and why.
+    pub(crate) fn unless_empty(parent: &str, invalid: &[(String, String)]) -> Result<(), Self> {
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        Err(Self(
+            invalid
+                .iter()
+                .map(|(graph, msg)| {
+                    format!(
+                        "{graph} has _always_inline_=True but inlining into {parent} failed:\n\t{msg}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
 }
 
 /// `class CanRaise(object): def __init__(self, can_raise)` at
@@ -1545,7 +1564,9 @@ impl<'t> BaseInliner<'t> {
     ///   does_raise_directly` arm.
     /// * upstream `:205-207 not inline_guarded_calls AND
     ///   any_call_to_raising_graphs` arm.
-    /// * not-yet-ported guarded-inline path.
+    /// * a guarded call that needs the unported
+    ///   `rewire_exceptblock_with_guard`: `inline_guarded_calls`, or a
+    ///   callee whose exceptblock is linked.
     pub fn inline_once(
         &mut self,
         block: &crate::flowspace::model::BlockRef,
@@ -1593,9 +1614,9 @@ impl<'t> BaseInliner<'t> {
             //     elif any_call_to_raising_graphs(...):
             //         raise CannotInline("can't handle exceptions")
             //
-            // Pass-through cases ultimately route through
-            // `rewire_exceptblock` → `rewire_exceptblock_with_guard`,
-            // which depends on:
+            // `do_inline` calls `rewire_exceptblock` only for a callee whose
+            // exceptblock is linked. For a guarded call that reaches
+            // `rewire_exceptblock_with_guard`, which depends on:
             //   * `lltype.normalizeptr` (`lltype.py`) —
             //     pointer normalization for exception-class
             //     constants in `_find_exception_type`.
@@ -1613,15 +1634,9 @@ impl<'t> BaseInliner<'t> {
             //   * `rclass.getclassrepr(rtyper, classdef)` — class
             //     repr resolver from the rtyper rclass module.
             //
-            // None of these have local equivalents (rtyper is a
-            // skeleton; the exceptiondata machinery is genuinely
-            // unported). The unconditional rejection at this gate
-            // is therefore unavoidable today, but the upstream
-            // conditional shape is preserved so the CannotInline
-            // message identifies which upstream branch would have
-            // fired and a reviewer can verify the
-            // would-have-passed-through cases are the only ones the
-            // unported guarded-inline blocks.
+            // None of these have local equivalents, so such a callee is
+            // refused. A callee that never links its exceptblock needs none
+            // of them and is inlined.
             if self.inline_guarded_calls {
                 if !self.inline_guarded_calls_no_matter_what
                     && does_raise_directly(&graph_to_inline, &mut self.raise_analyzer)
@@ -1641,12 +1656,12 @@ impl<'t> BaseInliner<'t> {
                 &mut self.raise_analyzer,
             ) {
                 return Err(CannotInline::new("can't handle exceptions"));
-            } else {
+            } else if crate::flowspace::model::mkentrymap(&graph_to_inline.borrow()).contains_key(
+                &crate::flowspace::model::BlockKey::of(&graph_to_inline.borrow().exceptblock),
+            ) {
                 return Err(CannotInline::new(
-                    "inline.py:205-207 non-raising callee under \
-                     inline_guarded_calls=False would pass through to \
-                     rewire_exceptblock_with_guard (unported: \
-                     lltype.normalizeptr + lltype_to_classdef_mapping).",
+                    "a callee with its own raise needs rewire_exceptblock_with_guard \
+                     (unported: lltype.normalizeptr + lltype_to_classdef_mapping).",
                 ));
             }
         }
@@ -1797,14 +1812,15 @@ impl<'t> BaseInliner<'t> {
         if self.entrymap.contains_key(&BlockKey::of(&exceptblock)) {
             self.rewire_exceptblock(&afterblock);
         }
-        // Upstream `:425-428 if self.exception_guarded:` —
-        // unreachable because `inline_once` already bails on
-        // exception_guarded. Kept as a sanity assert.
-        assert!(
-            !self.exception_guarded,
-            "inline.py:425 should never reach do_inline with \
-             exception_guarded=true",
-        );
+        // The callee cannot raise (`inline_once`), so only the normal exit
+        // of the guarded block stays.
+        if self.exception_guarded {
+            use crate::flowspace::model::BlockRefExt;
+            let normal = afterblock.borrow().exits[0].clone();
+            assert!(normal.borrow().exitcase.is_none());
+            afterblock.recloseblock(vec![normal]);
+            afterblock.borrow_mut().exitswitch = None;
+        }
         // Upstream `:429-430 self.search_for_calls(afterblock);
         // self.search_for_calls(block)`.
         self.search_for_calls(&afterblock);
@@ -1882,8 +1898,8 @@ impl<'t> BaseInliner<'t> {
             // self.rewire_exceptblock_no_guard(...)`.
             self.rewire_exceptblock_no_guard(afterblock, &copiedexceptblock);
         } else {
-            // Unported guarded path; gated by `inline_once` returning
-            // CannotInline, so this branch is unreachable today.
+            // Unported guarded path: `inline_once` refuses a guarded call
+            // of a callee whose exceptblock is linked.
             unreachable!(
                 "inline.py:303-308 exception-guarded path requires \
                  rewire_exceptblock_with_guard + generic_exception_matching \
@@ -3317,68 +3333,104 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    #[test]
-    fn inline_once_rejects_exception_guarded_call_with_unported_gap() {
-        // Build a host graph whose only block has a single
-        // direct_call op AND `block.canraise()` is true (i.e. the
-        // call is a try-except site). Pyre's `Block::canraise()`
-        // requires `block.exitswitch == c_last_exception`. Synthesise
-        // that shape and verify inline_once returns CannotInline.
+    /// Run `inline_once` on a call of `callee(x)` that ends a block guarded
+    /// by `c_last_exception`, with one handler link beside the normal exit.
+    fn inline_guarded_call_of(
+        callee: FunctionGraph,
+    ) -> (crate::flowspace::model::BlockRef, Result<(), CannotInline>) {
         use crate::flowspace::model::{Atom, LAST_EXCEPTION};
         let translator = fixture_translator();
         let host = int_add_graph("host");
-
-        // Trivial callee — only needs to be resolvable as a graph.
-        let callee_x = Variable::named("x");
-        let callee_start = Block::shared(vec![Hlvalue::Variable(callee_x.clone())]);
-        let callee_graph = FunctionGraph::new("callee", callee_start.clone());
-        callee_start.closeblock(vec![
-            Link::new(
-                vec![Hlvalue::Variable(callee_x)],
-                Some(callee_graph.returnblock.clone()),
-                None,
-            )
-            .into_ref(),
-        ]);
-        let callee: GraphRef = Rc::new(RefCell::new(callee_graph));
+        let callee: GraphRef = Rc::new(RefCell::new(callee));
         translator.graphs.borrow_mut().push(callee.clone());
-
         let mut inliner = fixture_inliner(&translator, host.clone(), InlinerKind::OneShot);
 
-        // Build a synthetic block with a direct_call as the trailing
-        // op, plus c_last_exception exitswitch.
         let v = Variable::named("v");
         let block = Block::shared(vec![Hlvalue::Variable(v.clone())]);
-        let funcobj = make_func_constant(&callee, "callee");
         block.borrow_mut().operations.push(SpaceOperation::new(
             "direct_call",
             vec![
-                funcobj,
+                make_func_constant(&callee, "callee"),
                 Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
             ],
             Hlvalue::Variable(Variable::named("r")),
         ));
-        let last_exc_atom = Atom {
-            name: LAST_EXCEPTION.name,
-        };
-        block.borrow_mut().exitswitch = Some(Hlvalue::Constant(Constant::new(ConstValue::Atom(
-            last_exc_atom,
-        ))));
+        block.borrow_mut().exitswitch =
+            Some(Hlvalue::Constant(Constant::new(ConstValue::Atom(Atom {
+                name: LAST_EXCEPTION.name,
+            }))));
+        let returnblock = host.borrow().returnblock.clone();
         block.closeblock(vec![
             Link::new(
+                vec![Hlvalue::Variable(v.clone())],
+                Some(returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+            Link::new(
                 vec![Hlvalue::Variable(v)],
-                Some(host.borrow().returnblock.clone()),
+                Some(returnblock),
+                Some(Hlvalue::Constant(Constant::new(ConstValue::builtin(
+                    "Exception",
+                )))),
+            )
+            .into_ref(),
+        ]);
+        let result = inliner.inline_once(&block, 0);
+        (block, result)
+    }
+
+    #[test]
+    fn inline_once_inlines_a_guarded_call_that_cannot_raise() {
+        let x = Variable::named("x");
+        let start = Block::shared(vec![Hlvalue::Variable(x.clone())]);
+        let callee = FunctionGraph::new("callee", start.clone());
+        start.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(x)],
+                Some(callee.returnblock.clone()),
                 None,
             )
             .into_ref(),
         ]);
+        let (block, result) = inline_guarded_call_of(callee);
+        assert!(result.is_ok(), "{result:?}");
 
-        // index_operation = 0 — only op in the block. The op is the
-        // raising op because `block.canraise() && block.operations[-1] is op`.
-        let result = inliner.inline_once(&block, 0);
+        // block -> copied start -> copied returnblock -> afterblock, which
+        // keeps its normal exit only.
+        assert!(block.borrow().operations.is_empty());
+        let mut at = block;
+        for _ in 0..3 {
+            assert_eq!(at.borrow().exits.len(), 1);
+            let next = at.borrow().exits[0].borrow().target.clone().unwrap();
+            at = next;
+        }
+        assert!(at.borrow().operations.is_empty());
+        assert!(at.borrow().exitswitch.is_none());
+        assert_eq!(at.borrow().exits.len(), 1);
+        assert!(at.borrow().exits[0].borrow().exitcase.is_none());
+    }
+
+    #[test]
+    fn inline_once_refuses_a_guarded_call_of_a_graph_that_raises() {
+        let x = Variable::named("x");
+        let start = Block::shared(vec![Hlvalue::Variable(x)]);
+        let callee = FunctionGraph::new("callee", start.clone());
+        start.closeblock(vec![
+            Link::new(
+                vec![
+                    Hlvalue::Constant(Constant::new(ConstValue::builtin("ValueError"))),
+                    Hlvalue::Constant(Constant::new(ConstValue::builtin("ValueError"))),
+                ],
+                Some(callee.exceptblock.clone()),
+                None,
+            )
+            .into_ref(),
+        ]);
+        let (_, result) = inline_guarded_call_of(callee);
         assert!(
-            matches!(&result, Err(e) if e.0.contains("unported")),
-            "expected unported-guarded-path CannotInline, got {result:?}",
+            matches!(&result, Err(e) if e.0.contains("rewire_exceptblock_with_guard")),
+            "{result:?}",
         );
     }
 

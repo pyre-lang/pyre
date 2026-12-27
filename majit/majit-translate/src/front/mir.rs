@@ -26,7 +26,7 @@
 //! ## Scope — production coverage
 //!
 //! The driver lowers the entire 4-function corpus end-to-end (see
-//! `tests/test_mir_frontend.rs`) and achieves ≥ 99.9% coverage on the
+//! `tests/interpreter_lowering/test_mir_frontend.rs`) and achieves ≥ 99.9% coverage on the
 //! real `pyre-interpreter.ullbc` (5434 / 5435 functions) and
 //! `pyre-object.ullbc` (1717 / 1718) snapshots.
 //! Surfaces handled:
@@ -5887,23 +5887,6 @@ impl<'l> CrateLowering<'l> {
             Some(&self.state.struct_fields),
             residual,
         );
-        // Same STR-view marks `pygraph_initial_block` applies to its own
-        // length shadows, so both read one slot layout.
-        let mut str_views = vec![false; locals.locals.len()];
-        views::mark_param_str_views(&graph.name, &locals, self.llbc, residual, &mut str_views);
-        let len_shadow = pair_len_shadows_of(
-            &graph.name,
-            locals,
-            self.llbc,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &block_u8,
-            &[],
-            self.static_addrs.error_carrier,
-        );
         // Local 0 is the return place after substitution, as
         // `spec_header_graph` reads it. The template signature still
         // names the generic Result.
@@ -5912,18 +5895,6 @@ impl<'l> CrateLowering<'l> {
             .first()
             .map(|local| &local.ty)
             .unwrap_or(&fd.signature.output);
-        rewrite_exception_transformed_input_ops(
-            &mut graph,
-            locals,
-            output,
-            self.llbc,
-            self.static_addrs.error_carrier,
-            &len_shadow,
-            &self.state.tombstoned_leaves,
-            &self.state.gc_struct_ids,
-            &self.state.raw_alloc_flavor_structs,
-            Some(&self.state.struct_fields),
-        );
         if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier)
             && !integer_repr_hash_hash_inout(self.llbc, fd, locals)
         {
@@ -12676,23 +12647,6 @@ impl<'a> LowerContext<'a> {
         self.foreign_callables = fields.foreign_callables;
     }
 
-    /// `FORCE_ATTRIBUTES_INTO_CLASSES` from this artefact's field tables
-    /// (`classdesc.py`, `analyze_pipeline` Tier-3). Dual-gate tests that
-    /// look inside a lowered body need the same seed as the production
-    /// annotator so `getattr` of a struct field is not blocked.
-    pub fn seed_force_attributes(&self) {
-        let mut entries: Vec<_> = self.struct_field_attrs.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (qualified, fields) in entries {
-            let layout_pairs = self.struct_fields.get(qualified).cloned();
-            crate::annotator::classdesc::register_struct_fields_with_layout(
-                qualified,
-                fields,
-                layout_pairs.as_deref(),
-            );
-        }
-    }
-
     /// Harvested enum `discriminant → variant` table for this artefact.
     pub fn enum_variant_by_discriminant(
         &self,
@@ -14354,7 +14308,6 @@ fn lower_unstructured_body(
                 exception_sum.as_ref(),
             )
             .map_err(LowerError::Unsupported)?;
-            lo.rewrite_exception_transformed_formals(output);
             if result_exc_ok_is_unit {
                 // Stamp `FUNC.RESULT = void`.  The exception-link lowering
                 // already returns the unit `()` (the callee no longer

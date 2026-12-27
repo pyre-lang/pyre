@@ -412,9 +412,9 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     );
     // `pyre_object::lltype::malloc_raw` — the raw (non-GC) allocation
     // intrinsic (`lltype.malloc(T, flavor='raw')` parity).  Recognising it
-    // as a builtin keeps its `Box::new` / `Box::into_raw` body out of the
-    // looked-inside set (neither has an analyser), the same boundary the
-    // `malloc_typed` registration draws around `GcType::type_id`.
+    // as a builtin makes the allocation one residual call for every `T`, the
+    // same boundary the `malloc_typed` registration draws around
+    // `GcType::type_id`.
     analyzer_for(
         &mut reg,
         crate::runtime_names::modules::MALLOC_RAW,
@@ -851,7 +851,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         longlong2float_analyzer,
     );
     // Foreign Rust container constructors — `Vec::new` /
-    // `Vec::with_capacity` / `indexmap::IndexMap::new` / `Box::new`.
+    // `Vec::with_capacity` / `indexmap::IndexMap::new`.
     // Each returns the classdef-less opaque `SomeInstance` shell (twin
     // `bigint_from`), retiring the "no analyser registered" wall the
     // two-phase prepass hits when residualizing bodies that build these
@@ -869,7 +869,7 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         foreign_container_ctor,
     );
     analyzer_for(&mut reg, "indexmap.IndexMap.new", foreign_container_ctor);
-    analyzer_for(&mut reg, "Box.new", foreign_container_ctor);
+    analyzer_for(&mut reg, "Box.new", box_new);
     // `Box::new_uninit` is the no-arg heap-box twin of `lltype.malloc`.
     analyzer_for(&mut reg, "boxed.Box.new_uninit", foreign_container_ctor);
     // `<[T]>::into_vec` producer — returns a fresh `Vec<T>`, the same
@@ -3225,7 +3225,7 @@ fn bigint_from(
 
 /// Analyzer for foreign Rust container constructors that box their
 /// contents behind an opaque handle the JIT never rtypes: `Vec::new`,
-/// `Vec::with_capacity`, `indexmap::IndexMap::new`, and `Box::new`.
+/// `Vec::with_capacity` and `indexmap::IndexMap::new`.
 /// Each returns a freshly-built owned container/box whose element
 /// internals stay foreign — the same wall `BigInt::from` draws around
 /// the boxed arbitrary-precision integer.  Model the result as a
@@ -4199,11 +4199,10 @@ fn malloc_varsize_clear_alloc(
 
 /// Analyzer for `pyre_object::lltype::malloc_raw::<T>(value: T) -> *mut T`
 /// — the raw (`lltype.malloc(T, flavor='raw')` parity) heap allocation.
-/// Registered as a builtin so the body is NEVER looked-inside: it calls
-/// `Box::new` / `Box::into_raw`, neither of which carries an analyser (the
-/// `Box.*` HOST_ENV stubs have no analyzer wired), so a body lift would
-/// poison every raw-allocating caller with "no analyser registered for
-/// Box.new".  Unlike `malloc_typed` (struct-only, `flavor='gc'`), the raw
+/// Registered as a builtin so the body is never looked inside: `Box::new`
+/// ([`box_new`]) keeps only a classed payload, and a body lift would type
+/// every other `T` as its opaque shell.
+/// Unlike `malloc_typed` (struct-only, `flavor='gc'`), the raw
 /// flavor allocates ANY `T` — an opaque foreign payload (`*mut BigInt`, the
 /// `int` overflow path), a `*mut String`, a `*mut Vec`, or a pyre struct
 /// (`DictStorage`, `FrameBlock`, …) — so the `*mut T` result carries the
@@ -4335,6 +4334,31 @@ fn pyerror_pin_slot(
     let _ = arg_at(args_s, 0, "error.pin");
     let _ = arg_at(args_s, 1, "error.pin");
     Ok(SomeValue::Integer(SomeInteger::new(true, true)))
+}
+
+/// Analyzer for `Box::new(value: T) -> Box<T>`.
+///
+/// `lltype.malloc(T, flavor='raw')` of a classed payload: the box is a
+/// non-null pointer to that payload, so it keeps the payload's class, as
+/// [`box_into_raw`] and [`malloc_raw_alloc`] do.  A payload without a class
+/// (an integer, a list, a foreign value) has no instance to name and stays
+/// the opaque shell of [`foreign_container_ctor`].
+fn box_new(
+    bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    if !kwds.is_empty() || args_s.len() != 1 {
+        return Err(AnnotatorError::new(
+            "Box.new() expects a single (value) positional argument",
+        ));
+    }
+    match arg_at(args_s, 0, "Box.new") {
+        SomeValue::Instance(inst) if inst.classdef.is_some() => Ok(SomeValue::Instance(
+            SomeInstance::new(inst.classdef.clone(), false, Default::default()),
+        )),
+        _ => foreign_container_ctor(bk, args_s, kwds),
+    }
 }
 
 /// Analyzer for `Box::into_raw(b: Box<T>) -> *mut T`.
@@ -9577,6 +9601,38 @@ mod tests {
         )
         .expect("reflow projection");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn box_new_keeps_the_payload_class() {
+        let bk = bk();
+        let classdef = ClassDef::new_standalone("bufferview::BufferView", None);
+        let payload = SomeValue::Instance(SomeInstance::new(
+            Some(classdef.clone()),
+            true,
+            Default::default(),
+        ));
+        let result = call_builtin(&bk, "Box.new", &[Some(payload)], &no_kwds())
+            .expect("Box.new annotates a classed payload");
+        let SomeValue::Instance(got) = result else {
+            panic!("Box.new of an Instance is an Instance, got {result:?}");
+        };
+        let got_classdef = got.classdef.expect("the box keeps the payload's class");
+        assert!(Rc::ptr_eq(&got_classdef, &classdef));
+        assert!(!got.can_be_none, "a Box is non-null");
+    }
+
+    #[test]
+    fn box_new_of_a_classless_payload_is_the_opaque_shell() {
+        let bk = bk();
+        let payload = SomeValue::Integer(SomeInteger::new(false, false));
+        let result = call_builtin(&bk, "Box.new", &[Some(payload)], &no_kwds())
+            .expect("Box.new annotates an integer payload");
+        let SomeValue::Instance(got) = result else {
+            panic!("Box.new of an integer is the opaque shell, got {result:?}");
+        };
+        assert!(got.classdef.is_none());
+        assert!(!got.can_be_none);
     }
 
     #[test]

@@ -2887,14 +2887,17 @@ fn bh_read_int_at_mem(base: i64, offset: i64, size: usize, signed: bool, acquire
     }
 }
 
+/// `chr(newvalue)` in `llmodel.py bh_strsetitem`: the low-level Char domain.
 #[inline]
-fn checked_str_char(value: i64) -> u8 {
+pub fn checked_str_char(value: i64) -> u8 {
     u8::try_from(value)
         .unwrap_or_else(|_| panic!("bh_strsetitem: character code {value} is outside 0..=255"))
 }
 
+/// `unichr(newvalue)` in `llmodel.py bh_unicodesetitem`: the low-level
+/// UniChar domain, 0..=MAXUNICODE.
 #[inline]
-fn checked_unicode_char(value: i64) -> u32 {
+pub fn checked_unicode_char(value: i64) -> u32 {
     assert!(
         (0..=0x10ffff).contains(&value),
         "bh_unicodesetitem: character code {value} is outside 0..=0x10ffff",

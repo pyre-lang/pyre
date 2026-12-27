@@ -1,9 +1,11 @@
 # CPython-suite gap: the suite never asserts that set()/frozenset()/set.__init__/
 # set.update/SET_UPDATE stop advancing the iterable on the first unhashable item
-# or exception and keep earlier items inserted.
+# or exception and keep earlier items inserted, or that issubset/issuperset
+# return True on self-identity.
 # parity-tests reason: pyre drained the whole iterable via collect_iterable
 # before inserting; PyPy's _update_from_iterable alternates space.next and
-# w_set.add element by element.
+# w_set.add element by element, and descr_issubset/descr_issuperset short-circuit
+# on self-identity.
 
 def check_unhashable_stops(label, fn, target=None):
     log = []
@@ -138,4 +140,16 @@ for i in range(2000):
     s3 = {*pair()}
     total += len(s1) + len(s2) + len(s3)
 assert total == 2000 * 6
+
+# 7. descr_issubset / descr_issuperset self-identity short-circuit.
+for sample in (
+    set(),
+    {1, 2},
+    {float("nan")},
+    frozenset(),
+    frozenset({1, 2}),
+    frozenset({float("nan")}),
+):
+    assert sample.issubset(sample) is True
+    assert sample.issuperset(sample) is True
 print("OK")

@@ -3,14 +3,12 @@
 //! The corpus snapshot at `majit/charon-corpus/corpus.ullbc` is the
 //! input and the regression fixture for the production MIR frontend.
 
-mod common;
-
-use common::{
+use crate::common::{
     CORPUS_LLBC, INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC,
     artifacts_present, build_semantic_program_from_llbcs_with_static_addrs_and_function_names,
     load_llbc, load_llbc_if_present, lower_named, with_shared_lowering,
 };
-use common::{build_semantic_program_from_llbc, lower_function};
+use crate::common::{build_semantic_program_from_llbc, lower_function};
 use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, NameSeg, TermKind};
 use majit_charon_reader::{FunDecl, Llbc};
 use majit_translate::front::mir::{
@@ -702,7 +700,7 @@ fn front_graph_carries_no_synthesized_exception_edges() {
     let llbc = load_corpus();
     let mut checked = 0usize;
     let mut skipped_gcref_raw_local = false;
-    common::with_lowering(llbc, |context| {
+    crate::common::with_lowering(llbc, |context| {
         for fd in llbc.iter_local_fns() {
             let Some(body): Option<Unstructured> = fd.unstructured() else {
                 continue;
@@ -1125,7 +1123,7 @@ fn bool_then_keeps_regular_call_to_core_body() {
     );
 
     let interpreter = load_llbc(INTERPRETER_LLBC);
-    common::with_lowering(interpreter, |ctx| {
+    crate::common::with_lowering(interpreter, |ctx| {
         let mut lowered_then = 0usize;
         let mut lowered_then_some = 0usize;
         for fd in interpreter.iter_fun_decls() {
@@ -1419,7 +1417,7 @@ fn boxing_cluster_fuses_from_the_host_supplied_class_address() {
     };
 
     let fd = llbc.local_fn("w_new_int").expect("w_new_int in corpus");
-    common::with_lowering(llbc, |context| {
+    crate::common::with_lowering(llbc, |context| {
         let graph = lower_fun_decl_with_static_addrs(context, fd, static_addrs).expect("lowering");
 
         let mut fused = Vec::new();
@@ -1548,7 +1546,7 @@ fn boxing_cluster_fuses_where_the_header_declares_no_class_word() {
     let fd = llbc
         .local_fn("w_new_type_only_int")
         .expect("w_new_type_only_int in corpus");
-    common::with_lowering(llbc, |context| {
+    crate::common::with_lowering(llbc, |context| {
         let graph = lower_fun_decl_with_static_addrs(context, fd, static_addrs).expect("lowering");
 
         let mut fused = Vec::new();
@@ -2117,7 +2115,7 @@ fn a_char_literal_default_joins_an_option_char_payload_in_the_int_bank() {
         let blob = format!("{path}{inst}");
         blob.contains("char") || blob.contains("Char")
     }) {
-        common::with_lowering(llbc, |context| {
+        crate::common::with_lowering(llbc, |context| {
             let body =
                 lower_fun_decl(context, fd).unwrap_or_else(|e| panic!("lower core unwrap_or: {e}"));
             let producer = |var: &Variable| -> Option<&OpKind> {
@@ -3301,7 +3299,7 @@ fn a_closure_indexes_its_captured_slice_through_the_pair() {
                 .ends_with("index_through_a_closure::<Impl>::call")
         })
         .expect("closure body");
-    common::with_lowering(llbc, |context| {
+    crate::common::with_lowering(llbc, |context| {
         let graph = majit_translate::front::mir::lower_fun_decl(context, fd).expect("lowering");
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(
@@ -3470,7 +3468,7 @@ fn code_flags_methods_call_translated_bodies() {
                     .unwrap_or_else(|| "<missing>".to_string())
             )
         });
-    common::with_shared_lowering(llbc, |context| {
+    crate::common::with_shared_lowering(llbc, |context| {
         let contains_graph = lower_fun_decl(context, contains_fd)
             .unwrap_or_else(|e| panic!("lower CodeFlags::contains: {e}"));
         let contains_ops: Vec<_> = contains_graph
@@ -3803,7 +3801,7 @@ fn frame_box_new_unused_cast_ptr_to_int_dies_after_rtype() {
                 .is_some_and(|text| text.starts_with("fn new_placed(mut frame: PyFrame"))
         })
         .expect("FrameBox::new_placed");
-    common::with_shared_lowering(llbc, |context| {
+    crate::common::with_shared_lowering(llbc, |context| {
         let graph = lower_fun_decl(context, fd).expect("lower FrameBox::new_placed");
         let transformed = transform_graph(&graph, &GraphTransformConfig::default());
         let used = used_variable_ids(&transformed.graph);
@@ -3835,7 +3833,7 @@ fn frame_box_owner_root_word_roundtrips() {
     use majit_translate::model::{FunctionGraph, LinkArg, OpKind, SpaceOperation};
 
     let llbc = load_llbc(INTERPRETER_LLBC);
-    common::with_shared_lowering(llbc, |context| {
+    crate::common::with_shared_lowering(llbc, |context| {
         /// `self` reached only by forwarding, `same_as`, and at most one
         /// `__cast_instance_intrinsic` onto `PyFrame`. A FieldRead of
         /// `ptr` / `owner_root` would apply FrameBox offsets to the
@@ -4138,7 +4136,7 @@ fn frame_box_owner_root_guard_lowers_without_guard_calls() {
         "pub fn into_raw(mut self)",
         "pub unsafe fn from_raw(ptr: *mut PyFrame)",
     ];
-    common::with_shared_lowering(llbc, |context| {
+    crate::common::with_shared_lowering(llbc, |context| {
         for source in sources {
             let fd = llbc
                 .iter_local_fns()
@@ -4198,7 +4196,7 @@ fn from_type_and_value_does_not_cast_fieldless_kind() {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test test_mir_frontend`"
+    ignore = "release-only census over whole artefacts; run with `cargo test --release -p majit-translate --test interpreter_lowering`"
 )]
 fn owner_root_guard_pointer_does_not_reach_a_residual_callee() {
     use majit_translate::front::mir::{

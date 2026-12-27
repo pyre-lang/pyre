@@ -39,7 +39,8 @@ where
         table[jitcode::insns::BC_SETFIELD_GC_F as usize] = Self::opimpl_setfield_gc_i;
         table[jitcode::insns::BC_SETFIELD_RAW_I as usize] = Self::opimpl_setfield_raw_i;
         table[jitcode::insns::BC_SETFIELD_RAW_F as usize] = Self::opimpl_setfield_raw_i;
-        table[jitcode::insns::BC_RAW_STORE_I as usize] = Self::opimpl_raw_store_i;
+        table[jitcode::insns::BC_RAW_STORE_I as usize] = Self::_opimpl_raw_store;
+        table[jitcode::insns::BC_RAW_STORE_F as usize] = Self::_opimpl_raw_store;
         table[jitcode::insns::BC_RAW_LOAD_I as usize] = Self::opimpl_raw_load_i;
         table[jitcode::insns::BC_RAW_LOAD_F as usize] = Self::opimpl_raw_load_f;
         table[jitcode::insns::BC_GC_LOAD_INDEXED_I as usize] = Self::opimpl_gc_load_indexed_i;
@@ -879,56 +880,57 @@ where
         } else {
             self.read_int_reg(ctx, value_reg)
         };
+        // `execute_and_record` counts the operation, then executes it.
+        ctx.profiler()
+            .count_ops(OpCode::SetfieldRaw, crate::counters::OPS);
+        // `llmodel.py` `bh_setfield_raw_{i,f}` write without a null check:
+        // skipping the store would leave the recorded op with an effect the
+        // interpreter never had.
+        let addr = (struct_ptr as usize).wrapping_add(offset);
+        unsafe {
+            match field_size {
+                1 => core::ptr::write_unaligned(addr as *mut u8, concrete as u8),
+                2 => core::ptr::write_unaligned(addr as *mut u16, concrete as u16),
+                4 => core::ptr::write_unaligned(addr as *mut u32, concrete as u32),
+                _ => core::ptr::write_unaligned(addr as *mut i64, concrete),
+            }
+        }
+        ctx.profiler()
+            .count_ops(OpCode::SetfieldRaw, crate::counters::RECORDED_OPS);
         ctx.heapcache_invalidate_caches_varargs(
             OpCode::SetfieldRaw,
             None,
             &[struct_opref, value_opref],
         );
-        ctx.profiler()
-            .count_ops(OpCode::SetfieldRaw, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::SetfieldRaw, crate::counters::RECORDED_OPS);
         ctx.record_op_with_descr(
             OpCode::SetfieldRaw,
             &[struct_opref, value_opref],
             fielddescr,
         );
-        if struct_ptr != 0 {
-            let addr = (struct_ptr as usize).wrapping_add(offset);
-            unsafe {
-                match field_size {
-                    1 => core::ptr::write_unaligned(addr as *mut u8, concrete as u8),
-                    2 => core::ptr::write_unaligned(addr as *mut u16, concrete as u16),
-                    4 => core::ptr::write_unaligned(addr as *mut u32, concrete as u32),
-                    _ => core::ptr::write_unaligned(addr as *mut i64, concrete),
-                }
-            }
-        }
         TraceAction::Continue
     }
 
     #[inline(never)]
     #[allow(unused_variables)]
-    fn opimpl_raw_store_i(
+    fn _opimpl_raw_store(
         &mut self,
         ctx: &mut TraceCtx,
         sym: &mut S,
         _runtime: &R,
         bytecode: u8,
     ) -> TraceAction {
-        // blackhole.py bhimpl_raw_store_i: store an int
-        // into raw native memory at `base + ea` (byte offset).
+        // pyjitpl.py `_opimpl_raw_store`, bound as `opimpl_raw_store_i` and
+        // `opimpl_raw_store_f`: store an int or a float into raw native
+        // memory at `base + ea` (byte offset).
         // jtransform.py rewrite_op_raw_store lowers a
         // `raw_storage_setitem` to this op with an
-        // `arraydescrof(rffi.CArray(T))` descr. Record RawStore and
-        // perform the concrete store through the live raw address
-        // while tracing (metainterp executes as it records — the
-        // store side effect is the actual write for this iteration,
-        // mirroring BC_GETARRAYITEM_GC_I's concrete read).
+        // `arraydescrof(rffi.CArray(T))` descr. As in
+        // `execute_and_record`, the store runs first, through the live
+        // raw address, and `_record_helper` then records RawStore.
         //
-        // Encoding (`assembler.rs raw_store_i`):
-        //   [BC_RAW_STORE_I][base_reg u8][ea_reg u8][value_reg u8]
-        //   [descr_idx u16]
+        // Encoding (`raw_store_i/iiid`, `raw_store_f/iifd`):
+        //   [opcode][base_reg u8][ea_reg u8][value_reg u8][descr_idx u16]
+        // The value register is in the bank the opcode names.
         let (base_reg, ea_reg, value_reg, descr_idx) = {
             let frame = self.frames.current_mut();
             let base_reg = frame.next_reg() as usize;
@@ -940,31 +942,25 @@ where
         let Some(descr) = self.dispatch_array_descr_ref(ctx, descr_idx) else {
             return TraceAction::Abort;
         };
-        let Some((_base_size, itemsize, _is_signed)) = self.dispatch_array_geometry(descr_idx)
+        let Some((base_size, itemsize, _is_signed)) = self.dispatch_array_geometry(descr_idx)
         else {
             return TraceAction::Abort;
         };
+        // `llmodel.py` `bh_raw_store_i`: `assert ofs == 0`. `bh_raw_store_f`
+        // has no such check.
+        assert!(
+            bytecode == jitcode::insns::BC_RAW_STORE_F || base_size == 0,
+            "raw_store_i requires a raw length-less array"
+        );
         let (base_opref, base_addr) = self.read_int_reg(ctx, base_reg);
         let (ea_opref, ea_value) = self.read_int_reg(ctx, ea_reg);
-        let (value_opref, value) = self.read_int_reg(ctx, value_reg);
-        // pyjitpl.py `_record_helper` invalidates the
-        // heapcache before recording a side-effecting op so a later
-        // `raw_load` at the same `(base, ea)` re-reads instead of
-        // folding a stale cached value.
-        ctx.heapcache_invalidate_caches_varargs(
-            OpCode::RawStore,
-            None,
-            &[base_opref, ea_opref, value_opref],
-        );
-        ctx.profiler()
-            .count_ops(OpCode::RawStore, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::RawStore, crate::counters::RECORDED_OPS);
-        ctx.record_op_with_descr(
-            OpCode::RawStore,
-            &[base_opref, ea_opref, value_opref],
-            descr,
-        );
+        // A float register holds the f64's bits, so the store below writes
+        // either kind as an integer of the item's size.
+        let (value_opref, value) = if bytecode == jitcode::insns::BC_RAW_STORE_F {
+            self.read_float_reg(ctx, value_reg)
+        } else {
+            self.read_int_reg(ctx, value_reg)
+        };
         // Concrete eval: descriptor-sized store at `base + ea`
         // (`ea` is already a byte offset — `emit_dynamic_offset_addr`
         // in the backend adds it to `base` unscaled).
@@ -973,6 +969,13 @@ where
         // (0 when the access would trap), so `base_addr + ea_value`
         // is within the outer interpreter's linear-memory allocation.
         let item_addr = (base_addr as usize).wrapping_add(ea_value as usize);
+        assert!(
+            bytecode != jitcode::insns::BC_RAW_STORE_F || itemsize == 8,
+            "raw_store_f: unsupported itemsize {itemsize}"
+        );
+        // `execute_and_record` counts the operation, then executes it.
+        ctx.profiler()
+            .count_ops(OpCode::RawStore, crate::counters::OPS);
         unsafe {
             match itemsize {
                 1 => core::ptr::write_unaligned(item_addr as *mut u8, value as u8),
@@ -980,10 +983,22 @@ where
                 4 => core::ptr::write_unaligned(item_addr as *mut u32, value as u32),
                 8 => core::ptr::write_unaligned(item_addr as *mut i64, value),
                 other => {
-                    panic!("BC_RAW_STORE_I: unsupported itemsize {}", other)
+                    panic!("raw_store: unsupported itemsize {}", other)
                 }
             }
         }
+        ctx.profiler()
+            .count_ops(OpCode::RawStore, crate::counters::RECORDED_OPS);
+        ctx.heapcache_invalidate_caches_varargs(
+            OpCode::RawStore,
+            None,
+            &[base_opref, ea_opref, value_opref],
+        );
+        ctx.record_op_with_descr(
+            OpCode::RawStore,
+            &[base_opref, ea_opref, value_opref],
+            descr,
+        );
         TraceAction::Continue
     }
 
@@ -1015,10 +1030,11 @@ where
         let Some(descr) = self.dispatch_array_descr_ref(ctx, descr_idx) else {
             return TraceAction::Abort;
         };
-        let Some((_base_size, itemsize, is_signed)) = self.dispatch_array_geometry(descr_idx)
-        else {
+        let Some((base_size, itemsize, is_signed)) = self.dispatch_array_geometry(descr_idx) else {
             return TraceAction::Abort;
         };
+        // `llmodel.py` `bh_raw_load_i`: `assert ofs == 0`.
+        assert_eq!(base_size, 0, "raw_load_i requires a raw length-less array");
         let (base_opref, base_addr) = self.read_int_reg(ctx, base_reg);
         let (ea_opref, ea_value) = self.read_int_reg(ctx, ea_reg);
         // Concrete eval: descriptor-sized read at `base + ea`. It runs
@@ -1582,24 +1598,21 @@ where
             (offset, field_size, is_field_signed, fielddescr)
         };
         let (struct_opref, struct_ptr) = self.read_int_reg(ctx, struct_reg);
-        let loaded = if struct_ptr == 0 {
-            0
-        } else {
-            let addr = (struct_ptr as usize).wrapping_add(offset);
-            unsafe {
-                match (field_size, is_field_signed) {
-                    (1, true) => core::ptr::read_unaligned(addr as *const i8) as i64,
-                    (1, false) => core::ptr::read_unaligned(addr as *const u8) as i64,
-                    (2, true) => core::ptr::read_unaligned(addr as *const i16) as i64,
-                    (2, false) => core::ptr::read_unaligned(addr as *const u16) as i64,
-                    (4, true) => core::ptr::read_unaligned(addr as *const i32) as i64,
-                    (4, false) => core::ptr::read_unaligned(addr as *const u32) as i64,
-                    _ => core::ptr::read_unaligned(addr as *const i64),
-                }
-            }
-        };
+        // `execute_and_record` counts the operation, then executes it.
         ctx.profiler()
             .count_ops(OpCode::GetfieldRawI, crate::counters::OPS);
+        let addr = (struct_ptr as usize).wrapping_add(offset);
+        let loaded = unsafe {
+            match (field_size, is_field_signed) {
+                (1, true) => core::ptr::read_unaligned(addr as *const i8) as i64,
+                (1, false) => core::ptr::read_unaligned(addr as *const u8) as i64,
+                (2, true) => core::ptr::read_unaligned(addr as *const i16) as i64,
+                (2, false) => core::ptr::read_unaligned(addr as *const u16) as i64,
+                (4, true) => core::ptr::read_unaligned(addr as *const i32) as i64,
+                (4, false) => core::ptr::read_unaligned(addr as *const u32) as i64,
+                _ => core::ptr::read_unaligned(addr as *const i64),
+            }
+        };
         ctx.profiler()
             .count_ops(OpCode::GetfieldRawI, crate::counters::RECORDED_OPS);
         let op = ctx.record_op_with_descr_value(
@@ -1747,14 +1760,11 @@ where
             (offset, fielddescr)
         };
         let (struct_opref, struct_ptr) = self.read_int_reg(ctx, struct_reg);
-        let loaded_bits = if struct_ptr == 0 {
-            0
-        } else {
-            let addr = (struct_ptr as usize).wrapping_add(offset);
-            unsafe { core::ptr::read_unaligned(addr as *const i64) }
-        };
+        // `execute_and_record` counts the operation, then executes it.
         ctx.profiler()
             .count_ops(OpCode::GetfieldRawF, crate::counters::OPS);
+        let addr = (struct_ptr as usize).wrapping_add(offset);
+        let loaded_bits = unsafe { core::ptr::read_unaligned(addr as *const i64) };
         ctx.profiler()
             .count_ops(OpCode::GetfieldRawF, crate::counters::RECORDED_OPS);
         let op = ctx.record_op_with_descr_value(
@@ -1801,9 +1811,7 @@ where
         // `executor.do_getfield_raw_r` / `Backend.bh_getfield_raw_r` load a
         // pointer-width GCREF (`read_ref_at_mem`). The Cpu sibling is the
         // same `bh_getfield_gc_r` default when the executor cpu is unwired.
-        let loaded = if struct_ptr == 0 {
-            0
-        } else if let Some(cpu) = ctx.blackhole_cpu() {
+        let loaded = if let Some(cpu) = ctx.blackhole_cpu() {
             crate::executor::do_getfield_raw_r(cpu, (), struct_ptr, &bh).0 as i64
         } else {
             self.cpu
@@ -1834,7 +1842,7 @@ where
             OpCode::GetfieldRawR,
             Some(fielddescr),
             &[struct_opref],
-            (struct_ptr != 0).then_some(Value::Ref(majit_ir::GcRef(loaded as usize))),
+            Some(Value::Ref(majit_ir::GcRef(loaded as usize))),
             self.last_exception_value,
         );
         let loaded = loaded_pin
@@ -2971,23 +2979,12 @@ where
         } else {
             self.read_int_reg(ctx, value_reg)
         };
-        ctx.heapcache_invalidate_caches_varargs(
-            OpCode::SetarrayitemRaw,
-            None,
-            &[array_opref, index_opref, value_opref],
-        );
-        ctx.profiler()
-            .count_ops(OpCode::SetarrayitemRaw, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::SetarrayitemRaw, crate::counters::RECORDED_OPS);
-        ctx.record_op_with_descr(
-            OpCode::SetarrayitemRaw,
-            &[array_opref, index_opref, value_opref],
-            descr,
-        );
         let item_addr = (array_addr as usize)
             .wrapping_add(base_size)
             .wrapping_add((index_value as usize).wrapping_mul(itemsize));
+        // `execute_and_record` counts the operation, then executes it.
+        ctx.profiler()
+            .count_ops(OpCode::SetarrayitemRaw, crate::counters::OPS);
         unsafe {
             match itemsize {
                 1 => core::ptr::write_unaligned(item_addr as *mut u8, value_concrete as u8),
@@ -2997,6 +2994,18 @@ where
                 other => panic!("setarrayitem_raw: unsupported itemsize {other}"),
             }
         }
+        ctx.profiler()
+            .count_ops(OpCode::SetarrayitemRaw, crate::counters::RECORDED_OPS);
+        ctx.heapcache_invalidate_caches_varargs(
+            OpCode::SetarrayitemRaw,
+            None,
+            &[array_opref, index_opref, value_opref],
+        );
+        ctx.record_op_with_descr(
+            OpCode::SetarrayitemRaw,
+            &[array_opref, index_opref, value_opref],
+            descr,
+        );
         TraceAction::Continue
     }
 

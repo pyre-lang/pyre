@@ -6776,12 +6776,16 @@ fn first_effect_is_unresumable<Sym: WalkSym>(
             allboxes,
             Some(entry_index),
         )
-        && !super::resume_snapshot::helper_may_force_resumes_in_frame(
-            ctx,
-            op_pc,
-            post_call_pc,
-            pending_result,
-        )
+        && !if call_descr.get_extra_info().check_can_raise(false) {
+            super::resume_snapshot::helper_may_force_resumes_in_frame(
+                ctx,
+                op_pc,
+                post_call_pc,
+                pending_result,
+            )
+        } else {
+            super::resume_snapshot::helper_continues_after_call(ctx, post_call_pc)
+        }
 }
 
 /// The executor's up-front refusal, decided before anything runs: the

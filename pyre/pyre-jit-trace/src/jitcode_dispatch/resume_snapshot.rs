@@ -6557,6 +6557,52 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
     }
 }
 
+/// The paused callers of the numbered transparent helper this walk is inside.
+/// `None` when a guard here could not number the helper's own section.
+fn numbered_helper_parents<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<Vec<InlineParentFrame>> {
+    if !(ctx.fbw_mode.inline_subwalk && ctx.fbw_mode.transparent_helper_subwalk)
+        || ctx.session.borrow().helper_chain() != HelperChain::Numbered
+        || !ctx.trace_ctx.vable_snapshot_buildable()
+    {
+        return None;
+    }
+    let parent_frames = framestack_resume_parent_frames(&ctx.session.borrow().framestack);
+    // Same Python-portal check `walker_capture_transparent_helper_snapshot`
+    // makes on the outermost numbered section.
+    parent_frames
+        .first()
+        .is_some_and(python_resume_frame)
+        .then_some(parent_frames)
+}
+
+/// Whether the blackhole can run what is left of the numbered helper chain
+/// once a residual that cannot raise has returned to `post_call_pc`.
+///
+/// `do_residual_call` (`pyjitpl.py`) records no guard after such a call, and
+/// `handle_residual_call` (`jtransform.py`) emits no `-live-` for one, so
+/// there is no section to number at `post_call_pc`: a later abort continues
+/// from the live registers (`_copy_data_from_miframe`), and a later guard has
+/// its own `-live-`. Only the remaining bodies matter.
+pub(crate) fn helper_continues_after_call<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    post_call_pc: usize,
+) -> bool {
+    let Some(mut frames) = numbered_helper_parents(ctx) else {
+        return false;
+    };
+    let Some(jitcode_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
+        return false;
+    };
+    let innermost = helper_section_at(jitcode_index as u32, post_call_pc, Vec::new());
+    drop_duplicate_helper_images(&mut frames, std::slice::from_ref(&innermost));
+    frames.push(innermost);
+    let (sections_have_markers, any_blocker, _) =
+        numbered_helper_sections_blocker_free(ctx, &frames);
+    sections_have_markers && !any_blocker
+}
+
 /// True when a may-force residual at `op_pc` inside a numbered transparent
 /// helper will have its post-call `GUARD_NOT_FORCED` / `GUARD_NO_EXCEPTION`
 /// take [`NumberedHelperGuard::Frames`] through the `runnable` condition,
@@ -6596,24 +6642,9 @@ pub(crate) fn helper_may_force_resumes_in_frame<Sym: WalkSym>(
     post_call_pc: usize,
     pending_result: Option<(char, usize)>,
 ) -> bool {
-    if !(ctx.fbw_mode.inline_subwalk && ctx.fbw_mode.transparent_helper_subwalk) {
+    let Some(parent_frames) = numbered_helper_parents(ctx) else {
         return false;
-    }
-    if ctx.session.borrow().helper_chain() != HelperChain::Numbered {
-        return false;
-    }
-    if !ctx.trace_ctx.vable_snapshot_buildable() {
-        return false;
-    }
-    let parent_frames = framestack_resume_parent_frames(&ctx.session.borrow().framestack);
-    if parent_frames.is_empty() {
-        return false;
-    }
-    // Same Python-portal check `walker_capture_transparent_helper_snapshot`
-    // makes on the outermost numbered section.
-    if !parent_frames.first().is_some_and(python_resume_frame) {
-        return false;
-    }
+    };
     // Scope `walker_capture_snapshot_for_last_guard` builds for the
     // `GUARD_NOT_FORCED` after a recorded `CALL_MAY_FORCE_*`: default, then
     // `residual_call_catch_resume` because that guard opcode is in the
@@ -6770,15 +6801,24 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
     if boxes.len() != expected {
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
     }
-    Ok(InlineParentFrame::from(InlineParentFrameData {
-        jitcode_index: jitcode_index as u32,
+    Ok(helper_section_at(
+        jitcode_index as u32,
+        helper_jitcode_pc,
+        boxes,
+    ))
+}
+
+/// The section of a helper `MIFrame` whose pc is `pc`.
+fn helper_section_at(jitcode_index: u32, pc: usize, boxes: Vec<OpRef>) -> InlineParentFrame {
+    InlineParentFrame::from(InlineParentFrameData {
+        jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
-        resume_pc: Some(helper_jitcode_pc),
+        resume_pc: Some(pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
-        resume_coord: ParentResumeCoord::Backxlat(helper_jitcode_pc),
-        resume_marker_jit_pc: Some(helper_jitcode_pc),
+        resume_coord: ParentResumeCoord::Backxlat(pc),
+        resume_marker_jit_pc: Some(pc),
         boxes,
         registers_r: None,
         registers_i: None,
@@ -6786,7 +6826,7 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }))
+    })
 }
 
 /// Live boxes for one paused parent at the pc the snapshot will publish.

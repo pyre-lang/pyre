@@ -12740,8 +12740,9 @@ mod tests {
         ) else {
             return;
         };
-        let context = crate::front::mir::LowerContext::new(llbc);
-        let registry = context.struct_field_registry();
+        let registry = crate::test_support::with_shared_lowering(llbc, |context| {
+            context.struct_field_registry()
+        });
         let owner = "baseobjspace::SpaceCacheInstance::ClassDictStrategy";
         let row = registry
             .field_rows(owner)

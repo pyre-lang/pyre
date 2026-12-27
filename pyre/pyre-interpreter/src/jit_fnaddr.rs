@@ -3371,7 +3371,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         }
     });
 
-    pyre_object::lltype::for_each_fnptr_field_function(|path, addr| {
+    // A class table's method keeps its own address for the jitcode lookup, and
+    // the body is descended. One whose signature is not one word per argument
+    // and result must not be called as a residual, like the interp2app
+    // wrappers above.
+    pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
+        let addr = function.addr;
+        if !function.word_arguments {
+            abi_unsound_arguments.push(addr as i64);
+        }
+        if !function.word_result {
+            abi_unsound_results.push(addr as i64);
+        }
         push_fnptr_field_fnaddr(&mut entries, path, addr);
         if let Some((_crate_seg, rest)) = path.split_once("::") {
             push_fnptr_field_fnaddr(&mut entries, rest, addr);
@@ -11433,6 +11444,42 @@ mod tests {
             object_setattr, raw_object_setattr,
             "must not publish the raw object_setattr address"
         );
+    }
+
+    #[test]
+    fn dict_strategy_methods_are_classified_by_their_signature() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let mut classes = 0usize;
+        pyre_object::lltype::for_each_fnptr_field_function(|path, function| {
+            let (class, method) = path.rsplit_once("::").expect("a method path");
+            let wide_argument = matches!(method, "pop" | "walk_gc_refs");
+            let wide_result = matches!(
+                method,
+                "w_keys"
+                    | "values"
+                    | "items"
+                    | "pop"
+                    | "popitem"
+                    | "getiterreversed"
+                    | "listview_bytes"
+                    | "listview_ascii"
+                    | "listview_int"
+                    | "view_as_kwargs"
+            );
+            assert_eq!(bindings[path], function.addr as i64, "{path}");
+            assert_eq!(
+                is_abi_unsound_argument_residual(function.addr),
+                wide_argument,
+                "{path} argument"
+            );
+            assert_eq!(
+                is_abi_unsound_result_residual(function.addr),
+                wide_result,
+                "{path} result"
+            );
+            classes += usize::from(method == "getitem" && !class.is_empty());
+        });
+        assert!(classes >= 10, "found {classes} dict strategy class tables");
     }
 
     /// The set is filled by the publication sites, so the way to lose a helper

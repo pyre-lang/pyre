@@ -168,7 +168,9 @@ pub(in crate::front::mir) fn simplify_lowered_graph_expanding(
     loop {
         crate::model::eliminate_empty_blocks(graph);
         crate::model::clear_unreachable_blocks(graph);
-        if crate::model::fold_constant_exitswitch(graph) == 0 {
+        let folded = crate::model::fold_constant_exitswitch(graph)
+            + crate::model::rewire_links_for_known_exitswitch(graph);
+        if folded == 0 {
             break;
         }
         crate::model::clear_unreachable_blocks(graph);

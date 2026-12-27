@@ -5,9 +5,7 @@
 //! return (`flatten.py` `make_return` via `history.getkind`) must use the
 //! same Option representation. `mmap_handle` is this shape on Windows.
 
-mod common;
-
-use common::{CORPUS_LLBC, build_semantic_program_from_llbc, load_llbc};
+use crate::common::{CORPUS_LLBC, build_semantic_program_from_llbc, load_llbc};
 use majit_charon_reader::Llbc;
 use majit_translate::codewriter::call::CallControl;
 use majit_translate::codewriter::codewriter::CodeWriter;

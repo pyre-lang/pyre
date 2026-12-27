@@ -1,9 +1,11 @@
-//! Interpreter / object / module lowering integration tests sharing one process.
+//! Integration tests of the translator sharing one process.
 //!
 //! `tests/common` caches `Llbc::load` and `LowerContext::new` per process.
 //! Cargo runs each `tests/*.rs` binary separately, so every separate binary
-//! re-parses the ~1.5 GB production `.ullbc` JSON set and rebuilds its
-//! `LowerContext`. This harness pays that setup once.
+//! links the crate again, re-parses the ~1.5 GB production `.ullbc` JSON set
+//! and rebuilds its `LowerContext`. This harness pays that setup once. A test
+//! that sets an environment variable needs a process of its own and stays a
+//! file under `tests/`.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -19,6 +21,7 @@ mod fast2locals_codewriter;
 mod fixed_list_as_slice;
 mod gc_root_type_ids;
 mod getitem_slot_string_not_str;
+mod helper_roots;
 mod import_mir;
 mod kwargs_storage_lists;
 mod not_rpython_boundaries;
@@ -30,6 +33,32 @@ mod residual_dunder_arg_slots;
 mod result_exc_lowering;
 mod root_bracket_foreign_effects;
 mod shared_opcode_pop_n;
+mod test_annotator_model;
+mod test_argument;
+mod test_build_flow_integration;
+mod test_bytecode_py315;
+mod test_cell_ptr_callback_args;
+mod test_checkgraph;
+mod test_empty_class_instance;
+mod test_epic_acceptance_greps;
+mod test_fixed_array_repeat;
+mod test_float_predicate_mir;
+mod test_framestate;
+mod test_headered_strategy;
+mod test_legacy_ord_unichr_codewriter;
+mod test_mir_atomic_load;
+mod test_mir_cell;
+mod test_mir_frontend;
+mod test_mir_unit;
+mod test_model;
+mod test_option_fn_result;
+mod test_option_raw_ptr_result;
+mod test_phase_d_find_all_graphs_parity;
+mod test_root_bracket_close;
+mod test_rordereddict_mir;
+mod test_str_managed_inline_reskind;
+mod test_user_drop;
+mod test_zst_closure;
 mod textio_pending_bytes;
 mod trait_assoc_type_bank;
 mod trait_const_mir;

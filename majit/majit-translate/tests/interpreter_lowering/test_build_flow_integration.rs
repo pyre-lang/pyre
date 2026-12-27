@@ -16,9 +16,7 @@
 //! pin is: build_flow never panics on a realistic `def f(x): return x
 //! + 1` input and the resulting graph passes checkgraph.
 
-mod common;
-
-use common::compile_first_code;
+use crate::common::compile_first_code;
 use majit_translate::flowspace::bytecode::HostCode;
 use majit_translate::flowspace::model::{ConstValue, Constant, GraphFunc, checkgraph};
 use majit_translate::flowspace::objspace::build_flow;

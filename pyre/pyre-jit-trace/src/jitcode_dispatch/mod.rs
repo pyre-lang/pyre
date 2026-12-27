@@ -16508,14 +16508,14 @@ fn handle<Sym: WalkSym>(
                 read_int_reg_concrete(code, op, 1, ctx),
                 descr.as_field_descr(),
             ) {
-                (ConcreteValue::Int(ptr), ConcreteValue::Int(v), Some(fd)) if ptr != 0 => {
+                (ConcreteValue::Int(ptr), ConcreteValue::Int(v), Some(fd)) => {
                     let addr = (ptr as usize).wrapping_add(fd.offset()) as *mut u8;
                     // SAFETY: the walk executed the residuals that produced
                     // `ptr`; `fd.offset()` / `fd.field_size()` are the field
-                    // descr (`bhimpl_setfield_raw_i`).
+                    // descr (`bhimpl_setfield_raw_i`). Like
+                    // `bh_setfield_raw_i`, the store has no null check.
                     unsafe { raw_store_int(addr, fd.field_size(), v) };
                 }
-                (ConcreteValue::Int(0), _, Some(_)) => {}
                 _ => {
                     return Err(DispatchError::UnsupportedOpname {
                         pc: op.pc,
@@ -16791,6 +16791,8 @@ fn handle<Sym: WalkSym>(
                 descr.as_array_descr(),
             ) {
                 (ConcreteValue::Int(b), ConcreteValue::Int(o), Some(ad)) => {
+                    // `llmodel.py` `bh_raw_load_i`: `assert ofs == 0`.
+                    assert_eq!(ad.base_size(), 0, "raw_load_i on a non-raw array");
                     let addr = b.wrapping_add(o) as usize as *const u8;
                     // SAFETY: the walk already executed the residuals that
                     // produced `addr`, so it names live raw memory of at
@@ -16934,6 +16936,8 @@ fn handle<Sym: WalkSym>(
                 descr.as_array_descr(),
             ) {
                 (ConcreteValue::Int(b), ConcreteValue::Int(o), ConcreteValue::Int(v), Some(ad)) => {
+                    // `llmodel.py` `bh_raw_store_i`: `assert ofs == 0`.
+                    assert_eq!(ad.base_size(), 0, "raw_store_i on a non-raw array");
                     let addr = b.wrapping_add(o) as usize as *mut u8;
                     // SAFETY: same contract as the raw_load arm — the walk
                     // executed the residuals that produced `addr`.

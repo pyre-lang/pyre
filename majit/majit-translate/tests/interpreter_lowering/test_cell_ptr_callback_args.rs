@@ -4,9 +4,7 @@
 //! must seed / cast the actual to the same lltype so `SomePtr.call`
 //! (`_func::call`) sees matching argument types.
 
-mod common;
-
-use common::{CORPUS_LLBC, load_llbc, lower_function};
+use crate::common::{CORPUS_LLBC, load_llbc, lower_function};
 use majit_translate::annotator::model::SomeValue;
 use majit_translate::front::mir::LowerError;
 use majit_translate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};

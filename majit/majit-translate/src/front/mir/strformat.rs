@@ -1120,7 +1120,7 @@ pub(crate) fn stamp_rust_heap_string_dest_annotation(
     if !value_type_is_rust_heap_string(result_ty) {
         return;
     }
-    if residual_result_is_rust_heap_string(dest) {
+    if result_is_rust_heap_string(dest) {
         return;
     }
     if let Some(shell) = crate::codewriter::annotation_state::valuetype_to_someshell(result_ty) {
@@ -1155,7 +1155,7 @@ fn lltype_is_rust_heap_string(
     }
 }
 
-fn residual_result_is_rust_heap_string(result: &crate::flowspace::model::Variable) -> bool {
+fn result_is_rust_heap_string(result: &crate::flowspace::model::Variable) -> bool {
     if lltype_is_rust_heap_string(result.concretetype().as_ref()) {
         return true;
     }
@@ -1186,6 +1186,11 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
     let Some(op) = block.operations.get(idx) else {
         return false;
     };
+    // `op.result.concretetype` answers for every operation: a rewritten
+    // call (`inline_call`, `residual_call`) carries no `result_ty`.
+    if op.result.as_ref().is_some_and(result_is_rust_heap_string) {
+        return true;
+    }
     match &op.kind {
         OpKind::Input { ty, class_root, .. } => {
             value_type_is_rust_heap_string(ty)
@@ -1202,69 +1207,71 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
                         .is_some_and(value_type_is_rust_heap_string)
                 })
         }
-        OpKind::CallResidual {
-            result_kind: 'r', ..
-        } => op
-            .result
-            .as_ref()
-            .is_some_and(residual_result_is_rust_heap_string),
         _ => false,
     }
 }
 
-/// Whether `var` is a rust-heap `String` (`{cap, ptr, len}`), including a
-/// linear SSA chain and a phi whose incoming values are that header.
-///
-/// Follows inputarg → incoming link args transitively (worklist + visited
-/// `(block id, position)`). `Repr.rtype_str` (`rstr.py` one string type)
-/// copies that header to `Ptr(STR)`; a one-hop look misses a producer
-/// carried across several blocks. Any reached
-/// [`producer_is_rust_heap_string`] is enough, the same "any" rule as a
-/// single hop.
-pub(crate) fn interpolant_is_rust_heap_string(
+/// Whether `is_definition` holds for every value that reaches `var` through
+/// the links, and for at least one. `StringRepr.lowleveltype` (`rstr.py`) is
+/// one layout per variable, so a join of two layouts has neither. A cycle
+/// that no definition enters proves nothing.
+fn every_reaching_definition(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
+    is_definition: impl Fn(&crate::flowspace::model::Variable) -> bool,
 ) -> bool {
     use crate::model::LinkArg;
-    if residual_result_is_rust_heap_string(var) || producer_is_rust_heap_string(graph, var) {
-        return true;
-    }
-    let inputarg_slot = |needle: &crate::flowspace::model::Variable| {
-        graph.blocks.iter().find_map(|block| {
+    let mut visited: Vec<u64> = Vec::new();
+    let mut pending = vec![var.clone()];
+    let mut found = false;
+    while let Some(var) = pending.pop() {
+        if visited.contains(&var.id()) {
+            continue;
+        }
+        visited.push(var.id());
+        if is_definition(&var) {
+            found = true;
+            continue;
+        }
+        let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
             block
                 .inputargs
                 .iter()
-                .position(|a| a.id() == needle.id())
+                .position(|arg| arg.id() == var.id())
                 .map(|pos| (block.id, pos))
-        })
-    };
-    let Some((owner, pos)) = inputarg_slot(var) else {
-        return false;
-    };
-    let mut worklist: Vec<(crate::model::BlockId, usize)> = vec![(owner, pos)];
-    let mut visited: Vec<(crate::model::BlockId, usize)> = vec![(owner, pos)];
-    while let Some((owner, pos)) = worklist.pop() {
-        for link in graph.blocks.iter().flat_map(|block| block.exits.iter()) {
+        }) else {
+            return false;
+        };
+        // Without a link this is a graph parameter or an unreachable block.
+        let mut has_link = false;
+        for link in graph.blocks.iter().flat_map(|block| &block.exits) {
             if link.target != owner {
                 continue;
             }
             let Some(LinkArg::Value(value)) = link.args.get(pos) else {
-                continue;
+                return false;
             };
-            if producer_is_rust_heap_string(graph, value) {
-                return true;
-            }
-            let Some((next_owner, next_pos)) = inputarg_slot(value) else {
-                continue;
-            };
-            if visited.contains(&(next_owner, next_pos)) {
-                continue;
-            }
-            visited.push((next_owner, next_pos));
-            worklist.push((next_owner, next_pos));
+            has_link = true;
+            pending.push(value.clone());
+        }
+        if !has_link {
+            return false;
         }
     }
-    false
+    found
+}
+
+/// Whether `var` is a rust-heap `String` (`{cap, ptr, len}`), directly,
+/// across blocks, or as a join whose incoming values are all that header.
+/// `Repr.rtype_str` (`rstr.py` one string type) copies that header to
+/// `Ptr(STR)`.
+pub(crate) fn interpolant_is_rust_heap_string(
+    graph: &FunctionGraph,
+    var: &crate::flowspace::model::Variable,
+) -> bool {
+    every_reaching_definition(graph, var, |value| {
+        result_is_rust_heap_string(value) || producer_is_rust_heap_string(graph, value)
+    })
 }
 
 fn producer_is_rust_heap_vec_string(
@@ -1296,8 +1303,8 @@ fn producer_is_rust_heap_vec_string(
     }
 }
 
-/// Whether `var` is a rust-heap `Vec<String>` (`{cap, ptr, len}`), including
-/// a linear SSA chain and a phi whose incoming values are that header.
+/// Whether `var` is a rust-heap `Vec<String>` (`{cap, ptr, len}`), directly,
+/// across blocks, or as a join whose incoming values are all that header.
 ///
 /// A value already converted to [`crate::front::mir::RPY_LIST_OF_STR`] is
 /// the list pointer, not this header.
@@ -1305,28 +1312,9 @@ pub(crate) fn interpolant_is_rust_heap_vec_string(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
-    use crate::model::LinkArg;
-    if producer_is_rust_heap_vec_string(graph, var) {
-        return true;
-    }
-    let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
-        block
-            .inputargs
-            .iter()
-            .position(|arg| arg.id() == var.id())
-            .map(|pos| (block.id, pos))
-    }) else {
-        return false;
-    };
-    graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.exits.iter())
-        .filter(|link| link.target == owner)
-        .any(|link| match link.args.get(pos) {
-            Some(LinkArg::Value(value)) => producer_is_rust_heap_vec_string(graph, value),
-            _ => false,
-        })
+    every_reaching_definition(graph, var, |value| {
+        producer_is_rust_heap_vec_string(graph, value)
+    })
 }
 
 /// True when a `ToString::to_string` receiver is a float kind, looking

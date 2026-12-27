@@ -4175,13 +4175,6 @@ impl BhDescr {
         })
     }
 
-    pub fn as_itemsize(&self) -> usize {
-        match self {
-            BhDescr::Array { itemsize, .. } => *itemsize,
-            _ => panic!("BhDescr::as_itemsize called on {:?}", self),
-        }
-    }
-
     /// `llmodel.py unpack_arraydescr_size`: return
     /// `(base_size, itemsize, is_item_signed)`.  Backend
     /// `bh_getarrayitem_gc_i` / `bh_setarrayitem_gc_i` thread the tuple
