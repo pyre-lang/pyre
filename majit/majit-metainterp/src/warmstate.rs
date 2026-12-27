@@ -2073,7 +2073,8 @@ impl WarmEnterState {
         self.lookup_chain_with_key(pin, live)
     }
 
-    /// `rpython/jit/metainterp/warmstate.py` `get_assembler_token`.
+    /// `rpython/jit/metainterp/warmstate.py` `get_assembler_token`, after its
+    /// `cell = JitCell.ensure_jit_cell_at_key(greenkey)` ([`Self::ensure_cell`]).
     ///
     /// Returns the cell's existing procedure token, or — if none exists —
     /// builds a temporary one via `make_token` (caller wires
@@ -2091,16 +2092,12 @@ impl WarmEnterState {
     /// (`BaseJitCell::procedure_token` is weak) and dies before first entry.
     pub fn get_assembler_token<E, F>(
         &self,
-        cell_key: u64,
+        cell: &BaseJitCell,
         make_token: F,
     ) -> Result<Arc<JitCellToken>, E>
     where
         F: FnOnce(&crate::memmgr::MemoryManager) -> Result<Arc<JitCellToken>, E>,
     {
-        let cell = self.cell_by_key(cell_key).expect(
-            "get_assembler_token names an installed cell; installing one needs greens, \
-             warmstate.py get_assembler_token ensure_jit_cell_at_key(greenkey) — use the `_for_key` twin",
-        );
         if let Some(token) = cell.get_procedure_token() {
             return Ok(token);
         }
@@ -2108,26 +2105,18 @@ impl WarmEnterState {
         // Another thread can have given the cell a token meanwhile; that one
         // stays. If it removed the cell, only this caller uses the temporary
         // token.
-        let installed = self
-            .counter
-            .update_cell_by_key(self.jitdriver_sd, cell_key, |cell| {
-                cell.get_procedure_token().unwrap_or_else(|| {
-                    cell.set_procedure_token(Arc::clone(&token), true);
-                    Arc::clone(&token)
-                })
-            });
+        let installed = self.counter.update_filed_cell(cell, || {
+            cell.get_procedure_token().unwrap_or_else(|| {
+                cell.set_procedure_token(Arc::clone(&token), true);
+                Arc::clone(&token)
+            })
+        });
         Ok(installed.unwrap_or(token))
     }
 
-    /// `warmstate.py` `get_assembler_token` typed variant —
-    /// `JitCell.ensure_jit_cell_at_key(greenkey)` then the cell's identity.
-    ///
-    /// `compile_tmp_callback` (`make_token`) can collect, so the typed
-    /// greens are resolved to the cell key before that call and the
-    /// post-compile install uses [`Self::get_assembler_token`]. The cell's
-    /// own comparekey is forwarded by the GC walker; a raw `GreenKey` of
-    /// reference words is not.
-    pub fn get_assembler_token_with_key<E, F>(
+    /// `warmstate.py` `get_assembler_token` from the greens.
+    #[cfg(test)]
+    pub(crate) fn get_assembler_token_with_key<E, F>(
         &self,
         pin: &GreenRefPin,
         live: &mut GreenKey,
@@ -2136,12 +2125,7 @@ impl WarmEnterState {
     where
         F: FnOnce(&crate::memmgr::MemoryManager) -> Result<Arc<JitCellToken>, E>,
     {
-        self.ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        let cell_key = self
-            .cell_key_for(pin, live)
-            .unwrap_or_else(|| live.get_uhash());
-        self.get_assembler_token(cell_key, make_token)
+        self.get_assembler_token(&self.ensure_cell(pin, live), make_token)
     }
 
     /// warmstate.py: trace_eagerness parameter (integer).
@@ -3108,9 +3092,17 @@ impl WarmEnterState {
     /// _ensure_jit_cell_at_key`, reporting the identity of the cell it
     /// ensured.
     pub fn ensure_cell_key(&self, pin: &GreenRefPin, live: &mut GreenKey) -> u64 {
-        let hash = Self::hash_live(pin, live);
-        self.with_ensured_cell(hash, pin, live, |cell| cell.cell_key())
+        self.ensure_cell(pin, live)
+            .cell_key()
             .expect("a filed cell has a key")
+    }
+
+    /// `warmstate.py JitCell.ensure_jit_cell_at_key(greenkey)`: the cell
+    /// itself. It stays the same cell when another thread removes it from its
+    /// chain and gives its key to a new one.
+    pub(crate) fn ensure_cell(&self, pin: &GreenRefPin, live: &mut GreenKey) -> Arc<BaseJitCell> {
+        let hash = Self::hash_live(pin, live);
+        self.with_ensured_cell(hash, pin, live, Arc::clone)
     }
 
     /// **Resolve once**: the cell key the greens behind `hash` name.
@@ -3285,7 +3277,10 @@ impl WarmEnterState {
         {
             return None;
         }
-        cell.get_procedure_token()
+        let token = cell.get_procedure_token()?;
+        // Another thread can have attached a `compile_tmp_callback` token since
+        // the flags were read.
+        (!cell.flags.get().contains(JcFlags::JC_TEMPORARY)).then_some(token)
     }
 
     /// The table-slot load `maybe_compile_and_run` keeps
@@ -7339,14 +7334,31 @@ mod tests {
         let _ = ws.attach_procedure_to_interp(0xDEAD, JitCellToken::new(1));
     }
 
+    /// A cell can be removed while its temporary token is compiled, and a new
+    /// cell can take over its key. The token does not go to that one.
     #[test]
-    #[should_panic(expected = "get_assembler_token names an installed cell")]
-    fn get_assembler_token_expects_an_installed_cell() {
+    fn get_assembler_token_does_not_touch_a_cell_that_took_over_the_key() {
         let _test_gil = crate::test_gil();
         let ws = WarmEnterState::new(100);
-        let _ = ws.get_assembler_token::<(), _>(0xDEAD, |_memmgr| {
-            Ok(std::sync::Arc::new(JitCellToken::new(1)))
-        });
+        let key = GreenKey::new(vec![10, 20]);
+        let ensure = || GreenRefPin::with(&key, |pin, live| ws.ensure_cell(pin, live));
+
+        let cell = ensure();
+        let mut other = None;
+        let token = ws
+            .get_assembler_token::<(), _>(&cell, |_| {
+                ws.counter.cleanup_chain(key.get_uhash());
+                other = Some(ensure());
+                Ok(Arc::new(JitCellToken::new(1)))
+            })
+            .expect("temporary token");
+        let other = other.expect("make_token ran");
+
+        assert_eq!(token.number(), 1);
+        assert!(!Arc::ptr_eq(&cell, &other));
+        assert_eq!(cell.cell_key(), other.cell_key());
+        assert!(other.get_procedure_token().is_none());
+        assert!(!other.flags.get().contains(JcFlags::JC_TEMPORARY));
     }
 
     /// `warmstate.py maybe_compile_and_run` checks JC_TEMPORARY before

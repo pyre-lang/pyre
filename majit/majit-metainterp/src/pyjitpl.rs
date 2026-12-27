@@ -8497,19 +8497,11 @@ impl<M: Clone> MetaInterp<M> {
             if let Some(token) = warm_state.get_compiled(green_key) {
                 return Some((token, green_key));
             }
-            warm_state.ensure_cell_for_key(&pin, &mut live);
-            pin.reload(&mut live);
-            let cell_key = match warm_state.cell_key_for(&pin, &mut live) {
-                Some(key) => key,
-                None => {
-                    let hash = live.get_uhash();
-                    pin.reload(&mut live);
-                    hash
-                }
-            };
+            let cell = warm_state.ensure_cell(&pin, &mut live);
+            let cell_key = cell.cell_key().expect("a filed cell has a key");
             // `compile.py` `compile_tmp_callback` embeds these as
             // `ConstPtr` call arguments. Rebuild from the pin after the
-            // last collecting call (`get_uhash` / `ensure_cell_for_key`).
+            // last collecting call (`get_uhash` / `ensure_cell`).
             pin.reload(&mut live);
             let greenboxes: Vec<Value> = live
                 .values
@@ -8522,7 +8514,7 @@ impl<M: Clone> MetaInterp<M> {
                     Type::Void => Value::Void,
                 })
                 .collect();
-            match warm_state.get_assembler_token(cell_key, |memmgr| {
+            match warm_state.get_assembler_token(&cell, |memmgr| {
                 compile::compile_tmp_callback(
                     backend,
                     &jd,
@@ -10126,16 +10118,23 @@ impl<M: Clone> MetaInterp<M> {
     /// Tracing is not. A thread can enter again: `compile_loop` falls back to
     /// `compile_retrace`.
     ///
+    /// `None` with the GIL: it already does this, and it is let go while
+    /// `JitHookInterface.after_compile` runs Python code. A lock would not be,
+    /// and a hook that waits for a thread that compiles would never return.
+    ///
     /// Waiting is a safepoint. `closing_args` are the boxes the caller has not
     /// put into the trace yet; their constants stay rooted meanwhile.
     fn lock_compilation(
         &mut self,
         closing_args: impl FnOnce(&CompileArena) -> Vec<Operand>,
-    ) -> parking_lot::ReentrantMutexGuard<'static, ()> {
+    ) -> Option<parking_lot::ReentrantMutexGuard<'static, ()>> {
         use crate::compiler_owned::COMPILING;
+        if !majit_gc::rgil::gil_disabled() {
+            return None;
+        }
         if let Some(guard) = COMPILING.try_lock() {
             crate::compiler_owned::drop_released();
-            return guard;
+            return Some(guard);
         }
         let arena = CompileArena::new();
         let closing = vec![majit_ir::OpRc::new(Op::new(
@@ -10148,7 +10147,7 @@ impl<M: Clone> MetaInterp<M> {
             COMPILING.lock()
         };
         crate::compiler_owned::drop_released();
-        guard
+        Some(guard)
     }
 
     fn compile_loop_body(&mut self, jump_args: &[Operand]) -> CompileOutcome {
@@ -22104,19 +22103,15 @@ impl<M: Clone> MetaInterp<M> {
             "warmspot.py:663 _green_args_spec must agree with the \
              jitcode arg layout greenargs prefix",
         );
-        // Resolve to the target's CELL key: the token this key selects is
-        // carried into the `CALL_ASSEMBLER` descr, so it has to be the token of
-        // the cell these greens own.
+        // The token is carried into the `CALL_ASSEMBLER` descr, so it has to be
+        // the token of the cell these greens own.
         let pin = crate::warmstate::GreenRefPin::pin_slices(&green_values, &green_types);
-        let mut live = majit_ir::GreenKey::with_types(green_values.clone(), green_types.clone());
-        pin.reload(&mut live);
-        let hash = live.get_uhash();
-        pin.reload(&mut live);
+        let mut live = majit_ir::GreenKey::with_types(green_values, green_types);
         // pyjitpl.py `warmrunnerstate = targetjitdriver_sd.warmstate`.
-        let green_key = self
+        let cell = self
             .warm_state_for_driver(targetjitdriver_sd)
-            .cell_key_for(&pin, &live)
-            .unwrap_or(hash);
+            .ensure_cell(&pin, &mut live);
+        // `ensure_cell` can collect.
         pin.reload(&mut live);
         // `compile.py record_loop_or_bridge` (`isinstance(descr, JitCellToken)`)
         // parity: `op.getdescr()` IS a `JitCellToken`.  Carry
@@ -22126,30 +22121,22 @@ impl<M: Clone> MetaInterp<M> {
         // warmstate.py get_assembler_token on targetjitdriver_sd.warmstate.
         let greenboxes: Vec<Value> = greenargs
             .iter()
-            .map(|(kind, _, value)| match kind {
+            .zip(&live.values)
+            .map(|((kind, _, _), value)| match kind {
                 crate::jitcode::JitArgKind::Int => Value::Int(*value),
                 crate::jitcode::JitArgKind::Ref => Value::Ref(GcRef(*value as usize)),
                 crate::jitcode::JitArgKind::Float => Value::Float(f64::from_bits(*value as u64)),
             })
             .collect();
-        let target_token: std::sync::Arc<JitCellToken> = if let Some(arc) = self
-            .warm_state_for_driver(targetjitdriver_sd)
-            .get_compiled(green_key)
-        {
-            arc
-        } else {
-            let Some(token) = self.assembler_token_arc_for_driver(
-                targetjitdriver_sd,
-                &target_sd,
-                green_key,
-                Some((&pin, &mut live)),
-                &greenboxes,
-                &arg_types,
-                "call_assembler",
-            ) else {
-                return (None, None);
-            };
-            token
+        let Some(target_token) = self.assembler_token_arc_for_driver(
+            targetjitdriver_sd,
+            &target_sd,
+            &cell,
+            &greenboxes,
+            &arg_types,
+            "call_assembler",
+        ) else {
+            return (None, None);
         };
         let vable_index = target_token.virtualizable_arg_index();
         // pyjitpl.py:3601 opnum = OpHelpers.call_assembler_for_descr(calldescr)
@@ -22193,15 +22180,12 @@ impl MetaInterpShared {
     /// (`build_portal_calldescr`), for a registered driver whatever its
     /// `jit_merge_point` spec names.
     ///
-    /// `pin_live` is the caller's green tuple when it has one: the token is
-    /// then installed on the typed cell (`JitCell.get_jitcell(*greenargs)`),
-    /// which also returns an installed token, temporary or compiled, as-is.
+    /// `cell` is the one that owns the greens (`JitCell.ensure_jit_cell_at_key`).
     fn assembler_token_arc_for_driver(
         &self,
         jd_index: usize,
         target_sd: &crate::jitdriver::JitDriverStaticData,
-        green_key: u64,
-        pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
+        cell: &crate::warmstate::BaseJitCell,
         greenboxes: &[Value],
         red_arg_types: &[Type],
         log_tag: &str,
@@ -22209,53 +22193,13 @@ impl MetaInterpShared {
         // `warmstate.py get_assembler_token`: return the cell's existing
         // procedure token first. Runner availability only matters on a miss,
         // when `compile_tmp_callback` builds the tmp body.
-        // `Option<(&mut _)>` is not Copy; flatten the Some/None arms.
-        if let Some((pin, live)) = pin_live {
-            pin.reload(live);
-            if let Some(token) = self
-                .warm_state_for_driver(jd_index)
-                .get_procedure_token_for_key(pin, live)
-            {
-                return Some(token);
-            }
-            if target_sd.portal_runner_adr == 0 {
-                return None;
-            }
-            self.make_enter_function(jd_index);
-            pin.reload(live);
-            let Self {
-                backend,
-                staticdata,
-                ..
-            } = self;
-            let warm = Self::jd_warmstate(staticdata, jd_index);
-            return match warm.get_assembler_token_with_key(pin, live, |memmgr| {
-                compile::compile_tmp_callback(
-                    &**backend,
-                    target_sd,
-                    green_key,
-                    greenboxes,
-                    red_arg_types,
-                    Some(memmgr),
-                )
-            }) {
-                Ok(token) => Some(token),
-                Err(err) => {
-                    if crate::majit_log_enabled() {
-                        eprintln!(
-                            "[jit][{log_tag}] compile_tmp_callback failed for key={green_key}: {err:?}"
-                        );
-                    }
-                    None
-                }
-            };
-        }
-        if let Some(arc) = self.warm_state_for_driver(jd_index).get_compiled(green_key) {
-            return Some(arc);
+        if let Some(token) = cell.get_procedure_token() {
+            return Some(token);
         }
         if target_sd.portal_runner_adr == 0 {
             return None;
         }
+        let green_key = cell.cell_key().expect("a filed cell has a key");
         // Cell has no procedure_token yet, so synthesise one via
         // `compile_tmp_callback`. The temporary callback token is a
         // distinct object from any later real-loop token
@@ -22267,7 +22211,7 @@ impl MetaInterpShared {
             ..
         } = self;
         let warm = Self::jd_warmstate(staticdata, jd_index);
-        match warm.get_assembler_token(green_key, |memmgr| {
+        match warm.get_assembler_token(cell, |memmgr| {
             compile::compile_tmp_callback(
                 &**backend,
                 target_sd,
@@ -22300,19 +22244,11 @@ impl MetaInterpShared {
             .staticdata
             .with_jitdrivers_sd(|jds| jds.iter().position(|jd| jd.num_greens() > 0))?;
         let target_sd = self.staticdata.jitdriver_sd(idx)?;
-        pin.reload(live);
-        self.warm_state_for_driver(idx)
-            .ensure_cell_for_key(pin, live);
-        pin.reload(live);
-        let cell_key = self
-            .warm_state_for_driver(idx)
-            .cell_key_for(pin, live)
-            .unwrap_or_else(|| live.get_uhash());
+        let cell = self.warm_state_for_driver(idx).ensure_cell(pin, live);
         self.assembler_token_arc_for_driver(
             idx,
             &target_sd,
-            cell_key,
-            None,
+            &cell,
             greenboxes,
             red_arg_types,
             "walker-ca",
@@ -22320,6 +22256,9 @@ impl MetaInterpShared {
     }
 
     /// `warmstate.py` `get_assembler_token` for one registered driver.
+    ///
+    /// `pin_live` is the caller's green tuple. Without it `green_key` has to
+    /// name a filed cell.
     pub fn get_or_make_jitdriver_assembler_token_arc(
         &self,
         jd_index: usize,
@@ -22328,28 +22267,16 @@ impl MetaInterpShared {
         greenboxes: &[Value],
         red_arg_types: &[Type],
     ) -> Option<Arc<JitCellToken>> {
-        if pin_live.is_none()
-            && let Some(arc) = self.warm_state_for_driver(jd_index).get_compiled(green_key)
-        {
-            return Some(arc);
-        }
         let target_sd = self.staticdata.jitdriver_sd(jd_index)?;
-        let cell_key = if let Some((pin, live)) = pin_live {
-            pin.reload(live);
-            self.warm_state_for_driver(jd_index)
-                .ensure_cell_for_key(pin, live);
-            pin.reload(live);
-            self.warm_state_for_driver(jd_index)
-                .cell_key_for(pin, live)
-                .unwrap_or_else(|| live.get_uhash())
-        } else {
-            green_key
+        let warm = self.warm_state_for_driver(jd_index);
+        let cell = match pin_live {
+            Some((pin, live)) => warm.ensure_cell(pin, live),
+            None => warm.cell_by_key(green_key)?,
         };
         self.assembler_token_arc_for_driver(
             jd_index,
             &target_sd,
-            cell_key,
-            None,
+            &cell,
             greenboxes,
             red_arg_types,
             "jd-ca",

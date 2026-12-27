@@ -15,8 +15,9 @@ use std::rc::Rc;
 use majit_ir::{CompileArena, InputArgRc, OpRc};
 use parking_lot::{Mutex, ReentrantMutex};
 
-/// Held by the thread that compiles, see `MetaInterp::lock_compilation`. Taken
-/// before the locks of the backend, the memory manager and the cells.
+/// Held by the thread that compiles with the GIL disabled, see
+/// `MetaInterp::lock_compilation`. Taken before the locks of the backend, the
+/// memory manager and the cells.
 ///
 /// There is one for the process, as there is one GIL: the holder drops what
 /// `RELEASED` has from every `MetaInterpStaticData`.

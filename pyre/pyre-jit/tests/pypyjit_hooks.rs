@@ -306,3 +306,57 @@ finally:
         "pypyjit_abort_hook_test.py",
     );
 }
+
+/// The hook runs Python code, so another thread can compile meanwhile.
+#[test]
+fn pypyjit_compile_hook_waits_for_a_thread_that_compiles() {
+    run_py_on_worker(
+        r#"
+import _thread
+import pypyjit
+
+pypyjit.releaseall()
+pypyjit.set_param("default")
+pypyjit.set_param(threshold=10, trace_eagerness=5)
+
+def countdown(n):
+    s = 1
+    while n:
+        s = (s * 5 + n) & 0xffff
+        n -= 1
+    return s
+
+def add_up(n):
+    s = 0
+    for i in range(n):
+        s = (s + i * 3) & 0xffff
+    return s
+
+waited = []
+
+def worker(finished):
+    try:
+        countdown(300)
+    finally:
+        finished.release()
+
+def hook(info):
+    if waited:
+        return
+    waited.append(False)
+    finished = _thread.allocate_lock()
+    finished.acquire()
+    _thread.start_new_thread(worker, (finished,))
+    waited[0] = finished.acquire(timeout=60)
+
+try:
+    pypyjit.set_compile_hook(hook)
+    add_up(300)
+finally:
+    pypyjit.set_compile_hook(None)
+    pypyjit.set_param("default")
+assert waited == [True], waited
+"#,
+        "<pypyjit-hook-thread-test>",
+    );
+}

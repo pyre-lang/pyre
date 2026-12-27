@@ -219,6 +219,8 @@ pub struct JitCounterInner {
     /// Last `DECAY_GENERATION` this counter applied. Each counter tracks its
     /// own, so a tick of one cannot consume another counter's decay.
     last_decay_generation: AtomicUsize,
+    /// Held while the table is decayed. The holder reaches no safepoint.
+    decaying: parking_lot::Mutex<()>,
     /// counter.py `JitCounter.__init__` `self.celltable = [None] * size` —
     /// the table of JitCell entries, recording already-compiled loops.
     /// Each slot holds the HEAD of a linked list of cells; walk
@@ -315,6 +317,7 @@ impl JitCounterInner {
             _nexthash: AtomicU64::new(0),
             decay_by_mult: AtomicU64::new(1.0_f64.to_bits()),
             last_decay_generation: AtomicUsize::new(DECAY_GENERATION.load(Ordering::Relaxed)),
+            decaying: parking_lot::Mutex::new(()),
             celltable: std::iter::repeat_with(CellLink::default)
                 .take(size)
                 .collect(),
@@ -481,11 +484,11 @@ impl JitCounterInner {
     /// last looked. counter.py `invoke_after_minor_collection` decays inside the collection, so a
     /// pending decay must land before anything reads or writes the table —
     /// otherwise it would decay values written after the collection. One
-    /// thread applies each interval.
+    /// thread applies each interval, and the others wait for it.
     #[inline(always)]
     fn apply_pending_decay(&self) {
         let generation = DECAY_GENERATION.load(Ordering::Relaxed);
-        if self.last_decay_generation.load(Ordering::Relaxed) != generation {
+        if self.last_decay_generation.load(Ordering::Acquire) != generation {
             self.apply_decay_until(generation);
         }
     }
@@ -493,24 +496,17 @@ impl JitCounterInner {
     #[cold]
     #[inline(never)]
     fn apply_decay_until(&self, generation: usize) {
+        let _decaying = self.decaying.lock();
         loop {
             let last = self.last_decay_generation.load(Ordering::Relaxed);
             // Another thread may already be past `generation`.
             if generation.wrapping_sub(last) as isize <= 0 {
                 return;
             }
-            if self
-                .last_decay_generation
-                .compare_exchange(
-                    last,
-                    last.wrapping_add(1),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                self.decay_all_counters();
-            }
+            self.decay_all_counters();
+            // A thread that finds this generation finds the decayed times.
+            self.last_decay_generation
+                .store(last.wrapping_add(1), Ordering::Release);
         }
     }
 
