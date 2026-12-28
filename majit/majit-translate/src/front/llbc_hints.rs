@@ -1657,6 +1657,26 @@ pub(crate) fn fun_decl_has_harvested_hint(
         || (!fd.item_meta.is_local && set.contains(fd.item_meta.name_path_str()))
 }
 
+/// The `Tuple<...>` shapes `llbc`'s `@jit.elidable` functions return by
+/// value. `hints` is this artefact's [`harvest_hints_from_llbcs`].
+///
+/// An elidable call's result is shared by every caller that passes the same
+/// arguments, so those tuples are `rtuple.py TUPLE_TYPE` objects.
+pub fn harvest_elidable_result_tuples(
+    llbc: &Llbc,
+    hints: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let elidable: HashSet<String> = hints
+        .iter()
+        .filter(|(_, hints)| hints.iter().any(|hint| hint == "elidable"))
+        .map(|(path, _)| path.clone())
+        .collect();
+    llbc.iter_local_fns()
+        .filter(|fd| fun_decl_has_harvested_hint(llbc, fd, &elidable))
+        .filter_map(|fd| crate::front::mir::tyref_by_value_tuple_root(&fd.signature.output, llbc))
+        .collect()
+}
+
 /// Whether `fd` is a function a `_register_external_function_` marker
 /// registers. A registration names one function: `registered` holds the
 /// crate-qualified paths of the declarations the markers point to
@@ -2965,6 +2985,50 @@ mod tests {
         );
         majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("hint fixture parses")
+    }
+
+    /// Only an elidable function's by-value tuple is a shared result. A
+    /// reference to a tuple is not one, and neither is the tuple of a
+    /// function without the hint.
+    #[test]
+    fn harvest_elidable_result_tuples_reads_by_value_outputs() {
+        let int =
+            |signed: &str, name: &str| serde_json::json!({"Scalar": {"Integer": {signed: name}}});
+        let tuple = |items: Vec<serde_json::Value>| {
+            serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": {
+                "regions": [], "types": items, "const_generics": [], "trait_refs": []
+            }}})
+        };
+        let opaque = |id: u64, name: &str, output: serde_json::Value| {
+            serde_json::json!({
+                "def_id": id,
+                "item_meta": item_meta(&["fixture", name]),
+                "signature": {"is_unsafe": false, "inputs": [], "output": output},
+                "body": "Opaque"
+            })
+        };
+        let shared = tuple(vec![int("Unsigned", "Usize"), int("Signed", "I64")]);
+        let plain = tuple(vec![int("Signed", "I64"), int("Signed", "I64")]);
+        let referent = tuple(vec![int("Unsigned", "Usize"), int("Unsigned", "Usize")]);
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({"fun_decls": [
+                opaque(1, "find", shared),
+                opaque(2, "ordinary", plain),
+                opaque(3, "borrowed", serde_json::json!({"Ref": ["Erased", referent, "Shared"]})),
+            ]}),
+        );
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture parses");
+        let hints = HashMap::from([
+            ("find".to_string(), vec!["elidable".to_string()]),
+            ("ordinary".to_string(), vec!["dont_look_inside".to_string()]),
+            ("borrowed".to_string(), vec!["elidable".to_string()]),
+        ]);
+        assert_eq!(
+            super::harvest_elidable_result_tuples(&llbc, &hints),
+            HashSet::from(["Tuple<usize,i64>".to_string()])
+        );
     }
 
     #[test]

@@ -26051,6 +26051,14 @@ pub(in crate::front::mir) fn tyref_shaped_tuple_root(ty: &TyRef, llbc: &Llbc) ->
     (!suffix.is_empty()).then(|| format!("Tuple{suffix}"))
 }
 
+/// The `Tuple<A,B>` shape of a non-unit tuple `ty` itself names, or `None`
+/// for a reference to one and for any other type.
+pub(crate) fn tyref_by_value_tuple_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    node.as_object()?.get("Adt")?;
+    tyref_shaped_tuple_root(ty, llbc)
+}
+
 /// The per-shape suffix for a fixed-size array destination
 /// (`{"Array":[item,len]}`), including both the rendered item type and the
 /// concrete length. Charon's `AggregateKind::Array` head carries neither, so

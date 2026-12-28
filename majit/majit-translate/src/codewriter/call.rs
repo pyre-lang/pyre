@@ -6712,6 +6712,10 @@ pub struct CallControl {
     /// receive `class_set("_alloc_flavor_", "raw")` (`rclass.py
     /// getgcflavor`).
     pub raw_alloc_flavor_structs: HashSet<String>,
+    /// `Tuple<...>` shapes an `@jit.elidable` function returns by value.
+    /// Their items are immutable (`rtuple.py TUPLE_TYPE`), and
+    /// `jtransform` refuses a graph that stores into one.
+    pub elidable_result_tuples: HashSet<String>,
     /// `_exception_class_<Enum>` rows. `CodeWriter::dual_gate_registry`
     /// mints each hierarchy on the bookkeeper after the error carrier.
     pub exception_class_hints: Vec<crate::front::llbc_hints::ExceptionClassHint>,
@@ -8247,6 +8251,7 @@ impl CallControl {
             immutable_fields_by_struct: HashMap::new(),
             freeze_classes: HashMap::new(),
             raw_alloc_flavor_structs: HashSet::new(),
+            elidable_result_tuples: HashSet::new(),
             exception_class_hints: Vec::new(),
             field0_parents: HashSet::new(),
             unsafe_fn_stubs: Vec::new(),
@@ -9134,8 +9139,10 @@ impl CallControl {
                 layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
                 // `TUPLE_TYPE` hints the STRUCT `{'immutable': True}`, so
                 // `STRUCT._immutable_field` holds for every item. A Rust
-                // array `[T; N]` is a mutable aggregate and has no hint.
-                if is_ll_tuple || majit_ir::descr::is_shaped_tuple_name(name) {
+                // tuple place is mutable (`pair.1 = x`), so a `Tuple<...>`
+                // has the hint only for the shapes an elidable call returns.
+                // A Rust array `[T; N]` is a mutable aggregate and has none.
+                if is_ll_tuple || self.elidable_result_tuples.contains(name) {
                     for field in &mut layout.fields {
                         field.rank = Some(crate::model::ImmutableRank::Immutable);
                     }
@@ -26296,13 +26303,15 @@ mod tests {
     }
 
     /// `rtuple.py TUPLE_TYPE` hints the STRUCT `{'immutable': True}`: every
-    /// item of a GC tuple is immutable. A tuple held inline in another
-    /// object is overwritten in place by a store to that field, and an
-    /// array is mutable.
+    /// item of a tuple an elidable call returns is immutable. Another Rust
+    /// tuple shape can be stored into (`pair.1 = x`). A tuple held inline in
+    /// another object is overwritten in place by a store to that field, and
+    /// an array is mutable.
     #[test]
-    fn field_immutability_of_a_gc_tuple_holds_for_every_item() {
+    fn field_immutability_of_an_elidable_result_tuple_holds_for_every_item() {
         use crate::model::ImmutableRank;
         let tuple = "Tuple<usize,*mut PyObject>";
+        let mutable_tuple = "Tuple<*mut PyObject,usize>";
         let mut fields = crate::front::StructFieldRegistry::default();
         fields.fields.insert(
             "m::Holder".to_string(),
@@ -26310,10 +26319,16 @@ mod tests {
         );
         let mut cc = CallControl::new();
         cc.set_struct_fields(fields);
+        cc.elidable_result_tuples.insert(tuple.to_string());
         for item in ["__pos_0", "__pos_1"] {
             assert_eq!(
                 cc.field_immutability(Some(tuple), item),
                 Some(ImmutableRank::Immutable),
+                "{item}"
+            );
+            assert_eq!(
+                cc.field_immutability(Some(mutable_tuple), item),
+                None,
                 "{item}"
             );
         }

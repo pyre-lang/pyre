@@ -2230,6 +2230,11 @@ pub struct SemanticProgram {
     /// key of the one struct the marker resolves to
     /// (`llbc_hints::harvest_alloc_flavor_raw_from_llbcs`).
     pub raw_alloc_flavor_structs: std::collections::HashSet<String>,
+    /// `Tuple<...>` shapes an `@jit.elidable` function returns by value
+    /// (`llbc_hints::harvest_elidable_result_tuples`). The call result is
+    /// one shared `TUPLE_TYPE` object, so its items are immutable
+    /// (`rtuple.py TUPLE_TYPE`).
+    pub elidable_result_tuples: std::collections::HashSet<String>,
     /// `_exception_class_<Enum>` rows. Each is the enum intern key, the
     /// raw override list, and the `TypeDecl` variant names in declaration
     /// order (`llbc_hints::harvest_exception_class_hints_from_llbcs`).
