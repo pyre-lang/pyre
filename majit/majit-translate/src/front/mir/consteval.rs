@@ -2674,9 +2674,9 @@ pub(in crate::front::mir) fn float_consts_value(name: &str) -> Option<f64> {
 /// followed inline by the `GcArray(Signed|Float)` items
 /// (`get_itemarray_lowleveltype`, `rlist.py`).
 ///
-/// The derivation is `align_of::<u64>()` padding of that header, not "one
+/// The derivation is `align_of::<i64>()` padding of that header, not "one
 /// target word": the Rust body is `#[repr(C)] { capacity: usize, items:
-/// [u64; 0] }` (`majit/majit-rlib/src/lltypesystem/rlist.rs:165-171`), whose
+/// [i64; 0] }` (`majit/majit-rlib/src/lltypesystem/rlist.rs:165-171`), whose
 /// 8-byte item alignment rounds a 4- or 8-byte header up to the same 8.  The
 /// offset is therefore width-independent, which is why reading `word` from
 /// [`crate::layout::target_word_size`] here rather than from Charon's

@@ -30172,7 +30172,7 @@ mod tests {
             owner.to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         fields.note_declared_gc_name(owner);
@@ -30650,7 +30650,7 @@ mod tests {
             owner.to_string(),
             vec![
                 ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64; 0]".to_string()),
+                ("items".to_string(), "[i64; 0]".to_string()),
             ],
         );
         fields.note_declared_gc_name(owner);

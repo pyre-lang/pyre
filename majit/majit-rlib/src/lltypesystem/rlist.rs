@@ -159,18 +159,19 @@ pub fn gc_object_items_array_gc_type_id() -> u32 {
     GC_OBJECT_ITEMS_ARRAY_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `#[repr(C)] { capacity, items: [u64; 0] }` — the `GcArray(Float)` /
-/// `GcArray(Signed)` body. Layout: offset 0 = `capacity` (GcArray length
-/// header), offset 8 = items[0..capacity]. Items are 8-byte words read as
-/// `f64` / `i64` by the wrapper; the JIT-visible array descriptor carries the
-/// element type.
+/// `#[repr(C)] { capacity, items: [i64; 0] }` — the `GcArray(Signed)` body.
+/// Layout: offset 0 = `capacity` (GcArray length header), offset 8 =
+/// items[0..capacity]. The item type is the ARRAY's `OF`: `cpu.arraydescrof`
+/// keys on it, so an access through this type and one through
+/// `LIST_INT_ITEMS_ARRAY` share a descr only while it is `i64`. A
+/// `GcArray(Float)` block has the same layout.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields("capacity")]
 pub struct TypedItemsBlock {
     /// Allocated capacity — the GcArray length header (rlist.py:251).
     pub capacity: usize,
     /// Items inline after the header; size known only at allocation time.
-    items: [u64; 0],
+    items: [i64; 0],
 }
 
 /// MiniMark-allocated by `try_alloc_typed_items_block_nursery` with the tid from

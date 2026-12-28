@@ -20239,7 +20239,7 @@ fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
         "rlist::TypedItemsBlock".to_string(),
         vec![
             ("capacity".to_string(), "usize".to_string()),
-            ("items".to_string(), "[u64; 0]".to_string()),
+            ("items".to_string(), "[i64; 0]".to_string()),
         ],
     );
     src.fields.insert(
@@ -55208,7 +55208,7 @@ fn null_mut_of_typed_items_block_is_gcarray_nullptr() {
     use crate::model::{CallTarget, LinkArg, OpKind};
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
     let usize_ty = interior_usize();
-    let items = interior_array_zero(interior_u64());
+    let items = interior_array_zero(interior_i64());
     let block = interior_struct(
         0,
         &["lltypesystem", "rlist", "TypedItemsBlock"],
@@ -55283,8 +55283,8 @@ fn null_mut_of_typed_items_block_is_gcarray_nullptr() {
     assert_eq!(arr._gckind, GcKind::Gc, "nullptr is GcArray, not raw Array");
     assert_eq!(
         arr.OF,
-        LowLevelType::Unsigned,
-        "TypedItemsBlock [u64; 0] ITEM follows scalar_lltype(u64), got {:?}",
+        LowLevelType::Signed,
+        "TypedItemsBlock [i64; 0] ITEM follows scalar_lltype(i64), got {:?}",
         arr.OF
     );
     match &args[1] {
