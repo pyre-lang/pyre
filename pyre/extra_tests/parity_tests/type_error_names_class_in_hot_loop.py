@@ -1,3 +1,4 @@
+# pyre-check: pypy-diverges[AssertionError]: `DescrOperation.iter` raises the fixed text "iter() returned non-iterator"; pins 3.15's message, which names the class.
 # CPython-suite gap: `test_iter` and `test_descr` raise these TypeErrors a few
 # times each, so no compiled loop builds their message.
 # parity-tests reason: a TypeError raised in a compiled loop names the class of
