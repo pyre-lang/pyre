@@ -10034,6 +10034,8 @@ unsafe fn w_list_setslice_inner(
                             return Err("MemoryError");
                         }
                         let (block, len) = fresh.into_raw_parts();
+                        // `from_vec` can collect.
+                        let obj = crate::gc_roots::shadow_stack_get(root_base);
                         W_ListObject::install_bytes_items(obj, block, len);
                         return Ok(());
                     }
@@ -10080,6 +10082,8 @@ unsafe fn w_list_setslice_inner(
                             return Err("MemoryError");
                         }
                         let (block, len) = fresh.into_raw_parts();
+                        // `from_vec` can collect.
+                        let obj = crate::gc_roots::shadow_stack_get(root_base);
                         W_ListObject::install_ascii_items(obj, block, len);
                         return Ok(());
                     }
