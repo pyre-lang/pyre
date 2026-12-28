@@ -3315,22 +3315,12 @@ impl majit_ir::Descr for ResumeGuardCopiedExcDescr {
     fn set_prev_descr(&self, prev: DescrRef) {
         self.inner.set_prev(prev);
     }
+    /// `compile.py` `class ResumeGuardCopiedExcDescr(ResumeGuardCopiedDescr): pass`
+    /// — no `clone()` override, so inheriting `ResumeGuardCopiedDescr.clone()`
+    /// produces a plain `ResumeGuardCopiedDescr(self.prev)`. The `Exc` subtype
+    /// tag is intentionally dropped.
     fn clone_descr(&self) -> Option<DescrRef> {
-        Some(Arc::new(ResumeGuardCopiedExcDescr {
-            inner: ResumeGuardCopiedDescr {
-                fail_index: alloc_fail_index(),
-                prev: UnsafeCell::new(self.inner.prev().clone()),
-                vector_info: UnsafeCell::new(None),
-                adr_jump_offset: AtomicUsize::new(0),
-                rd_locs: UnsafeCell::new(majit_ir::RdLocs::new()),
-                status: AtomicU64::new(0),
-                rd_loop_token: RdLoopToken::default(),
-                bridge_declined_terminally: AtomicBool::new(false),
-                back_edge_poll: std::sync::atomic::AtomicBool::new(false),
-                bridge: std::sync::OnceLock::new(),
-                external_jump_target: std::sync::OnceLock::new(),
-            },
-        }))
+        self.inner.clone_descr()
     }
 }
 
@@ -4817,6 +4807,18 @@ mod fail_descr_tests {
             Arc::as_ptr(&copied_exc.prev_descr().unwrap()),
             exc_donor_ptr
         );
+        // `compile.py` `ResumeGuardCopiedExcDescr` has no `clone()` override
+        // and inherits `ResumeGuardCopiedDescr.clone()`, so cloning drops the
+        // `Exc` subtype tag while keeping `prev` identity and a fresh index.
+        let copied_exc_clone = copied_exc.clone_descr().unwrap();
+        assert!(copied_exc_clone.is_resume_guard_copied());
+        assert!(!copied_exc_clone.is_guard_exc());
+        assert!(!copied_exc_clone.is_guard_forced());
+        assert_eq!(
+            Arc::as_ptr(&copied_exc_clone.prev_descr().unwrap()),
+            exc_donor_ptr
+        );
+        assert_ne!(copied_exc_clone.index(), copied_exc.index());
 
         // set_fail_arg_types must NOT mutate the donor through a copied
         // descr — `_copy_resume_data_from` never calls
