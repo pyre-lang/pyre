@@ -193,11 +193,17 @@ pub fn w_instance_new(w_type: PyObjectRef) -> PyObjectRef {
     // `is_in_nursery` filter in the walker (`majit-gc/src/collector.rs`)
     // keeps the built-in static `PyType` case (e.g. `INT_TYPE`) untouched.
     let _roots = crate::gc_roots::push_roots();
-    let w_type = crate::gc_roots::pin_root(w_type);
-    let obj = alloc_instance_object(w_type);
-    // objspace.py `allocate_instance`: types with `hasuserdel` register the
-    // fresh instance on `space.finalizer_queue` immediately after allocation.
-    crate::gc_hook::maybe_register_finalizer(obj);
+    let type_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_type);
+    let obj = alloc_instance_object(crate::gc_roots::shadow_stack_get(type_slot));
+    let w_type = crate::gc_roots::shadow_stack_get(type_slot);
+    // `objspace.py allocate_instance`: `if w_subtype.hasuserdel:
+    // self.finalizer_queue.register_finalizer(instance)`.
+    if unsafe {
+        crate::typeobject::is_type(w_type) && crate::typeobject::w_type_get_hasuserdel(w_type)
+    } {
+        crate::gc_hook::maybe_register_finalizer(obj);
+    }
     obj
 }
 

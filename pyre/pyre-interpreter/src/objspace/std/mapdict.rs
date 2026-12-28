@@ -4267,7 +4267,9 @@ impl MapdictObject for pyre_object::W_ObjectObject {
     fn _set_mapdict_map(&mut self, map: MapRef) {
         // mapdict.py `MapdictStorageMixin._set_mapdict_map`. The host
         // write barrier records the container; it does not collect.
-        instance_write_barrier(self as *const Self as PyObjectRef);
+        pyre_object::gc_hook::gc_store_write_barrier(
+            self as *const Self as pyre_object::gc_hook::GCREF,
+        );
         self.map = map;
     }
     fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef {
@@ -4538,7 +4540,6 @@ impl MapdictObject for MapdictCarrier {
     }
 
     fn _set_mapdict_map(&mut self, map: MapRef) {
-        instance_write_barrier(self.obj);
         unsafe {
             pyre_object::mapdict::mapdict_typed_store_map(self.obj, map);
         }

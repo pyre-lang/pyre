@@ -205,7 +205,7 @@ impl Layout {
 ///
 /// `typeobject.py W_TypeObject._immutable_fields_` `?` entries ported
 /// here: `_version_tag?` → pyre `version_tag?`, `name?` → pyre `w_name?`,
-/// `mro_w?[*]` → pyre `mro_w?[*]`.
+/// `mro_w?[*]` → pyre `mro_w?[*]`, `layout?` → pyre `layout?`.
 /// `quasiimmut.py get_mutate_field_name` prepends `mutate_` to the pyre
 /// field name, so the hidden fields are `mutate_version_tag` /
 /// `mutate_w_name` / `mutate_mro_w` (upstream would spell
@@ -225,7 +225,12 @@ impl Layout {
     "flag_method_descriptor",
     "flag_abstract?",
     "compares_by_identity_status?",
-    "hasdict"
+    "hasdict",
+    "flag_sequence_bug_compat",
+    "weakrefable",
+    "terminator",
+    "layout?",
+    "hasuserdel?"
 )]
 pub struct W_TypeObject {
     pub ob_header: PyObject,
@@ -312,10 +317,19 @@ pub struct W_TypeObject {
     pub hasdict: bool,
     /// typeobject.py:181 `weakrefable` — True when instances support weakrefs.
     pub weakrefable: bool,
-    /// typeobject.py:210 `hasuserdel` — True when instances have a user
-    /// `__del__` (computed at type creation, typeobject.py:1406/1475, and
-    /// kept fresh by `mutated`).
-    pub hasuserdel: bool,
+    /// typeobject.py `hasuserdel` — True when instances have a user
+    /// `__del__`, computed at type creation.
+    ///
+    /// [3.15-spec] `mutated()` also sets it when `__del__` is assigned to an
+    /// existing class. Measured on v3.15.0 free-threading with
+    /// `del_added_after_loop_compiled.py`: every later instance is finalized
+    /// (`slot_tp_finalize` looks `__del__` up on the type at each call).
+    /// `typeobject.py setdictvalue` warns that it "will not be called".
+    /// `_immutable_fields_` lists `hasuserdel` without `?`, which would leave a
+    /// compiled loop on the old value; by owner's ruling the field is
+    /// quasi-immutable here, so the trace still folds it and the store
+    /// invalidates the loop.
+    pub hasuserdel: std::sync::atomic::AtomicBool,
     /// typeobject.py:167 `flag_sequence_bug_compat` — set on the builtin
     /// sequence TypeDefs (list/tuple/bytes/bytearray/str). Subclasses do
     /// not inherit it; `TypeCache.build` copies the TypeDef bit and heap
@@ -488,6 +502,23 @@ pub struct W_TypeObject {
     /// no GC pointers, reclaimed by `type_object_destructor`.
     pub mutate_flag_abstract: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmut>,
     pub mutate_flag_abstract_lock: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmutLock>,
+    /// Hidden `mutate_layout` field `rclass.py
+    /// InstanceRepr._setup_repr` synthesizes as `mutate_<name>` for
+    /// `"layout?"`.  Written by type construction.
+    ///
+    /// Same ownership as [`mutate_version_tag`]: an `AtomicPtr` plus a lock,
+    /// no GC pointers, reclaimed by `type_object_destructor`.
+    pub mutate_layout: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmut>,
+    pub mutate_layout_lock: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmutLock>,
+    /// Hidden `mutate_hasuserdel` field `rclass.py
+    /// InstanceRepr._setup_repr` synthesizes as `mutate_<name>` for
+    /// `"hasuserdel?"`.  Written by type construction and by `mutated()`
+    /// when `__del__` is assigned.
+    ///
+    /// Same ownership as [`mutate_version_tag`]: an `AtomicPtr` plus a lock,
+    /// no GC pointers, reclaimed by `type_object_destructor`.
+    pub mutate_hasuserdel: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmut>,
+    pub mutate_hasuserdel_lock: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmutLock>,
     /// Hidden `mutate_compares_by_identity_status` field `rclass.py
     /// InstanceRepr._setup_repr` synthesizes as `mutate_<name>` for
     /// `"compares_by_identity_status?"`.  Written by the `compares_by_identity`
@@ -541,6 +572,8 @@ crate::quasi_immut_words!(
     mutate_flag_abstract,
     mutate_flag_abstract_lock
 );
+crate::quasi_immut_words!(W_TypeObject, mutate_layout, mutate_layout_lock);
+crate::quasi_immut_words!(W_TypeObject, mutate_hasuserdel, mutate_hasuserdel_lock);
 crate::quasi_immut_words!(
     W_TypeObject,
     mutate_compares_by_identity_status,
@@ -587,6 +620,19 @@ impl W_TypeObject {
         crate::quasiimmut::QuasiImmutField::new(
             &self.mutate_flag_abstract,
             &self.mutate_flag_abstract_lock,
+        )
+    }
+
+    #[inline]
+    pub fn mutate_layout(&self) -> crate::quasiimmut::QuasiImmutField<'_> {
+        crate::quasiimmut::QuasiImmutField::new(&self.mutate_layout, &self.mutate_layout_lock)
+    }
+
+    #[inline]
+    pub fn mutate_hasuserdel(&self) -> crate::quasiimmut::QuasiImmutField<'_> {
+        crate::quasiimmut::QuasiImmutField::new(
+            &self.mutate_hasuserdel,
+            &self.mutate_hasuserdel_lock,
         )
     }
 
@@ -752,7 +798,7 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         layout: std::ptr::null(),
         hasdict: false,
         weakrefable: false,
-        hasuserdel: false,
+        hasuserdel: std::sync::atomic::AtomicBool::new(false),
         flag_sequence_bug_compat: false,
         flag_patma_collection: std::sync::atomic::AtomicU8::new(b'X'),
         flag_map_or_seq: b'?',
@@ -792,6 +838,10 @@ pub fn w_type_new(name: &str, bases: PyObjectRef, dict_ptr: crate::gc_hook::GCRE
         mutate_flag_patma_collection_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         mutate_flag_abstract: crate::quasiimmut::NULL_MUTATE_WORD,
         mutate_flag_abstract_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+        mutate_layout: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_layout_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+        mutate_hasuserdel: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_hasuserdel_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         mutate_compares_by_identity_status: crate::quasiimmut::NULL_MUTATE_WORD,
         mutate_compares_by_identity_status_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         flag_have_gc: true,
@@ -901,7 +951,7 @@ pub fn w_type_alloc_builtin() -> PyObjectRef {
         layout: std::ptr::null(),
         hasdict: false,
         weakrefable: false,
-        hasuserdel: false,
+        hasuserdel: std::sync::atomic::AtomicBool::new(false),
         flag_sequence_bug_compat: false,
         // typeobject.py default "X"; built-ins with a static collection flag are stamped at typedef
         // registration.
@@ -942,6 +992,10 @@ pub fn w_type_alloc_builtin() -> PyObjectRef {
         mutate_flag_patma_collection_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         mutate_flag_abstract: crate::quasiimmut::NULL_MUTATE_WORD,
         mutate_flag_abstract_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+        mutate_layout: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_layout_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
+        mutate_hasuserdel: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_hasuserdel_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         mutate_compares_by_identity_status: crate::quasiimmut::NULL_MUTATE_WORD,
         mutate_compares_by_identity_status_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
         flag_have_gc: true,
@@ -1237,11 +1291,13 @@ pub unsafe fn w_type_set_abstract(w_type: PyObjectRef, abstract_: bool) {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_type_set_layout(obj: PyObjectRef, layout: *const Layout) {
-    let w_self = &mut *(obj as *mut W_TypeObject);
-    w_self.layout = layout;
+    let t = obj as *mut W_TypeObject;
+    crate::quasi_immut_store!((*t).mutate_layout() =>
+        (*t).layout = layout;
+    );
     // typeobject.py W_TypeObject.__init__: read the selected layout's
     // typedef, not the declaration that an overridetypedef replaced.
-    w_self.flag_method_descriptor = !layout.is_null() && (*(*layout).typedef).method_descriptor;
+    (*t).flag_method_descriptor = !layout.is_null() && (*(*layout).typedef).method_descriptor;
 }
 
 /// Get the Layout pointer from a type object.
@@ -1606,13 +1662,22 @@ pub unsafe fn w_type_set_weakrefable(obj: PyObjectRef, v: bool) {
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_type_get_hasuserdel(obj: PyObjectRef) -> bool {
-    (*(obj as *const W_TypeObject)).hasuserdel
+    (*(obj as *const W_TypeObject))
+        .hasuserdel
+        .load(std::sync::atomic::Ordering::Acquire)
 }
+/// Loops that read the old flag are invalidated first (`rclass.py hook_setfield`).
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_type_set_hasuserdel(obj: PyObjectRef, v: bool) {
-    (*(obj as *mut W_TypeObject)).hasuserdel = v;
+    let t = obj as *const W_TypeObject;
+    if (*t).hasuserdel.load(std::sync::atomic::Ordering::Acquire) == v {
+        return;
+    }
+    crate::quasi_immut_store!((*t).mutate_hasuserdel() =>
+        (*t).hasuserdel.store(v, std::sync::atomic::Ordering::Release);
+    );
 }
 
 // ── Other accessors ──────────────────────────────────────────────────

@@ -12790,11 +12790,13 @@ unsafe fn mutated_with(w_type: PyObjectRef, key: &str, key_absent: bool) {
             pyre_object::typeobject::new_version_tag(),
         );
     }
-    // typeobject.py:1475 computes `hasuserdel` only at creation; pyre's
-    // allocation path reads the flag (objspace.py:486), so a post-creation
-    // `__del__` assignment must set it too. Sticky like upstream — a later
-    // deletion leaves it set; registration on a type without `__del__` is
-    // a harmless no-op in _call_finalizer.
+    // [3.15-spec] `typeobject.py` computes `hasuserdel` only at creation and
+    // warns that a later `__del__` "will not be called"; v3.15.0 free-threading
+    // calls it (measured with `del_added_after_loop_compiled.py`), so the
+    // assignment sets the flag that `objspace.py allocate_instance` reads.
+    // The store invalidates loops that folded the old value (`hasuserdel?`).
+    // Sticky like upstream — a later deletion leaves it set; registration on a
+    // type without `__del__` is a harmless no-op in _call_finalizer.
     if !key_absent && key == "__del__" {
         pyre_object::w_type_set_hasuserdel(w_type, true);
     }

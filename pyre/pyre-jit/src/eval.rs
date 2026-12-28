@@ -684,6 +684,8 @@ unsafe fn type_object_destructor(obj_addr: usize) {
     unsafe { (*t).mutate_flag_patma_collection().reclaim() };
     // `flag_abstract?` and `compares_by_identity_status?` are the same shape.
     unsafe { (*t).mutate_flag_abstract().reclaim() };
+    unsafe { (*t).mutate_layout().reclaim() };
+    unsafe { (*t).mutate_hasuserdel().reclaim() };
     unsafe { (*t).mutate_compares_by_identity_status().reclaim() };
     unsafe { (*t).mutate_mro_w().reclaim() };
 }
