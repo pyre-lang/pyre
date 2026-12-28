@@ -3149,31 +3149,20 @@ fn expand_pyre_class(
                         // `super(w_type, w_type)` built for `__init_subclass__`
                         // dies with its class instead of pinning it to the
                         // next major from the remembered set.
-                        let obj = Self::allocate(payload);
-                        if obj.is_null() {
-                            return obj;
-                        }
-                        // objspace.py `allocate_instance`: hasuserdel types
-                        // enqueue the fresh instance after the malloc.
-                        ::pyre_object::gc_hook::maybe_register_finalizer(obj);
-                        return obj;
+                        return Self::allocate(payload);
                     }
                     let _roots = ::pyre_object::gc_roots::push_roots();
                     #pin_refs_stmt
                     let __base = ::pyre_object::gc_roots::pin_roots(&__refs);
-                    let type_id = match <#user_struct_name as ::pyre_object::lltype::GcType>::type_id() {
-                        ::pyre_object::lltype::TypeIdCell::UNASSIGNED => 0,
-                        id => id,
-                    };
                     // `gct_fv_gc_malloc` / `ShadowStackFrameworkGCTransformer.push_roots`:
                     // every live GCREF is on the root stack before malloc, then
                     // the block is a live local. `instantiate_user_layout` does
                     // not allocate; map / header_class join that run here.
-                    // `try_gc_alloc_young_nonmoving_no_collect_raw` never collects
-                    // and `gc_alloc_failed_pending` does not allocate, so the
-                    // reloads after `normalize_roots` stay valid through both
-                    // arms. Build `user` once and `ptr::write` it immediately
-                    // when `raw` is live.
+                    // `malloc_typed_young_nonmoving` does not collect, so the
+                    // reloads after `normalize_roots` stay valid until `user`
+                    // is stored. It takes the whole STRUCT, as `Self::allocate`
+                    // does: `rewrite_op_malloc` needs the STRUCT to record
+                    // `new_with_vtable`, which is what writes `ob_type`.
                     let w_subtype = ::pyre_object::gc_roots::shadow_stack_get(__base);
                     let (map, header_class) = unsafe {
                         ::pyre_object::objectobject::instantiate_user_layout(
@@ -3207,25 +3196,23 @@ fn expand_pyre_class(
                         map,
                         storage: ::std::ptr::null_mut(),
                     };
-                    let raw = ::pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-                        type_id,
-                        ::std::mem::size_of::<#user_struct_name>(),
-                    );
-                    let obj = if raw.is_null() {
-                        if ::pyre_object::gc_hook::gc_alloc_failed_pending() {
-                            return ::pyre_object::PY_NULL;
+                    let obj = ::pyre_object::lltype::malloc_typed_young_nonmoving(user)
+                        as ::pyre_object::PyObjectRef;
+                    // One exit: `new_with_vtable` never answers null, so an
+                    // early return would leave a second drop of `_roots` in a
+                    // block the translated graph cannot reach.
+                    if !obj.is_null() {
+                        #instance_int_array_obj_reload_stmt
+                        // `if w_subtype.hasuserdel:
+                        // self.finalizer_queue.register_finalizer(instance)`.
+                        let w_subtype = ::pyre_object::gc_roots::shadow_stack_get(__base);
+                        if unsafe {
+                            ::pyre_object::typeobject::is_type(w_subtype)
+                                && ::pyre_object::typeobject::w_type_get_hasuserdel(w_subtype)
+                        } {
+                            ::pyre_object::gc_hook::maybe_register_finalizer(obj);
                         }
-                        ::pyre_object::lltype::malloc_typed(user)
-                            as ::pyre_object::PyObjectRef
-                    } else {
-                        unsafe {
-                            ::std::ptr::write(raw as *mut #user_struct_name, user);
-                            ::pyre_object::gc_hook::try_gc_write_barrier_managed(raw);
-                            raw as ::pyre_object::PyObjectRef
-                        }
-                    };
-                    #instance_int_array_obj_reload_stmt
-                    ::pyre_object::gc_hook::maybe_register_finalizer(obj);
+                    }
                     obj
                 }
             },
