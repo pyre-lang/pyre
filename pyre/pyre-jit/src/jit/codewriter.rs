@@ -24544,7 +24544,7 @@ mod tests {
             inline_callee_names(except),
             [
                 "pyerror_from_rpyexc_value_cell",
-                "record_context_on_exception",
+                "operation_error_record_context",
                 "handle_operation_error_attach_tb__AccessDirect_None",
             ]
         );

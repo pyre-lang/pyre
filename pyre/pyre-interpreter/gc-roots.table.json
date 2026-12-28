@@ -3,6 +3,36 @@
   "subject": "pyre_interpreter",
   "rows": [
     {
+      "file": "pyre/pyre-interpreter/src/argument.rs",
+      "func": "pyre_interpreter::argument::prepend_to_list",
+      "func_key": "pyre_interpreter::argument::prepend_to_list",
+      "fn_ident": "prepend_to_list",
+      "impl_self": null,
+      "segment": "alloc_object_array_young_nonmoving_clear",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_firstarg"
+      ],
+      "line": 843,
+      "col": 9
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/argument.rs",
+      "func": "pyre_interpreter::argument::arguments_from_values",
+      "func_key": "pyre_interpreter::argument::arguments_from_values",
+      "fn_ident": "arguments_from_values",
+      "impl_self": null,
+      "segment": "copy_args_list",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_function"
+      ],
+      "line": 866,
+      "col": 23
+    },
+    {
       "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
       "func": "pyre_interpreter::baseobjspace::take_pending_mapping_key_error",
       "func_key": "pyre_interpreter::baseobjspace::take_pending_mapping_key_error",
@@ -2039,6 +2069,36 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
+      "func": "pyre_interpreter::baseobjspace::call_args",
+      "func_key": "pyre_interpreter::baseobjspace::call_args",
+      "fn_ident": "call_args",
+      "impl_self": null,
+      "segment": "prepend",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "func"
+      ],
+      "line": 18095,
+      "col": 25
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
+      "func": "pyre_interpreter::baseobjspace::call_args",
+      "func_key": "pyre_interpreter::baseobjspace::call_args",
+      "fn_ident": "call_args",
+      "impl_self": null,
+      "segment": "lookup",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "callable"
+      ],
+      "line": 18107,
+      "col": 28
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/baseobjspace.rs",
       "func": "pyre_interpreter::baseobjspace::index_fast_path",
       "func_key": "pyre_interpreter::baseobjspace::index_fast_path",
       "fn_ident": "index_fast_path",
@@ -2824,6 +2884,21 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
+      "func": "pyre_interpreter::builtins::__majit_wrap_base_exception_descr_init",
+      "func_key": "pyre_interpreter::builtins::__majit_wrap_base_exception_descr_init",
+      "fn_ident": "__majit_wrap_base_exception_descr_init",
+      "impl_self": null,
+      "segment": "copy_args_list",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_self"
+      ],
+      "line": 8530,
+      "col": 19
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::os_error_type_use_init",
       "func_key": "pyre_interpreter::builtins::os_error_type_use_init",
       "fn_ident": "os_error_type_use_init",
@@ -3353,6 +3428,21 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/call.rs",
+      "func": "pyre_interpreter::call::call_obj_args_arguments",
+      "func_key": "pyre_interpreter::call::call_obj_args_arguments",
+      "fn_ident": "call_obj_args_arguments",
+      "impl_self": null,
+      "segment": "prepend",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "func"
+      ],
+      "line": 2951,
+      "col": 21
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/call.rs",
       "func": "pyre_interpreter::call::function_defaults_vec",
       "func_key": "pyre_interpreter::call::function_defaults_vec",
       "fn_ident": "function_defaults_vec",
@@ -3399,6 +3489,51 @@
     },
     {
       "file": "pyre/pyre-interpreter/src/call.rs",
+      "func": "pyre_interpreter::call::type_call_instantiate",
+      "func_key": "pyre_interpreter::call::type_call_instantiate",
+      "fn_ident": "type_call_instantiate",
+      "impl_self": null,
+      "segment": "positional_only",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_type"
+      ],
+      "line": 5555,
+      "col": 16
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/call.rs",
+      "func": "pyre_interpreter::call::type_call_instantiate_with_kwargs",
+      "func_key": "pyre_interpreter::call::type_call_instantiate_with_kwargs",
+      "fn_ident": "type_call_instantiate_with_kwargs",
+      "impl_self": null,
+      "segment": "with_kw",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_type"
+      ],
+      "line": 5570,
+      "col": 16
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/call.rs",
+      "func": "pyre_interpreter::call::__majit_wrap_type_descr_call",
+      "func_key": "pyre_interpreter::call::__majit_wrap_type_descr_call",
+      "fn_ident": "__majit_wrap_type_descr_call",
+      "impl_self": null,
+      "segment": "positional_only",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_type"
+      ],
+      "line": 5848,
+      "col": 21
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/call.rs",
       "func": "pyre_interpreter::call::copy_flags_from_bases",
       "func_key": "pyre_interpreter::call::copy_flags_from_bases",
       "fn_ident": "copy_flags_from_bases",
@@ -3412,6 +3547,21 @@
       ],
       "line": 7478,
       "col": 32
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/call.rs",
+      "func": "pyre_interpreter::call::type_descr_call_with_mode",
+      "func_key": "pyre_interpreter::call::type_descr_call_with_mode",
+      "fn_ident": "type_descr_call_with_mode",
+      "impl_self": null,
+      "segment": "positional_only",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_type"
+      ],
+      "line": 7816,
+      "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/call.rs",
@@ -3631,6 +3781,21 @@
       ],
       "line": 268,
       "col": 41
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/error.rs",
+      "func": "pyre_interpreter::error::call_with_tuple",
+      "func_key": "pyre_interpreter::error::call_with_tuple",
+      "fn_ident": "call_with_tuple",
+      "impl_self": null,
+      "segment": "positional_only",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "w_type"
+      ],
+      "line": 351,
+      "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/error.rs",
@@ -4049,6 +4214,22 @@
       ],
       "line": 3997,
       "col": 4
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/gateway.rs",
+      "func": "pyre_interpreter::gateway::builtin_code_passthrough1_funcrun_obj",
+      "func_key": "pyre_interpreter::gateway::builtin_code_passthrough1_funcrun_obj",
+      "fn_ident": "builtin_code_passthrough1_funcrun_obj",
+      "impl_self": null,
+      "segment": "builtin_code_check_receiver",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "code",
+        "w_obj"
+      ],
+      "line": 2498,
+      "col": 14
     },
     {
       "file": "pyre/pyre-interpreter/src/importing.rs",
@@ -5753,6 +5934,21 @@
       "col": 12
     },
     {
+      "file": "pyre/pyre-interpreter/src/module/operator/mod.rs",
+      "func": "pyre_interpreter::module::operator::op_call_args",
+      "func_key": "pyre_interpreter::module::operator::op_call_args",
+      "fn_ident": "op_call_args",
+      "impl_self": null,
+      "segment": "with_kw",
+      "ordinal": 0,
+      "segment_calls": 1,
+      "live": [
+        "callable"
+      ],
+      "line": 198,
+      "col": 21
+    },
+    {
       "file": "pyre/pyre-interpreter/src/module/posix/interp_posix.rs",
       "func": "pyre_interpreter::module::posix::interp_posix::urandom",
       "func_key": "pyre_interpreter::module::posix::interp_posix::urandom",
@@ -6039,6 +6235,36 @@
       ],
       "line": 245,
       "col": 30
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/pypyjit/interp_jit.rs",
+      "func": "pyre_interpreter::module::pypyjit::interp_jit::residual_call_args",
+      "func_key": "pyre_interpreter::module::pypyjit::interp_jit::residual_call_args",
+      "fn_ident": "residual_call_args",
+      "impl_self": null,
+      "segment": "full",
+      "ordinal": 0,
+      "segment_calls": 2,
+      "live": [
+        "callable"
+      ],
+      "line": 180,
+      "col": 20
+    },
+    {
+      "file": "pyre/pyre-interpreter/src/module/pypyjit/interp_jit.rs",
+      "func": "pyre_interpreter::module::pypyjit::interp_jit::residual_call_args",
+      "func_key": "pyre_interpreter::module::pypyjit::interp_jit::residual_call_args",
+      "fn_ident": "residual_call_args",
+      "impl_self": null,
+      "segment": "full",
+      "ordinal": 1,
+      "segment_calls": 2,
+      "live": [
+        "w_callable"
+      ],
+      "line": 211,
+      "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/module/signal/interp_signal.rs",

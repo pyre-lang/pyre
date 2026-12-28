@@ -1,11 +1,11 @@
 # pyre-check: max-pypy-ratio=1.0
 # pyre-check: skip-cpython
-# pyre-check: trace-shape=main:absent=CallMayForceN,absent=CallMayForceR
+# pyre-check: trace-shape=main:present=CallMayForceN,absent=CallMayForceR
 # Integer list setslice (per-strategy ops).  Exercises W_ListObject slice
 # assignment: lst[a:b] = [...] stays in Integer strategy when the new items are
-# plain ints, rather than falling back to Object.  guard_class on
-# IntegerListStrategy and a new_array(3, ArrayS 8) are what the census reads
-# back as `setslice` and `newlist`.
+# plain ints, rather than falling back to Object.  The trace guards the
+# strategy, compares the bounds with the length, builds the source list and
+# calls `strategy.setslice` (call_may_force_n).
 
 N = 46999728
 

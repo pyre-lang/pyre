@@ -485,7 +485,9 @@ pub fn as_pyobj(w_obj: PyObjectRef) -> *mut CPyObject {
 }
 
 /// pyobject.py `as_pyobj` lookup half: `_cpyext_as_pyobj` / `_cpy_ref`,
-/// never `create_ref`.
+/// never `create_ref`. `as_pyobj` is `@jit.dont_look_inside`, so no jitcode
+/// holds `gc_rawrefcount_from_obj`.
+#[majit_macros::dont_look_inside]
 pub(super) fn as_pyobj_existing(w_obj: PyObjectRef) -> *mut CPyObject {
     if w_obj.is_null() {
         return std::ptr::null_mut();
@@ -758,8 +760,12 @@ pub unsafe fn decref(raw: *mut CPyObject) {
 /// `cpyext/src/object.c:72-79 _Py_Dealloc` — mark the mirror deallocating, run
 /// its type's `tp_dealloc`, then release what this layer owns for it.
 ///
+/// Upstream reaches it through `state.C._Py_Dealloc`, an external C function
+/// the JIT residual-calls.
+///
 /// # Safety
 /// `raw` must be a live mirror whose count has fallen to zero.
+#[majit_macros::dont_look_inside]
 unsafe fn dealloc(raw: *mut CPyObject) {
     let address = raw as usize;
     debug_assert_eq!(unsafe { (*raw).ob_refcnt }, 0, "dealloc below zero");
@@ -1367,4 +1373,12 @@ pub(super) fn ensure_linked() {
     std::hint::black_box(_Py_DecRef as *const ());
     std::hint::black_box(_PyPyre_RefCount as *const ());
     std::hint::black_box(_Py_SetRefcnt as *const ());
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext__pyobject.rs"
+    ));
 }

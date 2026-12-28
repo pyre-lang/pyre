@@ -1150,6 +1150,36 @@ def run_fnaddr_publication(engine) -> int:
             (dest.parent / "current").is_file()
             and (dest.parent / "current").read_text(encoding="utf-8").strip() == key,
         )
+        expect(
+            "fnaddr bootstrap uses cargo check --release --lib",
+            engine.fnaddr_bootstrap_cargo_command()
+            == [
+                "cargo",
+                "check",
+                "--release",
+                "-p",
+                "pyre-jit-trace",
+                "--lib",
+                "--features",
+                "prepass-module",
+            ],
+        )
+        repo_root = ROOT.parent
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "extract-llbc.py"), "--translator-fingerprint"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        cli_fp = proc.stdout.strip()
+        expect(
+            "--translator-fingerprint matches translator_fingerprint(repo_root)",
+            proc.returncode == 0
+            and len(cli_fp) == 64
+            and all(c in "0123456789abcdef" for c in cli_fp)
+            and cli_fp == engine.translator_fingerprint(repo_root),
+        )
     finally:
         for key_name, value in saved.items():
             if value is None:

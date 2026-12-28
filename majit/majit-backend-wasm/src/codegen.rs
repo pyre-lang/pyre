@@ -956,6 +956,117 @@ enum GcmapCtrl {
     If(i64),
 }
 
+/// The Refs whose current value is in the frame only: a collecting call has
+/// run since their wasm local was written, and nothing has read them since.
+///
+/// `regalloc.py` `before_call` leaves a value that is live across a call in
+/// its frame location. `make_sure_var_in_reg` loads it back at the first
+/// operation that reads it, and `locs_for_fail` names the frame location in
+/// a guard that does not. Here an operation loads its own arguments back
+/// ([`FrameRefs::load_args`]), and every other read of such a local, on an
+/// exit edge or in an arm, is a load from the home ([`PeepSink::local_get`]).
+#[derive(Default)]
+struct FrameRefs {
+    /// Per wasm local, the frame offset of the home to read instead.
+    homes: Vec<Option<u64>>,
+    /// Per wasm local, whether a site has to reload it at once
+    /// ([`FrameRefs::reloaded_at_site`]).
+    reload_at_site: Vec<bool>,
+    /// Block depth at which the current operation is emitted, when its
+    /// collecting call runs on every path through it. A reload below that
+    /// depth is on one arm, and the local is current on the other.
+    site_depth: Option<usize>,
+}
+
+impl FrameRefs {
+    /// The locals a site cannot leave behind:
+    /// - one that several value ids map to (SAME_AS, JUMP to LABEL
+    ///   coalescing), as the other id reads or writes it under its own home;
+    /// - a value live into a LABEL that does not take it as an argument: the
+    ///   back edge does not rebind it, so the local itself carries it;
+    /// - a value that an inlined region reads without having it as an input.
+    fn reloaded_at_site(
+        value_types: &ValueLocals,
+        ops: &[Op],
+        regions: &[InlinedRegionSpan],
+        liveness: &HomeLiveness,
+    ) -> Vec<bool> {
+        let end = value_types.end_local() as usize;
+        let mut mapped = vec![false; end];
+        let mut reload = vec![false; end];
+        for &local in value_types.by_id.iter().flatten() {
+            let local = local as usize;
+            reload[local] |= std::mem::replace(&mut mapped[local], true);
+        }
+        let mut region: Option<&InlinedRegionSpan> = None;
+        for (at, op) in ops.iter().enumerate() {
+            region = regions.iter().find(|r| r.ops_start == at).or(region);
+            if op.opcode == OpCode::Label {
+                let args = op.getarglist();
+                for (raw, local) in value_types.by_id.iter().enumerate() {
+                    let Some(local) = *local else { continue };
+                    let raw = raw as u32;
+                    if liveness.def_pos(raw) < at as i32
+                        && liveness.last_use(raw) > at as i32
+                        && !args
+                            .iter()
+                            .any(|arg| value_box_raw(arg.to_opref()) == Some(raw))
+                    {
+                        reload[local as usize] = true;
+                    }
+                }
+            }
+            let Some(region) = region else { continue };
+            let args = op.getarglist();
+            let failargs = op.getfailargs();
+            for arg in args.iter().chain(failargs.iter().flat_map(|fa| fa.iter())) {
+                if let Some(raw) = value_box_raw(arg.to_opref())
+                    && liveness.def_pos(raw) < region.ops_start as i32 - 1
+                    && !region.inputarg_ids.contains(&raw)
+                    && let Some(local) = value_types.mapped_local(raw)
+                {
+                    reload[local as usize] = true;
+                }
+            }
+        }
+        reload
+    }
+
+    /// Load the arguments of the next operation back into their locals. The
+    /// position is unconditional, so they are current from here on.
+    fn load_args(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) {
+        for arg in op.getarglist().iter() {
+            let Some(local) =
+                value_box_raw(arg.to_opref()).and_then(|raw| value_types.mapped_local(raw))
+            else {
+                continue;
+            };
+            if sink.frame_refs.in_frame(local) {
+                sink.local_get(local);
+                sink.local_set(local);
+                sink.frame_refs.homes[local as usize] = None;
+            }
+        }
+    }
+
+    fn in_frame(&self, local: u32) -> bool {
+        matches!(self.homes.get(local as usize), Some(Some(_)))
+    }
+
+    /// Leave `local` behind at the current site; `false` when the site has
+    /// to reload it.
+    fn leave_in_frame(&mut self, local: u32, home_ofs: u64, depth: usize) -> bool {
+        if self.site_depth != Some(depth) || self.reload_at_site[local as usize] {
+            return false;
+        }
+        if self.homes.len() <= local as usize {
+            self.homes.resize(local as usize + 1, None);
+        }
+        self.homes[local as usize] = Some(home_ofs);
+        true
+    }
+}
+
 struct PeepSink<'sink, 'buf> {
     sink: &'sink mut InstructionSink<'buf>,
     pending: Vec<PendingInstruction>,
@@ -971,6 +1082,9 @@ struct PeepSink<'sink, 'buf> {
     /// reads it; `None` when the module has no collector barrier or no
     /// collecting site.
     frame_wb: Option<FrameWriteBarrier>,
+    /// [`ModuleBuildInputs::wide_arithmetic`].
+    wide_arithmetic: bool,
+    frame_refs: FrameRefs,
 }
 
 /// The jitframe barrier operands: `wasm_jit_write_barrier`, its
@@ -1040,6 +1154,8 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
             gcmap_known: i64::MIN,
             gcmap_ctrl: Vec::new(),
             frame_wb: None,
+            wide_arithmetic: false,
+            frame_refs: FrameRefs::default(),
         }
     }
 
@@ -1089,6 +1205,9 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
     }
 
     fn local_get(&mut self, local: u32) -> &mut Self {
+        if let Some(&Some(home_ofs)) = self.frame_refs.homes.get(local as usize) {
+            return self.local_get(0).i64_load(mem64(home_ofs));
+        }
         if matches!(self.pending.last(), Some(PendingInstruction::LocalSet(previous)) if *previous == local)
         {
             self.pending.pop();
@@ -1449,6 +1568,7 @@ impl<'sink, 'buf> PeepSink<'sink, 'buf> {
         i64_eq,
         i64_eqz,
         i64_extend32_s,
+        i64_mul_wide_u,
         i64_ge_s,
         i64_ge_u,
         i64_gt_s,
@@ -2875,18 +2995,30 @@ fn nursery_headerless_overflow_only(op: &Op, nursery: bool) -> bool {
 /// inlined-region start ends the scope (the region move writes locals
 /// only). A conditional site may skip a home already clean from an
 /// earlier unconditional site and never makes a home clean.
+///
+/// The second list is per exit, in `fail_index` order: the homed fail args
+/// whose home is not clean when the guard fails. `regalloc.py`
+/// `locs_for_fail` names a spilled value by its frame location, so a
+/// failing guard writes only the others.
 fn build_site_store_homes(
     ops: &[Op],
     site_homes: &[Vec<(u32, u32)>],
     regions: &[InlinedRegionSpan],
+    ref_homes: &RefHomes,
     value_types: &ValueLocals,
     nursery: bool,
-) -> Vec<Vec<(u32, u32)>> {
+) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
     let mut clean: Vec<(u32, u32)> = Vec::new();
     let mut out = Vec::with_capacity(ops.len());
+    let mut exits = Vec::new();
     for (at, op) in ops.iter().enumerate() {
         if op.opcode == OpCode::Label || regions.iter().any(|region| region.ops_start == at) {
             clean.clear();
+        }
+        if op.opcode.is_guard() || op.opcode == OpCode::Finish {
+            let mut homes = live_failarg_homes(op, ref_homes);
+            homes.retain(|home| !clean.contains(home));
+            exits.push(homes);
         }
         if collecting_site(op) {
             let live = site_homes.get(at).map(Vec::as_slice).unwrap_or(&[]);
@@ -2926,7 +3058,7 @@ fn build_site_store_homes(
             clean.retain(|&(raw, _)| raw == id || value_types.mapped_local(raw) != Some(local));
         }
     }
-    out
+    (out, exits)
 }
 
 /// assembler.py `push_gcmap(..., store=True)`: one `i32.store`/`i64.store`
@@ -3828,9 +3960,18 @@ fn emit_reload_refs_from_homes(
         if Some(raw) == skip_raw {
             continue;
         }
+        let local = value_types.local(raw);
+        let home_ofs = frame.home_ofs(h as u64);
+        if sink.frame_refs.in_frame(local)
+            || sink
+                .frame_refs
+                .leave_in_frame(local, home_ofs, sink.gcmap_ctrl.len())
+        {
+            continue;
+        }
         sink.local_get(0);
-        sink.i64_load(mem64(frame.home_ofs(h as u64)));
-        sink.local_set(value_types.local(raw));
+        sink.i64_load(mem64(home_ofs));
+        sink.local_set(local);
     }
     // assembler.py `pop_gcmap` after `_reload_frame_if_necessary`.
     emit_pop_site(sink, site_gcmap, at_op);
@@ -5519,6 +5660,9 @@ pub struct ModuleBuildInputs {
     /// Guest-memory counters baked into an armed trace-entry census module.
     /// `None` keeps the generated module byte-identical to the normal path.
     pub trace_entry_census: Option<crate::TraceEntryCensusStorage>,
+    /// The host accepts the wide-arithmetic proposal, so the high word of a
+    /// product is one `i64.mul_wide_u`.
+    pub wide_arithmetic: bool,
     /// Entry counter and callback for a bridge whose merge into its owner is
     /// deferred until it has been crossed often enough to pay for the owner's
     /// re-emission. `None` keeps the generated module byte-identical.
@@ -5621,6 +5765,22 @@ pub fn merged_stream_has_loop_label(inputs: &ModuleBuildInputs) -> bool {
         ops.extend(bridge.ops.iter().cloned());
     }
     find_loop_label_index(&ops).is_some_and(|label_idx| label_idx < inputs.ops.len())
+}
+
+/// Whether a bridge runs straight to its `FINISH`: no JUMP to follow and no
+/// LABEL to come back to.
+pub fn ends_in_finish(ops: &[Op]) -> bool {
+    ops.last().is_some_and(|op| op.opcode == OpCode::Finish)
+        && !ops
+            .iter()
+            .any(|op| matches!(op.opcode, OpCode::Label | OpCode::Jump))
+}
+
+/// Whether control that enters this region never returns to the owner's ops.
+/// Such a region needs only a forward `br` to its own block, so it can be
+/// placed outside the header `loop`, or in an owner that has none.
+fn region_leaves_owner(region: &InlinedBridge) -> bool {
+    region.external_jump.is_some() || ends_in_finish(&region.ops)
 }
 
 /// Whether the guard at exit ordinal `fail_index` sits in the peeled preamble,
@@ -5790,6 +5950,7 @@ impl Clone for ModuleBuildInputs {
             bridge_entry_arity: self.bridge_entry_arity,
             bridge_param_dispatch: self.bridge_param_dispatch,
             trace_entry_census: self.trace_entry_census,
+            wide_arithmetic: self.wide_arithmetic,
             inline_trip: self.inline_trip,
             external_jump_slot: self.external_jump_slot,
             external_jump_key: self.external_jump_key,
@@ -5994,6 +6155,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         bridge_entry_arity,
         bridge_param_dispatch,
         trace_entry_census,
+        wide_arithmetic,
         inline_trip,
         external_jump_slot,
         external_jump_key,
@@ -6060,10 +6222,15 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     park_guard_value_counters(&mut guards, inputargs.len());
     record_physical_fail_locs(&mut guards, *frame);
 
-    // An inlined bridge branches back into the owner with wasm `br`.  The
-    // merged stream must therefore contain the local LABEL that opens the
-    // wasm loop; a label-less cross-loop bridge has no in-function target.
-    if !inlined_bridges.is_empty() && !merged_stream_has_loop_label(inputs) {
+    // An inlined bridge that closes into the owner branches back with wasm
+    // `br`.  The merged stream must therefore contain the local LABEL that
+    // opens the wasm loop.  A region that leaves the owner has no such target
+    // and is placed past the owner's ops.
+    if inlined_bridges
+        .iter()
+        .any(|bridge| !(bridge.outside_loop && region_leaves_owner(bridge)))
+        && !merged_stream_has_loop_label(inputs)
+    {
         return Err(BackendError::Unsupported(
             "wasm backend: inlined bridge stream has no local loop LABEL".into(),
         ));
@@ -6200,8 +6367,13 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             .enumerate()
             .filter(|(_, op)| op.opcode.is_guard() || op.opcode == OpCode::Finish)
             .enumerate()
-            .any(|(exit, (op_idx, _))| {
-                !InlinedRegionSpan::param_dispatch_at(&region_spans, *bridge_param_dispatch, op_idx)
+            .any(|(exit, (op_idx, op))| {
+                op.opcode != OpCode::Finish
+                    && !InlinedRegionSpan::param_dispatch_at(
+                        &region_spans,
+                        *bridge_param_dispatch,
+                        op_idx,
+                    )
                     && !inlined_bridges
                         .iter()
                         .any(|bridge| bridge.source_fail_index as usize == exit)
@@ -6764,6 +6936,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         true_void_types,
         ca.clone(),
         *trace_entry_census,
+        *wide_arithmetic,
         label_param_entry,
         label_param_arity,
         *inline_trip,
@@ -7419,6 +7592,7 @@ fn build_function(
     // the body byte-identical.
     ca: CaParams,
     trace_entry_census: Option<crate::TraceEntryCensusStorage>,
+    wide_arithmetic: bool,
     label_param_entry: bool,
     label_param_arity: usize,
     inline_trip: Option<InlineTripProbe>,
@@ -7504,7 +7678,10 @@ fn build_function(
             .iter()
             .map(|bridge| bridge.ops.len())
             .sum::<usize>();
-    if outside_region_count > 0 && !key_dispatch {
+    let outside_region_reenters = inlined_bridges[body_region_count..]
+        .iter()
+        .any(|bridge| !region_leaves_owner(bridge));
+    if outside_region_reenters && !key_dispatch {
         return Err(BackendError::Unsupported(
             "wasm backend: an outside-loop inline region needs an entry dispatch".into(),
         ));
@@ -7550,7 +7727,7 @@ fn build_function(
     // header). A preamble-sourced region always leaves by that route: it is
     // emitted past the `end` of the header `loop`, so no `br` reaches it.
     let resume_dispatch = key_dispatch
-        && (outside_region_count > 0
+        && (outside_region_reenters
             || ops.iter().any(|op| {
                 op.opcode == OpCode::Jump && jump_resume_ordinal(ops, op, num_labels).is_some()
             }));
@@ -7652,6 +7829,7 @@ fn build_function(
         closed_body_regions: 0,
         closed_outside_regions: 0,
         ref_homes,
+        exit_store_homes: &[],
         frame,
         counter_slot: counter_slot(entry_inputargs, ops).map(|slot| slot as u64),
         spill_helpers: spill_helper_indices,
@@ -7693,6 +7871,7 @@ fn build_function(
     let mut func = Function::new(locals);
     let mut raw_sink = func.instructions();
     let mut sink = PeepSink::new(&mut raw_sink);
+    sink.wide_arithmetic = wide_arithmetic;
     if let Some(frame_local) = gcmap_frame_local {
         sink.gcmap_frame_local = frame_local;
     }
@@ -7763,10 +7942,11 @@ fn build_function(
         ca.resources_sink,
         ca.compute_home_gcmap,
     );
-    let site_store_homes = build_site_store_homes(
+    let (site_store_homes, exit_store_homes) = build_site_store_homes(
         ops,
         &site_homes,
         &region_spans,
+        ref_homes,
         value_types,
         nursery.is_some(),
     );
@@ -7923,13 +8103,13 @@ fn build_function(
         }
         sink.end(); // end loaded
         sink.loop_(BlockType::Empty); // R $resume
-        // One block per preamble-sourced region, outside the (B_j, C_j) label
-        // pairs and outside the header `loop`, so a guard anywhere in the
-        // function can `br` to it. Region 0 is innermost, matching the order
-        // the `end`s below close them in.
-        for _ in 0..outside_region_count {
-            sink.block(BlockType::Empty); // P_k
-        }
+    }
+    // One block per outside region, outside the (B_j, C_j) label pairs and
+    // outside the header `loop`, so a guard anywhere in the function can `br`
+    // to it. Region 0 is innermost, matching the order the `end`s below close
+    // them in.
+    for _ in 0..outside_region_count {
+        sink.block(BlockType::Empty); // P_k
     }
     if key_dispatch {
         // Per resumable label j (opened outermost = the loop header):
@@ -8036,10 +8216,24 @@ fn build_function(
             Vec::new()
         };
 
+    sink.frame_refs.reload_at_site =
+        FrameRefs::reloaded_at_site(value_types, ops, &region_spans, &liveness);
     for (op_idx, op) in ops.iter().enumerate() {
+        if region_spans.iter().any(|region| region.ops_start == op_idx) {
+            // Entered from its guard, with its own inputs only.
+            sink.frame_refs.homes.clear();
+        }
         if skip_nursery_tid_store_at == Some(op_idx) {
             skip_nursery_tid_store_at = None;
             continue;
+        }
+        if !liveness.is_dead(op) {
+            FrameRefs::load_args(&mut sink, value_types, op);
+        }
+        if op.opcode == OpCode::Label {
+            // Another path joins here. What is live past it is an argument,
+            // just loaded, or was never left behind.
+            sink.frame_refs.homes.clear();
         }
         if op.opcode == OpCode::Label && key_dispatch && labels_passed < num_labels {
             // End of the segment before label j (key-0 / earlier-label path).
@@ -8085,7 +8279,7 @@ fn build_function(
         let in_outside_region = outside_region_count > 0 && op_idx >= outside_start;
         let mut started_body_regions = 0usize;
         let mut started_outside_regions = 0usize;
-        if has_loop && op_idx >= bridge_start {
+        if op_idx >= bridge_start {
             let mut start = bridge_start;
             for (region, bridge) in inlined_bridges.iter().enumerate() {
                 let outside_placed = region >= body_region_count;
@@ -8139,27 +8333,18 @@ fn build_function(
         // exits `br` to, counted outward from this operation: the
         // (B_j, C_j) pairs a preamble segment still sits inside, the header
         // `loop`, the region blocks open here, the resume `loop`, and block A.
-        // Without `key_dispatch` the preamble is at 0, and a straight-line
-        // trace uses the universal hot exit block at 0.
-        let block_exit_depth = if !has_loop {
-            if open_bridge_blocks + open_outside_blocks != 0 {
-                return Err(BackendError::Unsupported(
-                    "wasm backend: inlined bridge regions require a local loop LABEL".into(),
-                ));
-            }
-            0u32
+        // Without `key_dispatch` and without regions the preamble and a
+        // straight-line trace are at 0, the universal hot exit block.
+        let label_blocks = if key_dispatch && !in_loop_body {
+            2 * (num_labels - labels_passed) as u32
         } else {
-            let label_blocks = if key_dispatch && !in_loop_body {
-                2 * (num_labels - labels_passed) as u32
-            } else {
-                0
-            };
-            label_blocks
-                + u32::from(in_loop_body)
-                + open_bridge_blocks
-                + open_outside_blocks
-                + u32::from(resume_dispatch)
+            0
         };
+        let block_exit_depth = label_blocks
+            + u32::from(in_loop_body)
+            + open_bridge_blocks
+            + open_outside_blocks
+            + u32::from(resume_dispatch);
         // A region's block, from this operation's statement level. Region 0 is
         // the innermost of each family, so the ordinal adds to the base.
         let outside_region_base =
@@ -8178,8 +8363,11 @@ fn build_function(
                 gc_table_base,
                 op_idx,
             ),
+            exit_store_homes: &exit_store_homes,
             ..guard_dispatch
         };
+        sink.frame_refs.site_depth =
+            site_store_runs_unconditionally(op, nursery.is_some()).then(|| sink.gcmap_ctrl.len());
         // The guard whose condition the previous op already pushed and tested.
         // `block_exit_depth` is unchanged across the pair: only a LABEL moves
         // `labels_passed` or opens the `loop`, and a guard is neither.
@@ -8860,8 +9048,7 @@ fn build_function(
             OpCode::IntRshift => emit_binop(&mut sink, value_types, op, BinOp::I64ShrS),
             OpCode::UintRshift => emit_binop(&mut sink, value_types, op, BinOp::I64ShrU),
             // High 64 bits of the unsigned 64×64→128 product. The optimizer
-            // emits this for division/modulo-by-constant strength reduction;
-            // wasm has no mul-high instruction, so expand via 32-bit split.
+            // emits this for division/modulo-by-constant strength reduction.
             OpCode::UintMulHigh => {
                 emit_umulhi(&mut sink, value_types, op, value_types.last_local())
             }
@@ -12919,6 +13106,9 @@ struct BridgeDispatch<'a> {
     closed_body_regions: u32,
     closed_outside_regions: u32,
     ref_homes: &'a RefHomes,
+    /// Per exit, the homed fail args the fail edge writes to their homes
+    /// (`build_site_store_homes`). Indexed like `cell_addrs`.
+    exit_store_homes: &'a [Vec<(u32, u32)>],
     frame: FrameGeometry,
     /// The trace's one GUARD_VALUE counter slot (`counter_slot`), or `None`
     /// when no guard needs one.
@@ -13226,7 +13416,9 @@ fn emit_guard_exit(
     // parameter-dispatch for its guards: that family is interned at the
     // tail-call site. Off, or no cell array, is the frame-entry recovery path
     // (Assembler386.generate_quick_failure).
-    let param_guard = dispatch.enabled && dispatch.param_dispatch;
+    // No bridge is ever attached to a FINISH.
+    let has_bridge_cell = op.opcode != OpCode::Finish;
+    let param_guard = has_bridge_cell && dispatch.enabled && dispatch.param_dispatch;
     if param_guard {
         // The recovery spill below is deliberately after the cell test, so a
         // bridge crossing performs no frame spill.
@@ -13240,7 +13432,7 @@ fn emit_guard_exit(
         // values and reloads it at each use on the hot path. The epilogue
         // calls the slot with the frame-entry type, so a parameter-entry
         // guard hands it 0, as does a guard with no cell.
-        let cell_addr = if param_guard {
+        let cell_addr = if param_guard || !has_bridge_cell {
             0
         } else {
             dispatch_cell_addr(dispatch, guard_idx)
@@ -13495,10 +13687,16 @@ fn emit_outlined_guard_exit(
         return false;
     }
     // The helper copies home → spill and cannot see wasm locals. A homed
-    // failarg is current in its local; the home may still hold a previous
-    // occupant. Publish it from the local first (`regalloc.py` `locs_for_fail`).
-    let homes = live_failarg_homes(op, dispatch.ref_homes);
-    emit_store_site_homes(sink, value_types, &homes, None, dispatch.frame);
+    // failarg is current in its local; unless a collecting site already
+    // stored it on this path, the home may still hold a previous occupant.
+    // Publish those from the local first (`regalloc.py` `locs_for_fail`).
+    emit_store_site_homes(
+        sink,
+        value_types,
+        &dispatch.exit_store_homes[local],
+        None,
+        dispatch.frame,
+    );
     sink.local_get(0);
     sink.i32_const(addr as i32);
     if let Some(operand) = counter_value_spill(op, &exit_fail_args(op))
@@ -14124,8 +14322,10 @@ fn emit_binop(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op, b
     sink.local_set(value_types.local(vi));
 }
 
-/// `UintMulHigh`: high 64 bits of the unsigned 64×64→128 product. Wasm has
-/// only `i64.mul` (low 64 bits), so compute via the classic 32-bit split:
+/// `UintMulHigh`: high 64 bits of the unsigned 64×64→128 product. A host with
+/// the wide-arithmetic proposal computes both words with `i64.mul_wide_u`.
+/// Core wasm has only `i64.mul` (low 64 bits), so compute via the classic
+/// 32-bit split there:
 /// a = ah·2³²+al, b = bh·2³²+bl, with carry-safe intermediates
 ///   mid1 = ah·bl + (al·bl >> 32)
 ///   high = ah·bh + (mid1 >> 32) + ((al·bh + (mid1 & 0xFFFFFFFF)) >> 32)
@@ -14156,6 +14356,15 @@ fn emit_umulhi_to_local(
     value_local_count: u32,
     output_local: u32,
 ) {
+    if sink.wide_arithmetic {
+        emit_resolve(sink, value_types, op.arg(0).to_opref());
+        emit_resolve(sink, value_types, op.arg(1).to_opref());
+        // Pushes the low word, then the high word.
+        sink.i64_mul_wide_u();
+        sink.local_set(output_local);
+        sink.drop();
+        return;
+    }
     const MASK32: i64 = 0xFFFF_FFFF;
     let al = value_local_count + 1;
     let ah = value_local_count + 2;
@@ -14294,15 +14503,20 @@ fn overflow_failure_cmp(cmp: CmpOp, fused_guard: OpCode) -> CmpOp {
     }
 }
 
-/// `i64.ne(i64.extend32_s(x), x)`: 1 iff `x` is outside signed 32-bit.
-fn emit_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, arg: OpRef) {
-    emit_resolve(sink, value_types, arg);
-    sink.i64_extend32_s();
-    emit_resolve(sink, value_types, arg);
-    sink.i64_ne();
+/// `br_if 0` out of the enclosing block for each factor of `op` outside signed
+/// 32-bit, as `i64.ne(i64.extend32_s(x), x)`. A square tests its factor once.
+fn emit_br_if_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) {
+    let (a, b) = (op.arg(0).to_opref(), op.arg(1).to_opref());
+    for arg in std::iter::once(a).chain((b != a).then_some(b)) {
+        emit_resolve(sink, value_types, arg);
+        sink.i64_extend32_s();
+        emit_resolve(sink, value_types, arg);
+        sink.i64_ne();
+        sink.br_if(0);
+    }
 }
 
-/// Software `smulhi` versus `result >>s 63`, leaving the two i64s for `apply_cmp`.
+/// `smulhi`, from the unsigned high word, versus `result >>s 63`, leaving the two i64s for `apply_cmp`.
 fn emit_mul_ovf_high_and_sign(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -14428,10 +14642,7 @@ fn emit_ovf_binop(
                     dispatch,
                     |sink, value_types| {
                         sink.block(BlockType::Empty);
-                        emit_not_signed32(sink, value_types, op.arg(0).to_opref());
-                        sink.br_if(0);
-                        emit_not_signed32(sink, value_types, op.arg(1).to_opref());
-                        sink.br_if(0);
+                        emit_br_if_not_signed32(sink, value_types, op);
                         if matches!(guard.opcode, OpCode::GuardNoOverflow) {
                             sink.br(2);
                         } else {
@@ -14459,10 +14670,7 @@ fn emit_ovf_binop(
 
             sink.block(BlockType::Result(ValType::I32));
             sink.block(BlockType::Empty);
-            emit_not_signed32(sink, value_types, op.arg(0).to_opref());
-            sink.br_if(0);
-            emit_not_signed32(sink, value_types, op.arg(1).to_opref());
-            sink.br_if(0);
+            emit_br_if_not_signed32(sink, value_types, op);
             sink.i32_const(0);
             sink.br(1);
             sink.end();
@@ -14952,6 +15160,20 @@ mod tests {
         regions: &[InlinedRegionSpan],
         nursery: bool,
     ) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
+        let (live, store, _) = live_store_and_exit_homes(inputargs, ops, regions, nursery);
+        (live, store)
+    }
+
+    fn live_store_and_exit_homes(
+        inputargs: &[InputArgRc],
+        ops: &[Op],
+        regions: &[InlinedRegionSpan],
+        nursery: bool,
+    ) -> (
+        Vec<Vec<(u32, u32)>>,
+        Vec<Vec<(u32, u32)>>,
+        Vec<Vec<(u32, u32)>>,
+    ) {
         let liveness = HomeLiveness::collect_with_regions(inputargs, ops, regions);
         let store_at = HomeStoreAt::build(inputargs, ops, regions);
         let ref_homes = RefHomes::collect(inputargs, ops, true, &[], regions);
@@ -14967,8 +15189,43 @@ mod tests {
         }
         let num_vars = collect_guards_and_vars(inputargs, ops).1;
         let value_types = ValueLocals::collect(inputargs, ops, num_vars, 1);
-        let store = build_site_store_homes(ops, &site_homes, regions, &value_types, nursery);
-        (site_homes, store)
+        let (store, exits) =
+            build_site_store_homes(ops, &site_homes, regions, &ref_homes, &value_types, nursery);
+        (site_homes, store, exits)
+    }
+
+    #[test]
+    fn exit_store_homes_skips_a_fail_arg_already_in_its_home() {
+        // Guard, call, guard, LABEL, guard. p0's home is written at the call
+        // only, and a LABEL ends the scope.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let guard = || {
+            let guard = Op::new(OpCode::GuardNonnull, &[rb(p0)]);
+            guard.setfailargs(vec![rb(p0)].into());
+            guard
+        };
+        let ops = vec![
+            guard(),
+            force_call_op(1, &arena),
+            guard(),
+            malloc_op(2, &arena),
+            guard(),
+            Op::new(OpCode::Label, &[]),
+            guard(),
+            force_call_op(3, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let (live, _, exits) = live_store_and_exit_homes(&inputargs, &ops, &[], true);
+        let home = live[1].clone();
+        assert_eq!(home.len(), 1, "p0 is site-live at the call");
+        let none = Vec::new();
+        assert_eq!(exits[..4], [home.clone(), none.clone(), none, home]);
+        assert_eq!(exits.len(), 5, "one entry per exit, the FINISH included");
     }
 
     #[test]
@@ -15095,7 +15352,9 @@ mod tests {
         let value_types = ValueLocals::collect(&inputargs, &ops, num_vars, 1);
         let pair = (0, 0);
         let site_homes = vec![vec![pair], vec![pair], Vec::new()];
-        let without = build_site_store_homes(&ops, &site_homes, &[], &value_types, false);
+        let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
+        let (without, _) =
+            build_site_store_homes(&ops, &site_homes, &[], &ref_homes, &value_types, false);
         assert_eq!(without[0], vec![pair]);
         assert!(
             without[1].is_empty(),
@@ -15107,7 +15366,8 @@ mod tests {
             ops_start: 1,
             inputarg_ids: vec![0],
         }];
-        let with = build_site_store_homes(&ops, &site_homes, &regions, &value_types, false);
+        let (with, _) =
+            build_site_store_homes(&ops, &site_homes, &regions, &ref_homes, &value_types, false);
         assert_eq!(with[0], vec![pair]);
         assert_eq!(
             with[1],
@@ -15186,6 +15446,7 @@ mod tests {
             bridge_entry_arity: None,
             bridge_param_dispatch: true,
             trace_entry_census: None,
+            wide_arithmetic: false,
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
@@ -15848,6 +16109,7 @@ mod tests {
             closed_body_regions: 0,
             closed_outside_regions: 0,
             ref_homes: &ref_homes,
+            exit_store_homes: &[],
             frame: FrameGeometry::compact(1, 0, 0, 0),
             counter_slot: None,
             spill_helpers: &spill_helpers,

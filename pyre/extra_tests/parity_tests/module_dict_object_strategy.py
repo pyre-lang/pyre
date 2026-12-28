@@ -98,4 +98,181 @@ for label, target, key, present, expected in (
     assert target[key] is default, label
     assert len(target) >= 2, label
 
+
+# A table created inside a compiled loop holds its key callbacks, so the
+# stores that follow in the same iteration can hash and compare.
+def build_in_a_hot_loop(n):
+    total = 0
+    for i in range(n):
+        d = {None: i, "?": i}
+        s = set()
+        s.add((1,))
+        s.add("a")
+        total += len(d) + len(s) + d[None] - d["?"]
+    return total
+
+
+assert build_in_a_hot_loop(5000) == 20000
+
+
+# A dict iterator compares the length, then notices a replaced key only once it
+# has produced as many keys as it started with. `popitem` and `clear` give the
+# slots back, so refilling after them is not an error; a keyed delete is.
+def iterate(d, mutate, at):
+    out = []
+    try:
+        for i, key in enumerate(d):
+            out.append(key)
+            if i == at:
+                mutate(d, key)
+    except RuntimeError as e:
+        out.append(str(e))
+    return out
+
+
+def replace_current(d, key):
+    del d[key]
+    d["new"] = 0
+
+
+def replace_last(d, key):
+    last, _ = d.popitem()
+    d[last * 2] = 0
+
+
+def refill(d, key):
+    items = list(d.items())
+    d.clear()
+    d.update(items)
+
+
+def exhausted_stays_exhausted(d):
+    it = iter(d)
+    list(it)
+    d["new"] = 0
+    return next(it, "stop"), it.__length_hint__()
+
+
+def size_error_is_sticky(d):
+    it = iter(d)
+    next(it)
+    d["new"] = 0
+    seen = []
+    for _ in range(2):
+        try:
+            next(it)
+        except RuntimeError as e:
+            seen.append(str(e))
+        d.pop("new", None)
+    return seen, it.__length_hint__()
+
+
+for source in ({"a": 1, "b": 2, "c": 3}, {1: 1, 2: 2, 3: 3}, {(1,): 1, 2: 2, "c": 3}):
+    print(iterate(dict(source), replace_current, 0))
+    print(iterate(dict(source), replace_current, 2))
+    print(iterate(dict(source), replace_last, 0))
+    print(iterate(dict(source), refill, 0))
+    print(exhausted_stays_exhausted(dict(source)))
+    print(size_error_is_sticky(dict(source)))
+
+
+# A lookup with another key type can rebuild the table without the slots of
+# deleted keys. The walk goes on behind the entry it produced last.
+class Unequal:
+    def __init__(self, key):
+        self.hash = hash(key)
+
+    def __hash__(self):
+        return self.hash
+
+    def __eq__(self, other):
+        return False
+
+
+def switch_during_iteration(keys, switch, make_iter):
+    d = {key: str(i) for i, key in enumerate(keys)}
+    del d[keys[0]]
+    del d[keys[1]]
+    it = make_iter(d)
+    out = [next(it)]
+    switch(d, keys[3])
+    out.extend(it)
+    return out
+
+
+objects = [object() for _ in range(6)]
+for keys in ([1, 2, 3, 4, 5, 6], list("abcdef"), [b"a", b"b", b"c", b"d", b"e", b"f"], objects):
+    expected = [(key, str(i)) for i, key in enumerate(keys)][2:]
+    for switch in (lambda d, key: d.get(Unequal(key)), lambda d, key: d.get(1.5)):
+        assert switch_during_iteration(keys, switch, iter) == [k for k, _ in expected]
+        assert switch_during_iteration(keys, switch, lambda d: iter(d.values())) == [v for _, v in expected]
+        assert switch_during_iteration(keys, switch, lambda d: iter(d.items())) == expected
+        assert switch_during_iteration(keys, switch, reversed) == [k for k, _ in reversed(expected)]
+
+
+# The values come from the current table. A key iterator over the old one would
+# also miss a key added after the switch.
+def replace_after_switch(keys, make_iter):
+    d = {key: str(i) for i, key in enumerate(keys)}
+    it = make_iter(d)
+    out = [next(it)]
+    d.get(Unequal(keys[1]))
+    d[keys[1]] = "new"
+    out.extend(it)
+    return out
+
+
+for keys in ([1, 2, 3], list("abc"), [b"a", b"b", b"c"], objects[:3]):
+    print(replace_after_switch(keys, lambda d: iter(d.values())))
+    assert replace_after_switch(keys, lambda d: reversed(d.values())) == ["2", "new", "0"]
+    assert replace_after_switch(keys, lambda d: iter(d.items())) == [(keys[0], "0"), (keys[1], "new"), (keys[2], "2")]
+    assert replace_after_switch(keys, lambda d: reversed(d.items())) == [(keys[2], "2"), (keys[1], "new"), (keys[0], "0")]
+
+
+# A key replaced before the walk reaches it is no error, also when the new key
+# or a lookup changes the strategy. `at` entries come out before the change.
+def add_other_type(d, key):
+    del d[3]
+    d[b"new"] = 0
+
+
+def switch_then_replace(d, key):
+    d.get(Unequal(2))
+    del d[3]
+    d[4] = 0
+
+
+def replace_then_switch(d, key):
+    del d[3]
+    d[4] = 0
+    d.get(Unequal(2))
+
+
+def replace_produced_then_switch(d, key):
+    del d[1]
+    d[4] = 0
+    d.get(Unequal(2))
+
+
+def pop_last_then_switch(d, key):
+    d.popitem()
+    d["new"] = 0
+
+
+def refill_other_type(d, key):
+    d.clear()
+    d.update({"a": 0, "b": 1, "c": 2})
+
+
+for mutate in (
+    add_other_type,
+    switch_then_replace,
+    replace_then_switch,
+    replace_produced_then_switch,
+    pop_last_then_switch,
+    refill_other_type,
+):
+    for at in range(3):
+        print(mutate.__name__, at, iterate({1: 1, 2: 2, 3: 3}, mutate, at))
+
 print("OK")

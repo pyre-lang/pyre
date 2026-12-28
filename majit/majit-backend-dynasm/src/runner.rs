@@ -3445,8 +3445,14 @@ impl Backend for DynasmBackend {
         Self::store_packed_offset(&self.w_class_offset, offset);
     }
 
+    /// Per-backend `CPU.load_supported_factors` (`llmodel.py`
+    /// `AbstractLLCPU.load_supported_factors`, `x86/runner.py`
+    /// `AbstractX86CPU.load_supported_factors`, `aarch64/runner.py`
+    /// `CPU_ARM64`). Only x86 overrides the `(1,)` default with `(1, 2, 4, 8)`;
+    /// AArch64 inherits `Backend::load_supported_factors`'s `&[1]`.
+    #[cfg(target_arch = "x86_64")]
     fn load_supported_factors(&self) -> &'static [i64] {
-        gc_store_supported_factors()
+        &[1, 2, 4, 8]
     }
 
     fn cpu_tracker(&self) -> &Arc<majit_backend::CpuTotalTracker> {
@@ -7337,5 +7343,15 @@ mod ops_offset_tests {
             vec![0, 12, 24, 40]
         );
         assert!(map_prepared_ops_offset(&input_ops, &prepared_ops, &[]).is_empty());
+    }
+
+    #[test]
+    fn dynasm_backend_load_supported_factors_matches_arch() {
+        let backend = DynasmBackend::new();
+        #[cfg(target_arch = "x86_64")]
+        let expected: &'static [i64] = &[1, 2, 4, 8];
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected: &'static [i64] = &[1];
+        assert_eq!(Backend::load_supported_factors(&backend), expected);
     }
 }

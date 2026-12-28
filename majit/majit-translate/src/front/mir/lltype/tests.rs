@@ -9,8 +9,8 @@ use super::{
     json_ty_packed_copy_struct_byte_size, json_ty_peels_to_thin_pointer,
     json_ty_scalar_element_spelling, no_immutable_fields, no_raw_alloc_flavor,
     no_tombstoned_leaves, payload_tuple_suffix, positional_aggregate_field_rows,
-    raw_field_address_value_type, raw_ptr_pointee_is_non_adt_spelling, repeat_array_result_ty,
-    shaped_array_parts, ty_is_raw_address, type_decl_is_closure_env,
+    ptr_pointee_is_declared_gc, raw_field_address_value_type, raw_ptr_pointee_is_non_adt_spelling,
+    repeat_array_result_ty, shaped_array_parts, ty_is_raw_address, type_decl_is_closure_env,
     tyref_aggregate_field_value_type, tyref_array_suffix, tyref_closure_env_borrowed_fn_ptr,
     tyref_enum_payload_value_type, tyref_fn_ptr_input_class_root, tyref_input_class_root,
     tyref_is_closure_env, tyref_is_cow_str, tyref_is_declared_fn_ptr, tyref_is_gcref_spelling,
@@ -193,12 +193,12 @@ use crate::front::mir::tests::{
     mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl, option_adt_node,
     option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
     range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
-    trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout, type_decl_alias,
-    type_decl_c_struct, type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr,
-    usize_ty, vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
-    window_empty_generics, window_llbc, window_local, window_meta, window_mut_slice,
-    window_opaque_fun, window_place, window_shared_slice, window_slice, window_span,
-    window_unwind_and_return_blocks, window_usize,
+    struct_field_json, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
+    type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
+    tyref_to_attr_value_type, unit_fn_ptr, usize_ty, vec_decl_json, vec_of, vec_type_decls,
+    vec_usize_ty_json, window_const_slice_ptr, window_empty_generics, window_llbc, window_local,
+    window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
+    window_slice, window_span, window_unwind_and_return_blocks, window_usize,
 };
 
 #[test]
@@ -1352,6 +1352,47 @@ fn raw_ptr_to_other_utf8str_pointee_follows_declaration() {
         adt_def_is_raw_storage(3, &llbc, &gc, immut, no_raw_alloc_flavor(), &mut Vec::new()),
         "repr(C) owner of *mut other::Utf8Str is raw storage"
     );
+}
+
+/// The rstr `STR` declaration is `GcStruct('rpy_string')` (`rstr.py`), not a
+/// raw word bag, although its items are integers. A lookalike with the same
+/// items is one.
+#[test]
+fn rstr_str_declaration_is_not_raw_storage() {
+    let str_shaped = |id: u64, path: &[&str]| {
+        let mut decl = struct_decl(
+            id,
+            ident_path(path),
+            serde_json::json!([{
+                "name": "length",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }]),
+            false,
+        );
+        decl["layout"] = c_layout();
+        decl
+    };
+    let llbc = window_llbc(
+        vec![
+            str_shaped(0, &["pyre_object", "unicodeobject", "Utf8Str"]),
+            str_shaped(1, &["other", "Utf8Str"]),
+        ],
+        vec![],
+    );
+    let gc = std::collections::HashSet::new();
+    let is_raw = |id: u64| {
+        adt_def_is_raw_storage(
+            id,
+            &llbc,
+            &gc,
+            no_immutable_fields(),
+            no_raw_alloc_flavor(),
+            &mut Vec::new(),
+        )
+    };
+    assert!(!is_raw(0), "unicodeobject::Utf8Str is rstr STR");
+    assert!(is_raw(1), "other::Utf8Str is a repr(C) word bag");
 }
 
 /// A `dont_look_inside` residual of `*mut Utf8Str` is nullable even when
@@ -8054,6 +8095,81 @@ fn foreign_instantiation_unique_ptr_holder_known_struct_matches_kept_resolved_ro
 /// `enum E<T> { V(&'a [T]) }` instantiated with `u64` splits the payload
 /// into `__pos_0` and `__pos_0.len` (`register_ref_enum_instantiation_rows`
 /// tests the substituted spelling; `views.rs` `tyref_pair_field_kind`).
+/// The variant layout written at lowering replaces the provider's, so its
+/// payload flag follows the declared pointee gckind too.
+#[test]
+fn ensure_enum_variant_instance_layout_raw_struct_pointer_is_a_raw_word() {
+    use majit_ir::descr::ArrayFlag;
+
+    let pointer = |id: u64| {
+        serde_json::json!({
+            "RawPtr": [
+                {"Adt": {"id": id, "generics": {
+                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
+                }}},
+                "Mut"
+            ]
+        })
+    };
+    let enum_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["engine", "e", "E"], "", false),
+        "kind": {"Enum": [
+            {
+                "name": "V",
+                "fields": [
+                    {"name": null, "ty": pointer(1), "attr_info": null},
+                    {"name": null, "ty": pointer(2), "attr_info": null}
+                ],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            }
+        ]}
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            enum_decl,
+            opaque_type_decl(1, &["engine", "raw_cell", "Cell"]),
+            opaque_type_decl(2, &["engine", "raw_cell", "Node"]),
+        ],
+        vec![],
+    );
+    let inst_adt = serde_json::json!({"id": 0, "generics": {
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    }});
+    let inst_adt = inst_adt.as_object().expect("Adt");
+    let mut registry = crate::front::StructFieldRegistry::default();
+    for owner in ["engine::raw_cell::Cell", "raw_cell::Cell", "Cell"] {
+        registry.raw_word_owners.insert(owner.to_string());
+    }
+    let tombstoned = std::collections::HashSet::new();
+    let layouts = crate::codewriter::call::StructLayoutTable::default();
+    let vsid = majit_ir::descr::StructId::from_canonical("e::E::V");
+    super::ensure_enum_variant_instance_layout(
+        &llbc,
+        llbc.type_by_id(0).expect("E"),
+        0,
+        &[],
+        Some(inst_adt),
+        None,
+        vsid,
+        &tombstoned,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        &layouts,
+        Some(&registry),
+    )
+    .expect("ensure enum variant layout");
+    let table = layouts.borrow();
+    let flag = |name: &str| {
+        let layout = table.get(&vsid).expect("E::V instance layout registers");
+        let field = layout.fields.iter().find(|field| field.name == name);
+        field.unwrap_or_else(|| panic!("{name} row")).flag
+    };
+    assert_eq!(flag("__pos_0"), ArrayFlag::Unsigned);
+    assert_eq!(flag("__pos_1"), ArrayFlag::Pointer);
+}
+
 #[test]
 fn ensure_enum_variant_instance_layout_pair_slice_has_len() {
     use crate::codewriter::call::StructLayoutTable;
@@ -8122,6 +8238,7 @@ fn ensure_enum_variant_instance_layout_pair_slice_has_len() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("ensure enum variant layout");
     let table = layouts.borrow();
@@ -8216,6 +8333,7 @@ fn ensure_enum_variant_instance_layout_fieldless_enum_payload_is_the_tag() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("ensure enum variant layout");
     let table = layouts.borrow();
@@ -25114,6 +25232,153 @@ fn adt_field_read_peels_closure_env_borrowed_fn_ptr_to_int() {
     );
 }
 
+/// rustc captures a Copy fn pointer as Shared `&FnPtr` (`type T = fn(…)`
+/// aliases included). `history.getkind` of `Ptr(FuncType)` is `'int'`;
+/// the env load is that address, not the address of the env slot.
+fn llbc_with_fn_ptr_closure_env() -> Llbc {
+    let alias_adt = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        }
+    });
+    let shared_fn = serde_json::json!({
+        "Ref": [{"Erased": null}, alias_adt, "Shared"]
+    });
+    let field = serde_json::json!({
+        "name": "_0",
+        "ty": shared_fn,
+        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
+    });
+    let mut ordinary = type_decl_struct(1, &["fixture", "BorrowedFn"], vec![field.clone()]);
+    ordinary["src"] = serde_json::json!("Normal");
+    let mut env = type_decl_struct(2, &["fixture", "Env"], vec![field]);
+    env["src"] = serde_json::json!({"Closure": {"info": {"kind": "FnOnce"}}});
+    llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_alias(0, &["fixture", "HookFn"], unit_fn_ptr()),
+            ordinary,
+            env,
+            option_enum(3),
+        ],
+        vec![],
+    )
+}
+
+fn shared_borrow_of_fn_ptr_alias() -> TyRef {
+    fixture_ty(serde_json::json!({
+        "Ref": [
+            {"Erased": null},
+            {"Adt": {
+                "id": 0,
+                "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+            }},
+            "Shared"
+        ]
+    }))
+}
+
+#[test]
+fn adt_field_read_peels_shared_borrow_of_fn_ptr_to_int() {
+    let llbc = llbc_with_fn_ptr_closure_env();
+    let ref_fn = shared_borrow_of_fn_ptr_alias();
+    let empty = std::collections::HashSet::<String>::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    assert_eq!(
+        tyref_to_value_type(&ref_fn, &llbc),
+        ValueType::Int,
+        "a borrow of a fn pointer is the function's address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &ref_fn,
+            &ref_fn,
+            false,
+            false,
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc,
+            &empty,
+            None
+        ),
+        ValueType::Int,
+        "an ordinary struct's &fn field is the function's address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &ref_fn,
+            &ref_fn,
+            false,
+            true,
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc,
+            &empty,
+            None
+        ),
+        ValueType::Int,
+        "a closure-env &fn capture is the fn address"
+    );
+    let ordinary = llbc.type_by_id(1).expect("ordinary struct");
+    let env = llbc.type_by_id(2).expect("closure env");
+    assert_eq!(
+        tyref_to_attr_value_type_for_struct_field(&ref_fn, ordinary, &llbc, &gc, &empty, None),
+        ValueType::Int,
+        "FORCE-attr rows match the Int-banked getfield"
+    );
+    assert_eq!(
+        tyref_to_attr_value_type_for_struct_field(&ref_fn, env, &llbc, &gc, &empty, None),
+        ValueType::Int,
+        "FORCE-attr rows for a closure-env fn capture match the Int-banked getfield"
+    );
+    let spelling = super::closure_env_shared_primitive_layout_spelling(true, &ref_fn, &llbc)
+        .expect("closure-env &fn intern spelling");
+    assert!(
+        spelling.starts_with("fn(") || spelling.starts_with("fn "),
+        "intern of the capture is the fn address spelling, got {spelling}"
+    );
+}
+
+#[test]
+fn intern_of_option_of_fn_ptr_alias_is_option_of_fn() {
+    let llbc = llbc_with_fn_ptr_closure_env();
+    let option_ty = fixture_ty(option_adt_node(
+        3,
+        serde_json::json!({
+            "Adt": {
+                "id": 0,
+                "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+            }
+        }),
+    ));
+    let empty = std::collections::HashSet::<String>::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let spelling = super::tyref_to_field_layout_string_with(
+        &option_ty,
+        &llbc,
+        &gc,
+        &empty,
+        no_tombstoned_leaves(),
+        None,
+    );
+    assert!(
+        spelling.contains("fn(") || spelling.contains("fn "),
+        "Option of a fn-ptr alias interns as Option<fn(…)>, got {spelling}"
+    );
+    assert!(
+        !spelling.contains("HookFn"),
+        "intern must peel the alias, got {spelling}"
+    );
+    let mut aliases = super::FnPtrAliasDecls::default();
+    aliases.absorb(&llbc);
+    let harvested = aliases.spellings();
+    assert!(
+        harvested.contains("HookFn") && harvested.contains("fixture::HookFn"),
+        "harvest records the alias spellings, got {harvested:?}"
+    );
+}
+
 /// `#[repr(transparent)] struct ScalarWrapper { depth: usize, _not_send: PhantomData }`
 /// plus a rustc closure env that captures `&ScalarWrapper`.
 fn llbc_with_transparent_scalar_closure_env() -> (Llbc, TyRef, TyRef) {
@@ -34717,7 +34982,7 @@ fn fundecl_module_is_the_crate_qualified_defining_module() {
         super::fundecl_module(fd)
     };
     assert_eq!(
-        module_of("pyre_module::module::unicodedata::interp_ucd::char_and_default").as_deref(),
+        module_of("pyre_module::module::unicodedata::interp_ucd::extract_char").as_deref(),
         Some("pyre_module::module::unicodedata::interp_ucd")
     );
     let method = llbc
@@ -35533,6 +35798,178 @@ fn tyref_is_gcref_spelling_is_exactly_one_pointer_onto_gcrefopaque() {
     assert!(
         super::tyref_gcref_slot_cell_root(&mut_gcrefopaque, &llbc).is_none(),
         "*mut GCREFOpaque is the GCREF word"
+    );
+}
+
+fn declared_gc_of(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw: &std::collections::HashSet<String>,
+) -> bool {
+    ptr_pointee_is_declared_gc(
+        Some(ty),
+        llbc,
+        no_tombstoned_leaves(),
+        gc,
+        no_immutable_fields(),
+        raw,
+    )
+}
+
+fn tyref_of_node(node: serde_json::Value) -> TyRef {
+    TyRef::Other(node.into())
+}
+
+fn raw_mut_ptr(pointee: serde_json::Value) -> TyRef {
+    tyref_of_node(serde_json::json!({"RawPtr": [pointee, "Mut"]}))
+}
+
+/// Ptr(T) is GC iff T is a declared GC struct. One predicate, one
+/// answer per family. Store/aggregate gating is a later commit.
+#[test]
+fn ptr_pointee_is_declared_gc_answers_per_family() {
+    let empty_raw = std::collections::HashSet::<String>::new();
+    let empty_gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let i64 = i64_ty();
+
+    let obj_llbc = llbc_with_types(
+        "pyobject",
+        vec![type_decl_struct(
+            0,
+            &["pyobject", "PyObject"],
+            vec![struct_field_json(
+                "ob_type",
+                serde_json::json!({"RawPtr": [named_adt(0, vec![]), "Const"]}),
+            )],
+        )],
+        vec![],
+    );
+    let obj_sid = super::struct_id_for_type_decl(obj_llbc.type_by_id(0).expect("PyObject"));
+    let mut obj_gc = std::collections::HashSet::new();
+    obj_gc.insert(obj_sid);
+    let obj_ty = crate::local_crates::with_local_crate_root("pyobject", || {
+        raw_mut_ptr(named_adt(0, vec![]))
+    });
+    assert!(
+        crate::local_crates::with_local_crate_root("pyobject", || {
+            declared_gc_of(&obj_ty, &obj_llbc, &obj_gc, &empty_raw)
+        }),
+        "*mut PyObject of a declared GC struct"
+    );
+
+    let type_llbc = llbc_with_types(
+        "pyobject",
+        vec![type_decl_struct(
+            0,
+            &["pyobject", "PyType"],
+            vec![struct_field_json("name", i64.clone())],
+        )],
+        vec![],
+    );
+    let type_ty = crate::local_crates::with_local_crate_root("pyobject", || {
+        raw_mut_ptr(named_adt(0, vec![]))
+    });
+    assert!(
+        !crate::local_crates::with_local_crate_root("pyobject", || {
+            declared_gc_of(&type_ty, &type_llbc, &empty_gc, &empty_raw)
+        }),
+        "*mut PyType is OBJECT_VTABLE, not a declared GC struct"
+    );
+
+    let str_llbc = llbc_with_types(
+        "pyre_object",
+        vec![type_decl_struct(
+            0,
+            &["pyre_object", "unicodeobject", "Utf8Str"],
+            vec![struct_field_json("hash", i64.clone())],
+        )],
+        vec![],
+    );
+    let str_ty = crate::local_crates::with_local_crate_root("pyre_object", || {
+        raw_mut_ptr(named_adt(0, vec![]))
+    });
+    assert!(
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            declared_gc_of(&str_ty, &str_llbc, &empty_gc, &empty_raw)
+        }),
+        "*mut Utf8Str is the STR family"
+    );
+
+    let uni_llbc = llbc_with_types(
+        "pyre_object",
+        vec![type_decl_struct(
+            0,
+            &["pyre_object", "unicodeobject", "UnicodeValueStorage"],
+            vec![struct_field_json("hash", i64.clone())],
+        )],
+        vec![],
+    );
+    let uni_ty = crate::local_crates::with_local_crate_root("pyre_object", || {
+        raw_mut_ptr(named_adt(0, vec![]))
+    });
+    assert!(
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            declared_gc_of(&uni_ty, &uni_llbc, &empty_gc, &empty_raw)
+        }),
+        "*mut UnicodeValueStorage is the UNICODE family"
+    );
+
+    let gcref_llbc = kwargs_unerase_cast_llbc(true);
+    let gcref_ty = raw_mut_ptr(serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics()}
+    }));
+    assert!(
+        declared_gc_of(&gcref_ty, &gcref_llbc, &empty_gc, &empty_raw),
+        "*mut GCREFOpaque is llmemory.GCREF"
+    );
+
+    let array_llbc = empty_llbc();
+    let array_ty = raw_mut_ptr(serde_json::json!({
+        "Array": [i64.clone(), {"Scalar": {"Integer": {"Unsigned": "Usize"}}}, null]
+    }));
+    assert!(
+        declared_gc_of(&array_ty, &array_llbc, &empty_gc, &empty_raw),
+        "*mut [i64; N] is Ptr(GcArray)"
+    );
+
+    let raw_llbc = llbc_with_types(
+        "fixture",
+        vec![type_decl_c_struct(
+            0,
+            &["fixture", "RawStruct"],
+            vec![struct_field_json("word", i64)],
+        )],
+        vec![],
+    );
+    let raw_ty =
+        crate::local_crates::with_local_crate_root("fixture", || raw_mut_ptr(named_adt(0, vec![])));
+    assert!(
+        !crate::local_crates::with_local_crate_root("fixture", || {
+            declared_gc_of(&raw_ty, &raw_llbc, &empty_gc, &empty_raw)
+        }),
+        "*mut RawStruct is not a declared GC struct"
+    );
+    let mut flavor_raw = std::collections::HashSet::new();
+    flavor_raw.insert(
+        raw_llbc
+            .type_by_id(0)
+            .expect("RawStruct")
+            .item_meta
+            .name_path_str()
+            .to_string(),
+    );
+    assert!(
+        !crate::local_crates::with_local_crate_root("fixture", || {
+            declared_gc_of(&raw_ty, &raw_llbc, &empty_gc, &flavor_raw)
+        }),
+        "flavor-raw pointee is not GC"
+    );
+
+    let u8_ty = raw_mut_ptr(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}}));
+    assert!(
+        !declared_gc_of(&u8_ty, &array_llbc, &empty_gc, &empty_raw),
+        "*mut u8 is a primitive address"
     );
 }
 

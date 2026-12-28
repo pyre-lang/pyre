@@ -4712,6 +4712,26 @@ fn funccall_passthrough_2(
     passthrough_args1_funcrun_obj(code, &[a0, a1])
 }
 
+/// `function.py Function.funccall_valuestack` PASSTHROUGHARGS1 arm:
+/// `code.funcrun_obj(self, w_obj, args)`.
+///
+/// Residual for the reason [`crate::gateway::builtin_code_fastcall_1`] gives:
+/// `func_args1` may hold a function that has no one-word entry.
+#[majit_macros::dont_look_inside]
+fn funccall_passthrough_valuestack(
+    code: PyObjectRef,
+    w_obj: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> PyObjectRef {
+    match unsafe { crate::gateway::builtin_code_passthrough1_funcrun_obj(code, w_obj, args) } {
+        Ok(v) => v,
+        Err(e) => {
+            crate::call::set_call_error(e);
+            pyre_object::PY_NULL
+        }
+    }
+}
+
 /// `BuiltinCodePassThroughArguments1.funcrun_obj` (`gateway.py`).
 ///
 /// `Function.funccall` PASSTHROUGHARGS1 is the call
@@ -4894,7 +4914,7 @@ fn sys_exc_info_direct_fn() -> Option<ExcInfoDirectFn> {
 /// - Fallback: allocate Vec via peekvalues + generic call path
 ///
 /// `function.py funccall_valuestack` has no loop and no `@jit.unroll_safe`.
-/// The PASSTHROUGHARGS1 rest is published inside `funcrun_obj`
+/// The PASSTHROUGHARGS1 rest is published by the `func__args__` body
 /// (`framework.py push_roots` / `pop_roots`).
 pub fn funccall_valuestack(
     func: PyObjectRef,
@@ -5105,13 +5125,8 @@ pub fn funccall_valuestack(
         }
     }
 
-    // function.py:194-199 — PASSTHROUGHARGS1 dispatch.
-    // BuiltinCodePassThroughArguments1.funcrun_obj calls
-    // `self.func__args__(space, w_obj, args)` with the receiver separate
-    // from the Arguments rest. It prepends the receiver only on
-    // DescrMismatch (`args.prepend(w_obj)`). Pyre's BuiltinCodeFn takes a
-    // flat slice, so the peek/Arguments split is structural — the closure
-    // sees `[w_obj, ...rest]`.
+    // `function.py funccall_valuestack` PASSTHROUGHARGS1 arm:
+    // `code.funcrun_obj(self, w_obj, args)`.
     if !natural_arity_call
         && fast_natural_arity == crate::BuiltinCodeFlags::PASSTHROUGHARGS1.bits() as usize
         && nargs >= 1
@@ -5135,7 +5150,7 @@ pub fn funccall_valuestack(
         let code = _entry_roots.get(pair_base);
         let w_obj = _entry_roots.get(pair_base + 1);
         unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-        return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(code, w_obj, &args);
+        return funccall_passthrough_valuestack(code, w_obj, &args);
     }
 
     // function.py:201-203 — fallback: build Arguments via make_arguments
@@ -5263,8 +5278,7 @@ fn _flat_pycall_defaults(
     //
     // Free-function `pin_roots`: `_roots.publish(&[func, code, defs])`
     // lowers the temporary array as `newlist` and the annotator then casts
-    // that list to RootScope, which skips `funccall_valuestack` and leaves
-    // `funcrun_obj`'s Vec argument typed Ref.
+    // that list to RootScope, which skips `funccall_valuestack`.
     let _roots = pyre_object::gc_roots::push_roots();
     let inputs_base = pyre_object::gc_roots::pin_roots(&[func, code, defs as PyObjectRef]);
     let func = _roots.get(inputs_base);

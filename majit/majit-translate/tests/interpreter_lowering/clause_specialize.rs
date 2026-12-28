@@ -45,8 +45,8 @@ fn dict_program_graphs() {
             "_orig_w_dict_lookup_identity_strategy",
             "dict_entries_insert_hashed",
             "dict_entries_value_set_at",
-            "get_value",
             "get_value_with_hash",
+            "getitem",
             "hash",
             "hash_of",
             "ll_dict_hash_of",
@@ -550,6 +550,58 @@ fn check_identitykey_get_slot_does_not_cast_objectkey_entry(program: &SemanticPr
     }
 }
 
+/// `ll_dict_copy` returns a new `DICT` whose `entries` is null or the copied
+/// array. Both name the `DICTENTRYARRAY` of this key and value
+/// (`get_ll_dict`), so the construction must not recast either onto the
+/// entry template without its arguments.
+#[test]
+fn clone_rooted_names_the_instantiated_entry_array() {
+    use majit_translate::model::cast_instance_root;
+
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict", "rordereddict_entries"],
+        &["w_dict_copy_object_strategy"],
+    )
+    .expect("lower w_dict_copy_object_strategy");
+
+    let specs: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| f.name.contains("clone_rooted__spec_ObjectKey"))
+        .collect();
+    assert!(
+        !specs.is_empty(),
+        "expected ObjectKey clone_rooted spec, got {:?}",
+        program
+            .functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    for spec in &specs {
+        let template_casts: Vec<_> = spec
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| {
+                let root = cast_instance_root(&op.kind)?;
+                let (_, tail) = root.split_once("rordereddict_entries::Entry")?;
+                (!tail.starts_with('<')).then(|| root.to_string())
+            })
+            .collect();
+        assert!(
+            template_casts.is_empty(),
+            "{} recasts onto the entry template, casts {template_casts:?}, ops {:?}",
+            spec.name,
+            op_kinds(spec.graph())
+        );
+    }
+}
+
 /// `rordereddict.py` `_ll_dict_setitem_lookup_done` binds
 /// `entry = d.entries[i]` as InteriorPtr of `DICTENTRY` (`lltype.py`
 /// `Struct` in `GcArray`). A classdef recast onto `Entry<K, V>` is
@@ -796,7 +848,7 @@ fn check_int_strategy_getitem_calls_hash_of_and_lookup(program: &SemanticProgram
     let mut calls = Vec::new();
     for f in &program.functions {
         if !(f.name.contains("w_dict_lookup_int_strategy")
-            || f.name.contains("get_value")
+            || f.name.contains("getitem")
             || f.name.contains("ll_dict_lookup"))
         {
             continue;
@@ -813,7 +865,7 @@ fn check_int_strategy_getitem_calls_hash_of_and_lookup(program: &SemanticProgram
             let leaf = segments.last().map(String::as_str).unwrap_or("");
             if leaf.contains("hash_of")
                 || leaf.contains("ll_dict_lookup")
-                || leaf.contains("get_value")
+                || leaf.contains("getitem")
             {
                 calls.push(format!(
                     "{} -> {} argc={}",
@@ -1078,6 +1130,112 @@ fn rdict_hash_of_is_looked_inside() {
         !calls.iter().any(|s| s.as_slice() == ["Hash", "hash"]),
         "BytesKey Hash::hash must not residualize the trait method; calls={calls:?}"
     );
+}
+
+/// `ll_dict_getitem` hashes a borrowed key: `<&K as Hash>::hash` runs
+/// `K::hash`, so each typed table's `ll_dict_hash_of` has a graph.
+#[test]
+fn borrowed_key_hash_runs_the_key_hash() {
+    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        HostStaticAddrs::default(),
+        &["dictmultiobject", "rordereddict", "lowlevel_string"],
+        &[
+            "w_dict_lookup_unicode_strategy",
+            "w_dict_lookup_bytes_strategy",
+            "getitem",
+            "hash_of",
+            "ll_dict_hash_of",
+            "hash",
+        ],
+    )
+    .expect("lower borrowed-key Hash::hash");
+    let leaf = |s: &[String]| s.last().cloned().unwrap_or_default();
+    let calls = |name: &str, callee: &str| -> Vec<String> {
+        program
+            .functions
+            .iter()
+            .filter(|f| {
+                f.name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&f.name)
+                    .starts_with(name)
+            })
+            .flat_map(|f| &f.graph().blocks)
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(leaf(segments)),
+                _ => None,
+            })
+            .filter(|l| l.starts_with(callee))
+            .collect()
+    };
+    for key in ["UnicodeKey", "BytesKey"] {
+        let getitem = format!("getitem__spec_{key}_");
+        let hash_of = calls(&getitem, "hash_of__spec_");
+        assert_eq!(
+            hash_of.len(),
+            1,
+            "{getitem} hashes its key once: {hash_of:?}"
+        );
+        let ll_hash_of = calls(&hash_of[0], "ll_dict_hash_of__spec_");
+        assert_eq!(ll_hash_of.len(), 1, "{} -> {ll_hash_of:?}", hash_of[0]);
+        let hash = calls(&ll_hash_of[0], "hash__spec_");
+        assert_eq!(
+            hash.len(),
+            1,
+            "{} must Call {key}'s own hash body, got {hash:?}",
+            ll_hash_of[0]
+        );
+    }
+}
+
+/// `_hash_string` reads `s[0]` of the bytes it is passed, so the digest of a
+/// name has a graph down to its byte reads.
+#[test]
+fn string_digest_reads_its_first_byte() {
+    let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(&llbc),
+        HostStaticAddrs::default(),
+        &["lowlevel_string"],
+        &["hash_string_bytes"],
+    )
+    .expect("lower hash_string_bytes");
+    let digest = program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("hash_string_bytes"))
+        .expect("hash_string_bytes has a graph");
+    let ops: Vec<&OpKind> = digest
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .map(|op| &op.kind)
+        .collect();
+    let byte_reads = ops
+        .iter()
+        .filter(|op| matches!(op, OpKind::RawLoad { itemsize: 1, .. }))
+        .count();
+    assert_eq!(byte_reads, 2, "`s[0]` and the loop's `s[i]`: {ops:?}");
+    for op in ops {
+        assert!(!matches!(op, OpKind::ArrayRead { .. }), "{op:?}");
+        if let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } = op
+        {
+            // The window is `{data, len}`: its length is not read off `data`.
+            let leaf = segments.last().map(String::as_str);
+            assert!(!matches!(leaf, Some("first" | "__len")), "{op:?}");
+        }
+    }
 }
 
 /// IntegerRepr `Hash::hash` (`rint.py` `ll_hash_int`): `&mut H` is the

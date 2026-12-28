@@ -1008,6 +1008,9 @@ macro_rules! mapdict_mixin_access {
             }
             fn $set_map(obj: $crate::PyObjectRef, map: $crate::mapdict::MapRef) {
                 majit_ir::icf_identity!(::core::concat!(::core::module_path!(), "::", stringify!($access), "::set_map"));
+                // `rewrite.py handle_write_barrier_setfield` supplies the
+                // barrier of a traced store; native execution runs it here.
+                $crate::gc_hook::gc_store_write_barrier(obj as $crate::gc_hook::GCREF);
                 unsafe {
                     (*(obj as *mut $ty)).map = map;
                 }
@@ -1125,8 +1128,7 @@ pub unsafe fn mapdict_typed_load_map(obj: crate::PyObjectRef) -> MapRef {
 /// (`MapdictStorageMixin._set_mapdict_map`).
 ///
 /// # Safety
-/// `obj` must be a live mapdict carrier. The caller has already issued
-/// the write barrier.
+/// `obj` must be a live mapdict carrier. The slot issues the write barrier.
 #[inline]
 pub unsafe fn mapdict_typed_store_map(obj: crate::PyObjectRef, map: MapRef) {
     if obj.is_null() {

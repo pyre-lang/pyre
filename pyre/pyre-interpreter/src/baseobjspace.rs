@@ -902,9 +902,13 @@ impl SpaceCallable<SpaceHandle> for SpaceCacheClass {
     }
 }
 
-/// One space-owned `W_Root` slot: written at initialization or when a space
-/// cache first publishes it, then rewritten only by the collector through
-/// [`ObjSpace::walk_cache_roots`].
+/// One `space.w_*` attribute: written while the space initializes, then
+/// rewritten only by the collector through [`ObjSpace::walk_cache_roots`].
+///
+/// `W_Root` attributes of the prebuilt space are constants upstream
+/// (`FrozenDesc`), so the slot is immutable to the JIT. A slot a space cache
+/// fills on demand is a [`CacheAttr`].
+#[majit_macros::jit_immutable_fields("__pos_0")]
 pub struct SpaceAttr(std::cell::UnsafeCell<PyObjectRef>);
 
 // Written once during space initialization, then only by the collector.
@@ -940,6 +944,40 @@ impl SpaceAttr {
 impl Default for SpaceAttr {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One `W_Root` slot of a `space.fromcache` instance, null until the cache
+/// first computes it. The collector rewrites it through
+/// [`ObjSpace::walk_cache_roots`].
+pub struct CacheAttr(std::cell::UnsafeCell<PyObjectRef>);
+
+unsafe impl Sync for CacheAttr {}
+unsafe impl Send for CacheAttr {}
+
+impl CacheAttr {
+    pub const fn null() -> Self {
+        Self(std::cell::UnsafeCell::new(std::ptr::null_mut()))
+    }
+
+    /// The attribute, or null before the cache computed it.
+    #[inline]
+    pub fn get(&self) -> PyObjectRef {
+        unsafe { *self.0.get() }
+    }
+
+    /// The cache is prebuilt, so the store is a prebuilt-family store
+    /// (`remember_young_pointer`).
+    pub(crate) fn set(&self, w_obj: PyObjectRef) {
+        unsafe { *self.0.get() = w_obj };
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+    }
+
+    pub(crate) fn walk(&self, forward: &mut dyn FnMut(&mut PyObjectRef)) {
+        let slot = unsafe { &mut *self.0.get() };
+        if !slot.is_null() {
+            forward(slot);
+        }
     }
 }
 
@@ -6195,7 +6233,8 @@ pub(crate) unsafe fn setitem_list(
     let mut index = index;
     let mut value = value;
     if is_slice(index) {
-        return setitem_list_slice(obj, index, value);
+        setitem_list_slice(obj, index, value)?;
+        return Ok(w_none());
     }
     // `descr_setitem`: getindex_w(index, IndexError, "list") — coercion
     // inlined for the same rtyper reason as `getitem_list`.
@@ -6244,140 +6283,132 @@ pub(crate) unsafe fn setitem_list(
     }
 }
 
+/// `listobject.py descr_setitem`, the `W_SliceObject` arm.
+///
+/// [3.15-spec] `list_ass_subscript_lock_held` (v3.15.0 Objects/listobject.c)
+/// unpacks the slice, materializes the source, and only then adjusts the
+/// bounds to the live length: reading the source can resize `obj`.
+/// listobject.py adjusts them before `listview`.
 #[inline(never)]
 pub unsafe fn setitem_list_slice(
-    obj: PyObjectRef,
-    index: PyObjectRef,
-    value: PyObjectRef,
-) -> PyResult {
-    // `STORE_SUBSCR` pops all three operands off the value stack before
-    // dispatching here, so the frame no longer roots any of them and each is a
-    // bare address. Every step below can collect — `slice_unpack` honors
-    // `__index__`, `collect_iterable` runs the iterable's own Python code, and
-    // both list constructors allocate — so publish the operands on the shadow
-    // stack first and read each one back after any step that can collect.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, value, index]);
-    let value_slot = obj_slot + 1;
-    let index_slot = obj_slot + 2;
-    // CPython 3.14 `list_ass_subscript_lock_held`: unpack the slice first,
-    // materialize the replacement next, and only then adjust the bounds
-    // against the list's live length. Materializing an arbitrary iterable may
-    // mutate `obj` (gh-120384), so using its earlier length is incorrect.
-    let index = pyre_object::gc_roots::shadow_stack_get(index_slot);
-    let (raw_start, raw_stop, step) = crate::sliceobject::slice_unpack(
-        w_slice_get_start(index),
-        w_slice_get_stop(index),
-        w_slice_get_step(index),
-    )?;
-    // PyPy listobject.py:709-714 wraps non-list iterables into a temporary
-    // W_ListObject so the strategy-aware setslice path sees a list operand.
-    // CPython additionally protects `a[::-1] = a` with a shallow copy.
-    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    let value = pyre_object::gc_roots::shadow_stack_get(value_slot);
-    let w_other = if obj == value {
-        let items = pyre_object::listobject::w_list_items_copy_as_vec_mode(
-            value,
-            majit_metainterp::jit::we_are_jitted(),
-        );
-        if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        crate::runtime_ops::obj_or_memory_error(pyre_object::listobject::w_list_new(items))?
-    } else if pyre_object::is_list(value) {
+    mut obj: PyObjectRef,
+    mut index: PyObjectRef,
+    mut value: PyObjectRef,
+) -> Result<(), PyError> {
+    let (start, stop, step) = pyre_object::with_roots!(obj, index, value => {
+        crate::sliceobject::slice_unpack(
+            w_slice_get_start(index),
+            w_slice_get_stop(index),
+            w_slice_get_step(index),
+        )
+    })?;
+    let w_other = if std::ptr::eq(obj, value) || pyre_object::pyobject::is_exact_list(value) {
         value
     } else {
-        let items = crate::builtins::collect_iterable(value)?;
-        crate::runtime_ops::obj_or_memory_error(pyre_object::listobject::w_list_new(items))?
+        pyre_object::with_roots!(obj, value => setslice_sequence(value))?
     };
-    let other_slot = pyre_object::gc_roots::shadow_stack_len();
-    let w_other = pyre_object::gc_roots::pin_root(w_other);
-    let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let len = w_list_len(obj) as i64;
-    let (start, stop, step, slicelength) =
-        crate::sliceobject::slice_adjust_indices(raw_start, raw_stop, step, len);
-    if step == 1 {
-        let s_lo = start.max(0) as usize;
-        // listobject.py passes `(start, step, slicelength)` to `setslice`;
-        // its contiguous replacement range is therefore
-        // `start..start+slicelength`.  A normalized slice such as `5:2`
-        // has zero length and inserts/deletes at 5, rather than forming the
-        // invalid Rust range `5..2`.
-        let s_hi = stop.max(start).max(0) as usize;
-        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        let w_other = pyre_object::gc_roots::shadow_stack_get(other_slot);
-        pyre_object::listobject::w_list_setslice_mode(
-            obj,
-            s_lo,
-            s_hi,
-            w_other,
-            majit_metainterp::jit::we_are_jitted(),
-        )
-        .map_err(|_| {
-            if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                crate::runtime_ops::fetch_memory_error()
-            } else {
-                panic!("w_other is always a valid list")
+    let (start, _stop, step, slicelength) =
+        crate::sliceobject::slice_adjust_indices(start, stop, step, len);
+    list_setslice(obj, start, step, slicelength, w_other)
+}
+
+/// `listobject.py descr_setitem`: `W_ListObject(space, space.listview(w_any))`.
+///
+/// [3.15-spec] `list_ass_subscript_lock_held` (v3.15.0 Objects/listobject.c)
+/// uses `PySequence_Fast`: a list or tuple subclass is read through its own
+/// `__iter__`, and a TypeError raised while obtaining the iterator is
+/// replaced. listobject.py reads every `W_ListObject` directly and keeps the
+/// error of `listview`.
+fn setslice_sequence(value: PyObjectRef) -> PyResult {
+    let mut w_iterable = if unsafe { pyre_object::pyobject::is_exact_tuple(value) } {
+        value
+    } else {
+        match iter(value) {
+            Ok(w_iter) => w_iter,
+            Err(e) if e.kind == PyErrorKind::TypeError => {
+                return Err(PyError::type_error(
+                    "must assign iterable to extended slice",
+                ));
             }
-        })?;
-        return Ok(w_none());
-    }
-    // Extended slice: `pypy/objspace/std/listobject.py
-    // W_ListObject.descr_setitem` enforces equal length
-    // ("attempt to assign sequence of size %d to extended
-    // slice of size %d") and writes positions in order.
-    let mut indices = Vec::with_capacity(slicelength as usize);
-    let mut i = start;
-    for n in 0..slicelength {
-        indices.push(i);
-        // Do not compute an unused successor: `step` may have been clamped
-        // from an arbitrarily large Python integer to i64::MAX.
-        if n + 1 < slicelength {
-            i += step;
+            Err(e) => return Err(e),
         }
+    };
+    let mut w_other = pyre_object::with_roots!(w_iterable => pyre_object::w_list_new_empty());
+    if w_other.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
-    let w_other = pyre_object::gc_roots::shadow_stack_get(other_slot);
-    let other_len = pyre_object::w_list_len(w_other);
-    if other_len != indices.len() {
-        return Err(PyError::new(
-            PyErrorKind::ValueError,
-            format!(
-                "attempt to assign sequence of size {} to extended slice of size {}",
-                other_len,
-                indices.len()
-            ),
-        ));
-    }
-    // Walked by index rather than `.iter().enumerate()`: `Enumerate::next` is
-    // an unregistered foreign leaf that stops this graph, and the position is
-    // already needed as `k`.  `listobject.py setitem__List_ANY_ANY`'s extended
-    // arm spells the same walk as a plain `range` loop.
-    let mut k = 0usize;
-    while k < indices.len() {
-        let idx = indices[k];
-        // A store can switch the receiver's strategy, and that allocates, so
-        // both lists are re-read from their slots on every iteration and the
-        // item is published before the store that may collect. The item's slot
-        // is bracketed per iteration, or a long extended slice would push one
-        // root per element and never pop them.
-        let _item_roots = pyre_object::gc_roots::push_roots();
-        let w_other = pyre_object::gc_roots::shadow_stack_get(other_slot);
-        let item =
-            pyre_object::w_list_getitem(w_other, k as i64).expect("k < other_len by construction");
-        let item_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(item);
-        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        let item = pyre_object::gc_roots::shadow_stack_get(item_slot);
-        if !pyre_object::w_list_setitem(obj, idx, item) {
-            return if pyre_object::gc_hook::gc_alloc_failed_pending() {
-                Err(crate::runtime_ops::fetch_memory_error())
-            } else {
-                Err(PyError::index_error("list assignment index out of range"))
+    pyre_object::with_roots!(w_other, w_iterable => {
+        crate::type_methods::list_extend_items(w_other, w_iterable)
+    })?;
+    Ok(w_other)
+}
+
+/// `W_ListObject.setslice`: `strategy.setslice(w_list, start, step,
+/// slicelength, w_other)`. A trace calls it, because the strategy bodies
+/// loop over the items.
+pub(crate) fn list_setslice(
+    mut obj: PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    mut w_other: PyObjectRef,
+) -> Result<(), PyError> {
+    unsafe {
+        let len2 = w_list_len(w_other) as i64;
+        if len2 == slicelength {
+            if step < 0 && std::ptr::eq(obj, w_other) {
+                // `other_items is items and step is < 0`: `items.reverse()`.
+                pyre_object::listobject::w_list_reverse(obj);
+                if pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                return Ok(());
+            }
+            if pyre_object::listobject::w_list_setslice_same_length(
+                obj,
+                start,
+                step,
+                slicelength,
+                w_other,
+            ) {
+                return Ok(());
+            }
+        } else if step != 1 {
+            // No resize for extended slices.
+            return Err(PyError::value_error(format!(
+                "attempt to assign sequence of size {len2} to extended slice of size {slicelength}"
+            )));
+        }
+        if step == 1 {
+            return pyre_object::listobject::w_list_setslice(
+                obj,
+                start as usize,
+                (start + slicelength) as usize,
+                w_other,
+            )
+            .map_err(|_| crate::runtime_ops::fetch_memory_error());
+        }
+        let mut i = 0;
+        while i < len2 {
+            // Wrapping an unboxed item allocates, and so does the store when
+            // it switches the strategy of the receiver.
+            let item = pyre_object::with_roots!(obj, w_other => w_list_getitem(w_other, i));
+            let stored = match item {
+                Some(mut item) if !item.is_null() => {
+                    pyre_object::with_roots!(obj, w_other, item => {
+                        w_list_setitem(obj, start + i * step, item)
+                    })
+                }
+                _ => false,
             };
+            if !stored {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
+            i += 1;
         }
-        k += 1;
+        Ok(())
     }
-    Ok(w_none())
 }
 
 /// Resolve a sequence subscript index (`getindex_w(index, IndexError, descr)`):
@@ -7428,7 +7459,7 @@ pub fn getdict(mut obj: PyObjectRef) -> PyResult {
         return Ok(unsafe { pyre_object::interp_exceptions::w_exception_getdict(obj) });
     }
     // interp_iobase.py W_IOBase.getdict
-    if crate::module::_io::iobase_read_dict(obj).is_some() {
+    if crate::module::_io::is_iobase(obj) {
         return Ok(unsafe { crate::module::_io::iobase_getdict(obj) });
     }
     let w_type = match crate::typedef::r#type(obj) {
@@ -7584,7 +7615,7 @@ pub fn setdict(obj: PyObjectRef, w_dict: PyObjectRef) -> Result<(), PyError> {
     }
     // W_Root.setdict — typed IO payloads have no setdict override
     // (interp_iobase.py W_IOBase uses descr_set_dict → this method).
-    if crate::module::_io::iobase_read_dict(obj).is_some() {
+    if crate::module::_io::is_iobase(obj) {
         return Err(PyError::type_error(format!(
             "attribute '__dict__' of {} objects is not writable",
             object_functionstr_type_name(obj),
@@ -7745,7 +7776,7 @@ pub(crate) fn getdictvalue(obj: PyObjectRef, name: &str) -> Result<Option<PyObje
     // interp_iobase.py W_IOBase.getdictvalue — a typed IO payload owns
     // `w_dict` (`typedef.hasdict`), so `_getusercls` does not mix in
     // `MapdictDictSupport`. A null `w_dict` is a miss and does not allocate.
-    if crate::module::_io::iobase_read_dict(obj).is_some() {
+    if crate::module::_io::is_iobase(obj) {
         return unsafe { crate::module::_io::iobase_getdictvalue(obj, name) };
     }
     // mapdict.py `MapdictDictSupport.getdictvalue` overrides the
@@ -7773,17 +7804,9 @@ pub(crate) fn getdictvalue(obj: PyObjectRef, name: &str) -> Result<Option<PyObje
     getdictvalue_via_dict(obj, name)
 }
 
-/// `interp_iobase.py W_IOBase.w_dict` without allocating it.
-/// `Some(PY_NULL)` is a typed IO payload whose dictionary has not been
-/// created; `None` is every other layout.
-fn iobase_peek_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
-    crate::module::_io::iobase_read_dict(obj)
-}
-
-/// `W_BaseException.w_dict` without allocating it.
+/// `W_BaseException.w_dict` of an exception, without allocating it.
 ///
-/// `Some(PY_NULL)` is an exception whose dictionary has not been created;
-/// `None` is every other layout. A set dict goes through
+/// Null while the dictionary has not been created. A set dict goes through
 /// [`resolve_dict_backing`](crate::type_methods::resolve_dict_backing), so a
 /// dict subclass stored in the slot still answers attribute reads.
 ///
@@ -7796,25 +7819,25 @@ fn iobase_peek_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
 /// so both still report a 2-tuple. `getdict` and `getdictvalue` have no `@jit`
 /// hint. The only `@jit.unroll_safe` in `interp_exceptions.py` is
 /// `W_ImportError.descr_init`.
-fn exception_peek_dict_backing(obj: PyObjectRef) -> Option<PyObjectRef> {
-    if unsafe { !pyre_object::is_exception(obj) } {
-        return None;
-    }
+fn exception_peek_dict_backing(obj: PyObjectRef) -> PyObjectRef {
     let raw = unsafe { pyre_object::interp_exceptions::w_exception_peek_dict(obj) };
     if raw.is_null() {
-        return Some(PY_NULL);
+        return PY_NULL;
     }
-    Some(crate::type_methods::resolve_dict_backing(raw))
+    crate::type_methods::resolve_dict_backing(raw)
 }
 
 /// Instance dict for a probe that must leave an unset dictionary unset.
-/// `Some` covers `W_IOBase` and `W_BaseException` (the word may still be
-/// null). `None` means the caller resolves [`getdict`].
-fn peek_existing_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
-    if let Some(w_dict) = iobase_peek_dict(obj) {
-        return Some(w_dict);
+/// `W_IOBase` and `W_BaseException` answer their `w_dict` field, which may
+/// still be null. Every other layout resolves [`getdict_backing`].
+fn peek_dict_backing(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    if crate::module::_io::is_iobase(obj) {
+        return Ok(crate::module::_io::iobase_read_dict(obj));
     }
-    exception_peek_dict_backing(obj)
+    if unsafe { pyre_object::is_exception(obj) } {
+        return Ok(exception_peek_dict_backing(obj));
+    }
+    getdict_backing(obj)
 }
 
 /// Non-mapdict arm of [`getdictvalue`]: materialise the instance dict
@@ -7828,7 +7851,8 @@ pub(crate) fn getdictvalue_via_dict(
     mut obj: PyObjectRef,
     name: &str,
 ) -> Result<Option<PyObjectRef>, PyError> {
-    if let Some(w_dict) = pyre_object::with_roots!(obj => exception_peek_dict_backing(obj)) {
+    if unsafe { pyre_object::is_exception(obj) } {
+        let w_dict = exception_peek_dict_backing(obj);
         if w_dict.is_null() {
             return Ok(None);
         }
@@ -9189,11 +9213,7 @@ pub(crate) unsafe fn object_getattribute_surrogate(
         // allocating it. A surrogate name still probes that dict when
         // one already exists. `W_BaseException.getdict` would allocate
         // on the same miss; [`exception_peek_dict_backing`] does not.
-        let w_dict = match pyre_object::with_roots!(obj, w_name, w_type => peek_existing_dict(obj))
-        {
-            Some(w_dict) => w_dict,
-            None => pyre_object::with_roots!(obj, w_name, w_type => getdict_backing(obj))?,
-        };
+        let w_dict = pyre_object::with_roots!(obj, w_name, w_type => peek_dict_backing(obj))?;
         if !w_dict.is_null()
             && let Some(v) = pyre_object::with_roots!(obj, w_type => finditem(w_dict, w_name))?
             && !v.is_null()
@@ -11430,10 +11450,7 @@ pub(crate) fn object_getattr_miss(
     // `W_BaseException.getdict` does the same, and a dict created on this
     // miss is what `BaseException___reduce___impl` then packs.
     obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    let w_dict = match peek_existing_dict(obj) {
-        Some(w_dict) => w_dict,
-        None => getdict_backing(obj)?,
-    };
+    let w_dict = peek_dict_backing(obj)?;
     obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     if !w_dict.is_null() {
         // `w_dict` may use MapDictStrategy, whose storage is the backing
@@ -12773,11 +12790,13 @@ unsafe fn mutated_with(w_type: PyObjectRef, key: &str, key_absent: bool) {
             pyre_object::typeobject::new_version_tag(),
         );
     }
-    // typeobject.py:1475 computes `hasuserdel` only at creation; pyre's
-    // allocation path reads the flag (objspace.py:486), so a post-creation
-    // `__del__` assignment must set it too. Sticky like upstream — a later
-    // deletion leaves it set; registration on a type without `__del__` is
-    // a harmless no-op in _call_finalizer.
+    // [3.15-spec] `typeobject.py` computes `hasuserdel` only at creation and
+    // warns that a later `__del__` "will not be called"; v3.15.0 free-threading
+    // calls it (measured with `del_added_after_loop_compiled.py`), so the
+    // assignment sets the flag that `objspace.py allocate_instance` reads.
+    // The store invalidates loops that folded the old value (`hasuserdel?`).
+    // Sticky like upstream — a later deletion leaves it set; registration on a
+    // type without `__del__` is a harmless no-op in _call_finalizer.
     if !key_absent && key == "__del__" {
         pyre_object::w_type_set_hasuserdel(w_type, true);
     }
@@ -14788,7 +14807,7 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
         unsafe {
             instance_dict_does_not_shadow_wtf8(pyre_object::gc_roots::shadow_stack_get(base), name)?
         };
-    } else if iobase_peek_dict(pyre_object::gc_roots::shadow_stack_get(base)).is_some() {
+    } else if crate::module::_io::is_iobase(pyre_object::gc_roots::shadow_stack_get(base)) {
         // interp_iobase.py W_IOBase.getdictvalue leaves a null w_dict
         // untouched. No tracer guard covers the slot, so the fold declines.
         return None;
@@ -17433,7 +17452,7 @@ pub unsafe fn exception_attr_slot_fold(
     let stored = unsafe {
         match slot {
             ExceptionAttrSlot::Args => {
-                pyre_object::interp_exceptions::w_exception_get_args_storage(obj)
+                pyre_object::interp_exceptions::w_exception_get_args_storage(obj) as PyObjectRef
             }
             ExceptionAttrSlot::Context => {
                 pyre_object::interp_exceptions::w_exception_get_context(obj)
@@ -17500,7 +17519,9 @@ pub unsafe fn exception_attr_slot_fold(
 /// `wrappeditems` itself, so that array is stored with no second copy.
 /// Arity-2 `Cls_*` `tolist` allocates a new list, and every other
 /// iterable goes through `fixedview` into `ll_fixed_newlist`.
-unsafe fn coerce_to_list_for_args(value: PyObjectRef) -> Result<PyObjectRef, PyError> {
+unsafe fn coerce_to_list_for_args(
+    value: PyObjectRef,
+) -> Result<*mut pyre_object::FixedObjectArray, PyError> {
     if value.is_null() {
         return Ok(pyre_object::interp_exceptions::w_exception_args_new(vec![]));
     }
@@ -17515,7 +17536,7 @@ unsafe fn coerce_to_list_for_args(value: PyObjectRef) -> Result<PyObjectRef, PyE
         && builtin_iter_replacement(current(), &pyre_object::TUPLE_TYPE).is_none()
         && let Some(block) = unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(current()) }
     {
-        return Ok(block as PyObjectRef);
+        return Ok(block as *mut pyre_object::FixedObjectArray);
     }
     let items = fixedview(current(), -1)?;
     Ok(pyre_object::interp_exceptions::w_exception_args_new(items))
@@ -18056,10 +18077,16 @@ pub fn call(
 /// PyPy `descroperation.py call_args` — dispatch one structured
 /// `Arguments` instance without flattening its keyword half.
 ///
-/// `Function.call_args` → `PyCode.funcrun` → `Arguments.parse_into_scope`.
-/// `_Method.call_args` prepends the instance and recurses. Everything else
-/// forwards the original `keyword_names_w` objects through
-/// `call_with_kwargs_in_ctx_impl` (builtins, types, `__call__`).
+/// `Function.call_args` → `PyCode.funcrun` → `Arguments.parse_into_scope`
+/// for user bytecode. Builtin Function carriers stay on the residual tail
+/// (`Function.call_args` body not ported yet). `_Method.call_args` prepends
+/// the instance and recurses. Everything else looks up `__call__` on the
+/// callable's type (method cache) and, when the descriptor is a Function
+/// carrier, `get_and_call_args` first arm: `descr.call_obj_args(w_obj, args)`.
+/// A missing or non-Function descriptor falls to the residual tail
+/// (`space.get` + recursive `call_args` not ported yet). The `nkw` split
+/// lives only inside that residual tail.
+#[pyre_macros::gc_roots]
 pub fn call_args(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
@@ -18073,19 +18100,42 @@ pub fn call_args(
         if crate::call::is_user_pycode_function(func) {
             return crate::call::funcrun_obj(func, receiver, args);
         }
-        // `argument.py prepend` builds a new `Arguments`, then
-        // `_Method.call_args` recurses. Pin `func` across that malloc.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let func_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(func);
-        let receiver = pyre_object::gc_roots::pin_root(receiver);
+        // `function.py _Method.call_args`:
+        // `return space.call_args(self.w_function, args.prepend(w_instance))`.
+        // `prepend` collects only while it builds the MemoryError of a
+        // refused malloc.
         let prepended = args.prepend(receiver)?;
-        let prepended = crate::rooted_arguments!(prepended);
-        return call_args(
-            pyre_object::gc_roots::shadow_stack_get(func_slot),
-            &prepended,
-        );
+        return call_args(func, &prepended);
     }
+    // descroperation.py call_args: `isinstance(w_obj, Function): return
+    // w_obj.call_args(args)`. The builtin-code body is not ported yet
+    // and stays residual.
+    if unsafe { crate::is_function_carrier(callable) } {
+        return call_args_residual(callable, args);
+    }
+    // descroperation.py call_args: `w_descr = space.lookup(w_obj, '__call__')`.
+    // `lookup` → `lookup_in_type` → `lookup_in_type_where_wtf8` is the
+    // method-cache path (`promote` + `version_tag`).
+    let w_descr = unsafe { lookup(callable, "__call__") };
+    if let Some(w_descr) = w_descr {
+        if unsafe { crate::is_function_carrier(w_descr) } {
+            // descroperation.py get_and_call_args first arm:
+            // `descr.call_obj_args(w_obj, args)`.
+            return crate::call::call_obj_args_arguments(w_descr, callable, args);
+        }
+    }
+    // space.get + recursive call_args arm not ported yet.
+    call_args_residual(callable, args)
+}
+
+/// Residual tail of `descroperation.py call_args`: keyword pairs vs
+/// positional `call_callable_in_ctx`. Shared by builtin Function
+/// carriers, the non-Function `__call__` fallback, and
+/// `Function.call_obj_args` for non-passthrough builtin code.
+pub(crate) fn call_args_residual(
+    callable: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> Result<PyObjectRef, PyError> {
     let nkw = crate::argument::arguments_keyword_count(args);
     if nkw != 0 {
         return call_args_keyword_pairs(callable, args);
@@ -24472,7 +24522,7 @@ pub(crate) fn dict_iter_descr_next(obj: PyObjectRef) -> PyResult {
         // `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots`
         // reload the live locals after that call; the cursor stores and
         // the strategy check read those words.
-        let cursor = dv::w_dict_view_iterator_get_slot(obj);
+        let cursor = dv::w_dict_view_iterator_slot_in_current_table(obj, dict);
         let kind = dv::w_dict_view_iterator_get_kind(obj);
         let _roots = pyre_object::gc_roots::push_roots();
         let walk_base = pyre_object::gc_roots::pin_roots(&[obj, dict]);
@@ -29498,7 +29548,10 @@ mod tests {
         set_args(roots.get(tup_slot));
         let block = unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(roots.get(tup_slot)) }
             .expect("array-backed tuple");
-        assert!(std::ptr::eq(stored(), block as PyObjectRef));
+        assert!(std::ptr::eq(
+            stored(),
+            block as *mut pyre_object::FixedObjectArray
+        ));
         let view =
             unsafe { pyre_object::interp_exceptions::w_exception_get_args(roots.get(exc_slot)) };
         assert!(!std::ptr::eq(view, roots.get(tup_slot)));
@@ -29512,7 +29565,10 @@ mod tests {
         let empty_block =
             unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(roots.get(empty_slot)) }
                 .expect("empty tuple still has an items block");
-        assert!(std::ptr::eq(stored(), empty_block as PyObjectRef));
+        assert!(std::ptr::eq(
+            stored(),
+            empty_block as *mut pyre_object::FixedObjectArray
+        ));
 
         let pair = pyre_object::w_tuple_new(vec![w_int_new(4), w_int_new(5)]);
         assert!(unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(pair) }.is_none());
@@ -29545,14 +29601,20 @@ mod tests {
         let sub_block =
             unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(roots.get(sub_slot)) }
                 .expect("subclass stays array-backed, including length 2");
-        assert!(std::ptr::eq(stored(), sub_block as PyObjectRef));
+        assert!(std::ptr::eq(
+            stored(),
+            sub_block as *mut pyre_object::FixedObjectArray
+        ));
 
         let inner = pyre_object::w_tuple_new(vec![w_int_new(9)]);
         let inner_slot = roots.pin_roots(&[inner]);
         let lst = w_list_new(vec![roots.get(inner_slot)]);
         let list_slot = roots.pin_roots(&[lst]);
         set_args(roots.get(list_slot));
-        assert!(!std::ptr::eq(stored(), roots.get(list_slot)));
+        assert!(!std::ptr::eq(
+            stored(),
+            roots.get(list_slot) as *mut pyre_object::FixedObjectArray
+        ));
         assert!(std::ptr::eq(
             unsafe { pyre_object::interp_exceptions::rlist_getitem(stored(), 0) },
             roots.get(inner_slot)

@@ -456,6 +456,22 @@ pub fn is_unknown_indirect_call_target(target: &CallTarget) -> bool {
     }
 }
 
+/// `FUNC.ARGS` type of a parameter declared `ty` with `class_root`.
+///
+/// A parameter of a function-item type accepts exactly one function, so
+/// its repr is `rpbc.py` `FunctionRepr`, whose `lowleveltype` is `Void`.
+/// The `Input` op keeps `Ref(None)` with the `"fn"` root
+/// (`tyref_fn_def_input_class_root`) because the annotator reads the
+/// `SomePBC` there. A function *pointer* parameter is `Int` with a
+/// signature root and keeps its word (`FunctionsPBCRepr`).
+pub fn input_func_arg_type(ty: &ValueType, class_root: Option<&str>) -> ValueType {
+    if matches!(ty, ValueType::Ref(None)) && class_root == Some("fn") {
+        ValueType::Void
+    } else {
+        ty.clone()
+    }
+}
+
 pub fn fn_const_segments(target: &CallTarget) -> Option<&[String]> {
     match target {
         CallTarget::FunctionPath { segments, .. }
@@ -527,7 +543,8 @@ pub fn is_str_const_define(kind: &OpKind) -> bool {
     )
 }
 
-/// A zero-argument `core::ptr::null_mut()` / `core::ptr::null()` call.
+/// A zero-argument `core::ptr::null_mut()` / `core::ptr::null()` call
+/// (`std::ptr` is the same re-export).
 ///
 /// `lltype.nullptr(T)`; `rbuiltin.py` `rtype_const_result` turns it into
 /// a Constant. No side effect. F1 (`op_is_removable`) uses this;
@@ -536,7 +553,10 @@ pub fn is_core_ptr_null_call(kind: &OpKind) -> bool {
     match kind {
         OpKind::Call { target, args, .. } if args.is_empty() => {
             let name = target.to_string();
-            name == "core::ptr::null_mut" || name == "core::ptr::null"
+            name == "core::ptr::null_mut"
+                || name == "core::ptr::null"
+                || name == "std::ptr::null_mut"
+                || name == "std::ptr::null"
         }
         _ => false,
     }
@@ -5162,7 +5182,7 @@ pub enum InlineFieldShape {
 /// (`lltype.py` `Struct._first_struct`: declared field 0 at ABI offset 0),
 /// plus the leaves `collect_by_value_struct_leaves` returns.
 ///
-/// `offset_zero` is `None` when the Charon layout is unavailable.
+/// `offset_zero` is `None` when that relation is unknown.
 /// `offset` / `size` / `align` / `owner_is_gc` are the physical layout of
 /// that field; `heaptracker.all_fielddescrs` emits `leaves`, never the
 /// containing Struct field itself.
@@ -5806,6 +5826,19 @@ pub(crate) fn lower_inlined_struct_field_writes(
             .splice(rewrite.op..=rewrite.op, replacement);
     }
     Ok(rewritten)
+}
+
+/// `simple_call(lltype.cast_ptr_to_int, p)`, the call `push_cast_ptr_to_int`
+/// emits.
+fn is_cast_ptr_to_int_path(segments: &[String], args: &[LinkArg]) -> bool {
+    args.len() == 1
+        && segments.iter().map(String::as_str).eq([
+            "rpython",
+            "rtyper",
+            "lltypesystem",
+            "lltype",
+            "cast_ptr_to_int",
+        ])
 }
 
 /// Fuse the boxing-constructor idiom into a native GC allocation.
@@ -6965,8 +6998,10 @@ pub fn fuse_boxing_alloc_with(
     /// Resolve `var` to the constant address `terminal` reads off its producer.
     ///
     /// The walk itself is shared by every header spelling: it steps through
-    /// `__cast_instance_intrinsic[<root>]` pointer reinterprets, and through the
-    /// links when `var` is a `Block.inputargs` phi rather than an op result.
+    /// `__cast_instance_intrinsic[<root>]` pointer reinterprets and
+    /// `cast_ptr_to_int` (a stored class word is the constant's own address),
+    /// and through the links when `var` is a `Block.inputargs` phi rather than
+    /// an op result.
     /// A boxing cluster whose header stores sit before a call is exactly that
     /// shape — each call ends a block, so the header value crosses the
     /// boundary as a link arg while its producer stays in the predecessor.
@@ -7025,8 +7060,9 @@ pub fn fuse_boxing_alloc_with(
             args,
             ..
         } = &producer.kind
-            && segments.first().map(String::as_str)
+            && (segments.first().map(String::as_str)
                 == Some(crate::runtime_names::shims::CAST_INSTANCE)
+                || is_cast_ptr_to_int_path(segments, args))
             && let Some(operand) = args.first().and_then(LinkArg::as_variable)
         {
             return resolve_addr(graph, operand, depth - 1, terminal);
@@ -8799,11 +8835,10 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
     // has no CallControl, so the class-word test is the field that rewrite
     // ignores (`PyObject.ob_type`).
     let is_typeptr_field = |field: &FieldDescriptor| {
-        let owner_leaf = field
-            .owner_root
-            .as_deref()
-            .map(|owner| owner.rsplit("::").next().unwrap_or(owner));
-        field.name == "ob_type" && owner_leaf == Some("PyObject")
+        crate::codewriter::heaptracker::is_object_header_typeptr(
+            field.owner_root.as_deref().unwrap_or(""),
+            &field.name,
+        )
     };
 
     let is_removable_producer = |kind: &OpKind| {
@@ -8826,19 +8861,14 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } if args.len() == 1
-                && (segments.iter().map(String::as_str).eq([
-                    "rpython",
-                    "rtyper",
-                    "lltypesystem",
-                    "lltype",
-                    "cast_ptr_to_int",
-                ]) || segments.iter().map(String::as_str).eq([
-                    "rpython",
-                    "rlib",
-                    "rarithmetic",
-                    "r_uint",
-                ])) =>
+            } if is_cast_ptr_to_int_path(segments, args)
+                || args.len() == 1
+                    && segments.iter().map(String::as_str).eq([
+                        "rpython",
+                        "rlib",
+                        "rarithmetic",
+                        "r_uint",
+                    ]) =>
             {
                 true
             }
@@ -9029,9 +9059,7 @@ pub(crate) fn prune_dead_boxing_remnants(graph: &mut FunctionGraph) -> usize {
                 || matches!(&op.kind, OpKind::FieldWrite { base, .. } if dead.contains(base))
                 || matches!(
                     &op.kind,
-                    OpKind::FieldWrite { field, value, .. }
-                        if is_typeptr_field(field)
-                            && value.as_variable().is_some_and(|v| dead.contains(v))
+                    OpKind::FieldWrite { field, .. } if is_typeptr_field(field)
                 );
             if drop {
                 removed += 1;
@@ -12010,7 +12038,8 @@ impl FunctionGraph {
     ///
     /// Emits `core::ptr::null_mut()`, then, when `cast` is set, narrows that
     /// null in the same block onto the payload repr and returns the narrowed
-    /// value.
+    /// value. A `ValueType::Str` dest is `StringRepr.convert_const(None)`
+    /// / `lltype.nullptr(STR)`: dest-typed on the null itself, no recast.
     pub fn push_niche_null(
         &mut self,
         block: BlockId,
@@ -12020,6 +12049,10 @@ impl FunctionGraph {
         let Some((root, ty)) = cast else {
             return null;
         };
+        if matches!(ty, ValueType::Str) {
+            crate::front::mir::stamp_as_rstr_str(&null);
+            return null;
+        }
         let narrowed = self.alloc_value_var_with_type(ConcreteType::Unknown);
         self.block_mut(block).operations.push(SpaceOperation {
             result: Some(narrowed.clone()),
@@ -17824,6 +17857,53 @@ mod tests {
             .unwrap();
         graph.set_return(entry, Some(ret.clone()));
         (graph, payload, ret, alias, entry)
+    }
+
+    /// A front-lowered class word is `cast_ptr_to_int(&TYPE)`. The vtable is
+    /// still that constant address (`heaptracker.py
+    /// get_vtable_for_gcstruct`).
+    #[test]
+    fn fuse_boxing_alloc_reads_the_vtable_through_cast_ptr_to_int() {
+        let (mut graph, payload, ret, alias, entry) =
+            fuse_alias_field_read_cluster(|agg| OpKind::UnaryOp {
+                op: "same_as".into(),
+                operand: agg,
+                result_ty: ValueType::Ref(Some("W_FloatObject".into())),
+            });
+        let store = graph
+            .block(entry)
+            .operations
+            .iter()
+            .position(|op| {
+                matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "ob_type")
+            })
+            .expect("class word store");
+        let OpKind::FieldWrite {
+            value: LinkArg::Value(class_ptr),
+            ..
+        } = graph.block(entry).operations[store].kind.clone()
+        else {
+            panic!("class word is a variable");
+        };
+        let word = crate::front::mir::push_cast_ptr_to_int(&mut graph, entry, class_ptr);
+        let operations = &mut graph.block_mut(entry).operations;
+        let cast = operations.pop().expect("the cast just pushed");
+        let OpKind::FieldWrite { value, .. } = &mut operations[store].kind else {
+            unreachable!()
+        };
+        *value = LinkArg::Value(word);
+        operations.insert(store, cast);
+
+        assert_eq!(
+            fuse_boxing_alloc_with(
+                &mut graph,
+                &numeric_boxing_attrs(),
+                &|_, _| InlineFieldShape::NotInline,
+                &std::collections::HashMap::new(),
+            ),
+            1
+        );
+        assert_fused_alias_field_read(&graph, entry, &payload, &ret, &alias);
     }
 
     fn assert_fused_alias_field_read(

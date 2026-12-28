@@ -5123,6 +5123,12 @@ fn entries_gcarray_descr_for_type_id(
             V,
         >(array_type_id, packed_cache_key));
     }
+    if is_entry_kv(array_type_id, "UnicodeKey", true) {
+        return Some(entries_gcarray_descr::<
+            pyre_object::dictmultiobject::UnicodeKey,
+            V,
+        >(array_type_id, packed_cache_key));
+    }
     if is_entry_kv(array_type_id, "IdentityKey", true) {
         return Some(entries_gcarray_descr::<
             pyre_object::identitydict::IdentityKey,
@@ -6342,36 +6348,8 @@ pub(crate) fn trace_mapdict_storage_setitem(
     ctx.heapcache_setarrayitem(block, index, descr_idx, value);
 }
 
-/// `GetarrayitemGcI(block, index)` against `int_gcarray_descr` — the
-/// `IntegerListStrategy` GC-array read. Mirrors
-/// [`trace_items_block_getitem_value`] (the Object-strategy GcArray(OBJECTPTR)
-/// read) but with an `Int` item type, so the read routes through the heap cache.
-pub(crate) fn trace_int_block_getitem_value(
-    ctx: &mut TraceCtx,
-    block: OpRef,
-    index: OpRef,
-) -> OpRef {
-    let descr = int_gcarray_descr();
-    let descr_idx = descr.index();
-    if let Some(cached) = ctx.heapcache_getarrayitem(block, index, descr_idx) {
-        return cached;
-    }
-    ctx.profiler()
-        .count_ops(OpCode::GetarrayitemGcI, majit_metainterp::counters::OPS);
-    ctx.profiler().count_ops(
-        OpCode::GetarrayitemGcI,
-        majit_metainterp::counters::RECORDED_OPS,
-    );
-    let result = ctx.record_op_with_descr(OpCode::GetarrayitemGcI, &[block, index], descr.clone());
-    if let Some(live_value) = array_load_for_cache(ctx, block, index, &descr, majit_ir::Type::Int) {
-        ctx.set_opref_concrete(result, live_value);
-    }
-    ctx.heapcache_getarrayitem_now_known(block, index, descr_idx, result);
-    result
-}
-
-/// Companion of [`trace_int_block_getitem_value`] — `SetarrayitemGc(block,
-/// index, value)` against `int_gcarray_descr` (int items carry no pointer, so
+/// `IntegerListStrategy` storage write: `SetarrayitemGc(block, index, value)`
+/// against `int_gcarray_descr` (int items carry no pointer, so
 /// no write barrier is emitted).
 pub(crate) fn trace_int_block_setitem_value(
     ctx: &mut TraceCtx,
@@ -12191,7 +12169,6 @@ fn materialize_concrete_virtual_ptr(
             fieldnums,
             ..
         } => {
-            let descr = descr.as_ref().expect("VirtualInfo: descr is None");
             let size_descr = descr.as_size_descr().expect("VirtualInfo: not a SizeDescr");
             let vtable = size_descr.vtable();
             // resume.py allocate_with_vtable(descr) → cpu.bh_new_with_vtable(descr)
@@ -12251,8 +12228,9 @@ fn materialize_concrete_virtual_ptr(
             fieldnums,
             ..
         } => {
-            let descr = typedescr.as_ref().expect("VStructInfo: typedescr is None");
-            let size_descr = descr.as_size_descr().expect("VStructInfo: not a SizeDescr");
+            let size_descr = typedescr
+                .as_size_descr()
+                .expect("VStructInfo: not a SizeDescr");
             // resume.py allocate_struct(typedescr) → cpu.bh_new(typedescr)
             let bh_descr = bh_size_descr_from_size_descr(size_descr, 0);
             let ptr = backend.bh_new(&bh_descr);
@@ -12305,9 +12283,7 @@ fn materialize_concrete_virtual_ptr(
             );
             // resume.py allocate_array(length, arraydescr, clear)
             // → cpu.bh_new_array_clear / bh_new_array
-            let descr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
+            let descr = arraydescr;
             let ad = descr
                 .as_array_descr()
                 .expect("VArrayInfo: not an ArrayDescr");
@@ -12356,9 +12332,7 @@ fn materialize_concrete_virtual_ptr(
             // resume.py array = decoder.allocate_array(self.size,
             // self.arraydescr, clear=True) — uses the live `self.arraydescr`
             // directly.
-            let array_descr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
+            let array_descr = arraydescr;
             let bh_array = bh_array_descr_from_descr(array_descr);
             // resume.py:749 clear=True → bh_new_array_clear
             let ptr = backend.bh_new_array_clear(*size as i64, &bh_array);
@@ -18803,7 +18777,7 @@ mod tests {
                     .expect("small virtual index is taggable")
             };
             let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(size_descr),
+                descr: size_descr,
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![majit_ir::FieldDescrInfo {

@@ -59,6 +59,14 @@ pub(crate) fn is_typeptr_leaf(name: &str) -> bool {
     leaf == "typeptr" || leaf == "ob_type"
 }
 
+/// Typeptr field of the object-header struct (`rclass.OBJECT.typeptr` /
+/// `PyObject.ob_type`). Lowering has no [`CallControl`], so
+/// [`is_typeptr_field`] cannot walk harvested rows; `jtransform.py`
+/// `is_typeptr_getset` still drops this store.
+pub(crate) fn is_object_header_typeptr(owner: &str, name: &str) -> bool {
+    is_typeptr_leaf(name) && majit_ir::descr::class_root_leaf(owner) == "PyObject"
+}
+
 /// Ordered first field of `owner` (`STRUCT._names[0]`).
 ///
 /// Rows come from [`CallControl::struct_field_entries`]
@@ -641,7 +649,7 @@ fn all_fielddescrs_into_from(
     for row in fields {
         let name = &row.name;
         let field_type = &row.ty;
-        let (flag, ir_type, _) = get_type_flag(field_type, &gccache.raw_alloc_flavor_structs);
+        let (flag, ir_type, _) = gccache.type_flag(field_type, None);
         if ir_type == majit_ir::value::Type::Void {
             continue;
         }

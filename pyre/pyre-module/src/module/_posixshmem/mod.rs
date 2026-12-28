@@ -12,11 +12,11 @@ use pyre_object::*;
 
 /// `lib_pypy/_posixshmem_build.py` includes and libc calls:
 /// `includes=['sys/mman.h', 'sys/stat.h', 'fcntl.h']`, C names `shm_open` /
-/// `shm_unlink`, `releasegil=False`, no `save_err`. Darwin links nothing;
-/// every other POSIX target links `rt` (`libraries`).
+/// `shm_unlink`, `releasegil=False`, `save_err=RFFI_SAVE_ERRNO`. Darwin links
+/// nothing; every other POSIX target links `rt` (`libraries`).
 #[cfg(feature = "host_env")]
 mod ll {
-    use majit_rlib::rffi::{CCHARP, INT, UINT};
+    use majit_rlib::rffi::{CCHARP, INT, RFFI_SAVE_ERRNO, UINT};
 
     #[cfg(target_vendor = "apple")]
     majit_rlib::rffi::external_compilation_info! {
@@ -37,14 +37,16 @@ mod ll {
         [CCHARP, INT, UINT],
         INT,
         compilation_info = ECI,
-        releasegil = false
+        releasegil = false,
+        save_err = RFFI_SAVE_ERRNO
     );
     majit_rlib::rffi::llexternal!(
         pub(super) c_shm_unlink = "shm_unlink",
         [CCHARP],
         INT,
         compilation_info = ECI,
-        releasegil = false
+        releasegil = false,
+        save_err = RFFI_SAVE_ERRNO
     );
 }
 
@@ -85,7 +87,7 @@ fn shm_open(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyErr
             ll::c_shm_open(c_name.as_ptr() as majit_rlib::rffi::CCHARP, flags, mode)
         });
         if fd < 0 {
-            let errno = unsafe { majit_rlib::rposix::_get_errno() };
+            let errno = majit_rlib::rposix::get_saved_errno();
             if errno == libc::EINTR {
                 continue;
             }
@@ -126,7 +128,7 @@ fn shm_unlink(args: &[PyObjectRef]) -> Result<PyObjectRef, pyre_interpreter::PyE
             ll::c_shm_unlink(c_name.as_ptr() as majit_rlib::rffi::CCHARP)
         });
         if rv < 0 {
-            let errno = unsafe { majit_rlib::rposix::_get_errno() };
+            let errno = majit_rlib::rposix::get_saved_errno();
             if errno == libc::EINTR {
                 continue;
             }

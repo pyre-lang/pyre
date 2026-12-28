@@ -2586,6 +2586,14 @@ impl SomeValue {
                 true,
                 s.inner.no_nul,
             ))),
+            // `SomeChar` / `SomeUnicodeCodePoint` inherit `SomeString.noneify` /
+            // `SomeUnicodeString.noneify`: their own `can_be_None` is always
+            // False, so the result is the string class.
+            SomeValue::Char(s) => Ok(SomeValue::String(SomeString::new(true, s.inner.no_nul))),
+            SomeValue::UnicodeCodePoint(s) => Ok(SomeValue::UnicodeString(SomeUnicodeString::new(
+                true,
+                s.inner.no_nul,
+            ))),
             SomeValue::List(s) => Ok(SomeValue::List(SomeList::new(s.listdef.clone()))),
             SomeValue::Dict(s) => Ok(SomeValue::Dict(SomeDict::new(s.dictdef.clone()))),
             SomeValue::RustVec(s) => Ok(SomeValue::RustVec(SomeRustVec::new((*s.s_item).clone()))),
@@ -3714,13 +3722,21 @@ pub fn union(s1: &SomeValue, s2: &SomeValue) -> Result<SomeValue, UnionError> {
         // `lltype.nullptr(GcArray)`; that spelling is
         // `cast_int_to_ptr(Ptr(GcArray(ITEM)), 0)` at the producer
         // (`ann_cast_int_to_ptr`).
-        (SomeValue::Instance(inst), SomeValue::Ptr(_))
-        | (SomeValue::Ptr(_), SomeValue::Instance(inst))
+        //
+        // `SomePtr` keeps no `can_be_None`: every pointer may be NULL
+        // (`SomePtr.bool`), so the instance is nullable unless the pointer
+        // is a constant that is not NULL.
+        (SomeValue::Instance(inst), SomeValue::Ptr(ptr))
+        | (SomeValue::Ptr(ptr), SomeValue::Instance(inst))
             if inst.classdef.is_none() =>
         {
+            let ptr_is_nonnull = matches!(
+                ptr.base.const_box.as_ref().map(|c| &c.value),
+                Some(ConstValue::LLPtr(p)) if p.nonzero()
+            );
             Ok(SomeValue::Instance(SomeInstance::new(
                 None,
-                inst.can_be_none,
+                inst.can_be_none || !ptr_is_nonnull,
                 std::collections::BTreeMap::new(),
             )))
         }
@@ -6063,6 +6079,28 @@ mod tests {
         }
     }
 
+    /// `SomeChar` and `SomeUnicodeCodePoint` inherit `noneify` from their
+    /// string class, which answers that class.
+    #[test]
+    fn union_none_and_char_is_the_nullable_string_class() {
+        let none = SomeValue::None_(SomeNone::new());
+        let u = union(&none, &SomeValue::Char(SomeChar::new(true)))
+            .expect("SomeChar ∪ None_ is SomeString.noneify");
+        let SomeValue::String(merged) = u else {
+            panic!("expected SomeString, got {u:?}");
+        };
+        assert!(merged.inner.can_be_none && merged.inner.no_nul);
+        let u = union(
+            &SomeValue::UnicodeCodePoint(SomeUnicodeCodePoint::new(false)),
+            &none,
+        )
+        .expect("SomeUnicodeCodePoint ∪ None_ is SomeUnicodeString.noneify");
+        let SomeValue::UnicodeString(merged) = u else {
+            panic!("expected SomeUnicodeString, got {u:?}");
+        };
+        assert!(merged.inner.can_be_none && !merged.inner.no_nul);
+    }
+
     #[test]
     fn union_none_and_string_makes_string_nullable() {
         let s = s_str0();
@@ -6190,6 +6228,7 @@ mod tests {
 
     #[test]
     fn union_classdef_less_instance_and_array_ptr_stays_instance() {
+        use crate::translator::rtyper::flowspace_adapter::const_ref_gcref_constant;
         use crate::translator::rtyper::lltypesystem::lltype::{
             Array, LowLevelType, Ptr, PtrTarget,
         };
@@ -6213,8 +6252,24 @@ mod tests {
             for inst in [&nullable, &live] {
                 let u = union(inst, ptr).unwrap();
                 assert!(
-                    matches!(u, SomeValue::Instance(_)),
-                    "classdef-less Instance ∪ SomePtr(Array) stays the instance, got {u:?}"
+                    matches!(&u, SomeValue::Instance(merged) if merged.can_be_none),
+                    "classdef-less Instance ∪ SomePtr(Array) is the nullable instance, got {u:?}"
+                );
+            }
+        }
+        for (addr, nullable) in [(None, true), (Some(0x1000), false)] {
+            let constant = const_ref_gcref_constant(addr);
+            let mut ptr = SomePtr::new(match &constant.value {
+                ConstValue::LLPtr(p) => p._TYPE.clone(),
+                other => panic!("GCREF constant is a low-level pointer, got {other:?}"),
+            });
+            ptr.base.const_box = Some(constant);
+            let ptr = SomeValue::Ptr(ptr);
+            for (a, b) in [(&live, &ptr), (&ptr, &live)] {
+                let u = union(a, b).unwrap();
+                assert!(
+                    matches!(&u, SomeValue::Instance(merged) if merged.can_be_none == nullable),
+                    "{addr:?} joins as can_be_none={nullable}, got {u:?}"
                 );
             }
         }

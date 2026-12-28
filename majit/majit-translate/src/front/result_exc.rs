@@ -4382,12 +4382,16 @@ fn lower_result_exc_returns_inner(
     finish_sum_returns(graph, sum, rewritten)
 }
 
-/// True when some block's `Call` result flows straight to `returnblock`
-/// through pure positional forwarding — the `return f(...)?` tail-forward
-/// shape.  Used by [`lower_result_exc_returns_for_sum`] to accept scoped callees
-/// that forward an unscoped callee's `Result` directly (the caller-rule
-/// capture only records scoped callees, so such sites never reach
+/// True when some block's direct or indirect call result flows straight to
+/// `returnblock` through pure positional forwarding — the `return f(...)?`
+/// tail-forward shape.  Used by [`lower_result_exc_returns_for_sum`] to accept
+/// scoped callees that forward an unscoped callee's `Result` directly (the
+/// caller-rule capture only records scoped callees, so such sites never reach
 /// `rewire_result_exc_call_sites`).
+///
+/// `exceptiontransform.py` `ExceptionTransformer.transform_block` /
+/// `gen_exc_check` treat `direct_call` and `indirect_call` the same
+/// (`raise_analyzer.can_raise(op)`).
 fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
     for bi in 0..graph.blocks.len() {
         for op in &graph.blocks[bi].operations {
@@ -7577,144 +7581,6 @@ fn raised_value_class_name_seen(
     concretetype_struct_name(evalue).or_else(|| concretetype_struct_name(&current))
 }
 
-/// The raised value is already the runtime exception object when its
-/// class belongs to a minted `_exception_class_` hierarchy. How the
-/// value was built does not matter. A carrier and any other class
-/// still convert.
-pub(crate) fn raised_value_skips_exc_conversion(
-    graph: &FunctionGraph,
-    evalue: &Variable,
-    class_belongs: &dyn Fn(&str) -> bool,
-) -> bool {
-    raised_value_class_name(graph, evalue).is_some_and(|name| class_belongs(&name))
-}
-
-/// `error.py OperationError` raised as itself (`exc_from_raise`).
-///
-/// RPython `raise operr` raises the `OperationError` object; conversion
-/// to the app-level instance is `pyopcode.py handle_operation_error` /
-/// `error.py OperationError.normalize_exception` only. A value whose
-/// type is the carrier (`OwnedErrorCarrierSpec.carrier_path` /
-/// `carrier_class`, or `from_exc_object`'s result) therefore stays.
-/// `fuse_kind_ctor_raise` still needs a `to_exc_object` on
-/// `PyError::<kind>(msg)` sites, so those convert. A value whose type
-/// is not the carrier — untyped `Call` (`result_ty` / `class_root` /
-/// annotation / `concretetype` all absent, path owner not the carrier)
-/// such as the `make_error` fixture, or an unclassed `From::from` of a
-/// non-carrier — converts because that type is not the carrier's.
-pub(crate) fn raised_value_keeps_carrier(
-    graph: &FunctionGraph,
-    carrier: &crate::OwnedErrorCarrierSpec,
-    evalue: &Variable,
-) -> bool {
-    raised_value_keeps_carrier_seen(graph, carrier, evalue, &mut Vec::new())
-}
-
-fn raised_value_keeps_carrier_seen(
-    graph: &FunctionGraph,
-    carrier: &crate::OwnedErrorCarrierSpec,
-    evalue: &Variable,
-    seen: &mut Vec<Variable>,
-) -> bool {
-    if seen.iter().any(|var| var == evalue) {
-        return false;
-    }
-    seen.push(evalue.clone());
-    if raised_value_is_kind_ctor_for_fusion(graph, evalue) {
-        return false;
-    }
-    if value_type_is_carrier(graph, carrier, evalue) {
-        return true;
-    }
-    match producing_op(graph, evalue) {
-        Some(kind) => {
-            if fused_kind_ctor(kind).is_some() {
-                return false;
-            }
-            let Some(next) = identity_predecessor(kind).or_else(|| instance_cast_source(kind))
-            else {
-                return false;
-            };
-            raised_value_keeps_carrier_seen(graph, carrier, &next, seen)
-        }
-        None => {
-            let sources = incoming_arg_sources(graph, evalue);
-            if sources.is_empty() {
-                return false;
-            }
-            sources
-                .iter()
-                .all(|src| raised_value_keeps_carrier_seen(graph, carrier, src, seen))
-        }
-    }
-}
-
-fn spelling_is_carrier(carrier: &crate::OwnedErrorCarrierSpec, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    (!carrier.carrier_path.is_empty() && same_type_spelling(name, &carrier.carrier_path))
-        || (!carrier.carrier_class.is_empty() && same_type_spelling(name, &carrier.carrier_class))
-}
-
-/// The value's own type, not a predecessor's: annotation, producing
-/// `result_ty` / `class_root`, `concretetype`, the spec's
-/// `from_exc_object` call, or a call path that names the carrier.
-/// Identity / merge walk those separately.
-fn value_type_is_carrier(
-    graph: &FunctionGraph,
-    carrier: &crate::OwnedErrorCarrierSpec,
-    evalue: &Variable,
-) -> bool {
-    if annotation_class_name(evalue).is_some_and(|name| spelling_is_carrier(carrier, &name)) {
-        return true;
-    }
-    if let Some(kind) = producing_op(graph, evalue) {
-        if op_instance_class(kind).is_some_and(|name| spelling_is_carrier(carrier, &name)) {
-            return true;
-        }
-        if call_is_spec_from_exc_object(kind, carrier) || call_path_names_carrier(kind, carrier) {
-            return true;
-        }
-    }
-    concretetype_struct_name(evalue).is_some_and(|name| spelling_is_carrier(carrier, &name))
-}
-
-fn call_is_spec_from_exc_object(kind: &OpKind, carrier: &crate::OwnedErrorCarrierSpec) -> bool {
-    let Some((receiver, method)) = carrier.from_exc_object.as_ref() else {
-        return false;
-    };
-    let OpKind::Call {
-        target: CallTarget::FunctionPath { segments, .. },
-        ..
-    } = kind
-    else {
-        return false;
-    };
-    let n = segments.len();
-    n >= 2 && segments[n - 1] == *method && same_type_spelling(&segments[n - 2], receiver)
-}
-
-/// Call path that names the carrier type. Trait-impl `from` is
-/// `[..., carrier, "<Impl#id>", "from"]` (`CallPath::for_trait_impl_method`);
-/// the `Self` segment is not always `segments[n-2]`. Compared to
-/// `carrier_path` / `carrier_class`, not a hardcoded leaf.
-fn call_path_names_carrier(kind: &OpKind, carrier: &crate::OwnedErrorCarrierSpec) -> bool {
-    let OpKind::Call {
-        target: CallTarget::FunctionPath { segments, .. },
-        ..
-    } = kind
-    else {
-        return false;
-    };
-    segments.iter().any(|seg| {
-        spelling_is_carrier(
-            carrier,
-            crate::front::clause_spec::template_callable_leaf(seg),
-        )
-    })
-}
-
 /// Predecessor values of a block input. `return Err(e)` after a
 /// `pop_roots` close is this shape: the raise block receives `e`.
 fn incoming_arg_sources(graph: &FunctionGraph, var: &Variable) -> Vec<Variable> {
@@ -7738,36 +7604,6 @@ fn incoming_arg_sources(graph: &FunctionGraph, var: &Variable) -> Vec<Variable> 
         }
     }
     sources
-}
-
-fn raised_value_is_kind_ctor_for_fusion(graph: &FunctionGraph, evalue: &Variable) -> bool {
-    raised_value_is_kind_ctor_for_fusion_seen(graph, evalue, &mut Vec::new())
-}
-
-fn raised_value_is_kind_ctor_for_fusion_seen(
-    graph: &FunctionGraph,
-    evalue: &Variable,
-    seen: &mut Vec<Variable>,
-) -> bool {
-    if seen.iter().any(|var| var == evalue) {
-        return false;
-    }
-    seen.push(evalue.clone());
-    match producing_op(graph, evalue) {
-        Some(kind) => {
-            if fused_kind_ctor(kind).is_some() {
-                return true;
-            }
-            let Some(next) = identity_predecessor(kind).or_else(|| instance_cast_source(kind))
-            else {
-                return false;
-            };
-            raised_value_is_kind_ctor_for_fusion_seen(graph, &next, seen)
-        }
-        None => incoming_arg_sources(graph, evalue)
-            .iter()
-            .any(|src| raised_value_is_kind_ctor_for_fusion_seen(graph, src, seen)),
-    }
 }
 
 /// Keep `class_name` on `value` when the raise's own ops do not record it.
@@ -13216,8 +13052,9 @@ fn materialize_call_arg_constant(graph: &mut FunctionGraph, bb: BlockId, c: &Con
 }
 
 /// Close-chain acceptance for [`raise_link_through_closes`]: every close
-/// is a Call or `RawFree`. Callers run this before remint so a decline
-/// leaves the call result in place.
+/// is a Call, `RawFree`, or a MutRef `.value` restore FieldWrite.
+/// Callers run this before remint so a decline leaves the call result
+/// in place.
 fn accept_bracket_closes(closes: &[TailClose], name: &str) -> Result<(), String> {
     for close in closes {
         close_value_vars(&close.op, name)?;
@@ -13225,8 +13062,17 @@ fn accept_bracket_closes(closes: &[TailClose], name: &str) -> Result<(), String>
     Ok(())
 }
 
+fn is_mut_ref_value_write(field: &FieldDescriptor) -> bool {
+    field.name == "value"
+        && field
+            .owner_root
+            .as_deref()
+            .is_some_and(is_mut_ref_cell_owner)
+}
+
 /// Variables a raise-edge close still names. RootScope closes are Calls;
-/// a call-scoped raw cell is `RawFree` (`ScopedAlloc.__exit__`).
+/// a call-scoped raw cell is `RawFree` (`ScopedAlloc.__exit__`); a
+/// MutRef `.value` store is the erased `expand_pop_roots` restore.
 fn close_value_vars(close: &OpKind, name: &str) -> Result<Vec<Variable>, String> {
     match close {
         OpKind::Call { args, .. } => Ok(args
@@ -13234,6 +13080,15 @@ fn close_value_vars(close: &OpKind, name: &str) -> Result<Vec<Variable>, String>
             .filter_map(|arg| arg.as_variable().cloned())
             .collect()),
         OpKind::RawFree { ptr } => Ok(vec![ptr.clone()]),
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if is_mut_ref_value_write(field) => {
+            let mut vars = vec![base.clone()];
+            if let Some(v) = value.as_variable() {
+                vars.push(v.clone());
+            }
+            Ok(vars)
+        }
         other => Err(format!(
             "{name}: a bracket close is not a call or RawFree ({other:?})"
         )),
@@ -13257,6 +13112,23 @@ fn remap_close_onto_raise(
     };
     match close {
         OpKind::RawFree { ptr } => Ok(OpKind::RawFree { ptr: map_var(&ptr) }),
+        OpKind::FieldWrite {
+            base,
+            field,
+            value,
+            ty,
+        } if is_mut_ref_value_write(&field) => {
+            let value = match value {
+                LinkArg::Value(v) => LinkArg::Value(map_var(&v)),
+                LinkArg::Const(c) => LinkArg::Const(c),
+            };
+            Ok(OpKind::FieldWrite {
+                base: map_var(&base),
+                field,
+                value,
+                ty,
+            })
+        }
         OpKind::Call {
             target,
             args,
@@ -19752,6 +19624,30 @@ fn remap_root_scope_close_through_links(
         };
         return Ok(OpKind::RawFree { ptr: ptr.clone() });
     }
+    // `PyError::reload` / any `&mut T` `pop_roots` restore: store of the
+    // reloaded handle into the MutRef cell. Field shape only; provenance
+    // was the allowlist (`is_mut_ref_root_reload_write`).
+    if let OpKind::FieldWrite {
+        base,
+        field,
+        value,
+        ty,
+    } = close
+        && is_mut_ref_value_write(field)
+    {
+        let remapped_base =
+            remap_close_arg_through_links(graph, &LinkArg::Value(base.clone()), hops, name)?;
+        let Some(base) = remapped_base.as_variable() else {
+            return Err(format!("{name}: return reload base is not a value"));
+        };
+        let remapped_value = remap_close_arg_through_links(graph, value, hops, name)?;
+        return Ok(OpKind::FieldWrite {
+            base: base.clone(),
+            field: field.clone(),
+            value: remapped_value,
+            ty: ty.clone(),
+        });
+    }
     let OpKind::Call {
         target,
         args,
@@ -19792,10 +19688,15 @@ fn remap_close_arg_through_links(
         else {
             // Not this block's input and not produced here: the close
             // names a variable that already reaches the producer.
+            // A Const arg is not a local; `result: None` FieldWrite /
+            // RawFree must not compare equal to `as_variable() == None`.
+            let Some(var) = current.as_variable() else {
+                break;
+            };
             let local = graph.blocks[target_block]
                 .operations
                 .iter()
-                .any(|op| op.result.as_ref() == current.as_variable());
+                .any(|op| op.result.as_ref() == Some(var));
             if local {
                 return Err(format!(
                     "{name}: close argument is not forwarded in block {target_block}"
@@ -20006,13 +19907,26 @@ fn forwards_to_returnblock_inner(
             // the Ok path keeps the forwarding block, the Err path re-emits
             // it at the raise with the RootScope closes, user Drop calls
             // (`FinallyBlock.handle`), and the finally-cleanups.
-
+            // Reverse hops are the Err-forward chain from this block back
+            // to the producer. Built once so the allowlist and the close
+            // remap share the same list (`is_mut_ref_root_reload_write`
+            // remaps the stored value and the write base along these hops
+            // before tracing).
+            let reverse_hops: Vec<(usize, &Link)> = if past_bracket_closes {
+                hops.iter()
+                    .rev()
+                    .map(|(target, link)| (*target, link))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let carries_work = if past_bracket_closes {
                 !b.operations.iter().enumerate().all(|(i, op)| {
                     is_exception_tail_cleanup(&op.kind)
                         || is_guard_field_read(b, i)
                         || is_recast_narrow(&op.kind)
                         || is_gc_root_reload(&op.kind)
+                        || is_mut_ref_root_reload_write(graph, block, &reverse_hops, &op.kind)
                         || is_keepalive_or_nop(op)
                 })
             } else {
@@ -20030,11 +19944,6 @@ fn forwards_to_returnblock_inner(
                 ));
             }
             if past_bracket_closes {
-                let reverse_hops: Vec<(usize, &Link)> = hops
-                    .iter()
-                    .rev()
-                    .map(|(target, link)| (*target, link))
-                    .collect();
                 for (i, op) in b.operations.iter().enumerate() {
                     if matches!(op.kind, OpKind::ConstNone) || is_mem_forget(&op.kind) {
                         continue;
@@ -21226,6 +21135,234 @@ fn is_lltype_ptr_int_cast(kind: &OpKind) -> bool {
     }
 }
 
+/// `MutRef` / `MutRef<T>` cell a GC reference occupies for an `&mut`
+/// borrow. Same spelling as the FieldRead arm of [`is_pop_roots_restore`].
+fn is_mut_ref_cell_owner(owner: &str) -> bool {
+    owner == "MutRef" || owner.starts_with("MutRef<")
+}
+
+/// Erased `shadowstack.py` `expand_pop_roots` restore of a cell-held
+/// handle: `cell.value = v` on a `MutRef` receiver. After
+/// `shadow_stack_erase` identity-forwards the reload, `v` is either a
+/// GC-root `get` or the cell's own `.value` read at entry. `hops` is
+/// the reversed Err-forward list from the write's block back to
+/// `producer`. The stored value and the write base are remapped along
+/// those hops, then traced upward from the producer through recasts
+/// and single-predecessor links. A merge strictly above the producer,
+/// a const, a FieldRead of a different cell or field, or an ordinary
+/// call fails closed. A merge on the forward path is crossed only by
+/// the recorded Err-arm hop.
+fn is_mut_ref_root_reload_write(
+    graph: &FunctionGraph,
+    producer: usize,
+    hops: &[(usize, &Link)],
+    kind: &OpKind,
+) -> bool {
+    let OpKind::FieldWrite {
+        base,
+        field,
+        value: value @ LinkArg::Value(_),
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    if !is_mut_ref_value_write(field) {
+        return false;
+    }
+    let Ok(remapped) = remap_close_arg_through_links(graph, value, hops, "reload write") else {
+        return false;
+    };
+    let Some(var) = remapped.as_variable() else {
+        return false;
+    };
+    let Ok(remapped_base) =
+        remap_close_arg_through_links(graph, &LinkArg::Value(base.clone()), hops, "reload write")
+    else {
+        return false;
+    };
+    let Some(write_base) = remapped_base.as_variable() else {
+        return false;
+    };
+    traces_to_root_reload_or_same_cell_read(graph, producer, var, write_base)
+}
+
+fn peel_recast_narrow_var(graph: &FunctionGraph, block: usize, var: &Variable) -> Variable {
+    match peel_recast_narrow_to_source(graph, block, LinkArg::Value(var.clone())) {
+        LinkArg::Value(v) => v,
+        _ => var.clone(),
+    }
+}
+
+/// Trace `start` upward from `block` (the Err-shell producer after remap
+/// through the recorded hops), carrying `write_base` in parallel. Peel
+/// [`is_recast_narrow`] in the block; an op result must be
+/// [`is_gc_root_reload`] or a `MutRef.value` FieldRead of that same
+/// write base; an inputarg may cross exactly one predecessor. The write
+/// base maps at that link when it is an inputarg, stays identity-live
+/// when it is neither an inputarg nor a local (the MutRef cell is the
+/// startblock `Input`), and fails closed when it is a local non-recast.
+fn traces_to_root_reload_or_same_cell_read(
+    graph: &FunctionGraph,
+    mut block: usize,
+    start: &Variable,
+    write_base: &Variable,
+) -> bool {
+    let mut current = start.clone();
+    let mut cell = write_base.clone();
+    for _ in 0..graph.blocks.len() {
+        cell = peel_recast_narrow_var(graph, block, &cell);
+        let op_count = graph.blocks[block].operations.len();
+        let mut hops = 0;
+        loop {
+            if hops > op_count {
+                return false;
+            }
+            hops += 1;
+            let Some(op) = graph.blocks[block]
+                .operations
+                .iter()
+                .find(|op| op.result.as_ref() == Some(&current))
+            else {
+                break;
+            };
+            if is_gc_root_reload(&op.kind) {
+                return true;
+            }
+            if let OpKind::FieldRead { base, field, .. } = &op.kind {
+                if field.name == "value"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(is_mut_ref_cell_owner)
+                    && same_mut_ref_cell(graph, block, base, &cell)
+                {
+                    return true;
+                }
+                return false;
+            }
+            if !is_recast_narrow(&op.kind) {
+                return false;
+            }
+            let OpKind::Call { args, .. } = &op.kind else {
+                return false;
+            };
+            let Some(LinkArg::Value(src)) = args.first() else {
+                return false;
+            };
+            if src == &current {
+                return false;
+            }
+            current = src.clone();
+        }
+        let Some(pos) = graph.blocks[block]
+            .inputargs
+            .iter()
+            .position(|v| *v == current)
+        else {
+            return false;
+        };
+        let preds = graph.predecessors(BlockId(block));
+        let [pred] = preds.as_slice() else {
+            return false;
+        };
+        let Some(link) = graph.blocks[pred.0]
+            .exits
+            .iter()
+            .find(|link| link.target.0 == block)
+        else {
+            return false;
+        };
+        let Some(LinkArg::Value(v)) = link.args.get(pos) else {
+            return false;
+        };
+        current = v.clone();
+        if let Some(cell_pos) = graph.blocks[block]
+            .inputargs
+            .iter()
+            .position(|v| *v == cell)
+        {
+            match link.args.get(cell_pos) {
+                Some(LinkArg::Value(b)) => cell = b.clone(),
+                _ => return false,
+            }
+        } else if graph.blocks[block]
+            .operations
+            .iter()
+            .any(|op| op.result.as_ref() == Some(&cell))
+        {
+            // Local non-recast definition (recasts already peeled): the
+            // write base does not exist on this link.
+            return false;
+        }
+        block = pred.0;
+    }
+    false
+}
+
+/// Same MutRef cell: peel recasts, then follow each name through unique
+/// predecessor inputargs (or keep an identity-live `Input`) until both
+/// stop. A startblock `Input` used by identity and a forwarded copy of
+/// that cell are the same restore target.
+fn same_mut_ref_cell(
+    graph: &FunctionGraph,
+    block: usize,
+    read_base: &Variable,
+    write_base: &Variable,
+) -> bool {
+    match (
+        mut_ref_cell_origin(graph, block, read_base),
+        mut_ref_cell_origin(graph, block, write_base),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn mut_ref_cell_origin(
+    graph: &FunctionGraph,
+    mut block: usize,
+    start: &Variable,
+) -> Option<Variable> {
+    let mut current = start.clone();
+    for _ in 0..graph.blocks.len() {
+        current = peel_recast_narrow_var(graph, block, &current);
+        let defined_here = graph.blocks[block]
+            .operations
+            .iter()
+            .any(|op| op.result.as_ref() == Some(&current) && !is_recast_narrow(&op.kind));
+        if defined_here {
+            return Some(current);
+        }
+        let Some(pos) = graph.blocks[block]
+            .inputargs
+            .iter()
+            .position(|v| *v == current)
+        else {
+            return Some(current);
+        };
+        let preds = graph.predecessors(BlockId(block));
+        let [pred] = preds.as_slice() else {
+            return Some(current);
+        };
+        let Some(link) = graph.blocks[pred.0]
+            .exits
+            .iter()
+            .find(|link| link.target.0 == block)
+        else {
+            return None;
+        };
+        match link.args.get(pos) {
+            Some(LinkArg::Value(v)) => {
+                current = v.clone();
+                block = pred.0;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// `shadowstack.py` `pop_roots` restores that may trail a raising op
 /// onto each successor: a recast, a GC-root reload, or a
 /// `MutRef.value` FieldRead.
@@ -21237,10 +21374,661 @@ fn is_pop_roots_restore(kind: &OpKind) -> bool {
         kind,
         OpKind::FieldRead { field, .. }
             if field.name == "value"
-                && field.owner_root.as_deref().is_some_and(|owner| {
-                    owner == "MutRef" || owner.starts_with("MutRef<")
-                })
+                && field.owner_root.as_deref().is_some_and(is_mut_ref_cell_owner)
     )
+}
+
+#[cfg(test)]
+mod mut_ref_root_reload_write_tests {
+    use super::*;
+
+    fn pyerror_spec() -> crate::ErrorCarrierSpec<'static> {
+        crate::ErrorCarrierSpec {
+            carrier_path: "pyre_interpreter::error::PyError",
+            carrier_class: "",
+            carrier_wrappers: &[],
+            to_exc_object: None,
+            from_exc_object: None,
+        }
+    }
+
+    fn push_result_shell(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        payload: Variable,
+        is_err: bool,
+    ) -> Variable {
+        let owner = "core::result::Result<*mut PyObject,PyError>";
+        let (ctor, tag, variant) = if is_err {
+            ("Err", 1, format!("{owner}::Err"))
+        } else {
+            ("Ok", 0, format!("{owner}::Ok"))
+        };
+        let shell = graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec![
+                            "core".into(),
+                            "result".into(),
+                            "Result<*mut PyObject,PyError>".into(),
+                        ],
+                        ctor,
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(variant.clone())),
+                },
+                true,
+            )
+            .expect("result shell");
+        let disc = graph
+            .push_op_var(block, OpKind::ConstInt(tag), true)
+            .expect("tag");
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: FieldDescriptor::new("__discriminant", Some(owner.into())),
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: FieldDescriptor::new("__pos_0", Some(variant)),
+                value: LinkArg::Value(payload),
+                ty: ValueType::Ref(None),
+            },
+        });
+        shell
+    }
+
+    fn push_err_shell(graph: &mut FunctionGraph, block: BlockId, payload: Variable) -> Variable {
+        push_result_shell(graph, block, payload, true)
+    }
+
+    fn push_ok_shell(graph: &mut FunctionGraph, block: BlockId, payload: Variable) -> Variable {
+        push_result_shell(graph, block, payload, false)
+    }
+
+    enum ReloadValue {
+        GcRootGet,
+        OrdinaryCall,
+        FieldRead,
+        SameCellValue,
+        NonMutRefValue,
+    }
+
+    fn push_reload_value(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        value_from: ReloadValue,
+        cell: &Variable,
+        owner: &str,
+    ) -> Variable {
+        let slot = graph
+            .push_op_var(block, OpKind::ConstInt(0), true)
+            .expect("slot");
+        match value_from {
+            ReloadValue::GcRootGet => graph
+                .push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["pyre_object", "gc_roots", "get"]),
+                        args: crate::model::call_args(vec![slot]),
+                        result_ty: ValueType::Ref(Some("User".into())),
+                    },
+                    true,
+                )
+                .expect("get"),
+            ReloadValue::OrdinaryCall => graph
+                .push_op_var(
+                    block,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["host", "touch"]),
+                        args: crate::model::call_args(vec![slot]),
+                        result_ty: ValueType::Ref(Some("User".into())),
+                    },
+                    true,
+                )
+                .expect("touch"),
+            ReloadValue::FieldRead => graph
+                .push_op_var(
+                    block,
+                    OpKind::FieldRead {
+                        base: cell.clone(),
+                        field: FieldDescriptor::new("other", Some(owner.into())),
+                        ty: ValueType::Ref(Some("User".into())),
+                        pure: true,
+                    },
+                    true,
+                )
+                .expect("field read"),
+            ReloadValue::SameCellValue => graph
+                .push_op_var(
+                    block,
+                    OpKind::FieldRead {
+                        base: cell.clone(),
+                        field: FieldDescriptor::new("value", Some(owner.into())),
+                        ty: ValueType::Ref(Some("User".into())),
+                        pure: true,
+                    },
+                    true,
+                )
+                .expect("same-cell value read"),
+            ReloadValue::NonMutRefValue => graph
+                .push_op_var(
+                    block,
+                    OpKind::FieldRead {
+                        base: cell.clone(),
+                        field: FieldDescriptor::new("value", Some("User".into())),
+                        ty: ValueType::Ref(Some("User".into())),
+                        pure: true,
+                    },
+                    true,
+                )
+                .expect("non-MutRef value read"),
+        }
+    }
+
+    fn push_mut_ref_write_and_return(
+        graph: &mut FunctionGraph,
+        write: BlockId,
+        write_in: &[Variable],
+        owner: &str,
+        field: &str,
+    ) {
+        push_mut_ref_write_on_base(graph, write, write_in, owner, field, &write_in[2]);
+    }
+
+    fn push_mut_ref_write_on_base(
+        graph: &mut FunctionGraph,
+        write: BlockId,
+        write_in: &[Variable],
+        owner: &str,
+        field: &str,
+        base: &Variable,
+    ) {
+        let narrowed = graph
+            .push_op_var(
+                write,
+                crate::model::cast_instance_call("User", write_in[1].clone()),
+                true,
+            )
+            .expect("recast");
+        graph.block_mut(write).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: base.clone(),
+                field: FieldDescriptor::new(field, Some(owner.into())),
+                value: LinkArg::Value(narrowed),
+                ty: ValueType::Ref(Some("User".into())),
+            },
+        });
+        graph
+            .push_op_var(write, OpKind::ConstNone, true)
+            .expect("const none");
+        graph.set_return(write, Some(write_in[0].clone()));
+    }
+
+    /// Err ctor in the startblock, MutRef `.field` write in the unique
+    /// successor. `value` is produced in that predecessor.
+    fn err_forward_with_mut_ref_write(
+        owner: &str,
+        field: &str,
+        value_from: ReloadValue,
+    ) -> FunctionGraph {
+        let mut graph = FunctionGraph::new("mut_ref_root_reload_write");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let cell = graph.alloc_value_var();
+        let restored = push_reload_value(&mut graph, entry, value_from, &cell, owner);
+        let shell = push_err_shell(&mut graph, entry, payload);
+        let (fwd, fwd_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(entry, fwd, vec![shell, restored, cell]);
+        push_mut_ref_write_and_return(&mut graph, fwd, &fwd_in, owner, field);
+        graph
+    }
+
+    /// Probe shape: producer → merge (2 preds) → recast + MutRef write +
+    /// ConstNone. The Err-arm value is produced in the producer's single
+    /// predecessor.
+    fn probe_merge_err_forward(
+        err_from: ReloadValue,
+        ok_from: ReloadValue,
+    ) -> (FunctionGraph, BlockId, BlockId) {
+        let mut graph = FunctionGraph::new("mut_ref_root_reload_write_merge");
+        let entry = graph.startblock;
+        let cell = graph.alloc_value_var();
+        graph.blocks[entry.0].inputargs = vec![cell.clone()];
+        let err_payload = graph.alloc_value_var();
+        let err_restored = push_reload_value(&mut graph, entry, err_from, &cell, "MutRef<User>");
+        let (err_prod, err_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            entry,
+            err_prod,
+            vec![err_restored, cell.clone(), err_payload],
+        );
+        let err_shell = push_err_shell(&mut graph, err_prod, err_in[2].clone());
+
+        let (ok_prod, _) = graph.create_block_with_arg_vars(0);
+        let ok_cell = graph.alloc_value_var();
+        let ok_payload = graph.alloc_value_var();
+        let ok_restored = push_reload_value(&mut graph, ok_prod, ok_from, &ok_cell, "MutRef<User>");
+        let ok_shell = push_ok_shell(&mut graph, ok_prod, ok_payload);
+
+        let (merge, merge_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            err_prod,
+            merge,
+            vec![err_shell, err_in[0].clone(), err_in[1].clone()],
+        );
+        graph.set_goto(ok_prod, merge, vec![ok_shell, ok_restored, ok_cell]);
+
+        let (write, write_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            merge,
+            write,
+            vec![
+                merge_in[0].clone(),
+                merge_in[1].clone(),
+                merge_in[2].clone(),
+            ],
+        );
+        push_mut_ref_write_and_return(&mut graph, write, &write_in, "MutRef<User>", "value");
+        (graph, ok_prod, write)
+    }
+
+    fn mut_ref_user_writes(block: &crate::model::Block) -> usize {
+        block
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { field, .. }
+                        if field.name == "value"
+                            && field.owner_root.as_deref() == Some("MutRef<User>")
+                )
+            })
+            .count()
+    }
+
+    fn assert_one_remapped_write_before_raise(graph: &FunctionGraph) {
+        let raise = graph
+            .blocks
+            .iter()
+            .find(|block| {
+                block
+                    .exits
+                    .iter()
+                    .any(|link| link.target == graph.exceptblock)
+            })
+            .expect("Err arm raises");
+        assert_eq!(
+            mut_ref_user_writes(raise),
+            1,
+            "exactly one remapped MutRef write precedes the raise"
+        );
+        let [link] = raise.exits.as_slice() else {
+            panic!("raise block has one exit");
+        };
+        assert_eq!(link.target, graph.exceptblock);
+        assert!(
+            matches!(link.args.get(1), Some(LinkArg::Value(_))),
+            "exception edge carries the Err payload"
+        );
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_replays_on_err_forward() {
+        let (mut graph, ok_prod, write) =
+            probe_merge_err_forward(ReloadValue::GcRootGet, ReloadValue::GcRootGet);
+        let ok_target = graph.block(ok_prod).exits[0].target;
+        let write_ops = graph.block(write).operations.clone();
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("MutRef<User> reload write lowers across the merge"),
+            2
+        );
+        assert_one_remapped_write_before_raise(&graph);
+        assert_eq!(
+            graph.block(ok_prod).exits[0].target,
+            ok_target,
+            "Ok arm's block is unchanged"
+        );
+        assert_ne!(ok_target, graph.exceptblock);
+        assert_eq!(
+            graph.block(write).operations,
+            write_ops,
+            "Ok arm's write block is unchanged"
+        );
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_ordinary_call_or_field_read_value() {
+        for value_from in [ReloadValue::OrdinaryCall, ReloadValue::FieldRead] {
+            let mut graph = err_forward_with_mut_ref_write("MutRef<User>", "value", value_from);
+            let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect_err("non-reload value must fail closed");
+            assert!(
+                err.contains("forwarding block") && err.contains("carries"),
+                "expected forwarding-block decline, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_non_mut_ref_owner() {
+        let mut graph = err_forward_with_mut_ref_write("User", "value", ReloadValue::GcRootGet);
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("non-MutRef owner must fail closed");
+        assert!(
+            err.contains("forwarding block") && err.contains("carries"),
+            "expected forwarding-block decline, got {err}"
+        );
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_other_field_name() {
+        let mut graph =
+            err_forward_with_mut_ref_write("MutRef<User>", "handle", ReloadValue::GcRootGet);
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("non-value field must fail closed");
+        assert!(
+            err.contains("forwarding block") && err.contains("carries"),
+            "expected forwarding-block decline, got {err}"
+        );
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_err_non_reload_when_ok_arm_is_reload() {
+        let (mut graph, _, _) =
+            probe_merge_err_forward(ReloadValue::OrdinaryCall, ReloadValue::GcRootGet);
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("Err-arm non-reload must fail closed");
+        assert!(
+            err.contains("forwarding block") && err.contains("carries"),
+            "expected forwarding-block decline, got {err}"
+        );
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_producer_with_two_predecessors() {
+        let mut graph = FunctionGraph::new("mut_ref_root_reload_write_two_pred");
+        let entry = graph.startblock;
+        let cell = graph.alloc_value_var();
+        let payload = graph.alloc_value_var();
+        let restored_a = push_reload_value(
+            &mut graph,
+            entry,
+            ReloadValue::GcRootGet,
+            &cell,
+            "MutRef<User>",
+        );
+        let (other, _) = graph.create_block_with_arg_vars(0);
+        let cell_b = graph.alloc_value_var();
+        let payload_b = graph.alloc_value_var();
+        let restored_b = push_reload_value(
+            &mut graph,
+            other,
+            ReloadValue::GcRootGet,
+            &cell_b,
+            "MutRef<User>",
+        );
+        let (prod, prod_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(entry, prod, vec![restored_a, cell, payload]);
+        graph.set_goto(other, prod, vec![restored_b, cell_b, payload_b]);
+        let shell = push_err_shell(&mut graph, prod, prod_in[2].clone());
+        let (write, write_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            prod,
+            write,
+            vec![shell, prod_in[0].clone(), prod_in[1].clone()],
+        );
+        push_mut_ref_write_and_return(&mut graph, write, &write_in, "MutRef<User>", "value");
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("producer with two predecessors must fail closed");
+        assert!(
+            err.contains("forwarding block") && err.contains("carries"),
+            "expected forwarding-block decline, got {err}"
+        );
+    }
+
+    /// Err arm reload, Ok arm non-reload (Ok arm not rewritten).
+    #[test]
+    fn mut_ref_root_reload_write_accepts_err_reload_when_ok_arm_is_not_reload() {
+        let (mut graph, ok_prod, write) =
+            probe_merge_err_forward(ReloadValue::GcRootGet, ReloadValue::OrdinaryCall);
+        let ok_target = graph.block(ok_prod).exits[0].target;
+        let write_ops = graph.block(write).operations.clone();
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("Err-arm reload is accepted while the Ok arm stays a non-reload"),
+            2
+        );
+        assert_one_remapped_write_before_raise(&graph);
+        assert_eq!(graph.block(ok_prod).exits[0].target, ok_target);
+        assert_ne!(ok_target, graph.exceptblock);
+        assert_eq!(graph.block(write).operations, write_ops);
+    }
+
+    fn push_intervening_cell_write(graph: &mut FunctionGraph, block: BlockId, cell: &Variable) {
+        let junk = push_reload_value(
+            graph,
+            block,
+            ReloadValue::OrdinaryCall,
+            cell,
+            "MutRef<User>",
+        );
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: cell.clone(),
+                field: FieldDescriptor::new("value", Some("MutRef<User>".into())),
+                value: LinkArg::Value(junk),
+                ty: ValueType::Ref(Some("User".into())),
+            },
+        });
+    }
+
+    /// Probe shape with an entry FieldRead of `MutRef<User>::value` on
+    /// the cell inputarg. `read_cell` is the FieldRead base; the write
+    /// still targets the forwarded write-base cell.
+    fn probe_same_cell_value_read_err_forward(
+        intervening_write: bool,
+        different_read_cell: bool,
+    ) -> (FunctionGraph, BlockId, BlockId) {
+        let mut graph = FunctionGraph::new("mut_ref_root_reload_write_same_cell");
+        let entry = graph.startblock;
+        let cell = graph.alloc_value_var();
+        let read_cell = if different_read_cell {
+            graph.alloc_value_var()
+        } else {
+            cell.clone()
+        };
+        graph.blocks[entry.0].inputargs = if different_read_cell {
+            vec![cell.clone(), read_cell.clone()]
+        } else {
+            vec![cell.clone()]
+        };
+        let err_payload = graph.alloc_value_var();
+        let err_restored = push_reload_value(
+            &mut graph,
+            entry,
+            ReloadValue::SameCellValue,
+            &read_cell,
+            "MutRef<User>",
+        );
+        if intervening_write {
+            push_intervening_cell_write(&mut graph, entry, &cell);
+        }
+        let (err_prod, err_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            entry,
+            err_prod,
+            vec![err_restored, cell.clone(), err_payload],
+        );
+        let err_shell = push_err_shell(&mut graph, err_prod, err_in[2].clone());
+
+        let (ok_prod, _) = graph.create_block_with_arg_vars(0);
+        let ok_cell = graph.alloc_value_var();
+        let ok_payload = graph.alloc_value_var();
+        let ok_restored = push_reload_value(
+            &mut graph,
+            ok_prod,
+            ReloadValue::OrdinaryCall,
+            &ok_cell,
+            "MutRef<User>",
+        );
+        let ok_shell = push_ok_shell(&mut graph, ok_prod, ok_payload);
+
+        let (merge, merge_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            err_prod,
+            merge,
+            vec![err_shell, err_in[0].clone(), err_in[1].clone()],
+        );
+        graph.set_goto(ok_prod, merge, vec![ok_shell, ok_restored, ok_cell]);
+
+        let (write, write_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            merge,
+            write,
+            vec![
+                merge_in[0].clone(),
+                merge_in[1].clone(),
+                merge_in[2].clone(),
+            ],
+        );
+        push_mut_ref_write_on_base(&mut graph, write, &write_in, "MutRef<User>", "value", &cell);
+        (graph, ok_prod, write)
+    }
+
+    fn assert_same_cell_read_replays(graph: &mut FunctionGraph, ok_prod: BlockId, write: BlockId) {
+        let ok_target = graph.block(ok_prod).exits[0].target;
+        let write_ops = graph.block(write).operations.clone();
+        assert_eq!(
+            lower_result_exc_returns_for_sum(graph, 0, pyerror_spec(), None)
+                .expect("same-cell MutRef<User>::value FieldRead restores on the Err edge"),
+            2
+        );
+        assert_one_remapped_write_before_raise(graph);
+        assert_eq!(graph.block(ok_prod).exits[0].target, ok_target);
+        assert_ne!(ok_target, graph.exceptblock);
+        assert_eq!(graph.block(write).operations, write_ops);
+    }
+
+    #[test]
+    fn mut_ref_same_cell_value_read_replays_on_err_forward() {
+        let (mut graph, ok_prod, write) = probe_same_cell_value_read_err_forward(false, false);
+        assert_same_cell_read_replays(&mut graph, ok_prod, write);
+    }
+
+    /// FieldRead of the startblock cell, write of a forwarded copy of
+    /// that cell (`normalize_exception`: `self_0` vs `self_1`).
+    #[test]
+    fn mut_ref_same_cell_value_read_replays_when_write_base_is_forwarded_copy() {
+        let (mut graph, ok_prod, write) =
+            probe_merge_err_forward(ReloadValue::SameCellValue, ReloadValue::OrdinaryCall);
+        assert_same_cell_read_replays(&mut graph, ok_prod, write);
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_value_read_from_different_cell() {
+        let (mut graph, _, _) = probe_same_cell_value_read_err_forward(false, true);
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("FieldRead of a different MutRef<User> cell must fail closed");
+        assert!(
+            err.contains("forwarding block") && err.contains("carries"),
+            "expected forwarding-block decline, got {err}"
+        );
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_field_read_of_other_field_or_non_mut_ref_owner() {
+        for value_from in [ReloadValue::FieldRead, ReloadValue::NonMutRefValue] {
+            let (mut graph, _, _) = probe_merge_err_forward(value_from, ReloadValue::OrdinaryCall);
+            let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect_err(
+                    "FieldRead of another field or of value on a non-MutRef owner must fail closed",
+                );
+            assert!(
+                err.contains("forwarding block") && err.contains("carries"),
+                "expected forwarding-block decline, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mut_ref_root_reload_write_rejects_write_base_defined_in_chain_block() {
+        let mut graph = FunctionGraph::new("mut_ref_root_reload_write_base_in_chain");
+        let entry = graph.startblock;
+        let cell = graph.alloc_value_var();
+        graph.blocks[entry.0].inputargs = vec![cell.clone()];
+        let payload = graph.alloc_value_var();
+        let restored = push_reload_value(
+            &mut graph,
+            entry,
+            ReloadValue::SameCellValue,
+            &cell,
+            "MutRef<User>",
+        );
+        let (chain, chain_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(entry, chain, vec![restored, cell, payload]);
+        let new_cell = graph
+            .push_op_var(
+                chain,
+                OpKind::Call {
+                    target: CallTarget::function_path(["host", "make_cell"]),
+                    args: crate::model::call_args(vec![chain_in[1].clone()]),
+                    result_ty: ValueType::Ref(Some("MutRef<User>".into())),
+                },
+                true,
+            )
+            .expect("make_cell");
+        let (prod, prod_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            chain,
+            prod,
+            vec![chain_in[0].clone(), new_cell, chain_in[2].clone()],
+        );
+        let shell = push_err_shell(&mut graph, prod, prod_in[2].clone());
+        let (write, write_in) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            prod,
+            write,
+            vec![shell, prod_in[0].clone(), prod_in[1].clone()],
+        );
+        push_mut_ref_write_and_return(&mut graph, write, &write_in, "MutRef<User>", "value");
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("write base defined inside a chain block must fail closed");
+        assert!(
+            err.contains("forwarding block") && err.contains("carries"),
+            "expected forwarding-block decline, got {err}"
+        );
+    }
+
+    /// Replay is why an intervening store between the cell read and the
+    /// reload write is accepted: the restore is replayed, not dropped.
+    #[test]
+    fn mut_ref_same_cell_value_read_replays_after_intervening_write() {
+        let (mut graph, ok_prod, write) = probe_same_cell_value_read_err_forward(true, false);
+        let ok_target = graph.block(ok_prod).exits[0].target;
+        let write_ops = graph.block(write).operations.clone();
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("intervening write to the cell is replayed in order with the restore"),
+            2
+        );
+        assert_one_remapped_write_before_raise(&graph);
+        assert_eq!(graph.block(ok_prod).exits[0].target, ok_target);
+        assert_ne!(ok_target, graph.exceptblock);
+        assert_eq!(graph.block(write).operations, write_ops);
+    }
 }
 
 /// SSA prefix `reload_raw_scalar_addresses` stamps on spill cells and
@@ -25770,6 +26558,48 @@ mod static_result_shell_tests {
         assert!(err.contains("no rewritable returns"));
         assert_eq!(graph.blocks[entry.0].exits[0].target, graph.returnblock);
         assert!(return_link_values(&graph).contains(&forwarded));
+    }
+
+    /// `return (*fnptr)(...)` with no Ok/Err ctor: the IndirectCall result
+    /// forwards to returnblock, the same tail-forward shape as a DirectCall.
+    /// `has_tail_forwarded_call_result` accepts it so the callee is published
+    /// (`exceptiontransform.py` `ExceptionTransformer.transform_block`).
+    #[test]
+    fn a_tail_forwarded_indirect_call_result_is_accepted() {
+        let mut graph = FunctionGraph::new("tail_indirect");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let arg = graph.alloc_value_var();
+        graph.blocks[start.0].inputargs = vec![funcptr.clone(), arg.clone()];
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg],
+                    graphs: None,
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "BuiltinCode",
+                        "func_args1",
+                    )),
+                    signature: None,
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("indirect call result");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("tail-forwarded IndirectCall is accepted"),
+            0
+        );
+        assert!(graph.blocks[start.0].operations.iter().any(|op| {
+            matches!(op.kind, OpKind::IndirectCall { .. }) && op.result.as_ref() == Some(&r)
+        }));
+        assert_eq!(graph.blocks[start.0].exits[0].target, graph.returnblock);
+        assert!(return_link_values(&graph).contains(&r));
     }
 
     #[test]

@@ -96,3 +96,11 @@ pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
         (*block).s_len = len as isize;
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext__structobject.rs"
+    ));
+}

@@ -14,11 +14,13 @@ use std::borrow::Cow;
 /// # Descr identity status (Unified-Descr Port follow-up)
 ///
 /// **Done.** `Op::descr` is `Option<DescrRef>` (resoperation.rs) and
-/// every resume-metadata variant that carries a descr now stores it as
-/// `Option<DescrRef>` rather than a `descr_index: u32` handle:
+/// every resume-metadata variant that carries a descr stores the
+/// `DescrRef` itself rather than a `descr_index: u32` handle:
 ///
-/// * `RdVirtualInfo` variants (resoperation.rs).  `PartialEq`
-///   (resoperation.rs) uses `opt_descr_ptr_eq` (Arc::ptr_eq),
+/// * `RdVirtualInfo` variants (resoperation.rs) hold their allocation
+///   descr as a required `DescrRef` (`resume.py VirtualInfo.__init__`,
+///   `VStructInfo.__init__`, `AbstractVArrayInfo.__init__`,
+///   `VArrayStructInfo.__init__`).  `PartialEq` uses `Arc::ptr_eq`,
 ///   matching `history.py:125 id(descr)`.
 /// * `ExitPendingFieldLayout` (`majit-backend/src/lib.rs`) compares
 ///   descrs via `opt_descr_ptr_eq` for the same reason.
@@ -948,6 +950,39 @@ pub fn replace_struct_ids_by_name(
 /// any bare leaf two distinct modules share.
 pub fn register_struct_ids(table: std::collections::HashMap<String, Option<StructId>>) {
     replace_struct_ids_by_name(table);
+}
+
+/// Harvested `type T = fn(…)` alias spellings (`TypeDeclKind::Alias`
+/// whose body peels to `FnPtr`). `get_type_flag` of a leftover alias
+/// spelling looks this table up the way [`STRUCT_ID_BY_NAME`] resolves
+/// a struct name back to its `lltype.Struct`.
+static FN_PTR_ALIAS_SPELLINGS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
+/// Populate / replace the fn-pointer alias spelling table.
+pub fn register_fn_ptr_alias_spellings(table: std::collections::HashSet<String>) {
+    let mut guard = FN_PTR_ALIAS_SPELLINGS.lock();
+    *guard = table;
+}
+
+/// Whether `spelling` (or the payload of `Option<spelling>`) is a
+/// harvested fn-pointer alias. The match is exact: the harvest inserts the
+/// full path, the crate-stripped path, and a leaf no other type shares, so
+/// `b::HookFn` never resolves through `a::HookFn`.
+pub fn spelling_is_fn_ptr_alias(spelling: &str) -> bool {
+    let guard = FN_PTR_ALIAS_SPELLINGS.lock();
+    spelling_is_fn_ptr_alias_in(spelling, &guard)
+}
+
+/// [`spelling_is_fn_ptr_alias`] against an explicit harvested set.
+pub fn spelling_is_fn_ptr_alias_in(
+    spelling: &str,
+    aliases: &std::collections::HashSet<String>,
+) -> bool {
+    let t = spelling.trim();
+    aliases.contains(t)
+        || option_payload_spelling(t).is_some_and(|payload| aliases.contains(payload.trim()))
 }
 
 /// `raw` without its leading reference / raw-pointer markers: each of
@@ -12498,6 +12533,25 @@ mod tests {
             "option::Option<fn(*mut PyObject) -> Result<*mut PyObject,PyError>>::Some"
         ));
         assert!(!is_option_of_fn_ptr_spelling("option::Option<i64>::Some"));
+        let aliases = ["HookFn", "fixture::HookFn"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(spelling_is_fn_ptr_alias_in("HookFn", &aliases));
+        assert!(spelling_is_fn_ptr_alias_in("fixture::HookFn", &aliases));
+        assert!(spelling_is_fn_ptr_alias_in("Option<HookFn>", &aliases));
+        assert!(spelling_is_fn_ptr_alias_in(
+            "option::Option<fixture::HookFn>",
+            &aliases
+        ));
+        assert!(!spelling_is_fn_ptr_alias_in("Option<i64>", &aliases));
+        assert!(!spelling_is_fn_ptr_alias_in("other::HookFn", &aliases));
+        assert!(!spelling_is_fn_ptr_alias_in(
+            "Option<other::HookFn>",
+            &aliases
+        ));
+        assert!(!is_fn_ptr_spelling("HookFn"));
+        assert!(!is_option_of_fn_ptr_spelling("Option<HookFn>"));
         assert_eq!(
             option_payload_spelling("Option<pyobject::PyObject>"),
             Some("pyobject::PyObject")

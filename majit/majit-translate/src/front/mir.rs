@@ -3363,6 +3363,7 @@ fn ensure_enum_variant_instance_layout(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_layouts: &crate::codewriter::call::StructLayoutTable,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Result<(), LowerError> {
     let TypeDeclKind::Enum(variants) = &td.kind else {
         return Ok(());
@@ -3648,9 +3649,16 @@ fn ensure_enum_variant_instance_layout(
         0,
         crate::front::semantic::FieldRow::named("__discriminant", discr_ty),
     );
+    // This layout replaces the provider's row of the same vsid, so a pointer
+    // to declared raw storage is the raw word here too (`provider_pair_fields`).
     let pairs: Vec<(String, String)> = rows
         .iter()
-        .map(|row| (row.name.clone(), row.ty.clone()))
+        .map(|row| {
+            let ty = struct_fields.map_or(row.ty.as_str(), |registry| {
+                registry.erase_raw_struct_pointer(&row.ty)
+            });
+            (row.name.clone(), ty.to_string())
+        })
         .collect();
     let mut layout = crate::layout::struct_layout_from_rows_and_exact_with(
         &pairs,
@@ -3725,6 +3733,7 @@ fn stamp_enum_variant_instance_layout(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_layouts: &crate::codewriter::call::StructLayoutTable,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Result<Option<majit_ir::descr::StructId>, LowerError> {
     let Some(dest_adt) = tyref_adt_map(ty, llbc) else {
         return Ok(None);
@@ -3774,6 +3783,7 @@ fn stamp_enum_variant_instance_layout(
         gc_struct_ids,
         raw_alloc_flavor_structs,
         struct_layouts,
+        struct_fields,
     )?;
     Ok(Some(vsid))
 }
@@ -8389,9 +8399,10 @@ fn published_struct_field_layout(
     } else if owner_is_closure_env
         && let Some(pointee) = closure_env_shared_word_pointee(field_ty, llbc)
     {
-        // The closure captures the scalar value already used by its field
-        // reads and writes, not a pointer to the Rust local.
+        // The closure captures the scalar / fn-pointer value already used
+        // by its field reads and writes, not a pointer to the Rust local.
         // `rpython/rtyper/lltypesystem/lltype.py Struct` stores Signed/Unsigned;
+        // `FunctionsPBCRepr.lowleveltype` stores the PBC;
         // `rpython/jit/backend/llsupport/descr.py get_field_descr` /
         // `get_type_flag` derive FLAG_SIGNED/FLAG_UNSIGNED from that field.
         annotation_struct_field_type(
@@ -8410,9 +8421,10 @@ fn published_struct_field_layout(
     } else if let Some(spelling) =
         closure_env_shared_primitive_layout_spelling(owner_is_closure_env, field_ty, llbc)
     {
-        // Shared `&P` capture. Same scalar [`adt_field_read_value_type`]
-        // reads (`getfield_gc_i`). `get_type_flag` of `&P` is FLAG_POINTER,
-        // which makes `do_setfield_gc` refuse the int store.
+        // Shared `&P` capture of a primitive or fn pointer. Same word
+        // [`adt_field_read_value_type`] reads (`getfield_gc_i`).
+        // `get_type_flag` of `&P` is FLAG_POINTER, which makes
+        // `do_setfield_gc` refuse the int store.
         spelling
     } else {
         // `FloatArray.block` / `IntArray.block` stay `*mut TypedItemsBlock`.
@@ -13365,7 +13377,7 @@ pub(crate) use self::consteval::{
     attach_foldable_const_lits, discover_foldable_const_lits, discover_raw_struct_paths,
     discover_transparent_scalar_kinds, harvest_named_const_folds, push_named_const_folds,
     register_foldable_const_lits, transparent_scalar_inner_value_for_path,
-    type_flag_for_external_transparent_scalar,
+    type_decl_stores_interior_mut_cell, type_flag_for_external_transparent_scalar,
 };
 pub use self::desugar::callee::discover_fnptr_field_families;
 pub(crate) use self::desugar::callee::{
@@ -13406,30 +13418,31 @@ pub(crate) use self::lltype::is_refcount_header_instantiation;
 #[cfg(test)]
 pub(crate) use self::lltype::type_decl_nullable_str_enum;
 pub(crate) use self::lltype::{
-    NullableStrEnum, RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS,
-    ThreadLocalRefLlop, adt_head_instantiation_suffix, cached_global_marker_str,
-    charon_array_len_to_string, charon_literal_to_ast_string, charon_type_value_to_ast_string,
-    collect_fun_decl_identity_aliases, entry_family_is_entry_path, entry_family_name_path,
-    fixed_array_index_identity, fixed_array_lowers_to_gcarray, fixed_list_reader,
-    fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation, gcarray_item_struct_ptr_lltype,
-    graph_is_items_block_base_accessor, harvest_freeze_classes_from_llbcs_with_known,
-    host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
-    int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
-    is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
-    is_os_path_family_root, is_raw_ptr_to_str_family_spelling,
-    is_refcount_header_or_thin_handle_path, is_rstr_str_family_spelling,
-    is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
-    is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,
-    is_str_oopspec_class_root_or_canonical, items_block_accessor_returns_its_block,
-    llbc_exception_class_hints, nonzero_option_zero, output_type_is_objectptr, push_unichr,
-    raw_ptr_pointee_is_non_adt_spelling, refcount_header_struct_ptr_annotation,
-    resolve_trait_assoc_type, same_nominal_adt, seed_program_exception_class_hints,
-    seed_program_immutable_fields, stamp_fn_ptr_spelling, strip_crate_prefix,
-    strip_ty_indirections, struct_item_flexible_gcarray_block_annotation, trait_impl_assoc_value,
-    trait_payload_node, trait_type_projection_args, traitref_impl_id, transparent_nonzst_field,
-    type_arg_is_concrete, type_decl_adt_tyref, type_decl_is_fieldless_enum, type_decl_ref_adt_id,
-    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, tyref_node,
-    tyref_to_value_type, unichr_call, unsized_pointee_field_memo,
+    FnPtrAliasDecls, NullableStrEnum, RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS,
+    STR_LENGTH_FIELD_CLASS_ROOTS, ThreadLocalRefLlop, adt_head_instantiation_suffix,
+    cached_global_marker_str, charon_array_len_to_string, charon_literal_to_ast_string,
+    charon_type_value_to_ast_string, collect_fun_decl_identity_aliases, entry_family_is_entry_path,
+    entry_family_name_path, fixed_array_index_identity, fixed_array_lowers_to_gcarray,
+    fixed_list_reader, fnptr_indirect_enabled, gcarray_item_struct_ptr_annotation,
+    gcarray_item_struct_ptr_lltype, graph_is_items_block_base_accessor,
+    harvest_freeze_classes_from_llbcs_with_known, host_rthread_threadlocalref_llop,
+    impl_method_owner_for_fundecl, impl_owner_from_item_meta, int_result_token_kind,
+    is_cow_str_family_class_root, is_flattened_storage_leaf, is_mut_ref_cell_name,
+    is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling, is_os_path_family_root,
+    is_raw_ptr_to_str_family_spelling, is_refcount_header_or_thin_handle_path,
+    is_rstr_str_family_spelling, is_rstr_str_layout_declaration, is_rust_heap_string_root,
+    is_rustc_pointer_niche_spelling, is_str_family_class_root, is_str_length_field_class_root,
+    is_str_oopspec_class_root, is_str_oopspec_class_root_or_canonical,
+    items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
+    output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
+    refcount_header_struct_ptr_annotation, resolve_trait_assoc_type, same_nominal_adt,
+    seed_program_exception_class_hints, seed_program_immutable_fields, stamp_fn_ptr_spelling,
+    strip_crate_prefix, strip_ty_indirections, struct_item_flexible_gcarray_block_annotation,
+    trait_impl_assoc_value, trait_payload_node, trait_type_projection_args, traitref_impl_id,
+    transparent_nonzst_field, type_arg_is_concrete, type_decl_adt_tyref,
+    type_decl_is_fieldless_enum, type_decl_ref_adt_id, type_decl_ref_builtin,
+    type_decl_ref_generics, tyref_is_fat_dyn, tyref_node, tyref_to_value_type, unichr_call,
+    unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -13437,6 +13450,8 @@ pub(crate) use self::lltype::{
 };
 pub use self::lltype::{collect_unsafe_fn_stubs_from_llbc, slice_array_type_id};
 pub(crate) use self::malloc::forward_identity;
+#[cfg(test)]
+pub(crate) use self::operation::push_cast_ptr_to_int;
 pub(crate) use self::operation::{
     cast_int_to_ptr_call, cast_ptr_to_int_call, lltype_for_direct_ptradd_pointer, value_type_bank,
 };

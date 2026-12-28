@@ -1886,7 +1886,12 @@ fn ctor_ccharp_field_store(
         ));
     }
     if field.str_value {
-        return Ok((value.clone(), ValueType::Str));
+        let stored = if graph_var_is_constant_null(graph, value) {
+            intern_dest_typed_nullptr(graph, block, "str")
+        } else {
+            value.clone()
+        };
+        return Ok((stored, ValueType::Str));
     }
     if field.fat_struct && field.list_ref {
         // Interned list word (`rlist.py` `FixedSizeListRepr`).
@@ -1939,7 +1944,26 @@ fn ctor_ccharp_field_store(
             ),
         ));
     }
+    let (field_owner, _) = ctor_field_write_owner(ctor, field);
+    if crate::codewriter::heaptracker::is_object_header_typeptr(&field_owner, &field.name) {
+        // `jtransform.py is_typeptr_getset`: CLASSTYPE word, kind int.
+        let stored = push_cast_ptr_to_int(graph, block, value.clone());
+        return Ok((stored, ValueType::Int));
+    }
+    let dest_vt = positional_ctor_field_value_type(
+        &ctor.result_owner,
+        &field.name,
+        field
+            .declared_value_type
+            .clone()
+            .unwrap_or_else(|| field.ty.clone()),
+    );
     let stored = match &field.narrow_root {
+        Some(root)
+            if nullptr_root_is_the_word_type(root) && graph_var_is_constant_null(graph, value) =>
+        {
+            intern_dest_typed_nullptr(graph, block, root)
+        }
         Some(root) => {
             let narrowed = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
             graph.block_mut(block).operations.push(SpaceOperation {
@@ -1947,6 +1971,11 @@ fn ctor_ccharp_field_store(
                 kind: crate::model::cast_instance_call(root, value.clone()),
             });
             narrowed
+        }
+        None if str_dest_nullptr_root(&dest_vt).is_some()
+            && graph_var_is_constant_null(graph, value) =>
+        {
+            intern_dest_typed_nullptr(graph, block, "str")
         }
         None => value.clone(),
     };
@@ -1957,17 +1986,7 @@ fn ctor_ccharp_field_store(
     if let Some(owner) = &field.by_value_struct {
         return Ok((stored, ValueType::Ref(Some(owner.clone()))));
     }
-    Ok((
-        stored,
-        positional_ctor_field_value_type(
-            &ctor.result_owner,
-            &field.name,
-            field
-                .declared_value_type
-                .clone()
-                .unwrap_or_else(|| field.ty.clone()),
-        ),
-    ))
+    Ok((stored, dest_vt))
 }
 
 /// A raw pointer as the Signed word a word cell or a `usize` formal holds.

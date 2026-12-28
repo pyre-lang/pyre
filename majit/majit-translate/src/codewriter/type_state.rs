@@ -105,17 +105,22 @@ pub fn apply_from_flowspace_variables(
                 .annotation
                 .borrow()
                 .as_deref()
-                .is_some_and(is_single_frozen_pbc)
+                .is_some_and(converts_from_void)
         {
-            // rpbc.py convert_from_to / convert_desc reads this desc off the same Variable as Void.
+            // A Variable carries its annotation beside `concretetype`; `convert_void_actual`
+            // reads it to convert the Void actual to the formal's repr.
             *legacy_var.annotation.borrow_mut() = typed_var.annotation.borrow().clone();
         }
         legacy_var.set_concretetype(Some(ct));
     }
 }
 
-fn is_single_frozen_pbc(s: &crate::annotator::model::SomeValue) -> bool {
+/// The annotations whose repr is Void and whose value a wider repr can still take: `s_None`
+/// (`rnone.py` `pairtype(NoneRepr, Repr).convert_from_to`) and a single FrozenPBC (`rpbc.py`
+/// `pairtype(SingleFrozenPBCRepr, MultipleFrozenPBCRepr).convert_from_to`).
+fn converts_from_void(s: &crate::annotator::model::SomeValue) -> bool {
     match s {
+        crate::annotator::model::SomeValue::None_(_) => true,
         crate::annotator::model::SomeValue::PBC(pbc) => {
             !pbc.can_be_none
                 && pbc.descriptions.len() == 1
@@ -247,10 +252,12 @@ pub(crate) fn authoritative_result_type_from_op(
         OpKind::ConstStr(_) | OpKind::ConstInternedStr(_) | OpKind::ConstRefNull => {
             Some(ConcreteType::GcRef)
         }
-        OpKind::Input { ty, .. } => concrete_if_known(valuetype_to_concrete_for_legacy(
-            ty,
-            raw_alloc_flavor_structs,
-        )),
+        OpKind::Input { ty, class_root, .. } => {
+            concrete_if_known(valuetype_to_concrete_for_legacy(
+                &crate::model::input_func_arg_type(ty, class_root.as_deref()),
+                raw_alloc_flavor_structs,
+            ))
+        }
         OpKind::FieldRead { ty, .. }
         | OpKind::VableFieldRead { ty, .. }
         | OpKind::InteriorPtrExpose { ty, .. } => {
@@ -1686,6 +1693,22 @@ mod tests {
             legacy_signed.annotation.borrow().is_none(),
             "a non-Void FrozenPBC annotation is not copied onto the legacy Variable"
         );
+    }
+
+    #[test]
+    fn apply_from_flowspace_variables_copies_a_void_none_annotation() {
+        use crate::annotator::model::{SomeNone, SomeValue};
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let none = std::rc::Rc::new(SomeValue::None_(SomeNone::new()));
+        let legacy = crate::flowspace::model::Variable::new();
+        let typed = crate::flowspace::model::Variable::new();
+        typed.set_concretetype(Some(LowLevelType::Void));
+        *typed.annotation.borrow_mut() = Some(none.clone());
+        let mut map = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
+        map.insert(legacy.clone(), typed);
+        apply_from_flowspace_variables(&map);
+        assert_eq!(legacy.concretetype().as_ref(), Some(&LowLevelType::Void));
+        assert_eq!(legacy.annotation.borrow().as_ref(), Some(&none));
     }
 
     #[test]

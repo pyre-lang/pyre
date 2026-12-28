@@ -881,6 +881,19 @@ pub(in crate::front::mir) fn extract_fmt_chain(
     })
 }
 
+/// Stamp a dest-typed null (`lltype.nullptr(FIELDTYPE.TO)`) whose type is
+/// the word itself: `llmemory.GCREF`, or `Ptr(STR)` for a string root.
+pub(in crate::front::mir) fn stamp_nullptr_of_field_root(var: &Variable, root: &str) {
+    use crate::translator::rtyper::lltypesystem::lltype::GCREF;
+    debug_assert!(nullptr_root_is_the_word_type(root), "{root}");
+    if is_str_family_class_root(root) {
+        stamp_as_rstr_str(var);
+        return;
+    }
+    FunctionGraph::set_concretetype_of_inline(var, crate::model::ConcreteType::GcRef);
+    var.set_concretetype(Some(GCREF.clone()));
+}
+
 /// Mark `var` as rstr `STR` (`Ptr(STR)` / `rpy_string`). `__str_const`,
 /// `str` (`ll_str`) and `add` (`ll_strconcat`) produce that struct, not a
 /// Rust-heap `String`.

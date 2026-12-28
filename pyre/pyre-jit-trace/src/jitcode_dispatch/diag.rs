@@ -338,7 +338,6 @@ macro_rules! spec_folds {
 #[rustfmt::skip]
 spec_folds! {
     // variant                    label                       site             parent
-    Setslice             => ("setslice",                 "residual_call", "-"),
     MakeFunction         => ("make_function",            "residual_call", "-"),
     Newtuple             => ("newtuple",                 "residual_call", "-"),
     NewtupleObject       => ("newtuple_object",          "residual_call", "-"),

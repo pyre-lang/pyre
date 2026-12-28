@@ -361,7 +361,9 @@ impl HeuristicLayoutProvider {
 
 /// Pair-field rows for the heuristic layout provider, with by-value
 /// `#[repr(transparent)]` wrappers peeled to the inner field spelling
-/// (`rordereddict.py` `get_ll_dict` `DICTKEY`; `field_row_lltype`).
+/// (`rordereddict.py` `get_ll_dict` `DICTKEY`; `field_row_lltype`) and a
+/// pointer to declared raw storage erased to the raw word
+/// (`StructFieldRegistry::erase_raw_struct_pointer`).
 pub(crate) fn provider_pair_fields(
     struct_fields: &crate::front::semantic::StructFieldRegistry,
 ) -> HashMap<String, Vec<(String, String)>> {
@@ -371,6 +373,10 @@ pub(crate) fn provider_pair_fields(
         for (_name, ty) in rows.iter_mut() {
             if let Some(inner) = struct_fields.transparent_inner_field(ty) {
                 *ty = inner;
+            }
+            let erased = struct_fields.erase_raw_struct_pointer(ty);
+            if erased != ty.as_str() {
+                *ty = erased.to_string();
             }
         }
     }

@@ -684,6 +684,8 @@ unsafe fn type_object_destructor(obj_addr: usize) {
     unsafe { (*t).mutate_flag_patma_collection().reclaim() };
     // `flag_abstract?` and `compares_by_identity_status?` are the same shape.
     unsafe { (*t).mutate_flag_abstract().reclaim() };
+    unsafe { (*t).mutate_layout().reclaim() };
+    unsafe { (*t).mutate_hasuserdel().reclaim() };
     unsafe { (*t).mutate_compares_by_identity_status().reclaim() };
     unsafe { (*t).mutate_mro_w().reclaim() };
 }
@@ -970,6 +972,18 @@ unsafe fn bytes_dict_storage_custom_trace(
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
 ) {
     let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::BytesDictStorage);
+    f(storage.entries_slot() as *mut majit_ir::GcRef);
+    storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
+}
+
+/// `rerased.new_erasing_pair("unicode")`: a `UnicodeDictStrategy` key is the
+/// `W_UnicodeObject` and a value is `W_Root`. Both are GC refs, and both can
+/// move, so the entries array's visit rewrites them.
+unsafe fn unicode_dict_storage_custom_trace(
+    obj_addr: usize,
+    f: &mut dyn FnMut(*mut majit_ir::GcRef),
+) {
+    let storage = &mut *(obj_addr as *mut pyre_object::dictmultiobject::UnicodeDictStorage);
     f(storage.entries_slot() as *mut majit_ir::GcRef);
     storage.visit_indexes(&mut |slot| f(slot as *mut majit_ir::GcRef));
 }
@@ -4112,7 +4126,7 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // dictmultiobject.py W_BaseDictMultiIterObject is a normal GC object.
     // The six concrete Python types (forward + reversed × keys/values/items)
-    // share one payload layout and the traced `w_dict` / `strategy` edges
+    // share one payload layout and the traced `w_dict` / `strategy` / `dstorage` edges
     // (`BaseIteratorImplementation`). Auto-register at the tail so no
     // fixed frame/type ids shift.
     let w_dict_view_iterator_tid = gc.get_type_id(
@@ -6323,6 +6337,23 @@ fn build_gc() -> Box<MiniMarkGC> {
         },
     );
     pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID.set(key_container_tid);
+    // `UnicodeDictStrategy` storage box and its entries array. The entries
+    // array traces the `W_UnicodeObject` key (`UnicodeKey::GC_REF_OFFSETS`)
+    // and the value.
+    register_traced_storage_box::<pyre_object::dictmultiobject::UnicodeDictStorage>(
+        &mut gc,
+        &pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_GC_TYPE_ID_CELL,
+        unicode_dict_storage_custom_trace,
+        pyre_object::gc_storage::storage_box_destructor::<
+            pyre_object::dictmultiobject::UnicodeDictStorage,
+        >,
+        pyre_object::dictmultiobject::set_unicode_dict_storage_gc_type_id,
+    );
+    register_dict_entries::<pyre_object::dictmultiobject::UnicodeKey, pyre_object::PyObjectRef>(
+        &mut gc,
+        &pyre_object::rordereddict_entries::UNICODE_KEY_PYOBJECT_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_unicode_key_pyobject_entries_gc_type_id,
+    );
     // Fail-descr MiniMark cell (`assembler.py get_gcref_from_faildescr`).
     // Absolute tail so the JITFRAME census ids and later `TypeIdCell::auto`
     // registrations do not move.
@@ -21015,9 +21046,6 @@ fn materialize_virtual_from_rd(
                 majit_ir::RdVirtualInfo::VArrayInfoClear { .. }
             );
             // resume.py: allocate_array(len, arraydescr, clear)
-            let arraydescr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
             let ad = arraydescr
                 .as_array_descr()
                 .expect("VArrayInfo.arraydescr must be an ArrayDescr");
@@ -21081,9 +21109,6 @@ fn materialize_virtual_from_rd(
             // resume.py VArrayStructInfo.allocate →
             // decoder.allocate_array(self.size, self.arraydescr, clear=True)
             let num_fields = fielddescrs.len();
-            let arraydescr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
             let ad = arraydescr
                 .as_array_descr()
                 .expect("VArrayStructInfo.arraydescr must be an ArrayDescr");
@@ -21481,22 +21506,19 @@ fn materialize_virtual_from_rd(
     enum VirtualKind<'a> {
         /// resume.py VirtualInfo — allocate_with_vtable(descr=self.descr).
         Instance {
-            descr: &'a Option<majit_ir::DescrRef>,
+            descr: &'a majit_ir::DescrRef,
             known_class: Option<i64>,
         },
         /// resume.py VStructInfo — allocate_struct(self.typedescr).
-        Struct {
-            typedescr: &'a Option<majit_ir::DescrRef>,
-        },
+        Struct { typedescr: &'a majit_ir::DescrRef },
     }
-    let (kind, fielddescrs, fieldnums, descr_size, type_id) = match entry.as_ref() {
+    let (kind, fielddescrs, fieldnums) = match entry.as_ref() {
         majit_ir::RdVirtualInfo::VirtualInfo {
             descr,
-            type_id,
             known_class,
             fielddescrs,
             fieldnums,
-            descr_size,
+            ..
         } => (
             VirtualKind::Instance {
                 descr,
@@ -21504,21 +21526,16 @@ fn materialize_virtual_from_rd(
             },
             fielddescrs.as_slice(),
             fieldnums.as_slice(),
-            *descr_size,
-            *type_id,
         ),
         majit_ir::RdVirtualInfo::VStructInfo {
             typedescr,
-            type_id,
             fielddescrs,
             fieldnums,
-            descr_size,
+            ..
         } => (
             VirtualKind::Struct { typedescr },
             fielddescrs.as_slice(),
             fieldnums.as_slice(),
-            *descr_size,
-            *type_id,
         ),
         _ => unreachable!(),
     };
@@ -21551,17 +21568,11 @@ fn materialize_virtual_from_rd(
                 // resume.py VirtualInfo.allocate: allocate_with_vtable(descr=self.descr).
                 // EncodedResumeData.rd_virtuals (compile.py storage.rd_virtuals)
                 // keeps the live SizeDescr; there is no mint fallback.
-                if let Some(d) = descr {
-                    allocate_with_vtable(
-                        d.as_size_descr()
-                            .expect("VirtualInfo descr must be SizeDescr"),
-                    )
-                } else {
-                    panic!(
-                        "resume.py VirtualInfo.allocate: self.descr is required \
-                         (type_id={type_id} descr_size={descr_size})"
-                    );
-                }
+                allocate_with_vtable(
+                    descr
+                        .as_size_descr()
+                        .expect("VirtualInfo descr must be SizeDescr"),
+                )
             } else {
                 if majit_metainterp::majit_log_enabled() {
                     eprintln!(
@@ -21573,18 +21584,11 @@ fn materialize_virtual_from_rd(
         }
         // resume.py VStructInfo.allocate → allocate_struct(self.typedescr).
         // EncodedResumeData.rd_virtuals keeps the live SizeDescr.
-        VirtualKind::Struct { typedescr, .. } => {
-            if let Some(td) = typedescr {
-                let sd = td
-                    .as_size_descr()
-                    .expect("VStruct typedescr must be SizeDescr");
-                allocate_struct(sd)
-            } else {
-                panic!(
-                    "resume.py VStructInfo.allocate: self.typedescr is required \
-                     (type_id={type_id} descr_size={descr_size})"
-                );
-            }
+        VirtualKind::Struct { typedescr } => {
+            let sd = typedescr
+                .as_size_descr()
+                .expect("VStruct typedescr must be SizeDescr");
+            allocate_struct(sd)
         }
     };
 
@@ -23994,7 +23998,7 @@ mod tests {
             value_tagged: tagged_virtual(0),
         }];
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: Some(size_descr),
+            typedescr: size_descr,
             type_id: 1,
             fielddescrs: Vec::new(),
             fieldnums: Vec::new(),
@@ -24061,7 +24065,7 @@ mod tests {
             value_tagged: tagged_virtual(0),
         }];
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: Some(size_descr),
+            typedescr: size_descr,
             type_id: 1,
             fielddescrs: Vec::new(),
             fieldnums: Vec::new(),
@@ -24153,7 +24157,7 @@ mod tests {
         let vtable = &LIVE_TYPE as *const _ as usize;
         let (descr, used) = live_size_descr(32, vtable);
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(descr),
+            descr,
             type_id: 7,
             known_class: Some(vtable as i64),
             fielddescrs: Vec::new(),
@@ -24180,7 +24184,7 @@ mod tests {
         let _ = driver_pair();
         let (descr, used) = live_size_descr(24, 0);
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: Some(descr),
+            typedescr: descr,
             type_id: 7,
             fielddescrs: Vec::new(),
             fieldnums: Vec::new(),
@@ -24271,7 +24275,7 @@ mod tests {
         let (descr, used) = live_array_descr();
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayInfoClear {
-                arraydescr: Some(descr),
+                arraydescr: descr,
                 kind: 1,
                 fieldnums: Vec::new(),
             },
@@ -24297,7 +24301,7 @@ mod tests {
         let (descr, used) = live_array_descr();
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
-                arraydescr: Some(descr),
+                arraydescr: descr,
                 size: 0,
                 fielddescrs: Vec::new(),
                 fielddescr_indices: Vec::new(),

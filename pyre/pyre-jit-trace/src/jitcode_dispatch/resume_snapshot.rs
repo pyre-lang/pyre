@@ -5836,7 +5836,7 @@ fn capture_converted_driver_helper_guard<Sym: WalkSym>(
         return false;
     }
     // CALL-entry re-runs the helper (`resume_in_blackhole`). A list store
-    // (`fbw_store_journal_push`, `calls[0] += 1`) or a STORE_ATTR fold
+    // (`fbw_store_journal_root`, `calls[0] += 1`) or a STORE_ATTR fold
     // (`store_attr_direct`, `self.n += 1`) would apply twice. Bound's
     // `__index__` is a pure load; its executed-effect delta is the cell/gc
     // journal of W_Range setfields (`fbw_gc_store_journal_push`) and must

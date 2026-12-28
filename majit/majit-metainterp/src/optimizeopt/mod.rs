@@ -2545,7 +2545,7 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
             fielddescrs.iter().map(snapshot_field_descr_info).collect();
         let sd = descr.as_size_descr();
         Some(majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(descr.clone()),
+            descr: descr.clone(),
             type_id: sd.map(|s| s.type_id()).unwrap_or(0),
             // resume.py allocate_with_vtable(descr=self.descr) — the
             // vtable is derived from descr; majit mirrors by reading it
@@ -2570,7 +2570,7 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
             fielddescrs.iter().map(snapshot_field_descr_info).collect();
         let sd = typedescr.as_size_descr();
         Some(majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: Some(typedescr.clone()),
+            typedescr: typedescr.clone(),
             type_id: sd.map(|s| s.type_id()).unwrap_or(0),
             fielddescrs: built_fielddescrs,
             fieldnums: Vec::new(),
@@ -2588,7 +2588,7 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
                 _ => 0u8,
             })
             .unwrap_or(0);
-        let ad = Some(arraydescr.clone());
+        let ad = arraydescr.clone();
         Some(if clear {
             majit_ir::RdVirtualInfo::VArrayInfoClear {
                 arraydescr: ad,
@@ -2637,7 +2637,7 @@ impl crate::walkvirtual::VirtualVisitor for RdVirtualInfoBuilder {
         let ad = arraydescr.as_array_descr();
         let fielddescr_count = canonical_fielddescrs.len();
         Some(majit_ir::RdVirtualInfo::VArrayStructInfo {
-            arraydescr: Some(arraydescr.clone()),
+            arraydescr: arraydescr.clone(),
             size: length,
             fielddescrs: canonical_fielddescrs,
             fielddescr_indices: (0..fielddescr_count).map(|i| i as u32).collect(),

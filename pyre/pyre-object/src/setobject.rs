@@ -383,6 +383,28 @@ pub trait SetStrategy {
         w_other: PyObjectRef,
     ) -> Result<(), SetUpdateError>;
 
+    /// `SetStrategy.issubset`.
+    ///
+    /// # Safety
+    /// Both arguments must point at valid `W_SetObject`s. Caller holds
+    /// `w_set_lock_pair`.
+    unsafe fn issubset(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError>;
+
+    /// `SetStrategy.isdisjoint`.
+    ///
+    /// # Safety
+    /// Both arguments must point at valid `W_SetObject`s. Caller holds
+    /// `w_set_lock_pair`.
+    unsafe fn isdisjoint(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError>;
+
     /// Element `PyObjectRef` slots. `EmptySetStrategy` and `IntegerSetStrategy`
     /// have none (`IntegerSetStrategy` keys are `i64`). `BytesSetStrategy`
     /// and `AsciiSetStrategy` visit the key block (`BytesKey` / `StrKey`).
@@ -2138,6 +2160,171 @@ where
     }
 }
 
+/// `AbstractUnwrappedSetStrategy._issubset_unwrapped`.
+unsafe fn unwrapped_issubset_unwrapped<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> bool
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let d_set = unsafe { &*strategy.storage_ptr(&*(w_set as *const W_SetObject)) };
+    let d_other = unsafe { &*strategy.storage_ptr(&*(w_other as *const W_SetObject)) };
+    let mut from = 0;
+    while let Some(slot) = d_set.next_valid_slot(from) {
+        let Some(key) = d_set.slot_key(slot) else {
+            break;
+        };
+        let Some(hash) = d_set.slot_hash(slot) else {
+            break;
+        };
+        if !d_other.contains_with_hash(hash, key) {
+            return false;
+        }
+        from = slot + 1;
+    }
+    true
+}
+
+/// `AbstractUnwrappedSetStrategy._isdisjoint_unwrapped`.
+unsafe fn unwrapped_isdisjoint_unwrapped<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> bool
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let d_set = unsafe { &*strategy.storage_ptr(&*(w_set as *const W_SetObject)) };
+    let d_other = unsafe { &*strategy.storage_ptr(&*(w_other as *const W_SetObject)) };
+    let mut from = 0;
+    while let Some(slot) = d_set.next_valid_slot(from) {
+        let Some(key) = d_set.slot_key(slot) else {
+            break;
+        };
+        let Some(hash) = d_set.slot_hash(slot) else {
+            break;
+        };
+        if d_other.contains_with_hash(hash, key) {
+            return false;
+        }
+        from = slot + 1;
+    }
+    true
+}
+
+/// `AbstractUnwrappedSetStrategy._issubset_wrapped` and `_isdisjoint_wrapped`.
+///
+/// `stop_when_found` is `false` for `issubset` (returns `false` on first miss)
+/// and `true` for `isdisjoint` (returns `false` on first hit).
+unsafe fn unwrapped_probe_wrapped<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+    stop_when_found: bool,
+) -> Result<bool, crate::dictmultiobject::DictKeyError>
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let d_set_box = unsafe { (*(w_set as *const W_SetObject)).sstorage as PyObjectRef };
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_set_box]);
+    let other_slot = base + 1;
+    let d_set_slot = base + 2;
+    let mut from = 0;
+    loop {
+        let d_set = unsafe {
+            &*(crate::gc_roots::shadow_stack_get(d_set_slot)
+                as *const crate::rordereddict::RDict<S::Key, (), S::Hasher>)
+        };
+        let Some(slot) = d_set.next_valid_slot(from) else {
+            return Ok(true);
+        };
+        let Some(key) = d_set.slot_key(slot).copied() else {
+            return Ok(true);
+        };
+        let _item_roots = crate::gc_roots::push_roots();
+        let key = strategy.pin_key(key);
+        let item_slot = crate::gc_roots::shadow_stack_len();
+        let _ = crate::gc_roots::pin_root(unsafe { strategy.wrap(key) });
+        let (_, hash) = hash_set_item_checked(
+            crate::gc_roots::shadow_stack_get(other_slot),
+            crate::gc_roots::shadow_stack_get(item_slot),
+        )?;
+        let other = crate::gc_roots::shadow_stack_get(other_slot);
+        let item = crate::gc_roots::shadow_stack_get(item_slot);
+        let found = unsafe {
+            (*(other as *const W_SetObject)).strategy.has_key(
+                other,
+                crate::dictmultiobject::ObjectKey(item),
+                hash,
+            )?
+        };
+        if found == stop_when_found {
+            return Ok(false);
+        }
+        from = slot + 1;
+    }
+}
+
+/// `AbstractUnwrappedSetStrategy.issubset`.
+unsafe fn unwrapped_issubset<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<bool, crate::dictmultiobject::DictKeyError>
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    if unsafe { strategy.length_of(w_set) } == 0 {
+        return Ok(true);
+    }
+    let other_kind = unsafe { (*(w_other as *const W_SetObject)).strategy.kind };
+    if other_kind == strategy.kind() {
+        Ok(unsafe { unwrapped_issubset_unwrapped(strategy, w_set, w_other) })
+    } else if !strategy.may_contain_equal_elements(other_kind) {
+        Ok(false)
+    } else {
+        unsafe { unwrapped_probe_wrapped(strategy, w_set, w_other, false) }
+    }
+}
+
+/// `AbstractUnwrappedSetStrategy.isdisjoint`.
+unsafe fn unwrapped_isdisjoint<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<bool, crate::dictmultiobject::DictKeyError>
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let other_len = unsafe { (*(w_other as *const W_SetObject)).strategy.length(w_other) };
+    if other_len == 0 {
+        return Ok(true);
+    }
+    if unsafe { strategy.length_of(w_set) } > other_len {
+        return unsafe {
+            (*(w_other as *const W_SetObject))
+                .strategy
+                .isdisjoint(w_other, w_set)
+        };
+    }
+    let other_kind = unsafe { (*(w_other as *const W_SetObject)).strategy.kind };
+    if other_kind == strategy.kind() {
+        Ok(unsafe { unwrapped_isdisjoint_unwrapped(strategy, w_set, w_other) })
+    } else if !strategy.may_contain_equal_elements(other_kind) {
+        Ok(true)
+    } else {
+        unsafe { unwrapped_probe_wrapped(strategy, w_set, w_other, true) }
+    }
+}
+
 trait UnwrappedLen {
     unsafe fn length_of(&self, w_set: PyObjectRef) -> usize;
 }
@@ -2567,6 +2754,22 @@ macro_rules! impl_unwrapped_set_strategy {
                 w_other: PyObjectRef,
             ) -> Result<(), SetUpdateError> {
                 unwrapped_difference_update(self, w_set, w_other)
+            }
+
+            unsafe fn issubset(
+                &self,
+                w_set: PyObjectRef,
+                w_other: PyObjectRef,
+            ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+                unwrapped_issubset(self, w_set, w_other)
+            }
+
+            unsafe fn isdisjoint(
+                &self,
+                w_set: PyObjectRef,
+                w_other: PyObjectRef,
+            ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+                unwrapped_isdisjoint(self, w_set, w_other)
             }
 
             unsafe fn walk_gc_refs(
@@ -3944,6 +4147,48 @@ pub unsafe fn w_set_difference_update_from_set(
         .difference_update(dst, src)
 }
 
+/// `W_BaseSetObject.issubset` → `self.strategy.issubset(self, w_other)`.
+///
+/// # Safety
+/// `w_set` and `w_other` must point to valid `W_SetObject`s.
+pub unsafe fn w_set_issubset(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let (_first_guard, _second_guard) = w_set_lock_pair(
+        crate::gc_roots::shadow_stack_get(base),
+        crate::gc_roots::shadow_stack_get(base + 1),
+    );
+    let w_set = crate::gc_roots::shadow_stack_get(base);
+    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
+    (*(w_set as *const W_SetObject))
+        .strategy
+        .issubset(w_set, w_other)
+}
+
+/// `W_BaseSetObject.isdisjoint` → `self.strategy.isdisjoint(self, w_other)`.
+///
+/// # Safety
+/// `w_set` and `w_other` must point to valid `W_SetObject`s.
+pub unsafe fn w_set_isdisjoint(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other]);
+    let (_first_guard, _second_guard) = w_set_lock_pair(
+        crate::gc_roots::shadow_stack_get(base),
+        crate::gc_roots::shadow_stack_get(base + 1),
+    );
+    let w_set = crate::gc_roots::shadow_stack_get(base);
+    let w_other = crate::gc_roots::shadow_stack_get(base + 1);
+    (*(w_set as *const W_SetObject))
+        .strategy
+        .isdisjoint(w_set, w_other)
+}
+
 /// Merge a set operand's storage in, keeping the digests it holds.
 ///
 /// `setobject.py ObjectSetStrategy.update` takes `d_obj.update(
@@ -4691,6 +4936,24 @@ impl SetStrategy for EmptySetStrategy {
         Ok(())
     }
 
+    /// `EmptySetStrategy.issubset` returns `True`.
+    unsafe fn issubset(
+        &self,
+        _w_set: PyObjectRef,
+        _w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+        Ok(true)
+    }
+
+    /// `EmptySetStrategy.isdisjoint` returns `True`.
+    unsafe fn isdisjoint(
+        &self,
+        _w_set: PyObjectRef,
+        _w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+        Ok(true)
+    }
+
     unsafe fn walk_gc_refs(&self, _w_set: PyObjectRef, _visitor: &mut dyn FnMut(*mut PyObjectRef)) {
     }
 }
@@ -4978,6 +5241,46 @@ impl SetStrategy for ObjectSetStrategy {
         difference_update_object_storage(dst_slot, src_slot)
     }
 
+    unsafe fn issubset(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+        if self.length(w_set) == 0 {
+            return Ok(true);
+        }
+        let other_kind = (*(w_other as *const W_SetObject)).strategy.kind;
+        if other_kind == SetStrategyKind::Empty {
+            Ok(false)
+        } else if other_kind == SetStrategyKind::Object {
+            object_probe_unwrapped(w_set, w_other, false)
+        } else {
+            object_probe_wrapped(w_set, w_other, false)
+        }
+    }
+
+    unsafe fn isdisjoint(
+        &self,
+        w_set: PyObjectRef,
+        w_other: PyObjectRef,
+    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+        let other_len = (*(w_other as *const W_SetObject)).strategy.length(w_other);
+        if other_len == 0 {
+            return Ok(true);
+        }
+        if self.length(w_set) > other_len {
+            return (*(w_other as *const W_SetObject))
+                .strategy
+                .isdisjoint(w_other, w_set);
+        }
+        let other_kind = (*(w_other as *const W_SetObject)).strategy.kind;
+        if other_kind == SetStrategyKind::Object {
+            object_probe_unwrapped(w_set, w_other, true)
+        } else {
+            object_probe_wrapped(w_set, w_other, true)
+        }
+    }
+
     unsafe fn walk_gc_refs(&self, w_set: PyObjectRef, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
         let set = &mut *(w_set as *mut W_SetObject);
         // `get_empty_storage` is null only on `EmptySetStrategy`. An object
@@ -4993,6 +5296,92 @@ impl SetStrategy for ObjectSetStrategy {
             visitor(std::ptr::addr_of_mut!((*key_ptr).0) as *mut PyObjectRef);
         }
         entries.visit_indexes(&mut |slot| visitor(slot as *mut PyObjectRef));
+    }
+}
+
+/// `ObjectSetStrategy._issubset_unwrapped` / `_isdisjoint_unwrapped`.
+///
+/// Both storage boxes are captured and pinned up front so a reentrant `__eq__`
+/// clearing either set cannot drop the tables mid-walk.
+unsafe fn object_probe_unwrapped(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+    stop_when_found: bool,
+) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+    let d_set_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
+    let d_other_box = object_set_storage_ptr(&*(w_other as *const W_SetObject)) as PyObjectRef;
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_set_box, d_other_box]);
+    let d_set_slot = base + 2;
+    let d_other_slot = base + 3;
+    let mut from = 0;
+    loop {
+        let d_set = crate::gc_roots::shadow_stack_get(d_set_slot) as *mut SetItemsStorage;
+        let Some(slot) = (*d_set).next_valid_slot(from) else {
+            return Ok(true);
+        };
+        let Some(key) = (*d_set).slot_key(slot).copied() else {
+            return Ok(true);
+        };
+        let Some(stored_hash) = (*d_set).slot_hash(slot) else {
+            return Ok(true);
+        };
+        let _item_roots = crate::gc_roots::push_roots();
+        let key_slot = crate::gc_roots::pin_roots(&[key.0]);
+        let d_other = crate::gc_roots::shadow_stack_get(d_other_slot) as *mut SetItemsStorage;
+        let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
+        let found = if let Some(result) =
+            callback_free_set_op(|| (*d_other).contains_with_hash(stored_hash, &key))
+        {
+            result?
+        } else {
+            let (found, _) = scan_set_key_reentrant(d_other, key, stored_hash as i64)?;
+            found.is_some()
+        };
+        if found == stop_when_found {
+            return Ok(false);
+        }
+        from = slot + 1;
+    }
+}
+
+/// `ObjectSetStrategy._issubset_wrapped` / `_isdisjoint_wrapped`.
+unsafe fn object_probe_wrapped(
+    w_set: PyObjectRef,
+    w_other: PyObjectRef,
+    stop_when_found: bool,
+) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+    let d_set_box = object_set_storage_ptr(&*(w_set as *const W_SetObject)) as PyObjectRef;
+    let _roots = crate::gc_roots::push_roots();
+    let base = crate::gc_roots::pin_roots(&[w_set, w_other, d_set_box]);
+    let other_slot = base + 1;
+    let d_set_slot = base + 2;
+    let mut from = 0;
+    loop {
+        let d_set = crate::gc_roots::shadow_stack_get(d_set_slot) as *mut SetItemsStorage;
+        let Some(slot) = (*d_set).next_valid_slot(from) else {
+            return Ok(true);
+        };
+        let Some(key) = (*d_set).slot_key(slot).copied() else {
+            return Ok(true);
+        };
+        let _item_roots = crate::gc_roots::push_roots();
+        let key_slot = crate::gc_roots::pin_roots(&[key.0]);
+        let (_, hash) = hash_set_item_checked(
+            crate::gc_roots::shadow_stack_get(other_slot),
+            crate::gc_roots::shadow_stack_get(key_slot),
+        )?;
+        let other = crate::gc_roots::shadow_stack_get(other_slot);
+        let key_obj = crate::gc_roots::shadow_stack_get(key_slot);
+        let found = (*(other as *const W_SetObject)).strategy.has_key(
+            other,
+            crate::dictmultiobject::ObjectKey(key_obj),
+            hash,
+        )?;
+        if found == stop_when_found {
+            return Ok(false);
+        }
+        from = slot + 1;
     }
 }
 
@@ -7308,6 +7697,75 @@ mod tests {
             if crate::interp_exceptions::rpyexc_occurred() {
                 let _ = crate::interp_exceptions::rpyexc_fetch();
             }
+        }
+    }
+
+    #[test]
+    fn strategy_issubset_and_isdisjoint_respect_strategy_dispatch() {
+        let _hooks = install_identity_hash_hook();
+        install_compares_by_identity_hook(&_hooks);
+        unsafe {
+            let empty = w_set_new();
+            let ints = w_set_new();
+            let ints_big = w_set_new();
+            let bytes = w_set_new();
+            let ascii = w_set_new();
+            let ident = w_set_new();
+            let obj = w_set_new();
+
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints, crate::w_int_new(2)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints_big, crate::w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints_big, crate::w_int_new(2)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(ints_big, crate::w_int_new(3)), SET_ADD_OK);
+            assert_eq!(
+                w_set_add_checked(bytes, crate::w_bytes_from_bytes(b"a")),
+                SET_ADD_OK
+            );
+            assert_eq!(w_set_add_checked(ascii, crate::w_str_new("a")), SET_ADD_OK);
+            let ident_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_YES));
+            let o1 = crate::w_instance_new(ident_type);
+            assert_eq!(w_set_add_checked(ident, o1), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(obj, huge_long(1)), SET_ADD_OK);
+
+            assert_eq!(w_set_issubset(empty, ints).unwrap(), true);
+            assert_eq!(w_set_issubset(ints, empty).unwrap(), false);
+            assert_eq!(w_set_issubset(ints, ints_big).unwrap(), true);
+            assert_eq!(w_set_issubset(ints_big, ints).unwrap(), false);
+            assert_eq!(w_set_isdisjoint(empty, ints).unwrap(), true);
+            assert_eq!(w_set_isdisjoint(ints, ints_big).unwrap(), false);
+
+            // Incompatible unwrapped strategies answer without switching.
+            assert_eq!(w_set_issubset(ints, bytes).unwrap(), false);
+            assert_eq!(w_set_issubset(ints, ascii).unwrap(), false);
+            assert_eq!(w_set_issubset(ints, ident).unwrap(), false);
+            assert_eq!(w_set_isdisjoint(ints, bytes).unwrap(), true);
+            assert_eq!(w_set_isdisjoint(ints, ascii).unwrap(), true);
+            assert_eq!(w_set_isdisjoint(ints, ident).unwrap(), true);
+            assert_eq!(w_set_isdisjoint(bytes, ident).unwrap(), true);
+            assert_eq!(w_set_isdisjoint(ascii, ident).unwrap(), true);
+            assert_eq!(
+                (*(ints as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert_eq!(
+                (*(bytes as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Bytes
+            );
+            assert_eq!(
+                (*(ascii as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Ascii
+            );
+            assert_eq!(
+                (*(ident as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Identity
+            );
+
+            // Object vs Empty and Object vs Object.
+            assert_eq!(w_set_issubset(obj, empty).unwrap(), false);
+            assert_eq!(w_set_isdisjoint(obj, empty).unwrap(), true);
+            assert_eq!(w_set_issubset(obj, obj).unwrap(), true);
+            assert_eq!(w_set_isdisjoint(obj, obj).unwrap(), false);
         }
     }
 }

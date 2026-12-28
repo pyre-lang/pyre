@@ -69,7 +69,7 @@ use crate::flowspace::model::Variable;
 use crate::front::option_variant::{
     close_goto_mixed, emit_narrow, emit_option_variant, map_source, reproduce_exit_args,
 };
-use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType};
+use crate::model::{Block, CallTarget, FunctionGraph, LinkArg, OpKind, SpaceOperation, ValueType};
 
 /// A recognized `<[T]>::first(slice)` call site captured during body lowering
 /// (`front::mir` `recognize_slice_first_site`).  The owner strings are resolved
@@ -159,6 +159,25 @@ pub(crate) fn rewire_slice_first_call_sites(
     rewritten
 }
 
+/// Move the null constants that follow the `result_var` call in front of it.
+/// Upstream a null is a `Constant` argument of the link, not an operation, so
+/// its place in the block says nothing about the call: the front end emits one
+/// after the call for a pointer local the exit passes on unset.
+fn hoist_trailing_nulls(block: &mut Block, result_var: &Variable) {
+    let Some(ci) = block
+        .operations
+        .iter()
+        .position(|op| op.result.as_ref() == Some(result_var))
+    else {
+        return;
+    };
+    let (nulls, rest): (Vec<_>, Vec<_>) = block
+        .operations
+        .drain(ci..)
+        .partition(|op| matches!(op.kind, OpKind::ConstRefNull));
+    block.operations.extend(nulls.into_iter().chain(rest));
+}
+
 fn rewire_one_slice_first_site(
     graph: &mut FunctionGraph,
     site: &SliceFirstSite,
@@ -174,6 +193,8 @@ fn rewire_one_slice_first_site(
                 .any(|op| op.result.as_ref() == Some(&site.result_var))
         })
         .ok_or_else(|| format!("{name}: slice::first result var has no producer block"))?;
+
+    hoist_trailing_nulls(&mut graph.blocks[a], &site.result_var);
 
     // Locate the `first` call op by its result (not assuming it is the block
     // tail — the trailing `__cast_instance_intrinsic` may follow, see below).

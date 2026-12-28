@@ -764,20 +764,17 @@ pub(super) fn call_cfunction_in_class(
     // (`argument.py` `_collect_keyword_args` / `w_kwargs_from_args`) and the
     // defining class.
     let roots = pyre_object::gc_roots::push_roots();
-    let base = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_self);
-    for &argument in positional {
-        let _ = roots.pin_root(argument);
-    }
+    let base = roots.publish(&[w_self]);
+    let _ = roots.publish(positional);
     for (_, value) in keywords {
-        let _ = roots.pin_root(*value);
+        let _ = roots.publish(&[*value]);
     }
     let keys_base = pyre_object::gc_roots::shadow_stack_len();
     for (key, _) in keywords {
-        let _ = roots.pin_root(*key);
+        let _ = roots.publish(&[*key]);
     }
-    let class_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(defining_class.unwrap_or(pyre_object::PY_NULL));
+    let class_slot = roots.publish(&[defining_class.unwrap_or(pyre_object::PY_NULL)]);
+    roots.normalize(base, 2 + positional.len() + 2 * keywords.len());
     let value_slot = |index: usize| pyre_object::gc_roots::shadow_stack_get(base + 1 + index);
     let key_slot = |index: usize| pyre_object::gc_roots::shadow_stack_get(keys_base + index);
 
@@ -1117,4 +1114,12 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext.rs"
+    ));
 }

@@ -290,6 +290,7 @@ fn build_semantic_program_via_active_frontend(
             let mut declared_gc = front::mir::DeclaredGcFacts::default();
             let mut repr_transparent = std::collections::HashSet::new();
             let mut raw_alloc_flavor_structs = std::collections::HashSet::new();
+            let mut fn_ptr_aliases = front::mir::FnPtrAliasDecls::default();
             // `_exception_class_<Enum>` is a program-wide class property.
             // Each artefact appends its own harvest once, in dependency
             // order. A repeated `enum_path` panics. `exception_class_hint_ends[i]`
@@ -400,6 +401,7 @@ fn build_semantic_program_via_active_frontend(
                         &llbc,
                     )),
                 );
+                fn_ptr_aliases.absorb(&llbc);
                 duplicate_leaf_facts.absorb(front::mir::DuplicateLeafFacts::discover(
                     &llbc,
                     &raw_alloc_flavor_structs,
@@ -666,6 +668,7 @@ fn build_semantic_program_via_active_frontend(
             // not retain ~1.5 GiB of file-backed RSS. A still-unbuilt
             // `LazyGraph` re-reads its FunDecl JSON range from the file.
             graph_bodies.release_mapped_backings();
+            majit_ir::descr::register_fn_ptr_alias_spellings(fn_ptr_aliases.spellings());
             return (
                 program,
                 gc_struct_ids,
@@ -1173,46 +1176,25 @@ fn symbolic_fnaddr_targets_from(
             // inputargs. The MIR front end stamps an exclusive GC-handle
             // borrow as the synthetic `MutRef<T>` input class; preserve that
             // already-decided ABI for pyre's runtime adapter generator.
-            // One flag per parameter: the second word of a two-word parameter
-            // and the return-length slot are inputargs of their own.
-            let cell_args = match (&graph, &graphless_calls, &decl) {
-                (Some(graph), ..) => graph
-                    .block(graph.startblock)
-                    .operations
-                    .iter()
-                    .filter_map(|op| match &op.kind {
-                        crate::model::OpKind::Input {
-                            ty,
-                            class_root,
-                            param: Some(param),
-                            ..
-                        } if !matches!(ty, crate::model::ValueType::Void)
-                            && !matches!(
-                                param,
-                                crate::model::InputParam::Length(_)
-                                    | crate::model::InputParam::TaggedOptionDisc(_)
-                                    | crate::model::InputParam::ReturnLen
-                            ) =>
-                        {
-                            Some(
-                                class_root
-                                    .as_deref()
-                                    .is_some_and(crate::front::mir::is_mut_ref_cell_name),
-                            )
-                        }
-                        _ => None,
-                    })
-                    .collect(),
+            // A body that did not lower keeps its funcobj header; read the
+            // declared inputs from it, as `call.py get_jitcode_calldescr` reads
+            // `FUNC.ARGS` (`header_calldescr_abi`).
+            let declared_cells = graph
+                .clone()
+                .or_else(|| call_control.function_graphs().funcobj_header(&call_path))
+                .map(|graph| fnaddr_cell_args(&graph))
+                .unwrap_or_default();
+            let cell_args = match (&graphless_calls, &decl) {
                 // No inputargs to read: the calls say which arguments they
                 // pass as cells.
-                (None, call::GraphlessCalls::Agree(call), Some(decl))
-                    if !call.abi.cell_args.is_empty() =>
+                (call::GraphlessCalls::Agree(call), Some(decl))
+                    if declared_cells.is_empty() && !call.abi.cell_args.is_empty() =>
                 {
                     (0..decl.inputs.len())
                         .map(|index| call.abi.cell_args.contains(&index))
                         .collect()
                 }
-                _ => Vec::new(),
+                _ => declared_cells,
             };
             pipeline::SymbolicFnaddrTarget {
                 path: path.to_string(),
@@ -1231,6 +1213,85 @@ fn symbolic_fnaddr_targets_from(
             }
         })
         .collect()
+}
+
+/// One `MutRef` cell flag per parameter of `graph`: the second word of a
+/// two-word parameter and the return-length slot are inputargs of their own.
+fn fnaddr_cell_args(graph: &crate::model::FunctionGraph) -> Vec<bool> {
+    graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Input {
+                ty,
+                class_root,
+                param: Some(param),
+                ..
+            } if !matches!(ty, crate::model::ValueType::Void)
+                && !matches!(
+                    param,
+                    crate::model::InputParam::Length(_)
+                        | crate::model::InputParam::TaggedOptionDisc(_)
+                        | crate::model::InputParam::ReturnLen
+                ) =>
+            {
+                Some(
+                    class_root
+                        .as_deref()
+                        .is_some_and(crate::front::mir::is_mut_ref_cell_name),
+                )
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod symbolic_fnaddr_cell_args_tests {
+    use super::*;
+    use crate::model::{InputParam, LazyGraph};
+
+    #[test]
+    fn fnaddr_cell_args_from_funcobj_header_when_body_did_not_lower() {
+        let mut header = FunctionGraph::new("normalize_exception");
+        header
+            .block_mut(header.startblock)
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some("MutRef<PyError>".into()),
+                    param: Some(InputParam::Whole(0)),
+                },
+            });
+        header
+            .block_mut(header.startblock)
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Input {
+                    name: "space".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: Some(InputParam::Whole(1)),
+                },
+            });
+        let path = "error::PyError::normalize_exception";
+        let mut call_control = call::CallControl::new();
+        call_control.register_function_graph(
+            CallPath::from_segments(path.split("::")),
+            call::GraphSource::Lazy {
+                graph: LazyGraph::deferred(header, || None),
+                transform: call::GraphTransform::default(),
+            },
+        );
+        let decls = SymbolicTargetDeclIndexes::empty();
+        let targets = symbolic_fnaddr_targets_from(&[(0, path.to_string())], &call_control, &decls);
+        assert_eq!(targets[0].cell_args, vec![true, false]);
+    }
 }
 
 /// Pair `<crate>.ullbc` with `<crate>.{TARGET}.layouts.ullbc`. Each
@@ -3517,9 +3578,13 @@ fn identity_borrow_adt_decl_path(
     if crate::front::mir::is_root_scope_class_root(&path) {
         return Some(path);
     }
-    if crate::front::mir::type_decl_is_fieldless_enum(decl, llbc)
-        || crate::front::mir::type_decl_borrow_is_its_integer(decl, llbc, gc_struct_ids)
-    {
+    if crate::front::mir::type_decl_is_fieldless_enum(decl, llbc) {
+        return Some(path);
+    }
+    if crate::front::mir::type_decl_stores_interior_mut_cell(decl, llbc) {
+        return None;
+    }
+    if crate::front::mir::type_decl_borrow_is_its_integer(decl, llbc, gc_struct_ids) {
         return Some(path);
     }
     if crate::front::mir::transparent_scalar_inner_value_for_path(&path, llbc).is_some() {
@@ -4506,6 +4571,134 @@ mod ty_shape_tests {
                 ..
             }
         ));
+    }
+
+    /// `finish(&self)` of a hasher receives the hasher word from the jitcode,
+    /// so an adapter that reads its register as an address dereferences a
+    /// digest.
+    #[test]
+    fn ty_shape_from_ref_of_plain_integer_newtype_is_borrowed_scalar_adt() {
+        let newtype_of = |ty: Value| {
+            llbc_from_json(json!({
+                "charon_version": "t",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": "fixture",
+                    "fun_decls": [],
+                    "type_decls": [{
+                        "def_id": 0,
+                        "item_meta": item_meta_named(ident_path(&["fixture", "KeyHasher"])),
+                        "kind": {"Struct": [{
+                            "name": null,
+                            "is_positional": true,
+                            "ty": ty,
+                            "attr_info": null
+                        }]},
+                        "layout": json!([{
+                            "key": "fixture-target",
+                            "value": {
+                                "size": 8,
+                                "align": 8,
+                                "variant_layouts": [{"field_offsets": [0]}],
+                                "repr": {"repr_algo": "Rust", "transparent": false}
+                            }
+                        }]),
+                        "ptr_metadata": "None"
+                    }]
+                }
+            }))
+        };
+        let integer = newtype_of(json!({"Scalar": {"Integer": {"Unsigned": "U64"}}}));
+        for (kind, want_mutable) in [("Shared", false), ("Mut", true)] {
+            let shape = ty_shape_from_json(
+                Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, kind]})),
+                &integer,
+                0,
+            );
+            assert!(
+                matches!(
+                    shape,
+                    TyShape::BorrowedScalarAdt { mutable, ref path }
+                        if mutable == want_mutable && path == "fixture::KeyHasher"
+                ),
+                "{shape:?}"
+            );
+        }
+        // A float payload has no integer representation: the borrow stays an
+        // address.
+        let float = newtype_of(json!({"Scalar": {"Float": "F64"}}));
+        assert!(matches!(
+            ty_shape_from_json(
+                Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
+                &float,
+                0,
+            ),
+            TyShape::Ref { sized: true, .. }
+        ));
+    }
+
+    /// `TypeIdCell::get(&self)` receives the address of the static cell, so
+    /// an adapter that rebuilds the cell from its register would answer the
+    /// low half of that address. A pointer to an object that holds a cell is
+    /// still the pointer word.
+    #[test]
+    fn ty_shape_from_ref_of_a_cell_wrapper_stays_an_address() {
+        let decl = |id: u64, path: &[&str], ty: Value| {
+            json!({
+                "def_id": id,
+                "item_meta": item_meta_named(ident_path(path)),
+                "kind": {"Struct": [{
+                    "name": null,
+                    "is_positional": true,
+                    "ty": ty,
+                    "attr_info": null
+                }]},
+                "layout": json!([{
+                    "key": "fixture-target",
+                    "value": {
+                        "size": 8,
+                        "align": 8,
+                        "variant_layouts": [{"field_offsets": [0]}],
+                        "repr": {"repr_algo": "Rust", "transparent": true}
+                    }
+                }]),
+                "ptr_metadata": "None"
+            })
+        };
+        let word = json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+        let adt = |id: u64| json!({"Adt": {"id": id}});
+        let llbc = llbc_from_json(json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "fun_decls": [],
+                "type_decls": [
+                    decl(0, &["core", "sync", "atomic", "AtomicU64"], word),
+                    decl(1, &["fixture", "TypeIdCell"], adt(0)),
+                    decl(2, &["fixture", "Object"], adt(0)),
+                    decl(3, &["fixture", "ObjectKey"], json!({"RawPtr": [adt(2), "Mut"]})),
+                ]
+            }
+        }));
+        let borrow_of =
+            |id: u64| ty_shape_from_json(Some(&json!({"Ref": ["_", adt(id), "Shared"]})), &llbc, 0);
+        for cell in [0, 1] {
+            let shape = borrow_of(cell);
+            assert!(
+                matches!(shape, TyShape::Ref { sized: true, .. }),
+                "{shape:?}"
+            );
+        }
+        let key = borrow_of(3);
+        assert!(
+            matches!(
+                key,
+                TyShape::BorrowedScalarAdt { mutable: false, ref path }
+                    if path == "fixture::ObjectKey"
+            ),
+            "{key:?}"
+        );
     }
 
     #[test]
@@ -5533,7 +5726,7 @@ pub type ImplFnAddrBindings<'a> = [(&'a str, &'a str, &'a str, i64)];
 /// supplies its own the way `PipelineConfig::register_trait_families` takes
 /// a consumer's trait names.  There is no default identity to fall back on:
 /// see the [`Default`] impl.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorCarrierSpec<'a> {
     /// Qualified ADT path of `E`, compared after peeling
     /// [`Self::carrier_wrappers`].
@@ -9332,7 +9525,7 @@ fn make_jitcodes(
     // RPython lowers indirect calls once on the translator's graphs,
     // before codewriter and the effect analyzers read them. The prepass
     // above still needed `family_key`; this consumes it.
-    call_control.lower_registered_indirect_calls();
+    call_control.lower_registered_indirect_calls(codewriter.open_fnptr_field_families());
     prof.mark("  lower_registered_indirect_calls");
     codewriter.drain_pending_graphs(call_control, &pipeline_config.transform);
     codewriter.release_real_rtyper_registry();

@@ -92,6 +92,7 @@ impl ResidualSlot for pyre_object::identitydict::IdentityKey {}
 impl ResidualSlot for pyre_object::setobject::IdentitySetKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::ObjectKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
+impl ResidualSlot for pyre_object::dictmultiobject::UnicodeKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
 /// `PyError` is `#[repr(transparent)]` over `NonNull<PyObject>` — one `'r'` word.
 impl ResidualSlot for crate::PyError {}
@@ -595,6 +596,17 @@ extern "C" fn w_module_dict_lookup_object_entries_word(obj: i64, key: i64) -> i6
 extern "C" fn w_dict_lookup_bytes_strategy_word(obj: i64, key: i64) -> i64 {
     unsafe {
         pyre_object::dictmultiobject::w_dict_lookup_bytes_strategy(
+            obj as usize as pyre_object::PyObjectRef,
+            key as usize as pyre_object::PyObjectRef,
+        )
+    }
+    .unwrap_or(pyre_object::PY_NULL) as usize as i64
+}
+
+/// One-word residual ABI for `w_dict_lookup_unicode_strategy`.
+extern "C" fn w_dict_lookup_unicode_strategy_word(obj: i64, key: i64) -> i64 {
+    unsafe {
+        pyre_object::dictmultiobject::w_dict_lookup_unicode_strategy(
             obj as usize as pyre_object::PyObjectRef,
             key as usize as pyre_object::PyObjectRef,
         )
@@ -1128,26 +1140,13 @@ override_enum_arg!(
     MulPair,
     IMul
 );
+#[cfg(target_arch = "wasm32")]
 override_enum_arg!(
     context_source_arg,
     crate::eval::ContextSource,
     GeneratorChain,
     ResumedFrameOnly
 );
-
-/// Residual ABI for `eval::handle_bytecode_record_context`.
-/// `dont_look_inside`, and the plain interpreter's half of `pyopcode.py
-/// PyFrame.handle_bytecode` (`handle_exception_with_context`); the portal runs
-/// `handle_bytecode_except_operation_error`. A lowered caller passes the `PyError` GC
-/// handle word directly (`address.rs` `unwrap_residual_gc_mut_ref`), not a
-/// stack-slot pointer; `ContextSource` is a fieldless enum word and the
-/// result is `bool` widened to `i64` (`descr.py CallDescr.create_call_stub`).
-extern "C" fn eval_handle_bytecode_record_context_word(err: i64, context_source: i64) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::eval_handle_bytecode_record_context_word");
-    let mut err_h = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
-    crate::eval::handle_bytecode_record_context(&mut err_h, context_source_arg(context_source))
-        as i64
-}
 
 macro_rules! override_call_stub {
     ($stub:ident, $helper:ident, $($arg:ident => $value:expr),+ $(,)?) => {
@@ -1458,6 +1457,18 @@ pub mod word_publish {
         }
     }
     impl WordAbi for pyre_object::setobject::IdentitySetKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::dictmultiobject::UnicodeKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         /// # Safety
@@ -3013,7 +3024,8 @@ pub fn is_abi_unsound_argument_residual(addr: usize) -> bool {
 /// (`getfunctionptr(graph)` for a graph whose function had no published
 /// address). Installed once, before the first `jit_trace_fnaddrs` call.
 /// `OnceLock` mirrors `OPTIONAL_MODULE_HOOKS` (`importing.rs`).
-static GENERATED_FNADDR_ROWS: std::sync::OnceLock<fn() -> Vec<(&'static str, i64)>> =
+/// Each row is `(path, word-ABI entry, function)`.
+static GENERATED_FNADDR_ROWS: std::sync::OnceLock<fn() -> Vec<(&'static str, i64, i64)>> =
     std::sync::OnceLock::new();
 
 /// True for an address published through [`push_abi_unsound_fnaddr`]: a helper
@@ -3049,7 +3061,7 @@ type FnaddrPathIndex = std::collections::HashMap<&'static str, i64, rustc_hash::
 static JIT_TRACE_FNADDR_TABLES: std::sync::OnceLock<JitTraceFnaddrTables> =
     std::sync::OnceLock::new();
 
-pub fn set_generated_fnaddr_rows(rows: fn() -> Vec<(&'static str, i64)>) {
+pub fn set_generated_fnaddr_rows(rows: fn() -> Vec<(&'static str, i64, i64)>) {
     assert!(
         JIT_TRACE_FNADDR_TABLES.get().is_none(),
         "set_generated_fnaddr_rows: jit_trace_fnaddrs already built; a late install would leave every predicate blind to the rows",
@@ -3115,6 +3127,21 @@ unsafe fn jit_setitem_list(
             crate::runtime_ops::jit_publish_residual_error(error);
             pyre_object::PY_NULL
         }
+    }
+}
+
+/// `list_setslice` returns nothing, as its calldescr says: wasm calls the table
+/// entry directly only when both signatures agree. An error is
+/// `BH_LAST_EXC_VALUE`.
+fn jit_list_setslice(
+    obj: pyre_object::PyObjectRef,
+    start: i64,
+    step: i64,
+    slicelength: i64,
+    w_other: pyre_object::PyObjectRef,
+) {
+    if let Err(error) = crate::baseobjspace::list_setslice(obj, start, step, slicelength, w_other) {
+        crate::runtime_ops::jit_publish_residual_error(error);
     }
 }
 
@@ -3196,6 +3223,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         &mut entries,
         "pyre_interpreter::baseobjspace::setitem_list",
         jit_setitem_list,
+    );
+    p5!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::list_setslice",
+        jit_list_setslice,
     );
     p0!(
         &mut entries,
@@ -4834,6 +4866,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     upa1!(
         &mut entries,
+        "pyre_object::dictmultiobject::w_dict_length_unicode_strategy",
+        "pyre_object::w_dict_length_unicode_strategy",
+        pyre_object::dictmultiobject::w_dict_length_unicode_strategy,
+    );
+    upa1!(
+        &mut entries,
         "pyre_object::identitydict::w_dict_length_identity_strategy",
         "pyre_object::w_dict_length_identity_strategy",
         pyre_object::identitydict::w_dict_length_identity_strategy,
@@ -4900,6 +4938,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dictmultiobject::w_dict_lookup_bytes_strategy",
         "pyre_object::w_dict_lookup_bytes_strategy",
         w_dict_lookup_bytes_strategy_word,
+    );
+    upa3!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_store_unicode_strategy",
+        "pyre_object::w_dict_store_unicode_strategy",
+        pyre_object::dictmultiobject::w_dict_store_unicode_strategy,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_lookup_unicode_strategy",
+        "pyre_object::w_dict_lookup_unicode_strategy",
+        w_dict_lookup_unicode_strategy_word,
     );
     pa0!(
         &mut entries,
@@ -5500,6 +5550,39 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::unsupported_operation_type",
         crate::module::_io::unsupported_operation_type,
     );
+    // Abstract `_io` type accessors (`io_base_type` and the sibling
+    // `*_iobase_type` / `fileio_type` cells) are the same OnceLock shape
+    // and carry `dont_look_inside` for the same reason.
+    pa0!(
+        &mut entries,
+        "module::_io::io_base_type",
+        "pyre_interpreter::module::_io::io_base_type",
+        crate::module::_io::io_base_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::raw_iobase_type",
+        "pyre_interpreter::module::_io::raw_iobase_type",
+        crate::module::_io::raw_iobase_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::fileio_type",
+        "pyre_interpreter::module::_io::fileio_type",
+        crate::module::_io::fileio_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::buffered_iobase_type",
+        "pyre_interpreter::module::_io::buffered_iobase_type",
+        crate::module::_io::buffered_iobase_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::text_iobase_type",
+        "pyre_interpreter::module::_io::text_iobase_type",
+        crate::module::_io::text_iobase_type,
+    );
     pa0!(
         &mut entries,
         "pyre_interpreter::eval::current_frame",
@@ -5576,27 +5659,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::eval::set_in_flight_exception",
         "pyre_interpreter::set_in_flight_exception",
         crate::eval::set_in_flight_exception,
-    );
-    cpa2!(
-        &mut entries,
-        "eval::handle_bytecode_record_context",
-        "pyre_interpreter::eval::handle_bytecode_record_context",
-        eval_handle_bytecode_record_context_word,
-    );
-    // `dont_look_inside` residuals of `pyopcode.py handle_operation_error`.
-    // Every argument and the result are already one word
-    // (`descr.py CallDescr.create_call_stub`).
-    pa3!(
-        &mut entries,
-        "eval::handle_operation_error_unwind",
-        "pyre_interpreter::eval::handle_operation_error_unwind",
-        crate::eval::handle_operation_error_unwind,
-    );
-    pa3!(
-        &mut entries,
-        "eval::handle_exception_with_context",
-        "pyre_interpreter::eval::handle_exception_with_context",
-        crate::eval::handle_exception_with_context,
     );
     // `mmap_type` / `cdata_bytes_object` residuals live on the optional-module
     // hook after those modules moved.
@@ -7589,13 +7651,22 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     if let Some(hooks) = crate::importing::optional_module_hooks() {
         (hooks.publish_fnaddrs)(&mut entries);
     }
+    let mut generated_entries: Vec<(i64, i64)> = Vec::new();
     if let Some(rows) = GENERATED_FNADDR_ROWS.get() {
         // A generated row fills a path the hand-written publication left open;
         // the first row for a path wins. Sorted lookups keep this linear in the
         // row count instead of rescanning `entries` per row.
+        // Reloc key already holding the real wrapper (`push_abi_unsound_fnaddr`)
+        // is replaced with the word-ABI adapter (`getfunctionptr`); the real
+        // address stays in the unsound-residual set.
         let rows = rows();
-        let mut published: Vec<&'static str> = entries.iter().map(|&(path, _)| path).collect();
-        published.sort_unstable();
+        generated_entries.extend(rows.iter().map(|&(_, entry, function)| (function, entry)));
+        let mut published: Vec<(&'static str, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(path, _))| (path, i))
+            .collect();
+        published.sort_unstable_by_key(|&(path, _)| path);
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].0);
         let mut keep = vec![false; rows.len()];
@@ -7606,12 +7677,24 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 continue;
             }
             previous = Some(path);
-            keep[i] = published.binary_search(&path).is_err();
+            match published.binary_search_by_key(&path, |&(p, _)| p) {
+                Ok(pub_i) => {
+                    let existing_addr = entries[published[pub_i].1].1;
+                    if abi_unsound_results.contains(&existing_addr)
+                        || abi_unsound_arguments.contains(&existing_addr)
+                    {
+                        entries[published[pub_i].1].1 = rows[i].1;
+                    }
+                }
+                Err(_) => {
+                    keep[i] = true;
+                }
+            }
         }
         entries.extend(
             rows.into_iter()
                 .zip(keep)
-                .filter_map(|(row, kept)| kept.then_some(row)),
+                .filter_map(|(row, kept)| kept.then_some((row.0, row.1))),
         );
     }
     // `dont_look_inside` residual append targets for the StringBuilder value:
@@ -7671,15 +7754,21 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cpa1!(
         &mut entries,
-        "pyre_interpreter::error::pyerror_slow_to_exc_object",
-        "pyre_interpreter::pyerror_slow_to_exc_object",
-        crate::error::__majit_call_target_pyerror_slow_to_exc_object,
-    );
-    cpa1!(
-        &mut entries,
         "pyre_interpreter::error::operation_error_normalize_exception",
         "pyre_interpreter::operation_error_normalize_exception",
         crate::error::__majit_call_target_operation_error_normalize_exception,
+    );
+    cpa2!(
+        &mut entries,
+        "error::operation_error_record_context",
+        "pyre_interpreter::error::operation_error_record_context",
+        crate::error::__majit_call_target_operation_error_record_context,
+    );
+    cpa1!(
+        &mut entries,
+        "error::sys_exc_info_from_generator_chain",
+        "pyre_interpreter::error::sys_exc_info_from_generator_chain",
+        crate::error::__majit_call_target_sys_exc_info_from_generator_chain,
     );
     // `error_carrier_edges` `land_from_exc_object` / `PyError::from_exc_object`.
     // The blackhole's `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`
@@ -8039,6 +8128,18 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dict_entries_setitem_lookup_done_trampoline",
         pyre_object::dictmultiobject::__majit_call_target_dict_entries_setitem_lookup_done_trampoline,
     );
+    cpa4!(
+        &mut entries,
+        "pyre_object::dictmultiobject::dict_entries_unicode_setitem_lookup_done",
+        "pyre_object::dict_entries_unicode_setitem_lookup_done",
+        pyre_object::dictmultiobject::__majit_call_target_dict_entries_unicode_setitem_lookup_done,
+    );
+    cpa4!(
+        &mut entries,
+        "pyre_object::dictmultiobject::dict_entries_unicode_setitem_lookup_done_trampoline",
+        "pyre_object::dict_entries_unicode_setitem_lookup_done_trampoline",
+        pyre_object::dictmultiobject::__majit_call_target_dict_entries_unicode_setitem_lookup_done_trampoline,
+    );
     upa3!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_insert_object",
@@ -8082,7 +8183,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::sweep_quasi_immut_field",
         pyre_object::quasiimmut::sweep_quasi_immut_field,
     );
-    // The three typed-storage promotions: `IndexMap` construction and refill
+    // The typed-storage promotions: `IndexMap` construction and refill
     // end to end, so the residual boundary is the whole migration.
     upa1!(
         &mut entries,
@@ -8095,6 +8196,12 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::dictmultiobject::w_dict_switch_bytes_to_object_strategy",
         "pyre_object::w_dict_switch_bytes_to_object_strategy",
         pyre_object::dictmultiobject::w_dict_switch_bytes_to_object_strategy,
+    );
+    upa1!(
+        &mut entries,
+        "pyre_object::dictmultiobject::w_dict_switch_unicode_to_object_strategy",
+        "pyre_object::w_dict_switch_unicode_to_object_strategy",
+        pyre_object::dictmultiobject::w_dict_switch_unicode_to_object_strategy,
     );
     upa1!(
         &mut entries,
@@ -8538,13 +8645,9 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::eval::set_current_exception,
     );
 
-    // `w_type` / `w_object` — the `type` / `object` typeobject accessors
-    // read the space's `w_type` / `w_object` attributes set once at
-    // startup.  Both carry `#[elidable_cannot_raise]`, so
-    // the codewriter classifies the calls `Residual` and needs these
-    // bindings to bake real funcptrs instead of `symbolic_fnaddr_for_path`
-    // hashes.  Callers spell them `crate::typedef::w_type()`, the sole
-    // path form, with no crate-root re-export.
+    // `w_type` / `w_object` — the `type` / `object` typeobject accessors.
+    // Callers spell them `crate::typedef::w_type()`, the sole path form, with
+    // no crate-root re-export.
     p0!(
         &mut entries,
         "pyre_interpreter::typedef::w_type",
@@ -8556,8 +8659,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::typedef::w_object,
     );
     // `_ast` keeps CPython 3.14's process-wide `Load_singleton` in a rooted
-    // `OnceLock` slot.  Its accessor is opaque and remains a residual
-    // runtime read.
+    // `OnceLock` slot.  Its accessor is `#[dont_look_inside]` and remains a residual runtime read.
     p0!(
         &mut entries,
         "pyre_interpreter::module::_ast::moduledef::load_singleton",
@@ -9213,6 +9315,21 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
     register_rdict_dont_look_inside_inst::<
+        pyre_object::dictmultiobject::UnicodeKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::UnicodeKeyHash,
+    >(&mut entries);
+    register_rdict_key_word_inst::<
+        pyre_object::dictmultiobject::UnicodeKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::UnicodeKeyHash,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::dictmultiobject::UnicodeKey,
+        pyre_object::PyObjectRef,
+        pyre_object::dictmultiobject::UnicodeKeyHash,
+    >(&mut entries);
+    register_rdict_dont_look_inside_inst::<
         pyre_object::identitydict::IdentityKey,
         pyre_object::PyObjectRef,
         std::collections::hash_map::RandomState,
@@ -9401,6 +9518,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     majit_ir::helper_fnaddr::set_native_entries(majit_ir::helper_fnaddr::native_entry_pairs(
         &entries,
         |path| by_path.get(path).copied(),
+        generated_entries,
     ));
     JitTraceFnaddrTables {
         rows: entries,
@@ -10315,7 +10433,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
         // crate-local statics, so capture their addresses directly.  The
         // keys match the front-end `["pyre_interpreter", module, NAME]`
         // global-read segments via the `static_key_matches` `::`-suffix
-        // rule, so the `module::NAME` form suffices.  All five are
+        // rule, so the `module::NAME` form suffices.  Each is a
         // compile-time `static … : PyType = new_pytype(…)` so the captured
         // address is the stable runtime identity.
         (
@@ -10337,6 +10455,10 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
         (
             "function::METHOD_WRAPPER_TYPE",
             &crate::function::METHOD_WRAPPER_TYPE as *const _ as i64,
+        ),
+        (
+            "function::CLASSMETHOD_DESCRIPTOR_TYPE",
+            &crate::function::CLASSMETHOD_DESCRIPTOR_TYPE as *const _ as i64,
         ),
         (
             "function::METHOD_DESCRIPTOR_TYPE",
@@ -10778,6 +10900,7 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         }
     });
     v.extend(pyre_class_typeidcell_addrs());
+    v.extend(crate::module::_weakref::interp__weakref::type_cell_addrs());
     if let Some(hooks) = crate::importing::optional_module_hooks() {
         (hooks.publish_static_ref_addrs)(&mut v);
     }
@@ -10798,7 +10921,15 @@ pub enum MemoArg {
 /// Refs keys whose row value is the object's own address (Identity).
 /// Every other `jit_static_ref_addrs` row is Payload.
 pub fn jit_static_identity_ref_keys() -> &'static [&'static str] {
-    &["builtins::DEFAULT_ENCODING"]
+    &[
+        "builtins::DEFAULT_ENCODING",
+        "module::_weakref::interp__weakref::WEAKREF_TYPE",
+        "module::_weakref::interp__weakref::PROXY_TYPE",
+        "module::_weakref::interp__weakref::CALLABLE_PROXY_TYPE",
+        "module::zlib::COMPRESS_RUNTIME_TYPE",
+        "module::zlib::DECOMPRESS_RUNTIME_TYPE",
+        "module::zlib::ZDECOMPRESS_RUNTIME_TYPE",
+    ]
 }
 
 /// Harvested `specialize:memo` hint key of [`crate::warn::PrebuiltText::get`].
@@ -10918,6 +11049,10 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
             pyre_object::dictmultiobject::BYTES_DICT_STORAGE_SIZE as i64,
         ),
         (
+            "dictmultiobject::UNICODE_DICT_STORAGE_SIZE",
+            pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_SIZE as i64,
+        ),
+        (
             "identitydict::IDENTITY_DICT_STORAGE_SIZE",
             pyre_object::identitydict::IDENTITY_DICT_STORAGE_SIZE as i64,
         ),
@@ -10936,6 +11071,10 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
         (
             "dictmultiobject::BYTES_DICT_STORAGE_ALIGN",
             pyre_object::dictmultiobject::BYTES_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::UNICODE_DICT_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::UNICODE_DICT_STORAGE_ALIGN as i64,
         ),
         (
             "identitydict::IDENTITY_DICT_STORAGE_ALIGN",
@@ -12596,15 +12735,27 @@ mod tests {
         let _ = roots.pin_root(pyre_object::w_dict_new());
         let _ = roots.pin_root(pyre_object::w_str_new("issue2506_probe"));
         let _ = roots.pin_root(pyre_object::w_str_new("issue2506_missing"));
+        // `dict_entries_probe_str` and `w_dict_getitem_str_object_strategy_hashed`
+        // read an `ObjectDictStrategy` table; `getitem_str` below reads the
+        // `UnicodeDictStrategy` one.
+        let object_slot = base + 3;
+        let _ = roots.pin_root(pyre_object::w_dict_new());
+        for slot in [base, object_slot] {
+            unsafe {
+                pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
+                    roots.get(slot),
+                    "issue2506_probe",
+                    pyre_object::w_none(),
+                );
+            }
+        }
         unsafe {
-            pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                roots.get(base),
-                "issue2506_probe",
-                pyre_object::w_none(),
+            pyre_object::dictmultiobject::w_dict_switch_unicode_to_object_strategy(
+                roots.get(object_slot),
             );
         }
         let entries =
-            unsafe { pyre_object::dictmultiobject::w_dict_object_storage(roots.get(base)) };
+            unsafe { pyre_object::dictmultiobject::w_dict_object_storage(roots.get(object_slot)) };
         for (slot, key, expected) in [
             (base + 1, "issue2506_probe", pyre_object::w_none()),
             (base + 2, "issue2506_missing", pyre_object::PY_NULL),
@@ -12666,7 +12817,7 @@ mod tests {
             pyre_object::w_none() as i64,
         );
         assert_eq!(
-            hashed_probe(roots.get(base) as i64, name as i64, digest),
+            hashed_probe(roots.get(object_slot) as i64, name as i64, digest),
             pyre_object::w_none() as i64,
         );
         let raw_hashed = pyre_object::dictmultiobject::w_dict_getitem_str_object_strategy_hashed
@@ -12737,6 +12888,14 @@ mod tests {
             (
                 "pyre_object::w_dict_lookup_bytes_strategy",
                 w_dict_lookup_bytes_strategy_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::dictmultiobject::w_dict_lookup_unicode_strategy",
+                w_dict_lookup_unicode_strategy_word as *const () as usize as i64,
+            ),
+            (
+                "pyre_object::w_dict_lookup_unicode_strategy",
+                w_dict_lookup_unicode_strategy_word as *const () as usize as i64,
             ),
             (
                 "pyre_object::dictmultiobject::dict_entries_probe_object",
@@ -13487,11 +13646,10 @@ mod tests {
         }
     }
 
-    /// Each residual callee binds under its crate-relative and its full
-    /// path: the native function, or the word adapter where its signature
-    /// is not word-shaped.
+    /// Each residual callee binds the native function under its
+    /// crate-relative and its full path.
     #[test]
-    fn frame_residuals_bind_the_native_function_or_its_word_adapter() {
+    fn frame_residuals_bind_the_native_function() {
         use crate::call::{
             charge_recursive_frame, enter_native_dispatch, enter_recursive_frame,
             recursion_accounted_activation, recursion_saved_depth, release_recursive_frame,
@@ -13528,18 +13686,6 @@ mod tests {
             (
                 "call::restore_recursive_frame",
                 restore_recursive_frame as *const (),
-            ),
-            (
-                "eval::handle_exception_with_context",
-                crate::eval::handle_exception_with_context as *const (),
-            ),
-            (
-                "eval::handle_bytecode_record_context",
-                eval_handle_bytecode_record_context_word as *const (),
-            ),
-            (
-                "eval::handle_operation_error_unwind",
-                crate::eval::handle_operation_error_unwind as *const (),
             ),
         ] {
             let target = target as usize as i64;
@@ -13773,6 +13919,10 @@ mod tests {
         assert_eq!(
             bindings["function::METHOD_WRAPPER_TYPE"],
             &crate::function::METHOD_WRAPPER_TYPE as *const _ as i64
+        );
+        assert_eq!(
+            bindings["function::CLASSMETHOD_DESCRIPTOR_TYPE"],
+            &crate::function::CLASSMETHOD_DESCRIPTOR_TYPE as *const _ as i64
         );
     }
 
@@ -14399,7 +14549,7 @@ mod tests {
         );
     }
 
-    /// Direct object-key callback items (`space_*` / `unicode_object_key_*`)
+    /// Direct object-key callback items (`space_*`)
     /// bind at the FunDecl path and the crate-stripped alias, as the table
     /// field (`getfunctionptr` / `bytecode_for_address`).
     #[test]
@@ -14415,16 +14565,6 @@ mod tests {
                 "pyre_object::dict_callbacks::space_hash_w",
                 "dict_callbacks::space_hash_w",
                 pyre_object::dict_callbacks::space_hash_w as *const () as usize as i64,
-            ),
-            (
-                "pyre_object::dict_callbacks::unicode_object_key_eq",
-                "dict_callbacks::unicode_object_key_eq",
-                pyre_object::dict_callbacks::unicode_object_key_eq as *const () as usize as i64,
-            ),
-            (
-                "pyre_object::dict_callbacks::unicode_object_key_hash",
-                "dict_callbacks::unicode_object_key_hash",
-                pyre_object::dict_callbacks::unicode_object_key_hash as *const () as usize as i64,
             ),
         ];
         for (qualified, stripped, direct) in items {
@@ -15528,7 +15668,7 @@ mod tests {
         use super::*;
         use pyre_object::PyObjectRef;
 
-        fn rows() -> Vec<(&'static str, i64)> {
+        fn rows() -> Vec<(&'static str, i64, i64)> {
             let mut rows = crate::generated_fnaddr_rows();
             rows.extend(pyre_object::generated_fnaddr_rows());
             rows
@@ -15537,7 +15677,7 @@ mod tests {
         fn published(target: &str) -> usize {
             rows()
                 .into_iter()
-                .find(|(path, _)| *path == target)
+                .find(|(path, _, _)| *path == target)
                 .unwrap_or_else(|| panic!("{target} is not published"))
                 .1 as usize
         }
@@ -15596,7 +15736,8 @@ mod tests {
         fn generic_instances_have_distinct_adapters() {
             let instances: std::collections::BTreeMap<&str, i64> = rows()
                 .into_iter()
-                .filter(|(path, _)| path.contains("_io::from_pinned_slot__spec_W_"))
+                .filter(|(path, _, _)| path.contains("_io::from_pinned_slot__spec_W_"))
+                .map(|(path, entry, _)| (path, entry))
                 .collect();
             let addresses: std::collections::BTreeSet<i64> = instances.values().copied().collect();
             assert!(instances.len() > 1, "{instances:?}");
@@ -15691,7 +15832,7 @@ mod tests {
             ] {
                 assert!(
                     rows.iter()
-                        .all(|(path, _)| *path != target && !path.ends_with(target)),
+                        .all(|(path, _, _)| *path != target && !path.ends_with(target)),
                     "{target}"
                 );
             }

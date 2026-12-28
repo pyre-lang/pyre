@@ -398,17 +398,13 @@ pub fn is_import_error(error: &crate::PyError) -> bool {
     ) || raised_is_instance_of(error, "ImportError")
 }
 
-/// Whether the raised exception is an instance of the named builtin exception
-/// class or of a subclass of it.
+/// Whether the raised exception matches the named builtin exception class
+/// (`error.py OperationError.match`). The class word answers: the error may
+/// not have been normalized to an instance yet.
 pub fn raised_is_instance_of(error: &crate::PyError, class_name: &str) -> bool {
-    let exc = error.exc_object;
-    if exc.is_null() || !unsafe { pyre_object::is_exception(exc) } {
-        return false;
-    }
-    let Some(raised_type) = crate::typedef::r#type(exc) else {
-        return false;
-    };
-    crate::builtins::lookup_exc_class(class_name).is_some_and(|target| unsafe {
-        crate::baseobjspace::exception_issubclass_w(raised_type.as_ptr(), target)
-    })
+    let w_type = error.resolved_w_type();
+    !w_type.is_null()
+        && crate::builtins::lookup_exc_class(class_name).is_some_and(|target| unsafe {
+            crate::baseobjspace::exception_issubclass_w(w_type, target)
+        })
 }

@@ -625,6 +625,36 @@ pub fn module_dict_storage_gc_type_id() -> u32 {
     MODULE_DICT_STORAGE_GC_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `rordereddict.py` `ll_newdict` — malloc + field stores; str-keyed `{}`.
+/// A refused malloc leaves MemoryError pending and returns null. The stores
+/// sit on each malloc arm like [`crate::lltype::malloc_young_nonmoving_storage`],
+/// which aborts on a refused malloc instead.
+pub fn new_module_dict_storage() -> *mut ModuleDictStorage {
+    let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+        module_dict_storage_gc_type_id(),
+        MODULE_DICT_STORAGE_SIZE,
+    );
+    if raw.is_null() {
+        if crate::gc_hook::gc_alloc_failed_pending() {
+            return std::ptr::null_mut();
+        }
+        let d = crate::gc_storage::malloc_zeroed_unless_gc_failed_bytes(
+            MODULE_DICT_STORAGE_SIZE,
+            MODULE_DICT_STORAGE_ALIGN,
+        ) as *mut ModuleDictStorage;
+        unsafe {
+            crate::rordereddict::rdict_ll_newdict_fields!(d);
+        }
+        d
+    } else {
+        let d = raw as *mut ModuleDictStorage;
+        unsafe {
+            crate::rordereddict::rdict_ll_newdict_fields!(d);
+        }
+        d
+    }
+}
+
 /// The single `IndexMap` probe for a module-dict get —
 /// `celldict.py getitem_str`'s
 /// `self.unerase(w_dict.dstorage).get(key)`.
@@ -638,7 +668,8 @@ fn module_dict_entries_get_iff(entries: &ModuleDictEntries, key: &Wtf8) -> bool 
 
 #[majit_macros::look_inside_iff(module_dict_entries_get_iff)]
 pub fn module_dict_entries_get(entries: &ModuleDictEntries, key: &Wtf8) -> Option<PyObjectRef> {
-    entries.get_value(&Wtf8Chars(key))
+    // `StrKey` equality runs no user code.
+    unsafe { entries.getitem(&Wtf8Chars(key)) }
 }
 
 /// `celldict.py _getdictvalue_no_unwrapping_pure` over the interned key.
@@ -1422,7 +1453,6 @@ impl ModuleDictStrategy {
         key_block: Option<*mut crate::unicodeobject::Utf8Str>,
         w_value: PyObjectRef,
     ) {
-        let cell_was_none = cell.is_none();
         // `celldict.py write_cell`: in-place IntMutableCell / ObjectMutableCell
         // stores allocate nothing. The JIT looks inside this function, so a
         // `pin_root` residual on that arm would land in every STORE_GLOBAL
@@ -1502,15 +1532,6 @@ impl ModuleDictStrategy {
             cache_key,
             Some(w_to_store),
         );
-        // A missing key is a structural insert.  Value-only replacement
-        // must not bump `keys_version` (`w_dict_bump_keys_version`).
-        // Recording `storage.len()` around every `setitem_str` kept two
-        // `RDict.num_live_items` reads on the in-place cell store.
-        if cell_was_none {
-            unsafe {
-                crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
-            }
-        }
     }
 
     /// `celldict.py length`:
@@ -1829,7 +1850,6 @@ impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
             // through this strategy, so a compiled trace that pinned a global
             // stays valid until `version` is reassigned. `delitem` pairs the
             // two calls the same way on the object-storage arm.
-            crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
             return Some((k.0, v));
         }
         let storage = crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict);
@@ -1839,7 +1859,6 @@ impl crate::dictmultiobject::DictStrategyMethods for ModuleDictStrategy {
         let cell_slot = dict_slot + 1;
         let block_slot = dict_slot + 2;
         crate::dictmultiobject::w_module_dict_module_strategy_mut(roots.get(dict_slot)).mutated();
-        crate::dictmultiobject::w_dict_bump_keys_version(roots.get(dict_slot));
         let key_slot = roots.pin_roots(&[_wrapkey(
             roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str
         )]);

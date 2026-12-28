@@ -100,6 +100,19 @@ pub fn peel_pointer_prefix(ty: &str) -> Option<&str> {
         .map(str::trim)
 }
 
+/// The pointer a borrow of a pointer holds: `&*mut T` is `*mut T` and `&&T`
+/// is `&T`. A borrow of anything else, and a raw pointer, is unchanged.
+pub fn borrowed_pointer_word(ty: &str) -> &str {
+    let mut word = ty.trim();
+    while word.starts_with('&')
+        && let Some(referent) = peel_pointer_prefix(word)
+        && peel_pointer_prefix(referent).is_some()
+    {
+        word = referent;
+    }
+    word
+}
+
 /// Index of `sep` at bracket depth 0. Nested `[]` / `<>` / `()` do not split.
 pub fn depth0_sep(spelling: &str, sep: char) -> Option<usize> {
     let bytes = spelling.as_bytes();
@@ -247,9 +260,10 @@ pub fn gckind_from_array_type_id(array_type_id: Option<&str>) -> crate::model::A
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_array_type_id, depth0_sep, fat_box_array_id, first_top_level_generic_arg,
-        gckind_from_array_type_id, nolength_from_array_type_id, peel_pointer_prefix,
-        type_arg_contains_unsubstituted_typevar, type_arg_is_unsubstituted_typevar,
+        borrowed_pointer_word, canonical_array_type_id, depth0_sep, fat_box_array_id,
+        first_top_level_generic_arg, gckind_from_array_type_id, nolength_from_array_type_id,
+        peel_pointer_prefix, type_arg_contains_unsubstituted_typevar,
+        type_arg_is_unsubstituted_typevar,
     };
     use crate::model::ArrayGcKind;
 
@@ -281,6 +295,16 @@ mod tests {
         assert_eq!(peel_pointer_prefix("&T"), Some("T"));
         assert_eq!(peel_pointer_prefix("T"), None);
         assert_eq!(peel_pointer_prefix("Box<T>"), None);
+    }
+
+    #[test]
+    fn borrowed_pointer_word_drops_borrows_of_a_pointer() {
+        assert_eq!(borrowed_pointer_word("&*mut T"), "*mut T");
+        assert_eq!(borrowed_pointer_word("&mut *const T"), "*const T");
+        assert_eq!(borrowed_pointer_word("&&T"), "&T");
+        assert_eq!(borrowed_pointer_word("&T"), "&T");
+        assert_eq!(borrowed_pointer_word("*mut *mut T"), "*mut *mut T");
+        assert_eq!(borrowed_pointer_word("&*mut *mut T"), "*mut *mut T");
     }
 
     #[test]

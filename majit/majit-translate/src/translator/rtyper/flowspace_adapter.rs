@@ -246,7 +246,36 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
     // `InteriorPtrRepr.lowleveltype` is the carrier (`rptr.py`
     // `InteriorPtrRepr.__init__`). Copy the carrier as concretetype.
     copy_interior_ptr_concretetype(legacy_var, &var);
+    // `Variable.copy` (`flowspace/model.py`) keeps `concretetype`.
+    // Dest-typed `nullptr(STR)` (`StringRepr.convert_const(None)`) is
+    // `Ptr(STR)` on the legacy result; without the copy the twin is
+    // classdef-less `Ref(None)` at merge.
+    copy_strptr_concretetype(legacy_var, &var);
     var
+}
+
+/// `rstr.py` `StringRepr.lowleveltype` / `convert_const(None)`.
+fn copy_strptr_concretetype(src: &Variable, dst: &Variable) {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    if src.concretetype().as_ref() == Some(&*STRPTR) {
+        crate::front::mir::stamp_as_rstr_str(dst);
+    }
+}
+
+/// `StringRepr.convert_const(None)` / `lltype.nullptr(STR)`:
+/// dest-typed STR `ConstRefNull` / `null_mut` is `inputconst(STRPTR, None)`,
+/// not the GCREF `_ptr` [`const_ref_gcref_constant`] uses for object-space
+/// `PY_NULL`. `immutablevalue(None)` is `SomeNone`; merge with `SomeString`
+/// is `noneify` (`binaryop.py` `pairtype(SomeObject, SomeNone).union`).
+fn dest_typed_str_nullptr_hlvalue(result: &Variable) -> Option<Hlvalue> {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    if result.concretetype().as_ref() != Some(&*STRPTR) {
+        return None;
+    }
+    Some(Hlvalue::Constant(Constant::with_concretetype(
+        ConstValue::None,
+        STRPTR.clone(),
+    )))
 }
 
 /// Carry an already-lowered interior reference across the adapter boundary.
@@ -691,7 +720,14 @@ pub fn build_value_to_hlvalue_map(
                     );
                 }
                 OpKind::ConstRefNull => {
-                    map.insert(result, Hlvalue::Constant(const_ref_gcref_constant(None)));
+                    let hl = dest_typed_str_nullptr_hlvalue(&result)
+                        .unwrap_or_else(|| Hlvalue::Constant(const_ref_gcref_constant(None)));
+                    map.insert(result, hl);
+                }
+                kind if crate::model::is_core_ptr_null_call(kind) => {
+                    if let Some(hl) = dest_typed_str_nullptr_hlvalue(&result) {
+                        map.insert(result, hl);
+                    }
                 }
                 OpKind::ConstNone => {
                     map.insert(
@@ -977,16 +1013,23 @@ fn raw_load_item_lltype(
 
 /// Destination `PTRTYPE` for `lltype.cast_int_to_ptr(PTRTYPE, oddint)`
 /// (`lltype.py`). Prefer a `Ptr` already stamped on the result Variable;
-/// otherwise `valuetype_to_lltype` — `Str` → `STRPTR`,
-/// `Ref` → `OBJECTPTR`, the same mapping residual results use.
+/// then the raw owner the result names; otherwise `valuetype_to_lltype` —
+/// `Str` → `STRPTR`, `Ref` → `OBJECTPTR`, the same mapping residual
+/// results use.
 fn ptrtype_from_mir_result(
     op: &SpaceOperation,
     result_ty: &crate::model::ValueType,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
 ) -> Result<LowLevelType, TyperError> {
     if let Some(var) = op.result.as_ref()
-        && let Some(LowLevelType::Ptr(_)) = var.concretetype()
+        && let Some(stamped @ LowLevelType::Ptr(_)) = var.concretetype()
     {
-        return Ok(var.concretetype().expect("Ptr concretetype"));
+        return Ok(registered_raw_ptrtype(&stamped, bookkeeper).unwrap_or(stamped));
+    }
+    if let crate::model::ValueType::Ref(Some(root)) = result_ty
+        && let Some(ptrtype) = raw_owner_ptrtype(root, bookkeeper)
+    {
+        return Ok(ptrtype);
     }
     match crate::translator::rtyper::cutover::valuetype_to_lltype(result_ty) {
         Some(ll @ LowLevelType::Ptr(_)) => Ok(ll),
@@ -1005,8 +1048,9 @@ fn ptrtype_from_mir_result(
 fn ptrtype_constant_from_result_ty(
     op: &SpaceOperation,
     result_ty: &crate::model::ValueType,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
 ) -> Result<Hlvalue, TyperError> {
-    let ptrtype = ptrtype_from_mir_result(op, result_ty)?;
+    let ptrtype = ptrtype_from_mir_result(op, result_ty, bookkeeper)?;
     Ok(Hlvalue::Constant(Constant::with_concretetype(
         ConstValue::LowLevelType(Box::new(ptrtype)),
         LowLevelType::Void,
@@ -1016,6 +1060,47 @@ fn ptrtype_constant_from_result_ty(
 fn is_lltype_cast_int_to_ptr_path(segments: &[String]) -> bool {
     segments.last().map(String::as_str) == Some("cast_int_to_ptr")
         && segments.iter().any(|s| s == "lltype")
+}
+
+fn is_rffi_cast_path(segments: &[String]) -> bool {
+    matches!(segments, [.., module, name] if module == "rffi" && name == "cast")
+}
+
+/// `Ptr(STRUCT)` of the registered raw owner `root`, or `None` when that
+/// owner has no raw layout row.
+fn raw_owner_ptrtype(
+    root: &str,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
+) -> Option<LowLevelType> {
+    match bookkeeper.raw_struct_ptr_annotation(root)? {
+        crate::annotator::model::SomeValue::Ptr(s_ptr) => {
+            Some(LowLevelType::Ptr(Box::new(s_ptr.ll_ptrtype)))
+        }
+        _ => None,
+    }
+}
+
+/// PTRTYPE of a cast onto a raw struct, resolved from the owner the
+/// constant names. A STRUCT is one `lltype.Struct` object, and
+/// `pairtype(SomePtr, SomePtr).union` (`llannotation.py`) requires equal
+/// `ll_ptrtype`, so a cast answers the same `Ptr` a field read, an input
+/// cell and `nullptr` of that owner do. `None` keeps the front's PTRTYPE:
+/// it is not a raw struct, or the owner has no layout row.
+fn registered_raw_ptrtype(
+    ptrtype: &LowLevelType,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
+) -> Option<LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, PtrTarget};
+    let LowLevelType::Ptr(ptr) = ptrtype else {
+        return None;
+    };
+    let PtrTarget::Struct(body) = &ptr.TO else {
+        return None;
+    };
+    if body._gckind != GcKind::Raw || body._name.is_empty() {
+        return None;
+    }
+    raw_owner_ptrtype(&body._name, bookkeeper)
 }
 
 /// `_LLOpEntry.compute_result_annotation` writes
@@ -4567,6 +4652,17 @@ pub fn translate_op(
     if crate::model::is_str_const_define(&op.kind) {
         return Ok(Vec::new());
     }
+    // Dest-typed STR `null_mut` (`StringRepr.convert_const(None)`)
+    // pre-folds to `Constant(None, STRPTR)` in
+    // `legacy_const_define_hlvalue`; emit no `simple_call`.
+    if crate::model::is_core_ptr_null_call(&op.kind)
+        && op
+            .result
+            .as_ref()
+            .is_some_and(|v| dest_typed_str_nullptr_hlvalue(v).is_some())
+    {
+        return Ok(Vec::new());
+    }
     // Function-item define-ops pre-fold to a constant carrier the same
     // way (see `is_fn_const_define`); consumers that need the address
     // recover the real path by stripping the synthetic head.
@@ -4959,7 +5055,9 @@ pub fn translate_op(
                 let callable =
                     Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host)));
                 let args = if opname == "cast_int_to_ptr" {
-                    vec![callable, ptrtype_constant_from_result_ty(op, result_ty)?, v]
+                    let ptrtype =
+                        ptrtype_constant_from_result_ty(op, result_ty, call_registry.bookkeeper())?;
+                    vec![callable, ptrtype, v]
                 } else {
                     vec![callable, v]
                 };
@@ -5596,7 +5694,7 @@ pub fn translate_op(
                     lookup_link_arg(value_map, v, op, &role)
                 })
                 .collect();
-            let arg_hls = arg_hls?;
+            let mut arg_hls = arg_hls?;
             let result = resolve_result_hlvalue(op, value_map)?;
             match target {
                 // `FunctionPath` resolves through
@@ -5872,8 +5970,20 @@ pub fn translate_op(
                     call_args.push(callable);
                     // Unary leftover `cast_int_to_ptr(v)` is
                     // `simple_call(cast_int_to_ptr, PTRTYPE, v)` (`lltype.py`).
-                    if is_lltype_cast_int_to_ptr_path(segments) && arg_hls.len() == 1 {
-                        call_args.push(ptrtype_constant_from_result_ty(op, result_ty)?);
+                    let casts_int_to_ptr = is_lltype_cast_int_to_ptr_path(segments);
+                    if casts_int_to_ptr && arg_hls.len() == 1 {
+                        call_args.push(ptrtype_constant_from_result_ty(
+                            op,
+                            result_ty,
+                            call_registry.bookkeeper(),
+                        )?);
+                    } else if (casts_int_to_ptr || is_rffi_cast_path(segments))
+                        && let Some(Hlvalue::Constant(ptrtype)) = arg_hls.first_mut()
+                        && let ConstValue::LowLevelType(front) = &ptrtype.value
+                        && let Some(registered) =
+                            registered_raw_ptrtype(front, call_registry.bookkeeper())
+                    {
+                        ptrtype.value = ConstValue::LowLevelType(Box::new(registered));
                     }
                     call_args.extend(arg_hls);
                     Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
@@ -6861,7 +6971,22 @@ pub(crate) fn legacy_const_define_hlvalue(
             ConstValue::Float(*bits),
             LowLevelType::Float,
         )))),
-        OpKind::ConstRefNull => Ok(Some(Hlvalue::Constant(const_ref_gcref_constant(None)))),
+        OpKind::ConstRefNull => {
+            let result = op
+                .result
+                .as_ref()
+                .expect("const-define result present after the result.is_none() guard");
+            Ok(Some(dest_typed_str_nullptr_hlvalue(result).unwrap_or_else(
+                || Hlvalue::Constant(const_ref_gcref_constant(None)),
+            )))
+        }
+        kind if crate::model::is_core_ptr_null_call(kind) => {
+            let result = op
+                .result
+                .as_ref()
+                .expect("const-define result present after the result.is_none() guard");
+            Ok(dest_typed_str_nullptr_hlvalue(result))
+        }
         // The annotator `None` constant — `Constant(NoneType)`,
         // `concretetype = Void`.  `immutableconstant` annotates it
         // `SomeValue::None_` (bookkeeper `immutablevalue(&ConstValue::None)`
@@ -10535,6 +10660,70 @@ mod tests {
             panic!("an unregistered pointee keeps the SomeInstance shell");
         };
         assert!(s.classdef.is_none());
+    }
+
+    /// `Option<*mut W>` of a declared-Gc `{integer, [T; 0]}` wrapper is the
+    /// `SomeList` its callers pass, not a classdef-less instance.
+    #[test]
+    fn derive_subject_inputcells_seeds_niche_option_gcarray_as_list() {
+        let identity = "object_array::ItemsBlock";
+        let sid = majit_ir::descr::StructId::from_canonical(identity);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        for alias in [identity, "ItemsBlock"] {
+            fields.fields.insert(
+                alias.to_string(),
+                vec![
+                    ("capacity".to_string(), "usize".to_string()),
+                    (
+                        "items".to_string(),
+                        "[*mut pyobject::PyObject;0]".to_string(),
+                    ),
+                ],
+            );
+            fields.class_identity.insert(
+                alias.to_string(),
+                Some(crate::front::semantic::ClassIdentity::new(
+                    sid,
+                    identity,
+                    crate::front::semantic::LayoutKind::Record,
+                )),
+            );
+            fields.note_declared_gc_name(alias);
+        }
+        fields.fields.insert(
+            "pyobject::PyObject".to_string(),
+            vec![("type_ptr".to_string(), "usize".to_string())],
+        );
+        fields.fields.insert(
+            "option::Option".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        let (layouts, _ids) =
+            crate::test_support::gc_layout_table_for(&["pyobject::PyObject", identity]);
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        bk.set_struct_layouts(layouts);
+        let mut graph = LegacyGraph::new("takes_opt_items_block");
+        let entry = graph.startblock;
+        let var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "opt".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: Some("Option<*mut ItemsBlock>".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, var);
+        let cells = derive_subject_inputcells(&graph, Some(&bk))
+            .expect("niche Option of a GC array must project");
+        assert!(
+            matches!(&cells[..], [SomeValue::List(_)]),
+            "must seed SomeList, got {cells:?}"
+        );
     }
 
     #[test]
@@ -16036,11 +16225,11 @@ mod tests {
         );
     }
 
-    /// Product `return std::ptr::null_mut()` of `*mut Utf8Str`: the front
-    /// recasts dest-Str `null_mut` onto the str-family pointee, and the
-    /// merge with the string arm is `SomeString(can_be_None=True)`.
+    /// Product `return std::ptr::null_mut()` of `*mut Utf8Str`: dest-typed
+    /// `nullptr(STR)` (`StringRepr.convert_const(None)`). Merge with the
+    /// string arm is `SomeString(can_be_None=True)`.
     #[test]
-    fn raw_ptr_to_str_null_mut_recast_merge_is_nullable_somestring() {
+    fn raw_ptr_to_str_null_mut_dest_typed_merge_is_nullable_somestring() {
         use crate::translator::rtyper::cutover::specialize_legacy_graph_with_registry_returning_value_to_var;
 
         let mut graph = LegacyGraph::new("raw_ptr_str_null_mut");
@@ -16075,21 +16264,13 @@ mod tests {
         let (b_str, str_args) = graph.create_block_with_arg_vars(1);
         graph.set_branch(entry, is_null, b_null, vec![], b_str, vec![p]);
         let null = graph.push_null_mut_ptr(b_null);
-        let recast = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        graph.block_mut(b_null).operations.push(SpaceOperation {
-            result: Some(recast.clone()),
-            kind: crate::model::cast_instance_call_result(
-                "unicodeobject::Utf8Str",
-                null,
-                ValueType::Str,
-            ),
-        });
-        graph.set_return(b_null, Some(recast));
+        crate::front::mir::stamp_as_rstr_str(&null);
+        graph.set_return(b_null, Some(null));
         graph.set_return(b_str, Some(str_args[0].clone()));
 
         let registry = empty_call_registry();
         specialize_legacy_graph_with_registry_returning_value_to_var(&graph, &registry)
-            .expect("dest-Str null_mut recast ∪ string must annotate");
+            .expect("dest-typed STR null_mut ∪ string must annotate");
         let (ann, _) = registry.ensure_session().expect("session after specialize");
         let graph_ref = ann
             .annotated
@@ -16102,11 +16283,11 @@ mod tests {
             .annotation(&ret)
             .expect("return variable must be annotated");
         let SomeValue::String(st) = s else {
-            panic!("null_mut recast ∪ string must be SomeString, got {s:?}");
+            panic!("dest-typed STR null_mut ∪ string must be SomeString, got {s:?}");
         };
         assert!(
             st.inner.can_be_none,
-            "null_mut recast ∪ string is SomeString(can_be_None=True)"
+            "dest-typed STR null_mut ∪ string is SomeString(can_be_None=True)"
         );
     }
 

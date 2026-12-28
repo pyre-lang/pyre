@@ -142,7 +142,9 @@ pub(crate) fn try_walker_newbool_from_truth_int<Sym: WalkSym>(
 /// The tuple `descr_getargs` would build from an exception's `args_w` list.
 /// Built only to read the representation `newtuple` picks off it, so the caller
 /// keeps the shape and drops the tuple.
-unsafe fn args_tuple_shape_probe(stored: pyre_object::PyObjectRef) -> pyre_object::PyObjectRef {
+unsafe fn args_tuple_shape_probe(
+    stored: *mut pyre_object::FixedObjectArray,
+) -> pyre_object::PyObjectRef {
     let len = unsafe { pyre_object::interp_exceptions::rlist_len(stored) };
     let items = (0..len)
         .map(|index| unsafe { pyre_object::interp_exceptions::rlist_getitem(stored, index) })
@@ -1904,7 +1906,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         let stored_pin = residual_call::owner_root_if_gc(stored as usize);
         let args_specialised_oo = if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args
         {
-            let ob_type = unsafe { (*args_tuple_shape_probe(stored)).ob_type };
+            let ob_type = unsafe {
+                (*args_tuple_shape_probe(stored as *mut pyre_object::FixedObjectArray)).ob_type
+            };
             if std::ptr::eq(
                 ob_type,
                 &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE,
@@ -1995,7 +1999,9 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         }
         let value = if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args {
             let len = unsafe {
-                pyre_object::interp_exceptions::rlist_len(pinned_obj(&stored_pin, stored))
+                pyre_object::interp_exceptions::rlist_len(
+                    pinned_obj(&stored_pin, stored) as *mut pyre_object::FixedObjectArray
+                )
             };
             let length = crate::state::opimpl_arraylen_gc(
                 ctx.trace_ctx,
@@ -2017,7 +2023,10 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             let stored = pinned_obj(&stored_pin, stored);
             let concrete_items = (0..len)
                 .map(|index| unsafe {
-                    pyre_object::interp_exceptions::rlist_getitem(stored, index)
+                    pyre_object::interp_exceptions::rlist_getitem(
+                        stored as *mut pyre_object::FixedObjectArray,
+                        index,
+                    )
                 })
                 .collect();
             let concrete_tuple = pyre_object::w_tuple_new(concrete_items);
@@ -4591,63 +4600,65 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
         walker_guard_exception_attr_slot(ctx, op_pc, obj, concrete_obj, w_type)?;
         let concrete_obj = live_box_ref(ctx, obj, pinned_obj(&obj_pin, concrete_obj));
         let concrete_value = live_box_ref(ctx, value, pinned_obj(&value_pin, concrete_value));
-        let (stored_value, stored_pin, concrete_stored) =
-            if slot == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args {
-                let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
-                let canonical_tuple_class = pyre_object::get_instantiate(&pyre_object::TUPLE_TYPE);
-                if !unsafe { std::ptr::eq((*concrete_value).ob_type, tuple_type) } {
-                    return Ok(None);
-                }
-                let tuple_type_addr = tuple_type as i64;
-                walker_guard_stamped_class(ctx, op_pc, value, tuple_type_addr)?;
-                walker_guard_exact_w_class(ctx, op_pc, value, canonical_tuple_class)?;
-                let block = crate::state::opimpl_getfield_gc_r(
-                    ctx.trace_ctx,
-                    value,
-                    crate::descr::tuple_wrappeditems_descr(),
-                );
-                let concrete_value = pinned_obj(&value_pin, concrete_value);
-                let len = unsafe { pyre_object::w_tuple_len(concrete_value) };
-                let length = crate::state::opimpl_arraylen_gc(
+        let (stored_value, stored_pin, concrete_stored) = if slot
+            == pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args
+        {
+            let tuple_type = &pyre_object::TUPLE_TYPE as *const pyre_object::PyType;
+            let canonical_tuple_class = pyre_object::get_instantiate(&pyre_object::TUPLE_TYPE);
+            if !unsafe { std::ptr::eq((*concrete_value).ob_type, tuple_type) } {
+                return Ok(None);
+            }
+            let tuple_type_addr = tuple_type as i64;
+            walker_guard_stamped_class(ctx, op_pc, value, tuple_type_addr)?;
+            walker_guard_exact_w_class(ctx, op_pc, value, canonical_tuple_class)?;
+            let block = crate::state::opimpl_getfield_gc_r(
+                ctx.trace_ctx,
+                value,
+                crate::descr::tuple_wrappeditems_descr(),
+            );
+            let concrete_value = pinned_obj(&value_pin, concrete_value);
+            let len = unsafe { pyre_object::w_tuple_len(concrete_value) };
+            let length = crate::state::opimpl_arraylen_gc(
+                ctx.trace_ctx,
+                block,
+                crate::state::pyobject_gcarray_descr(),
+            );
+            walker_guard_stamped_len(ctx, op_pc, length, len as i64)?;
+            let mut items = Vec::with_capacity(len);
+            for index in 0..len {
+                let index_op = ctx.trace_ctx.const_int(index as i64);
+                items.push(crate::state::trace_items_block_getitem_value(
                     ctx.trace_ctx,
                     block,
-                    crate::state::pyobject_gcarray_descr(),
-                );
-                walker_guard_stamped_len(ctx, op_pc, length, len as i64)?;
-                let mut items = Vec::with_capacity(len);
-                for index in 0..len {
-                    let index_op = ctx.trace_ctx.const_int(index as i64);
-                    items.push(crate::state::trace_items_block_getitem_value(
-                        ctx.trace_ctx,
-                        block,
-                        index_op,
-                    ));
-                }
-                // Build the concrete copy before the list emit below records,
-                // and pin it across that emit.
-                let concrete_value = pinned_obj(&value_pin, concrete_value);
-                let concrete_items = (0..len)
-                    .map(|index| {
-                        unsafe { pyre_object::w_tuple_getitem(concrete_value, index as i64) }
-                            .unwrap_or(pyre_object::PY_NULL)
-                    })
-                    .collect();
-                let concrete_list = pyre_object::interp_exceptions::rlist_new(concrete_items);
-                let list_pin = residual_call::owner_root_if_gc(concrete_list as usize);
-                let list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &items);
-                ctx.trace_ctx.set_opref_concrete(
-                    list,
-                    majit_ir::Value::Ref(majit_ir::GcRef(
-                        pinned_obj(&list_pin, concrete_list) as usize
-                    )),
-                );
-                let concrete_list = pinned_obj(&list_pin, concrete_list);
-                (list, list_pin, concrete_list)
-            } else {
-                let concrete_value = pinned_obj(&value_pin, concrete_value);
-                let stored_pin = residual_call::owner_root_if_gc(concrete_value as usize);
-                (value, stored_pin, concrete_value)
-            };
+                    index_op,
+                ));
+            }
+            // Build the concrete copy before the list emit below records,
+            // and pin it across that emit.
+            let concrete_value = pinned_obj(&value_pin, concrete_value);
+            let concrete_items = (0..len)
+                .map(|index| {
+                    unsafe { pyre_object::w_tuple_getitem(concrete_value, index as i64) }
+                        .unwrap_or(pyre_object::PY_NULL)
+                })
+                .collect();
+            let concrete_list = pyre_object::interp_exceptions::rlist_new(concrete_items);
+            let list_pin = residual_call::owner_root_if_gc(concrete_list as usize);
+            let list = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &items);
+            ctx.trace_ctx.set_opref_concrete(
+                list,
+                majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(
+                    &list_pin,
+                    concrete_list as pyre_object::PyObjectRef,
+                ) as usize)),
+            );
+            let concrete_list = pinned_obj(&list_pin, concrete_list as pyre_object::PyObjectRef);
+            (list, list_pin, concrete_list)
+        } else {
+            let concrete_value = pinned_obj(&value_pin, concrete_value);
+            let stored_pin = residual_call::owner_root_if_gc(concrete_value as usize);
+            (value, stored_pin, concrete_value)
+        };
         let concrete_obj = pinned_obj(&obj_pin, concrete_obj);
         let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(concrete_obj) };
         let field_descr = crate::descr::w_exception_attr_slot_descr_for(kind, slot, user);
@@ -4674,7 +4685,7 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                 pyre_interpreter::baseobjspace::ExceptionAttrSlot::Args => {
                     pyre_object::interp_exceptions::w_exception_set_args(
                         concrete_obj,
-                        concrete_stored,
+                        concrete_stored as *mut pyre_object::FixedObjectArray,
                     )
                 }
                 pyre_interpreter::baseobjspace::ExceptionAttrSlot::Context
@@ -6529,6 +6540,14 @@ fn try_walker_orthodox_attribute_read<Sym: WalkSym>(
     )?;
     orthodox_descent_unit(ctx, op_pc, walked, Some(pre_guard_pos))
 }
+
+/// `dictmultiobject.py W_DictMultiObject.descr_setitem` — the builtin
+/// `__setitem__` slot body. `AbstractTypedStrategy.setitem` records
+/// `ll_dict_setitem`.
+const SETITEM_SLOT_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::setitem_slot",
+    decline_tag: "SETITEM-SLOT-SUBWALK",
+};
 
 /// `argument.py` `_match_signature` `space.newdict(kwargs=True)` —
 /// `dictmultiobject.py allocate_and_init_instance` kwargs branch.
@@ -9013,6 +9032,143 @@ fn decline_frame_locals_setitem<Sym: WalkSym>(
     Ok(None)
 }
 
+/// Admission for [`try_walker_orthodox_dict_setitem`]: exact builtin dict
+/// whose strategy and key class match `AbstractTypedStrategy.setitem`'s
+/// `is_correct_type` arm (`IntDictStrategy` + plain int, or
+/// `UnicodeDictStrategy` + exact str). Returns `(strategy_ref, key type
+/// addr, key w_class)` for the pins the walk records first.
+fn exact_typed_dict_setitem_pins(
+    dict: pyre_object::PyObjectRef,
+    key: pyre_object::PyObjectRef,
+) -> Option<(i64, i64, pyre_object::PyObjectRef)> {
+    unsafe {
+        if !std::ptr::eq((*dict).ob_type, &pyre_object::pyobject::DICT_TYPE) {
+            return None;
+        }
+        if walker_exact_builtin_class(dict).is_none() {
+            return None;
+        }
+        let kind = pyre_object::dictmultiobject::w_dict_get_strategy(dict).strategy_kind();
+        match kind {
+            pyre_object::dictmultiobject::StrategyKind::Int
+                if pyre_object::listobject::is_plain_int1(key) && pyre_object::is_int(key) =>
+            {
+                Some((
+                    pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
+                    &pyre_object::pyobject::INT_TYPE as *const _ as i64,
+                    pyre_object::get_instantiate(&pyre_object::pyobject::INT_TYPE),
+                ))
+            }
+            pyre_object::dictmultiobject::StrategyKind::Unicode
+                if pyre_object::is_exact_type(key, &pyre_object::pyobject::STR_TYPE) =>
+            {
+                Some((
+                    pyre_object::dictmultiobject::unicode_dict_strategy_ref() as *const _ as i64,
+                    &pyre_object::pyobject::STR_TYPE as *const _ as i64,
+                    pyre_object::get_instantiate(&pyre_object::pyobject::STR_TYPE),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Walk `setitem_slot` for an exact typed-strategy dict (`descr_setitem`).
+/// `strategy_ref` / `key_type_addr` / `key_w_class` are the pins of
+/// [`exact_typed_dict_setitem_pins`]. A walk that cannot finish declines to
+/// the generic residual when the cut undoes every effect the descent
+/// applied, as [`try_walker_orthodox_frame_locals_setitem`].
+fn try_walker_orthodox_dict_setitem<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    ops: [OpRef; 3],
+    objs: [pyre_object::PyObjectRef; 3],
+    strategy_ref: i64,
+    key_type_addr: i64,
+    key_w_class: pyre_object::PyObjectRef,
+) -> Result<Option<()>, DispatchError> {
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &SETITEM_SLOT_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    let [dict_op, key_op, value_op] = ops;
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let rewind = super::inline_call::SubWalkRewind::new(
+        pre_fold_pos,
+        fbw_executed_effect_count(),
+        fbw_unjournaled_counts(),
+        ctx.session.borrow().crossed_inline_subwalk,
+    );
+    let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
+    let pins = objs.map(|obj| residual_call::owner_root_if_gc(obj as usize));
+    let canonical_dict = pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE);
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
+        dict_op,
+        &pyre_object::pyobject::DICT_TYPE as *const _ as i64,
+        canonical_dict,
+    )?;
+    walker_guard_stamped_dict_strategy(ctx, op_pc, dict_op, strategy_ref)?;
+    walker_guard_exact_instance(ctx, op_pc, key_op, key_type_addr, key_w_class)?;
+    let objs = [0, 1, 2].map(|i| pinned_obj(&pins[i], objs[i]));
+    for (op, obj) in ops.iter().zip(objs) {
+        ctx.trace_ctx
+            .set_opref_concrete(*op, majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)));
+    }
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
+    let sym = unsafe { &*prep.sym_ptr };
+    let walk = run_orthodox_helper_subwalk(
+        ctx,
+        op_pc,
+        sym,
+        &prep.body,
+        prep.nested,
+        HelperResultUse::OpcodeResult,
+        &[],
+        &[],
+        &[dict_op, key_op, value_op],
+        &objs.map(ConcreteValue::Ref),
+        &[],
+    );
+    let (walk_outcome, _) = match walk {
+        Ok(pair) => pair,
+        Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
+            if abort_blackhole_latched() {
+                return Err(error);
+            }
+            if fbw_debug_abort_enabled() {
+                eprintln!("[decline-why] {} pc={pc}", SETITEM_SLOT_DESCENT.decline_tag);
+            }
+            if rewind.nothing_unrewindable_applied() {
+                return decline_frame_locals_setitem(ctx, rewind, exc_before);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    match walk_outcome {
+        DispatchOutcome::SubReturn { result, .. } => {
+            let _ = finish_inline_callee_return(ctx, result);
+        }
+        DispatchOutcome::Continue => {}
+        _ if rewind.nothing_unrewindable_applied() && !abort_blackhole_latched() => {
+            return decline_frame_locals_setitem(ctx, rewind, exc_before);
+        }
+        _ => return Err(DispatchError::callee_inline_abort(op_pc, true)),
+    }
+    ctx.restore_last_exc_value(exc_before.0, exc_before.1);
+    Ok(Some(()))
+}
+
 /// Descend `FrameLocalsProxy.__setitem__` for an exact proxy.
 ///
 /// `fast_local_index` is `@jit.unroll_safe` and writes either a
@@ -9704,7 +9860,7 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     let concrete_args = pyre_object::interp_exceptions::rlist_new(item_objs);
     let args_pin = residual_call::owner_root_if_gc(concrete_args as usize);
     let args_op = crate::helpers::emit_rlist_inline(ctx.trace_ctx, &item_ops);
-    let concrete_args = pinned_obj(&args_pin, concrete_args);
+    let concrete_args = pinned_obj(&args_pin, concrete_args as pyre_object::PyObjectRef);
     ctx.trace_ctx.set_opref_concrete(
         args_op,
         majit_ir::Value::Ref(majit_ir::GcRef(concrete_args as usize)),
@@ -16879,7 +17035,7 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
 /// cannot be recovered or the operand shape does not match (SAFE).
 ///
 /// "No intervening read" is a precondition this lowering cannot check.
-/// Walked `record_context_on_exception` GETFIELDs intern through
+/// Walked `operation_error_record_context` GETFIELDs intern through
 /// `flatten_descr_by_ptr`'s `ExecutionContext` bridge onto
 /// [`ec_sys_exc_value_descr`], the same Arc PUSH/POP stores use, so heap
 /// DSE / field CSE see one identity (`descr.py get_field_descr`).
@@ -17381,6 +17537,22 @@ pub(crate) fn try_walker_orthodox_store_subscr<Sym: WalkSym>(
     let list_obj = live_box_ref(ctx, list_op, list_obj);
     let key_obj = live_box_ref(ctx, key_op, key_obj);
     let value_obj = live_box_ref(ctx, value_op, value_obj);
+
+    // Exact typed-strategy dict: descend `setitem_slot`. A decline keeps the
+    // generic residual.
+    if let Some((strategy_ref, key_type_addr, key_w_class)) =
+        exact_typed_dict_setitem_pins(list_obj, key_obj)
+    {
+        return try_walker_orthodox_dict_setitem(
+            ctx,
+            op_pc,
+            [list_op, key_op, value_op],
+            [list_obj, key_obj, value_obj],
+            strategy_ref,
+            key_type_addr,
+            key_w_class,
+        );
+    }
 
     // Gate: list[int] = value, non-negative index in bounds. Object storage
     // accepts every reference; the unboxed strategies additionally require a
@@ -17986,45 +18158,31 @@ fn walker_guard_exact_str<Sym: WalkSym>(
     )
 }
 
-/// Specialize `STORE_SUBSCR target[const_slice] = source` for a same-length,
-/// step-1 slice between two Integer-strategy exact lists, eliding the
-/// `CALL_MAY_FORCE` `store_subscr` residual that would force the virtualizable
-/// source list (the freshly built BUILD_LIST temp from
-/// [`try_walker_specialize_newlist`]) every iteration.  The same-length gate
-/// makes the assignment `slice_len` independent in-bounds setitems —
-/// `target[start + j] = source[j]` — with no resize and no strategy change, so
-/// it rides the existing `FBW_STORE_JOURNAL` per-element undo log.
+/// STORE_SUBSCR of a list slice: walk `baseobjspace::setitem_list_slice`.
 ///
-/// Reads the source elements through `getfield_gc(int_items)` +
-/// `getarrayitem_gc` ops keyed on the source `OpRef`, so when the source is the
-/// freshly built virtual list the optimizer folds the reads against its
-/// recorded `SetarrayitemGc` stores and removes the whole temporary.
+/// `listobject.py descr_setitem` is recorded down to `strategy.setslice`,
+/// whose loop keeps it a call (`list_setslice`). Not a spec-fold row.
+const SETSLICE_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::baseobjspace::setitem_list_slice",
+    decline_tag: "SETSLICE-SUBWALK",
+};
+
+/// Walk `setitem_list_slice` for `list[slice] = list`.
 ///
-/// The slice key must be a trace constant (a `slice(...)` from `co_consts`);
-/// `start` / `stop` are read off the slice object and baked into the emitted
-/// index constants.  Falls through to the generic residual (returns `Ok(None)`)
-/// for anything outside the gate: a non-constant / `None` / negative bound, a
-/// non-unit step, a resizing (length-changing) slice, an empty slice, a
-/// non-Integer-storage target or source, or a list subclass (which may override
-/// `__setitem__` / `__iter__`).
-pub(crate) fn try_walker_specialize_setslice<Sym: WalkSym>(
+/// Only exact lists, and `None` or exact `int` slice parts: `__index__` and
+/// `__iter__` of anything else run Python, which a walk that then declines
+/// would have run twice. Those sites keep the residual.
+pub(crate) fn try_walker_orthodox_setslice<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     r_args: &[OpRef],
-) -> Result<Option<()>, DispatchError> {
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
     if !ctx.is_authoritative_executor || r_args.len() != 3 {
         return Ok(None);
     }
-    let list_op = r_args[0];
-    let key_op = r_args[1];
-    let value_op = r_args[2];
-    // The slice key must be a trace constant (a `slice(...)` from `co_consts`):
-    // its `start` / `stop` are baked into the emitted index constants, so a
-    // non-constant slice (whose bounds could differ at runtime) cannot be
-    // specialized this way.
-    if !key_op.is_constant() {
-        return Ok(None);
-    }
+    let (list_op, key_op, value_op) = (r_args[0], r_args[1], r_args[2]);
     let (Some(list_obj), Some(key_obj), Some(value_obj)) = (
         walker_concrete_ref_object(ctx, list_op),
         walker_concrete_ref_object(ctx, key_op),
@@ -18032,181 +18190,58 @@ pub(crate) fn try_walker_specialize_setslice<Sym: WalkSym>(
     ) else {
         return Ok(None);
     };
-
-    // Gate, all read from the concrete shadows: `target[start:stop:1] =
-    // source`, both exact-list Integer storage, `stop - start == len(source)`
-    // (no resize), `1 <= slice_len`, `0 <= start <= stop <= len(target)`.
-    let (start, slice_len) = unsafe {
-        // EXACT list for BOTH target and source: a list subclass shares
-        // `ob_type == &LIST_TYPE` but retags `w_class` and may override
-        // `__setitem__` (target) or `__iter__` (source); both must route
-        // through the generic residual.
-        if !pyre_object::pyobject::is_exact_list(list_obj)
-            || !pyre_object::is_slice(key_obj)
-            || !pyre_object::pyobject::is_exact_list(value_obj)
-        {
-            return Ok(None);
-        }
-        // step == 1 (None defaults to 1; an explicit non-1 step needs the
-        // strided path).
-        let step_o = pyre_object::w_slice_get_step(key_obj);
-        let step_is_one = pyre_object::is_none(step_o)
-            || (pyre_object::is_int(step_o)
-                && !pyre_object::is_bool(step_o)
-                && pyre_object::w_int_get_value(step_o) == 1);
-        if !step_is_one {
-            return Ok(None);
-        }
-        // start / stop must be explicit non-negative plain ints (None bounds and
-        // negative indices route through the generic residual, which normalises
-        // them).
-        let start_o = pyre_object::w_slice_get_start(key_obj);
-        let stop_o = pyre_object::w_slice_get_stop(key_obj);
-        if !(pyre_object::is_int(start_o)
-            && !pyre_object::is_bool(start_o)
-            && pyre_object::is_int(stop_o)
-            && !pyre_object::is_bool(stop_o))
-        {
-            return Ok(None);
-        }
-        let start = pyre_object::w_int_get_value(start_o);
-        let stop = pyre_object::w_int_get_value(stop_o);
-        let target_len = pyre_object::w_list_len(list_obj) as i64;
-        if start < 0 || stop < start || stop > target_len {
-            return Ok(None);
-        }
-        let slice_len = stop - start;
-        let src_len = pyre_object::w_list_len(value_obj) as i64;
-        // Same-length only — a resizing slice changes the target length and can
-        // switch strategy.
-        if slice_len != src_len || slice_len < 1 {
-            return Ok(None);
-        }
-        if !(pyre_object::w_list_uses_int_storage(list_obj)
-            && pyre_object::w_list_uses_int_storage(value_obj))
-        {
-            return Ok(None);
-        }
-        (start, slice_len)
+    let admitted = unsafe {
+        let part = |w_part: pyre_object::PyObjectRef| {
+            pyre_object::is_none(w_part)
+                || (pyre_object::is_int(w_part) && pyre_object::is_exact_builtin_instance(w_part))
+        };
+        pyre_object::is_exact_list(list_obj)
+            && pyre_object::is_slice(key_obj)
+            && pyre_object::is_exact_list(value_obj)
+            && part(pyre_object::w_slice_get_start(key_obj))
+            && part(pyre_object::w_slice_get_stop(key_obj))
+            && part(pyre_object::w_slice_get_step(key_obj))
     };
-
-    // emit the specialized IR (walker-native)
-    // For BOTH target (`list_op`) and source (`value_op`): guard_class LIST +
-    // exact `w_class` (a list subclass sharing `ob_type == &LIST_TYPE` but with
-    // an overridden `__setitem__` / `__iter__` side-exits to the generic
-    // residual) + guard strategy == Integer.  Folds away when the operand is the
-    // just-built virtual list.
-    let list_type_addr = &pyre_object::pyobject::LIST_TYPE as *const _ as i64;
-    let list_instantiate =
-        pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::LIST_TYPE);
-    let sid_const_val = pyre_object::listobject::ListStrategy::Integer as i64;
-    for &lst_op in &[list_op, value_op] {
-        walker_guard_exact_w_class(ctx, op_pc, lst_op, list_instantiate)?;
-        walker_guard_fold_class(ctx, op_pc, lst_op, list_type_addr)?;
-        walker_guard_fold_list_strategy(ctx, op_pc, lst_op, sid_const_val)?;
+    if !admitted || take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
     }
-
-    // Bounds guard on the target: the highest written index `start + slice_len -
-    // 1` must be in range.  For an Integer-strategy list the `W_ListObject`
-    // `length` field is 0 — the authoritative length is `int_items.len`, so read
-    // it via `list_int_items_len_descr` (exactly as store_subscr's bounds
-    // guard).  IntLt(start+slice_len-1, target.int_items.len).
-    let tgt_len_box = crate::state::opimpl_getfield_gc_i(
-        ctx.trace_ctx,
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &SETSLICE_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    walker_guard_exact_instance(
+        ctx,
+        op_pc,
         list_op,
-        crate::descr::list_int_items_len_descr(),
-    );
-    let last_idx_const = ctx.trace_ctx.const_int(start + slice_len - 1);
-    let in_bounds = ctx
-        .trace_ctx
-        .record_op(OpCode::IntLt, &[last_idx_const, tgt_len_box]);
-    let list_obj = live_box_ref(ctx, list_op, list_obj);
-    let concrete_target_len = unsafe { pyre_object::w_list_len(list_obj) as i64 };
-    ctx.trace_ctx.set_opref_concrete(
-        in_bounds,
-        majit_ir::Value::Int(((start + slice_len - 1) < concrete_target_len) as i64),
-    );
-    walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardTrue, &[in_bounds])?;
-
-    // Length guard on the source: source.int_items.len == slice_len (folds for
-    // the virtual temp; protects a non-virtual source).
-    let src_len_box = crate::state::opimpl_getfield_gc_i(
-        ctx.trace_ctx,
-        value_op,
-        crate::descr::list_int_items_len_descr(),
-    );
-    walker_guard_fold_int(ctx, op_pc, src_len_box, slice_len)?;
-
-    // items[start + j] = source.items[j] for j in 0..slice_len, through the
-    // int_items blocks (`list_int_items_block_descr`, matching
-    // `emit_typed_list_inline`'s `SetfieldGc`), so a virtual source temp's
-    // `SetarrayitemGc` stores fold against these reads.
-    let src_block = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        value_op,
-        crate::descr::list_int_items_block_descr(),
-    );
-    let tgt_block = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        list_op,
-        crate::descr::list_int_items_block_descr(),
-    );
-    for j in 0..slice_len {
-        let src_idx = ctx.trace_ctx.const_int(j);
-        let src_raw =
-            crate::state::trace_int_block_getitem_value(ctx.trace_ctx, src_block, src_idx);
-        let tgt_idx = ctx.trace_ctx.const_int(start + j);
-        crate::state::trace_int_block_setitem_value(ctx.trace_ctx, tgt_block, tgt_idx, src_raw);
-    }
-
-    // Tracing is execution (pyjitpl.py execute_and_record): apply the
-    // assignment to the concrete lists now as `slice_len` in-bounds setitems,
-    // journaling each displaced element first so a non-committing walk's legacy
-    // replay re-executes against the pre-walk heap (FBW_STORE_JOURNAL).  Each
-    // `w_list_getitem` / `w_int_new` boxes, and a minor collection there can
-    // move any live GC object.  Following the push_roots/pop_roots reload
-    // discipline, every live ref is reloaded after each boxing allocation,
-    // before its next use: walker operands (`list_obj`/`value_obj`) from the
-    // forwarded shadow via `walker_concrete_ref_object`, and the pinned fresh
-    // boxes (`src_item`/`displaced`) from their shadow-stack slot via
-    // `shadow_stack_get` (the slot index captured just before the pin).
-    {
-        let _roots = pyre_object::gc_roots::push_roots();
-        for j in 0..slice_len {
-            let tgt_index = start + j;
-            let Some(value_obj) = walker_concrete_ref_object(ctx, value_op) else {
-                unreachable!("setslice specialization: operand concrete vanished from the shadow");
-            };
-            let Some(src_item) = (unsafe { pyre_object::w_list_getitem(value_obj, j) }) else {
-                unreachable!("setslice specialization: source index {j} has no element");
-            };
-            let src_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(src_item);
-            let Some(list_obj) = walker_concrete_ref_object(ctx, list_op) else {
-                unreachable!("setslice specialization: operand concrete vanished from the shadow");
-            };
-            let Some(displaced) = (unsafe { pyre_object::w_list_getitem(list_obj, tgt_index) })
-            else {
-                unreachable!(
-                    "setslice specialization: target index {tgt_index} has no element \
-                     (bounds gate admitted it)"
-                );
-            };
-            let disp_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(displaced);
-            let key_box = pyre_object::w_int_new(tgt_index);
-            let key_box = pyre_object::gc_roots::pin_root(key_box);
-            let Some(list_obj) = walker_concrete_ref_object(ctx, list_op) else {
-                unreachable!("setslice specialization: list concrete vanished mid-apply");
-            };
-            let src_item = pyre_object::gc_roots::shadow_stack_get(src_slot);
-            let displaced = pyre_object::gc_roots::shadow_stack_get(disp_slot);
-            fbw_store_journal_push(list_obj, key_box, displaced);
-            let stored = unsafe { pyre_object::w_list_setitem(list_obj, tgt_index, src_item) };
-            debug_assert!(stored, "setslice specialization: in-bounds store failed");
-        }
-    }
-    Ok(Some(()))
+        &pyre_object::pyobject::LIST_TYPE as *const _ as i64,
+        pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::LIST_TYPE),
+    )?;
+    walker_guard_fold_class(
+        ctx,
+        op_pc,
+        key_op,
+        &pyre_object::sliceobject::SLICE_TYPE as *const _ as i64,
+    )?;
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[
+            (list_op, list_obj),
+            (key_op, key_obj),
+            (value_op, value_obj),
+        ],
+        &[],
+        dst,
+        dst_bank,
+        &SETSLICE_DESCENT,
+        None,
+    )
 }
 
 /// #62 LoadGlobal cell-cache fold — walker mirror of the retired trait

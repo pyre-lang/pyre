@@ -300,7 +300,7 @@ fn ga_call(args: &[PyObjectRef]) -> crate::PyResult {
 }
 
 /// Keyword path: `space.call_args(origin, __args__)`.
-fn ga_call_args(self_: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn ga_call_args(self_: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
     if !unsafe { is_generic_alias(self_) } {
         return Err(crate::PyError::type_error(
             "descriptor requires a 'types.GenericAlias' object",

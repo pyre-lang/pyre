@@ -395,8 +395,8 @@ fn classify_inline_install_error(error: &BackendError) {
     }
 }
 
-/// Above this many exits, a merge into an owner whose guards carry parameter
-/// arms is refused. The arms repeat every live fail argument at every guard:
+/// Above this many parameter arms, a merge into an owner whose guards carry
+/// them is refused. The arms repeat every live fail argument at every guard:
 /// the two ~850-guard modules in `pickle_terminal_raise_resume` grew by 78KB
 /// and made host Cranelift spend about 100ms more compiling paths which
 /// acquired no bridge.
@@ -546,8 +546,17 @@ fn inline_trip_threshold_for(owner_module_bytes: u32) -> u64 {
     priced.max(INLINE_TRIP_THRESHOLD)
 }
 
-fn bridge_param_dispatch_profitable(guard_count: usize) -> bool {
-    guard_count <= MAX_BRIDGE_PARAM_GUARDS
+fn bridge_param_dispatch_profitable(arm_count: usize) -> bool {
+    arm_count <= MAX_BRIDGE_PARAM_GUARDS
+}
+
+/// The parameter arms the guards of `ops` are emitted with. A trace keeps the
+/// convention it was compiled with when it is merged into another module.
+fn param_arm_count(ops: &[Op], param_dispatch: bool) -> usize {
+    if !param_dispatch {
+        return 0;
+    }
+    ops.iter().filter(|op| op.opcode.is_guard()).count()
 }
 
 fn bridge_param_dispatch_for(guard_count: usize) -> bool {
@@ -658,6 +667,18 @@ pub fn jit_compile_count() -> u64 {
 #[cfg(target_arch = "wasm32")]
 pub fn jit_compile_cache_hits() -> u64 {
     glue::jit_compile_cache_hits()
+}
+
+/// `ModuleBuildInputs::wide_arithmetic` of the host that compiles the trace.
+fn has_wide_arithmetic() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        glue::has_wide_arithmetic()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
 }
 
 #[inline]
@@ -3163,7 +3184,8 @@ pub(crate) struct PendingInline {
     remap: Option<majit_ir::DescrRef>,
     /// Set when a one-shot trip leftover is waiting on a sibling peel
     /// (`uninitialized_label`). Ordinary deferred entries stay false so a
-    /// hot sibling cannot pull them in before their own threshold.
+    /// hot sibling cannot pull them in before their own threshold, unless
+    /// they end in FINISH.
     retry_on_sibling: bool,
 }
 
@@ -3330,7 +3352,11 @@ fn register_pending_inline(
     // (`jump_to_preamble`), so the owner-size term would postpone the merge
     // while those crossings keep accumulating. Header-resuming regions still
     // price the re-emission against owner bytes (`inline_trip_threshold_for`).
-    let threshold = if region.outside_loop {
+    // A region that ends in `FINISH` re-enters nothing and pays that price too.
+    // `assemble_bridge` patches the guard's jump as soon as the bridge exists;
+    // here the bridge runs from then on as a module of its own, and only the
+    // move into the owner, which compiles the whole owner again, waits.
+    let threshold = if region.outside_loop && !codegen::ends_in_finish(&region.ops) {
         INLINE_TRIP_THRESHOLD
     } else {
         inline_trip_threshold_for(owner_module_bytes)
@@ -3918,6 +3944,8 @@ impl WasmBackend {
         // Other trips for this owner would each re-emit the whole module.
         // Fold them into this rebuild so one Cranelift compile covers them.
         // Children compiled as `not_direct` wait with a remap.
+        // Regions that end in FINISH come along too: a recursive function
+        // grows a tree of them that get hot one after another.
         // An `uninitialized_label` trip can also fire before the sibling
         // peel that publishes its JUMP target; fold those too so the
         // one-shot probe is not the only retry.
@@ -3927,13 +3955,13 @@ impl WasmBackend {
             .into_iter()
             .filter(|&addr| {
                 // SAFETY: `addr` was just read out of this owner's `pending_inlines`.
-                unsafe { pending_slot_at(addr) }
-                    .entry
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|item| {
-                        item.same_owner(&owner) && (item.remap.is_some() || item.retry_on_sibling)
-                    })
+                let slot = unsafe { pending_slot_at(addr) };
+                slot.entry.borrow().as_ref().is_some_and(|item| {
+                    item.same_owner(&owner)
+                        && (item.remap.is_some()
+                            || item.retry_on_sibling
+                            || codegen::ends_in_finish(&item.region.ops))
+                })
             })
             .collect();
         for addr in sibling_addrs {
@@ -4208,6 +4236,13 @@ impl WasmBackend {
         };
         let mut attached = 0usize;
         let mut attached_pairs = Vec::new();
+        let mut attached_targets = Vec::new();
+        let mut arms = param_arm_count(&candidate.ops, candidate.bridge_param_dispatch)
+            + candidate
+                .inlined_bridges
+                .iter()
+                .map(|region| param_arm_count(&region.ops, region.param_dispatch))
+                .sum::<usize>();
         let mut leftover = regions;
         // A compile-time `uninitialized_label` may become legal after a
         // sibling peel is attached. Retry leftovers against the growing
@@ -4245,7 +4280,20 @@ impl WasmBackend {
                     still.push((region, remap));
                     continue;
                 }
+                // `compile_bridge` has already published functions with the
+                // parameter ABI of these guards, so their arms cannot move to
+                // the shared frame-entry epilogue. A region that does not fit
+                // stays out of line; the others are still merged.
+                let region_arms = param_arm_count(&region.ops, region.param_dispatch);
+                if candidate.bridge_param_dispatch
+                    && !bridge_param_dispatch_profitable(arms + region_arms)
+                {
+                    diag_bump(43);
+                    still.push((region, remap));
+                    continue;
+                }
                 region.outside_loop = region.outside_loop
+                    || !codegen::merged_stream_has_loop_label(&candidate)
                     || codegen::source_guard_precedes_loop_label(&candidate.ops, source_fail_index)
                     || candidate.inlined_bridges.iter().any(|r| r.outside_loop);
                 if region.outside_loop {
@@ -4268,6 +4316,17 @@ impl WasmBackend {
                     }
                     diag_bump(52);
                 }
+                if region.ops.iter().any(|op| op.opcode.is_call_assembler()) {
+                    let Some(targets) = bridge_call_assembler_target(&region.ops)
+                        .filter(|_| ca_deopt_helper_slot() != 0)
+                    else {
+                        still.push((region, remap));
+                        continue;
+                    };
+                    add_call_assembler_targets(&mut candidate.ca, &targets);
+                    attached_targets.extend(targets);
+                }
+                arms += region_arms;
                 candidate.inlined_bridges.push(region.clone());
                 attached_pairs.push((region, remap));
                 attached += 1;
@@ -4333,6 +4392,10 @@ impl WasmBackend {
                 for _ in 0..attached {
                     diag_bump(32);
                 }
+                // The calls run under the owner's `GUARD_NOT_INVALIDATED` now.
+                for (_, target) in &attached_targets {
+                    mark_call_assembler_target_active(target, owner.invalidation_flag());
+                }
                 // The guard cell stays zero so the inlined region is not
                 // also dispatched. Leave the label descr's target in place:
                 // inbound JUMPs still enter the old module.
@@ -4389,15 +4452,6 @@ impl WasmBackend {
             .map(|region| codegen::guard_exit_count(&region.inputargs, &region.ops))
             .collect();
         let merged_guard_count = own_guard_count + region_guard_counts.iter().sum::<usize>();
-        if inputs.bridge_param_dispatch && !bridge_param_dispatch_profitable(merged_guard_count) {
-            // compile_bridge has already published functions with the owner
-            // guards' parameter ABI, so those arms cannot move to the shared
-            // frame-entry epilogue. Retain the existing owner and out-of-line
-            // bridge instead of growing past the bound.
-            return Err(BackendError::Unsupported(
-                "wasm backend: merged owner exceeds parameter-bridge guard limit".into(),
-            ));
-        }
         inputs.fail_index_base = 0;
         // Every guard the rebuilt module can fail through names the cell its
         // descr already owns. `reemit_guard_cells` takes that cell from
@@ -5018,6 +5072,54 @@ fn ca_max_frame_bytes(targets: &[(usize, CallAssemblerTarget)]) -> u32 {
         .expect("admitted CALL_ASSEMBLER targets must be non-empty")
 }
 
+/// The CALL_ASSEMBLER half of a module's [`codegen::CaParams`]. `None` is a
+/// trace that calls no other one.
+fn call_assembler_params(targets: Option<&[(usize, CallAssemblerTarget)]>) -> codegen::CaParams {
+    let Some(targets) = targets else {
+        return codegen::CaParams {
+            ca_reload_fn_ptr: body_reload_fn_ptr(),
+            jf_top_addr: jf_top_addr(),
+            compute_home_gcmap: true,
+            ..codegen::CaParams::default()
+        };
+    };
+    codegen::CaParams {
+        emit_ca: true,
+        targets: ca_codegen_targets(targets),
+        deopt_helper_slot: ca_deopt_helper_slot(),
+        ca_push_fn_ptr: wasm_jit_ca_push_frame as *const () as usize as i64,
+        ca_pop_fn_ptr: wasm_jit_ca_pop_frame as *const () as usize as i64,
+        ca_reload_fn_ptr: wasm_jit_ca_reload_frame as *const () as usize as i64,
+        ca_reload_caller_fn_ptr: wasm_jit_ca_reload_caller_frame as *const () as usize as i64,
+        // One shared inline path must fit every per-op callee frame in the trace.
+        inline: ca_inline_params(ca_max_frame_bytes(targets)),
+        jf_top_addr: jf_top_addr(),
+        compute_home_gcmap: true,
+        ..codegen::CaParams::default()
+    }
+}
+
+/// Let a module also call `targets`: a region merged into it brings its own
+/// CALL_ASSEMBLER callees, and the owner may have been compiled with none.
+fn add_call_assembler_targets(
+    ca: &mut codegen::CaParams,
+    targets: &[(usize, CallAssemblerTarget)],
+) {
+    let added = call_assembler_params(Some(targets));
+    ca.inline = if ca.emit_ca {
+        ca.inline.take().and(added.inline)
+    } else {
+        added.inline
+    };
+    ca.emit_ca = true;
+    ca.targets.extend(added.targets);
+    ca.deopt_helper_slot = added.deopt_helper_slot;
+    ca.ca_push_fn_ptr = added.ca_push_fn_ptr;
+    ca.ca_pop_fn_ptr = added.ca_pop_fn_ptr;
+    ca.ca_reload_fn_ptr = added.ca_reload_fn_ptr;
+    ca.ca_reload_caller_fn_ptr = added.ca_reload_caller_fn_ptr;
+}
+
 fn mark_call_assembler_target_active(
     target: &CallAssemblerTarget,
     caller_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -5613,6 +5715,7 @@ impl majit_backend::Backend for WasmBackend {
             bridge_entry_arity: None,
             bridge_param_dispatch,
             trace_entry_census,
+            wide_arithmetic: has_wide_arithmetic(),
             inline_trip: None,
             // A real loop's JUMP is a local back-edge `br`; an entry bridge
             // tail-calls its target loop and is deliberately not re-emittable.
@@ -5624,28 +5727,7 @@ impl majit_backend::Backend for WasmBackend {
                 inputargs, ops, None, None,
             )),
             frame,
-            ca: ca_targets.as_ref().map_or_else(
-                || codegen::CaParams {
-                    ca_reload_fn_ptr: body_reload_fn_ptr(),
-                    jf_top_addr: jf_top_addr(),
-                    compute_home_gcmap: true,
-                    ..codegen::CaParams::default()
-                },
-                |targets| codegen::CaParams {
-                    emit_ca: true,
-                    targets: ca_codegen_targets(targets),
-                    deopt_helper_slot: ca_deopt_helper_slot(),
-                    ca_push_fn_ptr: wasm_jit_ca_push_frame as *const () as usize as i64,
-                    ca_pop_fn_ptr: wasm_jit_ca_pop_frame as *const () as usize as i64,
-                    ca_reload_fn_ptr: wasm_jit_ca_reload_frame as *const () as usize as i64,
-                    ca_reload_caller_fn_ptr: wasm_jit_ca_reload_caller_frame as *const () as usize
-                        as i64,
-                    inline: ca_inline_params(ca_max_frame_bytes(targets)),
-                    jf_top_addr: jf_top_addr(),
-                    compute_home_gcmap: true,
-                    ..codegen::CaParams::default()
-                },
-            ),
+            ca: call_assembler_params(ca_targets.as_deref()),
             arena,
         };
         // `assembler.py` `_check_frame_depth`: a loop can run on a JITFRAME
@@ -6216,6 +6298,7 @@ impl majit_backend::Backend for WasmBackend {
         // Non-peeled loops (entry == LABEL) re-enter correctly and keep
         // chaining.
         let bridge_is_loop_closing = has_cross_loop_terminal_jump(ops);
+        let bridge_finishes = codegen::ends_in_finish(ops);
         if bridge_is_loop_closing {
             diag_bump(6); // loop-closing shape
         }
@@ -6461,7 +6544,7 @@ impl majit_backend::Backend for WasmBackend {
                 // Without the callback the probe would `call_indirect` slot
                 // 0, so this stays a permanent out-of-line decline.
                 if inline_trip_helper_slot() != 0
-                    && bridge_is_loop_closing
+                    && (bridge_is_loop_closing || bridge_finishes)
                     && let Some(owner) = original_token
                         .compiled_loop_token()
                         .and_then(|clt| clt.upgrade_loop_token())
@@ -6490,10 +6573,11 @@ impl majit_backend::Backend for WasmBackend {
                             })
                     });
                     if parent_pending && let Some(meta) = source_meta.clone() {
-                        defer_inline = Some((owner, 0, !resumes_at_loop_header, Some(meta)));
+                        let outside_loop = bridge_is_loop_closing && !resumes_at_loop_header;
+                        defer_inline = Some((owner, 0, outside_loop, Some(meta)));
                     }
                 }
-            } else if !bridge_is_loop_closing {
+            } else if !bridge_is_loop_closing && !bridge_finishes {
                 diag_bump(34);
                 decline("not_loop_closing");
             } else if let Some(candidate) = original_token
@@ -6508,6 +6592,7 @@ impl majit_backend::Backend for WasmBackend {
                 // outside the loop, and a body past the loop's `end` that only
                 // the entry dispatch re-enters — so the header question below
                 // is not asked of it.
+                let owner_has_loop = codegen::merged_stream_has_loop_label(&candidate);
                 let source_in_preamble = merged_source_fail_index.is_some_and(|idx| {
                     codegen::source_guard_precedes_loop_label(&candidate.ops, idx)
                 });
@@ -6518,7 +6603,7 @@ impl majit_backend::Backend for WasmBackend {
                 {
                     diag_bump(36);
                     decline("already_owned");
-                } else if !codegen::merged_stream_has_loop_label(&candidate) {
+                } else if !owner_has_loop && !bridge_finishes && region_external.is_none() {
                     diag_bump(39);
                     decline("no_loop_label");
                 } else if inline_trip_helper_slot() == 0 {
@@ -6539,8 +6624,11 @@ impl majit_backend::Backend for WasmBackend {
                     // loop-body guard can branch out to that placement, so this
                     // costs the later region its `br` to the header and not the
                     // merge.
+                    // A region that ends in `FINISH` goes back to nothing, so
+                    // either placement does, except in an owner with no loop.
                     let outside_loop = source_in_preamble
-                        || !resumes_at_loop_header
+                        || !owner_has_loop
+                        || (bridge_is_loop_closing && !resumes_at_loop_header)
                         || candidate.inlined_bridges.iter().any(|r| r.outside_loop);
                     // The `is_none` arm above already declined, so this holds.
                     let Some(merged_fail_index) = merged_source_fail_index else {
@@ -6574,6 +6662,7 @@ impl majit_backend::Backend for WasmBackend {
                         diag_bump(48);
                         decline("uninitialized_label");
                     } else if !has_invalidation_guard
+                        || bridge_finishes
                         || outside_loop
                         || region_external.is_some()
                         || compiled_wasm_loop(&owner).is_some_and(|loop_| {
@@ -6666,36 +6755,11 @@ impl majit_backend::Backend for WasmBackend {
         // fresh-entry publish, so this map must cover the source trace's
         // already-initialized homes (the root loop, or the parent
         // chained bridge when this is a nested sub-bridge).
-        let ca_params = if let Some(targets) = ca_targets.as_ref().filter(|_| allow_ca) {
-            codegen::CaParams {
-                emit_ca: true,
-                targets: ca_codegen_targets(targets),
-                deopt_helper_slot: ca_deopt_helper_slot(),
-                ca_push_fn_ptr: wasm_jit_ca_push_frame as *const () as usize as i64,
-                ca_pop_fn_ptr: wasm_jit_ca_pop_frame as *const () as usize as i64,
-                ca_reload_fn_ptr: wasm_jit_ca_reload_frame as *const () as usize as i64,
-                ca_reload_caller_fn_ptr: wasm_jit_ca_reload_caller_frame as *const () as usize
-                    as i64,
-                // See compile_loop: one shared inline path must fit every
-                // per-op callee frame in this trace.
-                inline: ca_inline_params(ca_max_frame_bytes(targets)),
-                jf_top_addr: jf_top_addr(),
-                compute_home_gcmap: true,
-                home_gcmap_has_prior: true,
-                home_gcmap_min_ordinary: source_used_homes.0,
-                home_gcmap_min_labels: source_used_homes.1,
-                ..codegen::CaParams::default()
-            }
-        } else {
-            codegen::CaParams {
-                ca_reload_fn_ptr: body_reload_fn_ptr(),
-                jf_top_addr: jf_top_addr(),
-                compute_home_gcmap: true,
-                home_gcmap_has_prior: true,
-                home_gcmap_min_ordinary: source_used_homes.0,
-                home_gcmap_min_labels: source_used_homes.1,
-                ..codegen::CaParams::default()
-            }
+        let ca_params = codegen::CaParams {
+            home_gcmap_has_prior: true,
+            home_gcmap_min_ordinary: source_used_homes.0,
+            home_gcmap_min_labels: source_used_homes.1,
+            ..call_assembler_params(ca_targets.as_deref().filter(|_| allow_ca))
         };
 
         // Built before the probe so a rejected module drops the slot with
@@ -6759,6 +6823,7 @@ impl majit_backend::Backend for WasmBackend {
             bridge_entry_arity,
             bridge_param_dispatch,
             trace_entry_census,
+            wide_arithmetic: has_wide_arithmetic(),
             inline_trip,
             external_jump_slot,
             external_jump_key,
@@ -8211,6 +8276,22 @@ mod tests {
         assert!(!bridge_param_dispatch_for(
             MAX_PARAM_DISPATCH_BIRTH_GUARDS + 1
         ));
+
+        // A merge is bounded by the arms it emits: neither the exits of a trace
+        // that enters its bridges through the frame nor a FINISH has one.
+        let arena = CompileArena::new();
+        let one = majit_ir::operand::Operand::const_from_value_in(Value::Int(1), &arena);
+        let ops: Vec<Op> = [
+            majit_ir::OpCode::GuardTrue,
+            majit_ir::OpCode::IntAdd,
+            majit_ir::OpCode::GuardFalse,
+            majit_ir::OpCode::Finish,
+        ]
+        .into_iter()
+        .map(|opcode| Op::new(opcode, &[one.clone()]))
+        .collect();
+        assert_eq!(param_arm_count(&ops, true), 2);
+        assert_eq!(param_arm_count(&ops, false), 0);
     }
 
     #[test]
@@ -9126,6 +9207,7 @@ mod tests {
             bridge_entry_arity: None,
             bridge_param_dispatch: false,
             trace_entry_census: None,
+            wide_arithmetic: false,
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,

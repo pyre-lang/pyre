@@ -1253,6 +1253,21 @@ impl VecScheduleState {
         }
         possible.iter().find(|(_, v)| **v).map(|(k, _)| *k)
     }
+
+    /// `resoperation.py` `AbstractValue.is_vector` / `VectorOp.is_vector`
+    /// for an `OpRef` (and optional bound `Operand`).
+    fn is_vector_box(&self, r: OpRef, opnd: Option<&Operand>, ops: &[OpRc]) -> bool {
+        if let Some(o) = opnd
+            && o.is_vector()
+        {
+            return true;
+        }
+        self.oplist
+            .iter()
+            .chain(self.invariant_oplist.iter())
+            .chain(ops.iter())
+            .any(|op| op.pos().get() == r && op.is_vector())
+    }
 }
 
 /// Combined failure mode for `optimize_vector` / `run_optimization`,
@@ -1362,15 +1377,25 @@ pub fn prepare_fail_arguments(
             fail_args.iter().cloned().collect();
         for slot in new_fail_args.iter_mut() {
             let arg = slot.to_opref();
-            // schedule.py: look up if arg is in a vector box
-            let (_pos, newarg) = state.getvector_of_box(arg).unwrap_or((0, arg));
-            if newarg != arg {
-                // schedule.py: vector box → unpack at position 0
+            let (newarg, mapped) = match state.getvector_of_box(arg) {
+                Some((_pos, vec_ref)) => (vec_ref, true),
+                None => (arg, false),
+            };
+            let is_vec = if mapped {
+                let bound = state.bound_arg_boxref(newarg, arena);
+                state.is_vector_box(newarg, Some(&bound), ops)
+            } else {
+                state.is_vector_box(arg, Some(slot), ops)
+            };
+            if is_vec {
+                // `schedule.py` `prepare_fail_arguments`: unpack any vector failarg
+                // (including an already-vector box with no `box_to_vbox` entry,
+                // e.g. after accumulation seed renaming).
                 let unpacked = unpack_from_vector(state, newarg, 0, 1, arena);
                 *slot = state.bound_arg_boxref(unpacked, arena);
+            } else if mapped {
+                *slot = state.bound_arg_boxref(newarg, arena);
             }
-            // else newarg == arg: keep the original bound Operand
-            // (schedule.py newarg = arg; args[i] = newarg).
         }
         vecop.setfailargs(new_fail_args);
     }
@@ -1821,7 +1846,18 @@ pub fn turn_into_vector(
     let first_op = &ops[pack.members[0]];
 
     // schedule.py: costmodel.record_pack_savings
-    state.costmodel.record_pack_savings(pack, count);
+    let signext_sizes = if first_op.opcode == OpCode::IntSignext {
+        let (from_bs, to_bs, _) =
+            typecast_bytesizes(first_op, state.vector_ext.vec_size() as i32, |r| {
+                state.forwarded_vecinfo_for_ref(r, ops)
+            });
+        Some((from_bs, to_bs))
+    } else {
+        None
+    };
+    state
+        .costmodel
+        .record_pack_savings(pack, count, signext_sizes);
 
     let vec_opcode = first_op
         .opcode
@@ -2214,10 +2250,11 @@ impl VecScheduleRunner<'_> {
         prepare_worklist(&self.graph, &mut self.worklist);
         self.state
             .accumulate_prepare(&self.packset, &self.graph_ops, arena)?;
-        for arg in loop_.label.getarglist().iter() {
-            let r = arg.to_opref();
+        for &r in &loop_.inputargs {
             self.state.inputargs.insert(r, ());
-            self.seen.insert(r);
+        }
+        for arg in loop_.label.getarglist().iter() {
+            self.seen.insert(arg.to_opref());
         }
         Ok(())
     }
@@ -3619,5 +3656,139 @@ mod tests {
             .find(|op| op.opcode == OpCode::VecLoadI)
             .unwrap();
         assert_eq!(load_unsupported.arg(2).const_int(), Some(1));
+    }
+
+    #[test]
+    fn test_prepare_fail_arguments_unpacks_already_vector_failarg() {
+        let arena = CompileArena::new();
+        let i0 = InputArg::from_type_rc(Type::Int, 0);
+        let i0_opnd = Operand::from_bound_inputarg(&i0);
+
+        let mut state = VecScheduleState::new(100);
+        let vec_add = state.create_vec_op(
+            OpCode::VecIntAdd,
+            &[i0_opnd.to_opref(), i0_opnd.to_opref()],
+            'i',
+            8,
+            true,
+            2,
+            &arena,
+        );
+        let vec_ref = vec_add.pos().get();
+        let vec_rc = OpRc::new_in(&arena, vec_add);
+        arena.adopt_op(&vec_rc);
+        state.oplist.push(vec_rc.clone());
+        let vec_opnd = Operand::from_bound_op(&vec_rc);
+
+        let guard_rc = OpRc::new_in(&arena, Op::new(OpCode::GuardTrue, &[i0_opnd]));
+        guard_rc.pos().set(OpRef::void_op(1));
+        guard_rc.setfailargs([vec_opnd].into_iter().collect());
+        let ops = vec![guard_rc];
+        let pack = Pack {
+            scalar_opcode: OpCode::GuardTrue,
+            vector_opcode: OpCode::VecGuardTrue,
+            members: vec![0],
+            is_accumulating: false,
+            position: -1,
+            operator: None,
+        };
+        let mut vecop = Op::new(OpCode::VecGuardTrue, &[i0_opnd]);
+        assert!(state.getvector_of_box(vec_ref).is_none());
+
+        prepare_fail_arguments(&mut state, &pack, &ops, &mut vecop, &arena);
+
+        assert!(
+            state.oplist.iter().any(|op| op.opcode == OpCode::VecUnpackI
+                && op.arg(0).to_opref() == vec_ref
+                && op.arg(1).const_int() == Some(0)
+                && op.arg(2).const_int() == Some(1)),
+            "already-vector guard failarg with no box_to_vbox entry must be unpacked"
+        );
+        let failargs = vecop.guard_fail_args().expect("vecop failargs");
+        assert_eq!(failargs.len(), 1);
+        assert_ne!(
+            failargs[0].to_opref(),
+            vec_ref,
+            "guard failarg must reference the unpacked scalar, not the vector box"
+        );
+    }
+
+    #[test]
+    fn test_vec_schedule_state_inputargs_uses_original_loop_inputargs() {
+        let arena = CompileArena::new();
+        let orig0 = InputArg::from_type_rc(Type::Int, 0);
+        let orig1 = InputArg::from_type_rc(Type::Int, 1);
+        let renamed0 = InputArg::from_type_rc(Type::Int, 10);
+        let renamed1 = InputArg::from_type_rc(Type::Int, 11);
+
+        let orig_label = Op::new(
+            OpCode::Label,
+            &[
+                Operand::from_bound_inputarg(&orig0),
+                Operand::from_bound_inputarg(&orig1),
+            ],
+        );
+        orig_label.pos().set(OpRef::void_op(0));
+        let jump = Op::new(
+            OpCode::Jump,
+            &[
+                Operand::from_bound_inputarg(&renamed0),
+                Operand::from_bound_inputarg(&renamed1),
+            ],
+        );
+        jump.pos().set(OpRef::void_op(1));
+
+        let mut vloop = VectorLoop::new_rc(orig_label, vec![], jump);
+        // Simulate alignment unrolling replacing `label` while keeping `inputargs`.
+        vloop.label = Op::new(
+            OpCode::Label,
+            &[
+                Operand::from_bound_inputarg(&renamed0),
+                Operand::from_bound_inputarg(&renamed1),
+            ],
+        );
+        vloop.label.pos().set(OpRef::void_op(2));
+
+        let graph = DependencyGraph::build_for_loop(&vloop, &|b| b.const_int());
+        let mut state = VecScheduleState::new(100);
+        let mut runner = VecScheduleRunner {
+            state: &mut state,
+            graph,
+            packset: super::super::vector::PackSet::new(),
+            graph_ops: vec![],
+            worklist: vec![],
+            seen: IndexSet::new(),
+            delayed: vec![],
+        };
+        runner.prepare(&vloop, &arena).unwrap();
+
+        assert!(
+            runner
+                .state
+                .inputargs
+                .contains_key(&OpRef::input_arg_int(0))
+        );
+        assert!(
+            runner
+                .state
+                .inputargs
+                .contains_key(&OpRef::input_arg_int(1))
+        );
+        assert!(
+            !runner
+                .state
+                .inputargs
+                .contains_key(&OpRef::input_arg_int(10))
+        );
+        assert!(
+            !runner
+                .state
+                .inputargs
+                .contains_key(&OpRef::input_arg_int(11))
+        );
+        assert!(runner.seen.contains(&OpRef::input_arg_int(10)));
+        assert!(runner.seen.contains(&OpRef::input_arg_int(11)));
+        assert!(!runner.seen.contains(&OpRef::input_arg_int(0)));
+        assert!(!runner.seen.contains(&OpRef::input_arg_int(1)));
     }
 }

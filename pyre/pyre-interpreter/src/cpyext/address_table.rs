@@ -316,3 +316,11 @@ mod tests {
         assert_ne!(hash_of(0x1_0000), hash_of(0x1_0010));
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext__address_table.rs"
+    ));
+}

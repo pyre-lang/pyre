@@ -1374,6 +1374,23 @@ impl StructFieldRegistry {
         Self::owner_set_contains(&self.raw_word_owners, root)
     }
 
+    /// `descr.py` `get_type_flag` is FLAG_POINTER only when
+    /// `TYPE.TO._gckind == 'gc'`. A `*mut T` / `*const T` whose `T` is
+    /// declared raw storage answers as the erased raw word `*const u8`
+    /// (`rffi.py` `VOIDP`). Every other spelling is returned unchanged,
+    /// a `&T` field included: the front keeps that on the Ref bank. A
+    /// `&*mut T` field holds the `*mut T` word and answers like it.
+    pub(crate) fn erase_raw_struct_pointer<'t>(&self, type_str: &'t str) -> &'t str {
+        let spelling = crate::front::typestr::borrowed_pointer_word(type_str);
+        let pointee = spelling
+            .strip_prefix("*mut ")
+            .or_else(|| spelling.strip_prefix("*const "));
+        match pointee {
+            Some(pointee) if self.is_raw_word_struct_owner(pointee.trim()) => "*const u8",
+            _ => type_str,
+        }
+    }
+
     /// `rlist.py` `ListRepr.items`: `_items` is an object-ref `GcArray`.
     pub(crate) fn is_list_items_gcarray_owner(&self, root: &str) -> bool {
         self.intern_field_rows(root)

@@ -27,8 +27,6 @@ use rustpython_wtf8::{CodePoint, Wtf8, Wtf8Buf};
 
 use pyre_interpreter::PyError;
 
-type PyResult = Result<PyObjectRef, PyError>;
-
 /// `interp_ucd.py UCD._unicodedb` — the view is a field of the UCD
 /// instance, not a constructor the translator would residualize.
 /// `legacy` is `W_UCD.legacy`; module callables pass `false` (latest tables).
@@ -72,129 +70,96 @@ fn extract_char(func: &str, argno: Option<u32>, obj: PyObjectRef) -> Result<Code
     )))
 }
 
-/// Single required character argument (`category`, `bidirectional`, …).
-fn one_char(func: &str, args: &[PyObjectRef]) -> Result<CodePoint, PyError> {
-    if args.len() != 1 {
-        return Err(PyError::type_error(format!(
-            "unicodedata.{func}() takes exactly one argument ({} given)",
-            args.len()
-        )));
-    }
-    extract_char(func, None, args[0])
-}
-
-/// Character argument plus an optional default (`digit`, `decimal`, `numeric`,
-/// `name`).
-fn char_and_default(
-    func: &str,
-    args: &[PyObjectRef],
-) -> Result<(CodePoint, Option<PyObjectRef>), PyError> {
-    // Module-level Signature path has already bound and filled omitted
-    // slots with PY_NULL. Wrap is positional.
-    let given = args.iter().filter(|a| !a.is_null()).count();
-    if given == 0 {
-        return Err(PyError::type_error(format!(
-            "{func} expected at least 1 argument, got 0"
-        )));
-    }
-    if given > 2 {
-        return Err(PyError::type_error(format!(
-            "{func} expected at most 2 arguments, got {given}"
-        )));
-    }
-    let cp = extract_char(func, Some(1), args[0])?;
-    Ok((cp, args.get(1).copied().filter(|value| !value.is_null())))
-}
-
 // Version-sensitive queries take a `Ucd` built from `W_UCD.legacy`
 // (`interp_ucd.py` `self._unicodedb`).
 
-fn category_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    Ok(w_str_new_managed(db.category(one_char("category", args)?)))
-}
-pub(super) fn category(args: &[PyObjectRef]) -> PyResult {
-    category_impl(ucd(false), args)
-}
-
-fn bidirectional_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
+fn category_impl(db: &ucd_core::Ucd, chr: PyObjectRef) -> Result<PyObjectRef, PyError> {
     Ok(w_str_new_managed(
-        db.bidirectional(one_char("bidirectional", args)?),
+        db.category(extract_char("category", None, chr)?),
     ))
 }
-pub(super) fn bidirectional(args: &[PyObjectRef]) -> PyResult {
-    bidirectional_impl(ucd(false), args)
+
+fn bidirectional_impl(db: &ucd_core::Ucd, chr: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    Ok(w_str_new_managed(db.bidirectional(extract_char(
+        "bidirectional",
+        None,
+        chr,
+    )?)))
 }
 
-fn east_asian_width_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    Ok(w_str_new_managed(
-        db.east_asian_width(one_char("east_asian_width", args)?),
+fn east_asian_width_impl(db: &ucd_core::Ucd, chr: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    Ok(w_str_new_managed(db.east_asian_width(extract_char(
+        "east_asian_width",
+        None,
+        chr,
+    )?)))
+}
+
+fn combining_impl(db: &ucd_core::Ucd, chr: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    Ok(w_int_new(
+        db.combining(extract_char("combining", None, chr)?) as i64,
     ))
 }
-pub(super) fn east_asian_width(args: &[PyObjectRef]) -> PyResult {
-    east_asian_width_impl(ucd(false), args)
-}
 
-fn combining_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    Ok(w_int_new(db.combining(one_char("combining", args)?) as i64))
-}
-pub(super) fn combining(args: &[PyObjectRef]) -> PyResult {
-    combining_impl(ucd(false), args)
-}
-
-fn mirrored_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    Ok(w_int_new(db.mirrored(one_char("mirrored", args)?) as i64))
-}
-pub(super) fn mirrored(args: &[PyObjectRef]) -> PyResult {
-    mirrored_impl(ucd(false), args)
-}
-
-fn decomposition_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    Ok(w_str_new_managed(
-        &db.decomposition(one_char("decomposition", args)?),
+fn mirrored_impl(db: &ucd_core::Ucd, chr: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    Ok(w_int_new(
+        db.mirrored(extract_char("mirrored", None, chr)?) as i64
     ))
 }
-pub(super) fn decomposition(args: &[PyObjectRef]) -> PyResult {
-    decomposition_impl(ucd(false), args)
+
+fn decomposition_impl(db: &ucd_core::Ucd, chr: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    Ok(w_str_new_managed(&db.decomposition(extract_char(
+        "decomposition",
+        None,
+        chr,
+    )?)))
 }
 
-fn digit_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    let (cp, default) = char_and_default("digit", args)?;
+fn digit_impl(
+    db: &ucd_core::Ucd,
+    chr: PyObjectRef,
+    default: Option<PyObjectRef>,
+) -> Result<PyObjectRef, PyError> {
+    let cp = extract_char("digit", Some(1), chr)?;
     match db.digit(cp) {
         Some(v) => Ok(w_int_new(v as i64)),
         None => default.ok_or_else(|| PyError::value_error("not a digit")),
     }
 }
-pub(super) fn digit(args: &[PyObjectRef]) -> PyResult {
-    digit_impl(ucd(false), args)
-}
 
-fn decimal_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    let (cp, default) = char_and_default("decimal", args)?;
+fn decimal_impl(
+    db: &ucd_core::Ucd,
+    chr: PyObjectRef,
+    default: Option<PyObjectRef>,
+) -> Result<PyObjectRef, PyError> {
+    let cp = extract_char("decimal", Some(1), chr)?;
     match db.decimal(cp) {
         Some(v) => Ok(w_int_new(v as i64)),
         None => default.ok_or_else(|| PyError::value_error("not a decimal")),
     }
 }
-pub(super) fn decimal(args: &[PyObjectRef]) -> PyResult {
-    decimal_impl(ucd(false), args)
-}
 
-fn numeric_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    let (cp, default) = char_and_default("numeric", args)?;
+fn numeric_impl(
+    db: &ucd_core::Ucd,
+    chr: PyObjectRef,
+    default: Option<PyObjectRef>,
+) -> Result<PyObjectRef, PyError> {
+    let cp = extract_char("numeric", Some(1), chr)?;
     match db.numeric(cp) {
         Some(v) => Ok(w_float_new(v)),
         None => default.ok_or_else(|| PyError::value_error("not a numeric character")),
     }
 }
-pub(super) fn numeric(args: &[PyObjectRef]) -> PyResult {
-    numeric_impl(ucd(false), args)
-}
 
 /// Short general-category name of an unassigned code point.
 const UNASSIGNED_CATEGORY: &str = "Cn";
 
-fn name_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    let (cp, default) = char_and_default("name", args)?;
+fn name_impl(
+    db: &ucd_core::Ucd,
+    chr: PyObjectRef,
+    default: Option<PyObjectRef>,
+) -> Result<PyObjectRef, PyError> {
+    let cp = extract_char("name", Some(1), chr)?;
     // A view has no name for a code point its own release leaves unassigned,
     // so the version's general category gates the name table: `ucd_3_2_0.name`
     // rejects characters assigned after Unicode 3.2.0.
@@ -205,30 +170,20 @@ fn name_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
     }
     default.ok_or_else(|| PyError::value_error("no such name"))
 }
-pub(super) fn name(args: &[PyObjectRef]) -> PyResult {
-    name_impl(ucd(false), args)
-}
 
 // Version-independent queries: `normalize` / `is_normalized` do not depend
 // on the database version, so the 3.2.0 instance binds the same callables.
 // `lookup` is versioned: aliases and named sequences exist only on the
 // modern UCD.
 
-fn lookup_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    if args.len() != 1 {
-        return Err(PyError::type_error(format!(
-            "lookup expected 1 argument, got {}",
-            args.len()
-        )));
-    }
-    let obj = args[0];
-    if !unsafe { is_str(obj) } {
-        let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(obj);
+fn lookup_impl(db: &ucd_core::Ucd, name: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    if !unsafe { is_str(name) } {
+        let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(name);
         return Err(PyError::type_error(format!(
             "lookup() argument must be str, not {ty}"
         )));
     }
-    let name = unsafe { w_str_get_wtf8(obj) };
+    let name = unsafe { w_str_get_wtf8(name) };
     if let Ok(name) = name.as_str()
         && let Some(found) = db.lookup(name)
     {
@@ -248,19 +203,8 @@ fn lookup_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
     Err(PyError::key_error(msg))
 }
 
-pub(super) fn lookup(args: &[PyObjectRef]) -> PyResult {
-    lookup_impl(ucd(false), args)
-}
-
-/// Parse the normalization-form argument (`NFC`/`NFKC`/`NFD`/`NFKD`).
-fn normalize_form(func: &str, obj: PyObjectRef) -> Result<NormalizeForm, PyError> {
-    if !unsafe { is_str(obj) } {
-        let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(obj);
-        return Err(PyError::type_error(format!(
-            "{func}() argument 1 must be str, not {ty}"
-        )));
-    }
-    let s = unsafe { w_str_get_wtf8(obj) };
+/// Parse the normalization form (`NFC`/`NFKC`/`NFD`/`NFKD`).
+fn normalize_form(s: &Wtf8) -> Result<NormalizeForm, PyError> {
     // `interp_ucd.py UCD.normalize` selects the four forms with an explicit
     // source-order string branch.  Keep that graph shape instead of routing
     // through Rust's generic `FromStr::from_str` + `Result::map_err`, which
@@ -279,105 +223,48 @@ fn normalize_form(func: &str, obj: PyObjectRef) -> Result<NormalizeForm, PyError
     }
 }
 
-/// Borrow the string argument to be normalized (`unistr`).
-fn normalize_text(func: &str, obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
+/// Borrow argument `argnum` of `normalize` / `is_normalized`, a string.
+fn normalize_text(func: &str, argnum: usize, obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
     if !unsafe { is_str(obj) } {
         let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(obj);
         return Err(PyError::type_error(format!(
-            "{func}() argument 2 must be str, not {ty}"
+            "{func}() argument {argnum} must be str, not {ty}"
         )));
     }
     Ok(unsafe { w_str_get_wtf8(obj) })
 }
 
-pub(super) fn normalize(args: &[PyObjectRef]) -> PyResult {
-    normalize_impl(ucd(false), args)
-}
-
-fn normalize_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    if args.len() != 2 {
-        return Err(PyError::type_error(format!(
-            "normalize expected 2 arguments, got {}",
-            args.len()
-        )));
-    }
-    let form = normalize_form("normalize", args[0])?;
-    let text = normalize_text("normalize", args[1])?;
+fn normalize_impl(
+    db: &ucd_core::Ucd,
+    form: PyObjectRef,
+    unistr: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    // The form is looked up only after both arguments are known to be strings.
+    let form = normalize_text("normalize", 1, form)?;
+    let text = normalize_text("normalize", 2, unistr)?;
+    let form = normalize_form(form)?;
     // interp_ucd.py returns `space.newutf8(content, strlen)` for
     // ASCII.  PyPy's W_UnicodeObject.is_w treats wrappers sharing that UTF-8
     // buffer as identical; returning the exact base str preserves that O(1)
     // identity without copying Pyre's owned Wtf8Buf.  A subclass must still
     // be converted to a base str, just like `space.newutf8`.
     if text.as_bytes().is_ascii()
-        && unsafe { pyre_object::is_exact_type(args[1], &pyre_object::STR_TYPE) }
+        && unsafe { pyre_object::is_exact_type(unistr, &pyre_object::STR_TYPE) }
     {
-        return Ok(args[1]);
+        return Ok(unistr);
     }
     Ok(w_str_from_wtf8_managed(db.normalize(form, text)))
 }
 
-pub(super) fn is_normalized(args: &[PyObjectRef]) -> PyResult {
-    is_normalized_impl(ucd(false), args)
-}
-
-fn is_normalized_impl(db: &ucd_core::Ucd, args: &[PyObjectRef]) -> PyResult {
-    if args.len() != 2 {
-        return Err(PyError::type_error(format!(
-            "is_normalized expected 2 arguments, got {}",
-            args.len()
-        )));
-    }
-    let form = normalize_form("is_normalized", args[0])?;
-    let text = normalize_text("is_normalized", args[1])?;
+fn is_normalized_impl(
+    db: &ucd_core::Ucd,
+    form: PyObjectRef,
+    unistr: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    let form = normalize_text("is_normalized", 1, form)?;
+    let text = normalize_text("is_normalized", 2, unistr)?;
+    let form = normalize_form(form)?;
     Ok(w_bool_from(db.is_normalized(form, text)))
-}
-
-/// `unicodedata.isxidstart` — `XID_Start`. A lone surrogate is not a `char`,
-/// so the predicate is false (`CodePoint::to_char`).
-pub(super) fn isxidstart(args: &[PyObjectRef]) -> PyResult {
-    Ok(w_bool_from(
-        one_char("isxidstart", args)?
-            .to_char()
-            .map(ucd_core::identifier::is_xid_start)
-            .unwrap_or(false),
-    ))
-}
-
-/// `unicodedata.isxidcontinue` — `XID_Continue`. Same lone-surrogate rule as
-/// [`isxidstart`].
-pub(super) fn isxidcontinue(args: &[PyObjectRef]) -> PyResult {
-    Ok(w_bool_from(
-        one_char("isxidcontinue", args)?
-            .to_char()
-            .map(ucd_core::identifier::is_xid_continue)
-            .unwrap_or(false),
-    ))
-}
-
-/// `unicodedata.block` — the block the character is assigned to
-/// (`unicodedata_block_impl`).
-pub(super) fn block(args: &[PyObjectRef]) -> PyResult {
-    Ok(w_str_new_managed(ucd_core::data::block(one_char(
-        "block", args,
-    )?)))
-}
-
-pub(super) fn grapheme_cluster_break(args: &[PyObjectRef]) -> PyResult {
-    Ok(w_str_new_managed(
-        ucd_core::grapheme::grapheme_cluster_break(one_char("grapheme_cluster_break", args)?),
-    ))
-}
-
-pub(super) fn indic_conjunct_break(args: &[PyObjectRef]) -> PyResult {
-    Ok(w_str_new_managed(ucd_core::grapheme::indic_conjunct_break(
-        one_char("indic_conjunct_break", args)?,
-    )))
-}
-
-pub(super) fn extended_pictographic(args: &[PyObjectRef]) -> PyResult {
-    Ok(w_bool_from(ucd_core::grapheme::extended_pictographic(
-        one_char("extended_pictographic", args)?,
-    )))
 }
 
 /// Cursor for [`W_GraphemeBreakIterator`] (`GraphemePosition` in
@@ -524,71 +411,217 @@ fn ssize_index(obj: PyObjectRef, default: i64) -> Result<i64, PyError> {
     pyre_object::with_roots!(w_index => pyre_interpreter::baseobjspace::int_w(w_index))
 }
 
-/// `unicodedata.iter_graphemes(unistr, start=0, end=sys.maxsize, /)`.
-pub(super) fn iter_graphemes(args: &[PyObjectRef]) -> PyResult {
-    let given = args.iter().filter(|a| !a.is_null()).count();
-    if given == 0 {
-        return Err(PyError::type_error(
-            "iter_graphemes expected at least 1 argument, got 0",
-        ));
+/// Module-level callables. Nested so `#[pyre_function]` companions
+/// do not collide with `W_UCD`'s `#[pyre_methods]` wrappers.
+pub(super) mod functions {
+    use super::*;
+
+    #[pyre_interpreter::pyre_function]
+    pub fn category(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        category_impl(ucd(false), chr)
     }
-    if given > 3 {
-        return Err(PyError::type_error(format!(
-            "iter_graphemes expected at most 3 arguments, got {given}"
-        )));
+
+    #[pyre_interpreter::pyre_function]
+    pub fn bidirectional(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        bidirectional_impl(ucd(false), chr)
     }
-    let mut unistr = args[0];
-    if !unsafe { is_str(unistr) } {
-        let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(unistr);
-        return Err(PyError::type_error(format!(
-            "iter_graphemes() argument 1 must be str, not {ty}"
-        )));
+
+    #[pyre_interpreter::pyre_function]
+    pub fn east_asian_width(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        east_asian_width_impl(ucd(false), chr)
     }
-    let mut start_obj = args.get(1).copied().unwrap_or(PY_NULL);
-    let mut end_obj = args.get(2).copied().unwrap_or(PY_NULL);
-    // Convert in argument order, including overflow, before adjusting bounds
-    // (`iter_graphemes`).
-    let mut start =
-        pyre_object::with_roots!(unistr, start_obj, end_obj => ssize_index(start_obj, 0))?;
-    let mut end = pyre_object::with_roots!(unistr, end_obj => ssize_index(end_obj, i64::MAX))?;
-    let len = unsafe { w_str_len(unistr) } as i64;
-    if end > len {
-        end = len;
-    } else if end < 0 {
-        end = (end + len).max(0);
+
+    #[pyre_interpreter::pyre_function]
+    pub fn combining(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        combining_impl(ucd(false), chr)
     }
-    if start < 0 {
-        start = (start + len).max(0);
+
+    #[pyre_interpreter::pyre_function]
+    pub fn mirrored(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        mirrored_impl(ucd(false), chr)
     }
-    let start = start as usize;
-    let end = end as usize;
-    let len_u = unsafe { w_str_len(unistr) };
-    let start_byte = pyre_object::with_roots!(unistr => unsafe { w_str_index_to_byte(unistr, start.min(len_u)) });
-    let end_byte =
-        pyre_object::with_roots!(unistr => unsafe { w_str_index_to_byte(unistr, end.min(len_u)) });
-    let _roots = pyre_object::gc_roots::push_roots();
-    let _ = pyre_object::gc_roots::pin_root(unistr);
-    let unistr_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let _ = grapheme_iter_class::type_object();
-    let unistr = pyre_object::gc_roots::shadow_stack_get(unistr_slot);
-    Ok(W_GraphemeBreakIterator::allocate_stable(
-        W_GraphemeBreakIterator {
-            ob: PyObject {
-                ob_type: std::ptr::null(),
-                w_class: std::ptr::null_mut(),
+
+    #[pyre_interpreter::pyre_function]
+    pub fn decomposition(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        decomposition_impl(ucd(false), chr)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn digit(
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        digit_impl(ucd(false), chr, default)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn decimal(
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        decimal_impl(ucd(false), chr, default)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn numeric(
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        numeric_impl(ucd(false), chr, default)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn name(
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        name_impl(ucd(false), chr, default)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn lookup(name: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        lookup_impl(ucd(false), name)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn normalize(
+        form: PyObjectRef,
+        unistr: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        normalize_impl(ucd(false), form, unistr)
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn is_normalized(
+        form: PyObjectRef,
+        unistr: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        is_normalized_impl(ucd(false), form, unistr)
+    }
+
+    /// `unicodedata.isxidstart` — `XID_Start`. A lone surrogate is not a `char`,
+    /// so the predicate is false (`CodePoint::to_char`).
+    #[pyre_interpreter::pyre_function]
+    pub fn isxidstart(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        Ok(w_bool_from(
+            extract_char("isxidstart", None, chr)?
+                .to_char()
+                .map(ucd_core::identifier::is_xid_start)
+                .unwrap_or(false),
+        ))
+    }
+
+    /// `unicodedata.isxidcontinue` — `XID_Continue`. Same lone-surrogate rule as
+    /// [`isxidstart`].
+    #[pyre_interpreter::pyre_function]
+    pub fn isxidcontinue(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        Ok(w_bool_from(
+            extract_char("isxidcontinue", None, chr)?
+                .to_char()
+                .map(ucd_core::identifier::is_xid_continue)
+                .unwrap_or(false),
+        ))
+    }
+
+    /// `unicodedata.block` — the block the character is assigned to
+    /// (`unicodedata_block_impl`).
+    #[pyre_interpreter::pyre_function]
+    pub fn block(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        Ok(w_str_new_managed(ucd_core::data::block(extract_char(
+            "block", None, chr,
+        )?)))
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn grapheme_cluster_break(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        Ok(w_str_new_managed(
+            ucd_core::grapheme::grapheme_cluster_break(extract_char(
+                "grapheme_cluster_break",
+                None,
+                chr,
+            )?),
+        ))
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn indic_conjunct_break(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        Ok(w_str_new_managed(ucd_core::grapheme::indic_conjunct_break(
+            extract_char("indic_conjunct_break", None, chr)?,
+        )))
+    }
+
+    #[pyre_interpreter::pyre_function]
+    pub fn extended_pictographic(chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        Ok(w_bool_from(ucd_core::grapheme::extended_pictographic(
+            extract_char("extended_pictographic", None, chr)?,
+        )))
+    }
+
+    /// `unicodedata.iter_graphemes(unistr, start=0, end=sys.maxsize, /)`.
+    #[pyre_interpreter::pyre_function]
+    pub fn iter_graphemes(
+        mut unistr: PyObjectRef,
+        start: Option<PyObjectRef>,
+        end: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        if !unsafe { is_str(unistr) } {
+            let ty = pyre_interpreter::baseobjspace::object_functionstr_type_name(unistr);
+            return Err(PyError::type_error(format!(
+                "iter_graphemes() argument 1 must be str, not {ty}"
+            )));
+        }
+        let mut start_obj = start.unwrap_or(PY_NULL);
+        let mut end_obj = end.unwrap_or(PY_NULL);
+        // Convert in argument order, including overflow, before adjusting bounds
+        // (`iter_graphemes`).
+        let mut start =
+            pyre_object::with_roots!(unistr, start_obj, end_obj => ssize_index(start_obj, 0))?;
+        let mut end = pyre_object::with_roots!(unistr, end_obj => ssize_index(end_obj, i64::MAX))?;
+        let len = unsafe { w_str_len(unistr) } as i64;
+        if end > len {
+            end = len;
+        } else if end < 0 {
+            end = (end + len).max(0);
+        }
+        if start < 0 {
+            start = (start + len).max(0);
+        }
+        let start = start as usize;
+        let end = end as usize;
+        let len_u = unsafe { w_str_len(unistr) };
+        let start_byte = pyre_object::with_roots!(unistr => unsafe { w_str_index_to_byte(unistr, start.min(len_u)) });
+        let end_byte = pyre_object::with_roots!(unistr => unsafe { w_str_index_to_byte(unistr, end.min(len_u)) });
+        let _roots = pyre_object::gc_roots::push_roots();
+        let _ = pyre_object::gc_roots::pin_root(unistr);
+        let unistr_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
+        let _ = grapheme_iter_class::type_object();
+        let unistr = pyre_object::gc_roots::shadow_stack_get(unistr_slot);
+        Ok(W_GraphemeBreakIterator::allocate_stable(
+            W_GraphemeBreakIterator {
+                ob: PyObject {
+                    ob_type: std::ptr::null(),
+                    w_class: std::ptr::null_mut(),
+                },
+                string: unistr,
+                position: GraphemePosition {
+                    start,
+                    start_byte,
+                    pos: start,
+                    pos_byte: start_byte,
+                    end,
+                    end_byte,
+                    state: ucd_core::grapheme::GraphemeBreakState::default(),
+                },
             },
-            string: unistr,
-            position: GraphemePosition {
-                start,
-                start_byte,
-                pos: start,
-                pos_byte: start_byte,
-                end,
-                end_byte,
-                state: ucd_core::grapheme::GraphemeBreakState::default(),
-            },
-        },
-    ))
+        ))
+    }
 }
 
 /// PyPy `interp_ucd.py:UCD` — a Unicode database view whose methods are
@@ -600,51 +633,76 @@ pub struct W_UCD {
     legacy: bool,
 }
 
-#[inline]
-fn ucd_method_args(args: &[PyObjectRef]) -> &[PyObjectRef] {
-    args.get(1..).unwrap_or(&[])
-}
-
 #[pyre_interpreter::pyre_methods(doc = "Unicode character database.")]
 impl W_UCD {
-    fn category(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        category_impl(ucd(self.legacy), ucd_method_args(args))
+    fn category(&self, chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        category_impl(ucd(self.legacy), chr)
     }
-    fn bidirectional(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        bidirectional_impl(ucd(self.legacy), ucd_method_args(args))
+    fn bidirectional(&self, chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        bidirectional_impl(ucd(self.legacy), chr)
     }
-    fn east_asian_width(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        east_asian_width_impl(ucd(self.legacy), ucd_method_args(args))
+    fn east_asian_width(&self, chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        east_asian_width_impl(ucd(self.legacy), chr)
     }
-    fn combining(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        combining_impl(ucd(self.legacy), ucd_method_args(args))
+    fn combining(&self, chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        combining_impl(ucd(self.legacy), chr)
     }
-    fn mirrored(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        mirrored_impl(ucd(self.legacy), ucd_method_args(args))
+    fn mirrored(&self, chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        mirrored_impl(ucd(self.legacy), chr)
     }
-    fn decomposition(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        decomposition_impl(ucd(self.legacy), ucd_method_args(args))
+    fn decomposition(&self, chr: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        decomposition_impl(ucd(self.legacy), chr)
     }
-    fn digit(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        digit_impl(ucd(self.legacy), ucd_method_args(args))
+    fn digit(
+        &self,
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        digit_impl(ucd(self.legacy), chr, default)
     }
-    fn decimal(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        decimal_impl(ucd(self.legacy), ucd_method_args(args))
+    fn decimal(
+        &self,
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        decimal_impl(ucd(self.legacy), chr, default)
     }
-    fn numeric(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        numeric_impl(ucd(self.legacy), ucd_method_args(args))
+    fn numeric(
+        &self,
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        numeric_impl(ucd(self.legacy), chr, default)
     }
-    fn name(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        name_impl(ucd(self.legacy), ucd_method_args(args))
+    fn name(
+        &self,
+        chr: PyObjectRef,
+        default: Option<PyObjectRef>,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        name_impl(ucd(self.legacy), chr, default)
     }
-    fn lookup(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        lookup_impl(ucd(self.legacy), ucd_method_args(args))
+    fn lookup(&self, name: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, PyError> {
+        lookup_impl(ucd(self.legacy), name)
     }
-    fn normalize(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        normalize_impl(ucd(self.legacy), ucd_method_args(args))
+    fn normalize(
+        &self,
+        form: PyObjectRef,
+        unistr: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        normalize_impl(ucd(self.legacy), form, unistr)
     }
-    fn is_normalized(&self, args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-        is_normalized_impl(ucd(self.legacy), ucd_method_args(args))
+    fn is_normalized(
+        &self,
+        form: PyObjectRef,
+        unistr: PyObjectRef,
+        __slash__: (),
+    ) -> Result<PyObjectRef, PyError> {
+        is_normalized_impl(ucd(self.legacy), form, unistr)
     }
 
     #[getter]
@@ -687,7 +745,7 @@ mod tests {
         });
         let category = W_UCD::from_obj(obj)
             .expect("typed UCD instance")
-            .category(&[obj, w_str_new("A")])
+            .category(w_str_new("A"))
             .expect("category");
         assert_eq!(unsafe { w_str_get_wtf8(category) }.to_string(), "Lu");
         assert_eq!(
@@ -721,11 +779,11 @@ mod tests {
         let ch = w_str_new("\u{1d2c}");
         let legacy_out = W_UCD::from_obj(legacy)
             .unwrap()
-            .normalize(&[legacy, nfkd, ch])
+            .normalize(nfkd, ch)
             .expect("legacy normalize");
         let modern_out = W_UCD::from_obj(modern)
             .unwrap()
-            .normalize(&[modern, nfkd, ch])
+            .normalize(nfkd, ch)
             .expect("modern normalize");
         assert_eq!(
             unsafe { w_str_get_wtf8(legacy_out) }.to_string(),

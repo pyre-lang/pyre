@@ -81,7 +81,8 @@ pub fn pyre_function(_attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
-    let posonly_end = take_posonly_marker(&mut func.sig)?;
+    let posonly = take_posonly_marker(&mut func.sig)?;
+    let posonly_end = posonly.as_ref().map(|marker| marker.end);
     let vis = &func.vis;
     let user_name = func.sig.ident.clone();
     let user_attrs = &func.attrs;
@@ -104,7 +105,7 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
     let mut param_positional = Vec::<bool>::new();
     let mut has_varargs = false;
     let mut has_kw_markers = false;
-    let has_posonly = posonly_end.is_some();
+    let has_posonly = posonly.is_some_and(|marker| marker.in_unwrap_spec);
     let mut kwonly_tail = false;
     let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
     let mut positional_ty_defaults = Vec::<(Type, Option<proc_macro2::TokenStream>)>::new();
@@ -273,7 +274,7 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
         });
         let unwrap_fn = quote! {
             #[allow(non_snake_case)]
-            fn #unwrap_fn_name(
+            pub fn #unwrap_fn_name(
                 #(#fast_params),*
             ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                 #fast_roots_open
@@ -339,7 +340,6 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
     let mut raw_slice = false;
     // `_generate_text_signature` inputs, gathered beside the builder.
     let mut text_params = Vec::<TextSigParam>::new();
-    let text_posonlyargcount = posonly_end.unwrap_or(0);
     let mut text_sig_possible = !has_varargs;
     for (idx, arg) in user_sig.inputs.iter().enumerate() {
         if posonly_end == Some(idx) {
@@ -403,7 +403,7 @@ fn expand_pyre_function(mut func: ItemFn) -> syn::Result<proc_macro2::TokenStrea
     // `_generate_text_signature` returns), `None` where it returns `None`.
     let text_sig_fn_name = format_ident!("{}_pyre_text_sig", user_name);
     let text_sig = if text_sig_possible && !raw_slice {
-        generate_text_signature("$module", &text_params, text_posonlyargcount)
+        generate_text_signature("$module", &text_params, posonly_end)
     } else {
         None
     };
@@ -1722,26 +1722,54 @@ fn reject_duplicate_param_names(names: &[String], span: proc_macro2::Span) -> sy
     Ok(())
 }
 
-/// Remove the `__posonly__: ()` marker from a parameter list. As in an
-/// upstream signature (`def id(space, w_object, __posonly__=None)`), the
-/// marker follows the last positional-only parameter and is not one itself
-/// (`visit_posonly`). Returns how many parameters precede it, the receiver not
-/// counted.
-fn take_posonly_marker(sig: &mut syn::Signature) -> syn::Result<Option<usize>> {
-    fn is_marker(arg: &FnArg) -> bool {
-        matches!(arg, FnArg::Typed(pt)
-            if matches!(&*pt.pat, Pat::Ident(pi) if pi.ident == "__posonly__"))
+/// Where the positional-only parameters of a signature end.
+struct PosonlyMarker {
+    /// How many parameters precede the marker, the receiver not counted.
+    end: usize,
+    /// Written `__posonly__`: the marker is an entry of the unwrap spec too.
+    in_unwrap_spec: bool,
+}
+
+/// Remove the positional-only marker from a parameter list. As in an upstream
+/// signature (`def id(space, w_object, __posonly__=None)`), the marker follows
+/// the last positional-only parameter and is not one itself.
+///
+/// `__posonly__: ()` is upstream's own marker: `visit_posonly` puts it into
+/// the unwrap spec, where `make_fastfunc` raises `FastFuncNotSupported`.
+///
+/// `__slash__: ()` stands where the 3.15 signature has a `/` and the upstream
+/// function has no marker. It ends the positional-only names of the
+/// `Signature` and of the `__text_signature__`; the unwrap spec stays
+/// upstream's, so `fastfunc_N` does too.
+fn take_posonly_marker(sig: &mut syn::Signature) -> syn::Result<Option<PosonlyMarker>> {
+    fn in_unwrap_spec(arg: &FnArg) -> Option<bool> {
+        let FnArg::Typed(pt) = arg else { return None };
+        let Pat::Ident(pi) = &*pt.pat else {
+            return None;
+        };
+        if pi.ident == "__posonly__" {
+            Some(true)
+        } else if pi.ident == "__slash__" {
+            Some(false)
+        } else {
+            None
+        }
     }
-    let Some(at) = sig.inputs.iter().position(is_marker) else {
+    let Some((at, is_upstream)) = sig
+        .inputs
+        .iter()
+        .enumerate()
+        .find_map(|(i, arg)| Some((i, in_unwrap_spec(arg)?)))
+    else {
         return Ok(None);
     };
     let before = sig.inputs.iter().take(at);
     let end = before.filter(|arg| matches!(arg, FnArg::Typed(_))).count();
     let marker = sig.inputs[at].span();
-    if end == 0 {
+    if at == 0 {
         return Err(syn::Error::new(
             marker,
-            "`__posonly__` needs a parameter before it",
+            "a positional-only marker needs a parameter before it",
         ));
     }
     sig.inputs = std::mem::take(&mut sig.inputs)
@@ -1749,10 +1777,16 @@ fn take_posonly_marker(sig: &mut syn::Signature) -> syn::Result<Option<usize>> {
         .enumerate()
         .filter_map(|(i, arg)| (i != at).then_some(arg))
         .collect();
-    if sig.inputs.iter().any(is_marker) {
-        return Err(syn::Error::new(marker, "`__posonly__` appears twice"));
+    if sig.inputs.iter().any(|arg| in_unwrap_spec(arg).is_some()) {
+        return Err(syn::Error::new(
+            marker,
+            "a signature has one positional-only marker",
+        ));
     }
-    Ok(Some(end))
+    Ok(Some(PosonlyMarker {
+        end,
+        in_unwrap_spec: is_upstream,
+    }))
 }
 
 /// The keyword name a parameter binds under — its identifier, or a
@@ -1874,14 +1908,14 @@ impl TextSigParam {
 /// gateway.py `_generate_text_signature`.  Upstream runs it at translation
 /// time (`@not_rpython`); this runs at macro expansion, its counterpart.
 /// `first` is `$module` for a module function or `$self` for an instance
-/// method, `posonlyargcount` counts the leading positional-only parameters
-/// after it.  A default with no readable `repr`, or a required positional
+/// method, `posonly_end` is the number of parameters after it that precede
+/// the positional-only marker, if there is one.  A default with no readable `repr`, or a required positional
 /// after a defaulted one (not a parseable signature), yields `None`, as
 /// `*args` / `**kwargs` do upstream (the callers check those).
 fn generate_text_signature(
     first: &str,
     params: &[TextSigParam],
-    posonlyargcount: usize,
+    posonly_end: Option<usize>,
 ) -> Option<String> {
     fn render(param: &TextSigParam) -> Option<String> {
         match &param.default {
@@ -1896,7 +1930,7 @@ fn generate_text_signature(
     let mut posonly_slash_added = false;
     let mut seen_default = false;
     for (i, param) in pos_argnames.iter().enumerate() {
-        if posonlyargcount > 0 && i == posonlyargcount && !posonly_slash_added {
+        if posonly_end == Some(i) {
             parts.push("/".to_string());
             posonly_slash_added = true;
         }
@@ -1908,7 +1942,7 @@ fn generate_text_signature(
         parts.push(render(param)?);
     }
     if (kw_argnames.is_empty() && !posonly_slash_added)
-        || (posonlyargcount > 0 && !posonly_slash_added)
+        || (posonly_end.is_some() && !posonly_slash_added)
     {
         parts.push("/".to_string());
     }
@@ -3707,9 +3741,9 @@ fn expand_pyre_methods(
         ));
     }
     let self_ty = (*imp.self_ty).clone();
-    let mut posonly_ends = Vec::<Option<usize>>::new();
+    let mut posonly_markers = Vec::<Option<PosonlyMarker>>::new();
     for item in imp.items.iter_mut() {
-        posonly_ends.push(match item {
+        posonly_markers.push(match item {
             ImplItem::Fn(m) => take_posonly_marker(&mut m.sig)?,
             _ => None,
         });
@@ -3750,7 +3784,7 @@ fn expand_pyre_methods(
             }
         };
         imp.items.push(synth);
-        posonly_ends.push(None);
+        posonly_markers.push(None);
     }
 
     // Collect (python_name, wrapper_ident) per method as we rewrite the
@@ -3767,7 +3801,7 @@ fn expand_pyre_methods(
     // fset=)` where both handlers share the python-visible name.
     let mut properties: Vec<PropEntry> = Vec::new();
 
-    for (item, posonly_end) in imp.items.iter().zip(posonly_ends) {
+    for (item, posonly) in imp.items.iter().zip(posonly_markers) {
         let ImplItem::Fn(m) = item else { continue };
         if m.sig.asyncness.is_some()
             || m.sig.constness.is_some()
@@ -3954,7 +3988,8 @@ fn expand_pyre_methods(
         let mut sig_stmts = Vec::<proc_macro2::TokenStream>::new();
         let mut has_varargs = false;
         let mut has_kw_markers = false;
-        let has_posonly = posonly_end.is_some();
+        let posonly_end = posonly.as_ref().map(|marker| marker.end);
+        let has_posonly = posonly.is_some_and(|marker| marker.in_unwrap_spec);
         let mut kwonly_tail = false;
         let mut kwonly_marked = false;
         let mut kwonly_default_pairs = Vec::<(String, proc_macro2::TokenStream)>::new();
@@ -4360,7 +4395,7 @@ fn expand_pyre_methods(
             });
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
-                fn #unwrap_fn_name(
+                pub fn #unwrap_fn_name(
                     #(#fast_params),*
                 ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
                     #fast_recv_check
@@ -4448,9 +4483,11 @@ fn expand_pyre_methods(
         // `#[staticmethod]` / `#[classmethod]` name every slot (including
         // `cls`) as a typed parameter, so they append no synthetic receiver.
         let sig_receiver = if matches!(kind, MethodKind::Instance) {
-            // The receiver is positional-only by itself; a `__posonly__` marker
-            // further on covers it too.
-            let marker = (!has_posonly).then(|| quote! { __b.marker_posonly(); });
+            // The receiver is positional-only by itself; a marker further on
+            // covers it too.
+            let marker = posonly_end
+                .is_none()
+                .then(|| quote! { __b.marker_posonly(); });
             quote! {
                 __b.append("self");
                 #marker
@@ -4486,7 +4523,7 @@ fn expand_pyre_methods(
         // `**kwargs` slot leaves the method without a signature.
         let text_signature =
             if matches!(kind, MethodKind::Instance) && !has_varargs && text_sig_possible {
-                generate_text_signature("$self", &text_params, posonly_end.unwrap_or(0))
+                generate_text_signature("$self", &text_params, posonly_end)
             } else {
                 None
             };
@@ -4942,6 +4979,45 @@ mod tests {
         expand_pyre_methods(PyreMethodsAttrs::default(), imp)
             .unwrap_or_else(|err| panic!("{err}"))
             .to_string()
+    }
+
+    /// `__slash__` marks the `Signature` and the text signature alone:
+    /// `fastfunc_N` and the natural arity stay.
+    #[test]
+    fn slash_marker_keeps_the_fastfunc() {
+        let function = expand_fn("fn add(a: i64, b: i64, __slash__: ()) -> i64 { a + b }");
+        assert!(
+            function.contains("append (\"b\") ; __b . marker_posonly")
+                && function.contains("($module, a, b, /)"),
+            "`__slash__` ends the positional-only names: {function}"
+        );
+        assert!(
+            function.contains("__fastfunc_add") && !function.contains("HOPELESS"),
+            "`__slash__` leaves the unwrap spec alone: {function}"
+        );
+        assert!(
+            !function.contains("__slash__"),
+            "the marker is not a parameter: {function}"
+        );
+        let method =
+            expand_methods("impl Foo { fn add(&self, b: i64, __slash__: ()) -> i64 { b } }");
+        assert_eq!(
+            method.matches("marker_posonly").count(),
+            1,
+            "one marker covers the receiver and `b`: {method}"
+        );
+        assert!(
+            method.contains("__fastfunc_add"),
+            "`__slash__` method keeps its fastfunc: {method}"
+        );
+        let receiver =
+            expand_methods("impl Foo { fn add(&self, __slash__: (), b: i64) -> i64 { b } }");
+        assert!(
+            receiver.matches("marker_posonly").count() == 1
+                && receiver.contains("append (\"self\") ; __b . marker_posonly")
+                && receiver.contains("($self, /, b)"),
+            "a marker right after the receiver covers it alone: {receiver}"
+        );
     }
 
     #[test]

@@ -1002,9 +1002,7 @@ pub fn materialize_bridge_virtual(
             fieldnums,
             ..
         } => {
-            let Some(size_descr) = descr.clone() else {
-                return OpRef::NONE;
-            };
+            let size_descr = descr.clone();
             // resume.py decoder.allocate_with_vtable(descr=self.descr)
             // is `metainterp.execute_new_with_vtable` → `execute_and_record`,
             // which allocates then `history.record(..., resvalue)`.
@@ -1064,9 +1062,7 @@ pub fn materialize_bridge_virtual(
             fieldnums,
             ..
         } => {
-            let Some(struct_descr) = typedescr.clone() else {
-                return OpRef::NONE;
-            };
+            let struct_descr = typedescr.clone();
             // resume.py decoder.allocate_struct(self.typedescr)
             // is `metainterp.execute_new` → `execute_and_record`, which
             // allocates then `history.record(..., resvalue)`. The concrete
@@ -1146,9 +1142,7 @@ pub fn materialize_bridge_virtual(
             // resume.py AbstractVArrayInfo.__init__ asserts arraydescr is
             // not None; resume.py VArrayInfoClear.allocate reads
             // self.arraydescr directly.
-            let array_descr = arraydescr
-                .clone()
-                .expect("resume.py VArrayInfoClear.allocate: self.arraydescr is required");
+            let array_descr = arraydescr.clone();
             ctx.profiler().count_ops(alloc_opcode, crate::counters::OPS);
             ctx.profiler()
                 .count_ops(alloc_opcode, crate::counters::RECORDED_OPS);
@@ -1246,9 +1240,7 @@ pub fn materialize_bridge_virtual(
             // resume.py: array = decoder.allocate_array(self.size,
             // self.arraydescr, clear=True) — uses the live `self.arraydescr`
             // directly.
-            let array_descr = arraydescr
-                .as_ref()
-                .expect("resume.py VArrayStructInfo.allocate: self.arraydescr is required");
+            let array_descr = arraydescr;
             ctx.profiler()
                 .count_ops(OpCode::NewArrayClear, crate::counters::OPS);
             ctx.profiler()
@@ -2118,9 +2110,6 @@ fn pending_field_can_apply(
     {
         return true;
     }
-    if rebuilt_would_be_none(&target, virtuals) || rebuilt_would_be_none(&value, virtuals) {
-        return false;
-    }
     let Some(target_ty) = rebuilt_apply_type(&target, rd_consts, virtuals) else {
         return true;
     };
@@ -2147,20 +2136,6 @@ fn pending_field_can_apply(
             majit_ir::Type::Int
         };
         value_ty == expected
-    }
-}
-
-fn rebuilt_would_be_none(
-    value: &majit_ir::resumedata::RebuiltValue,
-    virtuals: &[std::sync::Arc<majit_ir::RdVirtualInfo>],
-) -> bool {
-    let majit_ir::resumedata::RebuiltValue::Virtual(vidx) = value else {
-        return false;
-    };
-    match virtuals.get(*vidx).map(|entry| entry.as_ref()) {
-        Some(majit_ir::RdVirtualInfo::VirtualInfo { descr, .. }) => descr.is_none(),
-        Some(majit_ir::RdVirtualInfo::VStructInfo { typedescr, .. }) => typedescr.is_none(),
-        _ => false,
     }
 }
 
@@ -2784,7 +2759,7 @@ mod tests {
             fail_arg_types: Vec::new().into(),
         };
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(parent),
+            descr: parent,
             type_id: 1,
             known_class: None,
             fielddescrs: vec![FieldDescrInfo {
@@ -3038,7 +3013,7 @@ mod tests {
         let mut cache = BridgeVirtualCache::new(1);
         let descr = majit_ir::make_size_descr_with_vtable(0, 16, 0, 0x1000);
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-            descr: Some(descr),
+            descr,
             type_id: 0,
             known_class: Some(0x1000),
             fielddescrs: Vec::new(),
@@ -3062,7 +3037,7 @@ mod tests {
         let mut cache = BridgeVirtualCache::new(1);
         let descr = majit_ir::make_size_descr_full(0, 16, 0);
         let virtuals = vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VStructInfo {
-            typedescr: Some(descr),
+            typedescr: descr,
             type_id: 0,
             fielddescrs: Vec::new(),
             fieldnums: Vec::new(),
@@ -3087,7 +3062,7 @@ mod tests {
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayInfoClear {
-                arraydescr: Some(arraydescr),
+                arraydescr,
                 kind: 1,
                 fieldnums: vec![
                     majit_ir::resumedata::UNINITIALIZED_TAG,
@@ -3115,7 +3090,7 @@ mod tests {
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayInfoClear {
-                arraydescr: Some(arraydescr.clone()),
+                arraydescr: arraydescr.clone(),
                 kind: 1,
                 fieldnums: vec![tag_int(42), majit_ir::resumedata::UNINITIALIZED_TAG],
             },
@@ -3144,7 +3119,7 @@ mod tests {
         let fielddescr = majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
-                arraydescr: Some(arraydescr),
+                arraydescr,
                 size: 1,
                 fielddescrs: vec![fielddescr.clone()],
                 fielddescr_indices: vec![fielddescr.index()],
@@ -3199,7 +3174,7 @@ mod tests {
         let fielddescr = majit_ir::make_field_descr(0, 8, Type::Int, majit_ir::ArrayFlag::Signed);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
-                arraydescr: Some(arraydescr),
+                arraydescr,
                 size: 1,
                 fielddescrs: vec![fielddescr.clone()],
                 fielddescr_indices: vec![fielddescr.index()],
@@ -3248,7 +3223,7 @@ mod tests {
         let mut cache = BridgeVirtualCache::executing(1, &allocator, &[], &[]);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
-                arraydescr: Some(arraydescr),
+                arraydescr,
                 size: 1,
                 fielddescrs: vec![fielddescr.clone()],
                 fielddescr_indices: vec![fielddescr.index()],
@@ -3286,7 +3261,7 @@ mod tests {
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayStructInfo {
-                arraydescr: Some(arraydescr),
+                arraydescr,
                 size: 2,
                 fielddescrs: Vec::new(),
                 fielddescr_indices: Vec::new(),
@@ -3358,7 +3333,7 @@ mod tests {
         let arraydescr = majit_ir::make_array_descr(16, 8, Type::Int);
         let virtuals = vec![std::sync::Arc::new(
             majit_ir::RdVirtualInfo::VArrayInfoClear {
-                arraydescr: Some(arraydescr.clone()),
+                arraydescr: arraydescr.clone(),
                 kind: 1,
                 fieldnums: vec![majit_ir::resumedata::UNINITIALIZED_TAG],
             },

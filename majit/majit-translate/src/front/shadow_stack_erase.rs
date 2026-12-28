@@ -156,6 +156,15 @@ pub(in crate::front::mir) enum Leaf {
     /// already roots the live word on the jitframe gcmap, so the query is
     /// `gc_restore_root` identity (`history.py` `getkind` of the GCREF).
     Identity,
+    /// Callee body publishes a same-block array of argument projections
+    /// and returns that start. Extra pins of the receiver are jitframe-live
+    /// (`gct_direct_call` already roots the dict).
+    PublishArgArray,
+    /// Callee body `get`s `start` / `start + k` into argument fields
+    /// (`pop_roots` of those livevars).
+    ReloadArgSlots,
+    /// Callee body `set`s `start` / `start + k` from argument fields.
+    SetArgSlots,
     /// Touches the stack in a way this pass does not model.
     Unmodeled,
 }
@@ -2608,6 +2617,589 @@ fn runtime_shadow_stack_body(name: &str) -> bool {
     name.contains("::gc_roots::") || name.contains("::shadow_stack::")
 }
 
+/// Projection of a callee argument: optional `Deref` then field indices.
+struct ArgProj {
+    arg: usize,
+    deref: bool,
+    fields: Vec<u64>,
+    /// The type each entry of `fields` selects.
+    tys: Vec<Value>,
+}
+
+fn projection_field_index(elem: &ProjectionElem) -> Option<u64> {
+    let payload = elem.field_payload()?;
+    payload
+        .as_array()?
+        .get(1)?
+        .as_u64()
+        .or_else(|| payload.as_u64())
+}
+
+fn operand_place(op: &Operand) -> Option<&Place> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => Some(p),
+        Operand::Const(_) => None,
+    }
+}
+
+fn json_one_ref_inner(ty: &Value, llbc: &Llbc) -> Option<Value> {
+    let node = super::strip_ty_indirections(ty, llbc)?;
+    if let Some(arr) = node.get("Ref").and_then(Value::as_array) {
+        return arr.get(1).cloned();
+    }
+    if let Some(obj) = node.get("Ref").and_then(Value::as_object) {
+        return obj.get("ty").cloned();
+    }
+    None
+}
+
+fn caller_arg_proj_operand(args_json: &Value, proj: &ArgProj, llbc: &Llbc) -> Option<Value> {
+    let mut place = operand_json_place(args_json.get(proj.arg)?)?.clone();
+    if proj.deref {
+        let inner = json_one_ref_inner(place.get("ty")?, llbc)?;
+        place = json!({ "kind": { "Projection": [place, "Deref"] }, "ty": inner });
+    }
+    for (field, ty) in proj.fields.iter().zip(&proj.tys) {
+        place = json!({
+            "kind": { "Projection": [place, { "Field": [null, field] }] },
+            "ty": ty
+        });
+    }
+    Some(json!({ "Read": place }))
+}
+
+/// `l.f..` or `(*l).f..`. `None` for a `Deref` behind a field, which names
+/// another object.
+fn place_base_proj(place: &Place) -> Option<CallerField> {
+    let (inner, elem) = match &place.kind {
+        PlaceKind::Local(local) => return Some((*local as usize, false, Vec::new())),
+        PlaceKind::Projection(inner, elem) => (inner, elem),
+        _ => return None,
+    };
+    let (local, deref, mut fields) = place_base_proj(inner)?;
+    if matches!(elem, ProjectionElem::Atom(atom) if atom == "Deref") {
+        return (!deref && fields.is_empty()).then_some((local, true, fields));
+    }
+    fields.push(projection_field_index(elem)?);
+    Some((local, deref, fields))
+}
+
+/// What a helper that keeps argument fields on the root stack does with them.
+///
+/// `push_roots` writes each livevar to its own slot and `pop_roots` reads each
+/// slot back into the livevar it came from (`shadowstack.py`
+/// `ShadowStackFrameworkGCTransformer`), so every form names the slot of every
+/// field.
+enum ArgSlotHelper {
+    /// Slot `base + i` takes field `i`; the helper answers `base`.
+    Publish(Vec<ArgProj>),
+    /// Field `proj` may take slot `args[index_arg] + offset` back.
+    Reload {
+        index_arg: usize,
+        slots: Vec<(usize, ArgProj)>,
+    },
+    /// Slot `args[index_arg] + offset` takes field `proj`.
+    Set {
+        index_arg: usize,
+        slots: Vec<(usize, ArgProj)>,
+    },
+}
+
+/// The value of a helper local, as far as the root protocol names it.
+enum HelperValue {
+    Arg(ArgProj),
+    /// `args[arg] + offset`.
+    Index {
+        arg: usize,
+        offset: usize,
+    },
+    /// The `(sum, overflowed)` pair of a checked `args[arg] + offset`.
+    IndexPair {
+        arg: usize,
+        offset: usize,
+    },
+    /// The word slot `args[arg] + offset` holds.
+    Slot {
+        arg: usize,
+        offset: usize,
+    },
+}
+
+enum HelperDef<'b> {
+    Stmt(&'b Rvalue),
+    Call(&'b majit_charon_reader::ullbc::CallPayload),
+}
+
+/// A helper body whose locals are read through their only definition.
+struct HelperBody<'b> {
+    body: &'b Unstructured,
+    llbc: &'b Llbc,
+    /// `None` once a local has a second definition or a partial one.
+    defs: HashMap<usize, Option<HelperDef<'b>>>,
+}
+
+impl<'b> HelperBody<'b> {
+    fn new(body: &'b Unstructured, llbc: &'b Llbc) -> Self {
+        let mut defs: HashMap<usize, Option<HelperDef<'b>>> = HashMap::new();
+        let mut define = |place: &Place, def: HelperDef<'b>| {
+            if let Some(local) = place_local(place) {
+                defs.entry(local)
+                    .and_modify(|d| *d = None)
+                    .or_insert(Some(def));
+            } else if let Some(local) = owned_place_base(place) {
+                defs.insert(local, None);
+            }
+        };
+        for block in body.body().iter().filter(|block| !block.is_cleanup) {
+            for stmt in &block.statements {
+                if let Ok(StmtKind::Assign(place, rv)) = stmt.stmt_kind_ref() {
+                    define(place, HelperDef::Stmt(rv));
+                }
+            }
+            if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) {
+                define(&call.dest, HelperDef::Call(call));
+            }
+        }
+        HelperBody { body, llbc, defs }
+    }
+
+    fn arg_count(&self) -> usize {
+        self.body.locals.arg_count as usize
+    }
+
+    /// The slot an inner call reads: `shadow_stack_get`, or a helper whose
+    /// whole body answers one slot (`pinned_entries`).
+    fn slot_read(
+        &self,
+        call: &majit_charon_reader::ullbc::CallPayload,
+        hops: usize,
+    ) -> Option<(usize, usize)> {
+        let (at, inner_offset) = match classify_call(call, self.llbc) {
+            Some((Leaf::Get, method)) => (usize::from(method), 0),
+            Some(_) => return None,
+            None => helper_slot_read(call, self.llbc)?,
+        };
+        let (arg, offset) = self.index(call.args.get(at)?, hops)?;
+        Some((arg, offset.checked_add(inner_offset)?))
+    }
+
+    fn local(&self, local: usize, hops: usize) -> Option<HelperValue> {
+        if hops == 0 {
+            return None;
+        }
+        if (1..=self.arg_count()).contains(&local) {
+            return (!self.defs.contains_key(&local)).then(|| {
+                HelperValue::Arg(ArgProj {
+                    arg: local - 1,
+                    deref: false,
+                    fields: Vec::new(),
+                    tys: Vec::new(),
+                })
+            });
+        }
+        match self.defs.get(&local)?.as_ref()? {
+            HelperDef::Stmt(rv) => self.rvalue(rv, hops - 1),
+            HelperDef::Call(call) => self.call(call, hops - 1),
+        }
+    }
+
+    fn rvalue(&self, rv: &Rvalue, hops: usize) -> Option<HelperValue> {
+        match rv {
+            Rvalue::Use(op, _) => self.operand(op, hops),
+            Rvalue::UnaryOp(kind, op) if is_address_cast(kind.get("Cast")?) => {
+                self.operand(op, hops)
+            }
+            Rvalue::Cast(kind, op, _) if is_address_cast(kind) => self.operand(op, hops),
+            Rvalue::BinaryOp(op, base, k) => {
+                let IndexArith::Add { checked } = binop_is_index_arith(op)? else {
+                    return None;
+                };
+                let (arg, offset) = self.index(base, hops)?;
+                let offset = offset.checked_add(const_usize(k, self.llbc)?)?;
+                Some(if checked {
+                    HelperValue::IndexPair { arg, offset }
+                } else {
+                    HelperValue::Index { arg, offset }
+                })
+            }
+            // `&*p` is `p`. The address of a field is not the field's value.
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                self.local(deref_of_local(place)?, hops)
+            }
+            _ => None,
+        }
+    }
+
+    fn operand(&self, op: &Operand, hops: usize) -> Option<HelperValue> {
+        self.place(operand_place(op)?, hops)
+    }
+
+    fn place(&self, place: &Place, hops: usize) -> Option<HelperValue> {
+        let (inner, elem) = match &place.kind {
+            PlaceKind::Local(local) => return self.local(*local as usize, hops),
+            PlaceKind::Projection(inner, elem) => (inner, elem),
+            _ => return None,
+        };
+        match (self.place(inner, hops)?, elem) {
+            (HelperValue::Arg(mut proj), ProjectionElem::Atom(atom))
+                if atom == "Deref" && !proj.deref && proj.fields.is_empty() =>
+            {
+                proj.deref = true;
+                Some(HelperValue::Arg(proj))
+            }
+            (HelperValue::Arg(mut proj), elem) => {
+                proj.fields.push(projection_field_index(elem)?);
+                proj.tys.push(super::tyref_as_json(&place.ty));
+                Some(HelperValue::Arg(proj))
+            }
+            (HelperValue::IndexPair { arg, offset }, elem)
+                if projection_field_index(elem) == Some(0) =>
+            {
+                Some(HelperValue::Index { arg, offset })
+            }
+            _ => None,
+        }
+    }
+
+    fn index(&self, op: &Operand, hops: usize) -> Option<(usize, usize)> {
+        match self.operand(op, hops)? {
+            HelperValue::Arg(proj) if !proj.deref && proj.fields.is_empty() => Some((proj.arg, 0)),
+            HelperValue::Index { arg, offset } => Some((arg, offset)),
+            _ => None,
+        }
+    }
+
+    fn call(
+        &self,
+        call: &majit_charon_reader::ullbc::CallPayload,
+        hops: usize,
+    ) -> Option<HelperValue> {
+        let (arg, offset) = self.slot_read(call, hops)?;
+        Some(HelperValue::Slot { arg, offset })
+    }
+
+    /// `assert !overflow` of a slot index plus a constant. The erase drops the
+    /// index with the slot, so nothing is left to check.
+    fn is_slot_index_overflow(&self, assert: &majit_charon_reader::ullbc::AssertStmt) -> bool {
+        let (Operand::Copy(place) | Operand::Move(place)) = &assert.cond else {
+            return false;
+        };
+        let Some((pair, 1)) = tuple_field_of_local(place) else {
+            return false;
+        };
+        !assert.expected
+            && matches!(
+                self.local(pair, HELPER_HOPS),
+                Some(HelperValue::IndexPair { .. })
+            )
+    }
+
+    /// An argument field whose value `op` is, typed as the field.
+    fn field(&self, op: &Operand) -> Option<ArgProj> {
+        let HelperValue::Arg(proj) = self.operand(op, HELPER_HOPS)? else {
+            return None;
+        };
+        (!proj.fields.is_empty()).then_some(proj)
+    }
+
+    /// The blocks every activation runs, in order: from the entry along single
+    /// successors. The flag tells whether the last one returns.
+    fn unconditional_blocks(&self) -> (Vec<usize>, bool) {
+        let mut blocks = Vec::new();
+        let mut bb = 0;
+        while !blocks.contains(&bb) {
+            let Some(block) = self.body.body().get(bb) else {
+                break;
+            };
+            blocks.push(bb);
+            bb = match block.term_ref(self.llbc) {
+                Ok(TermKind::Return) => return (blocks, true),
+                Ok(
+                    TermKind::Goto { target }
+                    | TermKind::Call { target, .. }
+                    | TermKind::Assert { target, .. },
+                ) => *target as usize,
+                _ => break,
+            };
+        }
+        (blocks, false)
+    }
+
+    /// No block runs twice, so every activation ends.
+    fn is_acyclic(&self) -> bool {
+        fn visit(helper: &HelperBody<'_>, bb: usize, state: &mut [u8]) -> bool {
+            match state.get(bb) {
+                Some(0) => state[bb] = 1,
+                Some(2) => return true,
+                _ => return false,
+            }
+            let ends = erase_forward_successors(helper.body, helper.llbc, bb)
+                .into_iter()
+                .all(|next| visit(helper, next as usize, state));
+            state[bb] = 2;
+            ends
+        }
+        visit(self, 0, &mut vec![0; self.body.body().len()])
+    }
+
+    /// Local 0 is a copy of `local`.
+    fn returns(&self, local: usize) -> bool {
+        let mut cur = 0;
+        for _ in 0..HELPER_HOPS {
+            if cur == local {
+                return true;
+            }
+            let Some(Some(HelperDef::Stmt(Rvalue::Use(op, _)))) = self.defs.get(&cur) else {
+                return false;
+            };
+            let Some(next) = operand_local(op) else {
+                return false;
+            };
+            cur = next;
+        }
+        false
+    }
+}
+
+const HELPER_HOPS: usize = 32;
+
+/// A cast that keeps the address: pointer to pointer, or pointer to word.
+fn is_address_cast(kind: &Value) -> bool {
+    kind.get("RawPtr").is_some() || kind.get("Transmute").is_some()
+}
+
+/// The local a place is a part of, when no `Deref` leads out of it.
+fn owned_place_base(place: &Place) -> Option<usize> {
+    match &place.kind {
+        PlaceKind::Local(local) => Some(*local as usize),
+        PlaceKind::Projection(_, ProjectionElem::Atom(atom)) if atom == "Deref" => None,
+        PlaceKind::Projection(inner, _) => owned_place_base(inner),
+        _ => None,
+    }
+}
+
+/// A call of a pin helper that is not a root-stack leaf and that a jitcode
+/// does not carry: a null test, the ownership query, and the write barrier of
+/// the pinned objects, which the backends place (`rewrite.py`
+/// `gen_write_barrier`) after the codewriter ran.
+fn is_pin_helper_query(call: &majit_charon_reader::ullbc::CallPayload, llbc: &Llbc) -> bool {
+    let Some(fd) = callee_fun_decl(call, llbc) else {
+        return false;
+    };
+    let Some((module, leaf)) = fd.item_meta.name_path_str().rsplit_once("::") else {
+        return false;
+    };
+    match leaf {
+        "is_null" => module.starts_with("core::ptr::"),
+        "try_gc_owns_object" | "gc_store_write_barrier" | "gc_store_write_barrier_if_owned" => {
+            module.rsplit("::").next() == Some("gc_hook")
+        }
+        _ => false,
+    }
+}
+
+/// `(index_arg, offset)` of a callee that only reads the slot
+/// `args[index_arg] + offset` and answers it.
+fn helper_slot_read(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+) -> Option<(usize, usize)> {
+    let fd = callee_fun_decl(call, llbc)?;
+    if runtime_shadow_stack_body(fd.item_meta.name_path_str()) {
+        return None;
+    }
+    let body = fd.unstructured_transient()?;
+    let helper = HelperBody::new(&body, llbc);
+    let (blocks, true) = helper.unconditional_blocks() else {
+        return None;
+    };
+    for &bb in &blocks {
+        let block = &body.body()[bb];
+        for stmt in &block.statements {
+            match stmt.stmt_kind_ref() {
+                Ok(StmtKind::Assign(place, _)) => {
+                    owned_place_base(place)?;
+                }
+                Ok(
+                    StmtKind::StorageLive(_)
+                    | StmtKind::StorageDead(_)
+                    | StmtKind::Borrowck(_)
+                    | StmtKind::PlaceMention(_),
+                ) => {}
+                _ if stmt_kind_is_nop(stmt) => {}
+                _ => return None,
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && !matches!(classify_call(call, llbc), Some((Leaf::Get, _)))
+            && !is_pin_helper_query(call, llbc)
+        {
+            return None;
+        }
+    }
+    match helper.local(0, HELPER_HOPS)? {
+        HelperValue::Slot { arg, offset } => Some((arg, offset)),
+        _ => None,
+    }
+}
+
+/// Read a callee as an [`ArgSlotHelper`]. Its whole body has to be the root
+/// protocol: any other call, store, assertion or terminator is an effect the
+/// erase would drop, so it refuses the helper.
+fn arg_slot_helper(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+) -> Option<ArgSlotHelper> {
+    let fd = callee_fun_decl(call, llbc)?;
+    if runtime_shadow_stack_body(fd.item_meta.name_path_str()) {
+        return None;
+    }
+    let body = fd.unstructured_transient()?;
+    let helper = HelperBody::new(&body, llbc);
+    let mut publish = None;
+    let mut sets = Vec::new();
+    let mut stores = Vec::new();
+    for (bb, block) in body.body().iter().enumerate() {
+        if block.is_cleanup {
+            continue;
+        }
+        for stmt in &block.statements {
+            match stmt.stmt_kind_ref() {
+                Ok(
+                    StmtKind::StorageLive(_)
+                    | StmtKind::StorageDead(_)
+                    | StmtKind::Borrowck(_)
+                    | StmtKind::PlaceMention(_),
+                ) => {}
+                Ok(StmtKind::Assert(assert)) if helper.is_slot_index_overflow(assert) => {}
+                Ok(StmtKind::Assign(place, rv)) => {
+                    if owned_place_base(place).is_none() {
+                        stores.push((place, rv));
+                    }
+                }
+                _ if stmt_kind_is_nop(stmt) => {}
+                _ => return None,
+            }
+        }
+        match block.term_ref(llbc) {
+            Ok(
+                TermKind::Goto { .. }
+                | TermKind::Return
+                | TermKind::Switch { .. }
+                | TermKind::UndefinedBehavior,
+            ) => {}
+            Ok(TermKind::Assert { assert, .. }) if helper.is_slot_index_overflow(assert) => {}
+            Ok(TermKind::Call { call, .. }) => {
+                owned_place_base(&call.dest)?;
+                match classify_call(call, llbc) {
+                    Some((Leaf::Get | Leaf::PinIfOwned | Leaf::Normalize, _)) => {}
+                    Some((Leaf::Publish, method)) if publish.is_none() => {
+                        publish = Some((bb, block, call, usize::from(method)));
+                    }
+                    Some((Leaf::Set, method)) => sets.push((bb, call, usize::from(method))),
+                    Some(_) => return None,
+                    None if is_pin_helper_query(call, llbc)
+                        || helper_slot_read(call, llbc).is_some() => {}
+                    None => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    // The call is replaced by a straight continuation (`inline.py`
+    // `BaseInliner.copy_block` keeps a loop of the callee).
+    if !helper.is_acyclic() {
+        return None;
+    }
+    let (unconditional, reaches_return) = helper.unconditional_blocks();
+    if let Some((bb, block, call, at)) = publish {
+        if !sets.is_empty()
+            || !stores.is_empty()
+            || !unconditional.contains(&bb)
+            || !helper.returns(place_local(&call.dest)?)
+        {
+            return None;
+        }
+        let (si, _) = resolve_published_array(block, call.args.get(at).and_then(operand_local))?;
+        let Ok(StmtKind::Assign(array, Rvalue::Aggregate(_, elements))) =
+            block.statements[si].stmt_kind_ref()
+        else {
+            return None;
+        };
+        helper.defs.get(&place_local(array)?)?.as_ref()?;
+        let fields: Option<Vec<ArgProj>> = elements.iter().map(|op| helper.field(op)).collect();
+        return fields
+            .filter(|fields| !fields.is_empty())
+            .map(ArgSlotHelper::Publish);
+    }
+    if !local0_is_unit(&body, llbc) {
+        return None;
+    }
+    let mut index_arg = None;
+    let mut slots: Vec<(usize, ArgProj)> = Vec::new();
+    let mut pair = |arg: usize, offset: usize, proj: ArgProj| {
+        let clash = slots
+            .iter()
+            .any(|(o, p)| *o == offset || (p.arg, &p.fields) == (proj.arg, &proj.fields));
+        if clash || *index_arg.get_or_insert(arg) != arg {
+            return None;
+        }
+        slots.push((offset, proj));
+        Some(())
+    };
+    match (sets.is_empty(), stores.is_empty()) {
+        (false, true) => {
+            if !reaches_return {
+                return None;
+            }
+            for (bb, call, at) in &sets {
+                if !unconditional.contains(bb) {
+                    return None;
+                }
+                let (arg, offset) = helper.index(call.args.get(*at)?, HELPER_HOPS)?;
+                pair(arg, offset, helper.field(call.args.get(at + 1)?)?)?;
+            }
+            Some(ArgSlotHelper::Set {
+                index_arg: index_arg?,
+                slots,
+            })
+        }
+        (true, false) => {
+            for (place, rv) in &stores {
+                let HelperValue::Arg(proj) = helper.place(place, HELPER_HOPS)? else {
+                    return None;
+                };
+                let HelperValue::Slot { arg, offset } = helper.rvalue(rv, HELPER_HOPS)? else {
+                    return None;
+                };
+                if proj.fields.is_empty() {
+                    return None;
+                }
+                pair(arg, offset, proj)?;
+            }
+            Some(ArgSlotHelper::Reload {
+                index_arg: index_arg?,
+                slots,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Classify a callee that publishes an array of argument fields, reloads root
+/// slots into argument fields, or sets root slots from argument fields.
+fn classify_arg_array(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+) -> Option<(Leaf, bool)> {
+    let leaf = match arg_slot_helper(call, llbc)? {
+        ArgSlotHelper::Publish(_) => Leaf::PublishArgArray,
+        ArgSlotHelper::Reload { .. } => Leaf::ReloadArgSlots,
+        ArgSlotHelper::Set { .. } => Leaf::SetArgSlots,
+    };
+    Some((leaf, false))
+}
+
 /// Classify a call, or look through a wrapper whose body is copies/casts
 /// around classified leaves. The wrapper is identified by that shape, not
 /// by a path name.
@@ -2643,6 +3235,9 @@ fn classify_or_look_through_with_root_stack(
     // paint the call as `Get` / `Close`.
     if call_is_anchor_identity(call, llbc) {
         return None;
+    }
+    if let Some(class) = classify_arg_array(call, llbc) {
+        return Some(class);
     }
     look_through(call, llbc, root_stack, in_flight, allow_cached).map(|leaf| (leaf, false))
 }
@@ -3818,7 +4413,19 @@ struct EraseWalk<'a> {
     /// The body publishes pins a callee would read. Cached-slot-only
     /// bodies are not gated on stack-sensitive callees.
     publishes: bool,
+    /// The field each slot is written from. `None` when a slot is also
+    /// written from something else.
+    slot_sources: HashMap<usize, Option<CallerField>>,
+    /// Fields a [`Leaf::ReloadArgSlots`] writes from a slot.
+    /// The blocks whose call writes each slot.
+    slot_write_blocks: HashMap<usize, Vec<usize>>,
+    /// The slot, the field and the block of every dropped reload.
+    reloaded_fields: Vec<(usize, CallerField, usize)>,
 }
+
+/// A field of the object a caller local names: the local, whether the path
+/// starts with a `Deref`, and the field indices.
+type CallerField = (usize, bool, Vec<u64>);
 
 impl<'a> EraseWalk<'a> {
     fn emit(&self) -> bool {
@@ -4326,9 +4933,155 @@ impl<'a> EraseWalk<'a> {
         }
     }
 
-    fn record_slot_ty(&mut self, depth: usize, ty: &Value) -> Result<(), Refusal> {
+    /// The caller field a helper names by `proj`, on the object its argument
+    /// was reborrowed from. `None` when that object's local is reassigned.
+    fn caller_field(
+        &self,
+        call: &majit_charon_reader::ullbc::CallPayload,
+        proj: &ArgProj,
+    ) -> Option<CallerField> {
+        let (local, deref, mut fields) = place_base_proj(operand_place(call.args.get(proj.arg)?)?)?;
+        if !fields.is_empty() && proj.deref {
+            return None;
+        }
+        fields.extend(&proj.fields);
+        self.root_field((local, deref || proj.deref, fields))
+    }
+
+    /// `field` on the local its base was copied or reborrowed from.
+    fn root_field(&self, (mut local, deref, fields): CallerField) -> Option<CallerField> {
+        for _ in 0..HELPER_HOPS {
+            let assigns = self.stmt_assigned.get(&local).copied().unwrap_or(0);
+            let called = self.call_dests.contains(local);
+            if (1..=self.arg_count).contains(&local) {
+                return (assigns == 0 && !called).then_some((local, deref, fields));
+            }
+            if assigns == 0 {
+                return self.single_def(local).then_some((local, deref, fields));
+            }
+            if assigns != 1 || called {
+                return None;
+            }
+            local = self.reborrow_source(local)?;
+        }
+        None
+    }
+
+    /// Whether `field`, or an object it is a part of, is written after a write
+    /// of slot `k` and before the call of block `reload`. A mutable borrow of
+    /// the field counts as a write: a call can store through it. A reborrow of
+    /// the whole object does not: every method call has one.
+    fn writes_field_between(&self, k: usize, field: &CallerField, reload: usize) -> bool {
+        let writes = |place: &Place| {
+            if place_local(place).is_some() {
+                return false;
+            }
+            let Some(written) = place_base_proj(place) else {
+                return false;
+            };
+            match self.root_field(written.clone()) {
+                Some((local, deref, fields)) => {
+                    (local, deref) == (field.0, field.1) && field.2.starts_with(&fields)
+                }
+                None => written.2 == field.2,
+            }
+        };
+        let reaches = |from: Vec<u64>, to: usize| {
+            let mut seen = vec![false; self.body.body().len()];
+            let mut work = from;
+            while let Some(bb) = work.pop() {
+                let bb = bb as usize;
+                if bb == to {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[bb], true) {
+                    work.extend(erase_forward_successors(self.body, self.llbc, bb));
+                }
+            }
+            false
+        };
+        let after = |bb: usize| erase_forward_successors(self.body, self.llbc, bb);
+        let slot_writes = self
+            .slot_write_blocks
+            .get(&k)
+            .map_or(&[][..], Vec::as_slice);
+        self.body.body().iter().enumerate().any(|(bb, block)| {
+            let by_stmt = block.statements.iter().any(|stmt| {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    return false;
+                };
+                let borrows = matches!(
+                    &rvalue,
+                    Rvalue::Ref { place, kind, .. } | Rvalue::RawPtr { place, kind, .. }
+                        if ref_kind_mutates(kind)
+                            && place_base_proj(place).is_some_and(|(_, _, fields)| !fields.is_empty())
+                            && writes(place)
+                );
+                borrows || writes(&place)
+            });
+            // The write of a call comes after the call, so not before a reload
+            // in the same block.
+            let by_call = matches!(
+                block.term_ref(self.llbc),
+                Ok(TermKind::Call { call, .. }) if writes(&call.dest)
+            );
+            (by_stmt && reaches(vec![bb as u64], reload) || by_call && reaches(after(bb), reload))
+                && slot_writes.iter().any(|&write| reaches(after(write), bb))
+        })
+    }
+
+    /// The local `local` copies or reborrows (`l` or `&*l`).
+    fn reborrow_source(&self, local: usize) -> Option<usize> {
+        for (bb, block) in self.body.body().iter().enumerate() {
+            if !self.forward_blocks[bb] {
+                continue;
+            }
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(place, rv)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                if place_local(place) != Some(local) {
+                    continue;
+                }
+                return match rv {
+                    Rvalue::Use(op, _) => operand_local(op),
+                    Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                        deref_of_local(place)
+                    }
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    fn note_slot_source(&mut self, k: usize, source: Option<CallerField>, bb: usize) {
+        self.slot_write_blocks.entry(k).or_default().push(bb);
+        self.slot_sources
+            .entry(k)
+            .and_modify(|s| {
+                if *s != source {
+                    *s = None;
+                }
+            })
+            .or_insert(source);
+    }
+
+    /// A write of slot `depth` from a value that is not a caller field.
+    fn record_slot_ty(&mut self, depth: usize, ty: &Value, bb: usize) -> Result<(), Refusal> {
+        self.record_slot_write(depth, ty, None, bb)
+    }
+
+    fn record_slot_write(
+        &mut self,
+        depth: usize,
+        ty: &Value,
+        source: Option<CallerField>,
+        bb: usize,
+    ) -> Result<(), Refusal> {
         if let Some(plan) = self.plan.as_mut() {
             record_slot_ty(plan, depth, ty)?;
+            self.note_slot_source(depth, source, bb);
         }
         Ok(())
     }
@@ -5028,7 +5781,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         let obj = args_json.get(0).ok_or("pin-value-untyped")?;
                         let ty = operand_json_ty(obj).ok_or("pin-value-untyped")?;
                         cx.ensure_slot_ty(ty.clone());
-                        cx.record_slot_ty(depth, &ty)?;
+                        cx.record_slot_ty(depth, &ty, bb)?;
                         if cx.emit() {
                             stmts.push(assign_json(
                                 local_place_json(cx.slot_local(depth), &ty),
@@ -5040,7 +5793,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                 let element = args_json.get(1 + i).ok_or("pin-value-untyped")?;
                                 let ty = operand_json_ty(element).ok_or("pin-value-untyped")?;
                                 cx.ensure_slot_ty(ty.clone());
-                                cx.record_slot_ty(depth + 1 + i, &ty)?;
+                                cx.record_slot_ty(depth + 1 + i, &ty, bb)?;
                                 if cx.emit() {
                                     stmts.push(assign_json(
                                         local_place_json(cx.slot_local(depth + 1 + i), &ty),
@@ -5060,7 +5813,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                         let ty = operand_json_ty(element)
                                             .ok_or("publish-element-untyped")?;
                                         cx.ensure_slot_ty(ty.clone());
-                                        cx.record_slot_ty(depth + 1 + i, &ty)?;
+                                        cx.record_slot_ty(depth + 1 + i, &ty, bb)?;
                                         inserted.push(assign_json(
                                             local_place_json(cx.slot_local(depth + 1 + i), &ty),
                                             json!({ "Use": [copy_operand_json(element), "Yes"] }),
@@ -5123,7 +5876,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             .cloned()
                             .ok_or("pin-value-untyped")?;
                         cx.ensure_slot_ty(ty.clone());
-                        cx.record_slot_ty(depth, &ty)?;
+                        cx.record_slot_ty(depth, &ty, bb)?;
                         if cx.emit() {
                             let copied = copy_operand_json(value);
                             stmts.push(assign_json(
@@ -5173,7 +5926,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                     .cloned()
                                     .ok_or("publish-element-untyped")?;
                                 cx.ensure_slot_ty(ty.clone());
-                                cx.record_slot_ty(depth + i, &ty)?;
+                                cx.record_slot_ty(depth + i, &ty, bb)?;
                                 inserted.push(assign_json(
                                     local_place_json(cx.slot_local(depth + i), &ty),
                                     json!({ "Use": [copy_operand_json(element), "Yes"] }),
@@ -5542,6 +6295,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             cx.check_slot_read(k, relative, floor, depth, lo, true)?;
                             if cx.emit() {
                                 let ty = cx.slot_ty_at(k).ok_or("set-before-any-pin")?;
+                                cx.note_slot_source(k, None, bb);
                                 stmts.push(assign_json(
                                     local_place_json(cx.slot_local(k), &ty),
                                     json!({ "Use": [copy_operand_json(&args_json[arg0 + 1]), "Yes"] }),
@@ -5659,6 +6413,85 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             cx.bind(dest, Special::ReloadedRoot)?;
                         }
                     }
+                    Leaf::PublishArgArray => {
+                        let Some(ArgSlotHelper::Publish(projs)) = arg_slot_helper(call, llbc)
+                        else {
+                            return Err("publish-array-unresolved".into());
+                        };
+                        if let Some(dest) = dest {
+                            cx.bind(
+                                dest,
+                                Special::Index {
+                                    k: depth,
+                                    relative: false,
+                                    floor: 0,
+                                },
+                            )?;
+                        }
+                        for proj in &projs {
+                            let value = caller_arg_proj_operand(args_json, proj, llbc)
+                                .ok_or("publish-element-untyped")?;
+                            let ty = operand_json_ty(&value)
+                                .or_else(|| value.get("Read").and_then(|p| p.get("ty")).cloned())
+                                .or_else(|| proj.tys.last().cloned())
+                                .ok_or("pin-slice-untyped")?;
+                            cx.ensure_slot_ty(ty.clone());
+                            let source = cx.caller_field(call, proj);
+                            cx.record_slot_write(depth, &ty, source, bb)?;
+                            if cx.emit() {
+                                stmts.push(assign_json(
+                                    local_place_json(cx.slot_local(depth), &ty),
+                                    json!({ "Use": [value, "Yes"] }),
+                                ));
+                            }
+                            pin_depth(&mut depth, &mut lo, 1);
+                            cx.bump_slot_count(depth);
+                        }
+                    }
+                    Leaf::ReloadArgSlots => {
+                        let Some(ArgSlotHelper::Reload { index_arg, slots }) =
+                            arg_slot_helper(call, llbc)
+                        else {
+                            return Err("unmodeled-use".into());
+                        };
+                        let (k, relative, floor) = cx.slot_index_of(call, index_arg)?;
+                        for (offset, proj) in &slots {
+                            let k = k + offset;
+                            cx.check_slot_read(k, relative, floor, depth, lo, false)?;
+                            if cx.emit() {
+                                // `pop_roots` of the livevar this slot was
+                                // written from: nothing moves in a jitcode, so
+                                // the field already is that value.
+                                let field = cx
+                                    .caller_field(call, proj)
+                                    .ok_or("reload-field-unresolved")?;
+                                cx.reloaded_fields.push((k, field, bb));
+                            }
+                        }
+                    }
+                    Leaf::SetArgSlots => {
+                        let Some(ArgSlotHelper::Set { index_arg, slots }) =
+                            arg_slot_helper(call, llbc)
+                        else {
+                            return Err("unmodeled-use".into());
+                        };
+                        let (k, relative, floor) = cx.slot_index_of(call, index_arg)?;
+                        for (offset, proj) in &slots {
+                            let k = k + offset;
+                            cx.check_slot_read(k, relative, floor, depth, lo, true)?;
+                            if cx.emit() {
+                                let value = caller_arg_proj_operand(args_json, proj, llbc)
+                                    .ok_or("set-slice-untyped")?;
+                                let ty = cx.slot_ty_at(k).ok_or("set-before-any-pin")?;
+                                let source = cx.caller_field(call, proj);
+                                cx.note_slot_source(k, source, bb);
+                                stmts.push(assign_json(
+                                    local_place_json(cx.slot_local(k), &ty),
+                                    json!({ "Use": [value, "Yes"] }),
+                                ));
+                            }
+                        }
+                    }
                     Leaf::RawPush => {
                         let dest = dest.ok_or("index-dest-projected")?;
                         let value = args_json.get(0).ok_or("pin-value-untyped")?;
@@ -5681,7 +6514,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         } else {
                             let ty = operand_json_ty(value).ok_or("pin-value-untyped")?;
                             cx.ensure_slot_ty(ty.clone());
-                            cx.record_slot_ty(depth, &ty)?;
+                            cx.record_slot_ty(depth, &ty, bb)?;
                             if cx.emit() {
                                 stmts.push(assign_json(
                                     local_place_json(cx.slot_local(depth), &ty),
@@ -6012,6 +6845,9 @@ fn analyze_in(
             owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
+            slot_sources: HashMap::new(),
+            slot_write_blocks: HashMap::new(),
+            reloaded_fields: Vec::new(),
         };
         run_erase_walk(&mut cx)?;
     }
@@ -6093,8 +6929,36 @@ fn analyze_in(
             owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
+            slot_sources: HashMap::new(),
+            slot_write_blocks: HashMap::new(),
+            reloaded_fields: Vec::new(),
         };
         run_erase_walk(&mut cx)?;
+        // The reload is dropped because the field still is what the slot was
+        // written from. A slot with another source would have to be stored.
+        if cx
+            .reloaded_fields
+            .iter()
+            .any(|(k, field, _)| cx.slot_sources.get(k) != Some(&Some(field.clone())))
+        {
+            return Err("reload-of-another-field".into());
+        }
+        // A field written after the publish no longer is the slot's value.
+        // A call in between that gets the whole object can replace the field
+        // too. The slot is the collector's copy of the livevar, not a saved
+        // value: such a callee publishes the new value
+        // (`RDict::publish_table_to_pin`) or the helper keeps the field
+        // (`RDict::reload_table_and_entries`), so the field is the livevar on
+        // both sides. No graph has `push_roots` / `pop_roots` before
+        // `ShadowStackFrameworkGCTransformer`, which runs after the jitcodes
+        // are made.
+        if cx
+            .reloaded_fields
+            .iter()
+            .any(|(k, field, bb)| cx.writes_field_between(*k, field, *bb))
+        {
+            return Err("reload-of-a-written-field".into());
+        }
     }
     plan.specials = emit_specials;
 
@@ -7604,6 +8468,9 @@ fn independent_leaf_plan(
             | Leaf::RawPush
             | Leaf::RawGet
             | Leaf::RawPopTo
+            | Leaf::PublishArgArray
+            | Leaf::ReloadArgSlots
+            | Leaf::SetArgSlots
             | Leaf::Unmodeled => continue,
         };
         plan.terms.insert(
@@ -9532,6 +10399,9 @@ fn stack_walk_with_getters(
                                 }
                             }
                             Leaf::Pin | Leaf::ItemsPush => depth = depth.add(1),
+                            // `classify_call` does not answer an argument-slot helper:
+                            // its own effect is resolved like any other callee's.
+                            Leaf::PublishArgArray => depth = depth.after_unknown_push(),
                             Leaf::Publish => {
                                 let slice = call.args.get(arg0).and_then(operand_local);
                                 if let Some(n) = resolve_published_array_len(block, slice) {
@@ -9559,7 +10429,9 @@ fn stack_walk_with_getters(
                             | Leaf::CacheSlot
                             | Leaf::ResolveSlot
                             | Leaf::SlotTop
-                            | Leaf::Identity => {}
+                            | Leaf::Identity
+                            | Leaf::ReloadArgSlots
+                            | Leaf::SetArgSlots => {}
                             Leaf::RawGet if raw_value.is_operand(call.args.first()) => {
                                 // Value-cell: the word is the GC ref, not a
                                 // stack index (`shadowstack.py` `push_roots`).
@@ -10241,7 +11113,7 @@ mod tests {
     use crate::test_support::mir_json;
     use majit_charon_reader::Llbc;
     use majit_charon_reader::ullbc::StmtKind;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::Ordering;
 
     fn copy(i: u64) -> serde_json::Value {
@@ -12671,6 +13543,375 @@ mod tests {
         assert_eq!(json_term_forward_targets(&assert_term), vec![4]);
     }
 
+    /// A helper that keeps `(*arg0).f1` and `(*arg0).f0` in two root slots,
+    /// the shape of `RDict::pin_table_and_entries` and its two inverses.
+    struct ArgSlotFixture;
+
+    impl ArgSlotFixture {
+        const PUBLISH: u64 = 16;
+        const RELOAD: u64 = 17;
+        const SET: u64 = 18;
+        const CALLER: u64 = 19;
+
+        fn field(field: u64) -> Value {
+            let object = json!({"kind": {"Projection": [place(1), "Deref"]}, "ty": ty()});
+            json!({"kind": {"Projection": [object, {"Field": [null, field]}]}, "ty": ty()})
+        }
+
+        fn use_of(place: Value) -> Value {
+            json!({"Use": [{"Read": place}, "Yes"]})
+        }
+
+        /// Local 1 is the `&mut` receiver; local 0 is `()` or a word.
+        fn body(args: u64, unit: bool, blocks: Vec<Value>) -> Value {
+            let locals: Vec<Value> = (0..9u64)
+                .map(|i| match i {
+                    0 if unit => local_ty(
+                        0,
+                        json!({"Adt": {
+                            "id": 0,
+                            "builtin": "Tuple",
+                            "generics": mir_json::no_generics()
+                        }}),
+                    ),
+                    1 => local_ty(1, json!({"Ref": ["Erased", ty(), "Mut"]})),
+                    _ => local_decl(i),
+                })
+                .collect();
+            json!({
+                "span": span(),
+                "locals": {"arg_count": args, "locals": locals},
+                "body": blocks
+            })
+        }
+
+        /// Publishes `first` in slot 0 and field 0 in slot 1, then calls `then`.
+        fn publish(first: Value, then: u64) -> Value {
+            Self::body(
+                1,
+                false,
+                vec![
+                    bb_stmts(
+                        vec![
+                            assign_local(3, first),
+                            assign_local(4, Self::use_of(Self::field(0))),
+                            assign_local(
+                                5,
+                                json!({"Aggregate": [
+                                    {"Array": [ty(), usize_lit(2)]},
+                                    [copy(3), copy(4)]
+                                ]}),
+                            ),
+                        ],
+                        call_fun(8, vec![copy(5)], 2, 1),
+                    ),
+                    bb(call_fun(then, vec![copy(1)], 6, 2)),
+                    bb_stmts(
+                        vec![assign_local(0, Self::use_of(place(2)))],
+                        json!("Return"),
+                    ),
+                ],
+            )
+        }
+
+        /// Stores slot 0 in field `first` and slot 1 in field `second`.
+        fn reload(first: u64, second: u64) -> Value {
+            Self::body(
+                2,
+                true,
+                vec![
+                    bb(call_fun(2, vec![copy(2)], 3, 1)),
+                    bb(call_fun(14, vec![copy(2), usize_lit(1)], 4, 2)),
+                    bb_stmts(
+                        vec![assign_local(5, Self::use_of(pair_field(4, 0)))],
+                        call_fun(2, vec![copy(5)], 6, 3),
+                    ),
+                    bb_stmts(
+                        vec![
+                            assign_place(Self::field(first), Self::use_of(place(3))),
+                            assign_place(Self::field(second), Self::use_of(place(6))),
+                        ],
+                        json!("Return"),
+                    ),
+                ],
+            )
+        }
+
+        fn set(value: Value) -> Value {
+            Self::body(
+                2,
+                true,
+                vec![
+                    bb_stmts(
+                        vec![assign_local(3, value)],
+                        call_fun(11, vec![copy(2), copy(3)], 4, 1),
+                    ),
+                    bb(json!("Return")),
+                ],
+            )
+        }
+
+        fn llbc(publish: Value, reload: Value, set: Value) -> Llbc {
+            Self::llbc_of(publish, reload, set, vec![])
+        }
+
+        /// The caller runs `between` after the publish and before the reload.
+        fn llbc_of(publish: Value, reload: Value, set: Value, between: Vec<Value>) -> Llbc {
+            let unstructured = |body: Value| json!({ "Unstructured": body });
+            let receiver =
+                || json!({"Read": {"kind": {"Local": 1}, "ty": {"Ref": ["Erased", ty(), "Mut"]}}});
+            let caller = Self::body(
+                1,
+                true,
+                vec![
+                    bb(call_fun(1, vec![], 2, 1)),
+                    bb(call_fun(Self::PUBLISH, vec![receiver()], 3, 2)),
+                    bb_stmts(
+                        between,
+                        call_fun(Self::RELOAD, vec![receiver(), copy(3)], 4, 3),
+                    ),
+                    bb(drop_local(2, 4)),
+                    bb(json!("Return")),
+                ],
+            );
+            let root = |id: u64, name: &str| {
+                opaque_fun(id, &["pyre_object", "gc_roots", name], json!("Opaque"))
+            };
+            let file = json!({
+                "charon_version": "t",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": "c",
+                    "fun_decls": [
+                        null,
+                        root(1, "push_roots"),
+                        root(2, "shadow_stack_get"),
+                        root(3, "shadow_stack_len"),
+                        root(4, "pin_root"),
+                        null,
+                        null,
+                        null,
+                        root(8, "pin_roots"),
+                        null,
+                        null,
+                        root(11, "shadow_stack_set"),
+                        opaque_fun(
+                            12,
+                            &["pyre_object", "gc_hook", "gc_store_write_barrier"],
+                            json!("Opaque")
+                        ),
+                        opaque_fun(13, &["other", "count_a_store"], json!("Opaque")),
+                        opaque_fun(
+                            14,
+                            &["core", "intrinsics", "add_with_overflow"],
+                            json!("Opaque")
+                        ),
+                        null,
+                        opaque_fun(Self::PUBLISH, &["lib", "publish"], unstructured(publish)),
+                        opaque_fun(Self::RELOAD, &["lib", "reload"], unstructured(reload)),
+                        opaque_fun(Self::SET, &["lib", "set"], unstructured(set)),
+                        opaque_fun(Self::CALLER, &["lib", "caller"], unstructured(caller))
+                    ]
+                }
+            });
+            let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+            llbc.mark_stack_sensitive_fns_complete();
+            llbc
+        }
+
+        /// What `helper` is read as, spelled `kind slot<-field ...`.
+        fn read(llbc: &Llbc, helper: u64) -> Option<String> {
+            let args = vec![copy(1), copy(3)];
+            let body = body_of(
+                4,
+                vec![bb(call_fun(helper, args, 2, 1)), bb(json!("Return"))],
+            );
+            let Ok(TermKind::Call { call, .. }) = body.body()[0].term_ref(llbc) else {
+                panic!("fixture call");
+            };
+            let spell = |kind: &str, slots: Vec<(usize, ArgProj)>| {
+                slots.iter().fold(kind.to_string(), |s, (slot, proj)| {
+                    format!("{s} {slot}={}.{:?}", proj.arg, proj.fields)
+                })
+            };
+            Some(match arg_slot_helper(call, llbc)? {
+                ArgSlotHelper::Publish(fields) => {
+                    spell("publish", fields.into_iter().enumerate().collect())
+                }
+                ArgSlotHelper::Reload { index_arg, slots } => {
+                    spell(&format!("reload@{index_arg}"), slots)
+                }
+                ArgSlotHelper::Set { index_arg, slots } => {
+                    spell(&format!("set@{index_arg}"), slots)
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn arg_slot_helper_names_the_slot_of_every_field() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let llbc = X::llbc(X::publish(field(1), 12), X::reload(1, 0), X::set(field(1)));
+        assert_eq!(
+            X::read(&llbc, X::PUBLISH).as_deref(),
+            Some("publish 0=0.[1] 1=0.[0]")
+        );
+        assert_eq!(
+            X::read(&llbc, X::RELOAD).as_deref(),
+            Some("reload@1 0=0.[1] 1=0.[0]")
+        );
+        assert_eq!(X::read(&llbc, X::SET).as_deref(), Some("set@1 0=0.[1]"));
+    }
+
+    /// A call the root protocol does not name is an effect of the helper; the
+    /// erase would drop it with the call.
+    #[test]
+    fn arg_slot_helper_refuses_an_unknown_call() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let llbc = X::llbc(X::publish(field(1), 13), X::reload(1, 0), X::set(field(1)));
+        assert_eq!(X::read(&llbc, X::PUBLISH), None);
+    }
+
+    /// The overflow check of a slot index goes with the index. Any other
+    /// assertion can fail, and the erase would drop it.
+    #[test]
+    fn arg_slot_helper_refuses_an_assertion_of_the_helper() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let read = |assert: Value, as_stmt: bool| {
+            let mut reload = X::reload(1, 0);
+            let blocks = reload["body"].as_array_mut().expect("blocks");
+            if as_stmt {
+                let stmts = blocks[2]["statements"].as_array_mut().expect("statements");
+                stmts.insert(
+                    0,
+                    json!({"kind": {"Assert": assert}, "comments_before": [], "span": span()}),
+                );
+            } else {
+                let last = blocks.len() as u64;
+                blocks[1]["terminator"]["kind"]["Call"]["target"] = json!(last);
+                blocks.push(bb(json!({
+                    "Assert": {"assert": assert, "target": 2, "on_unwind": 99}
+                })));
+            }
+            let llbc = X::llbc(X::publish(field(1), 12), reload, X::set(field(1)));
+            X::read(&llbc, X::RELOAD)
+        };
+        let assert = |cond: Value, expected: bool| json!({"cond": {"Read": cond}, "expected": expected, "check_kind": null});
+        for as_stmt in [false, true] {
+            assert_eq!(
+                read(assert(pair_field(4, 1), false), as_stmt).as_deref(),
+                Some("reload@1 0=0.[1] 1=0.[0]")
+            );
+            for other in [assert(pair_field(4, 1), true), assert(X::field(2), true)] {
+                assert_eq!(read(other, as_stmt), None);
+            }
+        }
+    }
+
+    /// A slot holds the livevar itself (`shadowstack.py` `push_roots`), not a
+    /// value computed from it.
+    #[test]
+    fn arg_slot_helper_refuses_a_computed_value() {
+        type X = ArgSlotFixture;
+        let negated = json!({"UnaryOp": ["Not", {"Read": X::field(1)}]});
+        let llbc = X::llbc(
+            X::publish(negated.clone(), 12),
+            X::reload(1, 0),
+            X::set(negated),
+        );
+        assert_eq!(X::read(&llbc, X::PUBLISH), None);
+        assert_eq!(X::read(&llbc, X::SET), None);
+    }
+
+    /// The erase drops a reload because nothing moves in a jitcode. That holds
+    /// only for the field the slot was written from.
+    #[test]
+    fn erase_drops_a_reload_only_into_the_published_field() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let verdict = |reload: Value| {
+            let llbc = X::llbc(X::publish(field(1), 12), reload, X::set(field(1)));
+            let fd = llbc.fn_by_id(X::CALLER).expect("caller");
+            let body = fd.unstructured().expect("caller body");
+            analyze(&body, &llbc).map(|plan| plan.is_some())
+        };
+        assert_eq!(verdict(X::reload(1, 0)), Ok(true));
+        for other in [X::reload(0, 1), X::reload(1, 2)] {
+            assert_eq!(verdict(other), Err("reload-of-another-field".into()));
+        }
+    }
+
+    /// `pop_roots` gives the field its published value back. A write in
+    /// between makes that a store the erase must not drop.
+    #[test]
+    fn erase_refuses_a_reload_of_a_field_written_after_the_publish() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let verdict = |between: Value| {
+            let llbc = X::llbc_of(
+                X::publish(field(1), 12),
+                X::reload(1, 0),
+                X::set(field(1)),
+                vec![between],
+            );
+            let fd = llbc.fn_by_id(X::CALLER).expect("caller");
+            let body = fd.unstructured().expect("caller body");
+            analyze(&body, &llbc).map(|plan| plan.is_some())
+        };
+        let write = |i| assign_place(X::field(i), X::use_of(place(5)));
+        let borrow = |i, kind: &str| {
+            assign_local(
+                5,
+                json!({"Ref": {"place": X::field(i), "kind": kind, "ptr_metadata": null}}),
+            )
+        };
+        let reborrow = assign_local(
+            5,
+            json!({"Ref": {"place": deref_place(1), "kind": "Mut", "ptr_metadata": null}}),
+        );
+        // A write of another field and a shared borrow keep the value.
+        for kept in [write(2), borrow(2, "Mut"), borrow(1, "Shared"), reborrow] {
+            assert_eq!(verdict(kept), Ok(true));
+        }
+        for written in [write(0), write(1), borrow(0, "Mut"), borrow(1, "Mut")] {
+            assert_eq!(verdict(written), Err("reload-of-a-written-field".into()));
+        }
+    }
+
+    /// The erase continues after the call, so a helper that can loop is not
+    /// the root protocol alone.
+    #[test]
+    fn arg_slot_helper_refuses_a_loop() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let mut reload = X::reload(1, 0);
+        let last = reload["body"].as_array().expect("blocks").len() - 1;
+        reload["body"][last]["terminator"]["kind"] = json!({"Goto": {"target": 0}});
+        let llbc = X::llbc(X::publish(field(1), 12), reload, X::set(field(1)));
+        assert_eq!(X::read(&llbc, X::RELOAD), None);
+    }
+
+    /// Every projection of a nested argument field has the type it selects.
+    #[test]
+    fn caller_arg_projection_types_every_step() {
+        let (outer, inner) = (json!("outer"), json!("inner"));
+        let proj = ArgProj {
+            arg: 0,
+            deref: false,
+            fields: vec![2, 1],
+            tys: vec![outer.clone(), inner.clone()],
+        };
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        let llbc = X::llbc(X::publish(field(1), 12), X::reload(1, 0), X::set(field(1)));
+        let operand = caller_arg_proj_operand(&json!([copy(1)]), &proj, &llbc).expect("operand");
+        assert_eq!(operand["Read"]["ty"], inner);
+        assert_eq!(operand["Read"]["kind"]["Projection"][0]["ty"], outer);
+    }
+
     /// A BinaryOp in the wrapper body is not a copy/cast forward of the
     /// leaf (`inline.py` `BaseInliner.copy_block`). Look-through refuses.
     #[test]
@@ -14658,6 +15899,173 @@ mod tests {
                 .is_some_and(|p| p.rsplit("::").next() == Some("push_roots"))
             {
                 panic!("push_roots survived erase of w_module_dict_setitem_str_internal");
+            }
+        }
+    }
+
+    /// The jitted `RDict<i64, *mut PyObject, _>::insert` reaches two root
+    /// brackets (`ll_dict_setitem_lookup_done_orig`,
+    /// `replace_entries_array`), and the clause-spec copy of each
+    /// (`CrateLowering::declare_spec` / `FunctionDesc.cachedgraph`) has none:
+    /// the table pins are helpers that publish, reload and set argument
+    /// fields (`framework.py` `gct_direct_call`).
+    #[test]
+    fn instantiated_rdict_int_key_store_brackets_are_scalar_replaced() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/llbc/pyre-object.ullbc"
+        );
+        if !std::path::Path::new(path).is_file() {
+            return;
+        }
+        let llbc = Llbc::load(path).expect("load pyre-object llbc");
+        let skipped = super::super::LoweringSkips::default();
+        let tomb = HashSet::new();
+        let gc = super::super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+        let empty_raw = HashSet::new();
+        let state = super::super::CrateLoweringState::new(
+            &llbc,
+            &tomb,
+            HashMap::new(),
+            skipped,
+            &gc,
+            &empty_raw,
+            None,
+            None,
+            crate::codewriter::call::StructLayoutTable::default(),
+            &[],
+        );
+        let lowering =
+            super::super::CrateLowering::new(&llbc, crate::HostStaticAddrs::default(), &[], &state);
+        let store = fun_ending(&llbc, "::w_dict_store_int_strategy");
+        let mut body = store.unstructured().expect("store body");
+        for (callee, bracketed) in [
+            ("::insert", false),
+            ("::setitem", false),
+            ("::setitem_with_hash", false),
+            ("::ll_dict_setitem_lookup_done", false),
+            ("::ll_dict_setitem_lookup_done_orig", true),
+            ("::ll_dict_grow", false),
+            ("::ll_dict_grow_orig", false),
+            ("::replace_entries_array", true),
+        ] {
+            let fd = first_callee_ending(&body, &llbc, callee)
+                .unwrap_or_else(|| panic!("{callee} is called"));
+            let template = fd.unstructured().expect("template body");
+            assert_eq!(
+                first_callee_ending(&template, &llbc, "::push_roots").is_some(),
+                bracketed,
+                "{callee} opens a root bracket"
+            );
+            let generics = first_call_generics(&body, &llbc, fd.def_id).expect("call generics");
+            body = declare_clause_spec(&lowering, &llbc, fd, &generics)
+                .body
+                .body
+                .clone();
+            assert_no_root_bracket_calls(&body, &llbc, callee);
+        }
+    }
+
+    fn fun_ending<'a>(llbc: &'a Llbc, suffix: &str) -> &'a FunDecl {
+        llbc.iter_local_fns()
+            .find(|fd| fd.item_meta.name_path_str().ends_with(suffix))
+            .unwrap_or_else(|| panic!("{suffix} present"))
+    }
+
+    fn first_callee_ending<'a>(
+        body: &Unstructured,
+        llbc: &'a Llbc,
+        suffix: &str,
+    ) -> Option<&'a FunDecl> {
+        for block in body.body() {
+            if block.is_cleanup {
+                continue;
+            }
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            if callee_path(call, llbc).is_some_and(|path| path.ends_with(suffix)) {
+                return callee_fun_decl(call, llbc);
+            }
+        }
+        None
+    }
+
+    fn declare_clause_spec(
+        lowering: &super::super::CrateLowering<'_>,
+        llbc: &Llbc,
+        fd: &FunDecl,
+        generics: &Value,
+    ) -> super::super::DeclaredSpec {
+        let (types, const_generics) = crate::front::clause_spec::concrete_type_args(generics, llbc)
+            .expect("concrete type args");
+        let trait_refs = crate::front::clause_spec::concrete_trait_refs_or_empty(generics, llbc)
+            .expect("concrete trait refs");
+        let leaf = crate::front::clause_spec::binding_cache_identity(
+            fd,
+            llbc,
+            crate::front::repr_binding::BindingKey::all_one(),
+            Some(generics),
+        )
+        .0
+        .leaf;
+        lowering
+            .declare_spec(crate::front::clause_spec::SpecRequest {
+                fn_id: fd.def_id,
+                leaf,
+                trait_refs,
+                types,
+                const_generics,
+                bindings: crate::front::repr_binding::BindingKey::all_one(),
+            })
+            .expect("declare_spec")
+    }
+
+    fn first_call_generics(body: &Unstructured, llbc: &Llbc, fun_id: u64) -> Option<Value> {
+        for block in body.body() {
+            if block.is_cleanup {
+                continue;
+            }
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            if call_fun_decl_id(call) != Some(fun_id) {
+                continue;
+            }
+            let CallFunc::Regular(reg) = &call.func else {
+                continue;
+            };
+            return Some((*reg.generics).clone());
+        }
+        None
+    }
+
+    fn assert_no_root_bracket_calls(body: &Unstructured, llbc: &Llbc, label: &str) {
+        const FORBIDDEN: &[&str] = &[
+            "push_roots",
+            "pin_root",
+            "pin_roots",
+            "pin_table_and_entries",
+            "reload_table_and_entries",
+            "publish_table_to_pin",
+            "shadow_stack_get",
+            "shadow_stack_len",
+            "root_scope_close",
+            "root_scope_close_word",
+        ];
+        for block in body.body() {
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+                continue;
+            };
+            let Some(path) = callee_path(call, llbc) else {
+                continue;
+            };
+            let leaf = path.rsplit("::").next().unwrap_or(path.as_str());
+            if FORBIDDEN.contains(&leaf) {
+                panic!("{label}: {leaf} survived erase ({path})");
+            }
+            if matches!(classify_call(call, llbc), Some((Leaf::Close, _))) {
+                panic!("{label}: scope-close survived erase ({path})");
             }
         }
     }

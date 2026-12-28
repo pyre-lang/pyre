@@ -197,3 +197,11 @@ pub unsafe extern "C" fn PyObject_ClearWeakRefs(object: *mut CPyObject) {
     };
     crate::baseobjspace::clear_all_weakrefs(object);
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__cpyext__weakrefobject.rs"
+    ));
+}

@@ -9516,14 +9516,7 @@ pub(crate) fn call_result_register(jitcode_index: u32, resume_pc: usize) -> Call
     let code = payload.jitcode.code.as_slice();
     let ops = payload.decoded_ops();
     if let Ok(idx) = ops.binary_search_by_key(&resume_pc, |op| op.next_pc) {
-        return match ops[idx].result_argcode() {
-            'v' => CallResultRegister::Void,
-            bank => code
-                .get(resume_pc - 1)
-                .map_or(CallResultRegister::Unknown, |&color| {
-                    CallResultRegister::Reg(bank, color as usize)
-                }),
-        };
+        return call_result_register_of(code, &ops[idx]);
     }
     if merge_point_assembler_resume(code, resume_pc) {
         return CallResultRegister::Void;
@@ -9531,18 +9524,26 @@ pub(crate) fn call_result_register(jitcode_index: u32, resume_pc: usize) -> Call
     CallResultRegister::Unknown
 }
 
+/// The result register `call` names, read from the byte before its end.
+fn call_result_register_of(
+    code: &[u8],
+    call: &crate::jitcode_runtime::DecodedOp,
+) -> CallResultRegister {
+    match call.result_argcode() {
+        'v' => CallResultRegister::Void,
+        bank => code
+            .get(call.next_pc - 1)
+            .map_or(CallResultRegister::Unknown, |&color| {
+                CallResultRegister::Reg(bank, color as usize)
+            }),
+    }
+}
+
 /// [`call_result_register`] over a jitcode's `code` bytes.
 pub(crate) fn call_result_register_in(code: &[u8], resume_pc: usize) -> CallResultRegister {
     if let Some(call) = crate::jitcode_runtime::decoded_ops(code).find(|op| op.next_pc == resume_pc)
     {
-        return match call.result_argcode() {
-            'v' => CallResultRegister::Void,
-            bank => code
-                .get(resume_pc - 1)
-                .map_or(CallResultRegister::Unknown, |&color| {
-                    CallResultRegister::Reg(bank, color as usize)
-                }),
-        };
+        return call_result_register_of(code, &call);
     }
     // `decoded_ops` missed the op that ends here (`resume_pc == 0`, or a
     // decode hole earlier in the body). The inlined

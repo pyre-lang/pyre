@@ -353,7 +353,8 @@ impl W_BytesIO {
 
     fn read(
         &mut self,
-        #[default(pyre_object::w_none())] w_size: PyObjectRef,
+        #[default(pyre_object::w_none())] size: PyObjectRef,
+        __slash__: (),
     ) -> Result<PyObjectRef, crate::PyError> {
         // interp_bytesio.py read_w plus interp_iobase.py `convert_size`.
         // [3.15-spec] `_io_BytesIO_read_impl` begins with `CHECK_CLOSED`; clinic
@@ -364,7 +365,7 @@ impl W_BytesIO {
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let size = super::iobase_convert_size(w_size)?;
+        let size = super::iobase_convert_size(size)?;
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
         this.check_closed()?;
@@ -375,15 +376,17 @@ impl W_BytesIO {
 
     fn read1(
         &mut self,
-        #[default(pyre_object::w_none())] w_size: PyObjectRef,
+        #[default(pyre_object::w_none())] size: PyObjectRef,
+        __slash__: (),
     ) -> Result<PyObjectRef, crate::PyError> {
         // interp_bytesio.py delegates to read_w.
-        self.read(w_size)
+        self.read(size)
     }
 
     fn readline(
         &mut self,
-        #[default(pyre_object::w_none())] w_limit: PyObjectRef,
+        #[default(pyre_object::w_none())] size: PyObjectRef,
+        __slash__: (),
     ) -> Result<PyObjectRef, crate::PyError> {
         // interp_bytesio.py readline_w plus interp_iobase.py `convert_size`.
         // [3.15-spec] `_io_BytesIO_readline_impl` begins with `CHECK_CLOSED`;
@@ -394,7 +397,7 @@ impl W_BytesIO {
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let limit = super::iobase_convert_size(w_limit)?;
+        let limit = super::iobase_convert_size(size)?;
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
         this.check_closed()?;
@@ -403,7 +406,7 @@ impl W_BytesIO {
         ))
     }
 
-    fn readinto(&mut self, w_buffer: PyObjectRef) -> Result<i64, crate::PyError> {
+    fn readinto(&mut self, buffer: PyObjectRef, __slash__: ()) -> Result<i64, crate::PyError> {
         // interp_bytesio.py readinto_w: hold the writable export through copy.
         // [3.15-spec] `_io_BytesIO_readinto_impl` begins with `CHECK_CLOSED`;
         // clinic `_io_BytesIO_readinto` (`PyObject_GetBuffer`) runs first,
@@ -412,7 +415,7 @@ impl W_BytesIO {
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let mut output = unsafe { crate::builtins::WritableBuffer::acquire(w_buffer)? };
+        let mut output = unsafe { crate::builtins::WritableBuffer::acquire(buffer)? };
         let output = unsafe { output.as_mut_slice() };
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
@@ -426,17 +429,18 @@ impl W_BytesIO {
         self.readinto(w_buffer)
     }
 
-    fn write(&mut self, w_data: PyObjectRef) -> Result<i64, crate::PyError> {
+    fn write(&mut self, b: PyObjectRef, __slash__: ()) -> Result<i64, crate::PyError> {
         // `W_BytesIO.write_w`: check state before acquiring one contiguous
         // read-only buffer, then copy its bytes once.
         self.check_closed()?;
         self.check_exports()?;
-        bytesio_write_body(self.self_obj(), w_data)
+        bytesio_write_body(self.self_obj(), b)
     }
 
     fn truncate(
         &mut self,
-        #[default(pyre_object::w_none())] w_size: PyObjectRef,
+        #[default(pyre_object::w_none())] size: PyObjectRef,
+        __slash__: (),
     ) -> Result<i64, crate::PyError> {
         // [3.15-spec] v3.15.0 `_io_BytesIO_truncate_impl` runs `CHECK_CLOSED` /
         // `CHECK_EXPORTS` before `PyLong_AsLong` only, so a close in `__index__`
@@ -448,18 +452,18 @@ impl W_BytesIO {
         // `r_longlong_w`. The stripe cannot span that `__index__` call.
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
-        let base = pyre_object::gc_roots::pin_roots(&[self.self_obj(), w_size]);
+        let base = pyre_object::gc_roots::pin_roots(&[self.self_obj(), size]);
         let pos = {
             let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(base));
             let this = Self::from_slot(base);
             this.check_exports()?;
             this.tell_pos()
         };
-        let w_size = pyre_object::gc_roots::shadow_stack_get(base + 1);
-        let size = if unsafe { pyre_object::is_none(w_size) } {
+        let size = pyre_object::gc_roots::shadow_stack_get(base + 1);
+        let size = if unsafe { pyre_object::is_none(size) } {
             pos
         } else {
-            crate::baseobjspace::index_int_w_preserve_negative(w_size)?
+            crate::baseobjspace::index_int_w_preserve_negative(size)?
         };
         if size < 0 {
             return Err(crate::PyError::value_error(format!(
@@ -514,6 +518,7 @@ impl W_BytesIO {
         &mut self,
         pos: PyObjectRef,
         #[default(0)] whence: PyIndexCInt,
+        __slash__: (),
     ) -> Result<i64, crate::PyError> {
         // W_BytesIO.seek_w `@unwrap_spec(pos=r_longlong, whence=int)`.
         // Overflow of pos is OverflowError from `index_int_w` before the
@@ -638,12 +643,12 @@ impl W_BytesIO {
         ]))
     }
 
-    fn __setstate__(&mut self, w_state: PyObjectRef) -> Result<(), crate::PyError> {
+    fn __setstate__(&mut self, object: PyObjectRef, __slash__: ()) -> Result<(), crate::PyError> {
         // interp_bytesio.py:212-227.
         self.check_closed()?;
         let _roots = pyre_object::gc_roots::push_roots();
         let slot = self.pin_self();
-        let state_slot = pyre_object::gc_roots::pin_roots(&[w_state]);
+        let state_slot = pyre_object::gc_roots::pin_roots(&[object]);
         let length =
             crate::baseobjspace::len_w(pyre_object::gc_roots::shadow_stack_get(state_slot))?;
         if length != 3 {

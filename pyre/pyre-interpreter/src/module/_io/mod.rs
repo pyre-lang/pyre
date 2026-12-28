@@ -7,42 +7,42 @@
 
 use pyre_object::*;
 
-mod interp_bufferedio;
+pub mod interp_bufferedio;
 pub use interp_bufferedio::{
     BUFFEREDREADER_USER_TYPE, W_BUFFEREDREADER_USER_GC_TYPE_ID_CELL,
     W_BUFFEREDREADER_USER_PYRE_CLASS_DESCRIPTOR, W_BufferedReader, W_BufferedReaderUser,
 };
-mod buffered_writer;
+pub mod buffered_writer;
 pub use buffered_writer::{
     BUFFEREDWRITER_USER_TYPE, W_BUFFEREDWRITER_USER_GC_TYPE_ID_CELL,
     W_BUFFEREDWRITER_USER_PYRE_CLASS_DESCRIPTOR, W_BufferedWriter, W_BufferedWriterUser,
 };
-mod buffered_rwpair;
+pub mod buffered_rwpair;
 pub use buffered_rwpair::{
     BUFFEREDRWPAIR_USER_TYPE, W_BUFFEREDRWPAIR_USER_GC_TYPE_ID_CELL,
     W_BUFFEREDRWPAIR_USER_PYRE_CLASS_DESCRIPTOR, W_BufferedRWPair, W_BufferedRWPairUser,
 };
-mod buffered_random;
+pub mod buffered_random;
 pub use buffered_random::{
     BUFFEREDRANDOM_USER_TYPE, W_BUFFEREDRANDOM_USER_GC_TYPE_ID_CELL,
     W_BUFFEREDRANDOM_USER_PYRE_CLASS_DESCRIPTOR, W_BufferedRandom, W_BufferedRandomUser,
 };
-mod interp_fileio;
+pub mod interp_fileio;
 pub use interp_fileio::{
     FILEIO_USER_TYPE, W_FILEIO_USER_GC_TYPE_ID_CELL, W_FILEIO_USER_PYRE_CLASS_DESCRIPTOR, W_FileIO,
     W_FileIOUser,
 };
-pub(crate) mod interp_bytesio;
+pub mod interp_bytesio;
 pub use interp_bytesio::{
     BYTESIO_USER_TYPE, W_BYTESIO_USER_GC_TYPE_ID_CELL, W_BYTESIO_USER_PYRE_CLASS_DESCRIPTOR,
     W_BytesIO, W_BytesIOUser, bytesio_locks_after_fork_child,
 };
-mod interp_stringio;
+pub mod interp_stringio;
 pub use interp_stringio::{
     STRINGIO_USER_TYPE, W_STRINGIO_USER_GC_TYPE_ID_CELL, W_STRINGIO_USER_PYRE_CLASS_DESCRIPTOR,
     W_StringIO, W_StringIOUser,
 };
-mod interp_textio;
+pub mod interp_textio;
 pub use interp_textio::{
     TEXTIOWRAPPER_USER_TYPE, W_TEXTIOWRAPPER_USER_GC_TYPE_ID_CELL,
     W_TEXTIOWRAPPER_USER_PYRE_CLASS_DESCRIPTOR, W_TextIOWrapper, W_TextIOWrapperUser,
@@ -84,43 +84,59 @@ pub(crate) fn is_stringio(obj: PyObjectRef) -> bool {
     W_StringIO::from_obj(obj).is_some()
 }
 
-/// `interp_iobase.py W_IOBase.w_dict` when `obj` is one of the typed IO
-/// payloads. `from_obj` accepts both the base and the `_getusercls` typeptr.
-/// `None` is every other layout. `Some(PY_NULL)` is a payload whose
-/// dictionary has not been created.
-pub(crate) fn iobase_read_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
+/// Whether `obj` is one of the typed IO payloads, the layouts that carry
+/// `interp_iobase.py W_IOBase.w_dict`. `from_obj` accepts both the base and
+/// the `_getusercls` typeptr.
+pub(crate) fn is_iobase(obj: PyObjectRef) -> bool {
     if obj.is_null() {
-        return None;
+        return false;
     }
+    #[cfg(all(windows, feature = "host_env", not(feature = "sandbox")))]
+    if W_WinConsoleIO::from_obj(obj).is_some() {
+        return true;
+    }
+    W_FileIO::from_obj(obj).is_some()
+        || W_BytesIO::from_obj(obj).is_some()
+        || W_StringIO::from_obj(obj).is_some()
+        || W_TextIOWrapper::from_obj(obj).is_some()
+        || W_BufferedReader::from_obj(obj).is_some()
+        || W_BufferedWriter::from_obj(obj).is_some()
+        || W_BufferedRandom::from_obj(obj).is_some()
+        || W_BufferedRWPair::from_obj(obj).is_some()
+}
+
+/// `interp_iobase.py W_IOBase.w_dict` of a payload [`is_iobase`] recognises.
+/// Null until the dictionary is created.
+pub(crate) fn iobase_read_dict(obj: PyObjectRef) -> PyObjectRef {
     if let Some(inst) = W_FileIO::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_BytesIO::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_StringIO::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_TextIOWrapper::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_BufferedReader::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_BufferedWriter::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_BufferedRandom::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     if let Some(inst) = W_BufferedRWPair::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
     #[cfg(all(windows, feature = "host_env", not(feature = "sandbox")))]
     if let Some(inst) = W_WinConsoleIO::from_obj(obj) {
-        return Some(inst.w_dict);
+        return inst.w_dict;
     }
-    None
+    pyre_object::PY_NULL
 }
 
 /// `self.w_dict = w_dict` (`interp_iobase.py W_IOBase.getdict`).
@@ -167,10 +183,10 @@ pub(crate) fn iobase_write_dict(obj: PyObjectRef, w_dict: PyObjectRef) {
 /// `interp_iobase.py W_IOBase.getdict`. Allocates `w_dict` on the first call.
 ///
 /// # Safety
-/// `obj` must be a payload [`iobase_read_dict`] recognises.
+/// `obj` must be a payload [`is_iobase`] recognises.
 pub(crate) unsafe fn iobase_getdict(obj: PyObjectRef) -> PyObjectRef {
     unsafe {
-        let existing = iobase_read_dict(obj).expect("typed IO payload");
+        let existing = iobase_read_dict(obj);
         if !existing.is_null() {
             return existing;
         }
@@ -192,13 +208,13 @@ pub(crate) unsafe fn iobase_getdict(obj: PyObjectRef) -> PyObjectRef {
 /// does not allocate the dictionary.
 ///
 /// # Safety
-/// `obj` must be a payload [`iobase_read_dict`] recognises.
+/// `obj` must be a payload [`is_iobase`] recognises.
 pub(crate) unsafe fn iobase_getdictvalue(
     obj: PyObjectRef,
     attr: &str,
 ) -> Result<Option<PyObjectRef>, crate::PyError> {
     unsafe {
-        let w_dict = iobase_read_dict(obj).expect("typed IO payload");
+        let w_dict = iobase_read_dict(obj);
         if w_dict.is_null() {
             return Ok(None);
         }
@@ -1346,7 +1362,7 @@ fn iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
 }
 
 /// `generic_new_descr(W_IOBase)`: extras belong to `__init__`.
-fn iobase_new_args(w_type: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn iobase_new_args(w_type: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
     let _ = args;
     iobase_new(&[w_type])
 }
@@ -1355,7 +1371,10 @@ fn raw_iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
     allocate_iobase_instance(raw_iobase_type(), "_RawIOBase", args)
 }
 
-fn raw_iobase_new_args(w_type: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn raw_iobase_new_args(
+    w_type: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> crate::PyResult {
     let _ = args;
     raw_iobase_new(&[w_type])
 }
@@ -1364,7 +1383,7 @@ fn buffered_iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
     allocate_iobase_instance(buffered_iobase_type(), "_BufferedIOBase", args)
 }
 
-fn buffered_iobase_new_args(
+pub fn buffered_iobase_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -1376,7 +1395,10 @@ fn text_iobase_new(args: &[PyObjectRef]) -> crate::PyResult {
     allocate_iobase_instance(text_iobase_type(), "_TextIOBase", args)
 }
 
-fn text_iobase_new_args(w_type: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn text_iobase_new_args(
+    w_type: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> crate::PyResult {
     let _ = args;
     text_iobase_new(&[w_type])
 }
@@ -1688,6 +1710,14 @@ fn init_text_iobase_type(ns: PyObjectRef) {
 /// Process-global abstract IO type objects.  PyPy owns these as the module's
 /// `TypeDef` instances; they are shared by every import and are the actual
 /// bases used by the typed concrete stream payloads below.
+///
+/// Each accessor holds the wrapped type in a `RootedOnceRef`.  That pointer
+/// is not a build-time constant, so the JIT residualises the read instead of
+/// tracing into it (`@dont_look_inside`), the same way
+/// [`unsupported_operation_type`] does.  A function-local `TYPE` static has
+/// no CallRegistry row; looking inside poisons every `__new__` that names
+/// the accessor (`generic_new_descr`).
+#[majit_macros::dont_look_inside]
 pub fn io_base_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(new_io_base_type)
@@ -1710,7 +1740,8 @@ fn new_io_base_type() -> PyObjectRef {
     tp
 }
 
-pub(super) fn raw_iobase_type() -> PyObjectRef {
+#[majit_macros::dont_look_inside]
+pub(crate) fn raw_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
         let base = io_base_type();
@@ -1739,6 +1770,7 @@ pub(super) fn raw_iobase_type() -> PyObjectRef {
 ///
 /// `open()` needs the same type object exported by `_io`, rather than a
 /// second wrapper-shaped allocation path.
+#[majit_macros::dont_look_inside]
 pub(crate) fn fileio_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
@@ -1793,7 +1825,8 @@ pub(crate) fn buffered_random_type() -> PyObjectRef {
     buffered_random::type_object()
 }
 
-pub(super) fn buffered_iobase_type() -> PyObjectRef {
+#[majit_macros::dont_look_inside]
+pub(crate) fn buffered_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
         let tp = crate::typedef::make_builtin_type_with_base(
@@ -1812,7 +1845,8 @@ pub(super) fn buffered_iobase_type() -> PyObjectRef {
     })
 }
 
-fn text_iobase_type() -> PyObjectRef {
+#[majit_macros::dont_look_inside]
+pub(crate) fn text_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
         let tp = crate::typedef::make_builtin_type_with_base(

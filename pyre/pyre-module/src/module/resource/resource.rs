@@ -35,10 +35,10 @@ fn struct_rusage_type() -> pyre_object::PyObjectRef {
 }
 
 /// `sys/resource.h` `getrusage` / `getrlimit` / `setrlimit`. C names
-/// `getrusage` / `getrlimit` / `setrlimit`, `releasegil=False`, no
-/// `save_err`.
+/// `getrusage` / `getrlimit` / `setrlimit`, `releasegil=False`,
+/// `save_err=RFFI_SAVE_ERRNO`.
 mod ll {
-    use majit_rlib::rffi::INT;
+    use majit_rlib::rffi::{INT, RFFI_SAVE_ERRNO};
 
     majit_rlib::rffi::external_compilation_info! {
         const ECI = {
@@ -51,21 +51,24 @@ mod ll {
         [INT, *mut libc::rusage],
         INT,
         compilation_info = ECI,
-        releasegil = false
+        releasegil = false,
+        save_err = RFFI_SAVE_ERRNO
     );
     majit_rlib::rffi::llexternal!(
         pub(super) c_getrlimit = "getrlimit",
         [INT, *mut libc::rlimit],
         INT,
         compilation_info = ECI,
-        releasegil = false
+        releasegil = false,
+        save_err = RFFI_SAVE_ERRNO
     );
     majit_rlib::rffi::llexternal!(
         pub(super) c_setrlimit = "setrlimit",
         [INT, *const libc::rlimit],
         INT,
         compilation_info = ECI,
-        releasegil = false
+        releasegil = false,
+        save_err = RFFI_SAVE_ERRNO
     );
 }
 
@@ -242,7 +245,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                     ll::c_getrusage(who, &mut ru)
                 });
                 if ret == -1 {
-                    let errno = unsafe { majit_rlib::rposix::_get_errno() };
+                    let errno = majit_rlib::rposix::get_saved_errno();
                     // `lib_pypy/resource.py getrusage` raises ValueError for
                     // an invalid `who`; only other errno values are
                     // surfaced as OSError.
@@ -283,7 +286,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                     ll::c_getrlimit(res as majit_rlib::rffi::INT, &mut rl)
                 });
                 if ret == -1 {
-                    let errno = unsafe { majit_rlib::rposix::_get_errno() };
+                    let errno = majit_rlib::rposix::get_saved_errno();
                     let e = std::io::Error::from_raw_os_error(errno);
                     Err(pyre_interpreter::PyError::os_error_with_errno(
                         errno,
@@ -341,7 +344,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), pyre_interpre
                     // EPERM both surface as ValueError with
                     // distinct messages; all other errnos stay
                     // as OSError.
-                    let errno = unsafe { majit_rlib::rposix::_get_errno() };
+                    let errno = majit_rlib::rposix::get_saved_errno();
                     if errno == libc::EINVAL {
                         return Err(pyre_interpreter::PyError::value_error(
                             "current limit exceeds maximum limit",

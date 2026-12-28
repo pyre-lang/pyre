@@ -81,6 +81,35 @@ pub(crate) fn iterblocks_of_all_entries(graph: &FunctionGraph) -> Vec<BlockId> {
     order
 }
 
+/// `iterlinks` (`flowspace/model.py`) from the startblock, then from every
+/// secondary entry: `(prevblock, index)` of each link, the links below a block
+/// before the next link into its siblings.
+pub(crate) fn iterlinks_of_all_entries(graph: &FunctionGraph) -> Vec<(BlockId, usize)> {
+    let mut order = Vec::new();
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let exits = |id: BlockId| {
+        (0..graph.block(id).exits.len())
+            .rev()
+            .map(move |exit| (id, exit))
+    };
+    let entries =
+        std::iter::once(graph.startblock).chain(crate::model::secondary_entry_roots(graph));
+    for entry in entries {
+        if !seen.insert(entry) {
+            continue;
+        }
+        let mut stack: Vec<_> = exits(entry).collect();
+        while let Some((id, exit)) = stack.pop() {
+            order.push((id, exit));
+            let target = graph.block(id).exits[exit].target;
+            if seen.insert(target) {
+                stack.extend(exits(target));
+            }
+        }
+    }
+    order
+}
+
 /// RPython `mkentrymap(graph)` then `del entrymap[graph.startblock]`
 /// (`ssa.py:141-142`).  Scans every block's exits; the startblock has no
 /// real incoming edge, so removing it matches upstream's delete.

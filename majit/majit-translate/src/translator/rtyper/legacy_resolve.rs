@@ -32,7 +32,7 @@ use crate::codewriter::type_state::{
     ConcreteType, kind_char_to_concrete, valuetype_to_concrete_for_legacy,
 };
 use crate::flowspace::model::{ConstValue, Variable};
-use crate::model::{CallTarget, FunctionGraph, Link, LinkArg, OpKind};
+use crate::model::{CallTarget, FunctionGraph, Link, LinkArg, OpKind, ValueType};
 use crate::translator::rtyper::rint::signed_repr;
 use crate::translator::rtyper::rmodel::inputconst;
 
@@ -131,6 +131,9 @@ fn resolve_types_inner(
                     // `NoneRepr` Void (`fn_null_constant`); Call
                     // `result_ty` Int is the surface bank.
                     commit_concretetype(result_var, inferred);
+                    if op_result_is_rstr_str(&op.kind) {
+                        commit_string_repr(result_var);
+                    }
                 }
                 seed_raw_ptr_cast_source(&op.kind, raw_alloc_flavor_structs);
             }
@@ -835,6 +838,42 @@ fn commit_concretetype(var: &Variable, concrete: ConcreteType) {
     FunctionGraph::set_concretetype_of_inline(var, concrete);
 }
 
+/// Whether the op declares a string result (`ValueType::Str`, the
+/// nullable `Option` of a string value included).
+///
+/// Reads the declaration, not the annotation: a Rust-heap `String` is
+/// `ValueType::Ref` and also annotates as `SomeString`, but its word is a
+/// `{cap, ptr, len}` header, not an rstr `STR`.
+fn op_result_is_rstr_str(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::ConstStr(_) | OpKind::ConstInternedStr(_) => true,
+        OpKind::Input { ty, .. }
+        | OpKind::FieldRead { ty, .. }
+        | OpKind::VableFieldRead { ty, .. }
+        | OpKind::ArrayRead { item_ty: ty, .. }
+        | OpKind::InteriorFieldRead { item_ty: ty, .. }
+        | OpKind::VableArrayRead { item_ty: ty, .. }
+        | OpKind::UnaryOp { result_ty: ty, .. }
+        | OpKind::BinOp { result_ty: ty, .. }
+        | OpKind::Call { result_ty: ty, .. }
+        | OpKind::IndirectCall { result_ty: ty, .. } => *ty == ValueType::Str,
+        _ => false,
+    }
+}
+
+/// `SomeString.rtyper_makerepr` is `string_repr`; `StringRepr.lowleveltype`
+/// is `Ptr(STR)` (`lltypesystem/rstr.py`), and a call result has the
+/// callee's return repr (`rpbc.py` `FunctionReprBase.call`). The kind
+/// commit writes the canonical `OBJECTPTR` for every GC pointer, which
+/// names a string value as an instance. A richer stamp stays.
+fn commit_string_repr(var: &Variable) {
+    if var.concretetype().as_ref() == Some(&*crate::translator::rtyper::rclass::OBJECTPTR) {
+        var.set_concretetype(crate::translator::rtyper::cutover::valuetype_to_lltype(
+            &ValueType::Str,
+        ));
+    }
+}
+
 /// Operations whose RPython decorator requires integer operands on
 /// both sides (`blackhole.py+ @arguments("i", "i", returns="i")`).
 /// Unlike the comparison ops `lt`/`le`/`gt`/`ge`, no ptr-specific
@@ -966,7 +1005,10 @@ fn infer_concrete_from_op(
         // integer-op backward-constraint pass (`resolve_types`) can
         // upgrade operands of pure integer ops to `Signed` before
         // leftover Unknown fails `setconcretetype`.
-        OpKind::Input { ty, .. } => valuetype_to_concrete_for_legacy(ty, raw_alloc_flavor_structs),
+        OpKind::Input { ty, class_root, .. } => valuetype_to_concrete_for_legacy(
+            &crate::model::input_func_arg_type(ty, class_root.as_deref()),
+            raw_alloc_flavor_structs,
+        ),
         // Field / array reads whose declared `ty` is pyre-only Unknown
         // default to `ConcreteType::GcRef` so the value reaches
         // regalloc. RPython's rtyper resolves the field / element type
@@ -1201,6 +1243,72 @@ mod tests {
         annotate::annotate(&graph);
         resolve_types(&graph, &HashSet::new());
         assert_eq!(FunctionGraph::concretetype_of(&v_var), ConcreteType::GcRef);
+    }
+
+    /// A direct_call result has the callee's return repr, and
+    /// `Option<&str>` is `SomeString(can_be_None=True)`: the result and the
+    /// `nullptr(STR)` it is compared with are both `Ptr(STR)`.
+    #[test]
+    fn nullable_string_call_result_is_ptr_str_like_the_null_it_is_compared_with() {
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        let mut graph = FunctionGraph::new("nullable_string_is_none");
+        let entry = graph.startblock;
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["m", "text_or_none"]),
+                    args: vec![],
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let null = graph.push_niche_null(entry, Some(&("str".into(), ValueType::Str)));
+        let is_none = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "is_".into(),
+                    lhs: opt.clone(),
+                    rhs: null.clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(is_none));
+
+        annotate::annotate(&graph);
+        resolve_types(&graph, &HashSet::new());
+        assert_eq!(null.concretetype(), Some(STRPTR.clone()));
+        assert_eq!(opt.concretetype(), Some(STRPTR.clone()));
+    }
+
+    /// A Rust-heap `String` annotates as `SomeString` too, but its word is
+    /// the `{cap, ptr, len}` header, never `Ptr(STR)`.
+    #[test]
+    fn heap_string_call_result_is_not_ptr_str() {
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+        let mut graph = FunctionGraph::new("heap_string_result");
+        let entry = graph.startblock;
+        let owned = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["m", "owned_text"]),
+                    args: vec![],
+                    result_ty: ValueType::Ref(Some("String".into())),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(owned.clone()));
+
+        annotate::annotate(&graph);
+        resolve_types(&graph, &HashSet::new());
+        assert_eq!(FunctionGraph::concretetype_of(&owned), ConcreteType::GcRef);
+        assert_ne!(owned.concretetype(), Some(STRPTR.clone()));
     }
 
     #[test]

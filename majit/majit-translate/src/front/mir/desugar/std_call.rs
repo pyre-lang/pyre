@@ -134,6 +134,40 @@ fn integer_repr_hasher_type_arg(ty: &TyRef, llbc: &Llbc) -> Option<serde_json::V
     }))
 }
 
+/// The `hash` a borrowed key runs: `impl<T: Hash> Hash for &T` forwards to
+/// `T::hash`, and its one clause is the `T: Hash` that names that impl.
+/// `None` when the call's own impl is not that one of core.
+///
+/// A reference to a key is the key's word here, so the arguments stay as
+/// they are; `integer_hasher_write_leaf` peels an integer key the same way.
+fn referent_hash_method(payload: &serde_json::Value, llbc: &Llbc) -> Option<u64> {
+    let method_idx = payload.get(1)?.clone();
+    let mut payload = payload.clone();
+    let mut borrowed = false;
+    loop {
+        let impl_id = crate::front::clause_spec::resolved_trait_impl_id(&payload, llbc)?;
+        let (fn_id, generics) = crate::front::clause_spec::trait_impl_method(&payload, None, llbc)?;
+        let self_ty = llbc
+            .trait_impls_raw()
+            .get(impl_id as usize)?
+            .pointer("/impl_trait/generics/types/0")?;
+        if strip_ty_indirections(self_ty, llbc)?.get("Ref").is_none() {
+            return borrowed.then_some(fn_id);
+        }
+        // A `Hash` impl for a reference to a type of another crate is its own
+        // `keyhash`.
+        let method = llbc.fn_by_id(fn_id)?;
+        if !method.item_meta.name_path_str().starts_with("core::") {
+            return None;
+        }
+        let [referent] = generics.get("trait_refs")?.as_array()?.as_slice() else {
+            return None;
+        };
+        payload = serde_json::json!([referent, method_idx]);
+        borrowed = true;
+    }
+}
+
 /// Hasher method `core::hash` uses for an integer `Hash::hash` (`write_i64` …).
 fn integer_hasher_write_leaf(ty: &TyRef, llbc: &Llbc) -> Option<&'static str> {
     let node = tyref_node(ty, llbc)?;
@@ -1148,6 +1182,17 @@ impl<'a> Lowering<'a> {
                     | "core::slice::<Impl>::last_mut"
             )
         })
+    }
+
+    /// `true` when `reg` is `<[u8]>::first` / `last`: an item read bounded by
+    /// the length word, so a window receiver passes both of its words.
+    pub(in crate::front::mir) fn is_window_first_or_last_call(&self, reg: &RegularCall) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc
+            .fn_by_id(*id)
+            .is_some_and(decl_is_slice_first_or_last)
     }
 
     /// ARRAY identity proof for the scalar-index `<[T]>::get` rewrite.
@@ -3864,6 +3909,7 @@ impl<'a> Lowering<'a> {
                         self.gc_struct_ids,
                         &self.raw_alloc_flavor_structs,
                         &self.struct_layouts,
+                        self.struct_fields,
                     )?;
                     let mut candidates: Vec<MoveSpan> = Vec::new();
                     for (i, field) in variant.fields.iter().enumerate() {
@@ -10356,14 +10402,14 @@ impl<'a> Lowering<'a> {
     ) -> Option<Vec<String>> {
         let fn_id = match &reg.kind {
             CallKind::Fun(FunId::Regular { id }) => *id,
-            CallKind::Trait(v) => {
-                crate::front::clause_spec::trait_impl_method(v, Some(&reg.generics), self.llbc)
-                    .map(|(id, _)| id)
-                    .or_else(|| {
-                        trait_method_on_known_receiver(first_arg_ty, v, self.llbc)
-                            .map(|(id, _, _)| id)
-                    })?
-            }
+            CallKind::Trait(v) => referent_hash_method(v, self.llbc)
+                .or_else(|| {
+                    crate::front::clause_spec::trait_impl_method(v, Some(&reg.generics), self.llbc)
+                        .map(|(id, _)| id)
+                })
+                .or_else(|| {
+                    trait_method_on_known_receiver(first_arg_ty, v, self.llbc).map(|(id, _, _)| id)
+                })?,
             _ => return None,
         };
         let fd = self.llbc.fn_by_id(fn_id)?;
@@ -11396,6 +11442,12 @@ impl<'a> Lowering<'a> {
             );
             intern_fields.push((field.name.clone(), ty.clone()));
             let value = match &field.narrow_root {
+                Some(root)
+                    if nullptr_root_is_the_word_type(root)
+                        && graph_var_is_constant_null(&self.graph, value) =>
+                {
+                    intern_dest_typed_nullptr(&mut self.graph, bb_id, root)
+                }
                 Some(root) => {
                     let narrowed = self
                         .graph
@@ -11405,6 +11457,11 @@ impl<'a> Lowering<'a> {
                         kind: crate::model::cast_instance_call(root, value.clone()),
                     });
                     narrowed
+                }
+                None if str_dest_nullptr_root(&ty).is_some()
+                    && graph_var_is_constant_null(&self.graph, value) =>
+                {
+                    intern_dest_typed_nullptr(&mut self.graph, bb_id, "str")
                 }
                 None => value.clone(),
             };
@@ -12257,24 +12314,32 @@ impl<'a> Lowering<'a> {
             result: Some(res.clone()),
             kind,
         });
-        // `T::default` / `null_mut` of a thin GC pointer is a GCREF
-        // `ConstRefNull` (`const_ref_gcref_constant`). Dest `PyObjectRef`
-        // is `lltype.cast_opaque_ptr` (`lltype.py` `ann_cast_opaque_ptr`).
-        if is_gcref_null
-            && let Some((op, recast)) = self.ptr_cast_marker(
-                Some(&ValueType::Ref(None)),
-                None,
-                dest_ty,
-                &res,
-                self.cast_src_is_pointer(None, Some(&ValueType::Ref(None)), &res),
-                None,
-            )
-        {
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(recast.clone()),
-                kind: op,
-            });
-            return Some(recast);
+        // `T::default` / `null_mut` of a thin GC pointer is
+        // `lltype.nullptr(T.TO)`. `ValueType::Str` dest (including
+        // `Option<Wtf8Buf>`) and GCREF are typed on the null itself. A
+        // classed dest is the null converted onto its class
+        // (`InstanceRepr.convert_const(None)`).
+        if is_gcref_null {
+            if matches!(value_ty, ValueType::Str) {
+                stamp_as_rstr_str(&res);
+            } else if tyref_is_gcref_spelling(dest_ty, self.llbc) {
+                stamp_nullptr_of_field_root(&res, "GCREF");
+            } else if self.ptr_pointee_is_declared_gc(Some(dest_ty))
+                && let Some((op, recast)) = self.ptr_cast_marker(
+                    Some(&ValueType::Ref(None)),
+                    None,
+                    dest_ty,
+                    &res,
+                    self.cast_src_is_pointer(None, Some(&ValueType::Ref(None)), &res),
+                    None,
+                )
+            {
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(recast.clone()),
+                    kind: op,
+                });
+                return Some(recast);
+            }
         }
         Some(res)
     }
@@ -12552,6 +12617,86 @@ impl<'a> Lowering<'a> {
             .as_variable()
             .expect("cast_instance of a Variable stays a Variable")
             .clone()
+    }
+
+    /// `Option<String>::as_deref` → nullable `Ptr(STR)`.
+    ///
+    /// The Option word is the rust-heap `{cap, ptr, len}` header or null,
+    /// so it is not the `Option<&str>` word. Some is `Repr.rtype_str` of
+    /// that header, the conversion `String::as_str` takes
+    /// ([`Self::bind_str_view_of_receiver`]); None is
+    /// `StringRepr.convert_const(None)`. A receiver that is already
+    /// `Ptr(STR)` keeps the identity lowering.
+    pub(in crate::front::mir) fn try_lower_option_of_heap_string_as_deref(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        first_arg_ty: Option<&TyRef>,
+        dest_ty: &TyRef,
+        dest_local: usize,
+        recv: Variable,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Ok(false);
+        };
+        let is_as_deref = self
+            .llbc
+            .fn_by_id(*id)
+            .is_some_and(|fd| fd.item_meta.name_path_str().rsplit("::").next() == Some("as_deref"));
+        if !is_as_deref {
+            return Ok(false);
+        }
+        let Some(receiver_ty) = first_arg_ty.and_then(|ty| self.tyref_peel_ref_to_pointee(ty))
+        else {
+            return Ok(false);
+        };
+        let payload_is_heap_string =
+            crate::front::result_exc::tyref_option_payload(&receiver_ty, self.llbc)
+                .is_some_and(|payload| tyref_is_rust_heap_string(&payload, self.llbc));
+        if !payload_is_heap_string
+            || !tyref_is_option_of_string_value(dest_ty, self.llbc)
+            || !self.tyref_is_niche_option_ptr(&receiver_ty)
+            || !self.tyref_is_niche_option_ptr(dest_ty)
+            || recv.concretetype().as_ref()
+                == Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR)
+        {
+            return Ok(false);
+        }
+        let recv_null_cast = self.option_niche_null_cast(&receiver_ty);
+        let dest_null_cast = self.option_niche_null_cast(dest_ty);
+        let bb_id = self.emit_bb(mir_bb);
+        let disc = emit_niche_some_tag(&mut self.graph, bb_id, recv.clone(), None, &recv_null_cast);
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            disc,
+            false,
+            false,
+            std::slice::from_ref(&recv),
+            &[],
+            |this, some_bb, mapped| {
+                let view = this
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+                stamp_as_rstr_str(&view);
+                this.graph
+                    .block_mut(some_bb)
+                    .operations
+                    .push(SpaceOperation {
+                        result: Some(view.clone()),
+                        kind: OpKind::UnaryOp {
+                            op: "str".to_string(),
+                            operand: mapped[0].clone(),
+                            result_ty: ValueType::Str,
+                        },
+                    });
+                view
+            },
+            |this, none_bb, _| emit_niche_null(&mut this.graph, none_bb, None, &dest_null_cast),
+        )?;
+        Ok(true)
     }
 
     /// `Option<Vec<PyObjectRef>>::as_deref` → nullable object GcArray.
@@ -14906,33 +15051,29 @@ impl<'a> Lowering<'a> {
     /// iff T implements `GcType` or is a first-field ancestor of one
     /// (`PyObject`). Dest-GCREF splits on this; [`Self::is_raw_ptr_is_null_keeps_is_none`]
     /// is a superset that also keeps `is_(p, None)` for classed T.
+    /// STR / registered-GC only: GCREF and list/`GcArray` wrappers are
+    /// [`ptr_pointee_is_declared_gc`].
     pub(in crate::front::mir) fn ptr_pointee_is_gc(&self, ptr_ty: Option<&TyRef>) -> bool {
-        let Some(ty) = ptr_ty else {
-            return false;
-        };
-        if tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves)
-            .is_some_and(|root| is_str_family_class_root(&root))
-        {
-            return true;
-        }
-        if container_declared_gc(
-            ty,
-            self.llbc,
-            self.gc_struct_ids,
-            self.immutable_fields,
-            &self.raw_alloc_flavor_structs,
-        ) == Some(false)
-        {
-            return false;
-        }
-        registered_gc_ptr_class_root_with(
-            ty,
+        ptr_pointee_is_str_or_registered_gc(
+            ptr_ty,
             self.llbc,
             self.tombstoned_leaves,
             self.gc_struct_ids,
+            self.immutable_fields,
             &self.raw_alloc_flavor_structs,
         )
-        .is_some()
+    }
+
+    /// `history.py getkind` of `Ptr(T)`: T is a declared GC struct.
+    pub(in crate::front::mir) fn ptr_pointee_is_declared_gc(&self, ptr_ty: Option<&TyRef>) -> bool {
+        ptr_pointee_is_declared_gc(
+            ptr_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            self.immutable_fields,
+            &self.raw_alloc_flavor_structs,
+        )
     }
 
     /// `<*const T>::as_ref` / `<*mut T>::as_ref` / `as_mut`.

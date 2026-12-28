@@ -3831,15 +3831,15 @@ mod tests {
                 "malloc_typed_stable",
                 "getitem_str_hashed",
                 "view_as_kwargs",
-                "w_dict_lookup_int_strategy",
-                "w_dict_lookup_bytes_strategy",
+                "w_dict_store_int_strategy",
+                "w_dict_store_bytes_strategy",
             ],
         );
         check_deferred_malloc_template_with_a_clause_size_is_not_look_inside(
             &provider,
             &object_program,
         );
-        check_dict_lookups_call_typed_slots_and_narrow_their_receivers(&object_program);
+        check_dict_methods_call_typed_slots_and_stores_narrow_their_receivers(&object_program);
         let program = provider.lower_named_for_test(interpreter, &names);
         check_capturing_closure_through_wrapper_is_regular_candidate(
             &program,
@@ -4034,10 +4034,12 @@ mod tests {
     }
 
     /// `MethodsPBCRepr.redispatch_call`: class word, typed slot, instance self.
-    /// The adapter rewrites `RDict::get_value` to dict `get`, so its receiver
-    /// is narrowed to the dict like the receivers of `get` and `insert`.
-    fn check_dict_lookups_call_typed_slots_and_narrow_their_receivers(program: &SemanticProgram) {
-        let names = ["w_dict_lookup_int_strategy", "w_dict_lookup_bytes_strategy"];
+    /// `RDict::insert` is a dict method for the adapter, so its receiver is
+    /// narrowed to the dict.
+    fn check_dict_methods_call_typed_slots_and_stores_narrow_their_receivers(
+        program: &SemanticProgram,
+    ) {
+        let names = ["w_dict_store_int_strategy", "w_dict_store_bytes_strategy"];
         for method in ["getitem_str_hashed", "view_as_kwargs"] {
             let function = program_function(program, "dictstrategy::<Impl>", method);
             assert_class_slot_indirect_call(function.graph(), method);
@@ -4051,7 +4053,7 @@ mod tests {
                 .find(|(_, op)| {
                     matches!(&op.kind, OpKind::Call { target, .. }
                     if call_leaf_name(target).is_some_and(|leaf| {
-                        crate::front::clause_spec::template_callable_leaf(leaf) == "get_value"
+                        crate::front::clause_spec::template_callable_leaf(leaf) == "insert"
                     }))
                 })
                 .unwrap_or_else(|| panic!("{name} calls {:?}", call_paths(graph)));

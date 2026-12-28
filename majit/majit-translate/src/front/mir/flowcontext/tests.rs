@@ -957,6 +957,7 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("Continue instance")
     .expect("Continue vsid");
@@ -968,6 +969,7 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("Break instance")
     .expect("Break vsid");
@@ -979,6 +981,7 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("Ok instance")
     .expect("Ok vsid");
@@ -990,6 +993,7 @@ fn result_branch_break_pos0_uses_ensured_variant_struct_id() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("Err instance")
     .expect("Err vsid");
@@ -1137,7 +1141,7 @@ fn stamp_variant(
 ) -> Option<majit_ir::descr::StructId> {
     let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
     let none = std::collections::HashSet::new();
-    super::stamp_enum_variant_instance_layout(llbc, ty, variant, &none, &gc, &none, layouts)
+    super::stamp_enum_variant_instance_layout(llbc, ty, variant, &none, &gc, &none, layouts, None)
         .unwrap_or_else(|err| panic!("stamp {variant}: {err:?}"))
 }
 
@@ -1429,6 +1433,7 @@ fn enum_variant_instance_layout_keeps_the_enum_immutable_fields() {
             &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
             &std::collections::HashSet::new(),
             &layouts,
+            None,
         )
         .expect("String instance")
         .expect("String vsid");
@@ -1561,6 +1566,7 @@ fn enum_variant_vec_u8_payload_gets_two_field_layout_and_owner_id() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("Ok instance")
     .expect("Ok vsid");
@@ -1572,6 +1578,7 @@ fn enum_variant_vec_u8_payload_gets_two_field_layout_and_owner_id() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("Continue instance")
     .expect("Continue vsid");
@@ -1797,6 +1804,7 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("unresolved Some instance");
     super::ensure_enum_variant_instance_layout(
@@ -1811,6 +1819,7 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("unresolved None instance");
     super::ensure_enum_variant_instance_layout(
@@ -1825,6 +1834,7 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("unit Some instance");
     super::ensure_enum_variant_instance_layout(
@@ -1839,6 +1849,7 @@ fn ensure_enum_variant_instance_layout_skips_unsplit_payload() {
         &gc,
         &raw,
         &layouts,
+        None,
     )
     .expect("i64 Some instance");
     assert!(

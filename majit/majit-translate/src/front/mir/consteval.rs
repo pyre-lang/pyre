@@ -1903,6 +1903,32 @@ pub(in crate::front::mir) fn type_has_interior_mutability(llbc: &Llbc, type_id: 
     type_id_has_interior_mutability(llbc, type_id, &mut seen)
 }
 
+/// Whether `decl` stores a `Cell` / `UnsafeCell` / atomic by value
+/// (`TypeIdCell(AtomicU32)`). A borrow of such a cell is its address: the
+/// binding is read and written through it
+/// ([`Lowering::place_peels_to_any_immutable_static`]). Unlike
+/// [`type_has_interior_mutability`] a pointer field is not followed, since
+/// what it points at says nothing about the word that holds the pointer.
+pub(crate) fn type_decl_stores_interior_mut_cell(decl: &TypeDecl, llbc: &Llbc) -> bool {
+    fn walk(decl: &TypeDecl, llbc: &Llbc, depth: usize) -> bool {
+        if adt_path_is_interior_mut_constructor(&decl.item_meta.name_path(), &decl.kind) {
+            return true;
+        }
+        let TypeDeclKind::Struct(fields) = &decl.kind else {
+            return false;
+        };
+        depth < 24
+            && fields.iter().any(|field| {
+                tyref_node(&field.ty, llbc)
+                    .and_then(|node| strip_ty_indirections(node, llbc))
+                    .and_then(adt_node_def_id)
+                    .and_then(|id| llbc.type_by_id(id))
+                    .is_some_and(|inner| walk(inner, llbc, depth + 1))
+            })
+    }
+    walk(decl, llbc, 0)
+}
+
 pub(in crate::front::mir) fn type_node_has_interior_mutability(
     node: &serde_json::Value,
     llbc: &Llbc,

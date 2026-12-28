@@ -383,6 +383,8 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
     // JIT trace modules emit `return_call_indirect` to chain a loop-closing bridge
     // back into its loop at constant stack depth (the tail-call proposal).
     config.wasm_tail_call(true);
+    // `jit_has_wide_arithmetic` promises the proposal to the trace compiler.
+    config.wasm_wide_arithmetic(true);
     // Optional instruction budget: PYRE_WASM_FUEL=N traps the guest after N fuel
     // units so a diagnostic run that livelocks (e.g. a buggy loop-closing bridge)
     // still reaches the stats readout instead of hanging forever.
@@ -1670,6 +1672,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<Host>> {
             let _ = majit_backend_wasm_host::free(&mut caller, func_id);
         },
     )?;
+
+    linker.func_wrap("majit_host", "jit_has_wide_arithmetic", || -> u32 { 1 })?;
 
     // Reflective residual-call trampoline for the *recording* / blackhole
     // path. The compiled trace reaches residual targets through `env.jit_call`

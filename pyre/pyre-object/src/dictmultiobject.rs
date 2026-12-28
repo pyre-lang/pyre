@@ -186,6 +186,65 @@ impl std::fmt::Debug for BytesKey {
     }
 }
 
+/// `UnicodeDictStrategy` key: the `W_UnicodeObject` itself.
+///
+/// `UnicodeDictStrategy.unwrap` returns the wrapped object and `wrap` returns
+/// it unchanged (`dictmultiobject.py`), so the key is one GC object pointer,
+/// like [`ObjectKey`]. Hashing and equality are `unicode_hash` /
+/// `unicode_eq`: neither runs user code, so a probe over these keys cannot
+/// raise and cannot call back into the dict.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct UnicodeKey(pub PyObjectRef);
+
+impl UnicodeKey {
+    /// The `_utf8` payload `W_UnicodeObject.eq_w` compares.
+    pub fn as_wtf8(&self) -> &rustpython_wtf8::Wtf8 {
+        unsafe { crate::w_str_get_wtf8(self.0) }
+    }
+}
+
+impl std::hash::Hash for UnicodeKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // `unicode_hash` is `W_UnicodeObject.hash_w`: the digest memoized on
+        // the string, computed only while the slot is 0.
+        state.write_i64(unsafe { crate::unicodeobject::w_str_hash_memoized(self.0) });
+    }
+}
+
+impl PartialEq for UnicodeKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        // `unicode_eq` is `W_UnicodeObject.eq_w`: `_utf8 == _utf8`.
+        unsafe { crate::unicodeobject::w_str_eq_w(self.0, other.0) }
+    }
+}
+
+impl Eq for UnicodeKey {}
+
+impl crate::rordereddict::EntryDummy for UnicodeKey {
+    fn dummy() -> Self {
+        Self(std::ptr::null_mut())
+    }
+}
+
+impl crate::rordereddict::DirectCompare for UnicodeKey {
+    #[inline]
+    fn direct_compare(&self, key: &Self) -> bool {
+        std::ptr::eq(self.0, key.0)
+    }
+}
+
+impl std::fmt::Debug for UnicodeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_null() {
+            return f.write_str("UnicodeKey(null)");
+        }
+        std::fmt::Debug::fmt(unsafe { crate::w_str_get_wtf8(self.0) }, f)
+    }
+}
+
 /// Hash adapter for an `r_dict` key whose Python hash was already computed.
 ///
 /// `rordereddict` feeds that cached integer directly into its table, and so
@@ -232,6 +291,7 @@ pub struct ObjectKeyBuildHasher {
     pub(crate) fnkeyhash: ObjectKeyHashFn,
 }
 
+#[cfg(test)]
 impl ObjectKeyBuildHasher {
     pub const fn with_callbacks(fnkeyeq: ObjectKeyEqFn, fnkeyhash: ObjectKeyHashFn) -> Self {
         Self { fnkeyeq, fnkeyhash }
@@ -452,6 +512,9 @@ fn dict_entries_probe_str_iff(entries: &ObjectDictStorage, _hash: i64, key: *mut
 /// `jit.isconstant(key)` on the `&[u8]` argument (`rordereddict.py
 /// ll_dict_lookup`). A `*mut Utf8Str` argument would make `isconstant`
 /// of `utf8_payload_bytes(key)` a derived slice, not the box.
+///
+/// It probes either table: [`ObjectDictStorage`] for a type namespace that
+/// left the Unicode strategy, [`UnicodeDictStorage`] for one still on it.
 struct TypeDictLookupKey<'a> {
     hash: i64,
     key: &'a [u8],
@@ -482,6 +545,19 @@ impl crate::rordereddict::Equivalent<ObjectKey> for TypeDictLookupKey<'_> {
     }
 }
 
+impl crate::rordereddict::Equivalent<UnicodeKey> for TypeDictLookupKey<'_> {
+    #[inline]
+    fn direct_compare(&self, _key: &UnicodeKey) -> bool {
+        false
+    }
+
+    #[inline]
+    fn equivalent(&self, k: &UnicodeKey) -> bool {
+        // `unicode_eq` over the borrowed bytes; the digest already matched.
+        k.as_wtf8().as_bytes() == self.key
+    }
+}
+
 /// The rstr `STR` key (one word) probe [`dict_entries_get_str`] runs once the
 /// str hash hook has produced `hash` — `celldict.py getitem_str`'s single
 /// `self.unerase(w_dict.dstorage).get(key)`.
@@ -506,6 +582,16 @@ pub unsafe fn dict_entries_probe_str(
         .unwrap_or(PY_NULL)
 }
 
+/// `@jit.look_inside_iff(jit.isvirtual(d) and jit.isconstant(key))` on
+/// `ll_dict_lookup` (`rordereddict.py`) for the Unicode table.
+fn dict_entries_probe_unicode_str_iff(
+    entries: &UnicodeDictStorage,
+    _hash: i64,
+    key: *mut Utf8Str,
+) -> bool {
+    majit_rlib::jit::isvirtual(entries) && majit_rlib::jit::isconstant(&key)
+}
+
 /// `UnicodeDictStrategy.getitem_str` probe: same hashed `ll_dict_lookup`
 /// residual as [`dict_entries_probe_str`], with [`TypeDictLookupKey`] so the
 /// graph cannot reach `dict_keys_equal`.
@@ -513,9 +599,9 @@ pub unsafe fn dict_entries_probe_str(
 /// `look_inside_iff` does not auto-publish the trampoline; the word-ABI
 /// adapter is the [`HELPER_FNADDRS`](majit_ir::helper_fnaddr::HELPER_FNADDRS)
 /// row below, matching `dict_entries_probe_str_trampoline`.
-#[majit_macros::look_inside_iff(dict_entries_probe_str_iff)]
+#[majit_macros::look_inside_iff(dict_entries_probe_unicode_str_iff)]
 pub unsafe fn dict_entries_probe_unicode_str(
-    entries: &ObjectDictStorage,
+    entries: &UnicodeDictStorage,
     hash: i64,
     key: *mut Utf8Str,
 ) -> Option<PyObjectRef> {
@@ -583,19 +669,29 @@ unsafe fn type_dict_entries_scan_str(
     None
 }
 
-/// Slot twin of [`type_dict_entries_scan_str`] for `setitem_str` overwrite.
-unsafe fn type_dict_entries_index_of_str(entries: &ObjectDictStorage, key: &[u8]) -> Option<usize> {
+/// [`type_dict_entries_scan_str`] over the Unicode table, answering the slot.
+unsafe fn unicode_dict_entries_index_of_str(
+    entries: &UnicodeDictStorage,
+    key: &[u8],
+) -> Option<usize> {
     for slot in 0..entries.entry_slots() {
         let Some((stored, _)) = entries.get_slot(slot) else {
             continue;
         };
-        if crate::unicodeobject::is_str(stored.0)
-            && crate::w_str_get_wtf8(stored.0).as_bytes() == key
-        {
+        if stored.as_wtf8().as_bytes() == key {
             return Some(slot);
         }
     }
     None
+}
+
+/// [`unicode_dict_entries_index_of_str`] answering the value.
+unsafe fn unicode_dict_entries_scan_str(
+    entries: &UnicodeDictStorage,
+    key: &[u8],
+) -> Option<PyObjectRef> {
+    let slot = unicode_dict_entries_index_of_str(entries, key)?;
+    entries.get_slot(slot).map(|(_, &value)| value)
 }
 
 /// `typeobject.py _getdictvalue_no_unwrapping`: `self.dict_w.get(attr)`.
@@ -610,6 +706,42 @@ unsafe fn type_dict_entries_get(entries: &ObjectDictStorage, key: &[u8]) -> Opti
         dict_entries_probe_type_str(entries, hash, key)
     } else {
         type_dict_entries_scan_str(entries, key)
+    }
+}
+
+/// `@jit.look_inside_iff(jit.isvirtual(d) and jit.isconstant(key))` on
+/// `ll_dict_lookup` (`rordereddict.py`) for the type-namespace probe of the
+/// Unicode table.
+fn dict_entries_probe_unicode_type_str_iff(
+    entries: &UnicodeDictStorage,
+    _hash: i64,
+    key: &[u8],
+) -> bool {
+    majit_rlib::jit::isvirtual(entries) && majit_rlib::jit::isconstant(key)
+}
+
+#[majit_macros::look_inside_iff(dict_entries_probe_unicode_type_str_iff)]
+unsafe fn dict_entries_probe_unicode_type_str(
+    entries: &UnicodeDictStorage,
+    hash: i64,
+    key: &[u8],
+) -> Option<PyObjectRef> {
+    entries
+        .get_with_hash(hash as u64, &TypeDictLookupKey { hash, key })
+        .copied()
+}
+
+/// [`type_dict_entries_get`] for a type namespace still on
+/// `UnicodeDictStrategy`.
+unsafe fn unicode_type_dict_entries_get(
+    entries: &UnicodeDictStorage,
+    key: &[u8],
+) -> Option<PyObjectRef> {
+    if crate::dict_eq_hook::has_hash_str_hook() {
+        let hash = crate::dict_eq_hook::hash_str_hooked(key.as_ptr(), key.len());
+        dict_entries_probe_unicode_type_str(entries, hash, key)
+    } else {
+        unicode_dict_entries_scan_str(entries, key)
     }
 }
 
@@ -804,6 +936,35 @@ pub unsafe fn dict_entries_setitem_lookup_done(
     dict_entries_value_set_at(entries, index, value)
 }
 
+/// Same predicate as [`dict_entries_setitem_lookup_done_iff`], over the
+/// Unicode table.
+fn dict_entries_unicode_setitem_lookup_done_iff(
+    entries: &mut UnicodeDictStorage,
+    key: &rustpython_wtf8::Wtf8,
+    _value: PyObjectRef,
+    _index: usize,
+) -> bool {
+    // rordereddict.py `_ll_dict_setitem_lookup_done`: isvirtual(d) and isconstant(key)
+    majit_rlib::jit::isvirtual(entries) && majit_rlib::jit::isconstant(key)
+}
+
+/// [`dict_entries_setitem_lookup_done`] for `UnicodeDictStrategy.setitem_str`:
+/// `entry.value = value` at the slot the lookup settled on. The stored key
+/// object stays.
+///
+/// # Safety
+/// `index` must be a live entry index of `entries`.
+#[majit_macros::look_inside_iff(dict_entries_unicode_setitem_lookup_done_iff)]
+pub unsafe fn dict_entries_unicode_setitem_lookup_done(
+    entries: &mut UnicodeDictStorage,
+    key: &rustpython_wtf8::Wtf8,
+    value: PyObjectRef,
+    index: usize,
+) {
+    let _ = key;
+    entries.set_slot_value(index, value);
+}
+
 /// The owned-key store — [`dict_entries_probe_object`]'s twin, hashing `key`
 /// through [`object_key_for`] the way `dict_entries_remove_object` does.
 ///
@@ -961,11 +1122,11 @@ unsafe fn dict_entries_get_str(
 /// Borrow-key GET for `UnicodeDictStrategy.getitem_str`.
 ///
 /// Both arms stay on str WTF-8 equality (`TypeDictLookupKey` / the
-/// type-dict scan). Neither reaches `dict_keys_equal`, so the residual is
+/// Unicode-table scan). Neither reaches `dict_keys_equal`, so the residual is
 /// not may-force. `ObjectDictStrategy` keeps [`dict_entries_get_str`].
 #[inline]
 unsafe fn dict_entries_get_unicode_str(
-    entries: &ObjectDictStorage,
+    entries: &UnicodeDictStorage,
     key: *mut Utf8Str,
     hash: i64,
 ) -> Option<PyObjectRef> {
@@ -977,7 +1138,7 @@ unsafe fn dict_entries_get_unicode_str(
         };
         dict_entries_probe_unicode_str(entries, hash, key)
     } else {
-        type_dict_entries_scan_str(entries, crate::unicodeobject::utf8_payload_bytes(key))
+        unicode_dict_entries_scan_str(entries, crate::unicodeobject::utf8_payload_bytes(key))
     }
 }
 
@@ -1029,7 +1190,7 @@ unsafe fn dict_entries_index_of_str_or_absent(
 /// may-force.
 #[inline]
 unsafe fn dict_entries_index_of_unicode_str(
-    entries: &ObjectDictStorage,
+    entries: &UnicodeDictStorage,
     key: *mut Utf8Str,
     hash: i64,
 ) -> Option<usize> {
@@ -1042,7 +1203,7 @@ unsafe fn dict_entries_index_of_unicode_str(
         let idx = dict_entries_index_of_unicode_str_hashed(entries, hash, key);
         if idx >= 0 { Some(idx as usize) } else { None }
     } else {
-        type_dict_entries_index_of_str(entries, crate::unicodeobject::utf8_payload_bytes(key))
+        unicode_dict_entries_index_of_str(entries, crate::unicodeobject::utf8_payload_bytes(key))
     }
 }
 
@@ -1052,7 +1213,7 @@ unsafe fn dict_entries_index_of_unicode_str(
 /// `ll_dict_lookup` (`rordereddict.py`). Returns the slot, or `-1` on a
 /// miss (`ll_dict_lookup`), so the residual result is one word.
 fn dict_entries_index_of_unicode_str_hashed_iff(
-    entries: &ObjectDictStorage,
+    entries: &UnicodeDictStorage,
     _hash: i64,
     key: *mut Utf8Str,
 ) -> bool {
@@ -1061,7 +1222,7 @@ fn dict_entries_index_of_unicode_str_hashed_iff(
 
 #[majit_macros::look_inside_iff(dict_entries_index_of_unicode_str_hashed_iff)]
 pub unsafe fn dict_entries_index_of_unicode_str_hashed(
-    entries: &ObjectDictStorage,
+    entries: &UnicodeDictStorage,
     hash: i64,
     key: *mut Utf8Str,
 ) -> isize {
@@ -1122,35 +1283,6 @@ pub unsafe fn dict_entries_index_of_object(
     let (object_key, hash) = object_key_for(table, key);
     let entries = &*(crate::gc_roots::shadow_stack_get(table_slot) as *const ObjectDictStorage);
     entries.index_of_with_hash(hash as u64, &object_key)
-}
-
-/// Build the persistent exact-str key for a new `setitem_str` entry.
-/// When the raw-string hash hook is installed, use it directly instead of
-/// re-entering Python-level `hash_w` on the freshly boxed string.  This is
-/// required while bootstrapping `str.__hash__` itself: its defining type dict
-/// is already a W_DictObject, so `hash_w(w_str)` would recursively look up
-/// `str.__hash__` in the dict currently being filled.
-///
-/// `hash` is the caller's digest for `key`, or 0 when it holds none.  The
-/// digest is memoized on the new string (`rstr.py ll_strhash`), so the
-/// key this dict now owns never hashes its bytes again.
-#[inline]
-unsafe fn object_key_for_new_str(
-    table: *const ObjectDictStorage,
-    key: *mut Utf8Str,
-    hash: i64,
-) -> (ObjectKey, i64) {
-    let obj = wrap_str_storage(key);
-    let hash = match hash {
-        0 => {
-            let (object_key, hash) = object_key_for(table, obj);
-            unsafe { crate::unicodeobject::w_str_set_hash(object_key.0, hash) };
-            return (object_key, hash);
-        }
-        memoized => memoized,
-    };
-    unsafe { crate::unicodeobject::w_str_set_hash(obj, hash) };
-    (ObjectKey(obj), hash)
 }
 
 /// Fallible variant of [`object_key_for`].  When `hash_w` raises
@@ -1436,7 +1568,8 @@ pub struct W_DictObject {
     /// `unerase(dict.dstorage)` via a typed accessor.  The erased pointer is a
     /// GC-managed storage box (`gc_alloc_young_storage_box`, one per-strategy
     /// concrete type: [`ObjectDictStorage`] / [`IntDictStorage`] /
-    /// [`BytesDictStorage`] / `identitydict::IdentityDictStorage` /
+    /// [`BytesDictStorage`] / [`UnicodeDictStorage`] /
+    /// `identitydict::IdentityDictStorage` /
     /// `kwargsdict::KwargsDictStorage`), so `w_dict.dstorage = strategy.erase(new)`
     /// is a `setfield_gc` and the old box is reclaimed by the sweep — matching
     /// PyPy's `r_dict` = GcStruct("dicttable") (rdict.py).  A MapDictStrategy
@@ -1451,33 +1584,20 @@ pub struct W_DictObject {
     /// `jtransform.handle_getfield_typeptr` guards the receiver's class
     /// before `MethodsPBCRepr.redispatch_call` reads its method slot.
     pub dstrategy: &'static DictStrategy,
-    /// Mutation state carried implicitly by PyPy's live strategy iterator.
-    /// `IndexMap::shift_remove` compacts its storage, so pyre records key-set
-    /// changes explicitly; value-only overwrites leave this unchanged.
+    /// Advanced by a keyed delete and by a reorder ([`w_dict_bump_keys_version`]).
     pub keys_version: usize,
-    /// Generation bumped whenever `clear` empties an object dict in place.
-    /// `ll_dict_clear` reallocates `d.entries` to a fresh empty array
-    /// (`rordereddict.py`), so a probe that cleared the dict through an
-    /// `__eq__` callback must restart on the `entries != d.entries` arm
-    /// (`:1058`).  `IndexMap::clear` retains its buffer, leaving the capacity
-    /// and every stale index unchanged, so the reentrant scan watches this
-    /// counter to reproduce that restart.  It bumps only on clear, never on a
-    /// non-emptying insert or delete, so a callback that merely reshapes the
-    /// dict does not trigger a spurious restart PyPy would not take.
-    pub clear_gen: usize,
 }
 
 /// Typed accessor — `dictmultiobject.py ObjectDictStrategy.getitem`
 /// (`self.unerase(w_dict.dstorage)`) returns the `r_dict(dict_keys_equal,
 /// hash_w)` backing.  Pyre stores this as `IndexMap<ObjectKey,
 /// PyObjectRef>`: a hash bucket for O(1) lookup that also preserves
-/// insertion order (CPython 3.7+ / PyPy3 dict semantics).  Shared with
-/// `UnicodeDictStrategy` per `dictmultiobject.py`'s str
-/// fast-path delegation to the Object helpers.
+/// insertion order.
+/// `UnicodeDictStrategy` erases its own table; see
+/// [`w_dict_unicode_storage`].
 ///
 /// # Safety
-/// `obj` must point to a valid `W_DictObject` on
-/// `ObjectDictStrategy` or `UnicodeDictStrategy`.
+/// `obj` must point to a valid `W_DictObject` on `ObjectDictStrategy`.
 #[inline]
 pub unsafe fn w_dict_object_storage<'a>(obj: PyObjectRef) -> &'a ObjectDictStorage {
     let dict = &*(obj as *const W_DictObject);
@@ -1552,6 +1672,30 @@ pub unsafe fn w_dict_bytes_storage_mut<'a>(obj: PyObjectRef) -> &'a mut BytesDic
     &mut *(dict.dstorage as *mut BytesDictStorage)
 }
 
+/// Typed accessor for `UnicodeDictStrategy.unerase(w_dict.dstorage)` —
+/// the `rerased.new_erasing_pair("unicode")` pair over
+/// `create_empty_unicode_key_dict`'s `r_dict(unicode_eq, unicode_hash)`
+/// (`dictmultiobject.py`). The key is the `W_UnicodeObject` itself.
+///
+/// # Safety
+/// `obj` must point to a valid `W_DictObject` whose strategy is
+/// [`UnicodeDictStrategy`].
+#[inline]
+pub unsafe fn w_dict_unicode_storage<'a>(obj: PyObjectRef) -> &'a UnicodeDictStorage {
+    let dict = &*(obj as *const W_DictObject);
+    &*(dict.dstorage as *const UnicodeDictStorage)
+}
+
+/// Mutable counterpart of [`w_dict_unicode_storage`].
+///
+/// # Safety
+/// Same as [`w_dict_unicode_storage`].
+#[inline]
+pub unsafe fn w_dict_unicode_storage_mut<'a>(obj: PyObjectRef) -> &'a mut UnicodeDictStorage {
+    let dict = &mut *(obj as *mut W_DictObject);
+    &mut *(dict.dstorage as *mut UnicodeDictStorage)
+}
+
 /// Typed accessor for `IdentityDictStrategy.unerase(w_dict.dstorage)` —
 /// `identitydict.py`.
 ///
@@ -1585,7 +1729,7 @@ pub static W_DICT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 // (`PY_OBJECT_ARRAY_GC_TYPE_ID`) precedent (`object_array.rs`). Each box
 // that holds a GC reference has its own custom trace
 // (`object_dict_storage_custom_trace` and the
-// int/bytes/identity/kwargs twins). `dict_object_custom_trace` forwards
+// int/bytes/unicode/identity/kwargs twins). `dict_object_custom_trace` forwards
 // the `dstorage` slot only. `DictStrategy::walk_gc_refs` remains the
 // walker for an immortal or off-GC owner. Box reassignment on a strategy
 // switch is a plain field store; the unreachable old box is reclaimed by
@@ -1594,7 +1738,7 @@ pub static W_DICT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 // Ids are auto-assigned (like the bigint box, `longobject.rs`) so they land
 // at the registry tail and don't perturb the fixed-const tid chain.
 
-/// `ObjectDictStrategy` / `UnicodeDictStrategy` backing — erased
+/// `ObjectDictStrategy` backing — erased
 /// `r_dict(dict_keys_equal, hash_w)` (`dictmultiobject.py`). Also the
 /// universal `switch_to_object_strategy` sink and the identity-dict
 /// promotion target. Custom tables carry `fnkeyeq` / `fnkeyhash` in
@@ -1665,6 +1809,17 @@ pub const INT_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<IntDictStorage>()
 pub type BytesDictStorage = crate::rordereddict::RDict<BytesKey, PyObjectRef, BytesKeyHash>;
 pub const BYTES_DICT_STORAGE_SIZE: usize = std::mem::size_of::<BytesDictStorage>();
 pub const BYTES_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<BytesDictStorage>();
+/// See [`UnicodeDictStorage`].
+pub type UnicodeKeyHash = CachedObjectDigestBuildHasher;
+/// `UnicodeDictStrategy` backing — erased `r_dict(unicode_eq, unicode_hash)`
+/// (`dictmultiobject.py create_empty_unicode_key_dict`).
+///
+/// [`UnicodeKey`] writes the digest memoized on the string, the one
+/// [`object_key_for`] answers for the same exact `str`, and
+/// [`UnicodeKeyHash`] hands it to the table unchanged.
+pub type UnicodeDictStorage = crate::rordereddict::RDict<UnicodeKey, PyObjectRef, UnicodeKeyHash>;
+pub const UNICODE_DICT_STORAGE_SIZE: usize = std::mem::size_of::<UnicodeDictStorage>();
+pub const UNICODE_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<UnicodeDictStorage>();
 
 macro_rules! dict_storage_gc_type_id {
     ($atomic:ident, $cell:ident, $setter:ident, $getter:ident, $ty:ty, $doc:literal) => {
@@ -1693,19 +1848,25 @@ dict_storage_gc_type_id!(
     "Runtime-assigned GC type id for the `ObjectDictStorage` box."
 );
 
+dict_storage_gc_type_id!(
+    UNICODE_DICT_STORAGE_GC_TYPE_ID,
+    UNICODE_DICT_STORAGE_GC_TYPE_ID_CELL,
+    set_unicode_dict_storage_gc_type_id,
+    unicode_dict_storage_gc_type_id,
+    UnicodeDictStorage,
+    "Runtime-assigned GC type id for the `UnicodeDictStorage` box."
+);
+
 /// `dictmultiobject.py create_empty_unicode_key_dict` — the empty
 /// `r_dict(unicode_eq, unicode_hash)`, a nursery `dicttable`
 /// (`rordereddict.py ll_newdict` / `jtransform.py rewrite_op_malloc`).
 pub fn create_empty_unicode_key_dict() -> GCREF {
     crate::lltype::malloc_young_nonmoving_storage!(
-        object_dict_storage_gc_type_id(),
-        OBJECT_DICT_STORAGE_SIZE,
-        OBJECT_DICT_STORAGE_ALIGN,
-        ObjectDictStorage,
-        d => crate::rordereddict::rdict_ll_newdict_custom_fields!(
-            d,
-            crate::dict_callbacks::unicode_key_build_hasher(),
-        ),
+        unicode_dict_storage_gc_type_id(),
+        UNICODE_DICT_STORAGE_SIZE,
+        UNICODE_DICT_STORAGE_ALIGN,
+        UnicodeDictStorage,
+        d => crate::rordereddict::rdict_ll_newdict_fields!(d),
     ) as GCREF
 }
 dict_storage_gc_type_id!(
@@ -2044,7 +2205,6 @@ pub fn newdict_empty() -> PyObjectRef {
         dstorage: std::ptr::null_mut(),
         dstrategy: crate::dictmultiobject::empty_dict_strategy_ref(),
         keys_version: 0,
-        clear_gen: 0,
     }) as PyObjectRef
 }
 
@@ -2071,7 +2231,6 @@ pub fn w_frozendict_new() -> PyObjectRef {
         dstorage: std::ptr::null_mut(),
         dstrategy: crate::dictmultiobject::empty_dict_strategy_ref(),
         keys_version: 0,
-        clear_gen: 0,
     }) as PyObjectRef
 }
 
@@ -2138,7 +2297,6 @@ pub fn w_dict_new_nonmoving() -> PyObjectRef {
         dstorage: std::ptr::null_mut(),
         dstrategy: crate::dictmultiobject::empty_dict_strategy_ref(),
         keys_version: 0,
-        clear_gen: 0,
     };
     let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
         W_DICT_GC_TYPE_ID,
@@ -2216,7 +2374,6 @@ pub fn w_dict_new_kwargs() -> PyObjectRef {
         dstorage: std::ptr::null_mut(),
         dstrategy: crate::dictmultiobject::empty_kwargs_dict_strategy_ref(),
         keys_version: 0,
-        clear_gen: 0,
     }) as PyObjectRef
 }
 
@@ -2245,7 +2402,6 @@ pub fn w_dict_new_with(strategy: &'static DictStrategy, dstorage: GCREF) -> PyOb
             dstorage,
             dstrategy: strategy,
             keys_version: 0,
-            clear_gen: 0,
         },
         false,
     )
@@ -2272,7 +2428,6 @@ pub fn w_dict_new_unmanaged_side_table_value() -> PyObjectRef {
         dstorage: entries as GCREF,
         dstrategy: crate::dictmultiobject::object_dict_strategy_ref(),
         keys_version: 0,
-        clear_gen: 0,
     }) as PyObjectRef
 }
 
@@ -2437,20 +2592,16 @@ pub struct W_ModuleDictObject {
     /// A GC-managed non-moving storage box (off-GC storage).
     /// `dictmultiobject.py W_ModuleDictObject._immutable_fields_ = ['mstrategy?']`.
     pub mstrategy: *mut DictStrategy,
-    /// Key-set mutation state corresponding to the live iterator held by
-    /// PyPy's ModuleDictStrategy iterator implementation.
+    /// The same state as [`W_DictObject::keys_version`]. Keeping the concrete
+    /// layouts prefix-identical lets the ordinary ObjectDictStrategy operate
+    /// on a module dict after the literal `mstrategy`/`dstorage` swap.
     pub keys_version: usize,
-    /// The same iterator restart generation carried by `W_DictObject`.
-    /// Keeping the concrete layouts prefix-identical lets the ordinary
-    /// ObjectDictStrategy operate on a module dict after PyPy's literal
-    /// `mstrategy`/`dstorage` swap.
-    pub clear_gen: usize,
     /// Hidden `mutate_mstrategy` field `quasiimmut.py get_mutate_field_name`
     /// names and `rclass.py InstanceRepr._setup_repr` adds as
     /// `('mutate_' + name, OBJECTPTR)` for
     /// `dictmultiobject.py W_ModuleDictObject._immutable_fields_ = ['mstrategy?']`.
     /// Last field so the `W_DictObject` prefix (`dstorage` / strategy /
-    /// `keys_version` / `clear_gen`) stays at the same offsets.
+    /// `keys_version`) stays at the same offsets.
     pub mutate_mstrategy: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmut>,
     pub mutate_mstrategy_lock: std::sync::atomic::AtomicPtr<crate::quasiimmut::QuasiImmutLock>,
 }
@@ -2465,10 +2616,6 @@ pub const MODULE_DICT_OBJECT_MUTATE_MSTRATEGY_OFFSET: usize =
 const _: () = assert!(
     std::mem::offset_of!(W_ModuleDictObject, keys_version)
         == std::mem::offset_of!(W_DictObject, keys_version)
-);
-const _: () = assert!(
-    std::mem::offset_of!(W_ModuleDictObject, clear_gen)
-        == std::mem::offset_of!(W_DictObject, clear_gen)
 );
 
 /// GC type id assigned to `W_ModuleDictObject`.  Lands at slot 48,
@@ -2585,7 +2732,6 @@ pub fn w_module_dict_new() -> PyObjectRef {
         dstorage: roots.get(storage_slot) as GCREF,
         mstrategy: roots.get(strategy_slot) as *mut DictStrategy,
         keys_version: 0,
-        clear_gen: 0,
         mutate_mstrategy: crate::quasiimmut::NULL_MUTATE_WORD,
         mutate_mstrategy_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
     }) as PyObjectRef
@@ -3069,16 +3215,17 @@ pub unsafe fn w_dict_lookup_str_keyed(
     if !strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         return None;
     }
-    Some(w_dict_getitem_unicode_strategy(obj, key).unwrap_or(default))
+    Some(w_dict_lookup_unicode_strategy(obj, key).unwrap_or(default))
 }
 
-/// Key-set mutation state captured by dict iterators.
+/// Key-set state a dict iterator captures beside the length.
 ///
-/// PyPy's `BaseIteratorImplementation` owns a live iterator over the
-/// strategy storage (`dictmultiobject.py`).  That native iterator
-/// retains deletion/tombstone state even when the dictionary returns to the
-/// same length.  Pyre's `IndexMap::shift_remove` compacts immediately, so the
-/// equivalent state lives on the dictionary object itself.
+/// `dictiter_iternextkey_lock_held` raises "dictionary keys changed during
+/// iteration" when a key it already produced was deleted and another added:
+/// the new entry lies past `di_pos`. `_ll_dict_del` (`rordereddict.py`)
+/// instead gives the slots at the end of `entries` back, so the new entry can
+/// land behind the cursor, where the walk cannot see it. This stamp records
+/// that a delete happened.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
@@ -3090,9 +3237,11 @@ pub unsafe fn w_dict_keys_version(obj: PyObjectRef) -> usize {
     (*(obj as *const W_DictObject)).keys_version
 }
 
-/// Advance the live-iterator key state after a key is inserted or removed.
-/// Value-only replacement must not call this: both PyPy and Python 3.14 allow
-/// replacing a value while iterating over the dictionary.
+/// Advance the live-iterator key state after a keyed delete or a reorder.
+///
+/// An insert, a `popitem` and a `clear` do not advance it. An iterator compares
+/// the length first, and an insert alone changes that. `popitem` and `clear`
+/// lower `dk_nentries` too, so a key added afterwards is found by the walk.
 #[inline]
 /// # Safety
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
@@ -3197,7 +3346,6 @@ unsafe fn w_module_dict_setitem_str_internal(
                 let w_key = wrap_str_storage(key_str);
                 let entries = w_module_dict_object_storage_mut(roots.get(obj_slot));
                 dict_entries_insert_object(entries, w_key, roots.get(value_slot));
-                w_dict_bump_keys_version(roots.get(obj_slot));
             } else {
                 let entries = w_module_dict_object_storage_mut(roots.get(obj_slot));
                 dict_entries_setitem_lookup_done(entries, key, roots.get(value_slot), idx as usize);
@@ -3234,7 +3382,6 @@ unsafe fn w_module_dict_setitem_str_internal(
                 roots.get(value_slot),
             );
             crate::dict_eq_hook::end_callback_free_probe();
-            w_dict_bump_keys_version(roots.get(obj_slot));
         }
         dict_write_barrier(roots.get(obj_slot));
         return;
@@ -3730,7 +3877,7 @@ pub unsafe fn w_dict_lookup_checked(
     }
     if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
-            return Ok(w_dict_getitem_unicode_strategy(obj, key));
+            return Ok(w_dict_lookup_unicode_strategy(obj, key));
         }
         if _never_equal_to_string(key) {
             return Ok(None);
@@ -3829,31 +3976,6 @@ unsafe fn scan_object_entries<'a>(obj: PyObjectRef) -> &'a ObjectDictStorage {
     }
 }
 
-/// The disturbance generation `ll_dict_lookup` compares to detect a callback
-/// that reallocated or reset the table in place (`rordereddict.py`):
-/// `clear_gen` for a regular dict (bumped by an in-place `clear`),
-/// `keys_version` for a module dict (bumped by every key-set mutation, so a
-/// superset — a spurious restart on an unrelated mutation only re-scans).
-/// `ll_dict_lookup` restarts only on the direct checks (`entries`/`indexes`
-/// realloc, or the candidate entry changed) with no generation counter, so a
-/// module-dict callback that mutates an unrelated key without a realloc makes
-/// the restart — and thus the observable `__eq__` callback count — differ from
-/// upstream.  Narrowing that to a clear-only generation needs a per-module-dict
-/// counter distinct from `keys_version`, which reintroduces the module-dict
-/// fat-pointer layout hazard this fallback was written to avoid; the extra
-/// re-scan is safe (never a wrong result), so it stands.
-///
-/// # Safety
-/// `obj` must point to a valid dict backing (`W_DictObject` or module dict).
-#[inline]
-unsafe fn scan_clear_generation(obj: PyObjectRef) -> usize {
-    if is_module_dict(obj) {
-        (*(obj as *const W_ModuleDictObject)).keys_version
-    } else {
-        (*(obj as *const W_DictObject)).clear_gen
-    }
-}
-
 /// FLAG_LOOKUP miss (`ll_dict_lookup`): no live slot.
 pub const SCAN_DICT_KEY_MISS: isize = -1;
 
@@ -3862,7 +3984,7 @@ pub const SCAN_DICT_KEY_MISS: isize = -1;
 /// callback changes the candidate entry, restart from the beginning like
 /// `ll_dict_lookup`'s paranoia restart (`rordereddict.py`).  Services
 /// both regular object-strategy dicts and object-strategy module dicts via
-/// [`scan_object_entries`]/[`scan_clear_generation`].
+/// [`scan_object_entries`].
 ///
 /// One `Signed`: a slot, or [`SCAN_DICT_KEY_MISS`].  A raising `keyeq`
 /// leaves rpyexc pending and returns the miss without fetching it
@@ -3885,10 +4007,7 @@ pub unsafe fn scan_dict_key_reentrant(
         let _attempt = crate::gc_roots::push_roots();
         let obj_slot = crate::gc_roots::shadow_stack_len();
         obj = crate::gc_roots::pin_root(obj);
-        let (table_generation, clear_generation) = (
-            dict_entries_generation(scan_object_entries(obj)),
-            scan_clear_generation(obj),
-        );
+        let table_generation = dict_entries_generation(scan_object_entries(obj));
         let mut i = 0;
         loop {
             obj = crate::gc_roots::shadow_stack_get(obj_slot);
@@ -3935,11 +4054,8 @@ pub unsafe fn scan_dict_key_reentrant(
                 let disturbed = {
                     let entries = scan_object_entries(obj);
                     // `entries != d.entries`: a compaction renumbered the
-                    // entries, or a `clear` reset the table in place
-                    // (`clear_gen`) — either replaces `d.entries` in
-                    // `ll_dict_lookup`'s eyes.
+                    // entries, or `ll_dict_clear` replaced the array.
                     dict_entries_generation(entries) != table_generation
-                        || scan_clear_generation(obj) != clear_generation
                         // `entries.valid(index) && entries[index].key == checkingkey`.
                         || !dict_entries_key_is_at(entries, i, stored_hash, stored_obj)
                 };
@@ -4282,7 +4398,6 @@ pub unsafe fn w_dict_store_absent_hashed_checked(
             dict_entries_insert_hashed(entries, hash, key, value);
             let _ = crate::dict_eq_hook::end_callback_free_probe();
             let live_obj = _dict_guard.root(0);
-            w_dict_bump_keys_version(live_obj);
             dict_write_barrier(live_obj);
             return Ok(());
         }
@@ -4329,9 +4444,13 @@ unsafe fn w_dict_store_checked_inner(
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
     if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
-        if !crate::is_exact_type(key, &crate::STR_TYPE) {
-            crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
+        if crate::is_exact_type(key, &crate::STR_TYPE) {
+            if w_dict_store_unicode_strategy(obj, key, value) < 0 {
+                return Err(DictKeyError);
+            }
+            return Ok(());
         }
+        crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
     if strategy_is(dstrategy, &int_dict_class::VTABLE) {
@@ -4491,16 +4610,9 @@ pub unsafe fn w_dict_setdefault_checked(
     // `mapdict.py MapDictStrategy.setdefault`: a key the strategy does not
     // hold switches the dictionary to the object strategy and re-dispatches
     // to `w_dict.setdefault`, which hashes the key once.
-    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
-        if !crate::is_exact_type(key, &crate::STR_TYPE) {
-            switch_or_dict_key_error(strategy, obj)?;
-            return w_dict_object_setdefault_checked(
-                _dict_guard.root(0),
-                _dict_guard.root(1),
-                _dict_guard.root(2),
-            );
-        }
-    } else if strategy_is(dstrategy, &bytes_dict_class::VTABLE) && !is_exact_bytes_key(key)
+    if strategy_is(dstrategy, &bytes_dict_class::VTABLE) && !is_exact_bytes_key(key)
+        || strategy_is(dstrategy, &unicode_dict_class::VTABLE)
+            && !crate::is_exact_type(key, &crate::STR_TYPE)
         || strategy_is(dstrategy, &int_dict_class::VTABLE) && !crate::listobject::is_plain_int1(key)
         || strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE)
             && !key_compares_by_identity(key)
@@ -4517,13 +4629,10 @@ pub unsafe fn w_dict_setdefault_checked(
     // `dictmultiobject.py AbstractTypedStrategy.setdefault`: a key of the
     // strategy's own type runs the storage's single `setdefault`
     // (`rordereddict.py ll_dict_setdefault`, one `FLAG_STORE` probe).
-    // Unicode storage is the object storage, whose setdefault helper is that
-    // probe.
-    if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
-        return w_dict_object_setdefault_checked(obj, key, value);
-    }
     let typed = if strategy_is(dstrategy, &bytes_dict_class::VTABLE) {
         Some(w_dict_setdefault_bytes_strategy(obj, key, value))
+    } else if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
+        Some(w_dict_setdefault_unicode_strategy(obj, key, value))
     } else if strategy_is(dstrategy, &int_dict_class::VTABLE) {
         Some(w_dict_setdefault_int_strategy(obj, key, value))
     } else if strategy_is(dstrategy, &crate::identitydict::identity_dict_class::VTABLE) {
@@ -4605,7 +4714,6 @@ unsafe fn w_dict_object_setdefault_checked(
                     // `pop_roots`: `w_dict` is a livevar across
                     // `_ll_dict_setitem_lookup_done`.
                     let live_obj = _dict_guard.root(0);
-                    w_dict_bump_keys_version(live_obj);
                     dict_write_barrier(live_obj);
                     inserted = true;
                     Some(_dict_guard.root(2))
@@ -4645,7 +4753,6 @@ unsafe fn w_dict_object_setdefault_checked(
     // `pop_roots`: `w_dict` is a livevar across
     // `_ll_dict_setitem_lookup_done`.
     let live_obj = _dict_guard.root(0);
-    w_dict_bump_keys_version(live_obj);
     dict_write_barrier(live_obj);
     Ok(_dict_guard.root(2))
 }
@@ -4857,7 +4964,6 @@ pub unsafe fn w_dict_object_setitem_callback_free(
                     // `pop_roots`: `w_dict` is a livevar across
                     // `_ll_dict_setitem_lookup_done`.
                     let live_obj = crate::gc_roots::shadow_stack_get(obj_slot);
-                    w_dict_bump_keys_version(live_obj);
                     dict_write_barrier(live_obj);
                 }
             }
@@ -4909,7 +5015,6 @@ pub unsafe fn w_dict_object_setitem_reentrant(
         // `pop_roots`: `w_dict` is a livevar across
         // `_ll_dict_setitem_lookup_done`.
         let live_obj = crate::gc_roots::shadow_stack_get(obj_slot);
-        w_dict_bump_keys_version(live_obj);
         dict_write_barrier(live_obj);
     }
     0
@@ -5167,7 +5272,7 @@ pub unsafe fn w_dict_getitem_str(obj: PyObjectRef, key: &str) -> Option<PyObject
 /// `self.dict_w[attr]`.
 ///
 /// Both maps are interned-str (`W_TypeObject.dict_w`, `W_LibObject.dict_w`).
-/// The probe reads Unicode/Object storage by str WTF-8 bytes and never
+/// The probe reads the Unicode or Object table by str WTF-8 bytes and never
 /// dispatches through `getitem` / `w_dict_lookup`, so the `@elidable`
 /// `_pure_getdictvalue_no_unwrapping` / `_get_attr_elidable` graphs cannot
 /// reach table `ll_keyeq_custom`.
@@ -5182,9 +5287,8 @@ pub unsafe fn w_type_dict_getitem_bytes(obj: PyObjectRef, key: &[u8]) -> Option<
     lock_dict_refs!(_dict_guard, obj);
     let dict = &*(obj as *const W_DictObject);
     match dict.dstrategy.strategy_kind() {
-        StrategyKind::Unicode | StrategyKind::Object => {
-            type_dict_entries_get(w_dict_object_storage(obj), key)
-        }
+        StrategyKind::Unicode => unicode_type_dict_entries_get(w_dict_unicode_storage(obj), key),
+        StrategyKind::Object => type_dict_entries_get(w_dict_object_storage(obj), key),
         _ => None,
     }
 }
@@ -5379,31 +5483,7 @@ pub unsafe fn w_dict_getitem_str_unicode_strategy_hashed(
     key: *mut Utf8Str,
     hash: i64,
 ) -> Option<PyObjectRef> {
-    let dict = &*(obj as *const W_DictObject);
-    let entries = &*(dict.dstorage as *const ObjectDictStorage);
-    dict_entries_get_unicode_str(entries, key, hash)
-}
-
-/// `AbstractTypedStrategy.getitem` (`dictmultiobject.py`) for a key
-/// `UnicodeDictStrategy.is_correct_type` accepts:
-/// `self.unerase(w_dict.dstorage).get(self.unwrap(w_key), None)`.
-///
-/// `unicode_hash` and `unicode_eq` read the two strings and nothing else, so
-/// no operand has to be rooted across the probe.
-///
-/// # Safety
-/// `obj` must point to a valid `W_DictObject` whose `dstrategy` is
-/// `UNICODE_DICT_STRATEGY`, and `w_key` to a live exact `str`.
-unsafe fn w_dict_getitem_unicode_strategy(
-    obj: PyObjectRef,
-    w_key: PyObjectRef,
-) -> Option<PyObjectRef> {
-    let hash = crate::unicodeobject::w_str_hash_memoized(w_key);
-    w_dict_getitem_str_unicode_strategy_hashed(
-        obj,
-        crate::unicodeobject::w_str_storage(w_key),
-        hash,
-    )
+    dict_entries_get_unicode_str(w_dict_unicode_storage(obj), key, hash)
 }
 
 /// `W_DictMultiObject.setitem_str` — `w_dict.get_strategy().setitem_str(w_dict, key, value)`.
@@ -5475,7 +5555,8 @@ pub unsafe fn w_dict_setitem_str_hashed(
 
 /// `UnicodeDictStrategy.setitem_str` / `setitem_str_hashed`.
 ///
-/// Overwrite reuses the stored key; a miss mints `newtext(key)`
+/// Overwrite reuses the stored key; a miss mints `newtext(key)` and stores
+/// through [`w_dict_store_unicode_strategy`]
 /// (`dictmultiobject.py setitem_str`). The probe is
 /// [`TypeDictLookupKey`], matching [`w_dict_getitem_str_unicode_strategy_hashed`].
 ///
@@ -5492,31 +5573,31 @@ pub unsafe fn w_dict_setitem_str_unicode_strategy_hashed(
     let value_slot = dict_slot + 1;
     let key_slot = dict_slot + 2;
     let found = dict_entries_index_of_unicode_str(
-        w_dict_object_storage(roots.get(dict_slot)),
+        w_dict_unicode_storage(roots.get(dict_slot)),
         roots.get(key_slot) as *mut Utf8Str,
         hash,
     );
     match found {
         Some(idx) => {
             let w_value = roots.get(value_slot);
-            let entries = w_dict_object_storage_mut(roots.get(dict_slot));
+            let entries = w_dict_unicode_storage_mut(roots.get(dict_slot));
             let key = crate::unicodeobject::utf8_payload_wtf8(roots.get(key_slot) as *mut Utf8Str);
-            dict_entries_setitem_lookup_done(entries, key, w_value, idx);
+            dict_entries_unicode_setitem_lookup_done(entries, key, w_value, idx);
         }
         None => {
-            let table = object_dict_table(roots.get(dict_slot));
-            let (stored_key, hash) =
-                object_key_for_new_str(table, roots.get(key_slot) as *mut Utf8Str, hash);
-            let w_value = roots.get(value_slot);
-            let dict = &mut *(roots.get(dict_slot) as *mut W_DictObject);
-            let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
-            dict_entries_insert_hashed(entries, hash, stored_key.0, w_value);
-            // `pop_roots`: `w_dict` is a livevar across
-            // `_ll_dict_setitem_lookup_done`.
-            w_dict_bump_keys_version(roots.get(dict_slot));
+            let w_key = wrap_str_storage(roots.get(key_slot) as *mut Utf8Str);
+            if crate::gc_hook::gc_alloc_failed_pending() && w_key.is_null() {
+                return;
+            }
+            if hash != 0 {
+                // The caller's digest is the one `UnicodeKey` hashes to
+                // (`rstr.py ll_strhash`), so the new key never hashes its
+                // bytes.
+                crate::unicodeobject::w_str_set_hash(w_key, hash);
+            }
+            w_dict_store_unicode_strategy(roots.get(dict_slot), w_key, roots.get(value_slot));
         }
     };
-    dict_write_barrier(roots.get(dict_slot));
 }
 
 /// Generic (non-module) arm of [`w_dict_setitem_str_hashed`].
@@ -5754,7 +5835,9 @@ pub unsafe fn w_dict_delitem_wtf8_no_proxy(obj: PyObjectRef, key: &rustpython_wt
     match dict.dstrategy.strategy_kind() {
         StrategyKind::Empty => return false,
         StrategyKind::Object => {}
-        StrategyKind::Map | StrategyKind::Class => {
+        // `AbstractTypedStrategy.delitem`: an exact str key stays on the
+        // Unicode table.
+        StrategyKind::Unicode | StrategyKind::Map | StrategyKind::Class => {
             let _roots = crate::gc_roots::push_roots();
             let obj_slot = crate::gc_roots::shadow_stack_len();
             let _ = crate::gc_roots::pin_root(obj);
@@ -5770,6 +5853,8 @@ pub unsafe fn w_dict_delitem_wtf8_no_proxy(obj: PyObjectRef, key: &rustpython_wt
             }
         }
     }
+    // The strategy switch allocates: read the dict back from the guard.
+    let obj = _dict_guard.root(0);
     let _roots = crate::gc_roots::push_roots();
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(obj);
@@ -5877,7 +5962,7 @@ pub unsafe fn w_dict_delitem_checked(
     }
     if strategy_is(dstrategy, &unicode_dict_class::VTABLE) {
         if crate::is_exact_type(key, &crate::STR_TYPE) {
-            return w_dict_delitem_object_strategy_checked(obj, key);
+            return Ok(w_dict_delitem_unicode_strategy(obj, key));
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
@@ -6038,7 +6123,7 @@ pub unsafe fn w_dict_delitem_if_value_is_checked(
 
 /// Reposition `k` to the back (`last`) or front of a native insertion-ordered
 /// typed store, bumping `keys_version` only on a real move.  Returns whether the
-/// key existed.  Shared by the Int/Bytes fast paths of
+/// key existed.  Shared by the Int/Bytes/Unicode fast paths of
 /// [`w_dict_move_to_end_checked`]; the caller has proven the strategy so the
 /// `RDict<K, _, S>` cast matches `dstorage`.
 ///
@@ -6170,10 +6255,11 @@ pub unsafe fn w_dict_move_to_end_checked(
 
     // Typed stores reorder in place, preserving the strategy — the
     // `AbstractTypedStrategy.move_to_end` fast path (`dictmultiobject.py`).
-    // Int and Bytes keep their native `RDict<i64>` / `RDict<BytesKey>`
-    // storage; the lookup compares native keys, so it is callback-free and
-    // needs no reentrant fallback.  A foreign-type key cannot be present in a
-    // typed store, so it falls through to the object-strategy path below.
+    // Int, Bytes and Unicode keep their `RDict<i64>` / `RDict<BytesKey>` /
+    // `RDict<UnicodeKey>` storage; the lookup compares keys of the strategy's
+    // own type, so it is callback-free and needs no reentrant fallback.  A
+    // foreign-type key cannot be present in a typed store, so it falls through
+    // to the object-strategy path below.
     if kind == StrategyKind::Int && crate::listobject::is_plain_int1(key) {
         let k = crate::listobject::plain_int_w(key);
         return Ok(typed_move_to_end::<i64, IntKeyHash>(
@@ -6191,11 +6277,18 @@ pub unsafe fn w_dict_move_to_end_checked(
         ));
     }
 
-    // Object and Unicode share the `IndexMap<ObjectKey>` representation, so the
-    // reorder below runs in place; only a genuinely foreign store (a typed
-    // store reached with a non-native key, or a Kwargs/Map store) is converted;
-    // the empty strategies are handled above.
-    if kind != StrategyKind::Object && kind != StrategyKind::Unicode {
+    if kind == StrategyKind::Unicode && crate::is_exact_type(key, &crate::STR_TYPE) {
+        return Ok(typed_move_to_end::<UnicodeKey, UnicodeKeyHash>(
+            obj as *mut W_DictObject,
+            &UnicodeKey(key),
+            last,
+        ));
+    }
+
+    // The reorder below runs on the object table; every other store (a typed
+    // store reached with a key of another type, or a Kwargs/Map store) is
+    // converted first; the empty strategies are handled above.
+    if kind != StrategyKind::Object {
         switch_or_dict_key_error(strategy, obj)?;
     }
     let (object_key, hash) =
@@ -6459,14 +6552,6 @@ pub unsafe fn w_dict_clear_object_strategy(obj: PyObjectRef) {
     lock_dict_refs!(_dict_guard, obj);
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
-    if !entries.is_empty() {
-        dict.keys_version = dict.keys_version.wrapping_add(1);
-        // Mirror `ll_dict_clear`'s `d.entries` realloc: an in-place
-        // `IndexMap::clear` keeps the buffer, so a reentrant scan that cleared
-        // the dict through `__eq__` would otherwise miss the restart when the
-        // dict is refilled to the same capacity.
-        dict.clear_gen = dict.clear_gen.wrapping_add(1);
-    }
     entries.clear();
 }
 
@@ -6482,18 +6567,10 @@ pub unsafe fn w_module_dict_clear_inner(obj: PyObjectRef) {
     lock_dict_refs!(_module_guard, obj);
     if w_module_dict_is_object_strategy(obj) {
         let entries = w_module_dict_object_storage_mut(obj);
-        let changed = !entries.is_empty();
         entries.clear();
-        if changed {
-            w_dict_bump_keys_version(obj);
-        }
     } else {
         let strategy = w_module_dict_module_strategy_mut(obj);
-        let changed = !w_module_dict_module_storage(obj).is_empty();
         strategy.clear(obj);
-        if changed {
-            w_dict_bump_keys_version(obj);
-        }
     }
 }
 
@@ -6737,28 +6814,36 @@ pub unsafe fn w_dict_nth_value(obj: PyObjectRef, index: usize) -> Option<PyObjec
 }
 
 /// Return the key in slot `index` together with the hash stored in an exact
-/// dict's object-shaped table.
+/// dict's table.
 ///
 /// CPython 3.14's set fast path consumes exact-dict keys with their cached
 /// hashes (`set_update_dict_lock_held`), which is observable for keys whose
 /// `__hash__` has side effects.  PyPy exposes the corresponding cached-hash
-/// iterator as `DictStrategy.getiteritems_with_hash`; pyre's Object and
-/// Unicode strategies share the `IndexMap<ObjectKey, _>` representation, so
-/// they can hand that same pair to the set implementation without hashing the
-/// application-level key again.  Other typed strategies return `None` and use
-/// their ordinary iterable path.
+/// iterator as `DictStrategy.getiteritems_with_hash`; the Object and Unicode
+/// tables both store the key object beside its digest, and the two digests
+/// agree for an exact `str`, so either hands that pair to the set
+/// implementation without hashing the application-level key again.  Other
+/// typed strategies return `None` and use their ordinary iterable path.
 ///
 /// # Safety
 /// `obj` must be a valid regular `W_DictObject` (not a module dict).
 pub unsafe fn w_dict_nth_hashed_key(obj: PyObjectRef, index: usize) -> Option<(ObjectKey, i64)> {
     lock_dict_refs!(_dict_guard, obj);
     match w_dict_get_strategy(obj).strategy_kind() {
-        StrategyKind::Object | StrategyKind::Unicode => {
-            let dict = &*(obj as *const W_DictObject);
-            let entries = &*(dict.dstorage as *const ObjectDictStorage);
+        StrategyKind::Object => {
+            let entries = w_dict_object_storage(obj);
             entries
                 .get_slot(index)
                 .map(|(key, _)| (*key, entries.slot_hash(index).unwrap_or(0) as i64))
+        }
+        StrategyKind::Unicode => {
+            let entries = w_dict_unicode_storage(obj);
+            entries.get_slot(index).map(|(key, _)| {
+                (
+                    ObjectKey(key.0),
+                    entries.slot_hash(index).unwrap_or(0) as i64,
+                )
+            })
         }
         _ => None,
     }
@@ -6778,31 +6863,23 @@ pub unsafe fn w_dict_copy(obj: PyObjectRef) -> PyObjectRef {
 }
 
 /// `dictmultiobject.py AbstractTypedStrategy.copy` —
-/// `W_DictObject(space, self, self.erase(dstorage.copy()))`.
-///
-/// Shared by `ObjectDictStrategy` and `UnicodeDictStrategy` the way
-/// `w_dict_lookup_object_strategy` / `w_dict_items_object_strategy`
-/// share the erased `ObjectDictStorage` backing. `strategy` is mixin
-/// `self`: the dest keeps the source's typed strategy.
+/// `W_DictObject(space, self, self.erase(dstorage.copy()))` for
+/// `ObjectDictStrategy`.
 ///
 /// # Safety
-/// `w_dict` must be a valid `W_DictObject` whose `dstorage` is
-/// `ObjectDictStorage`.
-pub unsafe fn w_dict_copy_object_strategy(
-    w_dict: PyObjectRef,
-    strategy: &'static DictStrategy,
-) -> PyObjectRef {
+/// `w_dict` must be a valid `W_DictObject` on `ObjectDictStrategy`.
+pub unsafe fn w_dict_copy_object_strategy(w_dict: PyObjectRef) -> PyObjectRef {
     let dict = &*(w_dict as *const W_DictObject);
     let storage = &mut *(dict.dstorage as *mut ObjectDictStorage);
     // `AbstractTypedStrategy.copy` erases a cloned `r_dict` (`dicttable`),
     // a nursery object. `type.__new__` copies the class namespace through
-    // this path (`w_dict_copy`); a born-old clone kept discarded types
-    // alive at every minor.
+    // `w_dict_copy`; a born-old clone kept discarded types alive at every
+    // minor.
     let new_storage = storage.clone_to_young_box(object_dict_storage_gc_type_id());
     if crate::gc_hook::gc_alloc_failed_pending() && new_storage.is_null() {
         return crate::PY_NULL;
     }
-    w_dict_new_with(strategy, new_storage as GCREF)
+    w_dict_new_with(object_dict_strategy_ref(), new_storage as GCREF)
 }
 
 /// Internal helper: `IntDictStrategy::setitem` body.
@@ -6825,17 +6902,8 @@ pub unsafe fn w_dict_store_int_strategy(
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut IntDictStorage);
     let k = crate::listobject::plain_int_w(key);
-    let len_before = entries.len();
     entries.insert(k, value);
-    let live_obj = _dict_guard.root(0);
-    // A new key adds one to the version; an overwrite and a failed insert add
-    // nothing. The sum has no branch, so no case is a guard in a trace. The
-    // barrier precedes the exception check: an exception that was pending on
-    // entry does not stop the store.
-    let dict = &mut *(live_obj as *mut W_DictObject);
-    let len_after = (*(dict.dstorage as *const IntDictStorage)).len();
-    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
-    dict_write_barrier(live_obj);
+    // An exception that was pending on entry does not stop the store.
     if crate::gc_hook::gc_alloc_failed_pending() {
         return -1;
     }
@@ -6862,18 +6930,7 @@ pub unsafe fn w_dict_setdefault_int_strategy(
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut IntDictStorage);
     let k = crate::listobject::plain_int_w(key);
-    let len_before = entries.len();
-    let existing = entries.setdefault(k, value);
-    if existing.is_some() {
-        return existing;
-    }
-    let live_obj = _dict_guard.root(0);
-    // As in [`w_dict_store_int_strategy`].
-    let dict = &mut *(live_obj as *mut W_DictObject);
-    let len_after = (*(dict.dstorage as *const IntDictStorage)).len();
-    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
-    dict_write_barrier(live_obj);
-    None
+    entries.setdefault(k, value)
 }
 
 /// Internal helper: `IntDictStrategy::getitem` body —
@@ -6891,7 +6948,7 @@ pub unsafe fn w_dict_lookup_int_strategy(
     lock_dict_refs!(_dict_guard, obj, key);
     let entries = w_dict_int_storage(obj);
     let k = crate::listobject::plain_int_w(key);
-    entries.get_value(&k)
+    entries.getitem(&k)
 }
 
 /// Return the insertion-order index selected by an int-strategy lookup.
@@ -6967,23 +7024,19 @@ unsafe fn w_dict_index_of_unicode_locked(obj: PyObjectRef, key: PyObjectRef) -> 
     if !crate::is_exact_type(key, &crate::STR_TYPE) {
         return -1;
     }
-    // Same digest `setitem` stored through `object_key_for` /
-    // `unicode_object_key_hash` (`w_str_hash_memoized`). A lone-surrogate
-    // exact str is still an exact-str unicode-table key; requiring a UTF-8
-    // `&str` view here would miss a key the table already holds.
-    // Miss is `-1` (`rordereddict.py ll_dict_lookup`).
-    // Hash is `rstr.py` `LLHelpers.ll_strhash`
-    // (`w_str_hash_memoized` / `conditional_call_elidable`). The no-hook
-    // miss is `has_hash_str_hook` (`dict_eq_hook`): Python-visible
-    // `hash("")` is 0, so a zero digest is not by itself "no hook".
+    // The digest `UnicodeKey` stores under (`rstr.py` `LLHelpers.ll_strhash`,
+    // `w_str_hash_memoized` / `conditional_call_elidable`). A lone-surrogate
+    // exact str is still a key of this table; requiring a UTF-8 `&str` view
+    // here would miss a key the table already holds.
+    // Miss is `-1` (`rordereddict.py ll_dict_lookup`). The no-hook miss is
+    // `has_hash_str_hook` (`dict_eq_hook`): Python-visible `hash("")` is 0,
+    // so a zero digest is not by itself "no hook".
     if !crate::dict_eq_hook::has_hash_str_hook() {
         return -1; // no str-hash hook: miss, as before
     }
     let hash = crate::unicodeobject::w_str_hash_memoized(key);
-    let dict = &*(obj as *const W_DictObject);
-    let entries = &*(dict.dstorage as *const ObjectDictStorage);
     dict_entries_index_of_unicode_str_hashed(
-        entries,
+        w_dict_unicode_storage(obj),
         hash,
         crate::unicodeobject::w_str_storage(key),
     )
@@ -7004,16 +7057,13 @@ pub unsafe fn w_dict_lookup_or_null_unicode_strategy(
     key: PyObjectRef,
 ) -> Option<PyObjectRef> {
     lock_dict_refs!(_dict_guard, obj, key);
-    // `rordereddict.py ll_dict_getitem`: residual `ll_dict_lookup`, then
-    // `d.entries[index].value` (`dict_entries_value_at` / `ll_get_value`).
     let idx = w_dict_index_of_unicode_locked(obj, key);
     if idx < 0 {
         None
     } else {
-        Some(dict_entries_value_at(
-            w_dict_object_storage(obj),
-            idx as usize,
-        ))
+        w_dict_unicode_storage(obj)
+            .get_slot(idx as usize)
+            .map(|(_, &value)| value)
     }
 }
 
@@ -7097,9 +7147,6 @@ pub unsafe fn w_dict_clear_int_strategy(obj: PyObjectRef) {
     lock_dict_refs!(_dict_guard, obj);
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut IntDictStorage);
-    if !entries.is_empty() {
-        dict.keys_version = dict.keys_version.wrapping_add(1);
-    }
     entries.clear();
 }
 
@@ -7215,15 +7262,7 @@ pub unsafe fn w_dict_store_bytes_strategy(
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
     let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
-    let len_before = entries.len();
     entries.insert(k, value);
-    // `pop_roots`: `w_dict` is a livevar across `ll_dict_setitem`.
-    let live_obj = _dict_guard.root(0);
-    // Branch-free, as in [`w_dict_store_int_strategy`].
-    let dict = &mut *(live_obj as *mut W_DictObject);
-    let len_after = (*(dict.dstorage as *const BytesDictStorage)).len();
-    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
-    dict_write_barrier(live_obj);
     if crate::gc_hook::gc_alloc_failed_pending() {
         return -1;
     }
@@ -7249,18 +7288,7 @@ pub unsafe fn w_dict_setdefault_bytes_strategy(
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
     let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
-    let len_before = entries.len();
-    let existing = entries.setdefault(k, value);
-    if existing.is_some() {
-        return existing;
-    }
-    let live_obj = _dict_guard.root(0);
-    // As in [`w_dict_store_int_strategy`].
-    let dict = &mut *(live_obj as *mut W_DictObject);
-    let len_after = (*(dict.dstorage as *const BytesDictStorage)).len();
-    dict.keys_version = dict.keys_version.wrapping_add(len_after - len_before);
-    dict_write_barrier(live_obj);
-    None
+    entries.setdefault(k, value)
 }
 
 /// Internal helper: `BytesDictStrategy::getitem` body —
@@ -7278,7 +7306,7 @@ pub unsafe fn w_dict_lookup_bytes_strategy(
     lock_dict_refs!(_dict_guard, obj, key);
     let entries = w_dict_bytes_storage(obj);
     let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
-    entries.get_value(&k)
+    entries.getitem(&k)
 }
 
 /// Internal helper: `BytesDictStrategy::delitem` body —
@@ -7355,9 +7383,6 @@ pub unsafe fn w_dict_clear_bytes_strategy(obj: PyObjectRef) {
     lock_dict_refs!(_dict_guard, obj);
     let dict = &mut *(obj as *mut W_DictObject);
     let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
-    if !entries.is_empty() {
-        dict.keys_version = dict.keys_version.wrapping_add(1);
-    }
     entries.clear();
 }
 
@@ -7430,23 +7455,24 @@ pub unsafe fn w_dict_switch_bytes_to_object_strategy(w_dict: PyObjectRef) -> boo
     true
 }
 
-/// [`w_dict_switch_int_to_object_strategy`] for `UnicodeDictStrategy`.
-/// Unicode tables store `unicode_eq` / `unicode_hash`; relabelling the
-/// strategy would leave those pointers in place, so a later object-strategy
-/// hash of a non-str key would invoke `unicode_object_key_hash`. Rebuild
-/// the destination with the object hasher first, then hash each stored
-/// key through that table.
+/// [`w_dict_switch_int_to_object_strategy`] for `UnicodeDictStrategy`.  `wrap`
+/// is the identity, so the refill keeps the stored key objects.  The
+/// destination table is built first: it owns the `fnkeyhash` that hashes each
+/// key.  Residualised for the same reason.
 ///
-/// Returns `true` only after `install_object_dict_storage`.
+/// Returns `true` only after `install_object_dict_storage`.  A failed table,
+/// box, or fill leaves the typed strategy/storage in place and returns
+/// `false` with the collector exception pending
+/// (`AbstractTypedStrategy.switch_to_object_strategy`).
 ///
 /// # Safety
-/// `w_dict` must be a valid `W_DictObject` on `UNICODE_DICT_STRATEGY`.
+/// `w_dict` must be a valid `W_DictObject` on [`UnicodeDictStrategy`].
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_switch_unicode_to_object_strategy(w_dict: PyObjectRef) -> bool {
     let roots = crate::gc_roots::push_roots();
     let dict_slot = roots.base();
     let w_dict = roots.pin_root(w_dict);
-    let old = &*((*(w_dict as *const W_DictObject)).dstorage as *const ObjectDictStorage);
+    let old = w_dict_unicode_storage(w_dict);
     let len = old.len();
     let table = object_dict_storage_with_capacity(len);
     if crate::gc_hook::gc_alloc_failed_pending() {
@@ -7462,17 +7488,14 @@ pub unsafe fn w_dict_switch_unicode_to_object_strategy(w_dict: PyObjectRef) -> b
     let pairs_base = dest_slot + 1;
     let mut next = 0;
     while let Some(i) = {
-        let old = &*((*(roots.get(dict_slot) as *const W_DictObject)).dstorage
-            as *const ObjectDictStorage);
+        let old = w_dict_unicode_storage(roots.get(dict_slot));
         old.next_valid_slot(next)
     } {
-        let old = &*((*(roots.get(dict_slot) as *const W_DictObject)).dstorage
-            as *const ObjectDictStorage);
+        let old = w_dict_unicode_storage(roots.get(dict_slot));
         let w_key = old.get_slot(i).unwrap().0.0;
         let dest = roots.get(dest_slot) as *const ObjectDictStorage;
         let (object_key, hash) = object_key_for(dest, w_key);
-        let old = &*((*(roots.get(dict_slot) as *const W_DictObject)).dstorage
-            as *const ObjectDictStorage);
+        let old = w_dict_unicode_storage(roots.get(dict_slot));
         let v = *old.get_slot(i).unwrap().1;
         hashes.push(hash);
         roots.publish(&[object_key.0, v]);
@@ -7492,6 +7515,156 @@ pub unsafe fn w_dict_switch_unicode_to_object_strategy(w_dict: PyObjectRef) -> b
     }
     install_object_dict_storage(roots.get(dict_slot), new_storage);
     true
+}
+
+/// Internal helper: `UnicodeDictStrategy::setitem` body —
+/// `dictmultiobject.py AbstractTypedStrategy.setitem`
+/// `self.unerase(w_dict.dstorage)[self.unwrap(w_key)] = w_value`.  Caller
+/// must have already verified `is_correct_type(w_key)`.
+///
+/// An overwrite keeps the key object already stored.
+///
+/// look_inside_iff lives on `ll_dict_setitem_lookup_done`.
+///
+/// Returns the status word of [`w_dict_store_int_strategy`].
+///
+/// # Safety
+/// `obj` must point to a valid `W_DictObject` on
+/// [`UnicodeDictStrategy`]; `key` must be an exact
+/// `W_UnicodeObject`.
+pub unsafe fn w_dict_store_unicode_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> i64 {
+    lock_dict_refs!(_dict_guard, obj, key, value);
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut UnicodeDictStorage);
+    entries.insert(UnicodeKey(key), value);
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        return -1;
+    }
+    0
+}
+
+/// Internal helper: `UnicodeDictStrategy::setdefault` body —
+/// `dictmultiobject.py AbstractTypedStrategy.setdefault`.  Caller must
+/// have already verified `is_correct_type(w_key)`.
+///
+/// `Some` is the stored value; `None` means the default was stored, or its
+/// allocation failed and the exception is pending. The caller tells them
+/// apart and returns its rooted default.
+///
+/// # Safety
+/// Same as [`w_dict_store_unicode_strategy`].
+pub unsafe fn w_dict_setdefault_unicode_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj, key, value);
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut UnicodeDictStorage);
+    entries.setdefault(UnicodeKey(key), value)
+}
+
+/// Internal helper: `UnicodeDictStrategy::getitem` body —
+/// `dictmultiobject.py AbstractTypedStrategy.getitem`.  Caller must have
+/// already verified `is_correct_type(w_key)`.  `unicode_hash` / `unicode_eq`
+/// run no user code, so the probe cannot raise.
+///
+/// look_inside_iff lives on `ll_dict_lookup`.
+///
+/// # Safety
+/// Same as [`w_dict_store_unicode_strategy`].
+pub unsafe fn w_dict_lookup_unicode_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+) -> Option<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj, key);
+    w_dict_unicode_storage(obj).getitem(&UnicodeKey(key))
+}
+
+/// Internal helper: `UnicodeDictStrategy::delitem` body —
+/// `dictmultiobject.py AbstractTypedStrategy.delitem`.  Returns `true` if a
+/// key was removed.
+///
+/// # Safety
+/// Same as [`w_dict_store_unicode_strategy`].
+pub unsafe fn w_dict_delitem_unicode_strategy(obj: PyObjectRef, key: PyObjectRef) -> bool {
+    lock_dict_refs!(_dict_guard, obj, key);
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut UnicodeDictStorage);
+    if entries.remove(&UnicodeKey(key)).is_some() {
+        dict.keys_version = dict.keys_version.wrapping_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+/// Internal helper: `UnicodeDictStrategy::length` body.
+///
+/// # Safety
+/// Same as [`w_dict_unicode_storage`].
+#[inline]
+pub unsafe fn w_dict_length_unicode_strategy(obj: PyObjectRef) -> usize {
+    majit_ir::icf_identity!(concat!(
+        module_path!(),
+        "::",
+        "w_dict_length_unicode_strategy"
+    ));
+    // `AbstractTypedStrategy.length`: `len(self.unerase(w_dict.dstorage))` →
+    // `getfield num_live_items`.
+    let dict = &*(obj as *const W_DictObject);
+    (*(dict.dstorage as *const UnicodeDictStorage)).num_live_items
+}
+
+/// Internal helper: `UnicodeDictStrategy::items` body.  `wrap` returns the
+/// stored key, so the walk allocates no object.
+///
+/// # Safety
+/// Same as [`w_dict_unicode_storage`].
+pub unsafe fn w_dict_items_unicode_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)> {
+    lock_dict_refs!(_dict_guard, obj);
+    let entries = w_dict_unicode_storage(obj);
+    let mut items = Vec::new();
+    let mut slot = 0;
+    while let Some(i) = entries.next_valid_slot(slot) {
+        let (k, v) = entries.get_slot(i).unwrap();
+        items.push((k.0, *v));
+        slot = i + 1;
+    }
+    items
+}
+
+/// `dictmultiobject.py UnicodeDictStrategy.w_keys` — the stored key objects,
+/// without reading the values.
+///
+/// # Safety
+/// Same as [`w_dict_unicode_storage`].
+pub unsafe fn w_dict_keys_unicode_strategy(obj: PyObjectRef) -> Vec<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj);
+    let entries = w_dict_unicode_storage(obj);
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut slot = 0;
+    while let Some(i) = entries.next_valid_slot(slot) {
+        let (k, _) = entries.get_slot(i).unwrap();
+        keys.push(k.0);
+        slot = i + 1;
+    }
+    keys
+}
+
+/// Internal helper: `UnicodeDictStrategy::clear` body.
+///
+/// # Safety
+/// Same as [`w_dict_unicode_storage`].
+pub unsafe fn w_dict_clear_unicode_strategy(obj: PyObjectRef) {
+    lock_dict_refs!(_dict_guard, obj);
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut UnicodeDictStorage);
+    entries.clear();
 }
 
 /// Internal helper: `ObjectDictStrategy::items` body for pyre's
@@ -7514,7 +7687,7 @@ pub unsafe fn w_dict_items_object_strategy(obj: PyObjectRef) -> Vec<(PyObjectRef
     items
 }
 
-/// Collect wrapped keys directly from an object- or unicode-strategy dict,
+/// Collect wrapped keys directly from an object-strategy dict,
 /// mirroring [`w_dict_items_object_strategy`] without allocating/copying values.
 ///
 /// # Safety
@@ -7550,12 +7723,13 @@ pub unsafe fn w_dict_keys_object_strategy(obj: PyObjectRef) -> Vec<PyObjectRef> 
 /// miss, so a store or delete lookup would be wrong rather than merely
 /// conservative.
 ///
-/// Only a Unicode-strategy dict reaches here, so every stored key is an exact
-/// `str` and the probe's comparisons are WTF-8 byte equality.  The
-/// callback-free probe bracket enforces that: a pair that would need user code
-/// breaks the probe and reports a miss, which side-exits the compiled trace to
-/// the generic residual rather than running `__eq__` inside a call the recorder
-/// promised cannot raise.
+/// The recorder guards a Unicode-strategy dict, whose keys are exact `str`s:
+/// that arm's comparisons are `unicode_eq` and cannot call back.  A dict that
+/// has since switched is probed on its object table under the callback-free
+/// bracket: a pair that would need user code breaks the probe and reports a
+/// miss, which side-exits the compiled trace to the generic residual rather
+/// than running `__eq__` inside a call the recorder promised cannot raise.  Any
+/// other strategy answers a miss.
 ///
 /// The object parameters are spelled `*mut PyObject` rather than
 /// [`PyObjectRef`]: `dont_look_inside_cannot_raise` decides syntactically
@@ -7572,9 +7746,8 @@ pub unsafe fn w_dict_keys_object_strategy(obj: PyObjectRef) -> Vec<PyObjectRef> 
 /// under the lock can re-enter a dict operation.
 ///
 /// # Safety
-/// `w_dict` must be a live `W_DictObject` on a strategy whose storage is an
-/// `ObjectDictStorage`, and `hash` the digest `object_key_for` produces for
-/// `w_key`.
+/// `w_dict` must be a live regular `W_DictObject`, `w_key` a live exact `str`,
+/// and `hash` the digest `object_key_for` produces for it.
 #[majit_macros::dont_look_inside_cannot_raise]
 pub unsafe fn w_dict_unicode_lookup_index(
     w_dict: *mut PyObject,
@@ -7584,14 +7757,22 @@ pub unsafe fn w_dict_unicode_lookup_index(
 ) -> i64 {
     debug_assert_eq!(flag, 0, "only FLAG_LOOKUP is implemented");
     lock_dict_refs!(_dict_guard, w_dict, w_key);
-    let dict = &*(w_dict as *const W_DictObject);
-    let entries = &*(dict.dstorage as *const ObjectDictStorage);
-    crate::dict_eq_hook::begin_callback_free_probe();
-    let found = entries.index_of_with_hash(hash as u64, &ObjectKey(w_key));
-    let probe_needed_user_code = crate::dict_eq_hook::end_callback_free_probe();
+    let found = match w_dict_get_strategy(w_dict).strategy_kind() {
+        StrategyKind::Unicode => {
+            w_dict_unicode_storage(w_dict).index_of_with_hash(hash as u64, &UnicodeKey(w_key))
+        }
+        StrategyKind::Object => {
+            let entries = w_dict_object_storage(w_dict);
+            crate::dict_eq_hook::begin_callback_free_probe();
+            let found = entries.index_of_with_hash(hash as u64, &ObjectKey(w_key));
+            let probe_needed_user_code = crate::dict_eq_hook::end_callback_free_probe();
+            if probe_needed_user_code { None } else { found }
+        }
+        _ => None,
+    };
     match found {
-        Some(i) if !probe_needed_user_code => i as i64,
-        _ => -1,
+        Some(i) => i as i64,
+        None => -1,
     }
 }
 
@@ -7608,7 +7789,7 @@ pub unsafe fn w_dict_unicode_lookup_index(
 /// `w_key` must be a live exact `str`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn w_dict_unicode_key_hash(w_key: *mut PyObject) -> i64 {
-    crate::dict_callbacks::unicode_object_key_hash(w_key)
+    crate::unicodeobject::w_str_hash_memoized(w_key)
 }
 
 /// `rordereddict.py ll_dict_getitem` — the value half of the lookup, read
@@ -7628,8 +7809,7 @@ pub unsafe fn w_dict_unicode_key_hash(w_key: *mut PyObject) -> i64 {
 /// earlier iteration.
 ///
 /// The strategy is re-checked under the lock for the same reason: the trace
-/// guarded it before the call, and only the Unicode and Object strategies share
-/// this `IndexMap<ObjectKey, _>` storage shape.
+/// guarded it before the call, and each strategy has its own table to read.
 ///
 /// A null answer fails the caller's `GuardNonnull` and side-exits to the generic
 /// residual, which redoes the whole subscript.
@@ -7644,30 +7824,39 @@ pub unsafe fn w_dict_unicode_value_at_checked(
     hash: i64,
 ) -> PyObjectRef {
     lock_dict_refs!(_dict_guard, obj, w_key);
-    if !matches!(
-        w_dict_get_strategy(obj).strategy_kind(),
-        StrategyKind::Unicode | StrategyKind::Object
-    ) {
-        return std::ptr::null_mut();
-    }
-    let dict = &*(obj as *const W_DictObject);
-    let entries = &*(dict.dstorage as *const ObjectDictStorage);
-    let Some((entry_key, &value)) = entries.get_slot(index) else {
-        return std::ptr::null_mut();
-    };
-    if entries.slot_hash(index) != Some(hash as u64) {
-        return std::ptr::null_mut();
-    }
-    crate::dict_eq_hook::begin_callback_free_probe();
-    let ladder = dict_keys_equal(entry_key.0, w_key);
-    let probe_needed_user_code = crate::dict_eq_hook::end_callback_free_probe();
-    if probe_needed_user_code || !ladder {
-        return std::ptr::null_mut();
-    }
-    if entries.ll_keyeq_custom(*entry_key, ObjectKey(w_key)) {
-        value
-    } else {
-        std::ptr::null_mut()
+    match w_dict_get_strategy(obj).strategy_kind() {
+        StrategyKind::Unicode => {
+            let entries = w_dict_unicode_storage(obj);
+            let Some((entry_key, &value)) = entries.get_slot(index) else {
+                return std::ptr::null_mut();
+            };
+            if entries.slot_hash(index) == Some(hash as u64) && *entry_key == UnicodeKey(w_key) {
+                value
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+        StrategyKind::Object => {
+            let entries = w_dict_object_storage(obj);
+            let Some((entry_key, &value)) = entries.get_slot(index) else {
+                return std::ptr::null_mut();
+            };
+            if entries.slot_hash(index) != Some(hash as u64) {
+                return std::ptr::null_mut();
+            }
+            crate::dict_eq_hook::begin_callback_free_probe();
+            let ladder = dict_keys_equal(entry_key.0, w_key);
+            let probe_needed_user_code = crate::dict_eq_hook::end_callback_free_probe();
+            if probe_needed_user_code || !ladder {
+                return std::ptr::null_mut();
+            }
+            if entries.ll_keyeq_custom(*entry_key, ObjectKey(w_key)) {
+                value
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -8031,24 +8220,35 @@ pub struct W_BaseDictMultiIterObject {
     /// Identity with `W_DictMultiObject.get_strategy` is the
     /// `_new_next` strategy-transition test.
     pub strategy: &'static DictStrategy,
+    /// The table the walk started on, which `self.unerase(w_dict.dstorage)
+    /// .iterkeys()` (`AbstractTypedStrategy.getiterkeys`) keeps alive. A
+    /// switch to the object strategy builds a new table without the deleted
+    /// slots; the next step reads here how far that moves [`Self::slot`] and
+    /// sets this to null. Null for a strategy whose slots are dense positions.
+    pub dstorage: GCREF,
 }
 
 pub const DICT_VIEW_ITER_W_DICT_OFFSET: usize =
     std::mem::offset_of!(W_BaseDictMultiIterObject, w_dict);
 pub const DICT_VIEW_ITER_STRATEGY_OFFSET: usize =
     std::mem::offset_of!(W_BaseDictMultiIterObject, strategy);
+pub const DICT_VIEW_ITER_DSTORAGE_OFFSET: usize =
+    std::mem::offset_of!(W_BaseDictMultiIterObject, dstorage);
 
 /// Runtime-assigned GC type id shared by the three concrete iterator types.
-/// `BaseIteratorImplementation` is a GC object whose `w_dict` and
-/// `strategy` edges are traced. Keep this auto-numbered because the
+/// `BaseIteratorImplementation` is a GC object whose `w_dict`, `strategy`
+/// and `dstorage` edges are traced. Keep this auto-numbered because the
 /// fixed registration chain has grown past the historical slot 42.
 pub static W_DICT_VIEW_ITERATOR_GC_TYPE_ID: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::auto();
 pub const W_DICT_VIEW_ITERATOR_OBJECT_SIZE: usize =
     std::mem::size_of::<W_BaseDictMultiIterObject>();
 
-pub const W_DICT_VIEW_ITERATOR_GC_PTR_OFFSETS: [usize; 2] =
-    [DICT_VIEW_ITER_W_DICT_OFFSET, DICT_VIEW_ITER_STRATEGY_OFFSET];
+pub const W_DICT_VIEW_ITERATOR_GC_PTR_OFFSETS: [usize; 3] = [
+    DICT_VIEW_ITER_W_DICT_OFFSET,
+    DICT_VIEW_ITER_STRATEGY_OFFSET,
+    DICT_VIEW_ITER_DSTORAGE_OFFSET,
+];
 
 /// Reads the runtime-assigned dict-view iterator type id (stamped once at
 /// init by the JIT driver's GC registration); the value is not a build-time
@@ -8120,6 +8320,15 @@ fn w_dict_view_iterator_new_direction(
     let last_keys_version =
         unsafe { w_dict_keys_version(crate::gc_roots::shadow_stack_get(dict_slot)) };
     let strategy = unsafe { w_dict_strategy_ref(crate::gc_roots::shadow_stack_get(dict_slot)) };
+    let dstorage = match strategy.strategy_kind() {
+        StrategyKind::Int
+        | StrategyKind::Bytes
+        | StrategyKind::Unicode
+        | StrategyKind::Identity => unsafe {
+            (*(crate::gc_roots::shadow_stack_get(dict_slot) as *const W_DictObject)).dstorage
+        },
+        _ => std::ptr::null_mut(),
+    };
     let value = W_BaseDictMultiIterObject {
         ob_header: PyObject {
             ob_type: tp as *const PyType,
@@ -8133,6 +8342,7 @@ fn w_dict_view_iterator_new_direction(
         kind,
         reverse,
         strategy,
+        dstorage,
     };
     let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
         dict_view_iterator_gc_type_id(),
@@ -8260,13 +8470,6 @@ pub unsafe fn w_dict_view_iterator_set_index(obj: PyObjectRef, value: usize) {
 /// # Safety
 /// `obj` must point to a valid `W_BaseDictMultiIterObject`.
 #[inline]
-pub unsafe fn w_dict_view_iterator_get_slot(obj: PyObjectRef) -> usize {
-    unsafe { (*(obj as *const W_BaseDictMultiIterObject)).slot }
-}
-
-/// # Safety
-/// `obj` must point to a valid `W_BaseDictMultiIterObject`.
-#[inline]
 pub unsafe fn w_dict_view_iterator_set_slot(obj: PyObjectRef, value: usize) {
     unsafe {
         (*(obj as *mut W_BaseDictMultiIterObject)).slot = value;
@@ -8280,6 +8483,62 @@ pub unsafe fn w_dict_view_iterator_set_slot(obj: PyObjectRef, value: usize) {
 #[inline]
 pub unsafe fn w_dict_view_iterator_get_strategy(obj: PyObjectRef) -> &'static DictStrategy {
     unsafe { (*(obj as *const W_BaseDictMultiIterObject)).strategy }
+}
+
+/// The cursor of the walk in the table `w_dict` has now.
+///
+/// PyPy's iterator ends in the table it started on; 3.15t reads the current
+/// one, so a key added after a switch of strategy is found and a value stored
+/// after it is returned. `switch_to_object_strategy` copies the live entries in
+/// order, which moves an entry down by the deleted slots below it.
+///
+/// # Safety
+/// `obj` must point to a valid `W_BaseDictMultiIterObject` made for `w_dict`.
+#[inline]
+pub unsafe fn w_dict_view_iterator_slot_in_current_table(
+    obj: PyObjectRef,
+    w_dict: PyObjectRef,
+) -> usize {
+    unsafe {
+        let it = &mut *(obj as *mut W_BaseDictMultiIterObject);
+        if !it.dstorage.is_null() && !std::ptr::eq(it.strategy, w_dict_strategy_ref(w_dict)) {
+            it.slot -= deleted_slots_below(it.strategy, it.dstorage, it.slot);
+            it.dstorage = std::ptr::null_mut();
+        }
+        it.slot
+    }
+}
+
+/// The deleted entries below `cursor` in the erased table of `strategy`.
+///
+/// # Safety
+/// `dstorage` must be the table `strategy` erased, and must stay reachable.
+unsafe fn deleted_slots_below(
+    strategy: &'static DictStrategy,
+    dstorage: GCREF,
+    cursor: usize,
+) -> usize {
+    fn count<K, V, S>(d: &crate::rordereddict::RDict<K, V, S>, cursor: usize) -> usize {
+        let mut deleted = 0;
+        for slot in 0..cursor.min(d.entry_slots()) {
+            if !d.is_valid_slot(slot) {
+                deleted += 1;
+            }
+        }
+        deleted
+    }
+    unsafe {
+        match strategy.strategy_kind() {
+            StrategyKind::Int => count(&*(dstorage as *const IntDictStorage), cursor),
+            StrategyKind::Bytes => count(&*(dstorage as *const BytesDictStorage), cursor),
+            StrategyKind::Unicode => count(&*(dstorage as *const UnicodeDictStorage), cursor),
+            StrategyKind::Identity => count(
+                &*(dstorage as *const crate::identitydict::IdentityDictStorage),
+                cursor,
+            ),
+            _ => unreachable!("the iterator keeps typed tables only"),
+        }
+    }
 }
 
 // `W_DictViewObject`
@@ -8973,10 +9232,8 @@ pub trait DictStrategyMethods {
     /// Returns `true` after the transition is installed.  Typed layouts
     /// that rebuild storage return `false` when an allocation stage leaves
     /// the collector exception pending, and must not redispatch on `false`.
-    /// Default just relabels the strategy pointer: correct for
-    /// `ObjectDictStrategy` (already object). Unicode tables own a
-    /// different `fnkeyhash` pair and rebuild via
-    /// [`w_dict_switch_unicode_to_object_strategy`].
+    /// Default just relabels the strategy pointer: correct only for
+    /// `ObjectDictStrategy`, whose storage already is the object table.
     ///
     /// # Safety
     /// `w_dict` must point at a valid `W_DictObject` whose
@@ -9032,12 +9289,11 @@ pub trait DictStrategyMethods {
     /// `W_DictObject.dstorage: GCREF` is erased at runtime, so the
     /// per-strategy trace must dispatch through this trait method.
     ///
-    /// Default walks the uniform `Vec<(PyObjectRef, PyObjectRef)>`
-    /// shape — every strategy shares that layout until Slices D3/D4
-    /// migrate Int/Bytes/Unicode/Kwargs to native typed storages,
-    /// where they override `walk_gc_refs` to walk i64-keyed pairs
-    /// (skipping the i64 half), `BytesKey` pairs (the block and the
-    /// value), or parallel `keys`/`values` arrays.
+    /// Default walks [`ObjectDictStorage`], `ObjectDictStrategy`'s table.
+    /// A strategy with its own storage overrides this to walk i64-keyed
+    /// pairs (skipping the i64 half), `BytesKey` pairs (the block and the
+    /// value), `UnicodeKey` pairs (the string object and the value), or
+    /// parallel `keys`/`values` arrays.
     ///
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef pointing at a W_DictObject
@@ -9835,7 +10091,6 @@ impl DictStrategyMethods for ObjectDictStrategy {
         let dict = &mut *(w_dict as *mut W_DictObject);
         let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
         let (key, value) = entries.pop()?;
-        dict.keys_version = dict.keys_version.wrapping_add(1);
         Some((key.0, value))
     }
 
@@ -9852,7 +10107,7 @@ impl DictStrategyMethods for ObjectDictStrategy {
     /// `w_dict_copy` so str-key entries that live only in the proxy
     /// survive.
     unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
-        crate::dictmultiobject::w_dict_copy_object_strategy(w_dict, object_dict_strategy_ref())
+        crate::dictmultiobject::w_dict_copy_object_strategy(w_dict)
     }
 }
 
@@ -10058,7 +10313,6 @@ impl DictStrategyMethods for BytesDictStrategy {
             let dict = &mut *(w_dict as *mut W_DictObject);
             let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
             let (key, value) = entries.pop()?;
-            dict.keys_version = dict.keys_version.wrapping_add(1);
             (key, value)
         };
 
@@ -10155,13 +10409,12 @@ impl DictStrategyMethods for BytesDictStrategy {
 /// ```
 ///
 /// Unicode-keyed dict storage (Py3's str).  Unlike BytesDictStrategy,
-/// `wrap`/`unwrap` are identity functions because keys are already
-/// PyObjectRef.  Storage stays on the unified
-/// `Vec<(PyObjectRef, PyObjectRef)>` shape because PyPy's
-/// `r_dict(unicode_eq, unicode_hash)` (`:1280-1304`) stores
-/// W_UnicodeObject keys directly — the unified Vec layout is
-/// structurally identical, no native typed migration needed for
-/// parity.
+/// `wrap`/`unwrap` are identity functions: [`UnicodeKey`] is the
+/// `W_UnicodeObject` itself.  Storage is this strategy's own
+/// [`UnicodeDictStorage`], `create_empty_unicode_key_dict`'s
+/// `r_dict(unicode_eq, unicode_hash)`; a key that is not an exact `str`
+/// rebuilds the dict on the object table
+/// (`AbstractTypedStrategy.switch_to_object_strategy`).
 #[repr(C)]
 pub struct UnicodeDictStrategy {
     pub base: DictStrategy,
@@ -10180,6 +10433,15 @@ impl DictStrategyMethods for UnicodeDictStrategy {
         StrategyKind::Unicode
     }
 
+    /// `dictmultiobject.py AbstractTypedStrategy.switch_to_object_strategy`
+    /// instantiation for UnicodeDictStrategy — `wrap` is the identity, so the
+    /// object table holds the same key objects. Walks the typed
+    /// `RDict<UnicodeKey, _>`, rebuilds `RDict<ObjectKey, _>`, drops the typed
+    /// box.
+    unsafe fn switch_to_object_strategy(&self, w_dict: PyObjectRef) -> bool {
+        crate::dictmultiobject::w_dict_switch_unicode_to_object_strategy(w_dict)
+    }
+
     fn get_empty_storage(&self) -> GCREF {
         crate::dictmultiobject::create_empty_unicode_key_dict()
     }
@@ -10187,7 +10449,8 @@ impl DictStrategyMethods for UnicodeDictStrategy {
     /// `dictmultiobject.py AbstractTypedStrategy.getitem`.
     unsafe fn getitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> PyObjectRef {
         if crate::is_exact_type(w_key, &crate::STR_TYPE) {
-            return w_dict_getitem_unicode_strategy(w_dict, w_key).unwrap_or(PY_NULL);
+            return crate::dictmultiobject::w_dict_lookup_unicode_strategy(w_dict, w_key)
+                .unwrap_or(PY_NULL);
         }
         if crate::dictmultiobject::_never_equal_to_string(w_key) {
             return PY_NULL;
@@ -10245,7 +10508,7 @@ impl DictStrategyMethods for UnicodeDictStrategy {
         mut w_value: PyObjectRef,
     ) {
         if crate::is_exact_type(w_key, &crate::STR_TYPE) {
-            crate::dictmultiobject::w_dict_store_object_strategy(w_dict, w_key, w_value);
+            crate::dictmultiobject::w_dict_store_unicode_strategy(w_dict, w_key, w_value);
             return;
         }
         if !crate::with_roots!(w_dict, w_key, w_value => self.switch_to_object_strategy(w_dict)) {
@@ -10257,7 +10520,7 @@ impl DictStrategyMethods for UnicodeDictStrategy {
     /// `dictmultiobject.py AbstractTypedStrategy.delitem`.
     unsafe fn delitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> bool {
         if crate::is_exact_type(w_key, &crate::STR_TYPE) {
-            return crate::dictmultiobject::w_dict_delitem_object_strategy(w_dict, w_key);
+            return crate::dictmultiobject::w_dict_delitem_unicode_strategy(w_dict, w_key);
         }
         if !crate::with_roots!(w_dict, w_key => self.switch_to_object_strategy(w_dict)) {
             return false;
@@ -10266,15 +10529,15 @@ impl DictStrategyMethods for UnicodeDictStrategy {
     }
 
     unsafe fn length(&self, w_dict: PyObjectRef) -> usize {
-        crate::dictmultiobject::w_dict_length_object_strategy(w_dict)
+        crate::dictmultiobject::w_dict_length_unicode_strategy(w_dict)
     }
 
     unsafe fn w_keys(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        crate::dictmultiobject::w_dict_keys_object_strategy(w_dict)
+        crate::dictmultiobject::w_dict_keys_unicode_strategy(w_dict)
     }
 
     unsafe fn values(&self, w_dict: PyObjectRef) -> Vec<PyObjectRef> {
-        let items = crate::dictmultiobject::w_dict_items_object_strategy(w_dict);
+        let items = crate::dictmultiobject::w_dict_items_unicode_strategy(w_dict);
         let mut values = Vec::with_capacity(items.len());
         for (_, v) in items {
             values.push(v);
@@ -10283,18 +10546,18 @@ impl DictStrategyMethods for UnicodeDictStrategy {
     }
 
     unsafe fn items(&self, w_dict: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)> {
-        crate::dictmultiobject::w_dict_items_object_strategy(w_dict)
+        crate::dictmultiobject::w_dict_items_unicode_strategy(w_dict)
     }
 
     unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
-        match crate::dictmultiobject::w_dict_object_storage(w_dict).get_slot(index) {
+        match crate::dictmultiobject::w_dict_unicode_storage(w_dict).get_slot(index) {
             Some((k, _)) => k.0,
             None => PY_NULL,
         }
     }
 
     unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
-        match crate::dictmultiobject::w_dict_object_storage(w_dict).get_slot(index) {
+        match crate::dictmultiobject::w_dict_unicode_storage(w_dict).get_slot(index) {
             Some((_, &v)) => v,
             None => PY_NULL,
         }
@@ -10302,14 +10565,14 @@ impl DictStrategyMethods for UnicodeDictStrategy {
 
     unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
         crate::rordereddict::ll_dictnext(
-            crate::dictmultiobject::w_dict_object_storage(w_dict),
+            crate::dictmultiobject::w_dict_unicode_storage(w_dict),
             from,
         )
     }
 
     unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
         crate::rordereddict::ll_dictprev(
-            crate::dictmultiobject::w_dict_object_storage(w_dict),
+            crate::dictmultiobject::w_dict_unicode_storage(w_dict),
             before,
         )
     }
@@ -10317,14 +10580,13 @@ impl DictStrategyMethods for UnicodeDictStrategy {
     /// `dictmultiobject.py AbstractTypedStrategy.popitem`.
     unsafe fn popitem(&self, w_dict: PyObjectRef) -> Option<(PyObjectRef, PyObjectRef)> {
         let dict = &mut *(w_dict as *mut W_DictObject);
-        let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
+        let entries = &mut *(dict.dstorage as *mut UnicodeDictStorage);
         let (key, value) = entries.pop()?;
-        dict.keys_version = dict.keys_version.wrapping_add(1);
         Some((key.0, value))
     }
 
     unsafe fn clear(&self, w_dict: PyObjectRef) {
-        crate::dictmultiobject::w_dict_clear_object_strategy(w_dict);
+        crate::dictmultiobject::w_dict_clear_unicode_strategy(w_dict);
     }
 
     /// `dictmultiobject.py view_as_kwargs` override.
@@ -10350,7 +10612,7 @@ impl DictStrategyMethods for UnicodeDictStrategy {
         &self,
         w_dict: PyObjectRef,
     ) -> (Option<Vec<PyObjectRef>>, Option<Vec<PyObjectRef>>) {
-        let items = crate::dictmultiobject::w_dict_items_object_strategy(w_dict);
+        let items = crate::dictmultiobject::w_dict_items_unicode_strategy(w_dict);
         let mut keys = Vec::with_capacity(items.len());
         let mut values = Vec::with_capacity(items.len());
         for (w_key, w_val) in items {
@@ -10360,18 +10622,34 @@ impl DictStrategyMethods for UnicodeDictStrategy {
         (Some(keys), Some(values))
     }
 
-    /// `dictmultiobject.py AbstractTypedStrategy.copy` — clone
-    /// the IndexMap backing and wrap with the same UnicodeDictStrategy
-    /// (shares Object's `IndexMap<ObjectKey, _>` shape — str fast-path
-    /// helpers route through the Object backing per
-    /// `dictmultiobject.py`).  Proxy-attached W_DictObjects
-    /// route through `w_dict_copy`'s union-walk fallback.
-    unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
-        crate::dictmultiobject::w_dict_copy_object_strategy(w_dict, unicode_dict_strategy_ref())
+    /// `UnicodeDictStrategy` storage is `r_dict(unicode_eq, unicode_hash)`:
+    /// the key is the `W_UnicodeObject` and the value a `W_Root`, both GC
+    /// refs. The digest lives in `Entry.f_hash` and is content-derived, so
+    /// rewriting the key word after a move keeps the bucket.
+    unsafe fn walk_gc_refs(&self, w_dict: PyObjectRef, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
+        let entries = crate::dictmultiobject::w_dict_unicode_storage_mut(w_dict);
+        visitor(entries.entries_slot() as *mut PyObjectRef);
+        for (key, value) in entries.iter_mut_for_trace() {
+            let key_ptr = key as *const crate::dictmultiobject::UnicodeKey
+                as *mut crate::dictmultiobject::UnicodeKey;
+            visitor(std::ptr::addr_of_mut!((*key_ptr).0));
+            visitor(value as *mut PyObjectRef);
+        }
+        entries.visit_indexes(&mut |slot| visitor(slot as *mut PyObjectRef));
     }
 
-    unsafe fn switch_to_object_strategy(&self, w_dict: PyObjectRef) -> bool {
-        crate::dictmultiobject::w_dict_switch_unicode_to_object_strategy(w_dict)
+    /// `dictmultiobject.py AbstractTypedStrategy.copy` — clone the
+    /// `RDict<UnicodeKey, PyObjectRef>` backing and wrap with the same
+    /// UnicodeDictStrategy. The copy shares the key objects.
+    unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
+        let dict = &*(w_dict as *const crate::dictmultiobject::W_DictObject);
+        let storage = &mut *(dict.dstorage as *mut crate::dictmultiobject::UnicodeDictStorage);
+        let new_storage =
+            storage.clone_to_young_box(crate::dictmultiobject::unicode_dict_storage_gc_type_id());
+        if crate::gc_hook::gc_alloc_failed_pending() && new_storage.is_null() {
+            return crate::PY_NULL;
+        }
+        crate::dictmultiobject::w_dict_new_with(unicode_dict_strategy_ref(), new_storage as GCREF)
     }
 }
 
@@ -10574,7 +10852,6 @@ impl DictStrategyMethods for IntDictStrategy {
             let dict = &mut *(w_dict as *mut W_DictObject);
             let entries = &mut *(dict.dstorage as *mut IntDictStorage);
             let (key, value) = entries.pop()?;
-            dict.keys_version = dict.keys_version.wrapping_add(1);
             (key, value)
         };
 
@@ -11022,6 +11299,188 @@ mod tests {
         }
     }
 
+    /// A `UnicodeDictStrategy` dict holding `(name, int)` pairs, with the key
+    /// objects in insertion order.
+    unsafe fn unicode_dict_of(names: &[&str]) -> (PyObjectRef, Vec<PyObjectRef>) {
+        let dict = w_dict_new();
+        let keys: Vec<PyObjectRef> = names.iter().map(|name| w_str_new(name)).collect();
+        for (i, &key) in keys.iter().enumerate() {
+            w_dict_store(dict, key, w_int_new(i as i64));
+        }
+        assert_eq!(
+            w_dict_get_strategy(dict).strategy_kind(),
+            StrategyKind::Unicode
+        );
+        (dict, keys)
+    }
+
+    unsafe fn int_items(dict: PyObjectRef) -> Vec<(PyObjectRef, i64)> {
+        w_dict_items(dict)
+            .into_iter()
+            .map(|(key, value)| (key, w_int_get_value(value)))
+            .collect()
+    }
+
+    unsafe fn assert_unicode_strategy(dict: PyObjectRef, operation: &str) {
+        assert_eq!(
+            w_dict_get_strategy(dict).strategy_kind(),
+            StrategyKind::Unicode,
+            "{operation} must keep UnicodeDictStrategy"
+        );
+    }
+
+    /// The switch re-inserts each key under `object_key_for`'s digest, and a
+    /// later probe of either table hashes a fresh string: both must agree.
+    #[test]
+    fn unicode_key_hash_equals_the_object_key_digest() {
+        let table = object_dict_storage_new();
+        let _hooks = install_test_hash_hook();
+        for text in ["alpha", "\u{d55c}\u{ae00} caf\u{e9} \u{1f40d}", ""] {
+            // Two objects, so neither digest is read from the other's memo.
+            let (_, object_digest) = unsafe { object_key_for(&table, w_str_new(text)) };
+            let unicode_digest = std::hash::BuildHasher::hash_one(
+                &UnicodeKeyHash::default(),
+                &UnicodeKey(w_str_new(text)),
+            );
+            assert_eq!(unicode_digest, object_digest as u64, "{text:?}");
+        }
+    }
+
+    /// `AbstractTypedStrategy.switch_to_object_strategy`: `d_new[wrap(key)] =
+    /// value` in table order, and `UnicodeDictStrategy.wrap` is the identity.
+    #[test]
+    fn unicode_switch_keeps_order_values_and_key_objects() {
+        let _hooks = install_test_hash_hook();
+        unsafe {
+            let (dict, keys) = unicode_dict_of(&["one", "\u{e9}t\u{e9}", "", "four"]);
+            let w_int_key = w_int_new(7);
+            w_dict_store(dict, w_int_key, w_int_new(4));
+            assert_eq!(w_dict_strategy_name(dict), "ObjectDictStrategy");
+            assert_eq!(
+                int_items(dict),
+                vec![
+                    (keys[0], 0),
+                    (keys[1], 1),
+                    (keys[2], 2),
+                    (keys[3], 3),
+                    (w_int_key, 4)
+                ]
+            );
+            // The object table finds every key through an equal, distinct str.
+            for (i, name) in ["one", "\u{e9}t\u{e9}", "", "four"].iter().enumerate() {
+                let hit = w_dict_lookup(dict, w_str_new(name)).expect("key survives the switch");
+                assert_eq!(w_int_get_value(hit), i as i64, "{name:?}");
+            }
+        }
+    }
+
+    /// `_ll_dict_setitem_lookup_done`: an occupied slot takes the value alone,
+    /// so the first key object stays. No store advances `keys_version`.
+    #[test]
+    fn unicode_overwrite_keeps_the_first_key_object_and_keys_version() {
+        let _hooks = install_test_hash_hook();
+        unsafe {
+            let (dict, keys) = unicode_dict_of(&["a", "b"]);
+            let before = w_dict_keys_version(dict);
+            w_dict_store(dict, w_str_new("a"), w_int_new(10));
+            w_dict_setitem_str(dict, "b", w_int_new(11));
+            assert_eq!(int_items(dict), vec![(keys[0], 10), (keys[1], 11)]);
+            assert_eq!(w_dict_keys_version(dict), before);
+
+            w_dict_store(dict, w_str_new("c"), w_int_new(12));
+            w_dict_setitem_str(dict, "d", w_int_new(13));
+            assert_eq!(w_dict_keys_version(dict), before);
+            assert_eq!(w_dict_len(dict), 4);
+            assert_unicode_strategy(dict, "setitem");
+        }
+    }
+
+    #[test]
+    fn unicode_mutations_with_str_keys_stay_on_the_unicode_strategy() {
+        let _hooks = install_test_hash_hook();
+        unsafe {
+            let (dict, keys) = unicode_dict_of(&["a", "b", "c", "d", "e"]);
+
+            assert!(w_dict_delitem(dict, w_str_new("b")));
+            assert!(!w_dict_delitem(dict, w_str_new("b")));
+            assert!(w_dict_delitem_wtf8_no_proxy(
+                dict,
+                rustpython_wtf8::Wtf8::new("d")
+            ));
+            assert_unicode_strategy(dict, "delitem");
+            assert_eq!(
+                int_items(dict),
+                vec![(keys[0], 0), (keys[2], 2), (keys[4], 4)]
+            );
+
+            let popped = w_dict_pop_checked(dict, w_str_new("a")).ok().flatten();
+            assert_eq!(popped.map(|w| w_int_get_value(w)), Some(0));
+            assert!(matches!(w_dict_pop_checked(dict, w_str_new("a")), Ok(None)));
+            assert_unicode_strategy(dict, "pop");
+
+            let hit = w_dict_setdefault_checked(dict, w_str_new("c"), w_int_new(99)).ok();
+            assert_eq!(hit.map(|w| w_int_get_value(w)), Some(2));
+            let miss = w_dict_setdefault_checked(dict, w_str_new("f"), w_int_new(5)).ok();
+            assert_eq!(miss.map(|w| w_int_get_value(w)), Some(5));
+            assert_eq!(w_dict_len(dict), 3);
+            assert_unicode_strategy(dict, "setdefault");
+
+            // Order is c, e, f. The last key moves to the front, then the
+            // first to the back.
+            assert!(matches!(
+                w_dict_move_to_end_checked(dict, w_str_new("f"), false),
+                Ok(true)
+            ));
+            let values = |dict| int_items(dict).iter().map(|e| e.1).collect::<Vec<_>>();
+            assert_eq!(values(dict), vec![5, 2, 4]);
+            assert!(matches!(
+                w_dict_move_to_end_checked(dict, w_str_new("f"), true),
+                Ok(true)
+            ));
+            assert_eq!(values(dict), vec![2, 4, 5]);
+            assert!(matches!(
+                w_dict_move_to_end_checked(dict, w_str_new("missing"), true),
+                Ok(false)
+            ));
+            assert_unicode_strategy(dict, "move_to_end");
+
+            let copy = w_dict_copy(dict);
+            assert_unicode_strategy(copy, "copy");
+            assert_eq!(int_items(copy), int_items(dict));
+            w_dict_setitem_str(copy, "only_in_copy", w_int_new(6));
+            assert!(w_dict_getitem_str(dict, "only_in_copy").is_none());
+
+            let (w_key, w_value) = w_dict_popitem(dict).expect("three items are left");
+            assert_eq!(crate::w_str_get_wtf8(w_key), "f");
+            assert_eq!(w_int_get_value(w_value), 5);
+            assert_eq!(values(dict), vec![2, 4]);
+            assert_unicode_strategy(dict, "popitem");
+
+            w_dict_clear(dict);
+            assert_eq!(w_dict_len(dict), 0);
+            assert_unicode_strategy(dict, "clear");
+            w_dict_setitem_str(dict, "again", w_int_new(1));
+            assert_eq!(w_dict_len(dict), 1);
+            assert_eq!(w_dict_len(copy), 4);
+        }
+    }
+
+    /// `AbstractTypedStrategy.getitem`: `_never_equal_to(type(w_key))` answers
+    /// None without a switch.
+    #[test]
+    fn unicode_int_lookup_misses_without_switching() {
+        let _hooks = install_test_hash_hook();
+        unsafe {
+            let (dict, _) = unicode_dict_of(&["a", "b"]);
+            assert!(w_dict_lookup(dict, w_int_new(1)).is_none());
+            assert!(matches!(
+                w_dict_lookup_checked(dict, w_int_new(1)),
+                Ok(None)
+            ));
+            assert_unicode_strategy(dict, "a lookup of an int key");
+        }
+    }
+
     unsafe fn constant_str_hash(_ptr: *const u8, _len: usize) -> i64 {
         42
     }
@@ -11444,32 +11903,32 @@ mod tests {
         unsafe {
             let start_version = w_dict_keys_version(dict);
             w_dict_setitem(dict, 1, w_int_new(10));
-            let inserted_version = w_dict_keys_version(dict);
-            assert_ne!(inserted_version, start_version);
             w_dict_setitem(dict, 1, w_int_new(20));
             assert_eq!(w_dict_len(dict), 1);
-            assert_eq!(w_dict_keys_version(dict), inserted_version);
+            assert_eq!(w_dict_keys_version(dict), start_version);
             assert!(w_dict_delitem(dict, w_int_new(1)));
-            assert_ne!(w_dict_keys_version(dict), inserted_version);
+            assert_ne!(w_dict_keys_version(dict), start_version);
         }
     }
 
-    /// An exception pending on entry does not hide a store from the version,
-    /// and the checked store reports the exception.
+    /// An exception pending on entry does not stop a store, and the checked
+    /// store reports the exception.
     #[test]
-    fn typed_stores_with_a_pending_exception_update_the_version_and_fail() {
+    fn typed_stores_with_a_pending_exception_store_and_fail() {
         fn occurred() -> bool {
             crate::gc_hook::hook_test_effects_visible()
         }
         let _hook_lock = crate::gc_hook::hook_test_guard();
         let _hooks = install_test_hash_hook();
-        let keys: [fn(u8) -> PyObjectRef; 2] =
-            [|n| w_int_new(n.into()), |n| crate::w_bytes_from_bytes(&[n])];
+        let keys: [fn(u8) -> PyObjectRef; 3] = [
+            |n| w_int_new(n.into()),
+            |n| crate::w_bytes_from_bytes(&[n]),
+            |n| w_str_new(["a", "b", "c", "d"][n as usize]),
+        ];
         for key in keys {
             let dict = w_dict_new();
             unsafe {
                 assert!(w_dict_store_checked(dict, key(1), w_int_new(10)).is_ok());
-                let version = w_dict_keys_version(dict);
                 let (stored, defaulted) = (key(2), key(3));
                 majit_gc::set_active_exception_occurred(Some(occurred));
                 let store = w_dict_store_checked(dict, stored, crate::w_none());
@@ -11478,7 +11937,6 @@ mod tests {
                 assert!(store.is_err());
                 assert!(default.is_err());
                 assert_eq!(w_dict_len(dict), 3);
-                assert_eq!(w_dict_keys_version(dict), version + 2);
             }
         }
     }
@@ -11746,12 +12204,8 @@ mod tests {
             std::mem::offset_of!(W_DictObject, keys_version),
         );
         assert_eq!(
-            std::mem::offset_of!(W_ModuleDictObject, clear_gen),
-            std::mem::offset_of!(W_DictObject, clear_gen),
-        );
-        assert_eq!(
             MODULE_DICT_OBJECT_MUTATE_MSTRATEGY_OFFSET,
-            std::mem::offset_of!(W_ModuleDictObject, clear_gen) + std::mem::size_of::<usize>(),
+            std::mem::offset_of!(W_ModuleDictObject, keys_version) + std::mem::size_of::<usize>(),
         );
         assert_eq!(
             W_MODULE_DICT_OBJECT_SIZE,

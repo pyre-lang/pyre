@@ -765,6 +765,7 @@ def main() -> None:
     # any runtime artefact that translated a native item body.
     modes_without_an_artefact = {
         "--fingerprint",
+        "--translator-fingerprint",
         "--list-inputs",
         "--self-test",
         "--prune-store",

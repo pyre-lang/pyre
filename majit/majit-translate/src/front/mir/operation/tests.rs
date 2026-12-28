@@ -1844,3 +1844,157 @@ fn raw_struct_ptr_lltype_keeps_quasi_rank_by_value() {
     assert!(!answer.is_truthy());
     assert!(answer.is_declared());
 }
+
+/// A block that returns `returned` on one exit of `is_(p, nullptr(STR))`
+/// and a live string on the other, after the return pass.
+/// `returned` builds the value out of `p`.
+fn return_behind_null_test(
+    returned: impl FnOnce(
+        &mut FunctionGraph,
+        crate::model::BlockId,
+        &crate::flowspace::model::Variable,
+    ) -> crate::model::LinkArg,
+    exitcase: bool,
+) -> (usize, crate::model::LinkArg, crate::model::LinkArg) {
+    let mut graph = FunctionGraph::new("null_test_return");
+    graph.return_is_str = true;
+    let (block, args) = graph.create_block_with_arg_vars(2);
+    let null = super::intern_dest_typed_nullptr(&mut graph, block, "str");
+    let is_none = graph
+        .push_op_var(
+            block,
+            OpKind::BinOp {
+                op: "is_".to_string(),
+                lhs: args[0].clone(),
+                rhs: null,
+                result_ty: ValueType::Int,
+            },
+            true,
+        )
+        .unwrap();
+    let before = returned(&mut graph, block, &args[0]);
+    let returnblock = graph.returnblock;
+    graph.set_branch(
+        block,
+        is_none,
+        returnblock,
+        vec![args[1].clone()],
+        returnblock,
+        vec![args[1].clone()],
+    );
+    let index = graph
+        .block(block)
+        .exits
+        .iter()
+        .position(|link| link.exitcase == Some(crate::model::ExitCase::Bool(exitcase)))
+        .expect("exit");
+    graph.block_mut(block).exits[index].args[0] = before.clone();
+    let rewrites = super::intern_constant_null_returns(&mut graph);
+    let after = graph.block(block).exits[index].args[0].clone();
+    let other = graph.block(block).exits[1 - index].args[0].clone();
+    assert_eq!(other, crate::model::LinkArg::Value(args[1].clone()));
+    if rewrites > 0 {
+        let var = after.as_variable().expect("interned null");
+        assert!(super::graph_var_is_constant_null(&graph, var));
+        assert_eq!(
+            var.concretetype().as_ref(),
+            Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR)
+        );
+    }
+    (rewrites, before, after)
+}
+
+/// A null that both arms of a diamond forward, and one that a loop carries
+/// round its back edge, are the constant. A phi with one other incoming is not.
+#[test]
+fn a_null_forwarded_over_several_paths_is_the_constant() {
+    let mut graph = FunctionGraph::new("null_paths");
+    let (entry, args) = graph.create_block_with_arg_vars(2);
+    let (cond, other) = (args[0].clone(), args[1].clone());
+    let null = super::intern_dest_typed_nullptr(&mut graph, entry, "str");
+    let (left, left_args) = graph.create_block_with_arg_vars(2);
+    let (right, right_args) = graph.create_block_with_arg_vars(2);
+    let (join, joined) = graph.create_block_with_arg_vars(3);
+    graph.set_branch(
+        entry,
+        cond.clone(),
+        left,
+        vec![null.clone(), cond.clone()],
+        right,
+        vec![null, cond],
+    );
+    graph.set_goto(
+        left,
+        join,
+        vec![
+            left_args[0].clone(),
+            left_args[0].clone(),
+            left_args[1].clone(),
+        ],
+    );
+    graph.set_goto(
+        right,
+        join,
+        vec![right_args[0].clone(), other, right_args[1].clone()],
+    );
+    let returnblock = graph.returnblock;
+    graph.set_branch(
+        join,
+        joined[2].clone(),
+        join,
+        joined.clone(),
+        returnblock,
+        vec![joined[0].clone()],
+    );
+    assert!(super::graph_var_is_constant_null(&graph, &joined[0]));
+    assert!(!super::graph_var_is_constant_null(&graph, &joined[1]));
+}
+
+/// The tested string is returned as it is, also through a pointer cast.
+/// On the False exit it is the payload of the Some arm.
+#[test]
+fn string_return_behind_a_null_test_is_not_interned() {
+    for exitcase in [false, true] {
+        let (rewrites, before, after) =
+            return_behind_null_test(|_, _, p| crate::model::LinkArg::Value(p.clone()), exitcase);
+        assert_eq!((rewrites, &after), (0, &before), "exit {exitcase}");
+        let (rewrites, before, after) = return_behind_null_test(
+            |graph, block, p| {
+                let cast = crate::model::cast_instance_call("GCREF", p.clone());
+                crate::model::LinkArg::Value(graph.push_op_var(block, cast, true).unwrap())
+            },
+            exitcase,
+        );
+        assert_eq!((rewrites, &after), (0, &before), "cast, exit {exitcase}");
+    }
+}
+
+/// A constant null, as a variable or as the link's own constant, is
+/// interned as `nullptr(STR)`.
+#[test]
+fn constant_null_return_is_interned() {
+    for exitcase in [false, true] {
+        let (rewrites, before, after) = return_behind_null_test(
+            |graph, block, _| {
+                crate::model::LinkArg::Value(
+                    graph
+                        .push_op_var(block, OpKind::ConstRefNull, true)
+                        .unwrap(),
+                )
+            },
+            exitcase,
+        );
+        assert_eq!(rewrites, 1);
+        assert_ne!(after, before);
+        let (rewrites, before, after) = return_behind_null_test(
+            |_, _, _| {
+                crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
+                    crate::flowspace::model::ConstValue::None,
+                ))
+            },
+            exitcase,
+        );
+        assert_eq!(rewrites, 1);
+        assert_ne!(after, before);
+    }
+}

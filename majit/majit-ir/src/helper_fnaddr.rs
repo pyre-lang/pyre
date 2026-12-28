@@ -38,9 +38,12 @@ static NATIVE_ENTRIES: std::sync::OnceLock<Vec<(i64, i64)>> = std::sync::OnceLoc
 
 /// Pair every published [`NATIVE_ENTRY_SUFFIX`] row with the row of its base
 /// path. A row whose base is unpublished has no word-ABI entry.
+/// `generated` holds `(function, entry)` of the generated adapters: interpreter
+/// data stores a function whose constant no graph names.
 pub fn native_entry_pairs(
     rows: &[(&'static str, i64)],
     by_path: impl Fn(&str) -> Option<i64>,
+    generated: Vec<(i64, i64)>,
 ) -> Vec<(i64, i64)> {
     let mut pairs: Vec<(i64, i64)> = rows
         .iter()
@@ -49,6 +52,11 @@ pub fn native_entry_pairs(
             (word != native).then_some((native, word))
         })
         .collect();
+    pairs.extend(
+        generated
+            .into_iter()
+            .filter(|&(native, word)| word != native),
+    );
     pairs.sort_unstable();
     // Two functions the linker folded onto one address behave alike, so
     // either adapter serves both.
@@ -268,6 +276,37 @@ pub fn register_impl_method(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(row);
+}
+
+/// A one-word GC handle whose residual register is the instance word.
+///
+/// `call.py getcalldescr` takes `self` as FUNC.ARGS[0]. `getfunctionptr(graph)`
+/// rebuilds the handle from that word and borrows the local. The helper
+/// trampoline's `&*((word) as *const T)` is a pointer to a handle slot.
+/// Shared `&self` trampolines of these types stay off the address table so
+/// the generated adapter is the residual.
+pub trait ResidualHandleWord: Sized {}
+
+/// Autoref probe for [`PublishSharedImplHelper`]. The `.publish()` call must
+/// sit at the impl-method crate so method resolution sees that crate's
+/// [`ResidualHandleWord`] impl; a generic helper in this crate would resolve
+/// once against an unbound `T` and always take the `&` arm.
+pub struct SharedImplHelperDispatch<T>(pub core::marker::PhantomData<T>);
+
+pub trait PublishSharedImplHelper {
+    fn publish(self) -> bool;
+}
+
+impl<T: ResidualHandleWord> PublishSharedImplHelper for SharedImplHelperDispatch<T> {
+    fn publish(self) -> bool {
+        false
+    }
+}
+
+impl<T> PublishSharedImplHelper for &SharedImplHelperDispatch<T> {
+    fn publish(self) -> bool {
+        true
+    }
 }
 
 /// Error a residual trampoline can report out of band.
@@ -1120,7 +1159,7 @@ mod residual_inst_suffix_tests {
 
 #[cfg(test)]
 mod impl_fnaddr_binding_tests {
-    use super::HelperFnAddr;
+    use super::{HelperFnAddr, ResidualHandleWord};
 
     #[test]
     fn impl_binding_strips_module_path_from_type_name() {
@@ -1209,6 +1248,17 @@ mod impl_fnaddr_binding_tests {
             desc.impl_method_fnaddr_paths(),
             vec!["host_object::other::a::Foo::bar"]
         );
+    }
+
+    struct HandleWord;
+    impl ResidualHandleWord for HandleWord {}
+    struct PointerWord;
+
+    #[test]
+    fn publish_shared_impl_helper_skips_handle_words() {
+        use super::{PublishSharedImplHelper, SharedImplHelperDispatch};
+        assert!(!SharedImplHelperDispatch::<HandleWord>(core::marker::PhantomData).publish());
+        assert!(SharedImplHelperDispatch::<PointerWord>(core::marker::PhantomData).publish());
     }
 }
 
@@ -1316,6 +1366,30 @@ mod native_entry_tests {
                 .find(|(name, _)| *name == path)
                 .map(|(_, addr)| *addr)
         };
-        assert_eq!(native_entry_pairs(&rows, by_path), [(20, 2), (30, 3)]);
+        assert_eq!(
+            native_entry_pairs(&rows, by_path, Vec::new()),
+            [(20, 2), (30, 3)]
+        );
+    }
+
+    #[test]
+    fn generated_pairs_join_the_published_ones() {
+        let rows = [
+            ("m::f$native", 30),
+            ("m::f", 3),
+            ("m::unpublished_word$native", 40),
+            ("m::plain", 5),
+            ("m::g$native", 20),
+            ("m::g", 2),
+        ];
+        let by_path = |path: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == path)
+                .map(|(_, addr)| *addr)
+        };
+        assert_eq!(
+            native_entry_pairs(&rows, by_path, vec![(40, 4), (50, 50)]),
+            [(20, 2), (30, 3), (40, 4)]
+        );
     }
 }

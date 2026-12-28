@@ -216,7 +216,7 @@ fn struct_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     struct_new_impl(cls, args.get(1..).unwrap_or(&[]), &[], &[])
 }
 
-fn struct_descr_new_args(
+pub fn struct_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -236,7 +236,7 @@ fn struct_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     Ok(w_none())
 }
 
-fn struct_descr_init_args(
+pub fn struct_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -2434,8 +2434,8 @@ crate::py_module! {
     },
     inline_functions: {
         fn _clearcache() {}
-        fn calcsize(fmt_obj: PyObjectRef) -> Result<i64, crate::PyError> {
-            let fmt = format_to_string(fmt_obj)?;
+        fn calcsize(format: PyObjectRef, __slash__: ()) -> Result<i64, crate::PyError> {
+            let fmt = format_to_string(format)?;
             parse_format(&fmt)?.calcsize()
         }
     },
@@ -2598,31 +2598,33 @@ crate::py_module! {
 // `unpack` / `unpack_from` via extra_init.
 #[crate::pyre_function]
 fn struct_unpack(
-    fmt_obj: PyObjectRef,
+    format: PyObjectRef,
     mut buffer: PyObjectRef,
+    __slash__: (),
 ) -> Result<PyObjectRef, crate::PyError> {
-    let fmt = pyre_object::with_roots!(buffer => format_to_string(fmt_obj))?;
+    let fmt = pyre_object::with_roots!(buffer => format_to_string(format))?;
     do_unpack(&fmt, buffer)
 }
 
 // `interp_struct.py unpack_from(space, w_format, w_buffer, offset=0)`.
 // [3.15-spec] `format` positional-only (`unpack_from(format, /,
 // buffer, offset=0)`; upstream has no `__posonly__` and accepts
-// `format=`). `buffer` / `offset` positional-or-keyword.
+// `format=`), so the marker is `__slash__`. `buffer` / `offset`
+// positional-or-keyword.
 // `offset` is `Option` rather than `#[default]` so an omitted slot
 // (`None`) becomes `0` while an explicit `offset=None` reaches
 // `space_index_w` and raises the "cannot be interpreted as an integer"
 // TypeError.
 #[crate::pyre_function]
 fn struct_unpack_from(
-    fmt_obj: PyObjectRef,
-    __posonly__: (),
+    format: PyObjectRef,
+    __slash__: (),
     mut buffer: PyObjectRef,
     offset: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
     let has_offset = offset.is_some();
     let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[fmt_obj, buffer, offset.unwrap_or(pyre_object::PY_NULL)]);
+    let base = roots.pin_roots(&[format, buffer, offset.unwrap_or(pyre_object::PY_NULL)]);
     let fmt = format_to_string(roots.get(base))?;
     // Coerce `offset` before borrowing the buffer: `space_index_w` may
     // run `__index__`, which can resize or free the backing store

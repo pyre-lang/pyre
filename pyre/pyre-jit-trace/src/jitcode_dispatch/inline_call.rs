@@ -12453,7 +12453,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     }
     // `try_walker_trace_exception_new` turns `Exc(args)` into a virtual
     // instance the raise fold can chain.  Descending `type.__call__` instead
-    // records `value_error_one_arg` and `exc_init_one_positional`
+    // records `value_error_one_arg`
     // (`dont_look_inside`), so the instance stays concrete and a caught
     // traceback cannot leave the bridge.  A keyword call is not that CallFn
     // shape and keeps the descent.  `try_walker_inline_exception_type_call`
@@ -13861,8 +13861,8 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                // The helper body's own `walk()` catch already recorded
-                // `exc.w_context`; a second store would duplicate it.
+                // The preamble's `handle_bytecode_except_operation_error` records
+                // `__context__`; a second store here would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
                 residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
@@ -14305,8 +14305,8 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                // The helper body's own `walk()` catch already recorded
-                // `exc.w_context`; a second store would duplicate it.
+                // The preamble's `handle_bytecode_except_operation_error` records
+                // `__context__`; a second store here would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
                 residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(

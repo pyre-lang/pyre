@@ -39,7 +39,8 @@ use majit_jitcode::jitcode::{
     ConstIRelocKind, JitCode, StrConstDescriptor, StrConstKind, unicode_const_cells,
 };
 
-fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
+/// `(path, word-ABI entry, function)` rows `rtyper.py` `getfunctionptr` would publish.
+pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64, i64)> {
     let mut rows = Vec::new();
     rows.extend(majit_rlib::generated_fnaddr_rows());
     rows.extend(pyre_object::generated_fnaddr_rows());
@@ -47,8 +48,6 @@ fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
     rows
 }
 
-/// Mirrors `pyre-module`'s `#[::ctor::ctor] register_on_load`, which
-/// installs `set_optional_module_hooks` before any `jit_trace_fnaddrs` call.
 #[::ctor::ctor(unsafe)]
 fn register_generated_fnaddr_rows_on_load() {
     pyre_interpreter::set_generated_fnaddr_rows(generated_fnaddr_rows);
@@ -1494,6 +1493,40 @@ mod tests {
         unicode_const_bytes,
     };
 
+    /// A stored function pointer resolves to its word-ABI adapter; an
+    /// adapter, or an address nothing was published for, is its own entry.
+    #[test]
+    fn word_entry_maps_a_stored_function_to_its_adapter() {
+        let _ = pyre_interpreter::jit_trace_fnaddrs();
+        // A `NATIVE_ENTRY_SUFFIX` row names the function itself, not an adapter.
+        let rows: Vec<_> = generated_fnaddr_rows()
+            .into_iter()
+            .filter(|(path, _, _)| majit_ir::helper_fnaddr::native_entry_base(path).is_none())
+            .collect();
+        assert!(
+            rows.iter().any(|&(_, adapter, real)| adapter != real),
+            "no adapter is published"
+        );
+        let mut adapters: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+        for &(_, adapter, real) in &rows {
+            adapters.entry(real).or_default().push(adapter);
+        }
+        for &(path, adapter, real) in &rows {
+            // Functions the linker folded share `real`; any of their adapters
+            // enters the same body.
+            assert!(
+                adapters[&real].contains(&majit_ir::helper_fnaddr::word_entry(real)),
+                "{path}"
+            );
+            assert_eq!(
+                majit_ir::helper_fnaddr::word_entry(adapter),
+                adapter,
+                "{path}"
+            );
+        }
+        assert_eq!(majit_ir::helper_fnaddr::word_entry(0), 0);
+    }
+
     fn sentinel(ordinal: i64) -> i64 {
         STR_CONST_SENTINEL_BASE | ordinal
     }
@@ -1574,9 +1607,9 @@ mod tests {
     #[test]
     fn pyerror_receiver_adapter_takes_the_mutref_cell() {
         pyre_interpreter::typedef::init_typeobjects();
-        let (_, addr) = generated_fnaddr_rows()
+        let (_, addr, _) = generated_fnaddr_rows()
             .into_iter()
-            .find(|(path, _)| *path == "error::PyError::get_w_value")
+            .find(|(path, _, _)| *path == "error::PyError::get_w_value")
             .expect("get_w_value adapter is generated");
         let adapter: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
         let err = pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::ValueError, "x");
@@ -1600,6 +1633,62 @@ mod tests {
                 .expect("a stored message needs no computation") as usize,
             via_adapter as usize
         );
+    }
+
+    /// `error::PyError::normalize_exception` is a generated adapter whose
+    /// receiver is the same `MutRef<PyError>` cell: it loads the handle,
+    /// materializes `w_type(w_value)`, and writes the forwarded carrier back.
+    #[test]
+    fn pyerror_normalize_adapter_takes_the_mutref_cell() {
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        let (_, addr, _) = generated_fnaddr_rows()
+            .into_iter()
+            .find(|(path, _, _)| *path == "error::PyError::normalize_exception")
+            .expect("normalize_exception adapter is generated");
+        let adapter: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
+        let err = pyre_interpreter::PyError::new(
+            pyre_interpreter::PyErrorKind::ZeroDivisionError,
+            "division by zero",
+        );
+        let cell = pyre_object::lltype::malloc_typed(TestMutRef {
+            value: err.as_gc_ref(),
+        });
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let cell = roots.pin_root(cell.cast()) as *mut TestMutRef;
+        let via_adapter = adapter(cell as usize as i64, pyre_object::PY_NULL as usize as i64);
+        let cell = roots.get(slot) as *mut TestMutRef;
+        let exc = via_adapter as usize as pyre_object::PyObjectRef;
+        let exc_slot = roots.pin_roots(&[exc]);
+        let exc = roots.get(exc_slot);
+
+        assert_eq!(pyre_interpreter::type_name_str(exc), "ZeroDivisionError");
+        let args = unsafe { pyre_object::interp_exceptions::w_exception_get_args_storage(exc) };
+        assert_eq!(
+            unsafe { pyre_object::interp_exceptions::rlist_len(args) },
+            1
+        );
+        let msg = unsafe { pyre_object::interp_exceptions::rlist_getitem(args, 0) };
+        assert_eq!(
+            unsafe { pyre_object::unicodeobject::w_str_get_value_opt(msg) },
+            Some("division by zero")
+        );
+        let text =
+            unsafe { pyre_interpreter::display::py_str_wtf8(exc) }.expect("str(ZeroDivisionError)");
+        assert_eq!(text.as_str(), Ok("division by zero"));
+
+        let from_cell = unsafe {
+            <pyre_interpreter::PyError as pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg(
+                (*cell).value as usize as i64,
+            )
+        };
+        assert_eq!(
+            from_cell.kind,
+            pyre_interpreter::PyErrorKind::ZeroDivisionError
+        );
+        assert_eq!(from_cell.exc_object, exc);
     }
 
     /// Build a fresh `Arc<JitCode>` whose body carries `descs` plus a

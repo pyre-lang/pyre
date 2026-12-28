@@ -107,6 +107,9 @@ pub struct SingleFrameBlackholeResult {
     /// alone cannot tell a bail that stamped a resume coordinate from one that
     /// stopped mid-instruction.
     pub abort_permanent_bail: bool,
+    /// Residual named by the frame that bailed, as
+    /// [`crate::blackhole::BlackholeTerminalImage::bail_residual`].
+    pub bail_residual: Option<String>,
 }
 
 /// The blackhole's view of `metainterp_sd.jitdrivers_sd`, cast once and shared.
@@ -437,6 +440,7 @@ pub fn drive_single_frame_blackhole(
         last_opcode_position: bh.last_opcode_position,
         virtualizable_ptr,
         abort_permanent_bail: bh.abort_permanent_bail,
+        bail_residual: bh.bail_residual.take(),
     };
     metainterp_sd
         .blackholeinterpbuilder
@@ -23484,52 +23488,6 @@ mod tests {
         assert!(!driver.is_tracing());
     }
 
-    /// A pending setfield the applying reader can write, followed by one
-    /// whose virtual target has no descr so `replay_pending_fields` returns
-    /// false. `handle_fail` then runs `resume_in_blackhole` over the original
-    /// deadframe when the bridge entry returns `None`.
-    struct IncompletePendingState<const ROOT: i32>;
-    impl<const ROOT: i32> JitState for IncompletePendingState<ROOT> {
-        type Meta = ();
-        type Sym = ();
-        type Env = ();
-        fn build_meta(&self, _: usize, _: &()) {}
-        fn extract_live(&mut self, _: &()) -> Vec<i64> {
-            vec![0]
-        }
-        fn create_sym(_: &(), _: usize) {}
-        fn is_compatible(&self, _: &()) -> bool {
-            true
-        }
-        fn restore(&mut self, _: &(), _: &[i64]) {}
-        fn collect_jump_args(_: &()) -> Vec<OpRef> {
-            vec![]
-        }
-        fn validate_close(_: &(), _: &()) -> bool {
-            true
-        }
-        fn rebuild_from_resumedata(
-            _: &mut (),
-            fail_arg_types: &[Type],
-            storage: Option<&Arc<crate::resume::ResumeStorage>>,
-        ) -> Option<crate::ResumeDataResult> {
-            assert!(fail_arg_types.is_empty());
-            Some(crate::ResumeDataResult {
-                frames: vec![majit_ir::resumedata::RebuiltFrame {
-                    jitcode_index: ROOT,
-                    pc: 0,
-                    values: vec![],
-                }]
-                .into(),
-                virtualizable_boxes: vec![].into(),
-                virtualref_values: vec![].into(),
-                storage: storage.cloned(),
-                num_failargs: 0,
-                fail_arg_types: vec![].into(),
-            })
-        }
-    }
-
     struct PendingSetfieldCounter {
         writes: Arc<std::sync::atomic::AtomicUsize>,
         last_value: Arc<std::sync::atomic::AtomicI64>,
@@ -23552,63 +23510,6 @@ mod tests {
                 *(struct_ptr as *mut i64) = value;
             }
         }
-    }
-
-    /// Guard resume storage whose first pending field is a heap setfield and
-    /// whose second names a virtual with no descr — `replay_pending_fields`
-    /// returns false after the first write when the applying reader runs.
-    fn attach_half_completable_pending_setfield(
-        descr: &std::sync::Arc<dyn majit_ir::Descr>,
-        heap_ptr: i64,
-        value: i64,
-    ) {
-        let fd = descr
-            .as_fail_descr()
-            .expect("compiled guard is a FailDescr");
-        let field = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
-            0,
-            0,
-            8,
-            Type::Int,
-            false,
-        )) as majit_ir::DescrRef;
-        let mut consts = fd.rd_consts().unwrap_or(&[]).to_vec();
-        let target_i = consts.len() as i32;
-        consts.push(majit_ir::Const::from_gcref(GcRef(heap_ptr as usize)));
-        let value_i = consts.len() as i32;
-        consts.push(majit_ir::Const::Int(value));
-        fd.set_rd_consts(Some(consts));
-        fd.set_rd_virtuals(Some(vec![std::sync::Arc::new(
-            majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: None,
-                type_id: 1,
-                known_class: None,
-                fielddescrs: vec![],
-                fieldnums: vec![],
-                descr_size: 16,
-            },
-        )]));
-        let target_tagged = crate::resume::tag(target_i, crate::resume::TAGCONST).unwrap();
-        let value_tagged = crate::resume::tag(value_i, crate::resume::TAGCONST).unwrap();
-        let virt_tagged = crate::resume::tag(0, crate::resume::TAGVIRTUAL).unwrap();
-        fd.set_rd_pendingfields(Some(vec![
-            majit_ir::GuardPendingFieldEntry {
-                descr: field.clone(),
-                item_index: -1,
-                target: Operand::None,
-                value: Operand::None,
-                target_tagged,
-                value_tagged,
-            },
-            majit_ir::GuardPendingFieldEntry {
-                descr: field,
-                item_index: -1,
-                target: Operand::None,
-                value: Operand::None,
-                target_tagged: virt_tagged,
-                value_tagged,
-            },
-        ]));
     }
 
     /// One heap setfield the applying reader can finish. Used to reach the
@@ -23897,156 +23798,8 @@ mod tests {
         )
     }
 
-    fn count_incomplete_pending_setfield_applies<const ROOT: i32>(
-        install_foreign: bool,
-    ) -> (usize, i64) {
-        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-
-        let writes = Arc::new(AtomicUsize::new(0));
-        let last_value = Arc::new(AtomicI64::new(0));
-        let heap: &'static mut i64 = Box::leak(Box::new(0i64));
-        let heap_ptr = heap as *mut i64 as i64;
-        const STORED: i64 = 42;
-
-        let mut driver = JitDriver::<IncompletePendingState<ROOT>>::new(1);
-        driver
-            .attempt_mut()
-            .meta
-            .finish_setup_descrs_for_jitdrivers();
-        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
-        driver.register_blackhole_allocator(PendingSetfieldCounter {
-            writes: Arc::clone(&writes),
-            last_value: Arc::clone(&last_value),
-        });
-
-        let mut asm = crate::Assembler::new();
-        let dispatch = {
-            let mut b = crate::jitcode::JitCodeBuilder::new();
-            b.live(&mut asm, &[], &[], &[]);
-            b.void_return();
-            let jc = b.finish();
-            jc.set_index(0);
-            Arc::new(jc)
-        };
-        let foreign = install_foreign.then(|| {
-            let mut b = crate::jitcode::JitCodeBuilder::new();
-            b.live(&mut asm, &[], &[], &[]);
-            b.void_return();
-            let jc = b.finish();
-            jc.set_index(1);
-            Arc::new(jc)
-        });
-        {
-            driver
-                .attempt()
-                .meta
-                .staticdata
-                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
-            driver
-                .attempt()
-                .meta
-                .staticdata
-                .liveness_info()
-                .set(asm.all_liveness().to_vec());
-            driver
-                .attempt()
-                .meta
-                .staticdata
-                .push_jitcode(dispatch.clone());
-            if let Some(foreign) = foreign {
-                driver.attempt().meta.staticdata.push_jitcode(foreign);
-            }
-        }
-        driver.install_extracted_portal_jitcode(dispatch);
-
-        let green_key = gk(421);
-        let key = green_key.clone();
-        assert!(matches!(
-            {
-                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt_mut().meta.force_start_tracing(
-                    green_key.get_uhash(),
-                    _zbh_pin.save(),
-                    0,
-                    Some((&key.values, &key.types)),
-                    None,
-                    &[Value::Int(0)],
-                )
-            },
-            BackEdgeAction::StartedTracing
-        ));
-        {
-            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
-            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
-            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
-            ctx.set_fail_args(guard, &[]);
-        }
-        let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt_mut().meta.compile_loop(&jump_boxes);
-        let failure = driver
-            .attempt_mut()
-            .meta
-            .run_compiled_detailed(green_key.get_uhash(), &[0])
-            .expect("guard should fail");
-        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
-        let descr = failure.descr_arc.clone().unwrap();
-        drop(failure);
-
-        attach_half_completable_pending_setfield(&descr, heap_ptr, STORED);
-
-        let mut state = IncompletePendingState::<ROOT>;
-        let resume = driver.bridge_from_guard_resume_position(
-            &descr,
-            &mut state,
-            &(),
-            &fail_values,
-            0,
-            true,
-            &[],
-        );
-        if resume.is_none() {
-            // `compile.py AbstractResumeGuardDescr.handle_fail`: the blackhole
-            // arm is the other branch, reading the original deadframe.
-            let fd = descr
-                .as_fail_descr()
-                .expect("compiled guard is a FailDescr");
-            let _ = driver.resume_in_blackhole_control(fd, None, None, None, 0, &mut state, &());
-        }
-        (
-            writes.load(Ordering::SeqCst),
-            last_value.load(Ordering::SeqCst),
-        )
-    }
-
-    #[test]
-    fn incomplete_pending_replay_is_applied_once() {
-        let _test_gil = crate::test_gil();
-        let (writes, last) = count_incomplete_pending_setfield_applies::<0>(false);
-        assert_eq!(
-            writes, 1,
-            "a pending setfield that the applying reader started must be \
-             served by exactly one applier (bridge replay or deadframe \
-             blackhole), not zero or two; got {writes} writes, last={last}"
-        );
-        assert_eq!(last, 42);
-    }
-
-    #[test]
-    fn incomplete_pending_replay_foreign_root_is_applied_once() {
-        let _test_gil = crate::test_gil();
-        let (writes, last) = count_incomplete_pending_setfield_applies::<1>(true);
-        assert_eq!(
-            writes, 1,
-            "a foreign-root guard whose pending replay cannot finish must \
-             still be served by exactly one applier; got {writes} writes, \
-             last={last}"
-        );
-        assert_eq!(last, 42);
-    }
-
     /// Copies the guard's `fail_arg_types` so a TAGBOX pending operand can
-    /// decode. `IncompletePendingState` asserts the vector is empty.
+    /// decode.
     struct RuntimeIncompletePendingState;
     impl JitState for RuntimeIncompletePendingState {
         type Meta = ();
@@ -24345,7 +24098,7 @@ mod tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             consts,
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(size),
+                descr: size,
                 type_id: 1,
                 known_class: None,
                 fielddescrs: vec![],

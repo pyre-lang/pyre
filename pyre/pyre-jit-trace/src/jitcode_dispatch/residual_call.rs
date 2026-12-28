@@ -2498,6 +2498,7 @@ pub(crate) fn prepare_force_quasi_immutable_abort<Sym: WalkSym>(
 pub(crate) fn level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
+    banks: Option<&majit_metainterp::BlackholeAbortBanks>,
 ) -> bool {
     // `BlackholeInterpreter.run` (`blackhole.py` `_run_forever` /
     // `_resume_mainloop`) dispatches CFG successors from the resume pc,
@@ -2505,6 +2506,9 @@ pub(crate) fn level_may_stop_blackhole(
     // executed CALL, `blackhole_scan_root_pcs` starts at `pc` so that
     // CALL is not re-dispatched; `catch_predecessor_is_reachable` then
     // skips only that call's landing catch.
+    if remaining_param_fed_residual_uncallable(frame, in_flight_callee_may_raise, banks) {
+        return true;
+    }
     codeless_level_may_stop_cfg(frame, in_flight_callee_may_raise)
 }
 
@@ -2525,7 +2529,7 @@ pub(crate) fn spliced_helpers_may_stop_blackhole(helpers: &[AbortHandoffFrame]) 
             .unwrap_or(true)
     });
     for helper in helpers.iter().rev() {
-        if level_may_stop_blackhole(&helper.miframe, deeper_may_raise) {
+        if level_may_stop_blackhole(&helper.miframe, deeper_may_raise, Some(&helper.banks)) {
             return true;
         }
         deeper_may_raise = level_may_raise(&helper.miframe, deeper_may_raise);
@@ -2551,6 +2555,107 @@ fn codeless_level_may_stop_cfg(
     } else {
         may_stop
     }
+}
+
+/// Funcptr registers of the `residual_call_*` at `starts` that the body
+/// never writes and no constant reaches: parameter-fed ones.
+pub(crate) fn param_fed_residual_regs(
+    jitcode: &majit_metainterp::jitcode::JitCode,
+    starts: &[usize],
+) -> Vec<usize> {
+    use majit_jitcode::codewriter::call::{int_register_constant_sources, int_register_is_written};
+    let Some(all_starts) = jitcode.startpoints.as_ref() else {
+        return Vec::new();
+    };
+    let num_regs_i = jitcode.num_regs_i();
+    let mut regs = Vec::new();
+    for &pc in starts {
+        let Some(op) = decode_op_at(&jitcode.code, pc) else {
+            continue;
+        };
+        if !op.opname.starts_with("residual_call") {
+            continue;
+        }
+        let Some(&funcptr_reg) = jitcode.code.get(pc + 1) else {
+            continue;
+        };
+        let funcptr_reg = funcptr_reg as usize;
+        if funcptr_reg >= num_regs_i {
+            continue;
+        }
+        regs.push(funcptr_reg);
+    }
+    regs.sort_unstable();
+    regs.dedup();
+    if regs.is_empty() {
+        return regs;
+    }
+    let written = int_register_is_written(&jitcode.code, all_starts.iter().copied(), num_regs_i);
+    let register_sources = int_register_constant_sources(
+        &jitcode.code,
+        all_starts.iter().copied(),
+        num_regs_i,
+        &jitcode.constants_i,
+    );
+    regs.retain(|&reg| register_sources[reg].is_empty() && !written[reg]);
+    regs
+}
+
+/// Remaining `residual_call_*` whose funcptr is a working register the
+/// jitcode never writes: read the live word from this level's
+/// `MIFrame.int_regs` (`pyjitpl.py` `registers_i`) and refuse convert
+/// when it is not `is_callable_fnaddr`.
+///
+/// A register with static constant sources, or one that is a dest in the
+/// body (`int_register_is_written`, including getfield / call results),
+/// keeps the cached scan. Parameter-fed registers have neither.
+/// The jitcode half is memoized in [`crate::pyjitcode::BlackholeResumeFacts`]; the live word is read on every abort.
+fn remaining_param_fed_residual_uncallable(
+    frame: &majit_metainterp::MIFrame,
+    in_flight_callee_may_raise: bool,
+    banks: Option<&majit_metainterp::BlackholeAbortBanks>,
+) -> bool {
+    let mut param_fed = false;
+    fold_resume_facts(frame, in_flight_callee_may_raise, |facts| {
+        param_fed |= facts.param_fed_residual;
+    });
+    if !param_fed {
+        return false;
+    }
+    let jitcode = frame.jitcode.as_ref();
+    let Some(all_starts) = jitcode.startpoints.as_ref() else {
+        return false;
+    };
+    let remaining = match blackhole_level_starts(frame, in_flight_callee_may_raise) {
+        Some(starts) => starts,
+        None => all_starts.iter().copied().collect(),
+    };
+    param_fed_residual_regs(jitcode, &remaining)
+        .into_iter()
+        .any(|reg| {
+            !live_int_reg_value(frame, banks, reg)
+                .is_some_and(majit_jitcode::codewriter::call::is_callable_fnaddr)
+        })
+}
+
+/// Live int word for a working register at convert preflight.
+///
+/// `MIFrame::int_value_for_blackhole` is `history.py` `AbstractValue.getint`
+/// / `blackhole.py` `_copy_data_from_miframe` `box.getint()`: a `ConstInt` in
+/// `int_regs[reg]` (`pyjitpl.py` `registers_i`). A non-Const box has no
+/// inline word yet; the latch's `BlackholeAbortBanks.registers_i[reg]` holds
+/// the concrete captured for that color.
+fn live_int_reg_value(
+    frame: &majit_metainterp::MIFrame,
+    banks: Option<&majit_metainterp::BlackholeAbortBanks>,
+    reg: usize,
+) -> Option<i64> {
+    if let Some(op) = frame.int_regs.get(reg).copied().flatten()
+        && let Some(value) = op.inline_const_to_value()
+    {
+        return Some(value.as_raw_i64());
+    }
+    banks.and_then(|banks| banks.registers_i.get(reg).copied().flatten())
 }
 
 fn blackhole_scan_root_pcs(frame: &majit_metainterp::MIFrame) -> Vec<usize> {
@@ -2850,7 +2955,7 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
                     raising.is_some(),
                 );
             }
-            if level_may_stop_blackhole(frame, in_flight) {
+            if level_may_stop_blackhole(frame, in_flight, banks.get(index)) {
                 if frame_reg == u16::MAX {
                     latchdbg!(
                         "origin={origin} pf-codeless-symbolic-residual index={index} jitcode={} raising={:?}",
@@ -5495,7 +5600,7 @@ fn residual_fnaddr_is_not_executable(addr: usize) -> bool {
         || pyre_interpreter::is_abi_unsound_result_residual(addr)
 }
 
-/// Funcbox operand of a `residual_call_*`.
+/// Word-ABI funcbox of a `residual_call_*` or a conditional call.
 ///
 /// A pointer loaded from a field is the function's own entry; the residual
 /// call needs the word-ABI one (`majit_ir::helper_fnaddr::word_entry`).
@@ -6111,7 +6216,6 @@ fn transparent_helper_recordable_leaf(path: &str) -> bool {
         matches!(
             leaf,
             "tuple_from_exact_list"
-                | "exc_init_one_positional"
                 | "value_error_one_arg"
                 | "extend_from_frame_locals_proxy"
                 | "proxy_list_new"
@@ -12771,18 +12875,10 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         if try_walker_orthodox_store_subscr(ctx, op.pc, &r_args)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
         }
-        // #171 setslice inline: `target[const_slice] = source` for a
-        // same-length, step-1, Integer↔Integer slice — fold the assignment
-        // into per-element getarrayitem/setarrayitem on the int_items blocks so
-        // a virtualizable BUILD_LIST source temp is consumed without forcing.
-        // Declines to the opaque residual for any shape it cannot reproduce
-        // faithfully (SAFE — always byte-correct).
-        if spec_gate(SpecFold::Setslice, || {
-            try_walker_specialize_setslice(ctx, op.pc, &r_args)
-        })?
-        .is_some()
-        {
-            return Ok((DispatchOutcome::Continue, op.next_pc));
+        if let Some(outcome) = try_walker_orthodox_setslice(ctx, op.pc, &r_args, dst, dst_bank)? {
+            fbw_mark_foriter_body_effect_since_consume();
+            fbw_bump_executed_effect("setslice_descent");
+            return Ok((outcome, op.next_pc));
         }
         if ctx.trace_ctx.is_bridge_trace && fbw_debug_abort_enabled() {
             eprintln!(
@@ -15308,6 +15404,7 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
     let cond = read_int_reg(code, op, 0, ctx)?;
     let funcptr = read_int_reg(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
+    let funcptr = word_funcptr(ctx, decode_descr_index(code, op, descr_offset), funcptr);
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     // pyjitpl.py `opimpl_conditional_call_ir_v`: ConstInt(0) returns without recording.
     if cond.is_constant() {
@@ -15427,6 +15524,7 @@ fn dispatch_conditional_call_value_ir<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let funcptr = read_int_reg(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
+    let funcptr = word_funcptr(ctx, decode_descr_index(code, op, descr_offset), funcptr);
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     let dst = code[op.pc + 1 + descr_offset + 2] as usize;
     // `_opimpl_conditional_call_value`: Const nonnull returns the value
@@ -15613,6 +15711,7 @@ fn dispatch_record_known_result_ir<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let funcptr = read_int_reg(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
+    let funcptr = word_funcptr(ctx, decode_descr_index(code, op, descr_offset), funcptr);
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     let allboxes = build_allboxes(
         funcptr,

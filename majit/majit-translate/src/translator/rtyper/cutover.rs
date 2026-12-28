@@ -3398,27 +3398,11 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // `pyre_object::lltype::malloc_raw` is the raw (non-GC) allocation
     // intrinsic (`lltype.malloc(T, flavor='raw')` parity), recognised as
     // a host builtin (annotator `malloc_raw_alloc`, HOST_ENV
-    // `pyre_object.lltype` module).  Its body calls the analyser-less
-    // `Box::new` / `Box::into_raw`, so lifting it records a poison
-    // lift-error that surfaces on the first raw-allocating caller.  Skip
-    // registering it as a user function for the same reason as
-    // `malloc_typed`: callsites resolve to the HOST_ENV builtin
-    // (translate_op Layer-3b) instead of this failed user-graph entry.
+    // `pyre_object.lltype` module).  Not registered as a user function,
+    // for the same reason as `malloc_typed`: callsites resolve to the
+    // HOST_ENV builtin (translate_op Layer-3b).
     if canonical_strip == ["lltype", "malloc_raw"] {
         return Some("skip-malloc-raw-intrinsic");
-    }
-    // `Box::new` is the same `lltype.malloc(T, flavor='raw')`. One foreign
-    // decl stands for every `T`, so its declared result names no class. With
-    // no registry entry the callsite reaches the HOST_ENV builtin, whose
-    // analyzer (`box_new`) keeps the payload's class.
-    if matches!(
-        canonical_strip,
-        [module, owner, leaf]
-            if module == "boxed"
-                && owner == "Box"
-                && crate::front::clause_spec::template_callable_leaf(leaf) == "new"
-    ) {
-        return Some(SKIP_BOX_NEW);
     }
     // `sys_exc_info_code` loads a process-global PyObjectRef. Harvest
     // walks `AtomicPtr::load` and intern of that word is Instance
@@ -3595,8 +3579,41 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     if is_slice_from_raw_parts(canonical_strip) {
         return Some(SKIP_SLICE_FROM_RAW_PARTS);
     }
+    // `Box::new` / `into_raw` / `from_raw` / `clone` are generic over the payload. A
+    // harvested stub has one declared result for every `T`, the
+    // classdef-less shell of the opaque `Box`. The host builtin computes
+    // the result from the argument (`lltype.malloc(T, flavor='raw')`).
+    if is_box_raw_alloc(canonical_strip) {
+        return Some(SKIP_BOX_RAW_ALLOC);
+    }
 
     None
+}
+
+/// [`registration_decline`] reason for `Box::{new,into_raw,from_raw,clone}`.
+const SKIP_BOX_RAW_ALLOC: &str = "skip-box-raw-alloc";
+
+/// `alloc::boxed::Box::{new,into_raw,from_raw}` and the thin `Clone` impl,
+/// with or without the crate root. The owner is part of the match: `new`,
+/// `from_raw` and `clone` are the names of many unrelated functions.
+fn is_box_raw_alloc(canonical_strip: &[String]) -> bool {
+    let path = match canonical_strip {
+        [root, rest @ ..] if root == "alloc" || root == "std" => rest,
+        path => path,
+    };
+    if let [module, owner, clone_impl, leaf] = path {
+        return module == "boxed"
+            && owner == "Box"
+            && clone_impl == crate::flowspace::model::THIN_BOX_CLONE_IMPL
+            && crate::front::clause_spec::template_callable_leaf(leaf) == "clone";
+    }
+    matches!(path, [module, owner, leaf]
+    if module == "boxed"
+        && owner == "Box"
+        && matches!(
+            crate::front::clause_spec::template_callable_leaf(leaf),
+            "new" | "into_raw" | "from_raw"
+        ))
 }
 
 /// [`registration_decline`] reason for `ptr::copy_nonoverlapping`.
@@ -3607,9 +3624,6 @@ const SKIP_PTR_WRITE: &str = "skip-ptr-write";
 
 /// [`registration_decline`] reason for `ptr::copy`.
 const SKIP_PTR_COPY: &str = "skip-ptr-copy";
-
-/// [`registration_decline`] reason for `Box::new`.
-const SKIP_BOX_NEW: &str = "skip-box-new-intrinsic";
 
 /// [`registration_decline`] reason for `<*T>::add` / `wrapping_add`.
 const SKIP_PTR_ADD: &str = "skip-ptr-add";
@@ -6429,7 +6443,7 @@ pub(crate) fn register_unsafe_fn_stubs(
                 || reason == SKIP_PTR_WRITE
                 || reason == SKIP_PTR_COPY
                 || reason == SKIP_PTR_ADD
-                || reason == SKIP_BOX_NEW)
+                || reason == SKIP_BOX_RAW_ALLOC)
         {
             crate::decline::record(REGISTRY_GATE, reason, format_args!("{path}"));
             continue;
@@ -10792,26 +10806,29 @@ fn rtype_skip_wrapper_subjects(
     }
 }
 
-/// Record one PBC `CallFamily` row for the generated builtin wrappers.
+/// Annotate the one call site of the generated builtin wrappers.
 ///
-/// Upstream `gateway.py` `BuiltinCode1.fastcall_1` calls
-/// `self.fastfunc_1(...)`; `bookkeeper.py` `consider_call_site` then
-/// `description.py` `FunctionDesc.consider_call_site` records that
-/// `SomePBC` as one row. Two-phase subjects skip `FunctionDesc.pycall`,
-/// and `builtin_code_call` is `dont_look_inside`. Install each
-/// annotated subject on `FunctionDesc.cache` (`GraphCacheKey::None`)
-/// and consider the generated `simple_call(func, slice)` shape once.
-/// The family is normalized by `normalizecalls.py`
-/// `perform_normalizations` → `normalize_call_familes` (called from
-/// `run_phase_b_rtype_isolated` after this function).
-fn consider_builtin_wrapper_call_site(
+/// `gateway.py` `BuiltinCode1.fastcall_1` calls `self.fastfunc_1(...)`,
+/// a `SomePBC` of every wrapper. `builtin_code_call` is
+/// `dont_look_inside`, so no annotated graph holds that call:
+/// `bookkeeper.py` `emulate_pbc_call` stands for it. Its `pbc_call` runs
+/// each wrapper with the same argument cell and `unionof`s the results,
+/// and the readers of a widened list reflow here, before `simplify`.
+/// `compute_at_fixpoint` then records the row of
+/// `emulated_pbc_calls`, and `normalize_call_familes` finds lists that
+/// are already `same_as`.
+///
+/// Two-phase subjects skip `FunctionDesc.pycall`; install each annotated
+/// subject on `FunctionDesc.cache` (`GraphCacheKey::None`) for
+/// `cachedgraph` to return.
+fn emulate_builtin_wrapper_call_site(
     call_registry: &CallRegistry,
     annotator: &crate::annotator::annrpython::RPythonAnnotator,
     builtin_wrapper_graphs: &[crate::parse::CallPath],
 ) -> Result<(), crate::annotator::model::AnnotatorError> {
-    use crate::annotator::argument::simple_args;
-    use crate::annotator::description::{FunctionDesc, GraphCacheKey};
-    use crate::annotator::model::{AnnotatorError, SomeValue};
+    use crate::annotator::bookkeeper::EmulatedPbcCallKey;
+    use crate::annotator::description::{DescEntry, GraphCacheKey};
+    use crate::annotator::model::{AnnotatorError, SomePBC, SomeValue};
 
     let annotated: Vec<(&crate::parse::CallPath, crate::flowspace::model::GraphRef)> = {
         let tp = call_registry.two_phase();
@@ -10824,19 +10841,12 @@ fn consider_builtin_wrapper_call_site(
             })
             .collect()
     };
-    let mut descs: Vec<Rc<RefCell<FunctionDesc>>> = Vec::new();
+    let mut descs: Vec<DescEntry> = Vec::new();
     let mut s_arg: Option<SomeValue> = None;
-    let mut s_result: Option<SomeValue> = None;
     for (path, graph) in &annotated {
         let args = graph.borrow().getargs();
         if s_arg.is_none() {
-            s_arg = Some(
-                args.first()
-                    .and_then(|a| annotator.annotation(a))
-                    .unwrap_or(SomeValue::Impossible),
-            );
-            let ret = graph.borrow().getreturnvar();
-            s_result = Some(annotator.annotation(&ret).unwrap_or(SomeValue::Impossible));
+            s_arg = args.first().and_then(|a| annotator.annotation(a));
         }
         let Some(entry) = call_registry.lookup(&FunctionPathKey::from(*path)) else {
             return Err(AnnotatorError::new(format!(
@@ -10872,14 +10882,19 @@ fn consider_builtin_wrapper_call_site(
                 cache.insert(GraphCacheKey::None, pg);
             }
         }
-        descs.push(desc_rc);
+        descs.push(DescEntry::function(desc_rc));
     }
-    if descs.is_empty() {
+    let Some(s_arg) = s_arg else {
         return Ok(());
-    }
-    let args = simple_args(vec![s_arg.unwrap_or(SomeValue::Impossible)]);
-    let s_result = s_result.unwrap_or(SomeValue::Impossible);
-    FunctionDesc::consider_call_site(&descs, &args, &s_result, None)
+    };
+    annotator.bookkeeper.emulate_pbc_call(
+        EmulatedPbcCallKey::Text("builtin wrappers".to_string()),
+        &SomeValue::PBC(SomePBC::new(descs, false)),
+        &[s_arg],
+        &[],
+        None,
+    )?;
+    annotator.complete_pending_blocks_and_specializations()
 }
 
 /// Drive every blocked subject once more; the ones left are still blocked.
@@ -11360,6 +11375,23 @@ fn run_two_phase_prepass_inner(
             return;
         }
     };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        emulate_builtin_wrapper_call_site(call_registry, &annotator, builtin_wrapper_graphs)
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            rtype_skip_wrapper_subjects(call_registry, builtin_wrapper_graphs, &format!("{err}"));
+        }
+        Err(payload) => {
+            let msg = crate::annotator::model::panic_payload_text(&*payload)
+                .unwrap_or_else(|| "<unrecognised panic payload>".to_string());
+            rtype_skip_wrapper_subjects(
+                call_registry,
+                builtin_wrapper_graphs,
+                &format!("panicked: {msg}"),
+            );
+        }
+    }
     annotator.seed_all_annotated_return_vars();
 
     // ── Phase B — rtype-all with per-graph isolation ─────────────────
@@ -11367,13 +11399,7 @@ fn run_two_phase_prepass_inner(
     // progress survives even if this call is cut short.
     // `normalizecalls.py` `perform_normalizations` runs at the tail of
     // the isolated simplify inside `run_phase_b_rtype_isolated`.
-    run_phase_b_rtype_isolated(
-        call_registry,
-        determinism_trace,
-        &paths,
-        function_graphs,
-        builtin_wrapper_graphs,
-    );
+    run_phase_b_rtype_isolated(call_registry, determinism_trace, &paths, function_graphs);
 
     // rtype-skipped subjects are never published; their adapter tables
     // have no later reader. Drop them here so they do not sit under
@@ -11415,7 +11441,6 @@ fn run_phase_b_rtype_isolated(
     determinism_trace: bool,
     paths: &[&crate::parse::CallPath],
     function_graphs: &crate::codewriter::call::GraphStore,
-    builtin_wrapper_graphs: &[crate::parse::CallPath],
 ) {
     use crate::flowspace::model::{BlockRef, GraphKey, GraphRef};
     let Ok((annotator, rtyper)) = call_registry.ensure_session() else {
@@ -11453,26 +11478,6 @@ fn run_phase_b_rtype_isolated(
     record_tdc_cuts_for_subjects(&annotator, call_registry, function_graphs);
     let callsite_callees = snapshot_callsite_callees(&annotator, call_registry);
     run_annotator_simplify_isolated(&annotator, call_registry, determinism_trace);
-    // Keep `consider_builtin_wrapper_call_site` here: two-phase subjects
-    // skip `FunctionDesc.pycall`, so the generated wrappers need their
-    // PBC call-family row before the whole-program driver.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        consider_builtin_wrapper_call_site(call_registry, &annotator, builtin_wrapper_graphs)
-    })) {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            rtype_skip_wrapper_subjects(call_registry, builtin_wrapper_graphs, &format!("{err}"));
-        }
-        Err(payload) => {
-            let msg = crate::annotator::model::panic_payload_text(&*payload)
-                .unwrap_or_else(|| "<unrecognised panic payload>".to_string());
-            rtype_skip_wrapper_subjects(
-                call_registry,
-                builtin_wrapper_graphs,
-                &format!("panicked: {msg}"),
-            );
-        }
-    }
     // Upstream `annrpython.py` `RPythonAnnotator.simplify` runs
     // `normalizecalls.py` `perform_normalizations` after
     // `compute_at_fixpoint` when `block_subset is None`. Isolated
@@ -12853,6 +12858,20 @@ fn reconcile_elided_phi_inputargs(
     changed
 }
 
+/// Whether the declared name of a `Ref` dest is one word pointing at the
+/// rstr `STR` block: the pointee itself, one pointer to it, or a nullable
+/// `Option` of either (`rstr.py` `StringRepr` is the repr of a
+/// `can_be_None` `SomeString` too). A Rust-heap `String` is a
+/// `{cap, ptr, len}` header and is not this layout.
+fn named_ref_is_rstr_str(name: &str) -> bool {
+    let name = name.trim();
+    let word = crate::front::result_exc::option_spelling_payload(name)
+        .unwrap_or(name)
+        .trim();
+    let pointee = crate::front::typestr::peel_pointer_prefix(word).unwrap_or(word);
+    crate::front::mir::is_rstr_str_layout_declaration(pointee)
+}
+
 /// `rclass.py getinstancerepr(rtyper, classdef)` `lowleveltype` for a
 /// named `Ref(Some(name))`.
 ///
@@ -12876,6 +12895,9 @@ fn lltype_for_named_ref(
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::GCREF;
     use crate::translator::rtyper::rmodel::Repr;
+    if named_ref_is_rstr_str(name) {
+        return valuetype_to_lltype(&ValueType::Str).expect("StringRepr.lowleveltype is Ptr(STR)");
+    }
     let Some(rtyper) = rtyper else {
         return GCREF.clone();
     };
@@ -13103,8 +13125,8 @@ fn backfill_untyped_call_results(
     }
 }
 
-/// Declared GC-struct name of a Call / `same_as` / startblock `Input`
-/// dest. `rtyper.py` `setconcretetype` / `setup_block_entry` types that
+/// Declared GC-struct name of a Call / `FieldRead` / `same_as` / startblock
+/// `Input` dest. `rtyper.py` `setconcretetype` / `setup_block_entry` types that
 /// dest from `bindingrepr`; `rclass.py` `getinstancerepr(classdef)` is
 /// the Instance case. `flowspace_adapter::derive_subject_inputcells`
 /// intern's the Input `class_root` (else the `Ref` leaf) through
@@ -13119,6 +13141,12 @@ fn named_ref_dest(kind: &crate::model::OpKind) -> Option<&str> {
     match kind {
         OpKind::Call {
             result_ty: ValueType::Ref(Some(name)),
+            ..
+        }
+        // `rclass.py InstanceRepr.rtype_getattr`: the dest has the repr of
+        // the attribute.
+        | OpKind::FieldRead {
+            ty: ValueType::Ref(Some(name)),
             ..
         } if !name.is_empty() => Some(name.as_str()),
         OpKind::UnaryOp {
@@ -13143,7 +13171,7 @@ fn named_ref_dest(kind: &crate::model::OpKind) -> Option<&str> {
     }
 }
 
-/// Call / `same_as` / `Input` dest whose front-end name is a registered
+/// Call / `FieldRead` / `same_as` / `Input` dest whose front-end name is a registered
 /// GC struct. Skip's `resolve_types` commits `GcRef` as
 /// `rclass.OBJECTPTR` (`concrete_to_canonical_lltype`); that is
 /// `getinstancerepr(None)`. `rtyper.py` `setconcretetype` uses
@@ -14672,38 +14700,70 @@ mod tests {
     }
 
     #[test]
-    fn box_new_is_declined_and_resolves_to_the_host_builtin() {
-        let segments: Vec<String> = ["boxed", "Box", "new"].map(str::to_string).into();
-        assert_eq!(registration_decline(&segments), Some(SKIP_BOX_NEW));
-        assert_eq!(
-            registration_decline(&["boxed".into(), "Box".into(), "from_raw".into()]),
-            None
-        );
-        assert_eq!(registration_decline(&["new".into()]), None);
+    fn registration_decline_skips_box_raw_alloc() {
+        for leaf in ["new", "into_raw", "from_raw", "new__inst_BufferView"] {
+            for root in [&[][..], &["alloc"][..], &["std"][..]] {
+                let path: Vec<String> = root
+                    .iter()
+                    .chain(&["boxed", "Box", leaf])
+                    .map(|s| s.to_string())
+                    .collect();
+                assert_eq!(
+                    registration_decline(&path),
+                    Some(SKIP_BOX_RAW_ALLOC),
+                    "{path:?}"
+                );
+            }
+        }
+        let clone_path =
+            |clone_impl: &str| ["alloc", "boxed", "Box", clone_impl, "clone"].map(str::to_string);
+        let thin = clone_path(crate::flowspace::model::THIN_BOX_CLONE_IMPL);
+        assert_eq!(registration_decline(&thin), Some(SKIP_BOX_RAW_ALLOC));
+        assert!(crate::flowspace::model::host_env_callable(&thin[1..]).is_some());
+        let fat = clone_path("<impl core::clone::Clone<Box<[v0],v1>>>");
+        assert_eq!(registration_decline(&fat), None);
+        for path in [
+            &["boxed", "Box", "as_ref"][..],
+            &["pyframe", "FrameBox", "new"][..],
+            &["Box", "new"][..],
+        ] {
+            let path: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+            assert_eq!(registration_decline(&path), None, "{path:?}");
+        }
+    }
 
-        let registry = CallRegistry::new(std::rc::Rc::new(
-            crate::annotator::bookkeeper::Bookkeeper::new(),
-        ));
-        let specs = vec![(
-            segments.clone(),
-            Signature::new(vec!["x".to_string()], None, None),
-            Some("ref".to_string()),
-            None,
-            None,
-            None,
-            None,
-        )];
-        register_unsafe_fn_stubs(&registry, &specs, None, &[]);
-        assert!(
-            registry
-                .lookup(&FunctionPathKey::from_segments(["boxed", "Box", "new"]))
-                .is_none(),
-            "a residual stub of Box::new would hide the analyzer"
-        );
-        let host = crate::flowspace::model::host_env_callable(&segments)
-            .expect("boxed.Box.new resolves in HOST_ENV");
-        assert_eq!(host.qualname(), "Box.new");
-        assert!(crate::annotator::builtin::is_registered(host.qualname()));
+    #[test]
+    fn box_raw_alloc_stubs_leave_the_host_builtin_reachable() {
+        for (leaf, builtin) in [
+            ("new", "Box.new"),
+            ("into_raw", "Box.into_raw"),
+            ("from_raw", "Box.from_raw"),
+        ] {
+            let segments: Vec<String> = ["boxed", "Box", leaf].map(str::to_string).into();
+            let registry = CallRegistry::new(std::rc::Rc::new(
+                crate::annotator::bookkeeper::Bookkeeper::new(),
+            ));
+            let specs = vec![(
+                segments.clone(),
+                Signature::new(vec!["x".to_string()], None, None),
+                Some("ref".to_string()),
+                None,
+                None,
+                None,
+                None,
+            )];
+            register_unsafe_fn_stubs(&registry, &specs, None, &[]);
+            assert!(
+                registry
+                    .lookup(&FunctionPathKey::from_segments(["boxed", "Box", leaf]))
+                    .is_none(),
+                "a residual stub of Box::{leaf} would hide the analyzer"
+            );
+            let host = crate::flowspace::model::host_env_callable(&segments)
+                .unwrap_or_else(|| panic!("boxed.Box.{leaf} resolves in HOST_ENV"));
+            assert_eq!(host.qualname(), builtin);
+            assert!(crate::annotator::builtin::is_registered(host.qualname()));
+        }
     }
 
     #[test]
@@ -18168,6 +18228,123 @@ mod tests {
             "pure add must fold; got {:?}",
             op.kind
         );
+    }
+
+    /// `matches!(opt, Some("..."))` twice on one `Option<&str>`: every block
+    /// input that carries `opt` is a phi `remove_identical_vars_SSA` renames
+    /// to the parameter, so each publishes the parameter's `Ptr(STR)`.
+    /// `_rewrite_equality` compares it with a `nullptr(STR)`.
+    #[test]
+    fn option_str_phis_across_null_tests_publish_the_str_pointer() {
+        use crate::codewriter::jtransform::{GraphTransformConfig, transform_graph};
+        use crate::codewriter::type_state::{
+            apply_from_flowspace_constants, apply_from_flowspace_variables,
+        };
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let _lock = anchor_lock();
+        let mut graph = LegacyGraph::new("option_str_matches_twice");
+        let entry = graph.startblock;
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "opt".to_string(),
+                    ty: ValueType::Str,
+                    class_root: Some("Option<&str>".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, opt.clone());
+        let mut source = entry;
+        let mut carried = opt;
+        let mut phis = Vec::new();
+        let mut answer = None;
+        for _ in 0..2 {
+            let (test, test_args) = graph.create_block_with_arg_vars(1);
+            LegacyGraph::set_concretetype_of_inline(&test_args[0], ConcreteType::GcRef);
+            graph.set_goto(source, test, vec![carried]);
+            let null = graph.push_niche_null(test, Some(&("str".to_string(), ValueType::Str)));
+            let is_none = graph
+                .push_op_var(
+                    test,
+                    OpKind::BinOp {
+                        op: "is_".to_string(),
+                        lhs: test_args[0].clone(),
+                        rhs: null,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            let (some, some_args) = graph.create_block_with_arg_vars(1);
+            let (join, join_args) = graph.create_block_with_arg_vars(2);
+            LegacyGraph::set_concretetype_of_inline(&join_args[0], ConcreteType::GcRef);
+            let (none, none_args) = graph.create_block_with_arg_vars(1);
+            graph.set_branch(
+                test,
+                is_none,
+                none,
+                vec![test_args[0].clone()],
+                some,
+                vec![test_args[0].clone()],
+            );
+            let literal = graph
+                .push_op_var(
+                    some,
+                    OpKind::Call {
+                        target: crate::model::CallTarget::function_path(["__str_const", "x"]),
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Str,
+                    },
+                    true,
+                )
+                .unwrap();
+            crate::front::mir::stamp_as_rstr_str(&literal);
+            let equal = graph
+                .push_op_var(
+                    some,
+                    OpKind::BinOp {
+                        op: "eq".to_string(),
+                        lhs: some_args[0].clone(),
+                        rhs: literal,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_goto(some, join, vec![some_args[0].clone(), equal]);
+            let no = graph
+                .push_op_var(none, OpKind::ConstBool(false), true)
+                .unwrap();
+            graph.set_goto(none, join, vec![none_args[0].clone(), no]);
+            phis.extend([test_args[0].clone(), join_args[0].clone()]);
+            source = join;
+            carried = join_args[0].clone();
+            answer = Some(join_args[1].clone());
+        }
+        graph.set_return(source, answer);
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let graphs = crate::codewriter::call::GraphStore::default();
+        let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
+        let DualGateOutcome::Match {
+            real_value_to_var,
+            real_constants,
+            ..
+        } = outcome
+        else {
+            panic!("the Option<&str> graph must Match, got {outcome:?}");
+        };
+        apply_from_flowspace_variables(&real_value_to_var);
+        apply_from_flowspace_constants(&real_constants);
+        for phi in &phis {
+            assert_eq!(phi.concretetype().as_ref(), Some(&*STRPTR), "{phi:?}");
+        }
+        transform_graph(&graph, &GraphTransformConfig::default());
     }
 
     /// Match-path: dual-gate Match. The spelled `null_fn` hop dest is
@@ -23204,6 +23381,24 @@ mod tests {
                     ValueType::Ref(Some("function::Function".into())),
                 ),
             });
+        // Compared with a call result of the same class, the two operands of
+        // `ptr_eq` need one type (`jtransform.py rewrite_op_ptr_eq`).
+        let field_result = graph.alloc_value_var();
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(field_result.clone()),
+                kind: crate::model::OpKind::FieldRead {
+                    base: result.clone(),
+                    field: crate::model::FieldDescriptor::new(
+                        "w_wrapped",
+                        Some("Function".to_string()),
+                    ),
+                    ty: ValueType::Ref(Some("Function".into())),
+                    pure: false,
+                },
+            });
         annotate(&graph);
         resolve_types(&graph, &std::collections::HashSet::new());
         assert_eq!(
@@ -23224,6 +23419,11 @@ mod tests {
             layout_result.concretetype(),
             Some(expected.lowleveltype().clone()),
             "CAST dest intern uses the ByteStr leaf when result_ty is the layout owner"
+        );
+        assert_eq!(
+            field_result.concretetype(),
+            Some(expected.lowleveltype().clone()),
+            "named Ref FieldRead dest is the repr of the attribute"
         );
     }
 
@@ -23348,6 +23548,75 @@ mod tests {
             Some(expected.lowleveltype().clone()),
             "startblock Input dest is getinstancerepr from class_root"
         );
+    }
+
+    #[test]
+    fn named_ref_is_rstr_str_reads_the_str_layout_declaration() {
+        for name in [
+            "unicodeobject::Utf8Str",
+            "*mut Utf8Str",
+            "Option<*mut Utf8Str>",
+            "bytesobject::BytesBlock",
+        ] {
+            assert!(named_ref_is_rstr_str(name), "{name}");
+        }
+        for name in [
+            "String",
+            "Option<String>",
+            "*mut *mut Utf8Str",
+            "other::Utf8Str",
+            "celldict::StrKey",
+            "Function",
+        ] {
+            assert!(!named_ref_is_rstr_str(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn stamp_named_ref_call_dests_types_a_str_layout_name_as_strptr() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::legacy_annotator::annotate;
+        use crate::translator::rtyper::legacy_resolve::resolve_types;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(crate::front::StructFieldRegistry::default()));
+        let registry = CallRegistry::new(bk);
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("str_layout_names");
+        let key_block = graph.alloc_value_var();
+        let cast = graph.alloc_value_var();
+        let joined = graph.alloc_value_var();
+        let start = graph.block_mut(graph.startblock);
+        start.inputargs.push(key_block.clone());
+        start.operations.push(crate::model::SpaceOperation {
+            result: Some(key_block.clone()),
+            kind: crate::model::OpKind::Input {
+                name: "key_block".into(),
+                ty: ValueType::Ref(None),
+                class_root: Some("Option<*mut Utf8Str>".into()),
+                param: Some(crate::model::InputParam::Whole(0)),
+            },
+        });
+        start.operations.push(crate::model::SpaceOperation {
+            result: Some(cast.clone()),
+            kind: crate::model::cast_instance_call_result(
+                "Utf8Str",
+                key_block.clone(),
+                ValueType::Ref(Some("unicodeobject::Utf8Str".into())),
+            ),
+        });
+        let join = graph.create_block();
+        graph.block_mut(join).inputargs.push(joined.clone());
+        graph.set_goto(graph.startblock, join, vec![cast.clone()]);
+
+        annotate(&graph);
+        resolve_types(&graph, &std::collections::HashSet::new());
+        stamp_named_ref_call_dests(&graph, &rtyper);
+        for var in [&key_block, &cast, &joined] {
+            assert_eq!(var.concretetype(), Some(STRPTR.clone()));
+        }
     }
 
     #[test]
@@ -35362,6 +35631,69 @@ mod tests {
         );
     }
 
+    /// The emulated call unions two wrappers' separate argument lists
+    /// while blocks can still reflow, so the row it leaves has nothing to
+    /// union once the annotator is frozen.
+    #[test]
+    fn builtin_wrapper_call_site_unions_argument_lists_before_the_freeze() {
+        use crate::annotator::listdef::ListDef;
+        use crate::annotator::model::{SomeList, SomeValue, s_bool, s_int};
+        use crate::translator::rtyper::normalizecalls::perform_normalizations;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let mut wrappers = Vec::new();
+        for (name, item) in [("__majit_wrap_a", s_bool()), ("__majit_wrap_b", s_int())] {
+            let path = crate::parse::CallPath::from_segments(["owner", name]);
+            let graph = builtin_wrapper_test_graph(name, &["args"]);
+            let list = SomeValue::List(SomeList::new(ListDef::new(
+                Some(ann.bookkeeper.clone()),
+                item,
+                false,
+                false,
+            )));
+            bind_builtin_wrapper_test_graph(&ann, &graph, &[list.clone()], list.clone());
+            // A reader of the item, as `args[0]` leaves one.
+            let SomeValue::List(l) = &list else {
+                unreachable!("built as a list")
+            };
+            let start = graph.borrow().startblock.clone();
+            let _ =
+                l.listdef
+                    .read_item(Some(crate::annotator::bookkeeper::PositionKey::from_refs(
+                        &graph, &start, 0,
+                    )));
+            registry.get_or_register(
+                FunctionPathKey::from(&path),
+                Signature::new(vec!["args".to_string()], None, None),
+            );
+            insert_builtin_wrapper_test_subject(&registry, &path, &graph);
+            wrappers.push((path, graph));
+        }
+        let paths: Vec<_> = wrappers.iter().map(|(path, _)| path.clone()).collect();
+
+        emulate_builtin_wrapper_call_site(&registry, &ann, &paths)
+            .expect("emulate_builtin_wrapper_call_site");
+
+        let lists: Vec<_> = wrappers
+            .iter()
+            .map(
+                |(_, graph)| match ann.binding(&graph.borrow().getargs()[0]) {
+                    SomeValue::List(l) => l.listdef,
+                    other => panic!("argument is a list, got {other:?}"),
+                },
+            )
+            .collect();
+        assert!(lists[0].same_as(&lists[1]), "one list for the whole family");
+        assert!(matches!(lists[0].s_value(), SomeValue::Integer(_)));
+
+        ann.bookkeeper
+            .compute_at_fixpoint()
+            .expect("compute_at_fixpoint");
+        *ann.frozen.borrow_mut() = true;
+        perform_normalizations(&ann).expect("nothing left to union");
+    }
+
     /// Two annotated wrappers, one always-raising, share one CallFamily
     /// row; `perform_normalizations` → `normalize_call_familes` unions
     /// their arg and return annotations.
@@ -35377,6 +35709,25 @@ mod tests {
             crate::parse::CallPath::from_segments(["owner", "__majit_wrap_always_raise"]);
         let graph_ok = builtin_wrapper_test_graph("__majit_wrap_ok", &["args"]);
         let graph_raise = builtin_wrapper_test_graph("__majit_wrap_always_raise", &["args"]);
+        {
+            let exc_class = crate::flowspace::model::HOST_ENV
+                .lookup_builtin("ValueError")
+                .expect("ValueError");
+            let start = graph_raise.borrow().startblock.clone();
+            let exceptblock = graph_raise.borrow().exceptblock.clone();
+            let raise = crate::flowspace::model::Link::new(
+                vec![
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(exc_class.clone()))),
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                        HostObject::new_instance(exc_class, Vec::new()),
+                    ))),
+                ],
+                Some(exceptblock),
+                None,
+            )
+            .into_ref();
+            start.recloseblock(vec![raise]);
+        }
         bind_builtin_wrapper_test_graph(&ann, &graph_ok, &[s_int()], s_int());
         bind_builtin_wrapper_test_graph(&ann, &graph_raise, &[s_bool()], SomeValue::Impossible);
         registry.get_or_register(
@@ -35390,8 +35741,11 @@ mod tests {
         insert_builtin_wrapper_test_subject(&registry, &path_ok, &graph_ok);
         insert_builtin_wrapper_test_subject(&registry, &path_raise, &graph_raise);
 
-        consider_builtin_wrapper_call_site(&registry, &ann, &[path_ok.clone(), path_raise.clone()])
-            .expect("consider_builtin_wrapper_call_site");
+        emulate_builtin_wrapper_call_site(&registry, &ann, &[path_ok.clone(), path_raise.clone()])
+            .expect("emulate_builtin_wrapper_call_site");
+        ann.bookkeeper
+            .compute_at_fixpoint()
+            .expect("compute_at_fixpoint");
 
         let desc_ok = registry
             .lookup(&FunctionPathKey::from(&path_ok))
@@ -35456,7 +35810,7 @@ mod tests {
         );
         insert_builtin_wrapper_test_subject(&registry, &path, &graph);
 
-        let err = consider_builtin_wrapper_call_site(&registry, &ann, &[path.clone()])
+        let err = emulate_builtin_wrapper_call_site(&registry, &ann, &[path.clone()])
             .expect_err("two-inputarg wrapper");
         let msg = err.to_string();
         assert!(

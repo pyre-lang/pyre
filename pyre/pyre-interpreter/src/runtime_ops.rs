@@ -380,10 +380,6 @@ extern "C" fn object_residual_raise(value: i64) {
         // allocation and reloads it before filling `exc_object`.
         unsafe { crate::error::pyerror_from_exc_object(value) as PyObjectRef }
     };
-    debug_assert!(
-        !crate::error::is_pyerror_object(word)
-            || !unsafe { (*(word as *mut crate::error::PyErrorObject)).exc_object }.is_null()
-    );
     publish_residual_exc_word(word);
 }
 
@@ -579,10 +575,6 @@ pub fn fetch_memory_error() -> crate::PyError {
 #[inline]
 #[majit_macros::dont_look_inside]
 pub(crate) fn jit_publish_exception(exc_obj: PyObjectRef) {
-    debug_assert!(
-        !crate::error::is_pyerror_object(exc_obj)
-            || !unsafe { (*(exc_obj as *mut crate::error::PyErrorObject)).exc_object }.is_null()
-    );
     if exc_obj != PY_NULL
         && let Some(raiser) = JIT_EXC_RAISER.get()
     {
@@ -603,30 +595,14 @@ fn publish_residual_exc_word(word: PyObjectRef) {
 /// Publish a residual-call error through both exception channels and return
 /// the one-word sentinel required by the residual-call ABI.
 ///
-/// Residual ABI also writes `BH_LAST_EXC_VALUE` (`rthread.py` tlref). The
-/// residual runs that TLS store.
+/// The cells carry the raw, possibly-unmaterialized `OperationError`, matching
+/// `blackhole.py _exit_frame_with_exception`. Publication itself does not
+/// collect, so this does not root or normalize. Residual ABI also writes
+/// `BH_LAST_EXC_VALUE` (`rthread.py` tlref). The residual runs that TLS store.
 #[inline]
 #[majit_macros::dont_look_inside]
-pub fn jit_publish_residual_error(mut error: PyError) -> i64 {
-    // Materialise the application-level exception into the carrier's memo
-    // before publishing, so the handler landing's traced
-    // `OperationError.get_w_value` reads the memoised value instead of
-    // tracing its constructor path.  The carrier is pinned across the
-    // allocation.
-    {
-        let roots = pyre_object::gc_roots::push_roots();
-        let slot = error.pin(&roots);
-        let w_value = error.to_exc_object();
-        error.reload(&roots, slot);
-        // The materialisation raised MemoryError and published it; that is
-        // the pending exception now, not this error.
-        if w_value.is_null() {
-            return 0;
-        }
-    }
-    debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
-    let carrier = error.as_raw() as PyObjectRef;
-    publish_residual_exc_word(carrier);
+pub fn jit_publish_residual_error(error: PyError) -> i64 {
+    publish_residual_exc_word(error.as_raw() as PyObjectRef);
     0
 }
 

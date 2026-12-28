@@ -377,6 +377,24 @@ fn is_option_niche_payload(ty: &TyShape) -> bool {
     }
 }
 
+/// `Option` argument the graph carries as its nullable payload pointer.
+/// rustc has no niche in `*mut T`, so the host `Option<*mut T>` is a tag
+/// plus the payload, and the adapter rebuilds it from the pointer word.
+/// Which payloads the graph carries that way is
+/// `option_of_thin_raw_ptr_spelling`'s answer: a scalar, `c_void` or
+/// pointer pointee keeps the tag, and a pointee without a spelling is not
+/// known to be thin. `history.py` `getkind` paints a `Ptr` to a gc
+/// container as `"ref"` and one to a raw container as `"int"`. A sized
+/// `Ref` is the pointer word only when `is_gc_object_ptr` holds.
+fn is_option_pointer_word(ty: &TyShape) -> bool {
+    match option_inner(ty) {
+        Some(TyShape::RawPtr { sized: true, .. }) => intern_owner_of(ty)
+            .is_some_and(|owner| crate::front::result_exc::option_of_thin_raw_ptr_spelling(&owner)),
+        Some(inner @ TyShape::Ref { sized: true, .. }) => is_gc_object_ptr(inner),
+        _ => false,
+    }
+}
+
 /// Option of an rstr `STR` value (`tyref_is_option_of_string_value`).
 /// None is the null STR (`StringRepr.convert_const(None)` / `rnone.py`).
 fn is_option_str_payload(ty: &TyShape) -> bool {
@@ -1901,6 +1919,14 @@ fn classify_shape(
                 .expect("checked pyerror_ref_mutability");
             ArgConversion::OptionPyErrorRef { mutable }
         }
+        t if is_option_pointer_word(t) => ArgConversion::GcRef {
+            rooted: wants_gcref && option_inner(t).is_some_and(is_gc_object_ptr),
+        },
+        // Any other raw-pointer payload is not the nullable word in the
+        // graph; the function gets no adapter.
+        t if matches!(option_inner(t), Some(TyShape::RawPtr { .. })) => {
+            return Err(arg_shape_of(ty, class, false));
+        }
         _ => classify_aggregate_arg(ty, class, is_copy)?,
     };
     if let Some(class) = class
@@ -2889,14 +2915,14 @@ fn append_turbofish(item: String, args: &[&str]) -> String {
     }
 }
 
-fn type_to_turbofish_expr(ty: &str) -> String {
+pub(crate) fn type_to_turbofish_expr(ty: &str) -> String {
     match ty.split_once('<') {
         Some((head, rest)) if rest.ends_with('>') => format!("{head}::<{rest}"),
         _ => ty.to_string(),
     }
 }
 
-fn substitute_type_vars(template: &str, args: &[String]) -> String {
+pub(crate) fn substitute_type_vars(template: &str, args: &[String]) -> String {
     let mut out = String::new();
     let bytes = template.as_bytes();
     let mut i = 0;
@@ -3462,6 +3488,12 @@ impl<'a> TyParser<'a> {
                 _ => return Err(GenericSkip::Unspellable),
             }
         }
+        while args
+            .last()
+            .is_some_and(|arg| is_default_global_allocator(arg))
+        {
+            args.pop();
+        }
         if args.is_empty() {
             Ok(head)
         } else {
@@ -3470,11 +3502,18 @@ impl<'a> TyParser<'a> {
     }
 }
 
+fn is_default_global_allocator(ty: &str) -> bool {
+    matches!(
+        ty,
+        "alloc::alloc::Global" | "std::alloc::Global" | "core::alloc::Global"
+    )
+}
+
 fn is_type_var(ident: &str) -> bool {
     ident.len() >= 2 && ident.starts_with('v') && ident[1..].chars().all(|c| c.is_ascii_digit())
 }
 
-fn type_var_token_argc(s: &str) -> usize {
+pub(crate) fn type_var_token_argc(s: &str) -> usize {
     let mut max: Option<usize> = None;
     for_each_type_var_token(s, |idx| {
         max = Some(max.map_or(idx, |m| m.max(idx)));
@@ -3509,22 +3548,27 @@ fn for_each_type_var_token(s: &str, mut visit: impl FnMut(usize)) {
     }
 }
 
-/// Charon names traits at their defining module (`core::ops::drop::Drop`).
-/// Collapse `drop::Drop` onto the parent re-export when the module name is
-/// the trait name in lowercase.
+/// Charon names traits at their defining module (`core::ops::drop::Drop`,
+/// `core::ops::deref::DerefMut`). rustc re-exports them from `core::ops`.
+/// Collapse the private module when it is a lowercase ident under `ops`.
 fn public_trait_path(trait_ty: &str) -> String {
     let (path, args) = match trait_ty.split_once('<') {
         Some((path, rest)) => (path, Some(format!("<{rest}"))),
         None => (trait_ty, None),
     };
     let mut segs: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
-    // `core::ops::drop::Drop` → `core::ops::Drop`. Do not collapse
+    // `core::ops::drop::Drop` → `core::ops::Drop`,
+    // `core::ops::deref::DerefMut` → `core::ops::DerefMut`. Do not collapse
     // `core::borrow::Borrow` (`core::Borrow` is not a path).
     if segs.len() >= 4 {
-        let last = segs[segs.len() - 1];
         let parent = segs[segs.len() - 2];
         let grand = segs[segs.len() - 3];
-        if grand == "ops" && parent.eq_ignore_ascii_case(last) {
+        if grand == "ops"
+            && parent
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+        {
             segs.remove(segs.len() - 2);
         }
     }
@@ -3625,12 +3669,46 @@ fn rewrite_alloc_crate_head(segs: &mut Vec<String>) {
     segs[0] = "std".to_string();
 }
 
+/// Charon names `CString` at `alloc::ffi::c_str::CString`. The `c_str`
+/// module is private; rustc re-exports `CString` from `ffi`
+/// (`pub use self::c_str::CString`).
+fn collapse_private_ffi_c_str_module(segs: &mut Vec<String>) {
+    if segs.len() >= 3 {
+        let parent = segs.len() - 2;
+        if segs[parent] == "c_str" && segs[parent - 1] == "ffi" {
+            segs.remove(parent);
+        }
+    }
+}
+
+/// Charon names `HashMap` at `std::collections::hash::map::HashMap`.
+/// `std::collections::hash` is private; the public modules are `hash_map`
+/// and `hash_set` (`pub use hash_map::HashMap`).
+fn collapse_private_collections_hash_module(segs: &mut Vec<String>) {
+    if segs.len() < 4 {
+        return;
+    }
+    for i in 0..segs.len() - 3 {
+        if segs[i] == "collections"
+            && segs[i + 1] == "hash"
+            && matches!(segs[i + 2].as_str(), "map" | "set")
+        {
+            let joined = format!("hash_{}", segs[i + 2]);
+            segs[i + 1] = joined;
+            segs.remove(i + 2);
+            return;
+        }
+    }
+}
+
 fn rewrite_path_segs(segs: &[String], owner_crate: &str) -> Result<String, GenericSkip> {
     if segs.is_empty() {
         return Err(GenericSkip::Unspellable);
     }
     let mut segs = segs.to_vec();
     collapse_private_alloc_layout_module(&mut segs);
+    collapse_private_ffi_c_str_module(&mut segs);
+    collapse_private_collections_hash_module(&mut segs);
     rewrite_alloc_crate_head(&mut segs);
     if segs[0] == owner_crate {
         let mut out = String::from("crate");
@@ -4914,7 +4992,7 @@ mod tests {
     }
 
     #[test]
-    fn option_raw_ptr_arg_spells_pointee() {
+    fn option_raw_ptr_arg_is_gcref_word() {
         let plan = plan_adapter(&arg_shape_target(
             "w>w",
             option_of(raw_ptr()),
@@ -4924,43 +5002,96 @@ mod tests {
         ))
         .expect("option raw ptr arg");
         match &plan.args[0].conversion {
-            ArgConversion::RtypedInstance {
-                intern_owner,
-                shape: RtypedShape::Option { some },
-                rust_path,
-            } => {
-                assert_eq!(intern_owner, "option::Option<*mut PyObject>");
-                assert_eq!(some.as_ref(), &ResultConversion::GcRef);
-                assert_eq!(
-                    rust_path,
-                    "core::option::Option<*mut pyre_object::pyobject::PyObject>"
-                );
-                assert_eq!(
-                    spell_rtyped_copy_ty(rust_path, "pyre_object", Some(0)).unwrap(),
-                    "*mut crate::pyobject::PyObject"
-                );
-            }
+            ArgConversion::GcRef { rooted: true } => {}
             other => panic!("{other:?}"),
         }
     }
 
     #[test]
-    fn unspelled_pointee_option_arg_is_arg_adt() {
-        let inner = TyShape::RawPtr {
+    fn gcarray_raw_ptr_arg_is_gcref_word() {
+        let ty = TyShape::RawPtr {
             mutable: true,
             sized: true,
-            pointee: Box::new(TyShape::Other),
+            pointee: Box::new(TyShape::adt(
+                "pyre_object::object_array::FixedObjectArray",
+                Vec::new(),
+            )),
         };
-        assert_arg_shape(
-            arg_shape_target(
+        let plan = plan_adapter(&arg_shape_target(
+            "w>w",
+            ty.clone(),
+            SourceParamSlot::Word { class: 'r' },
+            'r',
+            'i',
+        ))
+        .expect("gcarray raw ptr arg");
+        match &plan.args[0].conversion {
+            ArgConversion::GcRef { rooted: true } => {}
+            other => panic!("{other:?}"),
+        }
+        let plan = plan_adapter(&arg_shape_target(
+            "w>w",
+            option_of(ty),
+            SourceParamSlot::Word { class: 'r' },
+            'r',
+            'i',
+        ))
+        .expect("option gcarray raw ptr arg");
+        match &plan.args[0].conversion {
+            ArgConversion::GcRef { rooted: true } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn option_of_raw_ptr_to(pointee: TyShape) -> TyShape {
+        option_of(TyShape::RawPtr {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(pointee),
+        })
+    }
+
+    #[test]
+    fn option_raw_ptr_to_named_adt_arg_is_pointer_word_in_both_banks() {
+        for (class, rooted) in [('r', true), ('i', false)] {
+            let plan = plan_adapter(&arg_shape_target_copy(
                 "w>w",
-                option_of(inner),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
+                option_of_raw_ptr_to(TyShape::adt("fixture::RawBox", Vec::new())),
+                SourceParamSlot::Word { class },
+                class,
                 'i',
-            ),
-            "arg-adt",
-        );
+            ))
+            .expect("option raw ptr to a named ADT");
+            match &plan.args[0].conversion {
+                ArgConversion::GcRef { rooted: got } => assert_eq!(*got, rooted, "{class}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The graph keeps the tag of these Options, or cannot name the
+    /// pointee, so neither bank carries the nullable payload pointer.
+    #[test]
+    fn option_raw_ptr_arg_without_thin_adt_pointee_is_skipped() {
+        for pointee in [
+            TyShape::Other,
+            TyShape::adt("core::ffi::c_void", Vec::new()),
+            u8_ty(),
+            raw_ptr(),
+        ] {
+            for class in ['r', 'i'] {
+                assert_arg_shape(
+                    arg_shape_target_copy(
+                        "w>w",
+                        option_of_raw_ptr_to(pointee.clone()),
+                        SourceParamSlot::Word { class },
+                        class,
+                        'i',
+                    ),
+                    "arg-enum-by-value",
+                );
+            }
+        }
     }
 
     #[test]
@@ -4992,6 +5123,50 @@ mod tests {
         assert_eq!(
             spell_instance_arg("alloc::alloc::Global", "pyre_object").unwrap(),
             "std::alloc::Global"
+        );
+    }
+
+    #[test]
+    fn spell_instance_arg_collapses_private_collections_hash_and_drops_global() {
+        assert_eq!(
+            spell_instance_arg(
+                "std::collections::hash::map::HashMap<u8, alloc::ffi::c_str::CString, core::hash::BuildHasherDefault<u32>, alloc::alloc::Global>",
+                "pyre_interpreter",
+            )
+            .unwrap(),
+            "std::collections::hash_map::HashMap<u8, std::ffi::CString, core::hash::BuildHasherDefault<u32>>"
+        );
+        assert_eq!(
+            spell_instance_arg(
+                "std::collections::hash::set::HashSet<usize, core::hash::BuildHasherDefault<u8>, alloc::alloc::Global>",
+                "pyre_object",
+            )
+            .unwrap(),
+            "std::collections::hash_set::HashSet<usize, core::hash::BuildHasherDefault<u8>>"
+        );
+        assert_eq!(
+            spell_instance_arg("alloc::vec::Vec<u8, alloc::alloc::Global>", "pyre_object").unwrap(),
+            "std::vec::Vec<u8>"
+        );
+        assert_eq!(
+            spell_instance_arg("Box<[usize], alloc::alloc::Global>", "pyre_object").unwrap(),
+            "Box<[usize]>"
+        );
+    }
+
+    #[test]
+    fn public_trait_path_collapses_deref_mut() {
+        assert_eq!(
+            public_trait_path("core::ops::deref::DerefMut"),
+            "core::ops::DerefMut"
+        );
+        assert_eq!(
+            public_trait_path("core::ops::drop::Drop"),
+            "core::ops::Drop"
+        );
+        assert_eq!(
+            public_trait_path("core::borrow::Borrow<str>"),
+            "core::borrow::Borrow<str>"
         );
     }
 
@@ -6451,6 +6626,36 @@ mod tests {
         )
         .expect_err("Drop::drop is E0040");
         assert_eq!(err, CallPathError::NestedFn);
+    }
+
+    #[test]
+    fn turbofish_trait_deref_mut_collapses_private_ops_module() {
+        let path = adapter_call_path(
+            "pyre_interpreter",
+            &[
+                "pyre_interpreter".into(),
+                "cpyext".into(),
+                "address_table".into(),
+            ],
+            "pyre_interpreter::cpyext::address_table::AddressTableGuard::deref_mut",
+            "cpyext::address_table::AddressTableGuard::<impl core::ops::deref::DerefMut<pyre_interpreter::cpyext::address_table::AddressTableGuard<v0>>>::deref_mut",
+            &trait_decl(
+                true,
+                true,
+                Some("pyre_interpreter::cpyext::address_table::AddressTableGuard<v0>"),
+                Some(
+                    "core::ops::deref::DerefMut<pyre_interpreter::cpyext::address_table::AddressTableGuard<v0>>",
+                ),
+                1,
+            ),
+            &["std::collections::hash::set::HashSet<usize, core::hash::BuildHasherDefault<pyre_interpreter::cpyext::address_table::AddressHasher>, alloc::alloc::Global>".into()],
+            1,
+        )
+        .expect("DerefMut UFCS");
+        assert_eq!(
+            path,
+            "<super::AddressTableGuard<std::collections::hash_set::HashSet<usize, core::hash::BuildHasherDefault<crate::cpyext::address_table::AddressHasher>>> as core::ops::DerefMut>::deref_mut"
+        );
     }
 
     #[test]

@@ -3,8 +3,11 @@
 # 9.1-12.2x on cranelift; the ceiling is about twice the slowest reading.
 # Generatorentry guards compile bridges the way `compile.py handle_fail` does.
 # pyre-check: jitstats-band=bridges_compiled=1,guard_failures=8
-# macOS dynasm, cranelift and wasm read 10 loops / 14 bridges / 73743. The
-# `run_rec` entry trace descends the call to `rec` through
+# The native backends read 10 loops / 15 bridges / 73943. The first bridge of
+# `run_gen` descends `FrameLocalsProxy.locals_plus_value` (`unroll_safe`) for
+# `frame.f_locals[name]`. Its name comparison is a guard, and `gen` looks up
+# two names in turn, so the guard fails for the second one and gets a bridge
+# of its own. The `run_rec` entry trace descends the call to `rec` through
 # `call_builtin_code_positional` instead of a residual CALL_MAY_FORCE, as the
 # oracle's `run_rec` loop records the nested `rec -> step -> rec` frames
 # (`pycode.py PyCode.funcrun`; the oracle reads 8 loops / 15 bridges).

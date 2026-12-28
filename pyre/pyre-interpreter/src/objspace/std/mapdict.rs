@@ -783,7 +783,8 @@ pub unsafe fn instance_node_deldictvalue(obj: PyObjectRef, name: &Wtf8) -> bool 
 
 /// Read the instance `__dict__` wrapper from the "dict" SPECIAL slot
 /// (mapdict.py `w_dict = self._get_mapdict_map().read(self, "dict",
-/// SPECIAL)`). Returns `None` when the wrapper has not been materialised.
+/// SPECIAL)`). Returns `None` when the wrapper has not been materialised or
+/// the slot holds null.
 ///
 /// `dont_look_inside` — same residual-call rationale as
 /// [`instance_node_getdictvalue`]: the node read path
@@ -802,7 +803,7 @@ pub unsafe fn instance_get_dict_slot(obj: PyObjectRef) -> Option<PyObjectRef> {
         ensure_mapdict_initialized(obj);
         let inst = mapdict_carrier(obj);
         let map = inst._get_mapdict_map();
-        node_read(map, &inst, Wtf8::new("dict"), SPECIAL)
+        node_read(map, &inst, Wtf8::new("dict"), SPECIAL).filter(|w_dict| !w_dict.is_null())
     })
 }
 
@@ -4266,7 +4267,9 @@ impl MapdictObject for pyre_object::W_ObjectObject {
     fn _set_mapdict_map(&mut self, map: MapRef) {
         // mapdict.py `MapdictStorageMixin._set_mapdict_map`. The host
         // write barrier records the container; it does not collect.
-        instance_write_barrier(self as *const Self as PyObjectRef);
+        pyre_object::gc_hook::gc_store_write_barrier(
+            self as *const Self as pyre_object::gc_hook::GCREF,
+        );
         self.map = map;
     }
     fn _mapdict_read_storage(&self, storageindex: usize) -> PyObjectRef {
@@ -4537,7 +4540,6 @@ impl MapdictObject for MapdictCarrier {
     }
 
     fn _set_mapdict_map(&mut self, map: MapRef) {
-        instance_write_barrier(self.obj);
         unsafe {
             pyre_object::mapdict::mapdict_typed_store_map(self.obj, map);
         }
@@ -7648,7 +7650,6 @@ pub fn _obj_getdict(self_ref: PyObjectRef) -> PyObjectRef {
     let _ = pyre_object::gc_roots::pin_root(self_ref);
     if let Some(w_dict) =
         unsafe { instance_get_dict_slot(pyre_object::gc_roots::shadow_stack_get(self_slot)) }
-        && !w_dict.is_null()
     {
         return w_dict;
     }
@@ -9129,7 +9130,7 @@ mod tests {
             // The state a write that never landed leaves behind: the map still
             // claims the SPECIAL attribute, its storage slot holds NULL.
             assert!(instance_set_dict_slot(obj_ref, pyre_object::PY_NULL));
-            assert_eq!(instance_get_dict_slot(obj_ref), Some(pyre_object::PY_NULL));
+            assert_eq!(instance_get_dict_slot(obj_ref), None);
 
             let w2 = _obj_getdict(obj_ref);
             assert!(!w2.is_null(), "a null SPECIAL slot must rebuild the view");

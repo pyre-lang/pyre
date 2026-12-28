@@ -5338,7 +5338,7 @@ pub(crate) mod __majit_fnaddr {
 
 #[cfg(all(majit_fnaddr_fragments, target_arch = "wasm32"))]
 pub(crate) mod __majit_fnaddr {
-    pub(crate) fn collected_rows() -> Vec<(&'static str, i64)> {
+    pub(crate) fn collected_rows() -> Vec<(&'static str, i64, i64)> {
         Vec::new()
     }
 }

@@ -305,6 +305,9 @@ jobs:
           test -n "$value" || { echo "no source[$crate]= for $crate" >&2; exit 1; }
           echo "${crate//-/_}=${value}" >> "$GITHUB_OUTPUT"
         done
+        translator="$(scripts/extract-llbc.py --translator-fingerprint)"
+        test -n "$translator" || { echo "no translator fingerprint" >&2; exit 1; }
+        echo "translator=${translator}" >> "$GITHUB_OUTPUT"
     # Per-crate caches (per-OS/arch because cfg(target_os)/cfg(target_arch)
     # bodies differ). Splitting the former single target/llbc entry lets the
     # unchanged crates restore while only the changed crate re-extracts; the
@@ -416,13 +419,14 @@ jobs:
           llbc5-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (fnaddr-publication)
       # Sixth derived object: the combined publication directory, keyed by the
-      # five crate wide fingerprints so an exact five-crate hit can restore it
-      # before extract-llbc.py decides the combined key is up to date.
+      # five crate wide fingerprints plus the translator fingerprint matching
+      # `publication_key`, so translator-only changes on `main` miss and save a
+      # fresh publication entry instead of getting a false hit.
       id: llbc-cache-fnaddr-pub
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: target/llbc/fnaddr-publication
-        key: llbc5-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        key: llbc5-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}-${{ steps.llbc-fingerprint.outputs.translator }}
         restore-keys: |
           llbc5-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
@@ -447,6 +451,11 @@ jobs:
             echo "${crate//-/_}_rewrote=1" >> "$GITHUB_OUTPUT"
           fi
         done
+        shopt -s nullglob
+        prepass_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
+        if [ "${#prepass_entries[@]}" -gt 0 ]; then
+          echo "has_prepass_cache=1" >> "$GITHUB_OUTPUT"
+        fi
     # The five saves below run on main only, like rust-cache and the Charon
     # target. A PR's entries are readable by that PR alone, and on 2026-10-17
     # they held 2.2 GB of the 10 GB budget the dependency caches need. On a PR, a crate its commits changed is re-extracted on every
@@ -506,7 +515,7 @@ jobs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: target/llbc/fnaddr-publication
-        key: llbc5-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        key: llbc5-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}-${{ steps.llbc-fingerprint.outputs.translator }}
     - name: Drop superseded LLBC cache entries
       # Every push that rewrites a crate saves a new entry under a new
       # fingerprint and nothing reclaims the one before it. That entry can no
@@ -595,6 +604,22 @@ jobs:
         path: target/llbc
         retention-days: 1
         if-no-files-found: error
+    - name: Upload bootstrap JIT cache
+      # When `extract-llbc.py` generated a fresh `fnaddr-publication`, it ran
+      # the full `pyre-jit-trace` prepass and stored its verified cache entry
+      # under `target/pyre-jit-trace-cache`. Hand that entry to downstream
+      # `cargo-test-linux` and `pyre-check-{macos,windows}` via a run-scoped
+      # artifact (distinct name so it never collides with their later
+      # `jit-trace-cache-*` uploads) so they restore directly in
+      # `cache-restore` mode instead of repeating the ~15-20 min prepass.
+      if: steps.llbc-extract.outputs.has_prepass_cache == '1'
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: jit-trace-cache-prepare-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
+        retention-days: 1
+        if-no-files-found: warn
 
   prepare-charon-llbc-macos:
     name: prepare Charon/LLBC (macos-latest)
@@ -775,6 +800,17 @@ jobs:
       with:
         path: target/pyre-jit-trace-cache
         key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-dynasm-${{ steps.jit-trace-cache-key.outputs.key }}
+    - name: Download bootstrap JIT cache (Linux)
+      # Optional handoff from `prepare-charon-llbc-linux` when it ran
+      # `MAJIT_FNADDR_BOOTSTRAP` after an LLBC or translator edit. Phase 1
+      # below validates the authoritative Rust `codegen_cache_key` in
+      # `cache-restore` mode and falls back to `prepass-module` on any miss.
+      if: runner.os == 'Linux' && steps.jit-trace-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: jit-trace-cache-prepare-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
     - name: Download generated JIT cache (non-Linux)
       # Optional acceleration from `pyre-check-macos` / `pyre-check-windows`:
       # `pyre-jit-trace`'s build script validates the full content key and
@@ -855,7 +891,9 @@ jobs:
           # `pyre-module` entry for this host/target, so Phase 2 always builds
           # the full workspace once in `cache-restore` mode.
           cache_ready=0
-          if [ "${{ steps.jit-trace-cache.outputs.cache-hit }}" = "true" ]; then
+          shopt -s nullglob
+          linux_cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
+          if [ "${#linux_cache_entries[@]}" -gt 0 ]; then
             log="$(mktemp)"
             if cargo check -p pyre-jit-trace --lib --no-default-features \
               --features "dynasm,cpyext,pyre-module,cache-restore" 2>&1 | tee "$log"; then
@@ -1607,6 +1645,21 @@ jobs:
       with:
         path: target/pyre-jit-trace-cache
         key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.jit-trace-cache-key.outputs.backend }}-${{ steps.jit-trace-cache-key.outputs.key }}
+    - name: Download bootstrap JIT cache (non-Linux)
+      # Optional handoff from `prepare-charon-llbc-{macos,windows}` when it
+      # ran `MAJIT_FNADDR_BOOTSTRAP`. `PYRE_PREPASS_CACHE_ONLY=auto` restores
+      # in `cache-restore` mode and falls back to `prepass-module` on any
+      # mismatch, while `Save prepass cache` still populates actions/cache on
+      # `main`. Linux dynasm keeps `MAJIT_DECLINE_LOG=1` for its live
+      # skip-subject census, and Linux cranelift is a non-`pyre-module` core
+      # build with a distinct cache key.
+      id: jit-trace-cache-prepare
+      if: runner.os != 'Linux' && steps.jit-trace-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: jit-trace-cache-prepare-${{ runner.os }}-${{ runner.arch }}
+        path: target/pyre-jit-trace-cache
     - name: Build pyre backends
       id: build-pyre
       # Split from the run below only so that the two are timed apart. One
@@ -1660,7 +1713,7 @@ jobs:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
         MAJIT_DECLINE_LOG: ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && '1' || '' }}
-        PYRE_PREPASS_CACHE_ONLY: ${{ (runner.os != 'Linux' || matrix.backend != 'dynasm') && steps.jit-trace-cache.outputs.cache-hit == 'true' && 'auto' || '' }}
+        PYRE_PREPASS_CACHE_ONLY: ${{ ((runner.os != 'Linux' || matrix.backend != 'dynasm') && steps.jit-trace-cache.outputs.cache-hit == 'true' || (runner.os != 'Linux' && steps.jit-trace-cache-prepare.outcome == 'success')) && 'auto' || '' }}
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} ${{ runner.os == 'macOS' && '--cranelift-with-modules' || '' }} --build=only
     - name: Upload generated JIT cache (non-Linux)
       # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to

@@ -3181,6 +3181,7 @@ pub type RecordDiscardedLevelTraceback = extern "C" fn(i64, i64, i64);
 /// table.  The returned string is static because diagnostics may be emitted
 /// from any tracing thread after the hook is installed.
 pub type SymbolicFnaddrPathResolver = fn(i64) -> Option<&'static str>;
+
 /// Host AssertionError typeptr as `ptr2int(llexception.typeptr)`.
 ///
 /// `pyjitpl.py _create_segmented_trace_and_blackhole` records
@@ -3292,6 +3293,22 @@ pub(crate) fn criticalcode_stop_hook() -> Option<fn()> {
     let p = CRITICALCODE_STOP.load(Ordering::Relaxed);
     // SAFETY: only `publish_host_hooks` stores here, always a static `fn()` or null.
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
+}
+
+/// `HOST_HOOKS` is one process-global slot. Run `f` with `hooks` installed and
+/// put the previous table back, one test at a time.
+#[cfg(test)]
+pub(crate) fn with_host_hooks<T>(hooks: HostHooks, f: impl FnOnce() -> T) -> T {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _guard = LOCK.lock();
+    let saved = host_hooks();
+    publish_host_hooks(hooks);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    publish_host_hooks(saved);
+    match result {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
@@ -26215,7 +26232,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(majit_ir::descr::make_size_descr(16)),
+                descr: majit_ir::descr::make_size_descr(16),
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![],
@@ -26300,7 +26317,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(majit_ir::descr::make_size_descr(16)),
+                descr: majit_ir::descr::make_size_descr(16),
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![],
@@ -26378,7 +26395,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(size_descr),
+                descr: size_descr,
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![majit_ir::FieldDescrInfo {
@@ -26556,7 +26573,7 @@ mod portal_resume_rebuild_tests {
             majit_ir::NumberingRef::from_bytes(&[]),
             vec![],
             vec![std::sync::Arc::new(majit_ir::RdVirtualInfo::VirtualInfo {
-                descr: Some(majit_ir::descr::make_size_descr(16)),
+                descr: majit_ir::descr::make_size_descr(16),
                 type_id: 0,
                 known_class: None,
                 fielddescrs: vec![],

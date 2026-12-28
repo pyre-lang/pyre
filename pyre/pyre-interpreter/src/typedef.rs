@@ -2307,11 +2307,8 @@ fn patch_typeobject_descriptor_names(reg: &HashMap<usize, usize>) {
 
 /// `space.w_type`, the wrapped `type` typeobject.
 ///
-/// The attribute is set once at startup, so a trace reads it as the constant
-/// a prebuilt `space.w_type` is. The address exists only at run time: the
-/// elidable call supplies it, and folds because it takes no argument
-/// (`jit_trace_fnaddrs` registers its fnaddr).
-#[majit_macros::elidable_cannot_raise]
+/// The space is prebuilt and the attribute is immutable once set, so a trace
+/// reads the typeobject as a constant.
 pub fn w_type() -> PyObjectRef {
     crate::baseobjspace::object_space().w_type()
 }
@@ -2327,10 +2324,8 @@ pub fn gettypeobject(tp: &PyType) -> PyObjectRef {
     }
 }
 
-/// `space.w_object`, the wrapped `object` typeobject.
-///
-/// Elidable for the same reason as [`w_type`].
-#[majit_macros::elidable_cannot_raise]
+/// `space.w_object`, the wrapped `object` typeobject. A constant to a trace,
+/// as [`w_type`] is.
 pub fn w_object() -> PyObjectRef {
     crate::baseobjspace::object_space().w_object()
 }
@@ -4202,7 +4197,7 @@ fn float_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     float_descr_new_from(cls, &args[1..], false)
 }
 
-fn float_descr_new_args(
+pub fn float_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -4243,7 +4238,7 @@ fn complex_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     complex_descr_new_from(cls, &args[1..], None)
 }
 
-fn complex_descr_new_args(
+pub fn complex_descr_new_args(
     mut w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -5150,7 +5145,7 @@ fn ellipsis_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     ellipsis_descr_new_from(args, false)
 }
 
-fn ellipsis_descr_new_args(
+pub fn ellipsis_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -5260,7 +5255,7 @@ fn notimplemented_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     notimplemented_descr_new_from(args, false)
 }
 
-fn notimplemented_descr_new_args(
+pub fn notimplemented_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -5398,7 +5393,7 @@ fn none_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     none_descr_new_from(args, false)
 }
 
-fn none_descr_new_args(
+pub fn none_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -5684,7 +5679,7 @@ pub fn __majit_wrap_dict_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, 
     Ok(instance)
 }
 
-fn dict_descr_new_args(
+pub fn dict_descr_new_args(
     w_type: PyObjectRef,
     _args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -5705,14 +5700,13 @@ fn frozendict_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     frozendict_new_from(cls, args.get(1..).unwrap_or(&[]), None)
 }
 
-fn frozendict_descr_new_args(
+pub fn frozendict_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+    let (type_slot, args) = crate::root_arguments!(w_type, args);
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
     frozendict_new_from(
         pyre_object::gc_roots::shadow_stack_get(type_slot),
         &pos,
@@ -6044,7 +6038,7 @@ fn list_descr_new_surplus(_args: &[PyObjectRef], n: i64) -> (usize, bool) {
     (extra, false)
 }
 
-fn list_descr_new_args(
+pub fn list_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -6151,7 +6145,7 @@ fn list_init_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     list_init_from(args, false)
 }
 
-fn list_descr_init_args(
+pub fn list_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -6257,7 +6251,7 @@ fn tuple_new_slow(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     )
 }
 
-fn tuple_descr_new_args(
+pub fn tuple_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -6406,7 +6400,7 @@ fn filter_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     )
 }
 
-fn filter_descr_new_args(
+pub fn filter_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -7318,7 +7312,7 @@ crate::builtin_wrapper_descriptor!(
     __majit_wrap_set_descr_new
 );
 
-fn set_descr_new_args(
+pub fn set_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -7393,7 +7387,7 @@ fn frozenset_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
     )
 }
 
-fn frozenset_descr_new_args(
+pub fn frozenset_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -7722,7 +7716,7 @@ crate::builtin_wrapper_descriptor!(
     __majit_wrap_set_descr_init
 );
 
-fn set_descr_init_args(
+pub fn set_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -7845,13 +7839,12 @@ fn set_descr_init_bind(
     let names_base = pyre_object::gc_roots::publish_roots(names_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_w);
     let pos_base = pyre_object::gc_roots::publish_roots(args.args_slice());
-    pyre_object::gc_roots::normalize_roots(
-        set_obj_slot,
-        1 + names_w.len() + values_w.len() + args.args_slice().len(),
-    );
+    // The lists themselves are not published, so their lengths are read
+    // before the first safepoint.
     let n_names = names_w.len();
     let n_values = values_w.len();
     let n_pos = args.args_slice().len();
+    pyre_object::gc_roots::normalize_roots(set_obj_slot, 1 + n_names + n_values + n_pos);
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
     let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
@@ -13649,7 +13642,7 @@ fn slice_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     slice_descr_new_from(cls, args.get(1..).unwrap_or(&[]), false)
 }
 
-fn slice_descr_new_args(
+pub fn slice_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -15754,7 +15747,10 @@ fn type_descr_init(args: &[PyObjectRef]) -> crate::PyResult {
     Ok(pyre_object::w_none())
 }
 
-fn type_descr_init_args(_self: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn type_descr_init_args(
+    _self: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> crate::PyResult {
     let behind_receiver = args.args_slice().len();
     if behind_receiver != 1 && behind_receiver != 3 {
         return Err(crate::PyError::type_error(
@@ -15770,7 +15766,7 @@ fn type_descr_prepare(_args: &[PyObjectRef]) -> crate::PyResult {
 }
 
 /// Keywords stay on `Arguments`; every argument is swallowed.
-fn type_descr_prepare_args(
+pub fn type_descr_prepare_args(
     _w_cls: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -17878,7 +17874,7 @@ fn function_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::call::call_function_impl_result(function, args.get(1..).unwrap_or(&[]))
 }
 
-fn function_descr_call_args(
+pub fn function_descr_call_args(
     function: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -17898,7 +17894,7 @@ fn builtin_function_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     }
 }
 
-fn builtin_function_descr_call_args(
+pub fn builtin_function_descr_call_args(
     function: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -17921,7 +17917,7 @@ fn slot_wrapper_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::call::call_function_impl_result(descr, args.get(1..).unwrap_or(&[]))
 }
 
-fn slot_wrapper_descr_call_args(
+pub fn slot_wrapper_descr_call_args(
     descr: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -17940,7 +17936,7 @@ fn method_wrapper_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::function::descr_method_call(args)
 }
 
-fn method_wrapper_descr_call_args(
+pub fn method_wrapper_descr_call_args(
     obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -17959,7 +17955,7 @@ fn method_descriptor_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::call::call_function_impl_result(descr, args.get(1..).unwrap_or(&[]))
 }
 
-fn method_descriptor_descr_call_args(
+pub fn method_descriptor_descr_call_args(
     descr: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -17988,7 +17984,7 @@ fn classmethod_descriptor_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::call::call_function_impl_result(function, args.get(1..).unwrap_or(&[]))
 }
 
-fn classmethod_descriptor_descr_call_args(
+pub fn classmethod_descriptor_descr_call_args(
     descr: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -21918,7 +21914,7 @@ fn descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::call::call_function_impl_result(function, args.get(1..).unwrap_or(&[]))
 }
 
-fn descr_call_args(sm: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
+pub fn descr_call_args(sm: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
     let sm = staticmethod_require(sm, "__call__")?;
     let function = unsafe { pyre_object::function::w_staticmethod_get_func(sm) };
     crate::call::call_args(function, args)
@@ -22304,7 +22300,7 @@ fn instancemethod_descr_call(args: &[PyObjectRef]) -> crate::PyResult {
     crate::call::call_function_impl_result(function, args.get(1..).unwrap_or(&[]))
 }
 
-fn instancemethod_descr_call_args(
+pub fn instancemethod_descr_call_args(
     im: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -22959,7 +22955,7 @@ fn property_descr_new(args: &[PyObjectRef]) -> crate::PyResult {
 
 /// `generic_new_descr` ignores constructor extras; they belong to `__init__`.
 /// Keywords stay on `Arguments`. Wrap is the subtype only.
-fn property_descr_new_args(
+pub fn property_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -26343,7 +26339,7 @@ fn object_descr_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     object_descr_init_from(args, false)
 }
 
-fn object_descr_init_args(
+pub fn object_descr_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -26414,7 +26410,7 @@ fn object_descr_init_subclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate
 
 /// Keyword path: `_PyArg_NoKeywords` names the bound class, so
 /// `type("C", (), {}, **kw)` reports `C.__init_subclass__()`.
-fn object_descr_init_subclass_args(
+pub fn object_descr_init_subclass_args(
     w_cls: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -27008,7 +27004,7 @@ fn bytearray_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
     bytearray_descr_new_from(args.first().copied().unwrap_or(pyre_object::PY_NULL))
 }
 
-fn bytearray_descr_new_args(
+pub fn bytearray_descr_new_args(
     w_type: PyObjectRef,
     _args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -30257,8 +30253,11 @@ pub fn unicode_decode_error(
             fields.get(3),
             fields.get(4),
         ]);
-        fields.push(args_list);
-        pyre_object::interp_exceptions::w_exception_set_args(fields.get(5), fields.get(6));
+        fields.push(args_list as PyObjectRef);
+        pyre_object::interp_exceptions::w_exception_set_args(
+            fields.get(5),
+            fields.get(6) as *mut pyre_object::FixedObjectArray,
+        );
         crate::PyError::from_exc_object(fields.get(5))
     }
 }
@@ -30330,8 +30329,11 @@ pub fn unicode_encode_error(
             fields.get(3),
             fields.get(4),
         ]);
-        fields.push(args_list);
-        pyre_object::interp_exceptions::w_exception_set_args(fields.get(5), fields.get(6));
+        fields.push(args_list as PyObjectRef);
+        pyre_object::interp_exceptions::w_exception_set_args(
+            fields.get(5),
+            fields.get(6) as *mut pyre_object::FixedObjectArray,
+        );
         crate::PyError::from_exc_object(fields.get(5))
     }
 }
@@ -32596,10 +32598,10 @@ fn init_bytearray_type(ns: PyObjectRef) {
 /// caller to re-raise. Upstream hands the strategy and storage to the new
 /// frozenset rather than copying; the elements hashed when they entered the
 /// set, so sharing them cannot raise.
-fn convert_set_to_frozenset(w_obj: PyObjectRef) -> Option<PyObjectRef> {
+fn convert_set_to_frozenset(w_obj: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
     unsafe {
         if !pyre_object::is_set(w_obj) {
-            return None;
+            return Ok(None);
         }
         let _roots = pyre_object::gc_roots::push_roots();
         let src_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -32611,9 +32613,9 @@ fn convert_set_to_frozenset(w_obj: PyObjectRef) -> Option<PyObjectRef> {
             pyre_object::gc_roots::shadow_stack_get(src_slot),
         );
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
-            return Some(pyre_object::PY_NULL);
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
-        Some(w_frozenset)
+        Ok(Some(w_frozenset))
     }
 }
 
@@ -32653,12 +32655,7 @@ pub(crate) fn set_descr_contains(
             }
             let e_slot = e.pin(&_roots);
             let converted =
-                convert_set_to_frozenset(pyre_object::gc_roots::shadow_stack_get(other_slot));
-            if pyre_object::gc_hook::gc_alloc_failed_pending()
-                && converted.is_some_and(|p| p.is_null())
-            {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
+                convert_set_to_frozenset(pyre_object::gc_roots::shadow_stack_get(other_slot))?;
             let Some(w_f) = converted else {
                 e.reload(&_roots, e_slot);
                 return Err(e);
@@ -32706,12 +32703,7 @@ fn set_discard_from_set(w_set: PyObjectRef, w_item: PyObjectRef) -> Result<bool,
             }
             let e_slot = e.pin(&_roots);
             let converted =
-                convert_set_to_frozenset(pyre_object::gc_roots::shadow_stack_get(item_slot));
-            if pyre_object::gc_hook::gc_alloc_failed_pending()
-                && converted.is_some_and(|p| p.is_null())
-            {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
+                convert_set_to_frozenset(pyre_object::gc_roots::shadow_stack_get(item_slot))?;
             let Some(w_f) = converted else {
                 e.reload(&_roots, e_slot);
                 return Err(e);
@@ -33972,111 +33964,24 @@ fn set_method_eq(
 
 /// Whether the two sets share no element. Both must be sets.
 ///
-/// `setobject.py _isdisjoint_unwrapped` walks one storage as
-/// `(key, keyhash)` pairs and probes the other with `contains_with_hash`;
-/// `:1214-1215 isdisjoint` walks the shorter side.
+/// `setobject.py W_BaseSetObject.isdisjoint` dispatches on the set strategy.
 fn set_is_disjoint_from(
     w_set: pyre_object::PyObjectRef,
     w_other: pyre_object::PyObjectRef,
 ) -> Result<bool, crate::PyError> {
-    unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let set_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_set);
-        let other_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_other);
-        let (walk_slot, probe_slot) =
-            if pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(set_slot))
-                > pyre_object::w_set_len(pyre_object::gc_roots::shadow_stack_get(other_slot))
-            {
-                (other_slot, set_slot)
-            } else {
-                (set_slot, other_slot)
-            };
-        let mut i = 0;
-        while let Some(slot) =
-            pyre_object::w_set_next_slot(pyre_object::gc_roots::shadow_stack_get(walk_slot), i)
-        {
-            let walk = pyre_object::gc_roots::shadow_stack_get(walk_slot);
-            let key_obj = pyre_object::w_set_key_at(walk, slot);
-            if key_obj.is_null() {
-                break;
-            }
-            let _key_roots = pyre_object::gc_roots::push_roots();
-            let key_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(key_obj);
-            let walk = pyre_object::gc_roots::shadow_stack_get(walk_slot);
-            let hash = pyre_object::w_set_iterkey_hash_at(walk, slot);
-            let key = pyre_object::dictmultiobject::ObjectKey(
-                pyre_object::gc_roots::shadow_stack_get(key_slot),
-            );
-            if pyre_object::w_set_contains_key_checked(
-                pyre_object::gc_roots::shadow_stack_get(probe_slot),
-                key,
-                hash,
-            )
-            .map_err(|_| crate::baseobjspace::take_pending_hash_error())?
-            {
-                return Ok(false);
-            }
-            i = slot + 1;
-        }
-        Ok(true)
-    }
+    unsafe { pyre_object::w_set_isdisjoint(w_set, w_other) }
+        .map_err(|_| crate::baseobjspace::take_pending_hash_error())
 }
 
 /// Whether every element of `w_set` is in `w_other`. Both must be sets.
 ///
-/// `setobject.py _issubset_unwrapped` walks self's storage as
-/// `(key, keyhash)` pairs and probes with `contains_with_hash`, so a comparison
-/// re-hashes nothing.
+/// `setobject.py W_BaseSetObject.issubset` dispatches on the set strategy.
 pub(crate) fn set_is_subset_of(
     w_set: pyre_object::PyObjectRef,
     w_other: pyre_object::PyObjectRef,
 ) -> Result<bool, crate::PyError> {
-    // The probe compares with the digest each element was stored under, so the
-    // walk hashes nothing — but a bucket match still runs the elements'
-    // `__eq__`, which is a collection point.  Both operands are pinned here
-    // because a caller cannot be relied on to hold them: `COMPARE_OP` pops
-    // them, and `set_operand_as_set` hands over a set it has just minted.  The
-    // bodies relocate, so each step reloads them; `key` is re-read from the
-    // table after the probe.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let set_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_set);
-    let other_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_other);
-    unsafe {
-        let mut i = 0;
-        while let Some(slot) =
-            pyre_object::w_set_next_slot(pyre_object::gc_roots::shadow_stack_get(set_slot), i)
-        {
-            let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
-            let key_obj = pyre_object::w_set_key_at(w_set, slot);
-            if key_obj.is_null() {
-                break;
-            }
-            let _key_roots = pyre_object::gc_roots::push_roots();
-            let key_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(key_obj);
-            let w_set = pyre_object::gc_roots::shadow_stack_get(set_slot);
-            let hash = pyre_object::w_set_iterkey_hash_at(w_set, slot);
-            let key = pyre_object::dictmultiobject::ObjectKey(
-                pyre_object::gc_roots::shadow_stack_get(key_slot),
-            );
-            if !pyre_object::w_set_contains_key_checked(
-                pyre_object::gc_roots::shadow_stack_get(other_slot),
-                key,
-                hash,
-            )
-            .map_err(|_| crate::baseobjspace::take_pending_hash_error())?
-            {
-                return Ok(false);
-            }
-            i = slot + 1;
-        }
-        Ok(true)
-    }
+    unsafe { pyre_object::w_set_issubset(w_set, w_other) }
+        .map_err(|_| crate::baseobjspace::take_pending_hash_error())
 }
 
 /// Remove each element `w_iterable` gives from `w_set`.
@@ -36905,13 +36810,12 @@ fn itertools_constructor_scope_from_args_kwonly(
     let names_base = pyre_object::gc_roots::publish_roots(names_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_w);
     let pos_base = pyre_object::gc_roots::publish_roots(args.args_slice());
-    pyre_object::gc_roots::normalize_roots(
-        cls_slot,
-        1 + n_defaults + names_w.len() + values_w.len() + args.args_slice().len(),
-    );
+    // The lists themselves are not published, so their lengths are read
+    // before the first safepoint.
     let n_names = names_w.len();
     let n_values = values_w.len();
     let n_pos = args.args_slice().len();
+    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_defaults + n_names + n_values + n_pos);
     let kw_defs_slot = if kwonlyargcount == 0 {
         None
     } else {
@@ -37091,21 +36995,26 @@ fn count_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     count_descr_new_from(cls, scope)
 }
 
-fn count_descr_new_args(
+pub fn count_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let w_zero = w_int_new(0);
-    let w_zero = pyre_object::gc_roots::pin_root(w_zero);
-    let w_one = w_int_new(1);
-    let w_one = pyre_object::gc_roots::pin_root(w_one);
+    let (type_slot, mut args) = crate::root_arguments!(w_type, args);
+    let zero_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_int_new(0));
+    let one_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_int_new(1));
+    crate::reload_arguments!(args, type_slot);
     let (cls, scope) = itertools_constructor_scope_from_args(
-        w_type,
-        args,
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+        &args,
         "count",
         vec!["start", "step"],
-        &[w_zero, w_one],
+        &[
+            pyre_object::gc_roots::shadow_stack_get(zero_slot),
+            pyre_object::gc_roots::shadow_stack_get(one_slot),
+        ],
     )?;
     count_descr_new_from(cls, scope)
 }
@@ -37290,7 +37199,7 @@ fn repeat_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     repeat_descr_new_from(cls, scope)
 }
 
-fn repeat_descr_new_args(
+pub fn repeat_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -37542,7 +37451,7 @@ fn takewhile_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
     takewhile_descr_new_from(cls, predicate, iterable, exact)
 }
 
-fn takewhile_descr_new_args(
+pub fn takewhile_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -37579,7 +37488,7 @@ fn dropwhile_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
     dropwhile_descr_new_from(cls, predicate, iterable, exact)
 }
 
-fn dropwhile_descr_new_args(
+pub fn dropwhile_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -37616,7 +37525,7 @@ fn filterfalse_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     filterfalse_descr_new_from(cls, predicate, iterable, exact)
 }
 
-fn filterfalse_descr_new_args(
+pub fn filterfalse_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -37661,7 +37570,7 @@ fn compress_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     compress_descr_new_from(cls, scope_w, exact)
 }
 
-fn compress_descr_new_args(
+pub fn compress_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -37745,7 +37654,7 @@ fn starmap_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     starmap_descr_new_from(cls, w_fun, w_iterable, exact)
 }
 
-fn starmap_descr_new_args(
+pub fn starmap_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -38150,7 +38059,7 @@ fn islice_descr_new_from(
     ))
 }
 
-fn islice_descr_new_args(
+pub fn islice_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -38473,7 +38382,7 @@ fn combinations_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     combinations_descr_new_from(cls, scope, exact)
 }
 
-fn combinations_descr_new_args(
+pub fn combinations_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -38604,7 +38513,7 @@ fn combinations_with_replacement_descr_new(
     combinations_with_replacement_descr_new_from(cls, scope, exact)
 }
 
-fn combinations_with_replacement_descr_new_args(
+pub fn combinations_with_replacement_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -38733,7 +38642,7 @@ fn permutations_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     permutations_descr_new_from(cls, scope, exact)
 }
 
-fn permutations_descr_new_args(
+pub fn permutations_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -38874,7 +38783,7 @@ fn groupby_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     groupby_descr_new_from(cls, scope, exact)
 }
 
-fn groupby_descr_new_args(
+pub fn groupby_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -39571,7 +39480,7 @@ fn pairwise_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     )
 }
 
-fn pairwise_descr_new_args(
+pub fn pairwise_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -39597,7 +39506,7 @@ fn cycle_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     )
 }
 
-fn cycle_descr_new_args(
+pub fn cycle_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -39700,7 +39609,7 @@ fn chain_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     )
 }
 
-fn chain_descr_new_args(
+pub fn chain_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {

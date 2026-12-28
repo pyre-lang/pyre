@@ -236,6 +236,167 @@ pub fn int_register_constant_sources(
     sources
 }
 
+/// Whether each working `i` register is the destination of any instruction
+/// in `starts`.
+///
+/// `flatten.py` `insert_renamings` writes a register with `int_copy` /
+/// `int_pop`; a call or `getfield_*` with argcodes `>i` writes one too
+/// (`assembler.py` result dest, `blackhole.py` `registers_i[ord(code[position])]
+/// = result`). A register that is never a dest is parameter-fed
+/// (`pyjitpl.py` `setup_call` / `fill_registers`) and has no body write.
+/// Only instruction starts are decoded, so an operand byte is never read as
+/// an opcode. A getfield-fed register is written here even when
+/// [`int_register_constant_sources`] is empty for it.
+pub fn int_register_is_written(
+    code: &[u8],
+    starts: impl IntoIterator<Item = usize>,
+    reg_count: usize,
+) -> Vec<bool> {
+    let mut written = vec![false; reg_count];
+    for pc in starts {
+        if let Some(dst) = int_opcode_result_reg(code, pc)
+            && dst < reg_count
+        {
+            written[dst] = true;
+        }
+    }
+    written
+}
+
+/// Working-register / const-pool indices passed as int *arguments* of a
+/// `residual_call_*` or `inline_call_*` at `pc`.
+///
+/// The residual funcptr is the leading `i` (`residual_call_* / iRd` family)
+/// and is not an argument. `I` lists and any later `i` are. `inline_call_*`
+/// has no funcptr `i`; its `I` list is the int arguments
+/// (`blackhole.py` `bhimpl_inline_call_*` / `bhimpl_residual_call_*`).
+/// `None` when `pc` is not one of those calls or the instruction cannot be
+/// decoded.
+pub fn call_int_argument_regs(code: &[u8], pc: usize) -> Option<Vec<usize>> {
+    let opcode = *code.get(pc)?;
+    let key = crate::insns::insn_key_for_byte(opcode)?;
+    let (opname, argcodes) = key.split_once('/')?;
+    let is_residual = opname.starts_with("residual_call");
+    let is_inline = opname.starts_with("inline_call");
+    if !is_residual && !is_inline {
+        return None;
+    }
+    if argcodes.contains('P') {
+        return nested_inline_int_arg_regs(code, pc);
+    }
+    let mut args = Vec::new();
+    let mut cursor = pc + 1;
+    let mut chars = argcodes.chars();
+    let mut skipped_funcptr = false;
+    while let Some(c) = chars.next() {
+        match c {
+            'i' => {
+                let reg = *code.get(cursor)? as usize;
+                cursor += 1;
+                if is_residual && !skipped_funcptr {
+                    skipped_funcptr = true;
+                } else {
+                    args.push(reg);
+                }
+            }
+            'c' | 'r' | 'f' => {
+                let _ = *code.get(cursor)?;
+                cursor += 1;
+            }
+            'L' => {
+                let _ = *code.get(cursor + crate::jitcode::LABEL_OPERAND_SIZE - 1)?;
+                cursor += crate::jitcode::LABEL_OPERAND_SIZE;
+            }
+            'd' | 'j' => {
+                let _ = *code.get(cursor + 1)?;
+                cursor += 2;
+            }
+            'I' => {
+                let len = *code.get(cursor)? as usize;
+                cursor += 1;
+                for _ in 0..len {
+                    args.push(*code.get(cursor)? as usize);
+                    cursor += 1;
+                }
+            }
+            'R' | 'F' => {
+                let len = *code.get(cursor)? as usize;
+                cursor += 1 + len;
+            }
+            '>' => {
+                let rt = chars.next()?;
+                if !matches!(rt, 'i' | 'r' | 'f') {
+                    return None;
+                }
+                let _ = *code.get(cursor)?;
+                cursor += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(args)
+}
+
+fn int_opcode_result_reg(code: &[u8], pc: usize) -> Option<usize> {
+    let opcode = *code.get(pc)?;
+    let key = crate::insns::insn_key_for_byte(opcode)?;
+    let argcodes = key.split_once('/')?.1;
+    let mut cursor = pc + 1;
+    let mut chars = argcodes.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            'i' | 'c' | 'r' | 'f' => {
+                let _ = *code.get(cursor)?;
+                cursor += 1;
+            }
+            'L' => {
+                let _ = *code.get(cursor + crate::jitcode::LABEL_OPERAND_SIZE - 1)?;
+                cursor += crate::jitcode::LABEL_OPERAND_SIZE;
+            }
+            'd' | 'j' => {
+                let _ = *code.get(cursor + 1)?;
+                cursor += 2;
+            }
+            'I' | 'R' | 'F' => {
+                let len = *code.get(cursor)? as usize;
+                cursor += 1 + len;
+            }
+            '>' => {
+                let rt = chars.next()?;
+                if !matches!(rt, 'i' | 'r' | 'f') {
+                    return None;
+                }
+                let dest = *code.get(cursor)? as usize;
+                cursor += 1;
+                if rt == 'i' {
+                    return Some(dest);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// `inline_call_nested_ext/P`: `sub_idx` u16, `num_args` u16, then
+/// `num_args` × `(kind, caller_src, callee_dst)`. Kind `0` is the int bank
+/// (`JitArgKind::Int`).
+fn nested_inline_int_arg_regs(code: &[u8], pc: usize) -> Option<Vec<usize>> {
+    let num_args = u16::from_le_bytes([*code.get(pc + 3)?, *code.get(pc + 4)?]) as usize;
+    let mut cursor = pc + 5;
+    let mut args = Vec::new();
+    for _ in 0..num_args {
+        let kind = *code.get(cursor)?;
+        let src = *code.get(cursor + 1)? as usize;
+        let _ = *code.get(cursor + 2)?;
+        if kind == 0 {
+            args.push(src);
+        }
+        cursor += 3;
+    }
+    Some(args)
+}
+
 pub fn stable_symbolic_fnaddr<T: std::hash::Hash>(value: &T) -> i64 {
     use std::hash::Hasher;
 
@@ -246,13 +407,23 @@ pub fn stable_symbolic_fnaddr<T: std::hash::Hash>(value: &T) -> i64 {
 
 static SYMBOLIC_FNADDR_PATHS: OnceLock<Mutex<HashMap<i64, String>>> = OnceLock::new();
 
+/// True when `candidate` is `existing` with a crate (or module) prefix,
+/// so the reloc key `CallControl::fnaddr_binding_for_target` stores
+/// wins over `CallPath::canonical_key`.
+fn is_more_qualified_fnaddr_path(candidate: &str, existing: &str) -> bool {
+    candidate.len() > existing.len() && candidate.ends_with(&format!("::{existing}"))
+}
+
 pub fn record_symbolic_fnaddr(value: i64, description: String) {
     let registry = SYMBOLIC_FNADDR_PATHS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut paths = registry.lock();
     paths
         .entry(value)
         .and_modify(|existing| {
-            if description < *existing {
+            if is_more_qualified_fnaddr_path(&description, existing)
+                || (!is_more_qualified_fnaddr_path(existing, &description)
+                    && description < *existing)
+            {
                 existing.clone_from(&description);
             }
         })
@@ -289,8 +460,30 @@ pub fn symbolic_fnaddr_for_segments<'a>(segments: impl IntoIterator<Item = &'a s
 
 #[cfg(test)]
 mod tests {
-    use super::int_register_constant_sources;
-    use crate::codewriter::insns::{BC_INT_POP, BC_INT_PUSH, BC_MOVE_I, BC_RESIDUAL_CALL_R_R};
+    use super::{int_register_constant_sources, int_register_is_written};
+    use crate::codewriter::insns::{
+        BC_GETFIELD_GC_I, BC_INT_POP, BC_INT_PUSH, BC_MOVE_I, BC_RESIDUAL_CALL_R_R,
+    };
+
+    #[test]
+    fn record_symbolic_fnaddr_prefers_crate_qualified_spelling() {
+        let hash = super::stable_symbolic_fnaddr(&"more-qualified-fnaddr-path-test");
+        super::record_symbolic_fnaddr(hash, "mod::f".into());
+        super::record_symbolic_fnaddr(hash, "crate::mod::f".into());
+        let snap = super::symbolic_fnaddr_paths_snapshot();
+        assert!(
+            snap.iter()
+                .any(|(value, path)| *value == hash && path == "crate::mod::f"),
+            "{snap:?}"
+        );
+        super::record_symbolic_fnaddr(hash, "mod::f".into());
+        let snap = super::symbolic_fnaddr_paths_snapshot();
+        assert!(
+            snap.iter()
+                .any(|(value, path)| *value == hash && path == "crate::mod::f"),
+            "{snap:?}"
+        );
+    }
 
     /// Two working registers, constants at bytes 2.. : a direct copy, a copy
     /// chain, and a push/pop pair each reach the register; an operand byte
@@ -318,5 +511,42 @@ mod tests {
         let mut sources = int_register_constant_sources(&code, starts, 2, &constants);
         sources.iter_mut().for_each(|values| values.sort_unstable());
         assert_eq!(sources, vec![vec![11], vec![11, 22]]);
+    }
+
+    /// Destinations of `int_copy`, `int_pop`, and `getfield_gc_i` are
+    /// written; a register that is only a source, or never named, is not.
+    #[test]
+    fn int_register_is_written_marks_copy_pop_and_getfield_dests() {
+        let code = vec![
+            BC_MOVE_I,
+            3,
+            0, // r0 dest
+            BC_MOVE_I,
+            0,
+            1, // r1 dest
+            BC_INT_PUSH,
+            4,
+            BC_INT_POP,
+            1, // r1 dest
+            BC_GETFIELD_GC_I,
+            0,
+            0,
+            0,
+            2, // r2 dest (`getfield_gc_i/rd>i`)
+            BC_RESIDUAL_CALL_R_R,
+            BC_MOVE_I,
+            4,
+            0, // operand bytes only
+        ];
+        let with_getfield = [0, 3, 6, 8, 10];
+        assert_eq!(
+            int_register_is_written(&code, with_getfield, 3),
+            vec![true, true, true]
+        );
+        let without_getfield = [0, 3, 6, 8];
+        assert_eq!(
+            int_register_is_written(&code, without_getfield, 3),
+            vec![true, true, false]
+        );
     }
 }

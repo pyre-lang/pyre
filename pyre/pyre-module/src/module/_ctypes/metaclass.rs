@@ -2050,9 +2050,8 @@ fn cfield_new_internal_args(
     args: &pyre_interpreter::argument::Arguments,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
+    let (type_slot, args) = pyre_interpreter::root_arguments!(w_type, args);
+    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(&args)?;
     let w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
     let mut flat = Vec::with_capacity(1 + pos.len());
     flat.push(w_type);
@@ -2240,9 +2239,8 @@ fn structure_init_args(
     args: &pyre_interpreter::argument::Arguments,
 ) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_);
-    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(args)?;
+    let (self_slot, args) = pyre_interpreter::root_arguments!(self_, args);
+    let (pos, kwargs) = pyre_interpreter::builtins::arguments_pos_and_kwargs(&args)?;
     structure_init_from(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         &pos,

@@ -969,6 +969,14 @@ fn helper_has_ref_receiver(func: &ItemFn) -> bool {
     })
 }
 
+fn helper_shared_ref_receiver(func: &ItemFn) -> bool {
+    func.sig.receiver().is_some_and(|recv| {
+        let mutable = recv.mutability.is_some()
+            || matches!(&*recv.ty, Type::Reference(reference) if reference.mutability.is_some());
+        !mutable && (recv.reference.is_some() || matches!(&*recv.ty, Type::Reference(_)))
+    })
+}
+
 fn receiver_is_by_value(recv: &syn::Receiver) -> bool {
     recv.reference.is_none() && !matches!(&*recv.ty, Type::Reference(_))
 }
@@ -2015,6 +2023,7 @@ fn emit_impl_helper_fnaddr_register_fn(
     arity: u8,
     span: proc_macro2::Span,
     abi: &str,
+    shared_self: bool,
 ) -> proc_macro2::TokenStream {
     let export_name = impl_fnaddr_export_name(trampoline_ident, span);
     let trampoline_export = impl_trampoline_export_name(trampoline_ident, span);
@@ -2030,6 +2039,27 @@ fn emit_impl_helper_fnaddr_register_fn(
             );
         }
     });
+    // ResidualHandleWord shared `&self`: getfunctionptr(graph) is the
+    // generated adapter (`HandleRefPlan` non-cell). merge_macro_helper_fnaddrs
+    // would otherwise overwrite that row with this trampoline.
+    let publish = if shared_self {
+        quote! {
+            {
+                use ::majit_ir::helper_fnaddr::PublishSharedImplHelper as _;
+                if ::majit_ir::helper_fnaddr::SharedImplHelperDispatch::<Self>(
+                    ::core::marker::PhantomData,
+                )
+                .publish()
+                {
+                    #(#rows)*
+                }
+            }
+        }
+    } else {
+        quote! {
+            #(#rows)*
+        }
+    };
     quote! {
         #[doc(hidden)]
         #[allow(non_snake_case, unused)]
@@ -2049,7 +2079,7 @@ fn emit_impl_helper_fnaddr_register_fn(
                     Self::#trampoline_ident as *const ()
                 }
             };
-            #(#rows)*
+            #publish
         }
     }
 }
@@ -2800,6 +2830,7 @@ fn emit_helper_call_target_fn(
             arity,
             method_span,
             &trampoline_abi,
+            helper_shared_ref_receiver(func),
         );
         let wasm_ctor = emit_impl_helper_fnaddr_wasm_ctor(published_ident, method_span);
         quote! {
@@ -6940,6 +6971,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("register_impl_method"), "{text}");
+        assert!(
+            text.contains("PublishSharedImplHelper"),
+            "shared &self must gate helper publication: {text}"
+        );
         assert!(text.contains("type_name"), "{text}");
         assert!(text.contains("export_name"), "{text}");
         assert!(text.contains("link_name"), "{text}");
@@ -7008,6 +7043,21 @@ mod tests {
             assert!(text.contains("line ! ()"), "{name}: {text}");
             assert!(text.contains("column ! ()"), "{name}: {text}");
         }
+    }
+
+    #[test]
+    fn mut_self_receiver_publishes_impl_helper_without_handle_gate() {
+        let func = parse_fn("fn value(&mut self) -> i64 { 0 }");
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&func, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(text.contains("register_impl_method"), "{text}");
+        assert!(
+            !text.contains("PublishSharedImplHelper"),
+            "cell &mut self keeps the helper trampoline: {text}"
+        );
     }
 
     fn specialize_argtype_tokens(attr: &str, src: &str) -> proc_macro2::TokenStream {

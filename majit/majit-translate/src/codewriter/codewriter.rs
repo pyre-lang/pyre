@@ -844,6 +844,16 @@ impl CodeWriter {
         *self.real_rtyper_registry.borrow_mut() = None;
     }
 
+    /// Leftover fn-pointer families whose failed members were typed from
+    /// the pointer signature. Empty when this CodeWriter has no registry.
+    pub(crate) fn open_fnptr_field_families(&self) -> std::collections::HashSet<(String, String)> {
+        self.real_rtyper_registry
+            .borrow()
+            .as_ref()
+            .map(|registry| registry.open_fnptr_field_families())
+            .unwrap_or_default()
+    }
+
     /// Get-or-build the program-wide `CallRegistry` for the
     /// MAJIT_RTYPER dual-gate.  Builds once per CodeWriter run and
     /// caches; subsequent calls reuse the same `Rc`.  The registry
@@ -1844,17 +1854,13 @@ impl CodeWriter {
             Some((value_to_var, _, direct_calls)) => (Some(value_to_var), direct_calls),
             None => Default::default(),
         };
-        // The error carrier's `raise e` / `except OperationError as e`
-        // edges, annotated as such, move to the runtime exception value
-        // before jtransform reads them. Hierarchies are minted when the
-        // registry is built, so the raise guard can ask whether the
-        // raised value's class is one of them.
+        // The error carrier's `except OperationError as e` edges become
+        // catch-all landings on `from_exc_object(last_exc_value)` before
+        // jtransform reads them. A raise stays in the carrier domain.
         let registry = self.dual_gate_registry(callcontrol);
-        let belongs_bk = registry.bookkeeper().clone();
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut graph_owned,
             &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
         );
         crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph_owned, callcontrol);
         crate::translator::rtyper::cutover::apply_rtyped_direct_calls(
@@ -2175,11 +2181,10 @@ impl CodeWriter {
         }
         // Spine A (`transform_graph_to_jitcode`) rewrites `except <carrier>`
         // into a catch-all landing on `from_exc_object(last_exc_value)`
-        // before jtransform. Same arguments, after `lower_graph`.
+        // before jtransform. After `lower_graph`.
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut lowered,
             &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
         );
         crate::translator::rtyper::box_str_const_fold::fold_box_str_constants(&mut lowered);
         let dead_registry = self.real_rtyper_registry.borrow().clone();
@@ -2325,7 +2330,7 @@ impl CodeWriter {
         // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_points` after rtyping
         // and before the drain. Same seam as `lib.rs` `make_jitcodes`.
         super::support::rewrite_jit_merge_points(callcontrol, &config.jitdriver_receiver_roots);
-        callcontrol.lower_registered_indirect_calls();
+        callcontrol.lower_registered_indirect_calls(self.open_fnptr_field_families());
         self.make_jitcodes_pending(callcontrol, config)
     }
 
@@ -6134,8 +6139,6 @@ mod opname_spine_prejit_tests {
             .bookkeeper()
             .exception_carrier_class()
             .expect("carrier class");
-        let belongs_bk = registry.bookkeeper().clone();
-
         let etype = variable_with_lltype("etype", CLASSTYPE.clone());
         let evalue = variable_with_lltype("evalue", OBJECTPTR.clone());
         let out = variable_with_lltype("out", OBJECTPTR.clone());
@@ -6193,7 +6196,6 @@ mod opname_spine_prejit_tests {
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut lowered,
             &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
         );
 
         let start = lowered.block(lowered.startblock);

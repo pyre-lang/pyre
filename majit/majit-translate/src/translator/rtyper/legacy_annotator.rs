@@ -226,6 +226,7 @@ fn complete_pending_blocks(
                     }
                     _ => typed_null_raw_incoming(bookkeeper, &op.kind)
                         .or_else(|| typed_null_fn_incoming(bookkeeper, &op.kind))
+                        .or_else(|| strptr_nullptr_incoming(result, &op.kind))
                         .or_else(|| classed_input_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| freeze_fieldread_incoming(bookkeeper, result, &op.kind))
                         .or_else(|| someinstance_fieldread_incoming(bookkeeper, result, &op.kind))
@@ -2118,6 +2119,29 @@ fn somevalue_is_fn_ptr(sv: &SomeValue) -> bool {
     matches!(sv, SomeValue::Ptr(p) if matches!(p.ll_ptrtype.TO, PtrTarget::Func(_)))
 }
 
+/// `StringRepr.convert_const(None)` / `lltype.nullptr(STR)`. A dest-typed
+/// STR null is `stamp_as_rstr_str` on `ConstRefNull` or
+/// `core::ptr::null_mut`. `infer_op_type` of those ops is still
+/// `Ref(None)` (`result_ty` of `push_null_mut_ptr`), which shells
+/// classdef-less Instance and UnionErrors against `SomeString` at a
+/// nullable-STR return (`exception_kind_str_wtf8` `Ok(None)`).
+fn var_concretetype_is_strptr(var: &Variable) -> bool {
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    var.concretetype().as_ref() == Some(&*STRPTR)
+}
+
+fn strptr_nullptr_incoming(result: &Variable, kind: &OpKind) -> Option<Incoming> {
+    if !var_concretetype_is_strptr(result) {
+        return None;
+    }
+    if !matches!(kind, OpKind::ConstRefNull) && !crate::model::is_core_ptr_null_call(kind) {
+        return None;
+    }
+    Some(Incoming::Annotation(Rc::new(SomeValue::String(
+        SomeString::new(true, false),
+    ))))
+}
+
 /// Typed `null_raw` (`model.rs push_null_raw_ptr_with_spelling`) is a
 /// nullable `SomeInstance` of a flavor-raw class
 /// (`builtin.rs raw_ptr_null_constant`).
@@ -2171,6 +2195,21 @@ fn raw_ptr_annotation_incoming(result: &Variable, kind: &OpKind) -> Option<Incom
             Some(Incoming::Annotation(Rc::new(someptr_from_raw_malloc_type(
                 TYPE.as_ref(),
             ))))
+        }
+        // A raw struct pointer is its bank here, as a field read, an input
+        // cell, `null_raw` and `rffi.cast` of the same `Ptr` are.
+        // `SomePtr` beside that `Int` is a UnionError.
+        OpKind::Call {
+            target,
+            args,
+            result_ty: ValueType::Int,
+            ..
+        } if matches!(
+            target.path_segments().as_deref(),
+            Some([.., "lltype", "cast_int_to_ptr"])
+        ) && ptrtype_is_raw_struct(args) =>
+        {
+            None
         }
         OpKind::Call {
             target,
@@ -2280,6 +2319,22 @@ fn stamp_someptr_lltype(var: &Variable, sv: &SomeValue) {
     };
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
     var.set_concretetype(Some(LowLevelType::Ptr(Box::new(p.ll_ptrtype.clone()))));
+}
+
+/// `PtrT.const` of `cast_int_to_ptr(PtrT, s_int)` is `Ptr(Struct)` with
+/// `_gckind == 'raw'` (`history.py` `getkind` `'int'`).
+fn ptrtype_is_raw_struct(args: &[LinkArg]) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+    let Some(LinkArg::Const(c)) = args.first() else {
+        return false;
+    };
+    let ConstValue::LowLevelType(ll) = &c.value else {
+        return false;
+    };
+    matches!(
+        ll.as_ref(),
+        LowLevelType::Ptr(ptr) if matches!(&ptr.TO, PtrTarget::Struct(st) if st._gckind == GcKind::Raw)
+    )
 }
 
 /// `ann_cast_int_to_ptr(PtrT, s_int)` → `SomePtr(PtrT.const)`. Dest
@@ -5786,6 +5841,45 @@ mod tests {
                 assert!(inst.can_be_none);
             }
             other => panic!("expected nullable instance after flat Ref, got {other:?}"),
+        }
+    }
+
+    /// `StringRepr.convert_const(None)` / `lltype.nullptr(STR)`: a
+    /// dest-typed STR `null_mut` (`push_niche_null` Str dest) annotates
+    /// as nullable `SomeString`, not classdef-less `Ref(None)`.
+    #[test]
+    fn dest_typed_str_nullptr_annotates_as_nullable_somestring() {
+        let mut graph = FunctionGraph::new("str_nullptr");
+        let entry = graph.startblock;
+        let null = graph.push_niche_null(entry, Some(&("str".into(), ValueType::Str)));
+        graph.set_return(entry, Some(null.clone()));
+        annotate(&graph);
+        match read_binding_some(&null).as_deref() {
+            Some(SomeValue::String(s)) => assert!(s.can_be_none()),
+            other => panic!("expected nullable SomeString from stamped null_mut, got {other:?}"),
+        }
+        let ret_var = graph.block(graph.returnblock).inputargs[0].clone();
+        match read_binding_some(&ret_var).as_deref() {
+            Some(SomeValue::String(s)) => assert!(s.can_be_none()),
+            other => panic!("expected nullable SomeString at return, got {other:?}"),
+        }
+    }
+
+    /// Interned dest-typed `ConstRefNull` (`intern_dest_typed_nullptr`
+    /// root `"str"`) is the same `nullptr(STR)` as `push_niche_null`.
+    #[test]
+    fn dest_typed_const_ref_null_str_annotates_as_nullable_somestring() {
+        let mut graph = FunctionGraph::new("const_ref_null_str");
+        let entry = graph.startblock;
+        let null = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        crate::front::mir::stamp_as_rstr_str(&null);
+        graph.set_return(entry, Some(null.clone()));
+        annotate(&graph);
+        match read_binding_some(&null).as_deref() {
+            Some(SomeValue::String(s)) => assert!(s.can_be_none()),
+            other => panic!("expected nullable SomeString from ConstRefNull, got {other:?}"),
         }
     }
 

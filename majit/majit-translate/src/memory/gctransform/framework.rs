@@ -644,6 +644,12 @@ pub const HOOK_CALL_FAMILIES: &[(&str, &[&str])] = &[
             "runtime_ops::rpyexc_fetch_bh",
         ],
     ),
+    // `exceptiontransform.py` `rpyexc_clear` stores null into `exc_data`.
+    // pyre clears the backend cells through the installed shim.
+    (
+        "runtime_ops::jit_clear_published_exception",
+        &["call_jit::jit_exc_clear_shim"],
+    ),
 ];
 
 /// Public majit_gc dispatchers that can collect and must stay in

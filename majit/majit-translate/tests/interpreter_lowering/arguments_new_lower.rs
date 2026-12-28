@@ -1,8 +1,5 @@
-//! `Arguments::new` after Option::map(fn item) of `copy_object_slice`.
-//!
-//! Overlay of a null keyword-array pointer is the header word (Signed / 0).
-//! A join phi left as GcRef would make flatten emit `ref_copy` from an
-//! arm that only wrote int 0 — walker `read_ref_reg` uninitialized.
+//! `Arguments::new` takes `*mut FixedObjectArray` list fields.
+//! Overlay joins must stay Signed; `copy_object_slice` is not part of `new`.
 
 use crate::common;
 
@@ -148,36 +145,21 @@ fn arguments_new_option_vec_map_join_is_signed() {
             })
             .collect();
         // argument.py `Arguments.__init__`: `self.arguments_w = args_w`
-        // (and the keywords lists). `Arguments::new` stores the array
-        // pointers; it does not call `copy_object_slice`.
+        // (and the keywords lists). `Arguments::new` takes the
+        // fixed-size arrays and hands the pointers to `from_lists`;
+        // it does not call `copy_object_slice`.
         assert!(
             copy_calls.is_empty(),
-            "Arguments::new does not call copy_object_slice; argument.py Arguments.__init__ assigns the lists"
+            "Arguments::new assigns the list pointers and does not call copy_object_slice; \
+             argument.py Arguments.__init__: {copy_calls:?}"
         );
-        let stored_lists: Vec<_> = graph
-            .blocks
-            .iter()
-            .flat_map(|b| &b.operations)
-            .filter_map(|op| match &op.kind {
-                OpKind::FieldWrite { field, .. }
-                    if field.name.contains("arguments_w")
-                        || field.name.contains("keywords_w")
-                        || field.name.contains("keyword_names_w") =>
-                {
-                    Some(field.name.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(
-            stored_lists.iter().any(|name| name.contains("arguments_w")),
-            "Arguments::new stores args_w into arguments_w; argument.py Arguments.__init__; got {stored_lists:?}"
-        );
-        assert!(
-            stored_lists
-                .iter()
-                .any(|name| name.contains("keywords_w") || name.contains("keyword_names_w")),
-            "Arguments::new stores keywords into keywords_w; argument.py Arguments.__init__; got {stored_lists:?}"
+        // `from_lists` takes the three lists and `methodcall`; its stores
+        // are checked in `arguments_gc_list_field`.
+        assert_eq!(
+            call_arg_counts(&graph, "from_lists"),
+            [4],
+            "Arguments::new hands its lists to from_lists once\n{}",
+            graph.dump()
         );
     });
 }

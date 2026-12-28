@@ -2771,6 +2771,20 @@ pub fn gcarray_len(array: *const GcTypedArray) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prebuilt_empty_object_array_is_one_immortal_gcarray() {
+        let a = prebuilt_empty_object_array();
+        let b = prebuilt_empty_object_array();
+        assert_eq!(a as usize, b as usize);
+        assert_eq!(unsafe { (*a).len() }, 0);
+        unsafe {
+            let hdr = majit_gc::header::header_of(a as usize);
+            assert_eq!((*hdr).type_id(), PY_OBJECT_ARRAY_GC_TYPE_ID);
+            assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_NO_HEAP_PTRS));
+            assert!((*hdr).has_flag(majit_gc::GcFlags::GCFLAG_TRACK_YOUNG_PTRS));
+        }
+    }
+
     /// `std_gc_array_size` accepts exactly the sizes `Layout::from_size_align`
     /// accepts at the header's alignment, so `std_gc_array_layout` never
     /// reaches its `expect` for an accepted size.
