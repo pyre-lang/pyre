@@ -2626,6 +2626,28 @@ def clone_publication_tree(src: Path, dst: Path) -> None:
         clone_file(full, dst / rel)
 
 
+def fnaddr_bootstrap_cargo_command() -> list[str]:
+    """Cargo invocation that runs `pyre-jit-trace`'s prepass build script.
+
+    `cargo check --release --lib` still builds `build.rs` and its host
+    build-dependencies under `[profile.release.build-override]` /
+    `[profile.release.package.*]` and executes the full prepass (writing both
+    `fnaddr-publication` and the prepass cache entry), while skipping
+    `--release` (`lto = "thin"`, `codegen-units = 1`) target LLVM codegen
+    for `pyre-jit-trace` and its unused runtime dependencies.
+    """
+    return [
+        "cargo",
+        "check",
+        "--release",
+        "-p",
+        "pyre-jit-trace",
+        "--lib",
+        "--features",
+        "prepass-module",
+    ]
+
+
 def _run_fnaddr_bootstrap_cargo(root: Path, dest: Path) -> None:
     env = os.environ.copy()
     # Charon extraction sets these on the crate loop; publication is a host
@@ -2633,21 +2655,13 @@ def _run_fnaddr_bootstrap_cargo(root: Path, dest: Path) -> None:
     env.pop("MAJIT_LLBC_EXTRACTION", None)
     env.pop("CARGO_TARGET_DIR", None)
     env["MAJIT_FNADDR_BOOTSTRAP"] = str(dest.resolve())
-    command = [
-        "cargo",
-        "build",
-        "--release",
-        "-p",
-        "pyre-jit-trace",
-        "--features",
-        "prepass-module",
-    ]
+    command = fnaddr_bootstrap_cargo_command()
     print("fnaddr publication: generating via " + " ".join(command))
     print(f"  MAJIT_FNADDR_BOOTSTRAP={dest}")
     result = subprocess.run(command, cwd=root, env=env)
     if result.returncode != 0:
         raise SystemExit(
-            "extract-llbc.py: fnaddr publication cargo build failed "
+            "extract-llbc.py: fnaddr publication cargo check failed "
             f"(exit {result.returncode})"
         )
 
@@ -5542,6 +5556,12 @@ def run_cli(
     # everywhere else, and argparse can refuse it here.
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fingerprint", action="store_true")
+    modes.add_argument(
+        "--translator-fingerprint",
+        action="store_true",
+        help="print the SHA-256 of the translator/generator sources that key "
+        "fnaddr-publication; never extracts",
+    )
     parser.add_argument(
         "--per-crate",
         action="store_true",
@@ -5671,6 +5691,9 @@ def run_cli(
         return
     if args.per_crate:
         parser.error("--per-crate only applies with --fingerprint")
+    if args.translator_fingerprint:
+        print(translator_fingerprint(eng.root))
+        return
     if args.self_test:
         # The parser test runs first because it mutates only a temporary file;
         # the live probe below briefly changes the shared working tree.
