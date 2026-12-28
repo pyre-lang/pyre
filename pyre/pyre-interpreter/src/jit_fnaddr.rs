@@ -7969,6 +7969,13 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "majit_rlib::ll_std_alloc_zeroed",
         majit_rlib::rffi::ll_std_alloc_zeroed,
     );
+    // `std::alloc::dealloc`: the block, then the Layout words.
+    cpa3!(
+        &mut entries,
+        "majit_rlib::rffi::ll_std_dealloc",
+        "majit_rlib::ll_std_dealloc",
+        majit_rlib::rffi::ll_std_dealloc,
+    );
     cpa3!(
         &mut entries,
         "majit_rlib::rffi::ll_raw_malloc_varsize",
@@ -15762,6 +15769,15 @@ mod tests {
             bindings["majit_rlib::ll_std_alloc_zeroed"],
             std_alloc_zeroed
         );
+        // The macro row is under `rffi::buffer`, so only the short alias takes
+        // its adapter.
+        for path in [
+            "majit_rlib::rffi::ll_std_dealloc",
+            "majit_rlib::ll_std_dealloc",
+        ] {
+            let raw = majit_rlib::rffi::ll_std_dealloc as *const () as usize as i64;
+            assert_eq!(bindings[path], occupied_published_addr(path, raw), "{path}");
+        }
     }
 
     /// `#[pyre_class]` `allocate` / `allocate_stable` emit a word-ABI

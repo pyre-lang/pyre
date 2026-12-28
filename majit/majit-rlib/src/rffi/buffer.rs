@@ -1085,6 +1085,18 @@ pub extern "C" fn ll_std_alloc_zeroed(size: i64, align: i64) -> i64 {
     ll_std_alloc_core(size, align, true)
 }
 
+/// `std::alloc::dealloc` residual, the free of [`ll_std_alloc`] and
+/// [`ll_std_alloc_zeroed`]. `size` and `align` are the words of the Layout
+/// the block was allocated with.
+#[inline(never)]
+#[majit_macros::dont_look_inside_cannot_raise]
+pub extern "C" fn ll_std_dealloc(ptr: i64, size: i64, align: i64) {
+    unsafe {
+        let layout = std::alloc::Layout::from_size_align_unchecked(size as usize, align as usize);
+        std::alloc::dealloc(ptr as usize as *mut u8, layout);
+    }
+}
+
 /// `transform.py _ll_compute_size`: `ovfcheck(itemsize * n)` then
 /// `ovfcheck(basesize + varsize)`. Overflow is MemoryError. A result
 /// that does not fit a signed word (`tot_size < 0` or
@@ -1612,7 +1624,7 @@ mod tests {
         ll_raw_malloc_fixedsize_zero, ll_raw_malloc_fixedsize_zero_add_memory_pressure,
         ll_raw_malloc_varsize, ll_raw_malloc_varsize_no_length,
         ll_raw_malloc_varsize_no_length_zero, ll_raw_malloc_varsize_with_length,
-        ll_raw_malloc_varsize_zero, ll_std_alloc, ll_std_alloc_zeroed,
+        ll_raw_malloc_varsize_zero, ll_std_alloc, ll_std_alloc_zeroed, ll_std_dealloc,
     };
 
     #[test]
@@ -1838,11 +1850,8 @@ mod tests {
         assert_eq!((ptr as usize) % align, 0);
         unsafe {
             (ptr as *mut u8).write(0x5A);
-            std::alloc::dealloc(
-                ptr as *mut u8,
-                std::alloc::Layout::from_size_align_unchecked(size, align),
-            );
         }
+        ll_std_dealloc(ptr, size as i64, align as i64);
     }
 
     #[test]
