@@ -8503,7 +8503,9 @@ mod tests {
             let array = LowLevelType::from(raw_ptr.TO.clone());
             let mut charp = malloc(array, Some(size), MallocFlavor::Raw, true).expect("malloc");
             for (i, ch) in s.chars().enumerate() {
-                charp.setitem(i, self.ll_char(ch)).expect("in bounds");
+                charp
+                    .setitem(i as i64, self.ll_char(ch))
+                    .expect("in bounds");
             }
             let args = [
                 sb.clone(),

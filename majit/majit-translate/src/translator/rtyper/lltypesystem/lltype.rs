@@ -1479,7 +1479,7 @@ pub enum InteriorOffset {
     Index(i64),
 }
 
-/// The index of an `_interior_ptr` offset as `_array.getitem` takes it.
+/// An index as `_array.getitem` takes it.
 fn array_index(index: i64) -> Result<usize, String> {
     usize::try_from(index).map_err(|_| format!("array index out of bounds: {index}"))
 }
@@ -4550,6 +4550,7 @@ impl _ptr {
         // (`_ptr.__getattr__`). `FixedSizeArray._first_struct` is
         // `(None, None)`.
         if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
+            let index = index as i64;
             let obj = self._obj().map_err(|_| {
                 format!(
                     "delayed pointer {:?} has no field {:?}",
@@ -4557,8 +4558,7 @@ impl _ptr {
                 )
             })?;
             if let Some((start, stop)) = obj.container_getbounds() {
-                let i = index as i64;
-                if !(start <= i && i < stop) {
+                if !(start <= index && index < stop) {
                     return Err(self._TYPE._nofield(field_name));
                 }
             }
@@ -4594,7 +4594,7 @@ impl _ptr {
         }
     }
 
-    pub fn getitem(&self, index: usize) -> Result<LowLevelValue, String> {
+    pub fn getitem(&self, index: i64) -> Result<LowLevelValue, String> {
         if matches!(
             &self._TYPE.TO,
             PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_)
@@ -4620,13 +4620,12 @@ impl _ptr {
             // `_subarray`, a non-zero `_arraylenref`) is an array-index error
             // rather than a container panic.
             if let Some((start, stop)) = obj.container_getbounds() {
-                let i = index as i64;
-                if !(start <= i && i < stop) {
+                if !(start <= index && index < stop) {
                     return Err(format!("array index out of bounds: {index}"));
                 }
             }
             let value = obj.container_getitem(index)?;
-            return self._expose(InteriorOffset::Index(index as i64), value);
+            return self._expose(InteriorOffset::Index(index), value);
         }
         Err(format!("{:?} instance is not an array", self._TYPE))
     }
@@ -4635,7 +4634,7 @@ impl _ptr {
         // `itemN` is a field of `FixedSizeArray` (`FixedSizeArray.__init__`,
         // `_ptr.__setattr__`). The port's items live in the `_array`.
         if let Some(index) = self._TYPE.TO.fixed_size_item_index(field_name) {
-            return self.setitem(index, val);
+            return self.setitem(index as i64, val);
         }
         let struct_t = match &self._TYPE.TO {
             PtrTarget::Struct(struct_t) => Some(struct_t.clone()),
@@ -4712,7 +4711,7 @@ impl _ptr {
         Ok(())
     }
 
-    pub fn setitem(&mut self, index: usize, val: LowLevelValue) -> Result<(), String> {
+    pub fn setitem(&mut self, index: i64, val: LowLevelValue) -> Result<(), String> {
         let expected = match &self._TYPE.TO {
             PtrTarget::Array(array_t) => Some(array_t.OF.clone()),
             PtrTarget::FixedSizeArray(array_t) => Some(array_t.OF.clone()),
@@ -4745,8 +4744,7 @@ impl _ptr {
         // raise IndexError` (lltype.py) — bounds-check at the pointer
         // level before dispatching, mirroring `__getitem__`.
         if let Some((start, stop)) = obj.container_getbounds() {
-            let i = index as i64;
-            if !(start <= i && i < stop) {
+            if !(start <= index && index < stop) {
                 return Err(format!("array index out of bounds: {index}"));
             }
         }
@@ -7245,11 +7243,11 @@ impl _ptr_obj {
     /// `_arraylenref` interior containers built by `direct_fieldptr` /
     /// `direct_arrayitems` / `ArrayLengthOffset`. Non-array containers (and an
     /// `_endmarker`, which exposes no items) have no such index.
-    fn container_getitem(&self, index: usize) -> Result<LowLevelValue, String> {
+    fn container_getitem(&self, index: i64) -> Result<LowLevelValue, String> {
         match self {
-            _ptr_obj::Array(a) => a.getitem(index, UninitializedOk::False),
-            _ptr_obj::Subarray(s) => s.getitem(index as i64, UninitializedOk::False),
-            _ptr_obj::ArrayLenRef(l) => l.getitem(index, UninitializedOk::False),
+            _ptr_obj::Array(a) => a.getitem(array_index(index)?, UninitializedOk::False),
+            _ptr_obj::Subarray(s) => s.getitem(index, UninitializedOk::False),
+            _ptr_obj::ArrayLenRef(l) => l.getitem(array_index(index)?, UninitializedOk::False),
             _ => Err(format!("array index out of bounds: {index}")),
         }
     }
@@ -7257,11 +7255,12 @@ impl _ptr_obj {
     /// `self._obj.setitem(i, val)` (lltype.py). `_arraylenref.setitem` is
     /// the in-place length shrink (lltype.py); the field-less
     /// `_endmarker` exposes no items, so it declines.
-    fn container_setitem(&self, index: usize, value: LowLevelValue) -> bool {
-        match self {
-            _ptr_obj::Array(a) => a.setitem(index, value),
-            _ptr_obj::Subarray(s) => s.setitem(index as i64, value),
-            _ptr_obj::ArrayLenRef(l) => l.setitem(index, value),
+    fn container_setitem(&self, index: i64, value: LowLevelValue) -> bool {
+        let at = array_index(index);
+        match (self, at) {
+            (_ptr_obj::Subarray(s), _) => s.setitem(index, value),
+            (_ptr_obj::Array(a), Ok(at)) => a.setitem(at, value),
+            (_ptr_obj::ArrayLenRef(l), Ok(at)) => l.setitem(at, value),
             _ => false,
         }
     }
@@ -8641,7 +8640,7 @@ mod tests {
             let T = LowLevelType::Array(Box::new(Array::new(OF)));
             let mut a = malloc(T, Some(n), MallocFlavor::Raw, false).unwrap();
             for (i, value) in values.iter().enumerate() {
-                a.setitem(i, value.clone()).unwrap();
+                a.setitem(i as i64, value.clone()).unwrap();
             }
             a
         };

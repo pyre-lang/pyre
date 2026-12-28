@@ -438,7 +438,7 @@ fn join_str_chars(name_lv: &LowLevelValue) -> Option<String> {
     let mut i = 0usize;
     loop {
         let item = match &chars_lv {
-            LowLevelValue::Ptr(p) => p.getitem(i).ok(),
+            LowLevelValue::Ptr(p) => p.getitem(i as i64).ok(),
             LowLevelValue::InteriorPtr(ip) => ip.getitem(i).ok(),
             _ => return None,
         };
@@ -811,7 +811,7 @@ fn call_wide_int_opimpl(opname: &str, vals: &[LLValue]) -> Result<LLValue, TaskE
         .iter()
         .map(|v| llvalue_to_constvalue(v, None))
         .collect();
-    let f = opimpl::lllong_op_impl(opname).ok_or_else(|| TaskError {
+    let f = opimpl::raising_op_impl(opname).ok_or_else(|| TaskError {
         message: format!(
             "llinterp.py:273 LLFrame.getoperationhandler — op_{opname} not yet ported"
         ),
@@ -2313,7 +2313,7 @@ impl LLFrame {
                     }
                     .into());
                 };
-                let index = vals[1].as_i64(opname)? as usize;
+                let index = vals[1].as_i64(opname)?;
                 let of = match &p._TYPE.TO {
                     PtrTarget::Array(arr) => arr.OF.clone(),
                     PtrTarget::FixedSizeArray(arr) => arr.OF.clone(),
@@ -2666,12 +2666,7 @@ impl LLFrame {
         checkptr_ll(&vals[0], "getarrayitem")?;
         let p = vals[0].as_ptr("getarrayitem")?;
         let index = vals[1].as_i64("getarrayitem")?;
-        if index < 0 {
-            return Err(TaskError {
-                message: format!("getarrayitem: negative index {index}"),
-            });
-        }
-        let value = p.getitem(index as usize).map_err(|e| TaskError {
+        let value = p.getitem(index).map_err(|e| TaskError {
             message: format!("getarrayitem: {e}"),
         })?;
         lowlevel_to_llvalue(value, "getarrayitem")
@@ -2885,28 +2880,24 @@ impl LLFrame {
         let mut current = llvalue_to_lowlevel(&vals[0], opname)?;
         for offset in &vals[1..] {
             current = match offset {
-                LLValue::Int(i) => {
-                    if *i < 0 {
+                LLValue::Int(i) => match current {
+                    LowLevelValue::Ptr(p) => p.getitem(*i).map_err(|e| TaskError {
+                        message: format!("{opname}: {e}"),
+                    })?,
+                    LowLevelValue::InteriorPtr(ip) => {
+                        let i = usize::try_from(*i).map_err(|_| TaskError {
+                            message: format!("{opname}: array index out of bounds: {i}"),
+                        })?;
+                        ip.getitem(i).map_err(|e| TaskError {
+                            message: format!("{opname}: {e}"),
+                        })?
+                    }
+                    other => {
                         return Err(TaskError {
-                            message: format!("{opname}: negative index {i}"),
+                            message: format!("{opname}: not an array at index: {other:?}"),
                         });
                     }
-                    match current {
-                        LowLevelValue::Ptr(p) => p.getitem(*i as usize).map_err(|e| TaskError {
-                            message: format!("{opname}: {e}"),
-                        })?,
-                        LowLevelValue::InteriorPtr(ip) => {
-                            ip.getitem(*i as usize).map_err(|e| TaskError {
-                                message: format!("{opname}: {e}"),
-                            })?
-                        }
-                        other => {
-                            return Err(TaskError {
-                                message: format!("{opname}: not an array at index: {other:?}"),
-                            });
-                        }
-                    }
-                }
+                },
                 other => {
                     let field = field_name(other, opname)?;
                     match current {
@@ -4410,7 +4401,7 @@ mod tests {
             panic!("expected an array pointer return");
         };
         for (idx, expected) in [(0_usize, 'a'), (1, 'b'), (2, 'c')] {
-            match ptr.getitem(idx).expect("in-bounds read") {
+            match ptr.getitem(idx as i64).expect("in-bounds read") {
                 LowLevelValue::Char(c) => assert_eq!(c, expected, "char at {idx}"),
                 other => panic!("expected Char at {idx}, got {other:?}"),
             }
@@ -4454,7 +4445,7 @@ mod tests {
             fn setarrayitem(
                 &self,
                 p: &mut _ptr,
-                index: usize,
+                index: i64,
                 newvalue: LowLevelValue,
             ) -> Result<(), String> {
                 self.0.borrow_mut().push("setarrayitem");
@@ -4677,7 +4668,7 @@ mod tests {
             };
             let mut s = String::new();
             let mut i = 0usize;
-            while let Ok(LowLevelValue::Char(c)) = chars.getitem(i) {
+            while let Ok(LowLevelValue::Char(c)) = chars.getitem(i as i64) {
                 s.push(c);
                 i += 1;
             }
@@ -5015,6 +5006,81 @@ mod tests {
         start.closeblock(vec![normal.into_ref(), handler.into_ref()]);
         assert!(start.borrow().canraise());
         graph
+    }
+
+    /// `test_lltype.py test_direct_arrayitems` and `test_direct_fieldptr`
+    /// through the operations.
+    #[test]
+    fn direct_pointers_read_and_write_through_their_parent() {
+        let mut frame = dummy_frame();
+        let mut op = |opname: &str, vals: &[LLValue]| {
+            let result = frame.getoperationhandler(opname, vals, None);
+            result.map_err(|e| format!("{e:?}"))
+        };
+        let int = |result: Result<LLValue, String>| result.unwrap().as_i64("test").unwrap();
+        let a = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Signed)));
+        let a = malloc(a, Some(5), MallocFlavor::Gc, true).unwrap();
+        let a = LLValue::Ptr(Box::new(a));
+        for i in 0..5 {
+            op(
+                "setarrayitem",
+                &[a.clone(), LLValue::Int(i), LLValue::Int(i * 10)],
+            )
+            .unwrap();
+        }
+        let b0 = op("direct_arrayitems", std::slice::from_ref(&a)).unwrap();
+        let b1 = op("direct_ptradd", &[b0.clone(), LLValue::Int(1)]).unwrap();
+        let b2 = op("direct_ptradd", &[b1.clone(), LLValue::Int(1)]).unwrap();
+        let b3 = op("direct_ptradd", &[b0.clone(), LLValue::Int(3)]).unwrap();
+        for (p, i, value) in [
+            (&b0, 0, 0),
+            (&b0, 4, 40),
+            (&b1, 1, 20),
+            (&b2, 0, 20),
+            (&b3, -2, 10),
+            (&b3, 1, 40),
+            (&b2, -2, 0),
+            (&b1, 3, 40),
+        ] {
+            assert_eq!(
+                int(op("getarrayitem", &[p.clone(), LLValue::Int(i)])),
+                value
+            );
+        }
+        op(
+            "setarrayitem",
+            &[b3.clone(), LLValue::Int(-1), LLValue::Int(23)],
+        )
+        .unwrap();
+        assert_eq!(int(op("getarrayitem", &[a.clone(), LLValue::Int(2)])), 23);
+        for (p, i) in [(&b0, -1), (&b3, 2), (&b1, 4), (&a, -1)] {
+            let error = op("getarrayitem", &[p.clone(), LLValue::Int(i)]).unwrap_err();
+            assert!(error.contains("array index out of bounds"), "{error}");
+        }
+
+        let s = Struct::gc(
+            "S",
+            vec![
+                ("x".into(), LowLevelType::Signed),
+                ("y".into(), LowLevelType::Signed),
+            ],
+        );
+        let s = LowLevelType::Struct(Box::new(s));
+        let s = LLValue::Ptr(Box::new(malloc(s, None, MallocFlavor::Gc, true).unwrap()));
+        let y = LLValue::Str("y".into());
+        let p = op("direct_fieldptr", &[s.clone(), y.clone()]).unwrap();
+        op(
+            "setarrayitem",
+            &[p.clone(), LLValue::Int(0), LLValue::Int(34)],
+        )
+        .unwrap();
+        assert_eq!(int(op("getfield", &[s.clone(), y])), 34);
+        assert!(op("getarrayitem", &[p.clone(), LLValue::Int(1)]).is_err());
+
+        let LLValue::Ptr(p) = p else { unreachable!() };
+        let null = LLValue::Ptr(Box::new(p._TYPE._defl()));
+        let error = op("direct_ptradd", &[null, LLValue::Int(1)]).unwrap_err();
+        assert!(error.contains("direct_ptradd on null pointer"), "{error}");
     }
 
     #[test]
@@ -5572,7 +5638,8 @@ mod tests {
         )
         .expect("list items");
         for (i, v) in items.iter().enumerate() {
-            arr.setitem(i, LowLevelValue::Signed(*v)).expect("setitem");
+            arr.setitem(i as i64, LowLevelValue::Signed(*v))
+                .expect("setitem");
         }
         header
             .setattr("length", LowLevelValue::Signed(items.len() as i64))
@@ -5593,7 +5660,7 @@ mod tests {
             other => panic!("items is Ptr, got {other:?}"),
         };
         (0..length)
-            .map(|i| match items.getitem(i).expect("getitem") {
+            .map(|i| match items.getitem(i as i64).expect("getitem") {
                 LowLevelValue::Signed(n) => n,
                 other => panic!("item is Signed, got {other:?}"),
             })
@@ -7598,7 +7665,7 @@ mod tests {
         .expect("chars");
         for (index, ch) in ['a', 'b', 'c'].into_iter().enumerate() {
             chars
-                .setitem(index, LowLevelValue::Char(ch))
+                .setitem(index as i64, LowLevelValue::Char(ch))
                 .expect("fill chars");
         }
         let interp = Rc::new(LLInterpreter::new(fixture_typer(), false, None));

@@ -35,12 +35,8 @@ pub trait Heap {
         newvalue: LowLevelValue,
     ) -> Result<(), String>;
 
-    fn setarrayitem(
-        &self,
-        p: &mut _ptr,
-        index: usize,
-        newvalue: LowLevelValue,
-    ) -> Result<(), String>;
+    fn setarrayitem(&self, p: &mut _ptr, index: i64, newvalue: LowLevelValue)
+    -> Result<(), String>;
 
     fn setinterior(
         &self,
@@ -86,7 +82,7 @@ impl Heap for LLHeap {
     fn setarrayitem(
         &self,
         p: &mut _ptr,
-        index: usize,
+        index: i64,
         newvalue: LowLevelValue,
     ) -> Result<(), String> {
         setarrayitem(p, index, newvalue)
@@ -129,7 +125,7 @@ pub fn setfield(p: &mut _ptr, field_name: &str, newvalue: LowLevelValue) -> Resu
 }
 
 /// RPython `setarrayitem = operator.setitem` (`llheap.py`).
-pub fn setarrayitem(p: &mut _ptr, index: usize, newvalue: LowLevelValue) -> Result<(), String> {
+pub fn setarrayitem(p: &mut _ptr, index: i64, newvalue: LowLevelValue) -> Result<(), String> {
     p.setitem(index, newvalue)
 }
 

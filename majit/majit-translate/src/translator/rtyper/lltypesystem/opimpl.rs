@@ -47,7 +47,9 @@ use std::sync::OnceLock;
 
 use crate::flowspace::model::ConstValue;
 use crate::translator::rtyper::lltypesystem::llmemory::{cast_adr_to_ptr, cast_int_to_adr};
-use crate::translator::rtyper::lltypesystem::lltype::{_address, LowLevelType, LowLevelValue};
+use crate::translator::rtyper::lltypesystem::lltype::{
+    _address, _ptr, LowLevelType, LowLevelValue, direct_arrayitems, direct_fieldptr, direct_ptradd,
+};
 
 /// Fold callable signature. `None` mirrors upstream's "exception →
 /// no fold" path (`constfold.py`).
@@ -1476,13 +1478,109 @@ pub fn op_ulllong_rshift(args: &[ConstValue]) -> Result<ConstValue, OpimplError>
     Ok(ConstValue::UInt128(ulllong_rshift(x, y)?))
 }
 
-macro_rules! wide_int_op_table {
+fn opimpl_error(message: impl Into<String>) -> OpimplError {
+    OpimplError {
+        message: message.into(),
+    }
+}
+
+/// `checkptr(ptr)`.
+fn checkptr(ptr: &ConstValue) -> Result<&_ptr, OpimplError> {
+    match ptr {
+        ConstValue::LLPtr(p) => Ok(p),
+        other => Err(opimpl_error(format!(
+            "TypeError: arg must be a pointer, got {other:?} instead"
+        ))),
+    }
+}
+
+/// `assert isinstance(field, str)`.
+fn assert_field(field: &ConstValue) -> Result<&str, OpimplError> {
+    field
+        .as_byte_str()
+        .and_then(|name| std::str::from_utf8(name).ok())
+        .ok_or_else(|| opimpl_error(format!("AssertionError: {field:?} is not a field name")))
+}
+
+/// `getattr(obj, field)` / `array[index]`, which is a pointer for an inlined
+/// container.
+fn inlined_container(
+    opname: &str,
+    obj: &_ptr,
+    part: Result<LowLevelValue, String>,
+) -> Result<ConstValue, OpimplError> {
+    let failed = |e: String| opimpl_error(format!("{opname}: {e}"));
+    match part.map_err(failed)? {
+        LowLevelValue::Ptr(p) => Ok(ConstValue::LLPtr(p)),
+        LowLevelValue::InteriorPtr(ip) => {
+            let p = ip._as_container_ptr(obj._solid).map_err(failed)?;
+            Ok(ConstValue::LLPtr(Box::new(p)))
+        }
+        other => Err(failed(format!("{other:?} is not a pointer"))),
+    }
+}
+
+/// RPython `op_getsubstruct` (`opimpl.py`). The type of the field tells it
+/// from `op_getfield`.
+pub fn op_getsubstruct(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    let obj = checkptr(&args[0])?;
+    let field = assert_field(&args[1])?;
+    let field_type = match LowLevelType::from(obj._TYPE.TO.clone()) {
+        LowLevelType::Struct(s) => s.getattr_field_type(field),
+        _ => None,
+    };
+    if !field_type.is_some_and(|t| t.is_container_type()) {
+        return Err(opimpl_error(format!(
+            "AssertionError: the field {field} is not a container"
+        )));
+    }
+    inlined_container("getsubstruct", obj, obj.getattr(field))
+}
+
+/// RPython `op_getarraysubstruct` (`opimpl.py`).
+pub fn op_getarraysubstruct(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    let array = checkptr(&args[0])?;
+    let index = assert_valid_int("getarraysubstruct", "index", &args[1])?;
+    inlined_container("getarraysubstruct", array, array.getitem(index))
+}
+
+fn interior_pointer(result: Result<_ptr, String>) -> Result<ConstValue, OpimplError> {
+    result
+        .map(|p| ConstValue::LLPtr(Box::new(p)))
+        .map_err(opimpl_error)
+}
+
+/// RPython `op_direct_fieldptr` (`opimpl.py`).
+pub fn op_direct_fieldptr(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    let obj = checkptr(&args[0])?;
+    interior_pointer(direct_fieldptr(obj, assert_field(&args[1])?))
+}
+
+/// RPython `op_direct_arrayitems` (`opimpl.py`).
+pub fn op_direct_arrayitems(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    interior_pointer(direct_arrayitems(checkptr(&args[0])?))
+}
+
+/// RPython `op_direct_ptradd` (`opimpl.py`).
+pub fn op_direct_ptradd(args: &[ConstValue]) -> Result<ConstValue, OpimplError> {
+    let obj = checkptr(&args[0])?;
+    let index = assert_valid_int("direct_ptradd", "index", &args[1])?;
+    if !obj.nonzero() {
+        return Err(opimpl_error(
+            "AssertionError: direct_ptradd on null pointer",
+        ));
+    }
+    interior_pointer(direct_ptradd(obj, index))
+}
+
+macro_rules! raising_op_table {
     ($($name:literal => $fn:ident),+ $(,)?) => {
-        /// Shared `op_*` lookup for `lllong_*` / `ulllong_*`.
+        /// Shared `op_*` lookup for the operations whose exception the
+        /// interpreter reports: `lllong_*`, `ulllong_*` and the interior pointers.
         /// `LLFrame.getoperationhandler` (`llinterp.py`) and [`get_op_impl`]
         /// both go through this table, matching upstream
         /// `LL_OPERATIONS[name].fold` / `getattr(opimpl, 'op_' + opname)`.
-        pub fn lllong_op_impl(
+        pub fn raising_op_impl(
             opname: &str,
         ) -> Option<fn(&[ConstValue]) -> Result<ConstValue, OpimplError>> {
             match opname {
@@ -1491,7 +1589,7 @@ macro_rules! wide_int_op_table {
             }
         }
 
-        fn register_wide_int_folds(m: &mut HashMap<&'static str, FoldFn>) {
+        fn register_raising_folds(m: &mut HashMap<&'static str, FoldFn>) {
             $(
                 {
                     fn fold(args: &[ConstValue]) -> Option<ConstValue> {
@@ -1504,7 +1602,12 @@ macro_rules! wide_int_op_table {
     };
 }
 
-wide_int_op_table! {
+raising_op_table! {
+    "getsubstruct" => op_getsubstruct,
+    "getarraysubstruct" => op_getarraysubstruct,
+    "direct_fieldptr" => op_direct_fieldptr,
+    "direct_arrayitems" => op_direct_arrayitems,
+    "direct_ptradd" => op_direct_ptradd,
     "lllong_is_true" => op_lllong_is_true,
     "lllong_neg" => op_lllong_neg,
     "lllong_abs" => op_lllong_abs,
@@ -2384,7 +2487,7 @@ pub fn get_op_impl(opname: &str) -> Option<FoldFn> {
         m.insert("ullong_gt", op_ullong_gt);
         m.insert("ullong_ge", op_ullong_ge);
 
-        register_wide_int_folds(&mut m);
+        register_raising_folds(&mut m);
 
         m.insert("cast_int_to_uint", op_cast_int_to_uint);
         m.insert("cast_uint_to_int", op_cast_uint_to_int);
@@ -2515,7 +2618,7 @@ fn op_int_div_result(opname: &str, args: &[ConstValue]) -> Option<Result<ConstVa
 /// raised (`ZeroDivisionError`, `TypeError`, …). [`get_op_impl`] stays
 /// the constfold path (`None` = do not fold).
 pub fn eval_op_impl(opname: &str, args: &[ConstValue]) -> Result<Option<ConstValue>, OpimplError> {
-    if let Some(f) = lllong_op_impl(opname) {
+    if let Some(f) = raising_op_impl(opname) {
         return f(args).map(Some);
     }
     if opname == "float_truediv" {
@@ -3270,8 +3373,8 @@ mod tests {
         assert_eq!(f_div(&[i(1), i128c(1)]), None);
         let f_uadd = get_op_impl("ulllong_add").expect("ulllong_add must be registered");
         assert_eq!(f_uadd(&[u128c(u128::MAX), u128c(1)]), Some(u128c(0)));
-        assert!(lllong_op_impl("lllong_add").is_some());
-        assert!(lllong_op_impl("int_add").is_none());
+        assert!(raising_op_impl("lllong_add").is_some());
+        assert!(raising_op_impl("int_add").is_none());
     }
 
     #[test]

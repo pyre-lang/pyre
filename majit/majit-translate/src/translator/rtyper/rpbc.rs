@@ -4088,7 +4088,7 @@ impl Repr for SmallFunctionSetPBCRepr {
                 )));
             };
             pointer_table
-                .setitem(i, LowLevelValue::Ptr(ptr))
+                .setitem(i as i64, LowLevelValue::Ptr(ptr))
                 .map_err(TyperError::message)?;
         }
 
@@ -4863,7 +4863,7 @@ pub fn conversion_table(
                     "conversion_table: index {j} exceeds Char range (256)"
                 )));
             }
-            t.setitem(i, LowLevelValue::Char(char::from(*j as u8)))
+            t.setitem(i as i64, LowLevelValue::Char(char::from(*j as u8)))
                 .map_err(TyperError::message)?;
         }
         // else: leave the slot at the malloc default — upstream relies
