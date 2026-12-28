@@ -9834,7 +9834,6 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
         rewind: binder_rewind,
         ..
     } = tail;
-    let array_descr = crate::state::pyobject_gcarray_descr();
     let binder_can_cut = || binder_rewind.nothing_unrewindable_applied();
     match walk {
         Ok(outcome @ (DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. })) => {
@@ -9932,13 +9931,13 @@ fn finish_match_signature_after_walk<Sym: WalkSym>(
             majit_ir::Value::Ref(majit_ir::GcRef(refs.scope_block as usize)),
         );
         let index_op = ctx.trace_ctx.const_int(index as i64);
-        let item = ctx.trace_ctx.record_op_with_descr(
-            OpCode::GetarrayitemGcR,
-            &[scope_array, index_op],
-            array_descr.clone(),
-        );
-        // `record_op_with_descr` itself can minor-collect between the
-        // record and the fallback dereference (`record_bytes`).
+        // `pyjitpl.py _do_getarrayitem_gc_any`: the heap cache answers with
+        // the box the matcher stored, so the callee's local is the caller's
+        // argument itself.
+        let item =
+            crate::state::trace_items_block_getitem_value(ctx.trace_ctx, scope_array, index_op);
+        // Recording can minor-collect between the record and the fallback
+        // dereference (`record_bytes`).
         refs.refresh();
         ctx.trace_ctx.try_set_opref_concrete(
             scope_array,
