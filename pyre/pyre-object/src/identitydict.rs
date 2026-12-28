@@ -405,9 +405,10 @@ impl DictStrategyMethods for IdentityDictStrategy {
         crate::with_roots!(w_dict, w_key, w_value => {
             self.switch_to_object_strategy(w_dict);
         });
-        crate::dictmultiobject::setitem_str_on_current_strategy(
+        crate::dictmultiobject::w_dict_setitem_str_storage_hashed(
             w_dict,
             w_key as *mut crate::unicodeobject::Utf8Str,
+            0,
             w_value,
         );
     }
