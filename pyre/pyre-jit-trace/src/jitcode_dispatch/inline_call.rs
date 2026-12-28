@@ -7402,6 +7402,8 @@ fn fbw_unpack_specialised_tuple_pair<Sym: WalkSym>(
 struct StarArgsInline {
     starargs_op: OpRef,
     repr: DefaultsRepr,
+    /// The parameter the first element binds: past the receiver, if any.
+    first_param: usize,
     /// The elements at resolve time, in parameter order.
     values: Vec<pyre_object::PyObjectRef>,
 }
@@ -7436,10 +7438,14 @@ struct StarKwargsInline {
 /// half, so the argument boxes returned here are the tuple itself as a
 /// placeholder and the [`StarArgsInline`] names what replaces them.
 ///
-/// Without a `**` mapping the star tuple has to fill every parameter. With
-/// one, it fills a prefix and the mapping binds the rest by name
-/// ([`fbw_bind_star_kwargs`]); a parameter neither fills is left as a hole for
-/// the caller to fill from `defs_w`.
+/// The star tuple fills a prefix of the parameters and a `**` mapping binds
+/// the rest by name ([`fbw_bind_star_kwargs`]); a parameter neither fills is
+/// left as a hole for the caller to fill from `defs_w`. What the tuple holds
+/// past the last parameter goes to the callee's `*args`, if it has one and
+/// there is no mapping.
+///
+/// `bound` parameters are filled already: the receiver `call_obj_args`
+/// prepends. The vectors returned here start at the parameter after them.
 fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -7447,15 +7453,17 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
     arg_concretes: &[ConcreteValue],
     w_code: *const (),
     nparams: usize,
+    bound: usize,
 ) -> Option<(
     Vec<OpRef>,
     Vec<ConcreteValue>,
     Option<StarArgsInline>,
     Option<StarKwargsInline>,
 )> {
-    if r_args.len() < 4 || arg_concretes.len() < 4 || nparams == 0 {
+    if r_args.len() < 4 || arg_concretes.len() < 4 || nparams < bound {
         return None;
     }
+    let has_vararg = fbw_callee_vararg_slot(w_code).is_some();
     // `kwargs_or_null` is absent only when the concrete is the checked
     // `PY_NULL` sentinel. `ConcreteValue::Null` means the box is untracked,
     // not that the runtime pointer is that sentinel. An opaque mapping
@@ -7477,13 +7485,8 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
         },
         _ => return None,
     };
-    let arity_fits = |npos: usize| {
-        if kwargs.is_some() {
-            npos <= nparams
-        } else {
-            npos == nparams
-        }
-    };
+    let nfree = nparams - bound;
+    let arity_fits = |npos: usize| npos <= nfree || (has_vararg && kwargs.is_none());
     // `wrappeditems` resolves to a structural field index (offset / size /
     // type), so an object whose slot 0 happens to match — a list's backing
     // store, say — would hit the same cache entry and be unpacked as if its
@@ -7510,7 +7513,7 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
     // still has to run `fbw_bind_star_kwargs`, which reports a duplicate or
     // unexpected key.
     if kwargs.is_none()
-        && nparams == 2
+        && nfree == 2
         && let Some(unpacked) =
             fbw_unpack_specialised_tuple_pair(ctx, op_pc, starargs_obj, starargs)
     {
@@ -7548,8 +7551,8 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
             _ => return None,
         };
         let array_descr_index = crate::state::pyobject_gcarray_descr().index();
-        let mut args = Vec::with_capacity(nparams);
-        let mut concretes = Vec::with_capacity(nparams);
+        let mut args = Vec::with_capacity(nfree);
+        let mut concretes = Vec::with_capacity(nfree);
         for index in 0..npos {
             let elem = ctx.trace_ctx.heapcache_getarrayitem(
                 block,
@@ -7570,7 +7573,7 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
         let starargs_live = extract_roots.get(tuple_slot);
         let repr = defaults_repr_of(unsafe { (*starargs_live).ob_type })?;
         let npos = unsafe { pyre_object::w_tuple_len(starargs_live) };
-        if !arity_fits(npos) {
+        if !arity_fits(npos) || npos > nfree.max(pyre_object::tupleobject::UNROLL_CUTOFF) {
             return None;
         }
         let values_base = pyre_object::gc_roots::shadow_stack_len();
@@ -7589,6 +7592,7 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
             Some(StarArgsInline {
                 starargs_op: starargs,
                 repr,
+                first_param: bound,
                 values,
             }),
         )
@@ -7619,8 +7623,9 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
         .map(|slot| extract_roots.get(slot))
         .unwrap_or(kwargs);
     let w_code = extract_roots.get(code_slot) as *const ();
-    let mut star_kwargs =
-        unsafe { fbw_bind_star_kwargs(r_args[3], kwargs_live, w_code, args.len(), nparams) }?;
+    let mut star_kwargs = unsafe {
+        fbw_bind_star_kwargs(r_args[3], kwargs_live, w_code, bound + args.len(), nparams)
+    }?;
     // Names and values share one `pin_roots`: normalizing the values first
     // would collect while a name was still only a local. Both words stay on
     // this holder until they are copied back; the resolved half pins them
@@ -7640,12 +7645,12 @@ fn fbw_unpack_call_function_ex_args<Sym: WalkSym>(
         rehome_extracted_star(&extract_roots, base, &mut concretes, star.as_mut());
     }
     rehome_cached_star(&extract_roots, cached_pin, &mut concretes);
-    args.resize(nparams, OpRef::NONE);
-    concretes.resize(nparams, ConcreteValue::Null);
+    args.resize(nfree, OpRef::NONE);
+    concretes.resize(nfree, ConcreteValue::Null);
     for &(index, _, value) in &star_kwargs.bound {
         // Placeholder until the resolved half records the lookup.
-        args[index] = star_kwargs.dict_op;
-        concretes[index] = ConcreteValue::Ref(value);
+        args[index - bound] = star_kwargs.dict_op;
+        concretes[index - bound] = ConcreteValue::Ref(value);
     }
     Some((args, concretes, star, Some(star_kwargs)))
 }
@@ -10382,13 +10387,10 @@ pub(crate) fn try_walker_inline_user_call<Sym: WalkSym>(
         // built: its element boxes are still in the heap cache, so the callee
         // seeds from them and the tuple keeps no consumer.
         //
-        // The unpacked arguments come from the star tuple alone, so a
-        // method-form call — whose receiver is an implicit leading argument the
-        // unpack never sees — stays residual.  The callee-scope decline this
-        // seeding also needs is applied once in the resolved half.
-        if method_form {
-            return Ok(None);
-        }
+        // A receiver is an implicit leading argument the star tuple does not
+        // hold (`Arguments.prepend`), so the unpack starts past it.  The
+        // callee-scope decline this seeding also needs is applied once in the
+        // resolved half.
         // `w_tuple_getitem` on a specialised tuple allocates. The callee
         // and its code are already on `callee_roots`; reload the forwarded
         // addresses after the unpack. The unpack also reloads `w_code`
@@ -10400,10 +10402,29 @@ pub(crate) fn try_walker_inline_user_call<Sym: WalkSym>(
             &arg_concretes,
             callee_roots.get(callee_base + 1) as *const (),
             nparams,
+            usize::from(method_form),
         );
-        let Some((args, concretes, star, kwargs)) = unpacked else {
-            return Ok(None);
+        let Some((mut args, mut concretes, star, kwargs)) = unpacked else {
+            decline!("star arguments do not bind");
         };
+        reload_pinned_call_refs(
+            &mut arg_concretes,
+            &mut bound_method,
+            &mut instance_call_pin,
+            &mut callable,
+        );
+        let receiver = if let Some(bound) = bound_method {
+            // Placeholder, as for a positional call below.
+            Some((bound.method_op, ConcreteValue::Ref(bound.receiver)))
+        } else if instance_call_pin.is_some() {
+            Some((r_args[0], ConcreteValue::Ref(callable)))
+        } else {
+            method_form.then(|| (r_args[1], arg_concretes[1]))
+        };
+        if let Some((op, concrete)) = receiver {
+            args.insert(0, op);
+            concretes.insert(0, concrete);
+        }
         star_args = star;
         star_kwargs = kwargs;
         (args, concretes)
@@ -17395,6 +17416,14 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         refresh_star_kw_names(kw, &star_kw_name_slots);
     }
     if let Some(star) = star_args {
+        let bind = |param: usize, value: OpRef| match vararg_surplus.as_ref() {
+            Some((surplus_ops, ..)) if param >= nparams => {
+                surplus_ops.set(param - nparams, value);
+            }
+            _ => {
+                callee_args.set(param, value);
+            }
+        };
         // `space.fixedview(w_stararg)` -> `w_obj.tolist()`: the class guard
         // re-proves the layout the resolve picked the reads for, and an exact
         // tuple class is also what `_uses_tuple_iter` needs to take this path.
@@ -17427,8 +17456,8 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardTrue, &[same_len])?;
             for index in 0..star.values.len() {
                 let index_op = ctx.trace_ctx.const_int(index as i64);
-                callee_args.set(
-                    index,
+                bind(
+                    star.first_param + index,
                     crate::state::trace_items_block_getitem_value_pure(
                         ctx.trace_ctx,
                         items,
@@ -17438,22 +17467,35 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             }
         } else {
             for index in 0..star.values.len() {
+                let param = star.first_param + index;
                 let (elem, concrete) =
                     with_arg_refs_pinned(&mut callee_arg_concretes, |concretes| {
-                        let ConcreteValue::Ref(value) = concretes[index] else {
-                            unreachable!("unpacked star element is a ref");
-                        };
+                        let value = match vararg_surplus.as_ref() {
+                            Some((_, _, packed)) if param >= nparams => unsafe {
+                                pyre_object::w_tuple_getitem(
+                                    pinned_obj(&vararg_pin, *packed),
+                                    (param - nparams) as i64,
+                                )
+                            },
+                            _ => match concretes[param] {
+                                ConcreteValue::Ref(value) => Some(value),
+                                _ => None,
+                            },
+                        }
+                        .expect("unpacked star element is a ref");
                         emit_pair_tuple_item(ctx, op.pc, star.starargs_op, star.repr, index, value)
                     })?;
-                callee_args.set(index, elem);
-                if let Some(ConcreteValue::Ref(obj)) = concrete {
+                bind(param, elem);
+                if param < nparams
+                    && let Some(ConcreteValue::Ref(obj)) = concrete
+                {
                     adopt_rooted_ref(
                         &_arg_roots,
                         &mut callee_arg_concretes,
                         &mut arg_root_slots,
                         &mut varkw_extra,
                         &varkw_root_slots,
-                        index,
+                        param,
                         obj,
                     );
                 }
@@ -20000,13 +20042,15 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
         }
         return Ok(None);
     }
-    let is_call_kw = match runtime_helper {
-        majit_ir::RuntimeHelperKind::CallFn => false,
-        majit_ir::RuntimeHelperKind::CallKw => true,
-        _ => return Ok(None),
-    };
+    let is_call_kw = runtime_helper == majit_ir::RuntimeHelperKind::CallKw;
+    let is_call_function_ex = runtime_helper == majit_ir::RuntimeHelperKind::CallFunctionEx;
+    if runtime_helper != majit_ir::RuntimeHelperKind::CallFn && !is_call_kw && !is_call_function_ex
+    {
+        return Ok(None);
+    }
     // `[callable, null_or_self, args...]`, with `kwnames` ahead of the
-    // arguments of a CALL_KW.  A method-form call (`null_or_self`
+    // arguments of a CALL_KW, and `starargs, kwargs_or_null` as the
+    // arguments of a CALL_FUNCTION_EX.  A method-form call (`null_or_self`
     // populated) never names a class as its callable.
     if r_args.len() < 2 {
         return Ok(None);
@@ -20121,8 +20165,8 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
     let obj_init = unsafe { pyre_interpreter::baseobjspace::lookup_in_type(w_object, "__init__") };
     let init_override = (tp_init != obj_init).then_some(tp_init).flatten();
     if tp_new != obj_new {
-        if is_call_kw {
-            return type_call_decline("keyword call of a class with its own __new__");
+        if is_call_kw || is_call_function_ex {
+            return type_call_decline("keyword or star call of a class with its own __new__");
         }
         return try_walker_inline_type_call_python_new(
             ctx,
@@ -20166,6 +20210,11 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
     let mut callee_arg_concretes = Vec::with_capacity(r_args.len() - 1);
     for (i, &arg) in r_args[2..].iter().enumerate() {
         let Some(concrete) = walker_concrete_ref_object(ctx, arg) else {
+            if is_call_function_ex {
+                // An absent `**` mapping; the unpack reads its box.
+                arg_concretes.push(ConcreteValue::Null);
+                continue;
+            }
             return type_call_decline(&format!("argument {i} is not a concrete ref"));
         };
         arg_concretes.push(ConcreteValue::Ref(concrete));
@@ -20278,6 +20327,64 @@ pub(crate) fn try_walker_inline_type_call<Sym: WalkSym>(
                 floor: pre_fold_pos,
             }),
         )?
+    } else if is_call_function_ex {
+        // `Arguments._combine_starargs_wrapped`, with the instance ahead.
+        match fbw_unpack_call_function_ex_args(
+            ctx,
+            op.pc,
+            r_args,
+            &arg_concretes,
+            w_code,
+            nparams,
+            1,
+        ) {
+            None => None,
+            Some((args, mut callee_arg_concretes, star_args, star_kwargs)) => {
+                let mut callee_args = vec![instance];
+                callee_args.extend(args);
+                callee_arg_concretes.insert(
+                    0,
+                    ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(ctor_slot)),
+                );
+                arg_pins.refresh(&mut arg_concretes);
+                let init = pinned_obj(&init_pin, init);
+                try_walker_inline_resolved_user_call_inner(
+                    ctx,
+                    op,
+                    code,
+                    dst_bank,
+                    dst,
+                    init,
+                    init_const,
+                    init,
+                    arg_concretes,
+                    callee_args,
+                    callee_arg_concretes,
+                    None,
+                    pinned_obj(&init_code_pin, w_code as pyre_object::PyObjectRef) as *const (),
+                    nparams,
+                    has_closure,
+                    None,
+                    None,
+                    true,
+                    false,
+                    Some((
+                        instance,
+                        ConcreteValue::Ref(pyre_object::gc_roots::shadow_stack_get(ctor_slot)),
+                    )),
+                    None,
+                    false,
+                    false,
+                    None,
+                    None,
+                    star_args,
+                    Vec::new(),
+                    star_kwargs,
+                    None,
+                    false,
+                )?
+            }
+        }
     } else {
         let mut callee_args = vec![instance];
         callee_args.extend_from_slice(&r_args[2..]);
