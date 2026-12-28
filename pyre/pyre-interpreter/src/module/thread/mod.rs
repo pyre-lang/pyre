@@ -2190,7 +2190,17 @@ fn make_thread_handle(ident: PyObjectRef, __slash__: ()) -> Result<PyObjectRef, 
     if !unsafe { crate::baseobjspace::isinstance_int_w(ident) } {
         return Err(crate::PyError::type_error("ident must be an integer"));
     }
-    let ident = crate::baseobjspace::uint_w(ident)? as i64;
+    // An ident is read as an unsigned long long: a negative one is out of
+    // range (`OverflowError`), where `uint_w` raises `ValueError`.
+    let ident = crate::baseobjspace::uint_w(ident).map_err(|err| match err.kind {
+        crate::PyErrorKind::ValueError => {
+            crate::PyError::overflow_error("can't convert negative int to unsigned")
+        }
+        crate::PyErrorKind::OverflowError => {
+            crate::PyError::overflow_error("int too big to convert")
+        }
+        _ => err,
+    })? as i64;
     let obj = W_ThreadHandle::allocate_stable(W_ThreadHandle::default());
     W_ThreadHandle::from_obj(obj).unwrap().start(ident)?;
     Ok(obj)
@@ -2993,167 +3003,180 @@ fn exit_thread() -> Result<PyObjectRef, crate::PyError> {
     ))
 }
 
-/// `_thread._NAME_MAXLEN` — the platform's own ceiling on a thread name and
-/// the unit it counts in: UTF-16 code units for `SetThreadDescription`,
-/// encoded bytes for `pthread_setname_np`.  Defined only where a ceiling
-/// exists: a platform without one publishes no such attribute at all, and
-/// `test_threading.test_set_name` reads that absence as "do not truncate".
+/// `_thread._get_name` / `_thread.set_name`, on the platforms that have the
+/// calls behind them.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-const NAME_MAXLEN: usize = if cfg!(windows) {
-    32_766
-} else if cfg!(target_os = "linux") {
-    15
-} else {
-    63
-};
+mod thread_name {
+    use super::*;
 
-#[cfg(windows)]
-fn current_thread_name() -> Result<PyObjectRef, crate::PyError> {
-    // An unnamed thread is reported as absent by older Windows builds;
-    // that state is reported as the empty string.
-    let units = rustpython_host_env::thread::current_thread_name_wide().unwrap_or_default();
-    Ok(pyre_object::w_str_from_wtf8_managed(
-        rustpython_wtf8::Wtf8Buf::from_wide(&units),
-    ))
-}
+    /// `_thread._NAME_MAXLEN` — the platform's own ceiling on a thread name and
+    /// the unit it counts in: UTF-16 code units for `SetThreadDescription`,
+    /// encoded bytes for `pthread_setname_np`.  Defined only where a ceiling
+    /// exists: a platform without one publishes no such attribute at all, and
+    /// `test_threading.test_set_name` reads that absence as "do not truncate".
+    pub(super) const NAME_MAXLEN: usize = if cfg!(windows) {
+        32_766
+    } else if cfg!(target_os = "linux") {
+        15
+    } else {
+        63
+    };
 
-#[cfg(windows)]
-fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
-    // Windows counts UTF-16 code units, stops at the first NUL, and
-    // truncates without splitting a surrogate pair.
-    let all: Vec<u16> = unsafe { pyre_object::w_str_get_wtf8(w_name) }
-        .encode_wide()
-        .collect();
-    let nul = all.iter().position(|&unit| unit == 0).unwrap_or(all.len());
-    let mut end = nul.min(NAME_MAXLEN);
-    if end < all.len()
-        && end > 0
-        && (0xD800..=0xDBFF).contains(&all[end - 1])
-        && (0xDC00..=0xDFFF).contains(&all[end])
-    {
-        end -= 1;
-    }
-    let wide: Vec<u16> = all[..end].iter().copied().chain([0]).collect();
-    rustpython_host_env::thread::set_current_thread_name_wide(&wide).map_err(|error| {
-        crate::PyError::os_error(format!(
-            "SetThreadDescription failed with HRESULT 0x{:08x}",
-            error.raw_os_error().unwrap_or(0) as u32
+    #[cfg(windows)]
+    fn current_thread_name() -> Result<PyObjectRef, crate::PyError> {
+        // An unnamed thread is reported as absent by older Windows builds;
+        // that state is reported as the empty string.
+        let units = rustpython_host_env::thread::current_thread_name_wide().unwrap_or_default();
+        Ok(pyre_object::w_str_from_wtf8_managed(
+            rustpython_wtf8::Wtf8Buf::from_wide(&units),
         ))
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
-    let mut buffer = [0u8; NAME_MAXLEN + 1];
-    let status = unsafe {
-        libc::pthread_getname_np(
-            libc::pthread_self(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if status != 0 {
-        return Err(crate::PyError::os_error_syscall(status, PY_NULL));
     }
-    let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-    Ok(buffer[..len].to_vec())
-}
 
-#[cfg(target_os = "macos")]
-fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
-    let mut buffer = [0u8; NAME_MAXLEN + 1];
-    let status = unsafe {
-        libc::pthread_getname_np(
-            libc::pthread_self(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if status != 0 {
-        return Err(crate::PyError::os_error_syscall(status, PY_NULL));
-    }
-    let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
-    Ok(buffer[..len].to_vec())
-}
-
-/// The filesystem encoding of a name under the `replace` error handler, which
-/// is what `_thread.set_name` encodes with: no str can fail to encode, and a
-/// lone surrogate - which has no UTF-8 spelling - becomes `?` rather than an
-/// exception.  `threading.Thread._bootstrap_inner` guards `_set_os_name` for
-/// `OSError` alone, so a name that raised anything else would leave the thread
-/// unregistered and its `_started` event unset, hanging `Thread.start()`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn fsencode_name_replace(w_name: PyObjectRef) -> Vec<u8> {
-    let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_name) };
-    let mut encoded = Vec::with_capacity(wtf8.len());
-    let mut buffer = [0u8; 4];
-    for code_point in wtf8.code_points() {
-        match code_point.to_char() {
-            Some(ch) => encoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes()),
-            None => encoded.push(b'?'),
+    #[cfg(windows)]
+    fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
+        // Windows counts UTF-16 code units, stops at the first NUL, and
+        // truncates without splitting a surrogate pair.
+        let all: Vec<u16> = unsafe { pyre_object::w_str_get_wtf8(w_name) }
+            .encode_wide()
+            .collect();
+        let nul = all.iter().position(|&unit| unit == 0).unwrap_or(all.len());
+        let mut end = nul.min(NAME_MAXLEN);
+        if end < all.len()
+            && end > 0
+            && (0xD800..=0xDBFF).contains(&all[end - 1])
+            && (0xDC00..=0xDFFF).contains(&all[end])
+        {
+            end -= 1;
         }
+        let wide: Vec<u16> = all[..end].iter().copied().chain([0]).collect();
+        rustpython_host_env::thread::set_current_thread_name_wide(&wide).map_err(|error| {
+            crate::PyError::os_error(format!(
+                "SetThreadDescription failed with HRESULT 0x{:08x}",
+                error.raw_os_error().unwrap_or(0) as u32
+            ))
+        })
     }
-    encoded
-}
 
-/// `pthread_setname_np` takes the encoded name, so the ceiling counts BYTES
-/// and the cut lands wherever `NAME_MAXLEN` falls - mid-sequence included.
-/// `_get_name` decodes what the platform kept with `surrogateescape`, so a
-/// severed trailing sequence comes back as the lone surrogates spelling those
-/// bytes; backing the cut off to a character boundary would answer a different
-/// name than the one the platform holds.
-///
-/// Called through `libc` rather than `rustpython_host_env::thread`, whose
-/// setter takes a `&str` and so can express neither the lossy encoding nor a
-/// byte-exact cut; `current_thread_name` reads its counterpart the same way.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
-    let mut encoded = fsencode_name_replace(w_name);
-    if let Some(nul) = encoded.iter().position(|&byte| byte == 0) {
-        encoded.truncate(nul);
-    }
-    encoded.truncate(NAME_MAXLEN);
-    let name = std::ffi::CString::new(encoded).expect("truncated at the first NUL above");
     #[cfg(target_os = "linux")]
-    let status = unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+    fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
+        let mut buffer = [0u8; NAME_MAXLEN + 1];
+        let status = unsafe {
+            libc::pthread_getname_np(
+                libc::pthread_self(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+        }
+        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        Ok(buffer[..len].to_vec())
+    }
+
     #[cfg(target_os = "macos")]
-    let status = unsafe { libc::pthread_setname_np(name.as_ptr()) };
-    if status != 0 {
-        return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+    fn current_thread_name() -> Result<Vec<u8>, crate::PyError> {
+        let mut buffer = [0u8; NAME_MAXLEN + 1];
+        let status = unsafe {
+            libc::pthread_getname_np(
+                libc::pthread_self(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+        }
+        let len = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        Ok(buffer[..len].to_vec())
     }
-    Ok(())
-}
 
-#[cfg(windows)]
-#[crate::pyre_function]
-fn get_thread_name() -> Result<PyObjectRef, crate::PyError> {
-    current_thread_name()
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[crate::pyre_function]
-fn get_thread_name() -> Result<PyObjectRef, crate::PyError> {
-    // `PyUnicode_DecodeFSDefault` - `surrogateescape`, so a name the platform
-    // truncated mid-sequence reads back as the lone surrogates spelling the
-    // bytes that survived.
-    Ok(crate::gateway::fsdecode_filename_bytes(
-        &current_thread_name()?,
-    ))
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-#[crate::pyre_function]
-fn set_thread_name(name: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
-    if unsafe { !pyre_object::is_str(name) } {
-        let type_name = crate::type_methods::clinic_arg_type_name(name);
-        return Err(crate::PyError::type_error(format!(
-            "set_name() argument 'name' must be str, not {type_name}"
-        )));
+    /// The filesystem encoding of a name under the `replace` error handler, which
+    /// is what `_thread.set_name` encodes with: no str can fail to encode, and a
+    /// lone surrogate - which has no UTF-8 spelling - becomes `?` rather than an
+    /// exception.  `threading.Thread._bootstrap_inner` guards `_set_os_name` for
+    /// `OSError` alone, so a name that raised anything else would leave the thread
+    /// unregistered and its `_started` event unset, hanging `Thread.start()`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fsencode_name_replace(w_name: PyObjectRef) -> Vec<u8> {
+        let wtf8 = unsafe { pyre_object::w_str_get_wtf8(w_name) };
+        let mut encoded = Vec::with_capacity(wtf8.len());
+        let mut buffer = [0u8; 4];
+        for code_point in wtf8.code_points() {
+            match code_point.to_char() {
+                Some(ch) => encoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes()),
+                None => encoded.push(b'?'),
+            }
+        }
+        encoded
     }
-    // Both hosts take the string object itself: each counts the ceiling in its
-    // own unit and encodes for its own call.
-    set_current_thread_name(name)?;
-    Ok(w_none())
+
+    /// `pthread_setname_np` takes the encoded name, so the ceiling counts BYTES
+    /// and the cut lands wherever `NAME_MAXLEN` falls - mid-sequence included.
+    /// `_get_name` decodes what the platform kept with `surrogateescape`, so a
+    /// severed trailing sequence comes back as the lone surrogates spelling those
+    /// bytes; backing the cut off to a character boundary would answer a different
+    /// name than the one the platform holds.
+    ///
+    /// Called through `libc` rather than `rustpython_host_env::thread`, whose
+    /// setter takes a `&str` and so can express neither the lossy encoding nor a
+    /// byte-exact cut; `current_thread_name` reads its counterpart the same way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn set_current_thread_name(w_name: PyObjectRef) -> Result<(), crate::PyError> {
+        let mut encoded = fsencode_name_replace(w_name);
+        if let Some(nul) = encoded.iter().position(|&byte| byte == 0) {
+            encoded.truncate(nul);
+        }
+        encoded.truncate(NAME_MAXLEN);
+        let name = std::ffi::CString::new(encoded).expect("truncated at the first NUL above");
+        #[cfg(target_os = "linux")]
+        let status = unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+        #[cfg(target_os = "macos")]
+        let status = unsafe { libc::pthread_setname_np(name.as_ptr()) };
+        if status != 0 {
+            return Err(crate::PyError::os_error_syscall(status, PY_NULL));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[crate::pyre_function]
+    pub(super) fn get_thread_name() -> Result<PyObjectRef, crate::PyError> {
+        current_thread_name()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[crate::pyre_function]
+    pub(super) fn get_thread_name() -> Result<PyObjectRef, crate::PyError> {
+        // `PyUnicode_DecodeFSDefault` - `surrogateescape`, so a name the platform
+        // truncated mid-sequence reads back as the lone surrogates spelling the
+        // bytes that survived.
+        Ok(crate::gateway::fsdecode_filename_bytes(
+            &current_thread_name()?,
+        ))
+    }
+
+    #[crate::pyre_function]
+    pub(super) fn set_thread_name(name: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+        if unsafe { !pyre_object::is_str(name) } {
+            let type_name = crate::type_methods::clinic_arg_type_name(name);
+            return Err(crate::PyError::type_error(format!(
+                "set_name() argument 'name' must be str, not {type_name}"
+            )));
+        }
+        // Both hosts take the string object itself: each counts the ceiling in its
+        // own unit and encodes for its own call.
+        set_current_thread_name(name)?;
+        Ok(w_none())
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__thread_name.rs"
+        ));
+    }
 }
 
 crate::py_module! {
@@ -3246,14 +3269,14 @@ crate::py_module! {
         // name the platform never stored.
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
-            crate::__pyre_store!(ns, "_NAME_MAXLEN", w_int_new(NAME_MAXLEN as i64));
+            crate::__pyre_store!(ns, "_NAME_MAXLEN", w_int_new(thread_name::NAME_MAXLEN as i64));
             crate::__pyre_store!(ns, "_get_name", crate::gateway::with_module(
                     "_thread",
-                    crate::interp2app!("_get_name", get_thread_name),
+                    crate::interp2app!("_get_name", thread_name::get_thread_name),
                 ));
             crate::__pyre_store!(ns, "set_name", crate::gateway::with_module(
                     "_thread",
-                    crate::interp2app!("set_name", set_thread_name),
+                    crate::interp2app!("set_name", thread_name::set_thread_name),
                 ));
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

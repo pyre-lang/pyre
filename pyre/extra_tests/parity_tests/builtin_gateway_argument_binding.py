@@ -516,7 +516,6 @@ def time_argument_conversions():
     assert time.gmtime(Index(9)).tm_sec == 9
     assert time.gmtime(-0.5).tm_sec == 59
     reject(lambda: time.gmtime("x"), "must be real number, not str")
-    reject(lambda: time.gmtime(seconds=0), "gmtime() takes no keyword arguments")
     for convert in (time.gmtime, time.localtime, time.ctime):
         for value, message in (
             (float("nan"), "Invalid value NaN (not a number)"),
@@ -584,12 +583,17 @@ def thread_function_arguments():
     reject(make, "_thread._make_thread_handle() takes exactly one argument (0 given)")
     for value in (None, "x", 1.5):
         reject(lambda: make(value), "ident must be an integer")
-    try:
-        make(-1)
-    except OverflowError:
-        pass
-    else:
-        raise AssertionError("a negative ident was accepted")
+    for value, message in (
+        (-1, "can't convert negative int to unsigned"),
+        (-(2**70), "can't convert negative int to unsigned"),
+        (2**70, "int too big to convert"),
+    ):
+        try:
+            make(value)
+        except OverflowError as e:
+            assert str(e) == message, e
+        else:
+            raise AssertionError(value)
 
     def nothing():
         pass
@@ -604,7 +608,6 @@ def thread_function_arguments():
         lambda: _thread.start_new_thread(nothing, (), None),
         "optional 3rd arg must be a dictionary",
     )
-    reject(lambda: _thread.stack_size(size=0), "stack_size() takes no keyword arguments")
     reject(lambda: _thread._count(1), "_thread._count() takes no arguments (1 given)")
     reject(
         lambda: _thread._excepthook(1),

@@ -2695,14 +2695,13 @@ mod tests {
         // top-level EC in a process; each must cache the same action pointer
         // without adding another process-lifetime Box/actionflag entry.
         let first = setup_exec_context();
-        let first_action = first
-            .check_signal_action
-            .expect("runtime setup installs signal action");
+        let first_action = first.check_signal_action;
+        assert!(
+            !first_action.is_null(),
+            "runtime setup installs signal action"
+        );
         let second = setup_exec_context();
-        let second_action = second
-            .check_signal_action
-            .expect("repeated runtime setup installs signal action");
-        assert!(std::ptr::addr_eq(first_action, second_action));
+        assert!(std::ptr::eq(first_action, second.check_signal_action));
         set_last_exec_ctx(std::ptr::null());
     }
 }
