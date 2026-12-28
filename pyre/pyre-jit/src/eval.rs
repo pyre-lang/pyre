@@ -12367,7 +12367,7 @@ fn run_compiled_tuple_hash_from_frame(
                 crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
                     // The walk closed at the merge point.
                     // `pyjitpl.py raise_continue_running_normally`.
-                    let (green, len, acc, i, w_tuple) = tuple_hash_continue_args(&live)
+                    let (green, len, acc, i, w_tuple) = tuple_hash_continue_args(live.reds())
                         .expect("jitexc.py ContinueRunningNormally carries every portal argument");
                     let w_type = green.unwrap_or_else(|| roots.get(w_type_base));
                     return TupleHashRun::ContinueRunningNormally {
@@ -12566,6 +12566,7 @@ fn run_compiled_unpack_iterable(
         match resolution {
             Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                 let reds: Vec<i64> = live
+                    .reds()
                     .iter()
                     .filter_map(|v| match v {
                         majit_ir::Value::Int(i) => Some(*i),
@@ -13435,6 +13436,7 @@ fn drive_list_extend_trace(
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
                     // `ContinueRunningNormally`: `portal_ptr(*args)`.
                     let reds: Vec<i64> = live
+                        .reds()
                         .iter()
                         .filter_map(|v| match v {
                             majit_ir::Value::Int(i) => Some(*i),
@@ -13909,7 +13911,7 @@ fn run_compiled_update_set(
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                     let tp = roots.get(base);
                     break Some(
-                        update_set_crn_from_live(&live, tp)
+                        update_set_crn_from_live(live.reds(), tp)
                             .expect("a compiled bridge continues with every portal red"),
                     );
                 }
@@ -14931,7 +14933,7 @@ fn run_compiled_filter(
             );
             match resolution {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
-                    if let Some(root_base) = live.iter().find_map(|v| match v {
+                    if let Some(root_base) = live.reds().iter().find_map(|v| match v {
                         majit_ir::Value::Int(i) => Some(*i),
                         _ => None,
                     }) {
@@ -15170,7 +15172,7 @@ fn drive_unpack_into_trace(
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
                     // `ContinueRunningNormally`: the portal re-enters with
                     // the reds the exception carries.
-                    if let Some(root_base) = live.iter().find_map(|v| match v {
+                    if let Some(root_base) = live.reds().iter().find_map(|v| match v {
                         majit_ir::Value::Int(i) => Some(*i),
                         _ => None,
                     }) {
@@ -16001,7 +16003,7 @@ fn run_compiled_sortkey(
                 match resolution {
                     crate::call_jit::BridgeResolution::CompiledContinueLive(live) => {
                         // `raise_continue_running_normally` → `portal_ptr(*args)`.
-                        if let Some((i, list_w, w_callable)) = sortkey_continue_reds(&live) {
+                        if let Some((i, list_w, w_callable)) = sortkey_continue_reds(live.reds()) {
                             return pyre_interpreter::call::SortkeyMergeOutcome::ContinueReds {
                                 i,
                                 list_w,
