@@ -24806,7 +24806,7 @@ fn alias_subst_transparent_inner_layout_sees_i64() {
     assert!(!spelling.contains("TypeVar"), "{spelling}");
 }
 
-fn holder_type_var() -> serde_json::Value {
+pub(in crate::front::mir) fn holder_type_var() -> serde_json::Value {
     serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
 }
 
@@ -38285,7 +38285,9 @@ fn object_gcarray_to_vec_calls_native_copy() {
         header.concretetype(),
         Some(crate::front::mir::rust_vec_header_lltype(
             majit_ir::rvec::VecItemKind::Ref,
-            Some("*mut PyObject")
+            Some("*mut PyObject"),
+            None,
+            &Default::default(),
         ))
     );
     assert!(
@@ -43935,6 +43937,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&mut super::Lowering<
         &program_oopspec,
         None,
         Some(state.struct_fields()),
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )
@@ -45513,7 +45516,7 @@ pub(in crate::front::mir) fn type_decl_alias(
 /// `type Alias<T, const N: usize> = …`. Parameter counts live on
 /// `generics` so the alias peel can match a use site
 /// (`Bookkeeper.getdesc`).
-fn type_decl_generic_alias(
+pub(in crate::front::mir) fn type_decl_generic_alias(
     id: u64,
     path: &[&str],
     type_params: &[&str],
@@ -49858,7 +49861,7 @@ fn intern_result_from_unwrap_call_llbc(
     )
 }
 
-fn fieldless_enum_decl(def_id: u64, path: &[&str]) -> serde_json::Value {
+pub(in crate::front::mir) fn fieldless_enum_decl(def_id: u64, path: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "def_id": def_id,
         "item_meta": interior_meta(path, true),
@@ -85116,6 +85119,7 @@ fn lower_unstructured_order(
         super::empty_hint_set(),
         None,
         Some(&struct_fields),
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         Some(&cache),
     )?;
@@ -112983,5 +112987,363 @@ fn sre_get_code_window_of_a_raw_field_has_no_cast_ptr_to_int() {
         [],
         "graph={}",
         graph.dump()
+    );
+}
+
+/// `for raw in c_bases(w_type)` walks a `Vec` by value and returns from
+/// inside the loop. It is a list iterator (`rlist.py` `ListIteratorRepr`),
+/// so no `vec::IntoIter::next` call is left.
+#[test]
+fn by_value_vec_loop_with_an_early_return_is_a_list_iterator() {
+    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        interpreter,
+        "pyre_interpreter::cpyext::typeobject::find_slot",
+    )
+    .expect("lower find_slot");
+    let next_targets: Vec<String> = window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().is_some_and(|leaf| leaf.ends_with("next")) => {
+                Some(segments.join("::"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(next_targets, ["__iter_next"], "graph={}", graph.dump());
+}
+
+/// `Vec<*mut CPyTypeObject>` stores addresses of a raw struct: `history.py`
+/// `getkind` of that `Ptr` is `'int'`, so `c_bases` builds and appends
+/// through the `_i` helpers. `Vec<PyObjectRef>` stays `'ref'`.
+#[test]
+fn vec_of_raw_struct_pointers_has_int_items() {
+    let Some(interpreter) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        interpreter,
+        "pyre_interpreter::cpyext::typeobject::c_bases",
+    )
+    .expect("lower c_bases");
+    let mut helpers: Vec<String> = window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments
+                .last()
+                .filter(|leaf| leaf.starts_with("ll_vec_"))
+                .cloned(),
+            _ => None,
+        })
+        .collect();
+    helpers.sort();
+    helpers.dedup();
+    assert!(
+        helpers.contains(&"ll_vec_newemptylist_i".to_string())
+            && helpers.iter().all(|leaf| !leaf.contains("push_r")
+                && !leaf.contains("append_r")
+                && !leaf.contains("newemptylist_r")),
+        "helpers={helpers:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `mem::take(&mut self.f)` of a `Vec` field with one-word items copies the
+/// header out, then stores an empty header word by word. The items are one
+/// word, so the value is int-kinded, and integer zero is not an empty `Vec`.
+#[test]
+fn mem_take_of_a_one_word_item_vec_field_moves_the_header_out() {
+    use crate::model::{CallTarget, LinkArg, OpKind, VecFieldPart};
+
+    // `fn take_items(holder: &mut Holder) -> Vec<usize> { mem::take(&mut holder.items) }`
+    let holder = named_adt(1, vec![]);
+    let holder_ref = serde_json::json!({"Ref": [{"Erased": null}, holder, "Mut"]});
+    let items = vec_of(usize_ty());
+    let borrow = serde_json::json!({"Ref": [{"Erased": null}, items, "Mut"]});
+    let items_place = serde_json::json!({
+        "kind": {"Projection": [deref_place(1, &holder_ref, &holder), {"Field": [null, 0]}]},
+        "ty": items
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            // `Vec` is a foreign type, so its fields are not declared.
+            opaque_type_decl(0, &["alloc", "vec", "Vec"]),
+            type_decl_struct(
+                1,
+                &["fixture", "Holder"],
+                vec![struct_field_json("items", items.clone())],
+            ),
+        ],
+        vec![
+            subject_decl(
+                "take_items",
+                1,
+                vec![holder_ref.clone()],
+                items.clone(),
+                vec![
+                    local_of(0, &items),
+                    local_of(1, &holder_ref),
+                    local_of(2, &borrow),
+                ],
+                vec![
+                    bb(
+                        vec![assign_stmt(
+                            place_of(2, &borrow),
+                            ref_rvalue(items_place, "Mut"),
+                        )],
+                        call_term(
+                            1,
+                            vec![move_op(place_of(2, &borrow))],
+                            place_of(0, &items),
+                            1,
+                            2,
+                        ),
+                    ),
+                    bb(vec![], serde_json::json!("Return")),
+                    bb(vec![], serde_json::json!("UnwindResume")),
+                ],
+            ),
+            opaque_decl(1, &["core", "mem", "take"], vec![borrow], items),
+        ],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "take_items").expect("lower take_items");
+    let ops = graph_ops(&graph);
+    let call_leaf = |kind: &OpKind| match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().cloned(),
+        _ => None,
+    };
+    let calls: Vec<String> = ops.iter().filter_map(|op| call_leaf(&op.kind)).collect();
+    assert!(
+        !calls.iter().any(|leaf| leaf == "take"),
+        "graph={}",
+        graph.dump()
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|leaf| leaf.starts_with("ll_vec_newemptylist")),
+        "graph={}",
+        graph.dump()
+    );
+    let (read, old) = ops
+        .iter()
+        .enumerate()
+        .find_map(|(at, op)| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "items" => {
+                // Either flag would make the value the field's address.
+                assert!(!field.inline_vec && !field.taken_by_address);
+                assert!(field.vec_part.is_none());
+                Some((at, op.result.clone().expect("read result")))
+            }
+            _ => None,
+        })
+        .expect("the old header is read");
+    let stores: Vec<(usize, Option<VecFieldPart>)> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(at, op)| match &op.kind {
+            OpKind::FieldWrite { field, .. } if field.name == "items" => Some((at, field.vec_part)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stores.iter().map(|(_, part)| *part).collect::<Vec<_>>(),
+        [
+            Some(VecFieldPart::Cap),
+            Some(VecFieldPart::Buf),
+            Some(VecFieldPart::Len)
+        ],
+        "graph={}",
+        graph.dump()
+    );
+    assert!(read < stores[0].0, "graph={}", graph.dump());
+    let moved = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "same_as" && *operand == old => op.result.clone(),
+            _ => None,
+        })
+        .expect("the moved value is its own variable");
+    let returned = graph.blocks.iter().any(|block| {
+        block.exits.iter().any(|link| {
+            link.args
+                .iter()
+                .any(|arg| *arg == LinkArg::Value(moved.clone()))
+        })
+    });
+    assert!(returned, "graph={}", graph.dump());
+    // A `len` of the moved value must not read the emptied field.
+    assert!(
+        super::views::gc_parent_inline_vec_field_var(&graph, &moved).is_none(),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+/// A `String` field is a three-word native header while its value is a GC
+/// `STR`, so `mem::take` of one is not a field exchange.
+#[test]
+fn mem_take_of_a_string_field_stays_a_call() {
+    use crate::model::{CallTarget, OpKind};
+
+    let Some(module) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::MODULE_ULLBC)
+    else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(
+        module,
+        "pyre_module::module::pyexpat::<Impl>::flush_character_buffer",
+    )
+    .expect("lower flush_character_buffer");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                if segments.last().is_some_and(|leaf| leaf == "take")
+        )),
+        "graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ops.iter().any(
+            |op| matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "char_buffer")
+        ),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+/// `mem::take(&mut t)` of a local tuple builds the default in place when every
+/// element has one. When a later element has none, the call stays and the
+/// defaults of the earlier elements are not left in front of it.
+#[test]
+fn mem_take_of_a_tuple_builds_every_element_default_or_none() {
+    let lower = |second: serde_json::Value| {
+        let tuple = tuple_ty(vec![vec_of(usize_ty()), second]);
+        let borrow = serde_json::json!({"Ref": [{"Erased": null}, tuple, "Mut"]});
+        let llbc = llbc_with_types(
+            "fixture",
+            vec![
+                vec_decl_json(),
+                type_decl_struct(
+                    1,
+                    &["fixture", "Custom"],
+                    vec![struct_field_json("word", usize_ty())],
+                ),
+            ],
+            vec![
+                subject_decl(
+                    "take_tuple",
+                    1,
+                    vec![tuple.clone()],
+                    tuple.clone(),
+                    vec![
+                        local_of(0, &tuple),
+                        local_of(1, &tuple),
+                        local_of(2, &borrow),
+                    ],
+                    vec![
+                        bb(
+                            vec![assign_stmt(
+                                place_of(2, &borrow),
+                                ref_rvalue(place_of(1, &tuple), "Mut"),
+                            )],
+                            call_term(
+                                1,
+                                vec![move_op(place_of(2, &borrow))],
+                                place_of(0, &tuple),
+                                1,
+                                2,
+                            ),
+                        ),
+                        bb(vec![], serde_json::json!("Return")),
+                        bb(vec![], serde_json::json!("UnwindResume")),
+                    ],
+                ),
+                opaque_decl(1, &["core", "mem", "take"], vec![borrow], tuple),
+            ],
+        );
+        let graph =
+            crate::test_support::lower_function(&llbc, "take_tuple").expect("lower take_tuple");
+        call_leafs(&graph_ops(&graph))
+    };
+
+    let built = lower(usize_ty());
+    assert!(!built.iter().any(|leaf| leaf == "take"), "calls={built:?}");
+    assert!(
+        built.iter().any(|leaf| leaf.starts_with("ll_vec_new")),
+        "calls={built:?}"
+    );
+    assert_eq!(lower(named_adt(1, vec![])), ["take"]);
+}
+
+/// `rstr.py` declares `STR` as `GcStruct('rpy_string')`, so a pointer to it
+/// is a GC pointer although the declaration holds only scalar words. A C
+/// struct of the same words is raw storage.
+#[test]
+fn the_rstr_str_layout_is_not_a_raw_word_owner() {
+    let c_struct = |def_id: u64, path: &[&str]| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(path, true),
+            "kind": {"Struct": [
+                {"name": "hash", "ty": window_usize(), "attr_info": null},
+                {"name": "length", "ty": window_usize(), "attr_info": null}
+            ]},
+            "layout": [{
+                "key": "aarch64-apple-darwin",
+                "value": {
+                    "size": 16,
+                    "align": 8,
+                    "variant_layouts": [{"field_offsets": [0, 8]}],
+                    "repr": {"repr_algo": "C", "align_modif": null, "transparent": false}
+                }
+            }]
+        })
+    };
+    let llbc = window_llbc(
+        vec![
+            c_struct(0, &["pyre_object", "unicodeobject", "Utf8Str"]),
+            c_struct(1, &["pyre_object", "capi", "Pair"]),
+        ],
+        vec![],
+    );
+    let gc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let (_, _, fields, ..) = super::derive_program_metadata(
+        &llbc,
+        &gc,
+        super::lltype::no_immutable_fields(),
+        &std::collections::HashSet::new(),
+        super::llbc_exception_class_hints(&llbc),
+    );
+    assert!(fields.raw_word_owner_contains("capi::Pair"));
+    assert!(!fields.raw_word_owner_contains("unicodeobject::Utf8Str"));
+    assert_eq!(
+        fields.erase_raw_struct_pointer("*mut capi::Pair"),
+        "*const u8"
+    );
+    assert_eq!(
+        fields.erase_raw_struct_pointer("*mut unicodeobject::Utf8Str"),
+        "*mut unicodeobject::Utf8Str"
     );
 }

@@ -12254,7 +12254,7 @@ fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
     }))
     .unwrap();
     let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
-    let lowering = inputs.lowering(&llbc, &body, "fixture");
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}).into());
     let ptr_ty = lowering
         .dest_overlay_ptr_lltype(&dest, GcKind::Raw)
@@ -12266,6 +12266,135 @@ fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
         panic!("overlay TO is Struct, got {:?}", ptr.TO);
     };
     assert_eq!(st._gckind, GcKind::Raw);
+
+    // With a layout, the pointer constant is the `Ptr` a value of that type
+    // is annotated with, not a second Struct built from the declaration.
+    let owner = "libffi_sys::ffi_cif";
+    let (layouts, _ids) = crate::test_support::raw_layout_table_for(&[owner]);
+    let mut registry = crate::front::StructFieldRegistry::default();
+    registry.fields.insert(
+        owner.to_string(),
+        vec![
+            ("abi".into(), "i64".into()),
+            ("arg_types".into(), "*mut *mut ffi_type".into()),
+            ("rtype".into(), "*mut libffi_sys::ffi_type".into()),
+        ],
+    );
+    registry.raw_word_owners.insert(owner.to_string());
+    // The pointee has no layout and no fields; the field is still a `Ptr`.
+    registry
+        .raw_word_owners
+        .insert("libffi_sys::ffi_type".to_string());
+    let registered = crate::annotator::bookkeeper::raw_pointer_lltype(
+        Some(&registry),
+        &layouts,
+        &format!("*mut {owner}"),
+    );
+    lowering.struct_fields = Some(&registry);
+    lowering.struct_layouts = layouts;
+    let overlay = lowering.dest_overlay_ptr_lltype(&dest, GcKind::Raw);
+    assert_eq!(overlay, registered);
+    let Some(LowLevelType::Ptr(ptr)) = overlay else {
+        panic!("a registered raw struct is Ptr(Struct), got {overlay:?}");
+    };
+    let PtrTarget::Struct(st) = &ptr.TO else {
+        panic!("overlay TO is Struct, got {:?}", ptr.TO);
+    };
+    let rtype = st.getattr_field_type("rtype");
+    assert!(
+        matches!(&rtype, Some(LowLevelType::Ptr(ptr)) if matches!(ptr.TO, PtrTarget::Opaque(_))),
+        "{rtype:?}"
+    );
+}
+
+/// `Struct._gckind` and `Struct._immutable_field` are declared (`lltype.py`),
+/// and `rewrite_op_getfield` accepts an immutable GC pointer field of a raw
+/// struct. A layout that reads its gckind off the fields does not change the
+/// first, and a missing layout does not lose the second.
+#[test]
+fn dest_overlay_keeps_a_raw_struct_with_an_immutable_gc_pointer_raw() {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+    use majit_charon_reader::ullbc::Unstructured;
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let gc_header = serde_json::json!({
+        "def_id": 0,
+        "item_meta": meta(&["fixture", "pyobject", "PyObject"]),
+        "kind": {"Struct": [{
+            "name": "ob_refcnt",
+            "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+            "attr_info": null
+        }]}
+    });
+    let mut view = serde_json::json!({
+        "def_id": 1,
+        "item_meta": meta(&["fixture", "ffi", "View"]),
+        "kind": {"Struct": [
+            {
+                "name": "w_obj",
+                "ty": {"RawPtr": [adt_node(0), "Mut"]},
+                "attr_info": null
+            },
+            {
+                "name": "len",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }
+        ]}
+    });
+    view["layout"] = c_layout();
+    let llbc = llbc_with_types("fixture", vec![gc_header, view], vec![]);
+    let gc = std::collections::HashSet::from([majit_ir::descr::StructId::from_canonical(
+        "pyobject::PyObject",
+    )]);
+    let immutable = std::collections::HashMap::from([(
+        "View".to_string(),
+        vec![("w_obj".to_string(), crate::model::ImmutableRank::Immutable)],
+    )]);
+    let (_, _, registry, _, _, _, _, _) =
+        super::derive_program_metadata(&llbc, &gc, &immutable, super::no_raw_alloc_flavor(), &[]);
+    let owner = "fixture::ffi::View";
+    assert!(registry.names_raw_word_owner(owner));
+
+    let body: Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
+    }))
+    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture");
+    lowering.gc_struct_ids = &gc;
+    lowering.immutable_fields = &immutable;
+    lowering.struct_fields = Some(&registry);
+    let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(1), "Mut"]}).into());
+    let mut overlay = |layouts| {
+        lowering.struct_layouts = layouts;
+        let overlay = lowering.dest_overlay_ptr_lltype(&dest, GcKind::Raw);
+        let item = crate::annotator::bookkeeper::raw_pointer_lltype(
+            Some(&registry),
+            &lowering.struct_layouts,
+            &format!("*mut {owner}"),
+        );
+        assert_eq!(overlay, item, "a constant and a Vec item are one Ptr");
+        let Some(LowLevelType::Ptr(ptr)) = overlay else {
+            panic!("a declared raw struct is Ptr(Struct), got {overlay:?}");
+        };
+        let PtrTarget::Struct(st) = ptr.TO else {
+            panic!("overlay TO is Struct, got {:?}", ptr.TO);
+        };
+        st
+    };
+
+    let declared = overlay(Default::default());
+    assert_eq!(declared._gckind, GcKind::Raw);
+    assert!(declared._immutable_field("w_obj").is_truthy());
+    assert!(!declared._immutable_field("len").is_truthy());
+
+    // The fixture layout has no row for the field, so the declared rank holds.
+    let (layouts, _ids) = crate::test_support::gc_layout_table_for(&[owner]);
+    let laid_out = overlay(layouts);
+    assert_eq!(laid_out._gckind, GcKind::Raw);
+    assert!(laid_out._immutable_field("w_obj").is_truthy());
 }
 
 #[test]
@@ -15013,14 +15142,26 @@ fn cross_crate_same_module_leaf_keeps_distinct_rows() {
             serde_json::json!({"Scalar": {"Integer": {"Unsigned": ty}}});
         decl
     }
+    // `a::same::Code` is a C struct, `b::same::Code` an instance.
+    let mut raw_code = code_with_field(0, &["a", "same", "Code"], "n", "U64");
+    raw_code["layout"] = c_layout();
+    // A fieldless enum has no class. `Mode` is the only one of its name; the
+    // name of `Kind` is also that of an instance.
     let a = llbc_with_types(
         "a",
-        vec![code_with_field(0, &["a", "same", "Code"], "n", "U64")],
+        vec![
+            raw_code,
+            crate::front::mir::tests::fieldless_enum_decl(1, &["a", "tags", "Mode"]),
+            crate::front::mir::tests::fieldless_enum_decl(2, &["a", "tags", "Kind"]),
+        ],
         vec![],
     );
     let b = llbc_with_types(
         "b",
-        vec![code_with_field(0, &["b", "same", "Code"], "m", "U32")],
+        vec![
+            code_with_field(0, &["b", "same", "Code"], "m", "U32"),
+            code_with_field(1, &["b", "gc", "Kind"], "k", "U32"),
+        ],
         vec![],
     );
     let mut facts = super::DuplicateLeafFacts::default();
@@ -15157,6 +15298,22 @@ fn cross_crate_same_module_leaf_keeps_distinct_rows() {
         !prog.struct_fields.fields.contains_key("same::Code"),
         "the merged program must not keep one row for the shared stripped key"
     );
+    // `get_type_flag` reads the flavor of the named struct (`descr.py`).
+    for (pointer, flag_spelling) in [
+        ("*mut a::same::Code", "*const u8"),
+        ("*mut b::same::Code", "*mut b::same::Code"),
+        ("*mut same::Code", "*mut same::Code"),
+        ("*mut Code<a::Arg>", "*mut Code<a::Arg>"),
+        ("*mut Mode", "*const u8"),
+        ("*mut a::tags::Mode", "*const u8"),
+        ("*mut Kind", "*mut Kind"),
+        ("*mut a::tags::Kind", "*const u8"),
+    ] {
+        assert_eq!(
+            prog.struct_fields.erase_raw_struct_pointer(pointer),
+            flag_spelling
+        );
+    }
     assert_ne!(
         prog.struct_ids
             .get("a::same::Code")
@@ -16856,6 +17013,7 @@ fn closure_args_tuple_items_join_the_cell_set() {
         &program_oopspec,
         None,
         None,
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )
@@ -18640,6 +18798,7 @@ fn moved_closure_args_tuple_keeps_mut_ref_cell_projection() {
         &program_oopspec,
         None,
         None,
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )
@@ -19337,6 +19496,7 @@ fn moved_generic_closure_args_tuple_keeps_mut_ref_cell_projection() {
         &program_oopspec,
         None,
         None,
+        Default::default(),
         crate::front::repr_binding::BindingKey::all_one(),
         None,
     )

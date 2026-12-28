@@ -89,6 +89,8 @@ pub struct Llbc {
     /// list; membership here is that missing layout, so `getkind` of the
     /// raw `Ptr` stays `'int'` across the linked input.
     raw_struct_paths: parking_lot::RwLock<Vec<String>>,
+    /// Structs and enums a pointer to is an address word, sorted.
+    raw_pointee_paths: parking_lot::RwLock<Vec<String>>,
     /// Structs whose `_alloc_flavor_<Struct>` marker is `"raw"`
     /// (`rclass.py getgcflavor` / `classdesc.get_param('_alloc_flavor_')`).
     /// A pointer to one is a raw-flavored `Ptr` in the annotator; `history.py`
@@ -700,6 +702,7 @@ impl Llbc {
             span_bodies,
             transparent_scalar_kinds: parking_lot::RwLock::new(Vec::new()),
             raw_struct_paths: parking_lot::RwLock::new(Vec::new()),
+            raw_pointee_paths: parking_lot::RwLock::new(Vec::new()),
             raw_alloc_flavor_paths: parking_lot::RwLock::new(Vec::new()),
             foldable_const_lits: parking_lot::RwLock::new(Vec::new()),
             eval_hook_graphs: parking_lot::RwLock::new(Vec::new()),
@@ -1144,6 +1147,26 @@ impl Llbc {
     /// linked translation input.
     pub fn is_raw_struct_path(&self, path: &str) -> bool {
         self.raw_struct_paths
+            .read()
+            .binary_search_by(|known| known.as_str().cmp(path))
+            .is_ok()
+    }
+
+    /// Merge the raw-storage struct and enum paths discovered across the
+    /// linked LLBC set. Entries are kept sorted.
+    pub fn register_raw_pointee_paths(&self, entries: impl IntoIterator<Item = String>) {
+        let mut paths = self.raw_pointee_paths.write();
+        for path in entries {
+            if let Err(index) = paths.binary_search(&path) {
+                paths.insert(index, path);
+            }
+        }
+    }
+
+    /// Whether a pointer to `path` is an address word: `path` is raw storage
+    /// in some artefact of the linked translation input.
+    pub fn is_raw_pointee_path(&self, path: &str) -> bool {
+        self.raw_pointee_paths
             .read()
             .binary_search_by(|known| known.as_str().cmp(path))
             .is_ok()

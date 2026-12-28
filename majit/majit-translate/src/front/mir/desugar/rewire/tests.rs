@@ -790,6 +790,8 @@ fn set_rust_vec_result(site: &mut super::DiscCombinatorSite) {
     site.result_rust_vec_lltype = Some(super::rust_vec_header_lltype(
         majit_ir::rvec::VecItemKind::Int,
         Some("usize"),
+        None,
+        &Default::default(),
     ));
 }
 

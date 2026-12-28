@@ -7654,8 +7654,7 @@ fn heuristic_struct_size_for_bh(cc: &CallControl, owner: &str) -> Option<usize> 
                 .map(|layout| layout.size)
                 .unwrap_or(std::mem::size_of::<usize>())
         } else {
-            let (_, field_type, size) =
-                type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs);
+            let (_, field_type, size) = cc.type_flag(field_type_str, None);
             if field_type == majit_ir::value::Type::Void || size == 0 {
                 continue;
             }

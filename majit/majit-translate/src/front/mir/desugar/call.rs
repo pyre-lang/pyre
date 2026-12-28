@@ -254,11 +254,19 @@ impl<'a> Lowering<'a> {
                 cast.set_concretetype(Some(rust_vec_header_lltype(
                     proj.kind,
                     Some(&proj.annotation_item),
+                    self.struct_fields,
+                    &self.struct_layouts,
                 )));
                 cast
             }
             None => {
-                stamp_rust_vec_header(&word, vec_ty, self.llbc);
+                stamp_rust_vec_header(
+                    &word,
+                    vec_ty,
+                    self.llbc,
+                    self.struct_fields,
+                    &self.struct_layouts,
+                );
                 word
             }
         };
@@ -1961,7 +1969,13 @@ impl<'a> Lowering<'a> {
                 vec![items, len],
                 self.value_type_of(&call.dest.ty),
             );
-            stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
+            stamp_rust_vec_header(
+                &result,
+                &call.dest.ty,
+                self.llbc,
+                self.struct_fields,
+                &self.struct_layouts,
+            );
             self.local_var[dest_local] = Some(LocalValue::One(result));
             let bb_id = self.emit_bb(mir_bb);
             let target_bb = self.block_id[target];
@@ -11592,6 +11606,8 @@ impl<'a> Lowering<'a> {
             &call.dest.ty,
             &result_ty_for_vec_stamp,
             self.llbc,
+            self.struct_fields,
+            &self.struct_layouts,
         );
         // A Ref-banked items-block result (`rlist.py` `ll_items`) keeps
         // the `tyref_to_value_type_with` record; CCHARP is Int-banked.
@@ -12131,6 +12147,14 @@ impl<'a> Lowering<'a> {
                 // real item: `call_result_ty` is Unsigned for every
                 // unsigned width.
                 let rust_vec_item_spelling = tyref_rust_vec_item_spelling(&call.dest.ty, self.llbc);
+                let rust_vec_header = rust_vec_kind.map(|kind| {
+                    rust_vec_header_lltype(
+                        kind,
+                        rust_vec_item_spelling.as_deref(),
+                        self.struct_fields,
+                        &self.struct_layouts,
+                    )
+                });
                 let call_result_ty = match rust_vec_item_spelling.as_deref() {
                     Some("usize" | "u64") => ValueType::Unsigned,
                     _ => self.value_type_of(&elem_tyref),
@@ -12148,7 +12172,7 @@ impl<'a> Lowering<'a> {
                         call_result_ty,
                         inner_item_ty: payload_ty,
                         rust_vec_kind,
-                        rust_vec_item_spelling,
+                        rust_vec_header,
                     });
             }
         }
@@ -13298,6 +13322,8 @@ impl<'a> Lowering<'a> {
             &call.dest.ty,
             &result_ty_for_vec_stamp,
             self.llbc,
+            self.struct_fields,
+            &self.struct_layouts,
         );
         // `hint` is `same_as` of its value (`jtransform.py`
         // `rewrite_op_hint`). `Function.getcode` is
@@ -15641,7 +15667,13 @@ impl Lowering<'_> {
             vec![n_var],
             ValueType::Int,
         );
-        stamp_rust_vec_header(&v, dest_ty, self.llbc);
+        stamp_rust_vec_header(
+            &v,
+            dest_ty,
+            self.llbc,
+            self.struct_fields,
+            &self.struct_layouts,
+        );
         let one_word = rust_vec_one_word_copy_struct_item(dest_ty, self.llbc);
         for (i, op) in operands.into_iter().enumerate() {
             let idx = self.emit_const_uint(mir_bb, i as u64);

@@ -4369,6 +4369,12 @@ fn adt_def_is_raw_storage_at(
     if type_decl_is_builtin_adt(td) {
         return false;
     }
+    // rstr `STR` is `GcStruct('rpy_string')` (`rstr.py`). It carries no
+    // `GcType` seed, so the field walk below would read its scalar words
+    // as raw storage.
+    if is_rstr_str_layout_declaration(td.item_meta.name_path_str()) {
+        return false;
+    }
     // A marked exception-class enum is the minted class, not a raw word
     // bag. `&E` must stay `Ref` so the parameter carries the class root.
     if matches!(&td.kind, TypeDeclKind::Enum(_)) {
@@ -5633,6 +5639,30 @@ pub(in crate::front::mir) fn borrowed_pointee_is_raw_enum(
             raw_alloc_flavor_structs,
             &mut Vec::new(),
         )
+}
+
+/// `path<args>` of the ADT node `node` declared at `path`, with every
+/// argument under its own declaration path ([`AdtHead::Declaration`]).
+///
+/// `rlist.py` `ListRepr` keeps `item_repr.lowleveltype`, the whole pointee
+/// type: two declarations that share a leaf, or two instantiations of one
+/// declaration, are different types.
+pub(in crate::front::mir) fn instantiated_decl_spelling(
+    node: &serde_json::Value,
+    path: &str,
+    llbc: &Llbc,
+) -> String {
+    let args = node
+        .as_object()
+        .and_then(|obj| obj.get("Adt"))
+        .and_then(serde_json::Value::as_object)
+        .map(|adt| render_adt_type_args(adt, llbc, 0, AdtHead::Declaration))
+        .unwrap_or_default();
+    if args.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}<{}>", args.join(","))
+    }
 }
 
 /// Class-root leaf of the Raw pointee behind one pointer word.
@@ -22919,12 +22949,13 @@ pub(crate) fn charon_type_value_to_ast_string(
     charon_type_value_to_ast_string_with(v, llbc, depth, no_tombstoned_leaves())
 }
 
-fn charon_type_value_to_ast_string_with(
+fn charon_type_value_to_ast_string_with<'a>(
     v: &serde_json::Value,
     llbc: &Llbc,
     depth: usize,
-    tombstoned: &std::collections::HashSet<String>,
+    head: impl Into<AdtHead<'a>>,
 ) -> String {
+    let tombstoned = head.into();
     if depth > 24 {
         return "??deep".to_string();
     }
@@ -24826,12 +24857,13 @@ fn type_arg_referent_is_raw_storage(
 /// through [`render_adt_suffix_type_args`] instead, so two declarations
 /// that share a leaf (`alloc::layout::Layout` beside
 /// `typeobject::Layout`) do not intern one `Result<Layout,_>::Ok`.
-pub(in crate::front::mir) fn render_adt_type_args(
+pub(in crate::front::mir) fn render_adt_type_args<'a>(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &Llbc,
     depth: usize,
-    tombstoned: &std::collections::HashSet<String>,
+    head: impl Into<AdtHead<'a>>,
 ) -> Vec<String> {
+    let tombstoned = head.into();
     // `value_type_inputs` is a OnceLock filled by `harvest_declared_gc_facts`.
     // That harvest walks `field_is_zst` → `is_unit_type` →
     // `charon_type_value_to_ast_string` → here. `OnceLock` is not
@@ -24846,6 +24878,18 @@ pub(in crate::front::mir) fn render_adt_type_args(
         .map(|inputs| (&inputs.gc_struct_ids, &inputs.raw_alloc_flavor_structs))
         .unwrap_or((&empty_gc_struct_ids, &empty_raw_alloc_flavor));
     let is_tuple = adt.get("builtin").and_then(serde_json::Value::as_str) == Some("Tuple");
+    // The leaf spelling names a type class; the declaration spelling names
+    // one type, and `Raw<T, 2>` is not `Raw<T, 4>`.
+    let const_args: Vec<String> = match tombstoned {
+        AdtHead::Leaf(_) => Vec::new(),
+        AdtHead::Declaration => type_decl_ref_generics(adt, llbc)
+            .and_then(|g| g.get("const_generics"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|len| charon_array_len_to_string(len, llbc))
+            .collect(),
+    };
     type_decl_ref_generics(adt, llbc)
         .and_then(|g| g.as_object())
         .and_then(|g| g.get("types"))
@@ -24897,10 +24941,45 @@ pub(in crate::front::mir) fn render_adt_type_args(
                         rendered
                     }
                 })
-                .filter(|s| s != "Global" && s != "RandomState")
-                .collect()
+                .collect::<Vec<_>>()
+        })
+        .map(|mut args| {
+            match tombstoned {
+                AdtHead::Leaf(_) => {
+                    args.retain(|arg| !["Global", "RandomState"].contains(&arg.as_str()))
+                }
+                AdtHead::Declaration => drop_std_default_args(adt, llbc, &mut args),
+            }
+            args.extend(const_args);
+            args
         })
         .unwrap_or_default()
+}
+
+/// Drop the default allocator and hasher of a standard container.
+///
+/// The allocator is the last type parameter of `Vec<T, A>`, `Box<T, A>` and
+/// `HashMap<K, V, S, A>`, and the hasher the one before it, or the last one of
+/// a declaration without an allocator. The same type in another position, or
+/// as the argument of any other declaration, tells two types apart
+/// (`lltype.py` `LowLevelType.__eq__`).
+fn drop_std_default_args(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    args: &mut Vec<String>,
+) {
+    let std_container = type_decl_ref_adt_id(adt)
+        .and_then(|id| llbc.type_by_id(id))
+        .and_then(|td| td.item_meta.name_path_str().split_once("::"))
+        .is_some_and(|(root, _)| matches!(root, "alloc" | "std" | "hashbrown"));
+    if !std_container {
+        return;
+    }
+    for default in ["alloc::alloc::Global", "std::hash::random::RandomState"] {
+        if args.len() > 1 {
+            args.pop_if(|last| last == default);
+        }
+    }
 }
 
 /// One shared `Ref` whose referent is a `Slice`. `&&[T]` is one pointer
@@ -26435,6 +26514,21 @@ fn marked_exception_ast_name(llbc: &Llbc, name_path: &str) -> Option<String> {
     ))
 }
 
+/// How a rendered type names an ADT.
+#[derive(Clone, Copy)]
+pub(in crate::front::mir) enum AdtHead<'a> {
+    /// The leaf, or the module path of a leaf in this set of duplicates.
+    Leaf(&'a std::collections::HashSet<String>),
+    /// The full declaration path. The spelling is one type, not a class key.
+    Declaration,
+}
+
+impl<'a> From<&'a std::collections::HashSet<String>> for AdtHead<'a> {
+    fn from(tombstoned: &'a std::collections::HashSet<String>) -> Self {
+        AdtHead::Leaf(tombstoned)
+    }
+}
+
 /// CAST head of one ADT declaration path.
 ///
 /// A marked exception class is its intern key. A withdrawn duplicate leaf
@@ -26444,14 +26538,16 @@ fn marked_exception_ast_name(llbc: &Llbc, name_path: &str) -> Option<String> {
 /// harvested field spelling matches
 /// [`crate::front::std_identity::is_std_cell_wrapper_path`]. Every other
 /// ADT keeps the TypeDecl leaf.
-fn adt_ast_head(
-    llbc: &Llbc,
-    name_path: &str,
-    tombstoned: &std::collections::HashSet<String>,
-) -> String {
+///
+/// [`AdtHead::Declaration`] keeps the whole path of every ADT but the marked
+/// exception class.
+fn adt_ast_head(llbc: &Llbc, name_path: &str, head: AdtHead<'_>) -> String {
     if let Some(key) = marked_exception_ast_name(llbc, name_path) {
         return key;
     }
+    let AdtHead::Leaf(tombstoned) = head else {
+        return name_path.to_string();
+    };
     if crate::front::std_identity::is_std_cell_wrapper_path(name_path) {
         return super::class_identity_spelling(name_path, tombstoned);
     }
@@ -26475,12 +26571,13 @@ fn adt_one_word_copy_struct_vec_ast(
 }
 
 /// Format a Charon `Adt` type body (`{"id": …, "generics": {"types": […]}}`).
-pub(in crate::front::mir) fn charon_adt_to_ast_string(
+pub(in crate::front::mir) fn charon_adt_to_ast_string<'a>(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &Llbc,
     depth: usize,
-    tombstoned: &std::collections::HashSet<String>,
+    head: impl Into<AdtHead<'a>>,
 ) -> String {
+    let tombstoned = head.into();
     if let Some(ast) = adt_one_word_copy_struct_vec_ast(adt, llbc) {
         return ast;
     }
