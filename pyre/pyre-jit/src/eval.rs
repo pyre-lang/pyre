@@ -7974,8 +7974,8 @@ fn jitcode_constants_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcR
 /// The `payload.w_code` half of the population the comment above
 /// describes, registered separately so a failing root names it.
 ///
-/// `walk_jitcode_code_roots` forwards each `payload.w_code` slot on every
-/// minor and marks it on majors: `PyCode` is a nursery `W_Root`
+/// `walk_jitcode_code_roots` forwards the `payload.w_code` slots written since
+/// the last collection on a minor and marks every slot on majors: `PyCode` is a nursery `W_Root`
 /// (`malloc_typed_managed` / `malloc_fixedsize`). `JitCell` / `ConstPtr`
 /// GCREFs are walked separately.
 fn jitcode_code_root_walker_area(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
