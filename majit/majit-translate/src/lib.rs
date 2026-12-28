@@ -7636,13 +7636,14 @@ fn analyze_pipeline_from_module_paths(
         ),
         // `gc_rawrefcount_enabled` is the port's query for whether
         // `rawrefcount.init` has run, which `pyobject.py as_pyobj` does
-        // not need upstream. `gc_rawrefcount_next_finalize` is the
-        // port's finalizer queue beside `next_dead`. The seven upstream
+        // not need upstream. `gc_rawrefcount_next_finalize` and
+        // `gc_rawrefcount_next_garbage` are the port's finalizer and cycle
+        // queues beside `next_dead`. The seven upstream
         // wrappers (`from_obj`, `to_obj`, `create_link_pypy`,
         // `create_link_pyobj`, `mark_deallocating`, `next_dead`, `init`)
         // go through the ExtRegistryEntry shape
         // (`rawrefcount.py Entry.specialize_call`) to the
-        // `gc_rawrefcount_*` llops. Mirror addresses on these two
+        // `gc_rawrefcount_*` llops. Mirror addresses on these
         // remaining stubs are native words (`u64`, as for
         // `shadow_stack::push`).
         (
@@ -7656,6 +7657,15 @@ fn analyze_pipeline_from_module_paths(
         ),
         (
             vec!["majit_gc".into(), "gc_rawrefcount_next_finalize".into()],
+            Signature::new(vec![], None, None),
+            Some("u64".into()),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            vec!["majit_gc".into(), "gc_rawrefcount_next_garbage".into()],
             Signature::new(vec![], None, None),
             Some("u64".into()),
             None,

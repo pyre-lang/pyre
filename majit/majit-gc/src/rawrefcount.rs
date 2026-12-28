@@ -119,9 +119,11 @@ pub(crate) struct RawRefCount {
     /// How many of a mirror's references are held by the blocks in
     /// [`RawRefCount::c_edges`], keyed by mirror.
     pub(crate) c_discount: AddressMap<isize>,
-    /// Set when a link died while the mirror kept references from the C side:
-    /// blocks that only the embedder can now break apart.
-    pub(crate) c_garbage: bool,
+    /// Mirrors whose link died while they kept references from the C side:
+    /// blocks that only the embedder can now break apart.  Each is queued with
+    /// a reference of the queue's own, `delete_garbage`'s: breaking one apart
+    /// can take the last other reference to the next.
+    pub(crate) c_garbage: Vec<usize>,
 }
 
 /// Claims the finalizer of a block whose linked object has just been found

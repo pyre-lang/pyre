@@ -1055,7 +1055,7 @@ pub(super) fn borrow_from(container: *mut CPyObject, w_item: PyObjectRef) -> *mu
 }
 
 /// Release everything a dying container mirror borrowed on C's behalf.
-fn release_borrowed(container: *mut CPyObject) {
+pub(super) fn release_borrowed(container: *mut CPyObject) {
     let owned = BORROWED.take(container as usize);
     for item in owned.into_iter().flatten() {
         unsafe { decref(item as *mut CPyObject) };
@@ -1198,7 +1198,7 @@ pub(super) fn item_array_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
 
 /// Drop the array a dying container mirror handed out, and the references it
 /// owned with it.
-fn forget_items(raw: usize) {
+pub(super) fn forget_items(raw: usize) {
     let array = ITEM_ARRAYS.take(raw);
     release_item_array(array);
 }

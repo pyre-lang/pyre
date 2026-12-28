@@ -5108,6 +5108,17 @@ impl MiniMarkGC {
         }
     }
 
+    /// The next mirror [`Self::_rrc_free`] left references on, or zero.
+    ///
+    /// The caller gets the reference the queue held.
+    pub fn rawrefcount_next_garbage(&mut self) -> usize {
+        if self.rrc.enabled {
+            self.rrc.c_garbage.pop().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
     /// incminimark.py `rawrefcount_next_dead`.  Zero when the queue
     /// is empty.
     pub fn rawrefcount_next_dead(&mut self) -> usize {
@@ -5144,10 +5155,9 @@ impl MiniMarkGC {
     /// the same entry points so that function stays dealloc-only.
     fn rrc_invoke_cpyext_drain(&mut self) {
         if self.rrc.enabled
-            && (!self.rrc.finalize_pending.is_empty() || self.rrc.c_garbage)
+            && (!self.rrc.finalize_pending.is_empty() || !self.rrc.c_garbage.is_empty())
             && let Some(trigger) = self.rrc.dealloc_trigger
         {
-            self.rrc.c_garbage = false;
             trigger();
         }
     }
@@ -5226,7 +5236,7 @@ impl MiniMarkGC {
                     // entry has to be removed by hand.
                     self.rrc.p_dict.remove(&obj);
                 }
-                self._rrc_free(mirror);
+                self._rrc_free(mirror, list);
             }
             return;
         }
@@ -5266,7 +5276,7 @@ impl MiniMarkGC {
             }
             still_young.push(mirror);
         } else {
-            self._rrc_free(mirror);
+            self._rrc_free(mirror, list);
         }
     }
 
@@ -5277,7 +5287,7 @@ impl MiniMarkGC {
     /// with raw `free`; a LIGHT mirror with external references is merely
     /// unlinked. The ordinary share still queues a zero-count mirror for its
     /// type-specific C deallocator.
-    fn _rrc_free(&mut self, mirror: usize) {
+    fn _rrc_free(&mut self, mirror: usize, list: RrcList) {
         let header = rawrefcount::pyobj(mirror);
         let mut rc = unsafe { (*header).ob_refcnt };
         debug_assert!(rc < rawrefcount::REFCNT_IMMORTAL);
@@ -5315,14 +5325,16 @@ impl MiniMarkGC {
             // release is what frees it.
             self.rrc.dealloc_pending.push(mirror);
             rc = 1;
-        } else {
-            // The link died and references are left over, so they come from
-            // blocks whose own links died in this same pass — the ends of a
-            // cycle the census made collectable.  Nothing here can break it:
-            // the references live in C fields, and dropping one is the
-            // extension's `tp_clear`.  Report that there is such work, which
-            // an empty dealloc queue would otherwise not say.
-            self.rrc.c_garbage = true;
+        } else if list == RrcList::P {
+            // A count above the share roots the object of a P link, so the
+            // references left over come from blocks whose own links died in
+            // this same pass — the ends of a cycle the census made collectable.
+            // An O link's object dies whatever C holds, so its count says nothing
+            // about a cycle.  Nothing here can break the cycle: the references
+            // live in C fields and in what the embedder keeps for a container.
+            // Queue the block for the embedder to break apart.
+            self.rrc.c_garbage.push(mirror);
+            rc += 1;
         }
         unsafe { (*header).ob_refcnt = rc };
     }
@@ -5476,7 +5488,7 @@ impl MiniMarkGC {
                 self.rrc.p_dict.insert(obj, mirror);
             }
         } else {
-            self._rrc_free(mirror);
+            self._rrc_free(mirror, list);
         }
     }
 
@@ -5625,7 +5637,7 @@ impl MiniMarkGC {
                     if which == RrcList::P {
                         self.rrc.p_dict.remove(&obj);
                     }
-                    self._rrc_free(mirror);
+                    self._rrc_free(mirror, which);
                 } else {
                     still_young.push(mirror);
                     if which == RrcList::P && young_raw {
@@ -20793,16 +20805,13 @@ cache size\t: 8192 kB\n";
     fn rrc_invoke_callback_ignores_finalize_and_c_garbage() {
         let mut gc = rrc_test_gc();
         gc.rrc.finalize_pending.push_back(0x100);
-        gc.rrc.c_garbage = true;
+        gc.rrc.c_garbage.push(0x200);
         RRC_TRIGGER_FIRED.with(|fired| fired.set(0));
 
         gc.rrc_invoke_callback();
 
         assert_eq!(RRC_TRIGGER_FIRED.with(|fired| fired.get()), 0);
-        assert!(
-            gc.rrc.c_garbage,
-            "the dealloc-only callback does not clear c_garbage"
-        );
+        assert_eq!(gc.rawrefcount_next_garbage(), 0x200);
         assert_eq!(gc.rrc.finalize_pending.len(), 1);
     }
 
@@ -20823,20 +20832,71 @@ cache size\t: 8192 kB\n";
         );
     }
 
-    /// A C-only cycle sets `c_garbage` with an empty dealloc queue.
+    /// A C-only cycle fills `c_garbage` with an empty dealloc queue.
     #[test]
     fn rrc_invoke_cpyext_drain_fires_for_c_garbage() {
         let mut gc = rrc_test_gc();
-        gc.rrc.c_garbage = true;
+        gc.rrc.c_garbage.push(0x200);
         RRC_TRIGGER_FIRED.with(|fired| fired.set(0));
 
         gc.rrc_invoke_cpyext_drain();
 
         assert_eq!(RRC_TRIGGER_FIRED.with(|fired| fired.get()), 1);
-        assert!(
-            !gc.rrc.c_garbage,
-            "the sibling consumes the flag when it schedules"
-        );
+        assert_eq!(gc.rawrefcount_next_garbage(), 0x200);
+        assert_eq!(gc.rawrefcount_next_garbage(), 0, "the queue drains once");
+    }
+
+    /// The object of an O link can die while C holds the block, which is then
+    /// unlinked and keeps the count C gave it.
+    #[test]
+    fn an_o_link_block_c_holds_is_not_garbage() {
+        let mut gc = rrc_test_gc();
+        let tid = gc.register_type(TypeInfo::object(64));
+        let object = gc.alloc_with_type(tid, 64);
+        let mirror = test_mirror(rawrefcount::REFCNT_FROM_PYPY + 1);
+        gc.rawrefcount_create_link_pyobj(object.0, mirror);
+
+        gc.do_collect_full();
+
+        assert_eq!(gc.rawrefcount_next_garbage(), 0);
+        assert_eq!(gc.rawrefcount_next_dead(), 0);
+        assert_eq!(mirror_link(mirror), 0);
+        assert_eq!(mirror_refcnt(mirror), 1);
+    }
+
+    /// Two mirrors that hold each other are no roots, so their objects die.
+    /// Each is unlinked and queued with one reference more than it had.
+    #[test]
+    fn mirrors_that_hold_each_other_are_queued_as_garbage() {
+        fn census(linked: &[usize]) -> Vec<(usize, Vec<usize>)> {
+            match linked {
+                &[first, second] => vec![(first, vec![second]), (second, vec![first])],
+                _ => Vec::new(),
+            }
+        }
+        let mut gc = rrc_test_gc();
+        gc.rawrefcount_set_c_edge_census(census);
+        let tid = gc.register_type(TypeInfo::object(64));
+        let mirrors = [(); 2].map(|()| {
+            let object = gc.alloc_with_type(tid, 64);
+            let mirror = test_mirror(rawrefcount::REFCNT_FROM_PYPY + 1);
+            gc.rawrefcount_create_link_pypy(object.0, mirror);
+            mirror
+        });
+
+        gc.do_collect_full();
+
+        let mut queued = [gc.rawrefcount_next_garbage(), gc.rawrefcount_next_garbage()];
+        queued.sort_unstable();
+        let mut expected = mirrors;
+        expected.sort_unstable();
+        assert_eq!(queued, expected);
+        assert_eq!(gc.rawrefcount_next_garbage(), 0);
+        assert_eq!(gc.rawrefcount_next_dead(), 0);
+        for mirror in mirrors {
+            assert_eq!(mirror_link(mirror), 0);
+            assert_eq!(mirror_refcnt(mirror), 2);
+        }
     }
 
     /// Both functions fire independently when both kinds of work are queued.

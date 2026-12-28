@@ -98,6 +98,56 @@ del mapping, holder
 collect()
 assert watch() is None, 'a dict cycle through a borrow was not collected'
 
+# ── containers holding each other through what C has read ──────────────
+# Every reference is one the layer owns for a container, so nothing outside
+# the cycle can drop one, and no block in it has a `tp_clear` of its own.
+def list_and_tuple(node):
+    items = Watchable()
+    pair = (items, node)
+    items.append(pair)
+    m.peek_tuple(pair)
+    m.peek_list(items)
+    return items
+
+
+def list_and_dict(node):
+    items = Watchable()
+    mapping = {'items': items, 'node': node}
+    items.append(mapping)
+    m.peek_list(items)
+    assert m.peek_dict(mapping, 'items') and m.peek_dict(mapping, 'node')
+    return items
+
+
+def two_lists(node):
+    first, second = Watchable(), Watchable()
+    first.extend([second, node])
+    second.extend([first, node])
+    m.peek_list(first)
+    m.peek_list(second)
+    return first
+
+
+def list_of_itself(node):
+    items = Watchable()
+    items.extend([items, node])
+    m.peek_list(items)
+    return items
+
+
+def list_and_block(node):
+    items = Watchable([node])
+    node.ref = items
+    m.peek_list(items)
+    return items
+
+
+for make in list_and_tuple, list_and_dict, two_lists, list_of_itself, list_and_block:
+    watch = weakref.ref(make(m.Node()))
+    collect()
+    assert watch() is None, '%s: the list is alive' % make.__name__
+    assert m.alive() == 0, '%s: %d blocks left' % (make.__name__, m.alive())
+
 # ── a finalizer is handed what its block still references ──────────────
 # `finalize_garbage` before `delete_garbage`: the block is dying and nothing
 # outside it names either field, so the call can only be made while the

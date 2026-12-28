@@ -312,6 +312,11 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
     if state(raw).load(Ordering::Acquire) == pyobject::REALIZED as usize {
         return;
     }
+    let mut items_w = Vec::new();
+    if items_w.try_reserve_exact(length).is_err() {
+        unsafe { super::pyerrors::PyErr_NoMemory() };
+        return;
+    }
     // Every item has its object before the block is claimed: building one can
     // run into this block again, or into one another thread has claimed.
     for index in 0..length {
@@ -319,11 +324,6 @@ pub(super) fn realize_pending(raw: *mut CPyObject) {
         if !entry.is_null() && unsafe { pyobject::from_ref(entry) }.is_null() {
             return;
         }
-    }
-    let mut items_w = Vec::new();
-    if items_w.try_reserve_exact(length).is_err() {
-        unsafe { super::pyerrors::PyErr_NoMemory() };
-        return;
     }
     let claimed = pyobject::claim_realize(|| {
         let found = state(raw).compare_exchange(
