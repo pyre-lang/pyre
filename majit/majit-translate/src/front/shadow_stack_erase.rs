@@ -3030,11 +3030,16 @@ fn helper_slot_read(
                 _ => return None,
             }
         }
-        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && !matches!(classify_call(call, llbc), Some((Leaf::Get, _)))
-            && !is_pin_helper_query(call, llbc)
-        {
-            return None;
+        match block.term_ref(llbc) {
+            Ok(TermKind::Goto { .. } | TermKind::Return) => {}
+            Ok(TermKind::Assert { assert, .. }) if helper.is_slot_index_overflow(assert) => {}
+            Ok(TermKind::Call { call, .. })
+                if matches!(classify_call(call, llbc), Some((Leaf::Get, _)))
+                    || is_pin_helper_query(call, llbc) =>
+            {
+                owned_place_base(&call.dest)?;
+            }
+            _ => return None,
         }
     }
     match helper.local(0, HELPER_HOPS)? {
@@ -13809,6 +13814,50 @@ mod tests {
                 assert_eq!(read(other, as_stmt), None);
             }
         }
+    }
+
+    /// A slot read called by a helper goes with it, so an assertion or a store
+    /// of its own refuses it as one of the helper does.
+    #[test]
+    fn helper_slot_read_refuses_an_assertion_or_a_store() {
+        type X = ArgSlotFixture;
+        let field = |i| X::use_of(X::field(i));
+        // `shadow_stack_get(index)`, then `between` on the way to the return.
+        let read = |between: Value| {
+            let getter = X::body(
+                2,
+                false,
+                vec![
+                    bb(call_fun(2, vec![copy(2)], 3, 1)),
+                    bb(between),
+                    bb_stmts(vec![assign_local(0, X::use_of(place(3)))], json!("Return")),
+                ],
+            );
+            let llbc = X::llbc(X::publish(field(1), 12), X::reload(1, 0), getter);
+            let body = body_of(
+                4,
+                vec![
+                    bb(call_fun(X::SET, vec![copy(1), copy(3)], 2, 1)),
+                    bb(json!("Return")),
+                ],
+            );
+            let Ok(TermKind::Call { call, .. }) = body.body()[0].term_ref(&llbc) else {
+                panic!("fixture call");
+            };
+            helper_slot_read(call, &llbc)
+        };
+        let second = call_fun(2, vec![copy(2)], 4, 2);
+        assert_eq!(read(second.clone()), Some((1, 0)));
+        let mut store = second;
+        store["Call"]["dest"] = X::field(1);
+        assert_eq!(read(store), None);
+        let assert = json!({
+            "cond": {"Read": X::field(2)}, "expected": true, "check_kind": null
+        });
+        assert_eq!(
+            read(json!({"Assert": {"assert": assert, "target": 2, "on_unwind": 99}})),
+            None
+        );
     }
 
     /// A slot holds the livevar itself (`shadowstack.py` `push_roots`), not a
